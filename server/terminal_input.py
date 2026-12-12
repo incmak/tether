@@ -626,32 +626,128 @@ def joined_lines(lines):
     return ' '.join(line.strip() for line in lines)
 
 
-
-
 AGY_COMMAND_QUESTION = 'Run this command?'
-AGY_COMMAND_ROWS = (re.compile(r'Yes, run command'),
-                    re.compile(r"Yes, and always allow in this conversation for commands that start with '([^'\n]+)'"),
-                    re.compile(r"Yes, and always allow for commands that start with '([^'\n]+)' \(Persist to settings\.json\)"),
-                    re.compile(r'No, cancel'))
-AGY_COMMAND_FOOTER = (re.compile(r'  ↑/↓ Navigate · tab Amend · ctrl\+g\b'), re.compile(r'esc to cancel\b'))
+# The path row of a diff chooser: the path, then the line counts "+3", "+1 -1" or, for a delete-only edit, "-2". agy
+# drops the counts when the pane is too narrow and then cuts the path with no mark, so a row without them is refused
+# (live, 1.5.30 at 34 and 30 columns).
+AGY_DIFF_HEAD = re.compile(r'(?P<path>\S.*?)  (?:\+(?P<added>\d+)(?: -(?P<removed>\d+))?|-(?P<deleted>\d+))')
+# One diff row: the line number, then + or -, then the text. agy shows no context rows (live, 1.5.30).
+AGY_DIFF_ROW = re.compile(r' *\d+  ([+-])(?:  .*)?')
+AGY_DIFF_FOOTERS = tuple((f'  ↑/↓ Navigate{amend} · f full diff{review}', bool(amend))
+                         for amend in ('', ' · tab Amend') for review in ('', ' · ctrl+r Review'))
+# The Antigravity choosers Tether answers, keyed by their one-line question, as captured live (B967, B1359): the
+# 1.5.25 command chooser (fixtures/antigravity_1.5.25_approval, the same in 1.5.30) and the 1.5.30 file choosers
+# (fixtures/antigravity_1.5.30_approval). A file chooser stands under its title and a rule, then a blank row and the
+# request: the path with the whole diff, or "Read: PATH". `footers` holds each known footer row with whether it names
+# "tab Amend": a diff chooser does exactly while its No row is selected (None: the chooser has no such rule). Its
+# footer may gain one known row (`extra`). agy 1.5.30 has no file-delete tool: a delete is a "Run this command?"
+# request. Other agy questions (a URL, a sandbox bypass, an MCP tool call) were not captured: they stay read-only.
+# So does the 2-row command chooser ("Yes, run command", "No, cancel"; command_short_*): Approve was not tried live.
+AGY_CHOOSERS = {
+    AGY_COMMAND_QUESTION: {
+        'title': None, 'head': None,
+        'rows': (re.compile(r'Yes, run command'),
+                 re.compile(r"Yes, and always allow in this conversation for commands that start with '([^'\n]+)'"),
+                 re.compile(r"Yes, and always allow for commands that start with '([^'\n]+)' \(Persist to settings\.json\)"),
+                 re.compile(r'No, cancel')),
+        'footers': (('  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command', None),), 'extra': None},
+    'Allow creation of this file?': {
+        'title': 'Create file', 'head': AGY_DIFF_HEAD,
+        'rows': (re.compile(r'Yes, allow creation'), re.compile(r'No, deny creation')),
+        'footers': AGY_DIFF_FOOTERS, 'extra': None},
+    'Accept this file edit?': {
+        'title': 'Pending edit', 'head': AGY_DIFF_HEAD,
+        'rows': (re.compile(r'Yes, accept this change'), re.compile(r'No, reject this change')),
+        # agy shows it after an Esc: the edit chooser takes 1 or 2 only (live, 1.5.30).
+        'footers': AGY_DIFF_FOOTERS,
+        'extra': re.compile(r'Esc disabled during file edits — press 1 to accept or 2 to reject\.')},
+    'Allow access to this file?': {
+        'title': 'File access', 'head': re.compile(r'Read: (?P<path>\S.*)'),
+        'rows': (re.compile(r'Yes, allow access'), re.compile(r'No, deny access')),
+        'footers': (('  ↑/↓ Navigate', None),), 'extra': None},
+}
+# File questions only Antigravity asks. They start a question only on an Antigravity pane: a Claude or Codex file name
+# with these words, even one wrapped onto its own row, is part of that agent's own question (B1359 review r2 #3).
+# Other agents give no card for agy's file choosers, as before B1359 (review r1 #1).
+AGY_FILE_QUESTION = re.compile(r'Allow creation of|Accept this file edit', re.I)
 
 
-def _agy_command_chooser(lines, start, question_end, choices, options):
-    """The Antigravity CLI 1.5.25 "Run this command?" chooser exactly as captured (fixtures/antigravity_1.5.25_approval):
-    the one-line question, then four rows in their order, each starting "> N. " or "  N. ". Row 1 and row 4 take one line;
-    rows 2 and 3 may wrap. A blank line, the two footer lines and only blank lines follow. Anything else is unknown, so
-    the one-time label behind it never gets an Approve target."""
-    if (lines[start].strip() != AGY_COMMAND_QUESTION or question_end != start + 1 or len(options) != len(AGY_COMMAND_ROWS)
-            or choices[0][0] != start + 1 or choices[1][0] != start + 2):
+def _agy_frame(lines, start, title):
+    """The row of the full rule under an Antigravity chooser's title, above its question, or None. Diff rows are
+    indented, so the first rule up from the question is the frame."""
+    for at in range(start - 1, 0, -1):
+        if re.fullmatch(r'─{10,}', lines[at].rstrip()):
+            return at if lines[at - 1].rstrip() == title else None
+    return None
+
+
+def _agy_pane_width(lines, start):
+    """The pane width: agy draws the rule above the chooser across the whole pane."""
+    return next((_terminal_columns(lines[at].rstrip()) for at in range(start - 1, -1, -1)
+                 if re.fullmatch(r'─{10,}', lines[at].rstrip())), None)
+
+
+def _agy_footer(spec, row, width):
+    """The set of "names tab Amend" values the footer row can have (None: the chooser has no such rule); empty for an
+    unknown row. The row is a known footer, or one that the pane cut at its right edge (live: the command footer at 50
+    columns). A cut row counts only when every footer it can be names "tab Amend" the same way."""
+    whole = {amend for text, amend in spec['footers'] if row == text}
+    if whole:
+        return whole
+    cut = {amend for text, amend in spec['footers'] if text.startswith(row)}
+    if len(cut) != 1 or width is None or _terminal_columns(row) != width or len(row) < len('  ↑/↓ Navigate'):
+        return set()
+    return cut
+
+
+def _agy_request(spec, request, width):
+    """A file chooser's request, exactly: a blank row, the path row, the whole diff (a diff chooser) and a blank row.
+    The path must be whole: no "…" and short of the pane's right edge, where agy cuts it with no mark (review r1 #3).
+    The diff rows must be all the lines the path row counts: agy cuts a long diff to the pane (review r1 #2, #6)."""
+    if len(request) < 3 or request[0] or request[-1] or width is None:
         return False
-    rows = [pattern.fullmatch(option['text']) for pattern, option in zip(AGY_COMMAND_ROWS, options)]
-    if not all(rows) or rows[1][1] != rows[2][1]:
+    head = spec['head'].fullmatch(request[1])
+    if not head or '…' in head['path'] or any(_terminal_columns(line) >= width for line in request[1:-1]):
+        return False
+    rows = request[2:-1]
+    if 'added' not in head.groupdict():
+        return not rows
+    signs = [match[1] if (match := AGY_DIFF_ROW.fullmatch(line)) else None for line in rows]
+    added = int(head['added'] or 0)
+    removed = int(head['removed'] or head['deleted'] or 0)
+    return None not in signs and signs.count('+') == added and signs.count('-') == removed and len(signs) == added + removed
+
+
+def _agy_chooser(spec, frame, lines, start, question_end, choices, options, selected):
+    """An Antigravity chooser exactly as captured: the one-line question, then its rows in their order, each starting
+    "> N. " or "  N. ". The command chooser's rows 2 and 3 may wrap; other rows take one line. A file chooser also needs
+    its frame and request (_agy_request). A blank line, the footer, the optional known row, the "esc to cancel" row with
+    only the model status after it, and only blank lines follow. Anything else is unknown, so the one-time label never
+    gets an Approve target."""
+    rows = spec['rows']
+    if (question_end != start + 1 or len(options) != len(rows)
+            or any(choice[0] != start + 1 + at for at, choice in enumerate(choices[:2]))):
+        return False
+    matches = [pattern.fullmatch(option['text']) for pattern, option in zip(rows, options)]
+    if not all(matches) or lines[start].strip() == AGY_COMMAND_QUESTION and matches[1][1] != matches[2][1]:
         return False
     if not all(re.match(rf'(?:> |  ){number}\. \S', lines[choice[0]]) for number, choice in enumerate(choices, 1)):
         return False
-    tail = lines[choices[-1][0] + 1:]
-    return (len(tail) >= 3 and not tail[0].strip() and AGY_COMMAND_FOOTER[0].match(tail[1]) is not None
-            and AGY_COMMAND_FOOTER[1].match(tail[2]) is not None and not any(line.strip() for line in tail[3:]))
+    width = _agy_pane_width(lines, start)
+    if spec['title'] and not (frame and _agy_request(spec, [line.rstrip() for line in lines[frame + 1:start]], width)):
+        return False
+    tail = [line.rstrip() for line in lines[choices[-1][0] + 1:]]
+    if spec['extra'] and len(tail) > 2 and spec['extra'].fullmatch(tail[2]):
+        del tail[2]
+    if len(tail) < 3 or tail[0] or any(tail[3:]):
+        return False
+    amend = _agy_footer(spec, tail[1], width)
+    if amend not in ({None}, {selected == len(rows) - 1}):
+        return False
+    # The last row: "esc to cancel" alone, or with a known status (mode, model, effort, task count) that ends at the
+    # pane's right edge, as in every capture. Other right-aligned text refuses (B1359 review r1 #2, r2 #1 and #2).
+    end = tail[2]
+    return end == AGY_BUSY_HINT or _antigravity_menu_footer(end) and _terminal_columns(end) == width
 
 
 def approval(screen, claude=False, *, show_unknown=False, agent=None):
@@ -669,7 +765,7 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
                 break
             paragraph.append(re.sub(r'^\s*[│┃╭╰┌└]\s*', '', row))
         question = joined_lines(paragraph)
-        if APPROVAL_QUESTION.search(question):
+        if APPROVAL_QUESTION.search(question) or agent == 'antigravity' and AGY_FILE_QUESTION.match(question):
             questions.append((i, question, i + len(paragraph)))
     if not questions:
         return None
@@ -703,6 +799,11 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     tops = [i for i in range(0 if claude else max(0, start - 15), start)
             if re.match(r'^\s*\u2500{10,}\s*$', lines[i])]
     begin = preceding[-1] if preceding else tops[-1] + 1 if tops else max(0, start - 15)
+    agy_question = lines[start].strip()
+    agy = AGY_CHOOSERS.get(agy_question) if agent == 'antigravity' and not claude else None
+    frame = _agy_frame(lines, start, agy['title']) if agy and agy['title'] else None
+    if frame:
+        begin = frame + 1  # agy keeps a long diff's frame and path on top, more than 15 rows up (B1359)
     complete = True
     if claude:
         begin, complete = claude_approval_request(lines, start, tops, plan)
@@ -763,10 +864,20 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
             complete = False  # Newer content is not part of the chooser's single footer block.
     # Only a complete, known one-time label can back the legacy "approve once"
     # action. A cut "Yes, and don't ask again" must never become an implicit Yes.
-    # Antigravity's "Yes, run command" counts only in its own command chooser, matched row for row (B967 review 3).
-    agy_command = (agent == 'antigravity' and not claude and not gap
-                   and _agy_command_chooser(lines, start, question_end, choices, options))
-    once = one_time_index((option['text'] for option in options), agy_command=agy_command)
+    # Antigravity's one-time rows count only in their own chooser, matched row for row (B967 review 3, B1359).
+    agy_chooser = (agy_question if agy and not gap
+                   and _agy_chooser(agy, frame, lines, start, question_end, choices, options, selected) else None)
+    agy_command = agy_chooser == AGY_COMMAND_QUESTION
+    # Only the folder-trust prompt's own shape skips the request anchor (B679): every row unnumbered and a fixed
+    # trust option. The question names files the agent chose, so its words alone never decide this.
+    trust_card = bool(trust and (claude or not any(NUMBERED_ITEM.match(lines[c[0]]) for c in choices)) and any(
+        re.match(r'(?:Yes, I trust this folder|Trust)\b', c[2]) for c in choices))
+    # On an Antigravity pane only a chooser in AGY_CHOOSERS takes keys; the trust card goes to the terminal
+    # (require_antigravity_key_screen).
+    if agent == 'antigravity' and not agy_chooser and not trust_card:
+        complete = False  # a chooser Tether has not seen stays read-only: Open the terminal (B1359)
+    once = one_time_index((option['text'] for option in options),
+                          agy_once=options[0]['text'] if agy_chooser else None)
     # Trailing spaces depend on the capture: `capture-pane -e` keeps one at a style boundary, `-p` drops it (B679).
     full_text = '\n'.join(line.rstrip() for line in lines[begin:last]).strip()
     canonical = re.sub(r'(?m)^\s*[>❯›]?\s*(\d+)\.\s+', r'\1. ', full_text)
@@ -781,16 +892,14 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
             'options': options,
             '_numbers': numbers,
             '_selected': selected, '_once': once,
-            '_reject': reject, '_agy_command': agy_command,
+            '_reject': reject, '_agy_command': agy_command, '_agy_chooser': agy_chooser,
+            # A file chooser's request is the path and its diff rows: the card keeps them as rows.
+            '_agy_file': bool(agy and agy['title']),
             # The option numbers that "approve" and "reject" answer with. A notification offers Approve and Deny only
             # when both are set (push.quick_approval), so a button never asks for a row the server cannot find.
             'answers': {'approve': None if once is None else numbers[once],
                         'reject': None if reject is None else numbers[reject]},
-            # Only the folder-trust prompt's own shape skips the request anchor (B679): every row unnumbered and a fixed
-            # trust option. The question names files the agent chose, so its words alone never decide this.
-            '_trust': trust and (claude or not any(
-                NUMBERED_ITEM.match(lines[c[0]]) for c in choices)) and any(
-                re.match(r'(?:Yes, I trust this folder|Trust)\b', c[2]) for c in choices)}
+            '_trust': trust_card}
 
 
 def antigravity_approval(screen):
@@ -1250,7 +1359,7 @@ class AntigravityPanelKeyRefused(ScreenPromptChanged):
 
 def require_antigravity_key_screen(entry, key, run=subprocess.run):
     screen = prompt_actions.plain(capture(entry, run, styled=True))
-    card = approval(screen)
+    card = approval(screen, agent='antigravity')  # a file chooser Tether has not seen is not actionable (B1359)
     if card and card.get('_trust'):
         raise AntigravityTrustRequired()
     rows = [row.rstrip() for row in screen.splitlines()]
@@ -3362,9 +3471,14 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
     if pending:
         if not read_only:
             prompt_actions.ledger.forget(entry['id'])
-        if entry['agent'] == 'antigravity':
+        if entry['agent'] == 'antigravity' and not pending['_agy_file']:
             pending = dict(pending, text=parse_screen(reflow_prompt, pending['text']))
-        return {'state': 'Approval', 'approval': {k: v for k, v in pending.items() if not k.startswith('_')}}
+        card = {k: v for k, v in pending.items() if not k.startswith('_')}
+        if entry['agent'] == 'antigravity' and not card['actionable']:
+            # The server refuses every key on this card (require_antigravity_key_screen), so the page offers the
+            # terminal, not key buttons (B1359 review r1 #5).
+            card['screenKeys'] = []
+        return {'state': 'Approval', 'approval': card}
     center = None
     center_unread = None
     if entry['agent'] == 'codex':
@@ -4292,7 +4406,8 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
     screen = ANSI_SGR.sub('', styled)
     if known_box and any(separator in screen for separator in EXTRA_LINE_BREAKS):
         raise _unverified_restart_prompt(entry, action='use the draft')
-    if approval(screen) or (known_box and agent == 'antigravity' and antigravity_approval(screen)):
+    # The agent finds agy's own file questions too (B1359): a send never goes under a file chooser.
+    if approval(screen, agent=agent) or (known_box and agent == 'antigravity' and antigravity_approval(screen)):
         raise RuntimeError('Respond to the pending approval before sending a message.')
     if agent == 'claude' and (picker := cursor_picker(screen, rows_below=True)):
         title = picker['title']
@@ -4820,7 +4935,7 @@ def close_agy_panel(entry, run=subprocess.run):
         # or a chooser. The real information panels replace the input box.
         # A numbered cursor row anywhere on screen may be an open menu: a tall one wraps above any fixed tail, and
         # its rows can look like chat. Refuse rather than guess; the send then fails with the panel still open.
-        if approval(screen) or any(CURSOR_ITEM.match(line) for line in lines):
+        if approval(screen, agent='antigravity') or any(CURSOR_ITEM.match(line) for line in lines):
             return
         if any(line.startswith('>') and i and lines[i - 1].lstrip().startswith('─')
                and any(row.lstrip().startswith('─') for row in lines[i + 1:]) for i, line in enumerate(lines)):
@@ -4848,7 +4963,7 @@ def close_info_panel(entry, run=subprocess.run):
     panel = PANEL_CLOSE.search(footer) or any(SETTINGS_TABS.match(line) for line in lines)
     partial_picker = PARTIAL_PICKER_HINT.search(footer) and any(PICKER_CURSOR.match(line) for line in lines[-30:])
     # A numbered cursor row anywhere on screen may be an open menu (see close_agy_panel): never press Esc into it.
-    if (approval(screen) or cursor_picker(screen, rows_below=True) or partial_picker or not panel
+    if (approval(screen, agent=entry.get('agent')) or cursor_picker(screen, rows_below=True) or partial_picker or not panel
             or any(CURSOR_ITEM.match(line) for line in lines)):
         return False
     run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'], check=True, capture_output=True, timeout=5)
@@ -5269,7 +5384,7 @@ def antigravity_submit(entry, message, run, *, idle_only=False):
     if same_process and live['thread'] == thread:
         stamp, after, _ = antigravity.delivery_log(live['transcript'])
     screen = capture(entry, run, join_wrapped=True)
-    if approval(screen):
+    if approval(screen, agent='antigravity'):
         raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
     lines = screen.splitlines()
     box = antigravity_input_box(lines, busy_ok=True)
@@ -5306,7 +5421,7 @@ def antigravity_submit(entry, message, run, *, idle_only=False):
                 continue
             styled = capture(entry, run, styled=True, join_wrapped=True)
             lines = ANSI_SGR.sub('', styled).splitlines()
-            if approval(styled) or (box := antigravity_input_box(lines, busy_ok=True)) is None:
+            if approval(styled, agent='antigravity') or (box := antigravity_input_box(lines, busy_ok=True)) is None:
                 continue
             queue = _antigravity_queue_rows([row.rstrip() for row in lines], box[0])
             if not queue:
@@ -5772,7 +5887,7 @@ def _antigravity_command_ready(entry, run, message):
     when the composer holds other text, or when Enter would pick a different row from a list under the composer."""
     styled = capture(entry, run, styled=True, join_wrapped=True)
     screen = ANSI_SGR.sub('', styled)
-    if approval(screen):
+    if approval(screen, agent=entry.get('agent')):
         raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
     lines = screen.splitlines()
     rows = [line.rstrip() for line in lines]
@@ -6058,7 +6173,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             verify(entry, run, leave_copy_mode=not index)
             if not index:
                 empty = empty_prompt(draft_entry, run, **({'busy_ok': True} if agy_prompt and not idle_only else {}))
-            elif approval(capture(entry, run)):
+            elif approval(capture(entry, run), agent=agent):
                 raise DraftUnverified()
             elif agent == 'codex':
                 # Each later paste rests on its own measured capture: the verified frame and the parts so far (B1323).
@@ -6084,7 +6199,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     pastes.add((entry['id'], message))
         verify(entry, run)
         if agent == 'antigravity':
-            if approval(capture(entry, run)):
+            if approval(capture(entry, run), agent=agent):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
             if not agy_prompt:
                 entered = True  # it presses Enter first: a later failure may follow a sent command
@@ -6237,7 +6352,8 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
                 # Before a key: the id leaves out the row marks and the footer, so the fresh screen must also pass the
                 # checks the first read passed and answer with the same rows (B967 review 4).
                 or same_as is not None and (not current['actionable'] or any(
-                    current.get(field) != same_as.get(field) for field in ('_once', '_reject', '_agy_command')))
+                    current.get(field) != same_as.get(field)
+                    for field in ('_once', '_reject', '_agy_command', '_agy_chooser')))
                 or claude and key is not None and key not in current['_keys']):
             if claude:
                 raise ScreenPromptChanged(entry)
@@ -6268,7 +6384,8 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
     verify(entry, run)
     pending = look('The approval changed. Reload and review it again.')
     if not pending['actionable']:
-        raise RuntimeError('The approval changed. Reload and review it again.')
+        raise RuntimeError('The approval changed. Reload and review it again.'
+                           + (agy_screen_changed(entry) if entry['agent'] == 'antigravity' else ''))
     if choice is not None:
         if type(choice) is not int:
             raise ValueError('Choose one of the displayed approval options.')

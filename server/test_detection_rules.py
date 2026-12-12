@@ -503,8 +503,12 @@ class InputGuardTests(unittest.TestCase):
                     self.assertRegex(card.pop('screenPrompt'), r'^[0-9a-f]{64}$')
                     self.assertEqual(card.pop('screenKeys'), ['Up', 'Down', 'Enter'])
                 card['id'] = card.pop('text_id')
-                self.assertEqual(card,
-                                 {key: value for key, value in expected.items() if not key.startswith('_')})
+                want = {key: value for key, value in expected.items() if not key.startswith('_')}
+                if agent == 'antigravity':
+                    # agy never draws this chooser: only one in AGY_CHOOSERS takes keys there (B1359 review r1 #1).
+                    self.assertEqual(card.pop('screenKeys'), [])
+                    want = dict(want, actionable=False)
+                self.assertEqual(card, want)
                 run.assert_called_once()
                 self.assertIn('capture-pane', run.call_args.args[0])
 

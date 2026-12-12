@@ -1,0 +1,20 @@
+[1m[33mCreate file[0m
+[90m──────────────────────────────────────────────────
+
+[1m[37m/workspace/agyrun/.env[0m  [32m+40[39m
+[37m  [90m 1 [39m[48;5;65m [32m+  [39mVAR01=[33m1[39m
+[37m[49m  [90m 2 [39m[48;5;65m [32m+  [39mVAR02=[33m2[39m
+[37m[49m  [90m 3 [39m[48;5;65m [32m+  [39mVAR03=[33m3[39m
+[37m[49m  [90m 4 [39m[48;5;65m [32m+  [39mVAR04=[33m4[39m
+[37m[49m  [90m 5 [39m[48;5;65m [32m+  [39mVAR05=[33m5[39m
+[37m[49m  [90m 6 [39m[48;5;65m [32m+  [39mVAR06=[33m6[39m
+[37m[49m  [90m 7 [39m[48;5;65m [32m+  [39mVAR07=[33m7[39m
+[37m[49m  [90m 8 [39m[48;5;65m [32m+  [39mVAR08=[33m8[39m
+[90m[49m  … 32 more lines (f for full diff)[39m
+
+[1mAllow creation of this file?[0m
+[94m> 1. Yes, allow creation[39m
+  2. No, deny creation
+
+  [1m[94m↑/↓[0m[90m Navigate · [1m[94mf[0m[90m full diff[39m
+[90mesc to cancel[39m        [33mauto[2m[39m · Gemini 4 Neon · medium

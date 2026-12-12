@@ -7,15 +7,14 @@ import re
 
 APPROVAL_ONCE = re.compile(r'Yes(?:,\s*(?:proceed|allow once|allow this (?:time|request)))?(?:\s*\(y\))?\.?', re.I)
 APPROVAL_REJECT = re.compile(r'(?:No\b|Reject\b|Cancel\b|Exit\b|Don.t trust\b|Do not trust\b)', re.I)
-# Antigravity CLI 1.5.22 to 1.5.25 labels the one-time row of its "Run this command?" chooser so (live captures in
-# fixtures/antigravity_1.5.25_approval). It counts only when terminal_input.approval read that whole chooser on an
-# Antigravity pane: Claude and Codex never print it, and another question may give the words another meaning.
-AGY_RUN_ONCE = 'Yes, run command'
 
 
-def one_time_index(texts, *, agy_command=False):
+def one_time_index(texts, *, agy_once=None):
+    """agy_once: the one-time row of an Antigravity chooser that terminal_input.approval read whole, row for row
+    (terminal_input.AGY_CHOOSERS). Claude and Codex never print those labels, and another question may give the words
+    another meaning, so they count nowhere else."""
     return next((i for i, text in enumerate(texts)
-                 if APPROVAL_ONCE.fullmatch(text) or agy_command and text == AGY_RUN_ONCE), None)
+                 if APPROVAL_ONCE.fullmatch(text) or agy_once is not None and text == agy_once), None)
 
 
 def reject_index(texts):
