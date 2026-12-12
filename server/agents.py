@@ -368,6 +368,41 @@ def resume_argument(connection, pid):
     return None
 
 
+def launch_folder(pid, cwd):
+    """The folder `codex -C DIR` / `--cd DIR` was told to work in; Codex records its conversations under it. None
+    without the argument or when the arguments cannot be read."""
+    try:
+        arguments = [arg.decode('utf-8', 'ignore') for arg in procinfo.argv(pid)]
+    except OSError:
+        return None
+    for index, argument in enumerate(arguments):
+        if argument == '--':  # the rest is the prompt
+            break
+        if index and arguments[index - 1] in ('-c', '--config'):  # a config value, not an option
+            continue
+        if argument in ('-C', '--cd') and index + 1 < len(arguments):
+            folder = arguments[index + 1]
+        elif argument.startswith('--cd='):
+            folder = argument[len('--cd='):]
+        elif argument.startswith('-C') and len(argument) > 2:
+            folder = argument[2:]
+        else:
+            continue
+        return os.path.normpath(os.path.join(cwd, os.path.expanduser(folder))) if folder else None
+    return None
+
+
+def runs_in_process(pid):
+    """True when this Codex process holds thread writer locks (`~/.codex/thread-writer-locks/ID.lock`): it runs its
+    conversations itself (embedded: Tether's `-c` tabs, `--no-daemon`) and holds them from its start (0.177.3). A client
+    of the shared daemon holds none: the daemon holds them. False when the files cannot be read."""
+    try:
+        return any(Path(target).parent.name == 'thread-writer-locks' and target.endswith('.lock')
+                   for _, target in procinfo.fd_targets(pid))
+    except OSError:
+        return False
+
+
 def loaded_only(loaded):
     """SQL that keeps only the threads a daemon holds loaded; nothing when no daemon runs."""
     if loaded is None:
@@ -484,22 +519,26 @@ def start_key(entry):
 
 
 def match_unresolved_codex(connection, entries, taken=frozenset(), loaded=None):
-    """A Codex pane whose folder cannot be read (a narrow pane cuts its footer off) is matched by time instead: it owns the
-    conversations begun after it started and before the next Codex process did. It never takes a thread in `taken`
-    (bound to another pane), one the daemon has not loaded, nor a named thread when its title shows no name."""
+    """A Codex pane with no conversation in its own folder is matched by time instead: it owns the conversations begun
+    after it started and before the next Codex process did, in a folder the pane itself names (`folders`: its path, its
+    footer, its launch `-C` folder). VS Code, the Codex app or a TUI attached to the shared daemon begin conversations
+    in their own folders at any time; time alone never proves one is this pane's (B1375). It never takes a thread in
+    `taken` (bound to another pane), one the daemon has not loaded, nor a named thread when its title shows no name."""
     codex = sorted((e for e in entries if e['agent'] == 'codex'), key=start_key)
     where, params = loaded_only(loaded)
     for index, entry in enumerate(codex):
-        if not entry.get('pending_conversation'):
+        folders = sorted(folder for folder in entry.get('folders', ()) if folder)
+        if not entry.get('pending_conversation') or not folders:
             continue
-        since = started_ms(entry['process_start']) - 60_000
+        since = started_ms(entry['process_start']) - START_SLACK_MS
         later = codex[index + 1]['process_start'] if index + 1 < len(codex) else None
-        until = started_ms(later) - 60_000 if later else None
+        until = started_ms(later) - START_SLACK_MS if later else None
         names = entry.get('codex_unnamed') and has_names(connection)
         rows = [tuple(row) for row in connection.execute(
                 "SELECT id,rollout_path,cwd FROM threads WHERE archived=0 AND source IN ('cli','vscode') AND created_at_ms>=? "
-                "AND (? IS NULL OR created_at_ms<?)" + (" AND (name IS NULL OR name='')" if names else '') + where
-                + ' ORDER BY updated_at_ms DESC', (since, until, until, *params)) if row[0] not in taken]
+                "AND (? IS NULL OR created_at_ms<?) AND cwd IN (%s)" % ','.join('?' * len(folders))
+                + (" AND (name IS NULL OR name='')" if names else '') + where
+                + ' ORDER BY updated_at_ms DESC', (since, until, until, *folders, *params)) if row[0] not in taken]
         if rows:
             entry.pop('pending_conversation', None)
             entry.update(thread=rows[0][0], transcript=rows[0][1], thread_cwd=rows[0][2], candidates=[row[:2] for row in rows])
@@ -533,12 +572,21 @@ def bind_codex(connection, entries, run, processes=None, strict=False, *, pane_i
                 loaded = daemon_threads(connection, processes if processes is not None else procinfo.table(run), strict)
             claim = codex_claim(connection, entry['owner_pid'], entry['process_start'], entry['cwd'], titles.get(entry['id']), loaded)
         claim['cwd'] = entry['cwd']
+        claim['folders'] = {entry['cwd'], launch_folder(entry['owner_pid'], entry['cwd'])}
         if claim['kind'] in ('none', 'unknown', 'older') or claim['kind'] == 'guess' and not claim['unnamed']:
             shown = footer_cwd(run, entry['id'])  # after /cd, Codex records its conversation under the new folder
+            claim['folders'].add(shown)
             if shown and shown != entry['cwd']:
                 moved = codex_claim(connection, entry['owner_pid'], entry['process_start'], shown, (titles or {}).get(entry['id']), loaded)
                 if moved['kind'] in BOUND or moved['kind'] in ('tie', 'guess', 'older') and claim['kind'] in ('none', 'unknown', 'older'):
+                    moved['folders'] = claim['folders']
                     claim, claim['cwd'] = moved, shown
+        if claim['kind'] != 'open' and runs_in_process(entry['owner_pid']):
+            # An embedded Codex shows only a conversation it holds itself (B1375). A thread the shared daemon holds, or
+            # one of its folder begun near its start, belongs to another client: VS Code, the Codex app, a daemon TUI.
+            if claim['kind'] == 'guess' or loaded is not None and claim['kind'] not in ('fresh', 'none'):
+                claim.update(kind='none', rows=[], also=[])
+            claim['folders'] = set()
         claims[entry['id']] = claim
     bound = {}
     for entry in sorted(codex, key=lambda e: (STRENGTH.get(claims[e['id']]['kind'], 9), start_key(e))):
@@ -574,7 +622,8 @@ def bind_codex(connection, entries, run, processes=None, strict=False, *, pane_i
                     bound[pane] = thread
                     changed = True
     unresolved = [{'agent': 'codex', 'id': entry['id'], 'process_start': entry['process_start'],
-                   'pending_conversation': claims[entry['id']]['kind'] == 'none', 'codex_unnamed': claims[entry['id']]['unnamed']}
+                   'pending_conversation': claims[entry['id']]['kind'] == 'none', 'codex_unnamed': claims[entry['id']]['unnamed'],
+                   'folders': claims[entry['id']]['folders']}
                   for entry in codex]
     strong = {thread for owner, thread in bound.items() if claims[owner]['kind'] in ('open', 'title')}
     match_unresolved_codex(connection, unresolved, taken=strong, loaded=loaded)

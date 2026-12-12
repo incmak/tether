@@ -230,7 +230,7 @@ class CodexDaemonBindingTests(unittest.TestCase):
             return SimpleNamespace(returncode=0, stdout=self.titles.get(command[command.index('-t') + 1], '') + '\n')
         return SimpleNamespace(returncode=0, stdout='')
 
-    def send_check(self, entry, starts, processes=None):
+    def send_check(self, entry, starts, processes=None, untitled=False):
         """terminal_input.verify_codex for `entry`, with the live panes {pane: (pid, start)} of `starts`."""
         self.panes = {pane: pid for pane, (pid, _) in starts.items()}
         table = dict(processes or {})
@@ -239,7 +239,7 @@ class CodexDaemonBindingTests(unittest.TestCase):
             table[pid] = (1000 + pid, 'codex')
         with patch.object(procinfo, 'table', lambda run=None: table), \
                 patch.object(agents, 'process_start', lambda pid: next(str(s) for p, s in starts.values() if p == pid)):
-            terminal_input.verify_codex(entry, self.run_tmux)
+            terminal_input.verify_codex(entry, self.run_tmux, untitled=untitled)
 
     def bind(self, *panes, processes=None):
         entries = [{'id': pane, 'agent': 'codex', 'owner_pid': pid, 'process_start': str(start), 'cwd': '/srv/u/Documents'}
@@ -690,6 +690,94 @@ class CodexDaemonBindingTests(unittest.TestCase):
         self.assertEqual(entries['%11']['codex_candidates'], [DAEMON, LONE])
         entries = self.bind(('%11', 11, 50_000), ('%12', 12, 60_000))  # no daemon: every row since the start
         self.assertEqual(len(entries['%11']['codex_candidates']), 63)
+
+    def foreign(self, cwd, created, source='vscode'):
+        """GAMMA as another program's conversation (VS Code, the Codex app, a daemon-attached TUI): unnamed, in `cwd`."""
+        self.db.execute("UPDATE threads SET name=NULL, cwd=?, source=?, created_at_ms=?, updated_at_ms=? WHERE id=?",
+                        (cwd, source, created, created + 5_000, GAMMA))
+
+    def test_a_new_pane_never_takes_another_programs_conversation_of_another_folder(self):
+        # B1375: the canary tab started 40 s after a daemon-attached TUI began a conversation in its own folder
+        for created in (760_000, 810_000):  # before the pane started, and after it
+            with self.subTest(created=created):
+                self.foreign('/srv/u/spike', created)
+                self.titles = {'%11': 'Documents'}
+                entry = self.bind(('%11', 11, 800_000), processes=self.daemon(GAMMA))['%11']
+                self.assertTrue(entry['pending_conversation'])
+                self.assertNotIn('codex_candidates', entry)
+                self.send_check(entry, {'%11': (11, 800_000)}, processes=self.daemon(GAMMA))
+                # the trust card is drawn before any session: the send check must not ask for a thread title (B1374)
+                self.send_check(entry, {'%11': (11, 800_000)}, processes=self.daemon(GAMMA), untitled=True)
+
+    def test_without_a_daemon_a_new_pane_never_takes_a_conversation_of_another_folder(self):
+        self.foreign('/srv/u/elsewhere', 810_000, source='cli')
+        entry = self.bind(('%11', 11, 800_000), processes={11: (2, 'codex')})['%11']
+        self.assertTrue(entry['pending_conversation'])
+        self.assertNotIn('codex_candidates', entry)
+
+    def test_a_new_pane_never_takes_a_conversation_begun_before_it_started(self):
+        self.foreign('/srv/u/Documents', 760_000)
+        self.titles = {'%11': 'Documents'}
+        entry = self.bind(('%11', 11, 800_000), processes=self.daemon(GAMMA))['%11']
+        self.assertNotEqual(entry.get('thread'), GAMMA)
+        self.assertNotEqual(entry.get('codex_binding'), 'guess')
+
+    def test_the_launch_folder_matches_the_panes_own_new_conversation(self):
+        # `codex -C DIR` records its conversation under DIR; the pane path and a cut-off footer show the shell folder
+        self.foreign('/srv/u/elsewhere', 810_000, source='cli')
+        alone = {11: (2, 'codex')}  # no daemon, no title
+        for argument in ([b'-C', b'/srv/u/elsewhere'], [b'--cd', b'../elsewhere'], [b'--cd=/srv/u/elsewhere'],
+                         [b'-C/srv/u/elsewhere']):
+            with self.subTest(argument=argument):
+                self.argv[11] = [b'codex', *argument]
+                entry = self.bind(('%11', 11, 800_000), processes=alone)['%11']
+                self.assertEqual((entry['thread'], entry['codex_binding'], entry['thread_cwd']),
+                                 (GAMMA, 'guess', '/srv/u/elsewhere'))
+        for argument in ([b'-C', b'/srv/u/third'], [b'-c', b'model="x"'], [b'--', b'-C/srv/u/elsewhere'],
+                         [b'--', b'-C', b'/srv/u/elsewhere'], [b'-c', b'-C/srv/u/elsewhere']):  # a prompt, a config value
+            with self.subTest(argument=argument):
+                self.argv[11] = [b'codex', *argument]
+                self.assertTrue(self.bind(('%11', 11, 800_000), processes=alone)['%11']['pending_conversation'])
+
+    def test_the_footer_folder_matches_the_panes_own_new_conversation(self):
+        self.foreign('/srv/u/elsewhere', 810_000)
+        with patch.object(agents, 'footer_cwd', lambda run, pane: '/srv/u/elsewhere'):
+            entry = self.bind(('%11', 11, 800_000), processes=self.daemon(GAMMA))['%11']
+        self.assertEqual((entry['thread'], entry['codex_binding']), (GAMMA, 'guess'))
+
+    def test_a_narrow_pane_matches_its_own_new_conversation_by_the_pane_folder(self):
+        # the footer is cut off: the pane path is the folder Codex records its conversation under
+        self.foreign('/srv/u/Documents', 810_000)
+        with patch.object(agents, 'footer_cwd', lambda run, pane: None):
+            entry = self.bind(('%11', 11, 800_000), processes=self.daemon(GAMMA))['%11']
+            self.assertEqual((entry['thread'], entry['codex_binding'], entry['thread_cwd']),
+                             (GAMMA, 'guess', '/srv/u/Documents'))
+            # a folder that neither the pane path, the footer nor the launch folder shows proves nothing
+            self.foreign('/srv/u/moved', 810_000)
+            self.assertTrue(self.bind(('%11', 11, 800_000), processes=self.daemon(GAMMA))['%11']['pending_conversation'])
+
+    def test_an_embedded_pane_never_takes_another_clients_conversation_of_its_own_folder(self):
+        # Tether's tabs run Codex embedded (`-c`): it holds its own thread writer locks from its start, and its own
+        # conversation by its rollout. Another client's thread in the same folder, begun just before or after it, is not it.
+        lock = [('9', '/h/.codex/thread-writer-locks/01a26ad8-b716-75b3-9050-3e91f652818c.lock')]
+        for created, daemon in ((797_000, True), (810_000, True), (810_000, False)):
+            with self.subTest(created=created, daemon=daemon):
+                self.foreign('/srv/u/Documents', created)
+                self.titles = {'%11': 'Documents'}
+                processes = self.daemon(GAMMA) if daemon else {11: (2, 'codex')}
+                held = procinfo.fd_targets
+                with patch.object(procinfo, 'fd_targets', lambda pid: lock if pid == 11 else held(pid)):
+                    entry = self.bind(('%11', 11, 800_000), processes=processes)['%11']
+                self.assertTrue(entry['pending_conversation'])
+                self.assertNotIn('codex_candidates', entry)
+                self.assertNotIn('codex_unresolved', entry)
+        # a daemon client holds no locks: folder and time are all it has, and a client in the same folder looks the same
+        entry = self.bind(('%11', 11, 800_000), processes=self.daemon(GAMMA))['%11']
+        self.assertEqual((entry['thread'], entry['codex_binding']), (GAMMA, 'guess'))
+        # its own conversation, once it holds the rollout, still binds
+        with patch.object(procinfo, 'fd_targets', lambda pid: lock + [('7', '/r/rollout-' + GAMMA + '.jsonl')] if pid == 11 else []):
+            entry = self.bind(('%11', 11, 800_000), processes={11: (2, 'codex')})['%11']
+        self.assertEqual((entry['thread'], entry['codex_binding']), (GAMMA, 'open'))
 
     def test_pane_titles_reads_every_pane_once(self):
         self.titles = {'%1': 'a | b', '%2': 'c'}

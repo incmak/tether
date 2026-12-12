@@ -373,9 +373,9 @@ class CallerTests(DarwinFixtures):
         db = sqlite3.connect(':memory:')
         self.addCleanup(db.close)
         db.execute('CREATE TABLE threads (id,rollout_path,cwd,archived,source,created_at_ms,updated_at_ms)')
-        db.execute("INSERT INTO threads VALUES ('first','/r/first','/work',0,'cli',1700000005000,1700000005000)")
-        entries = [{'agent': 'codex', 'process_start': '1700000010.123456', 'pending_conversation': True},
-                   {'agent': 'codex', 'process_start': '1700000000.123456', 'pending_conversation': True}]
+        db.execute("INSERT INTO threads VALUES ('first','/r/first','/work',0,'cli',1700000015000,1700000015000)")
+        entries = [{'agent': 'codex', 'process_start': '1700000010.123456', 'pending_conversation': True, 'folders': {'/work'}},
+                   {'agent': 'codex', 'process_start': '1700000000.123456', 'pending_conversation': True, 'folders': {'/work'}}]
         agents.match_unresolved_codex(db, entries)
         self.assertEqual(entries[0]['thread'], 'first')
         self.assertNotIn('thread', entries[1])
