@@ -218,7 +218,7 @@
 @container sessions-panel (max-width: 214px) {
   .sidebar-compact .sidebar-search { gap: 2px; padding-inline: 3px; }
   .sidebar-compact .sidebar-search > svg { display: none; }
-  .sidebar-compact .sidebar-search .search-key { padding-inline: 3px; font-size: 10px; }
+  .sidebar-compact .sidebar-search .search-key { padding-inline: 2px; font-size: 9.5px; letter-spacing: -0.02em; }
   .sidebar-compact .side-mode-switch > button { gap: 2px; font-size: 11.5px; }
   .sidebar-compact .side-mode-switch .side-mode-count { padding-inline: 3px; }
   .sidebar-compact .side-mode-icon { display: block; flex: none; }

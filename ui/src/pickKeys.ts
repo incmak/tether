@@ -4,3 +4,8 @@ export const pickRowKey = (row: { text: string; detail?: string | null }) => row
 // The name of the list the user saw. The server builds the same name (picker_heading) and refuses another list.
 export const pickHeading = (list: { reason?: string; question?: string | null; title?: string | null; text?: string | null }) =>
   list.reason === 'menu' ? list.question || '' : list.title || (list.text || '').split('\n')[0].trim()
+// A card of Codex's /model picker (CODEX_*_HEADER in model_picker.py). There the server takes Cancel and Show more only
+// when they name the card the user saw (its menu_verified revision), and no other raw key.
+export const codexModelCard = (list: { reason?: string; question?: string | null }) =>
+  list.reason === 'menu' && !!list.question && (list.question === 'Select Model and Effort'
+    || list.question === 'Advanced Reasoning' || list.question.startsWith('Select Reasoning Level for '))

@@ -102,8 +102,13 @@ class LessonsCheck(unittest.TestCase):
 
     def test_start_refuses_disabled_empty_and_running(self):
         self.settings.return_value = {'main': advisor.OFF}
-        with self.assertRaisesRegex(ValueError, 'Turn on the advisor in Settings › Models & helpers first.'):
+        with self.assertRaisesRegex(ValueError, 'Turn on the advisor in Settings › Agents & roles first.'):
             check.start()
+        self.settings.return_value = {'main': {'agent': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'}}
+        with self.assertRaisesRegex(ValueError, 'safe headless mode; not yet available'):
+            check.start()
+        self.thread.assert_not_called()
+        self.run.assert_not_called()
         self.settings.return_value = {'main': self.main}
         with self.assertRaisesRegex(ValueError, 'There are no lessons to check.'):
             check.start()

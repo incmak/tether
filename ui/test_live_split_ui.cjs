@@ -16,7 +16,8 @@ import { request } from './api'
 import { Live } from './Live'
 
 createRoot(document.getElementById('root')).render(
-  <Live api={request} panes={[]} selected={null} attention={{ asks: [], count: 0, done: [] }}
+  <Live api={request} panes={[]} sessions={[]} visibleSidebarTab={() => true}
+    home={{ needs: [], working: [], done: [] }} selected={null} attention={{ asks: [], count: 0, done: [] }}
     commands={[]} acts onShowPane={() => null} onShowSession={() => ({ error: 'No chats' })} onClose={() => {}} />
 )
 `

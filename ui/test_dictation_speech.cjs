@@ -93,7 +93,7 @@ function setup(env, options = {}) {
   let text = options.text || '', done = 0
   // Each setup loads a fresh module, so the speech cooldown is independent per case.
   const { useDictation } = load('useDictation.ts', {
-    react: h.hooks, './api': { errorText: error => error.message },
+    react: h.hooks, './androidBrowser': load('androidBrowser.ts', {}), './api': { errorText: error => error.message },
     './sound': { prepareChime: () => env.chimes.push('prepare'), playChime: async () => env.chimes.push('play') },
     './speech': { stopSpeaking: () => env.spoken++ },
     './voiceLog': load('voiceLog.ts', {}, env.globals),
@@ -145,7 +145,7 @@ async function main() {
     assert.equal(speech.continuous, true); assert.equal(speech.interimResults, true)
     assert.equal(speech.lang, webkit ? 'en-US' : 'en-GB'); assert.equal(speech.maxAlternatives, 1)
     assert.deepEqual(env.chimes, ['prepare', 'play']); assert.equal(env.spoken, 1)
-    assert(s.render().listening && s.render().active()); assert.equal(s.render().transcribing, false)
+    assert(s.render().listening && s.render().active()); assert.equal(s.render().transcribing, false); assert.equal(s.render().source, 'browser')
     speech.result([' src ', true], ['slash App.tsx', false])
     assert.equal(s.text(), 'Existing draft src/App.tsx')
     speech.result([' src SLASH App.tsx ', true], [' and tests ', false])
@@ -170,21 +170,59 @@ async function main() {
   }
   console.log('Speech: standard/WebKit setup, interim streaming, append, slash tidy, stop/toggle and instant final text without fetch pass')
 
-  const androidUA = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/130.0 Mobile Safari/537.36'
-  const androidEnv = speechEnvironment({ userAgent: androidUA }), android = setup(androidEnv, { text: 'Base' })
+  // Android Chrome (phone and tablet desktop-site mode): mic cannot be shared and browser speech goes deaf,
+  // so Android picks one source per attempt — server voice (MediaRecorder -> /mobile/api/transcribe) — without opening SpeechRecognition.
+  const androidUA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36'
+  for (const [name, nav] of [
+    ['Android phone', { userAgent: androidUA, language: 'en-IN' }],
+    ['Android tablet desktop-site', { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36', platform: 'Linux armv81', language: 'en-IN' }],
+    ['Android client hint', { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/158.0.0.0 Safari/537.36', userAgentData: { platform: 'Android' }, language: 'en-IN' }],
+  ]) {
+    const env = speechEnvironment({ userAgent: nav.userAgent, language: nav.language })
+    if (nav.platform) env.globals.navigator.platform = nav.platform
+    if (nav.userAgentData) env.globals.navigator.userAgentData = nav.userAgentData
+    env.result = 'Check the Tether server logs and push to main.'
+    const s = setup(env, { text: 'Base' })
+    await s.render().toggle(); await flush()
+    assert.equal(env.recognitions.length, 0, `${name}: must not open SpeechRecognition alongside MediaRecorder`)
+    assert.equal(env.records.length, 1, `${name}: must open MediaRecorder`)
+    assert.equal(s.render().listening, true); assert.equal(s.render().source, 'server')
+    const final = s.render().finalText()
+    env.advance(2500); env.records[0].data(); await flush()
+    assert.equal(s.text(), 'Base rough preview')
+    s.render().stop()
+    assert.equal(await final, 'Base Check the Tether server logs and push to main.')
+    assert.equal(s.render().error, ''); assert.equal(s.render().source, null)
+    const liveCalls = env.calls.filter(c => c.path === '/mobile/api/transcribe' && c.options.headers['X-Live'] === '1')
+    const finalCalls = env.calls.filter(c => c.path === '/mobile/api/transcribe' && !c.options.headers['X-Live'])
+    assert.equal(liveCalls.length, 1, `${name}: expected one live preview upload`)
+    assert.equal(liveCalls[0].options.headers['X-Hinglish'], undefined, `${name}: live preview stays on fast path without X-Hinglish`)
+    assert.equal(finalCalls.length, 1, `${name}: expected one final upload`)
+    assert.equal(finalCalls[0].options.headers['X-Hinglish'], '1', `${name}: final phone upload must send X-Hinglish: 1`)
+    assert.equal(env.voiceReports.at(-1).event, 'recorder'); assert.equal(env.voiceReports.at(-1).detail, 'android')
+    assert.equal(env.streams[0].track.stops, 1); assert.equal(env.timers.size, 0)
+    s.h.unmount()
+  }
+  console.log('Speech: Android Chrome picks server voice directly (one source, no SpeechRecognition conflict, UI source hint) pass')
+
+  // Speech-only Android (no MediaRecorder): falls back to per-phrase browser speech (continuous = false, cap at 60).
+  const androidSpeechEnv = speechEnvironment({ userAgent: androidUA, language: 'en-IN' })
+  delete androidSpeechEnv.globals.MediaRecorder
+  const android = setup(androidSpeechEnv, { text: 'Base' })
   await android.render().toggle()
-  const androidSpeech = androidEnv.recognitions[0], androidFinal = android.render().finalText()
-  assert.equal(androidSpeech.continuous, false); assert.equal(androidSpeech.interimResults, true)
+  const androidSpeech = androidSpeechEnv.recognitions[0], androidFinal = android.render().finalText()
+  assert.equal(androidSpeech.continuous, false); assert.equal(androidSpeech.interimResults, true); assert.equal(androidSpeech.lang, 'en-IN')
+  assert.equal(android.render().source, 'browser')
   for (let n = 0; n < 5; n++) {
     androidSpeech.result([`phrase${n}`, true]); androidSpeech.end(); await flush()
     assert(android.render().listening && android.render().active())
-    assert.equal(androidEnv.records.length, 0); assert.equal(androidEnv.calls.length, 0)
+    assert.equal(androidSpeechEnv.records.length, 0); assert.equal(androidSpeechEnv.calls.length, 0)
   }
   assert.equal(androidSpeech.starts, 6)
   android.render().stop()
   assert.equal(await androidFinal, 'Base phrase0 phrase1 phrase2 phrase3 phrase4')
-  assert.equal(androidEnv.focus, 1); assert.equal(androidEnv.timers.size, 0)
-  console.log('Speech: Android disables continuous mode, keeps five phrases in order and never falls back pass')
+  assert.equal(androidSpeechEnv.focus, 1); assert.equal(androidSpeechEnv.timers.size, 0)
+  console.log('Speech: speech-only Android disables continuous mode, keeps five phrases in order and en-IN pass')
 
   const audioEnv = speechEnvironment(), audio = setup(audioEnv)
   await audio.render().toggle()
@@ -224,14 +262,15 @@ async function main() {
   assert.equal(cappedEnv.timers.size, 0); assert.equal(cappedEnv.focus, 1)
   console.log('Speech: unexpected end keeps earlier words, restarts with replacement on throw, and caps restarts at 20 pass')
 
-  const androidCapEnv = speechEnvironment({ userAgent: androidUA }), androidCap = setup(androidCapEnv)
+  const androidCapEnv = speechEnvironment({ userAgent: androidUA }); delete androidCapEnv.globals.MediaRecorder
+  const androidCap = setup(androidCapEnv)
   await androidCap.render().toggle()
   const androidCapFinal = androidCap.render().finalText(), androidCapSpeech = androidCapEnv.recognitions[0]
   for (let n = 0; n <= 60; n++) { androidCapSpeech.result([`word${n}`, true]); androidCapSpeech.end() }
   assert.equal(androidCapSpeech.starts, 61)
   assert.equal(await androidCapFinal, Array.from({ length: 61 }, (_, n) => `word${n}`).join(' '))
   assert.equal(androidCapEnv.records.length, 0); assert.equal(androidCapEnv.timers.size, 0); assert.equal(androidCapEnv.focus, 1)
-  console.log('Speech: Android caps restarts at 60 pass')
+  console.log('Speech: speech-only Android caps restarts at 60 pass')
 
   const handsEnv = speechEnvironment(), hands = setup(handsEnv, { handsFree: true, text: 'Base' })
   await hands.render().toggle()
@@ -700,7 +739,7 @@ async function main() {
     assert.equal(env.calls.length, 0); assert.equal(env.streams[0].track.stops, 1)
     assert.equal(env.voiceReports.at(-1).detail, 'hinglish')
     s.h.unmount()
-    const { hinglish } = load('useDictation.ts', { react: harness().hooks, './api': {}, './sound': {}, './speech': {}, './voiceLog': {} }, {})
+    const { hinglish } = load('useDictation.ts', { react: harness().hooks, './androidBrowser': {}, './api': {}, './sound': {}, './speech': {}, './voiceLog': {} }, {})
     for (const text of ['Bhai yeh bug abhi tak fix nahi hua please dobara check karo', 'mujhe lagta hai Sarvar slow hai thoda vate Karte Hain',
       'Codex ko bolo ki diff review kare aur phir main pe push kar de', 'Mehrbani karke yeh file khol dein aur mujhe batayein ke masla kya hai',
       'Tether mein voice log check karo', 'यह ठीक है', 'یہ ٹھیک ہے']) assert.equal(hinglish(text), true, text)
@@ -720,9 +759,10 @@ async function main() {
       await s.render().toggle(); await flush(); const final = s.render().finalText()
       env.records[0].data(); env.recognitions[0].result([said, true]); env.advance(2000); s.render().stop()
       assert.equal(await final, expected); assert.match(env.voiceReports.at(-1).detail, new RegExp(`^used=${used} `))
+      for (const call of env.calls) assert.equal(call.options.headers['X-Hinglish'], undefined, 'Desktop refine must not send X-Hinglish')
       s.h.unmount()
     }
-    const { hindiWords, dropsHindi, fixHinglish } = load('useDictation.ts', { react: harness().hooks, './api': {}, './sound': {}, './speech': {}, './voiceLog': {} }, {})
+    const { hindiWords, dropsHindi, fixHinglish } = load('useDictation.ts', { react: harness().hooks, './androidBrowser': {}, './api': {}, './sound': {}, './speech': {}, './voiceLog': {} }, {})
     assert.equal(hindiWords('Codex ko review karne do'), 2); assert.equal(hindiWords('push kar do'), 1); assert.equal(hindiWords('Ask Rahul to review the PR'), 0)
     assert.equal(dropsHindi('push kar do', 'Push cardoo.'), true); assert.equal(dropsHindi('push kar do', 'Push kar do.'), false); assert.equal(dropsHindi('ship it', 'Ship it.'), false)
     for (const [heard, fixed] of [['teetar ka belt check karo', 'Tether ka build check karo'], ['yah Bagh fix karna hai jaldi', 'yah bug fix karna hai jaldi'],
@@ -739,9 +779,76 @@ async function main() {
     s.h.unmount()
   }
   {
-    const { refineLimit } = load('useDictation.ts', { react: harness().hooks, './api': {}, './sound': {}, './speech': {}, './voiceLog': {} }, {})
+    const { refineLimit } = load('useDictation.ts', { react: harness().hooks, './androidBrowser': {}, './api': {}, './sound': {}, './speech': {}, './voiceLog': {} }, {})
     assert.equal(refineLimit(0), 3000); assert.equal(refineLimit(10), 4500); assert.equal(refineLimit(120), 8000)
   }
+  // Failure paths: nomatch with audio, error with audio, and no audio at all.
+  {
+    // nomatch after stop (even short < 1 s utterance) with backup audio: rescues via server, never shows only "No speech heard".
+    for (const duration of [600, 3494]) {
+      const env = speechEnvironment({ userAgent: DESKTOP_UA, language: 'en-IN' }), s = setup(env, { text: 'Base' })
+      env.result = 'rescued after nomatch'
+      await s.render().toggle(); await flush(); const final = s.render().finalText(), speech = env.recognitions[0]
+      assert.equal(s.render().source, 'browser')
+      speech.onaudiostart(); env.records[0].data()
+      env.advance(duration)
+      speech.stop = () => { speech.stops++; queueMicrotask(() => { speech.onnomatch?.(); speech.onend?.() }) }
+      s.render().stop()
+      assert.equal(await final, 'Base rescued after nomatch')
+      assert.equal(s.text(), 'Base rescued after nomatch')
+      assert.equal(s.render().error, ''); assert.equal(s.render().source, null)
+      assert.equal(env.calls.filter(c => c.path === '/mobile/api/transcribe').length, 1)
+      assert.equal(env.calls.find(c => c.path === '/mobile/api/transcribe').options.headers['X-Hinglish'], undefined, 'Desktop rescue must not send X-Hinglish')
+      assert.equal(env.streams[0].track.stops, 1); assert.equal(env.timers.size, 0)
+      s.h.unmount()
+    }
+    // nomatch before stop with backup audio: adopts live backup immediately into server recorder without losing words.
+    const liveNomatchEnv = speechEnvironment({ userAgent: DESKTOP_UA, language: 'en-IN' }), liveNomatch = setup(liveNomatchEnv, { text: 'Base' })
+    liveNomatchEnv.result = 'kept across nomatch'
+    await liveNomatch.render().toggle(); await flush(); const liveNomatchFinal = liveNomatch.render().finalText()
+    liveNomatchEnv.recognitions[0].onaudiostart(); liveNomatchEnv.records[0].data()
+    liveNomatchEnv.recognitions[0].onnomatch(); liveNomatchEnv.recognitions[0].end(); await flush()
+    assert.equal(liveNomatchEnv.records.length, 1); assert.equal(liveNomatch.render().listening, true); assert.equal(liveNomatch.render().source, 'server')
+    liveNomatchEnv.advance(2000); liveNomatchEnv.records[0].data(); liveNomatch.render().stop()
+    assert.equal(await liveNomatchFinal, 'Base kept across nomatch')
+    assert.equal(liveNomatchEnv.calls.filter(c => c.path === '/mobile/api/transcribe' && !c.options.headers['X-Live']).length, 1)
+    assert.equal(liveNomatchEnv.calls.find(c => c.path === '/mobile/api/transcribe' && !c.options.headers['X-Live']).options.headers['X-Hinglish'], undefined, 'Desktop recorder fallback must not send X-Hinglish')
+    assert.equal(liveNomatchEnv.streams[0].track.stops, 1)
+    liveNomatch.h.unmount()
+  }
+  {
+    // Speech error after stop (even short < 1 s) with backup audio: rescues via server and puts text in composer.
+    for (const err of ['network', 'audio-capture', 'service-not-allowed']) {
+      const env = speechEnvironment({ userAgent: DESKTOP_UA, language: 'en-IN' }), s = setup(env, { text: 'Base' })
+      env.result = `rescued after ${err}`
+      await s.render().toggle(); await flush(); const final = s.render().finalText(), speech = env.recognitions[0]
+      speech.onaudiostart(); env.records[0].data()
+      env.advance(600)
+      speech.stop = () => { speech.stops++; queueMicrotask(() => { speech.error(err); speech.end() }) }
+      s.render().stop()
+      assert.equal(await final, `Base rescued after ${err}`)
+      assert.equal(s.render().error, ''); assert.equal(s.render().source, null)
+      assert.equal(env.calls.filter(c => c.path === '/mobile/api/transcribe').length, 1)
+      assert.equal(env.calls.find(c => c.path === '/mobile/api/transcribe').options.headers['X-Hinglish'], undefined, 'Desktop rescue must not send X-Hinglish')
+      assert.equal(env.streams[0].track.stops, 1); assert.equal(env.timers.size, 0)
+      s.h.unmount()
+    }
+  }
+  {
+    // No audio at all (backup recorded 0 bytes): nomatch shows "No speech heard" without calling server.
+    const env = speechEnvironment({ userAgent: DESKTOP_UA, language: 'en-IN' }), s = setup(env, { text: 'Base' })
+    await s.render().toggle(); await flush(); const final = s.render().finalText(), speech = env.recognitions[0]
+    speech.onaudiostart()
+    env.advance(3500)
+    speech.stop = () => { speech.stops++; queueMicrotask(() => { speech.onnomatch?.(); speech.onend?.() }) }
+    s.render().stop()
+    assert.equal(await final, 'Base')
+    assert.equal(s.render().error, 'No speech heard. Tap the mic and speak. (speech: start audio stop nomatch end)')
+    assert.equal(s.render().source, null)
+    assert.equal(env.calls.length, 0); assert.equal(env.streams[0].track.stops, 1); assert.equal(env.timers.size, 0)
+    s.h.unmount()
+  }
+  console.log('Speech: failure paths (nomatch with audio, error with audio, no audio at all) pass')
   console.log('Speech: desktop backup converts a deaf tap, closes on words or a quick tap, carries into the fallback, and survives a mic failure pass')
   console.log('Speech: desktop server text replaces browser words, falls back after the limit, on cancel, on empty text, for Hinglish and for other languages pass')
 

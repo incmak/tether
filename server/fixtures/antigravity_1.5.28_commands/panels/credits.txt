@@ -1,0 +1,40 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.28
+     ▀▀▀▀▀▀       user@example.com
+    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (Medium)
+   ▄▀▀    ▀▀▄     /workspace/project
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Antigravity CLI  credits
+Model AI Credits
+
+Remaining AI Credits: AI Credits not enabled (enable in /settings)
+
+Actions
+
+> Get More AI Credits
+  See Activity
+
+Keyboard: ↑/↓ Navigate  enter Select / Toggle  esc Close
+
+                                                                                           auto · Gemini 4 Neon · medium
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

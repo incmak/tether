@@ -10,9 +10,30 @@ const allowedContexts = new WeakSet()
 const crashes = []
 let crashExitListener = false
 
+function cpuThrottleRate(env = process.env) {
+  const rate = Number(env.UI_TEST_CPU_THROTTLE)
+  return Number.isFinite(rate) && rate > 1 ? rate : 0
+}
+
+async function applyCpuThrottle(page, rate) {
+  if (!rate) return
+  try { await pageCdp(page).send('Emulation.setCPUThrottlingRate', { rate }) } catch { /* Page closed or unsupported target. */ }
+}
+
 function guardCrashScreen(context) {
   if (guardedContexts.has(context)) return
   guardedContexts.add(context)
+  const rate = cpuThrottleRate()
+  if (rate) {
+    const newPage = context.newPage.bind(context)
+    context.newPage = async (...args) => {
+      const page = await newPage(...args)
+      await applyCpuThrottle(page, rate)
+      return page
+    }
+    context.on('page', page => { void applyCpuThrottle(page, rate) })
+    for (const page of context.pages()) void applyCpuThrottle(page, rate)
+  }
   context.on('console', message => {
     if (allowedContexts.has(context) || message.type() !== 'error') return
     const text = message.text()
@@ -131,11 +152,12 @@ async function serveLocal(route) {
   try {
     response = await route.fetch({ headers: { ...route.request().headers(), connection: 'close' } })
   } catch (error) {
-    // Closing the browser context can cancel an in-flight asset fetch after the page closes.
-    if (/^route\.fetch: Request context disposed\.(?:\n|$)/.test(error?.message)) return route.abort()
     // Teardown closes the page, then the test's server resets open sockets. A fetch still in flight (often a
     // prefetch) then fails after the test is over: that is teardown, not a failure. An open page still fails.
-    if (pageClosed(route)) return route.abort().catch(() => {})
+    // context.close() disposes the request context before it closes the pages, so a fetch cancelled in that gap
+    // fails with one of these messages while page.isClosed() is still false (B705).
+    const fetchClosed = /^route\.fetch: (?:Request context disposed\.|Target page, context or browser has been closed)(?:\n|$)/.test(error?.message)
+    if (fetchClosed || pageClosed(route)) return route.abort().catch(() => {})
     throw error
   }
   if (response.url() !== route.request().url()) throw new Error(`serveLocal: ${route.request().url()} redirects to ${response.url()}; serve the final URL directly`)
@@ -146,6 +168,32 @@ async function serveLocal(route) {
 function shotsDir(name, ...sub) {
   if (process.env.SHOTS) return path.resolve(process.env.SHOTS)
   return path.join(os.tmpdir(), 'tether-ui-shots', name, ...sub)
+}
+
+// Playwright 1.56 opens a browser-wide CDP session before it attaches to a page.
+// Tether permits commands on the already attached page and denies browser-wide sessions.
+function pageCdp(page) {
+  return page._connection.toImpl(page).delegate._mainFrameSession._client
+}
+
+// Click a control whose click handler closes its own page, such as the pop-out's window.close().
+// Chromium can close the page before it acknowledges the mouse event: then the click rejects although it ran (B725).
+// Accept only that rejection, after the click action ran. The caller still waits for the page's close event and checks the effect.
+async function clickClosingPage(locator, options) {
+  try {
+    await locator.click(options)
+  } catch (error) {
+    const message = String(error?.message)
+    if (!message.startsWith('locator.click: Target page, context or browser has been closed') ||
+        !message.includes('performing click action')) throw error
+  }
+}
+
+// Closing an overlay (Escape, Close, a tap outside) steps back off its history entry (ui/src/backNav.ts). The step is
+// async, and a same-document step that lands while page.goto waits for its response aborts that navigation with
+// net::ERR_ABORTED (B730). Before a goto or reload, wait until the current entry is not an overlay's entry.
+async function overlaysClosed(page) {
+  await page.waitForFunction(() => !(history.state?.layer > 0))
 }
 
 // Mirror the stored copy returned by the prefs API. Create one store for each page or case.
@@ -159,11 +207,53 @@ function prefsStore({ prefs = {}, version = 1, zone = 'UTC' } = {}) {
   return { get, post }
 }
 
+// Read the database until the expected commit is visible in a consistent snapshot.
+const prefsSettled = (page, expected = {}) => page.evaluate(async expected => {
+  const read = () => new Promise((resolve, reject) => {
+    const open = indexedDB.open('tether-prefs')
+    open.onupgradeneeded = () => open.transaction.abort()
+    open.onerror = () => open.error?.name === 'AbortError' ? resolve(null) : reject(open.error)
+    open.onsuccess = () => {
+      const db = open.result
+      const names = ['prefs', 'pending', 'meta']
+      const tx = db.transaction(names)
+      const result = names.map(name => {
+        const store = tx.objectStore(name)
+        return [name, store.getAllKeys(), store.getAll()]
+      })
+      tx.oncomplete = () => {
+        db.close()
+        resolve(Object.fromEntries(result.map(([name, keys, rows]) =>
+          [name, Object.fromEntries(keys.result.map((key, i) => [key, name === 'prefs' ? rows.result[i].value : rows.result[i]]))])))
+      }
+      tx.onabort = () => { db.close(); reject(tx.error) }
+    }
+  })
+  let last
+  for (let i = 0; i < 500; i++) {
+    last = await read()
+    const records = Object.keys(localStorage).filter(key => key.startsWith('tmux-chat.prefs.queue.'))
+    if (last?.meta.migrated && Object.entries(expected.prefs ?? {}).every(([key, value]) =>
+      JSON.stringify(last.prefs[key]) === JSON.stringify(value)) &&
+      Object.entries(expected.pending ?? {}).every(([key, state]) => (last.pending[key]?.state ?? null) === state) &&
+      Object.entries(expected.seenAtLeast ?? {}).every(([pane, minimum]) => (last.prefs.seen?.[pane] ?? 0) >= minimum) &&
+      (!expected.emptyRecords || !records.length) &&
+      (Object.keys(expected).length || records.every(key => JSON.parse(localStorage.getItem(key))?.closed))) return last
+  }
+  throw Error(`Preferences did not settle after 500 IndexedDB reads. Expected ${JSON.stringify(expected)}. Last keys: ${Object.keys(last?.prefs ?? {})}.`)
+}, expected)
+
 // Empty server responses for tests that load these surfaces or run their background polls.
 const emptyApiFixtures = {
   'autonomy/review': { due: false, reason: null, total: 0, new: 0, disputed: 0, last_review: 0, snoozed_until: 0, groups: [], skipped: [], check: { state: 'idle' } },
+  'friday-notes': { topics: [] },
+  'friday-think': { open: null, chats: [] },
+  optimizations: { master: true, groups: [], measured_connectors: null, launches_7d: { claude: 0, codex: 0 }, scanned_at: null, scan_error: null },
   reminders: { reminders: [], deleted: [], now: 0, now_local: { zone: 'UTC', offset: 0 } },
+  'saved-layouts': { layouts: [] },
   undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
+  'urgent-calls': { available: false, ready: false, settings: { mode: 'off', day_start: '09:00', day_end: '21:00' }, pin: { set: false } },
+  watches: { watches: [] },
 }
 
-module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, warmViteFixture, serveLocal, shotsDir, prefsStore, emptyApiFixtures }
+module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, warmViteFixture, serveLocal, shotsDir, prefsStore, prefsSettled, emptyApiFixtures, pageCdp, clickClosingPage, overlaysClosed }

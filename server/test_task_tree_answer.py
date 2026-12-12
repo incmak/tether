@@ -42,14 +42,16 @@ def seen(frame, entry):
 
 
 class FakeTerminal:
-    def __init__(self, screen):
+    def __init__(self, screen, width=None):
         self.screen = screen
         self.writes = []
         self.buffer = ''
+        self.width = width  # the pane width tmux reports with a measured capture (None: no answer)
 
     def __call__(self, argv, **kwargs):
         if argv[1] == 'capture-pane':
-            return subprocess.CompletedProcess(argv, 0, self.screen)
+            size = f'tether-width={self.width}\n' if 'display-message' in argv and self.width else ''
+            return subprocess.CompletedProcess(argv, 0, self.screen + size)
         self.writes.append(argv)
         if argv[1] == 'load-buffer':
             self.buffer = kwargs['input'].decode()
@@ -509,8 +511,9 @@ class HelperAnswerTests(unittest.TestCase):
                 self.transcript_records(*records)
                 run = FakeTerminal(frame)
                 for key in ('Space', 'Enter'):
-                    self.assertEqual(self.multi_pick(run, row=1, then=key, **body),
-                                     (409, {'error': terminal_input.menu_refusal(self.entry)}))
+                    refusal = (terminal_input.menu_refusal(self.entry) if body else
+                               str(terminal_input.ScreenPromptChanged(self.entry)))
+                    self.assertEqual(self.multi_pick(run, row=1, then=key, **body), (409, {'error': refusal}))
                 self.assertEqual(run.writes, [])
 
     def test_multi_pick_rechecks_the_transcript_after_cursor_moves(self):
@@ -611,7 +614,7 @@ class HelperAnswerTests(unittest.TestCase):
 
     def test_menu_route_refuses_when_the_question_is_answered_before_enter(self):
         revision = menu_row(SCREEN, self.entry)['attention']['menu_verified']
-        def verify(*_):
+        def verify(*_, **__):
             if checks:
                 with self.transcript.open('a') as stream:
                     stream.write(json.dumps(self.tool_result('tool-1')) + '\n')
@@ -640,6 +643,24 @@ class HelperAnswerTests(unittest.TestCase):
                 current = menu_row(frame, self.entry)['attention']['menu_verified']
                 self.assertEqual(self.request_menu(run, revision=current), 200)
                 self.assertEqual([command[-1] for command in run.writes], ['Enter'])
+
+    def test_numbered_option_named_chat_is_a_choice_and_the_built_in_chat_row_is_not(self):
+        # B776 review: the server marks the built-in row with kind "chat"; a numbered option may carry the same label.
+        with tempfile.TemporaryDirectory() as folder:
+            transcript = Path(folder) / 'child.jsonl'
+            transcript.write_text('{}\n')
+            entry = {'id': '%77', 'thread': 'child', 'agent': 'claude', 'writable': True, 'transcript': str(transcript)}
+            menu = {'reason': 'menu', 'menu_verified': 'a' * 64, 'question': 'Pick one.', 'options': [
+                {'id': 1, 'text': 'Chat about this', 'kind': 'option'}, {'id': 2, 'text': 'Other', 'kind': 'option'},
+                {'id': 3, 'text': 'Chat about this', 'kind': 'chat'}]}
+            status = lambda _entry: {'state': 'Input needed', 'attention': menu}
+            digest = answers._menu_digest(entry, menu, menu['menu_verified'])
+            with patch.object(answers.terminal_input, 'menu_choose') as choose:
+                answers.answer({'digest': digest, 'choice': 1}, entry, Mock(), status, Mock(), reply_turn=Mock())
+                self.assertEqual((choose.call_args.args[1], choose.call_args.kwargs['label']), (1, 'Chat about this'))
+                with self.assertRaisesRegex(ValueError, 'Choose one of the displayed options'):
+                    answers.answer({'digest': digest, 'choice': 3}, entry, Mock(), status, Mock(), reply_turn=Mock())
+                self.assertEqual(choose.call_count, 1)
 
     def test_status_publishes_choices_only_for_verified_menu(self):
         for records, frame in (
@@ -697,11 +718,13 @@ class HelperAnswerTests(unittest.TestCase):
                 self.assertEqual(run.writes, [])
 
     def test_clipped_codex_model_picker_does_not_send_enter(self):
+        # B1329: the card reads the visible window (rows 1-8). A row hidden below it is not a choice.
         path = Path(__file__).parent / 'fixtures' / 'codex_0.169.0_model_menu.ansi'
         screen = terminal_input.prompt_actions.plain(path.read_text())
         run = FakeTerminal(screen)
-        with patch.object(terminal_input, 'verify'), self.assertRaises(terminal_input.MenuChanged):
-            terminal_input.menu_choose(dict(self.entry, agent='codex'), 1, run=run)
+        run.width = max(terminal_input.choice_state.terminal_columns(line) for line in screen.splitlines())
+        with patch.object(terminal_input, 'verify'), self.assertRaisesRegex(RuntimeError, 'option is gone'):
+            terminal_input.menu_choose(dict(self.entry, agent='codex'), 9, run=run)
         self.assertEqual(run.writes, [])
 
     def test_codex_170_reasoning_menus_are_verified(self):
@@ -721,7 +744,14 @@ class HelperAnswerTests(unittest.TestCase):
                 self.assertEqual(menu['question'], question)
                 self.assertEqual([option['text'] for option in menu['options']], labels)
                 self.assertEqual([option['id'] for option in menu['options'] if option['selected']], [selected])
-                run = FakeTerminal(screen)
+                run = FakeTerminal(screen, width=int(name.split('-')[1]))
+                if question == 'Advanced Reasoning':
+                    # The Advanced Reasoning card names no model: Tether refuses Enter there (B1345).
+                    with self.assertRaisesRegex(terminal_input.MenuChanged, 'B1345'):
+                        terminal_input.menu_choose(entry, selected, label=labels[selected - 1], run=run,
+                                                   revision=menu['menu_verified'])
+                    self.assertEqual(run.writes, [])
+                    continue
                 terminal_input.menu_choose(entry, selected, label=labels[selected - 1], run=run,
                                            revision=menu['menu_verified'])
                 self.assertEqual([command[-1] for command in run.writes], ['Enter'])
@@ -731,7 +761,7 @@ class HelperAnswerTests(unittest.TestCase):
         entry = dict(self.entry, agent='codex', agent_version='0.170.0')
         screen = terminal_input.prompt_actions.plain(path.read_text())
         revision = menu_row(screen, entry)['attention']['menu_verified']
-        run = FakeTerminal(screen)
+        run = FakeTerminal(screen, width=120)
 
         def redraw(argv, **kwargs):
             result = run(argv, **kwargs)
@@ -751,7 +781,9 @@ class HelperAnswerTests(unittest.TestCase):
         more = terminal_input.prompt_actions.plain((fixtures / 'more-120.ansi').read_text())
         entry = dict(self.entry, agent='codex', agent_version='0.170.0')
         for name, screen in (
-            ('clipped models', (fixtures / 'model-wide.ansi').read_text()),
+            # B1329: a window verifies only when ↑ shows exactly when row 1 is hidden.
+            ('clipped models with a false up mark', (fixtures / 'model-wide.ansi').read_text().replace(
+                '› 1. GPT-6.2-Sol', '↑\n› 1. GPT-6.2-Sol')),
             ('extra text after ellipsis', effort.replace('More reasoning…', 'More reasoning… extra')),
             ('partial effort footer', effort.replace('enter select · esc back', 'enter select · esc')),
             ('wrong first effort', effort.replace('Low (default)', 'Minimal (default)')),
@@ -820,7 +852,8 @@ class HelperAnswerTests(unittest.TestCase):
                 row = menu_row(screen, entry)
                 digest = answers.prompt_digest(entry, row, reply_turn=self.reply_turn)
                 self.assertIsNotNone(digest)
-                run = FakeTerminal(screen)
+                run = FakeTerminal(screen, width=max(terminal_input.choice_state.terminal_columns(line)
+                                                     for line in terminal_input.prompt_actions.plain(screen).splitlines()))
                 terminal_input.menu_choose(entry, choice, label=label, run=run, sleep=lambda _: None)
                 self.assertEqual([command[-1] for command in run.writes], ['Enter'])
 

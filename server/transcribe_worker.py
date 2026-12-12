@@ -41,6 +41,12 @@ PORT = int(os.environ.get('MOBILE_TMUX_TRANSCRIBE_PORT', '7684'))
 LANGUAGE = os.environ.get('MOBILE_TMUX_WHISPER_LANGUAGE', 'en') or None
 # Words that Whisper often mishears in coding talk.
 PROMPT = os.environ.get('TETHER_WHISPER_PROMPT') or os.environ.get('MOBILE_TMUX_WHISPER_PROMPT', 'tmux, Tailscale, Claude, Codex, Tether, Friday, approve, deny, preview, split the pane, git push, version, release, npm, repo, PWA, API, JSON.')
+HINGLISH_WORDS = os.environ.get(
+    'TETHER_HINGLISH_PROMPT',
+    'Hinglish in Roman script: arre yaar, theek hai, achha, kya, nahi, chalo, bas, matlab, jaldi,'
+    ' kar do, bhai, abhi, thoda, dekh lo, ruko, hua, haan, phir, bahut, mujhe, lagta, wapas, sirf, toh.',
+)
+HINGLISH_MODEL_NAME = os.environ.get('TETHER_HINGLISH_MODEL') or os.environ.get('MOBILE_TMUX_WHISPER_MODEL', 'small')
 THREADS = int(os.environ.get('MOBILE_TMUX_WHISPER_THREADS', '8'))
 BEAM = int(os.environ.get('MOBILE_TMUX_WHISPER_BEAM', '1'))
 
@@ -62,13 +68,25 @@ def load_parakeet():
         return None
 
 
+def load_hinglish_model():
+    """Load the Romanized-Hinglish Whisper model once alongside Parakeet, or None if disabled/unavailable."""
+    if HINGLISH_MODEL_NAME.lower() in ('', 'off', 'none', '0', 'false'):
+        return None
+    try:
+        return WhisperModel(HINGLISH_MODEL_NAME, device='cpu', compute_type='int8', cpu_threads=THREADS)
+    except Exception as exc:
+        print('Hinglish Whisper not loaded (%s: %s); falling back to Parakeet' % (type(exc).__name__, exc), file=sys.stderr, flush=True)
+        return None
+
+
 PARAKEET = load_parakeet()
 PARAKEET_LOCK = threading.Lock()  # one conversion at a time: two would share the same cores
 if PARAKEET is None:
     MODEL = WhisperModel(os.environ.get('MOBILE_TMUX_WHISPER_MODEL', 'small'), device='cpu', compute_type='int8', cpu_threads=THREADS)
     LIVE_MODEL = WhisperModel(os.environ.get('MOBILE_TMUX_WHISPER_LIVE_MODEL', 'base.en'), device='cpu', compute_type='int8', cpu_threads=THREADS)
 else:
-    MODEL = LIVE_MODEL = None
+    MODEL = load_hinglish_model()
+    LIVE_MODEL = None
 
 
 def hints(prompt):
@@ -140,19 +158,101 @@ def join(*parts):
     return ' '.join(part.strip() for part in parts if part.strip())
 
 
-def accurate(samples, before='', words=False, until=None, stop=None, phrase=False):
+def hinglish_prompt(before=''):
+    """Project hints plus Romanized Hindi prompt for the phone Hinglish path."""
+    return join(PROMPT, HINGLISH_WORDS, before[-200:])
+
+
+DEVANAGARI = re.compile(r'[\u0900-\u097F\uA8E0-\uA8FF]')
+DEV_VOWELS = {
+    'अ': 'a', 'आ': 'aa', 'इ': 'i', 'ई': 'ee', 'उ': 'u', 'ऊ': 'oo', 'ऋ': 'ri',
+    'ए': 'e', 'ऐ': 'ai', 'ओ': 'o', 'औ': 'au', 'ऑ': 'o', 'ऍ': 'e', 'ॐ': 'om',
+}
+DEV_CONSONANTS = {
+    'क': 'k', 'ख': 'kh', 'ग': 'g', 'घ': 'gh', 'ङ': 'ng',
+    'च': 'ch', 'छ': 'chh', 'ज': 'j', 'झ': 'jh', 'ञ': 'ny',
+    'ट': 't', 'ठ': 'th', 'ड': 'd', 'ढ': 'dh', 'ण': 'n',
+    'त': 't', 'थ': 'th', 'द': 'd', 'ध': 'dh', 'न': 'n', 'ऩ': 'n',
+    'प': 'p', 'फ': 'ph', 'ब': 'b', 'भ': 'bh', 'म': 'm',
+    'य': 'y', 'र': 'r', 'ऱ': 'r', 'ल': 'l', 'ळ': 'l', 'व': 'v',
+    'श': 'sh', 'ष': 'sh', 'स': 's', 'ह': 'h',
+    'क़': 'q', 'ख़': 'kh', 'ग़': 'gh', 'ज़': 'z', 'ड़': 'r', 'ढ़': 'rh', 'फ़': 'f', 'य़': 'y',
+}
+DEV_NUKTA = {'क': 'q', 'ख': 'kh', 'ग': 'gh', 'ज': 'z', 'ड': 'r', 'ढ': 'rh', 'फ': 'f', 'य': 'y'}
+DEV_MATRAS = {
+    'ा': 'a', 'ि': 'i', 'ी': 'ee', 'ु': 'u', 'ू': 'oo', 'ृ': 'ri',
+    'े': 'e', 'ै': 'ai', 'ो': 'o', 'ौ': 'au', 'ॉ': 'o', 'ॅ': 'e',
+}
+DEV_MARKS = {'ं': 'n', 'ँ': 'n', 'ः': 'h', '।': '.', '॥': '.'}
+DEV_DIGITS = str.maketrans('०१२३४५६७८९', '0123456789')
+
+
+def no_devanagari(text):
+    """Transliterate any Devanagari characters to Roman Hinglish and strip any remaining Devanagari code points."""
+    if not DEVANAGARI.search(text):
+        return text
+    text = text.translate(DEV_DIGITS)
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in DEV_CONSONANTS:
+            if i + 1 < n and text[i + 1] == '़' and ch in DEV_NUKTA:
+                base = DEV_NUKTA[ch]
+                i += 2
+            else:
+                base = DEV_CONSONANTS[ch]
+                i += 1
+            if i < n and text[i] == '्':  # halant suppresses inherent vowel
+                out.append(base)
+                i += 1
+            elif i < n and text[i] in DEV_MATRAS:
+                out.append(base + DEV_MATRAS[text[i]])
+                i += 1
+            else:
+                # Word-final schwa deletion: keep inherent 'a' only when another Devanagari letter follows.
+                nxt = text[i] if i < n else ''
+                keep_a = nxt in DEV_CONSONANTS or nxt in DEV_VOWELS or nxt in ('ं', 'ँ', 'ः')
+                out.append(base + ('a' if keep_a else ''))
+        elif ch in DEV_VOWELS:
+            out.append(DEV_VOWELS[ch])
+            i += 1
+        elif ch in DEV_MATRAS:
+            out.append(DEV_MATRAS[ch])
+            i += 1
+        elif ch in DEV_MARKS:
+            out.append(DEV_MARKS[ch])
+            i += 1
+        elif ch in ('्', '़'):
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    cleaned = DEVANAGARI.sub('', ''.join(out))
+    return re.sub(r' {2,}', ' ', cleaned).strip()
+
+
+def accurate(samples, before='', words=False, until=None, stop=None, phrase=False, language=..., prompt=None, vad_filter=None, without_timestamps=False):
     """The accurate model's segments and where it stopped: (segments, None) when it converted everything, else
     (segments, seconds converted). before: the text so far, so the model keeps the same style across parts.
     until: a time.monotonic() deadline, also for the wait on FINAL_LOCK. stop: returns True when a final pass waits.
     The checks run between segments; the token cap bounds the time of one 30 s window.
     phrase=True uses PHRASE_LOCK and skips VAD: the browser already cut the phrase."""
-    prompt = join(PROMPT, before[-200:])
+    initial_prompt = join(PROMPT, before[-200:]) if prompt is None else prompt
+    lang = LANGUAGE if language is ... else language
+    use_vad = (not phrase) if vad_filter is None else vad_filter
     lock = PHRASE_LOCK if phrase else FINAL_LOCK
     if not lock.acquire(timeout=max(0.0, until - time.monotonic()) if until else -1):
         return [], 0.0
     try:
-        segments, _ = MODEL.transcribe(samples, language=LANGUAGE, initial_prompt=prompt, vad_filter=not phrase, beam_size=BEAM, word_timestamps=words,
-                                       temperature=0.0, condition_on_previous_text=False, max_new_tokens=MAX_TOKENS)
+        kwargs = {
+            'language': lang, 'initial_prompt': initial_prompt, 'vad_filter': use_vad, 'beam_size': BEAM,
+            'word_timestamps': words, 'temperature': 0.0, 'condition_on_previous_text': False, 'max_new_tokens': MAX_TOKENS,
+        }
+        if without_timestamps:
+            kwargs['without_timestamps'] = True
+        segments, _ = MODEL.transcribe(samples, **kwargs)
         found = []
         for segment in segments:
             found.append(segment)
@@ -161,6 +261,40 @@ def accurate(samples, before='', words=False, until=None, stop=None, phrase=Fals
         return found, None
     finally:
         lock.release()
+
+
+def hinglish_final(samples):
+    """Phone server-voice Hinglish pass: Whisper small with language='en', Romanized Hinglish prompt,
+    without_timestamps=True (~2.4 s for 10 s audio), bounded by FINAL_BUDGET, and guaranteed Roman output."""
+    prompt = hinglish_prompt()
+    with WAITING_LOCK:
+        WAITING[0] += 1
+    try:
+        segments, cut = accurate(samples, until=time.monotonic() + FINAL_BUDGET, language='en', prompt=prompt, without_timestamps=True)
+    finally:
+        with WAITING_LOCK:
+            WAITING[0] -= 1
+    text = join(*(segment.text for segment in segments))
+    if not text and cut is None:
+        peak, rms = level(samples)
+        if peak >= QUIET_PEAK:
+            with WAITING_LOCK:
+                WAITING[0] += 1
+            try:
+                segments, cut = accurate(samples, until=time.monotonic() + FINAL_BUDGET, language='en', prompt=prompt, vad_filter=False, without_timestamps=True)
+            finally:
+                with WAITING_LOCK:
+                    WAITING[0] -= 1
+            text = join(*(segment.text for segment in segments))
+        print('no VAD speech (hinglish): peak=%.3f rms=%.4f retry words=%d' % (peak, rms, len(text.split())), file=sys.stderr, flush=True)
+    if cut is not None:
+        rest = samples[int(cut * RATE):]
+        print('hinglish final over budget: accurate upto=%.1fs of %.1fs, fallback does the rest' % (cut, len(samples) / RATE), file=sys.stderr, flush=True)
+        if PARAKEET:
+            text = join(text, plain_text(rest))
+        elif LIVE_MODEL:
+            text = join(text, quick(rest))
+    return spell(no_devanagari(text))
 
 
 def quick(samples):
@@ -298,11 +432,19 @@ def parakeet(samples, key=None, live=False, phrase=False):
         item.lock.release()
 
 
-def transcribe(audio, live=False, key=None, phrase=False):
+def transcribe(audio, live=False, key=None, phrase=False, hinglish=False):
     """live=True: quick rough text while the user speaks (fast model, greedy). Otherwise the accurate final text.
     Live passes use one temperature and a token cap: without them, mic noise can send the model into retry loops (34 s seen).
     key: the recording's X-Recording id. With it, the accurate text of finished sentences is reused (see the docstring at the top).
-    phrase=True converts the whole clip, at most 30 seconds, without recording reuse or the composer queue."""
+    phrase=True converts the whole clip, at most 30 seconds, without recording reuse or the composer queue.
+    hinglish=True routes the phone's final server recording to Whisper with the Romanized Hinglish prompt."""
+    if hinglish and not live and not phrase and MODEL is not None:
+        samples = decode_audio(io.BytesIO(audio), sampling_rate=RATE)
+        length = len(samples) / RATE
+        if key:
+            with RECORDINGS_LOCK:
+                RECORDINGS.pop(key, None)
+        return hinglish_final(samples), length
     if PARAKEET:
         samples = decode_audio(io.BytesIO(audio), sampling_rate=RATE)
         length = len(samples) / RATE
@@ -373,10 +515,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         started = time.monotonic()
         phrase = self.headers.get('X-Live-Phrase') == '1'
+        hinglish = self.headers.get('X-Hinglish') == '1'
         key = self.headers.get('X-Recording', '')
         key = key if RECORDING_ID.fullmatch(key) else None
         try:
-            text, duration = transcribe(self.rfile.read(size), live=self.path.endswith('?live=1'), key=key, phrase=phrase)
+            text, duration = transcribe(self.rfile.read(size), live=self.path.endswith('?live=1'), key=key, phrase=phrase, hinglish=hinglish)
+            text = no_devanagari(text)
         except PhraseTooLong as exc:
             self.respond(413, {'error': str(exc)})
             return
@@ -384,7 +528,8 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(400, {'error': 'Could not read that recording (%s).' % type(exc).__name__})
             return
         took = round(time.monotonic() - started, 2)
-        print('%s audio=%.1fs took=%.2fs words=%d' % ('live' if self.path.endswith('?live=1') else 'final', duration, took, len(text.split())), file=sys.stderr, flush=True)
+        mode = 'live' if self.path.endswith('?live=1') else 'final hinglish' if hinglish else 'final'
+        print('%s audio=%.1fs took=%.2fs words=%d' % (mode, duration, took, len(text.split())), file=sys.stderr, flush=True)
         try:
             self.respond(200, {'text': text, 'audio_seconds': round(duration, 1), 'seconds': took})
         except BrokenPipeError:  # the phone or server.py gave up waiting

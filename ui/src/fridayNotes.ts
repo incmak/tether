@@ -59,7 +59,7 @@ export interface HeldTopic {
   id: string
   title: string
   chat: string
-  notes: { text: string; at: number }[]
+  notes: { id: string; text: string; at: number }[]
   state: 'open' | 'sent'
   draft: {
     state: 'drafting' | 'ready' | 'failed' | 'closed'
@@ -183,22 +183,46 @@ export function createDraftWatch(api: Api, announce: (text: string, show?: { id:
 
 /** Open topics only; the chip refreshes after Friday's note tools and when the page shows again. */
 export function useHeldNotes(api: Api) {
-  const [topics, setTopics] = useState<HeldTopic[]>([])
+  const [list, setList] = useState<{ topics: HeldTopic[]; read: number }>({ topics: [], read: 0 })
+  const reads = useRef(0)
+  // `read` identifies the read that produced the list. `sent()` marks the last read sent before a drop refresh.
+  const sent = useCallback(() => reads.current, [])
   const live = useRef(true)
+  const pending = useRef<{ result: Promise<boolean>; resolve: (ok: boolean) => void; latest: number } | null>(null)
   // The chip keeps the last list when a read fails; the sheet shows errors from its own actions.
-  const refresh = useCallback(() => api<{ topics: HeldTopic[] }>(PATH)
-    .then(({ topics: all }) => { if (live.current) setTopics(all.filter(topic => topic.state === 'open' && topic.notes.length)) })
-    .catch(() => undefined), [api])
+  const refresh = useCallback(() => {
+    if (!live.current) return Promise.resolve(false)
+    // All overlapping callers get the latest read's result, even if the older fetch is still pending.
+    if (!pending.current) {
+      let resolve!: (ok: boolean) => void
+      const result = new Promise<boolean>(done => { resolve = done })
+      pending.current = { result, resolve, latest: 0 }
+    }
+    const waiting = pending.current
+    const request = ++waiting.latest
+    const read = ++reads.current
+    const finish = (all: HeldTopic[] | null) => {
+      if (pending.current !== waiting || request !== waiting.latest) return
+      if (all !== null) setList({ topics: all.filter(topic => topic.state === 'open' && topic.notes.length), read })
+      pending.current = null
+      waiting.resolve(all !== null)
+    }
+    void api<{ topics: HeldTopic[] }>(PATH).then(({ topics: all }) => finish(all)).catch(() => finish(null))
+    return waiting.result
+  }, [api])
   useEffect(() => {
     live.current = true
-    api<{ topics: HeldTopic[] }>(PATH)
-      .then(({ topics: all }) => { if (live.current) setTopics(all.filter(topic => topic.state === 'open' && topic.notes.length)) })
-      .catch(() => undefined)
+    void refresh()
     const show = () => { if (document.visibilityState === 'visible') void refresh() }
     document.addEventListener('visibilitychange', show)
-    return () => { live.current = false; document.removeEventListener('visibilitychange', show) }
-  }, [api, refresh])
-  return { topics, refresh }
+    return () => {
+      live.current = false
+      pending.current?.resolve(false)
+      pending.current = null
+      document.removeEventListener('visibilitychange', show)
+    }
+  }, [refresh])
+  return { topics: list.topics, read: list.read, refresh, sent }
 }
 
 export function chipLabel(topics: HeldTopic[]) {

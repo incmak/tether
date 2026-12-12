@@ -13,7 +13,8 @@ import { Live } from './Live'
 const root = createRoot(document.getElementById('root'))
 window.updatePane = pane => {
   root.render(<><output data-thread={pane.thread} data-approval={pane.approval.id} />
-    <Live api={request} panes={[pane]} selected={pane} attention={{ asks: [], count: 0, done: [] }}
+    <Live api={request} panes={[pane]} sessions={[]} visibleSidebarTab={() => true}
+      home={{ needs: [], working: [], done: [] }} selected={pane} attention={{ asks: [], count: 0, done: [] }}
       commands={[]} acts onShowPane={() => null} onShowSession={() => ({ pane: pane.id })} onClose={() => {}} />
   </>)
 }
@@ -46,7 +47,7 @@ const origin = 'http://fixture.invalid'
 const pane = {
   id: '%41', pane_name: 'Docs', tmux_session: '$1', label: 'example:0.1', agent: 'codex',
   dir: '/srv/example', state: 'Approval', thread: 'original-thread', writable: true,
-  approval: { id: 'proof', text: 'Publish the proof?', actionable: true, options: [
+  approval: { id: 'proof', text_id: 'proof-text', text: 'Publish the proof?', actionable: true, options: [
     { id: '1', text: 'Yes' }, { id: '2', text: 'No' },
   ] },
 }
@@ -107,11 +108,11 @@ async function exercise(browser, code, width) {
     const initial = await stateWith(pane.approval.text, 'proof:1')
     assert.deepEqual(initial.approvals, [{ chat: 'Docs', pane: pane.id, ticket: 'proof:1' }])
 
-    const revised = { ...pane, approval: { ...pane.approval, id: 'revised', text: 'Publish the revised proof?' } }
+    const revised = { ...pane, approval: { ...pane.approval, id: 'revised' } }
     await update(revised)
     const next = await stateWith(revised.approval.text, 'revised:2')
     assert.deepEqual(next.approvals, [{ chat: 'Docs', pane: pane.id, ticket: 'revised:2' }])
-    assert.deepEqual(await answer('proof:1'), changed)
+    assert.deepEqual(await answer('proof:1'), changed, 'A new instance of the same text needs a new ticket')
     assert.deepEqual(writes, [])
     assert.deepEqual(await answer('revised:2'), { ok: true, chat: 'Docs', decision: 'approve' })
     assert.deepEqual(writes, [{ session: pane.id, thread: pane.thread, approval: 'revised', choice: '1' }])
@@ -125,7 +126,7 @@ async function exercise(browser, code, width) {
     await declare('peer-1')
     assert.deepEqual(await answer('revised:3', 'deny'), unbound)
     assert.equal(writes.length, 1)
-    const reconnected = { ...revised, thread: 'new-thread', approval: { ...pane.approval, text: 'Publish another proof?' } }
+    const reconnected = { ...revised, thread: 'new-thread', approval: { ...pane.approval, text_id: 'another-proof-text', text: 'Publish another proof?' } }
     await update(reconnected)
     assert.equal(Object.hasOwn(await stateWith(reconnected.approval.text), 'approvals'), false)
     await declare('peer-2')

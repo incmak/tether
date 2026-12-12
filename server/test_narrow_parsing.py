@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import agents
 import footer
@@ -28,11 +28,23 @@ class Screen:
         self.commands.append(argv)
         if argv[1] == 'capture-pane':
             output = self.styled if '-e' in argv else terminal.ANSI_SGR.sub('', self.styled)
+            if 'tether-width=#{pane_width}' in argv:  # tmux answers the width in the same command
+                output += ('' if output.endswith('\n') else '\n') + f'tether-width={self.width}\n'
         elif argv[1] == 'display-message':
             output = f'{self.width}\t{self.height}\t80\t40\ttest\tpane\tmanual\n'
+        elif argv[1] in ('show-options', 'list-clients'):  # the Codex check that nobody typed: nobody did
+            output = ''
         else:
             raise AssertionError(f'Unexpected write: {argv}')
         return subprocess.CompletedProcess(argv, 0, output, '')
+
+
+def box(agent, width):
+    """The rules around a synthetic input: Antigravity's short top rule, or Codex 0.177.3's frame, whose rules span
+    the pane (terminal_input.codex_frame_state). A shorter rule beside a Codex prompt is not a Codex screen."""
+    if agent == 'codex':
+        return '─' * width + '\n', '─' * width
+    return ('────\n' if agent == 'antigravity' else ''), '────'
 
 
 class StyledInputTests(unittest.TestCase):
@@ -65,8 +77,8 @@ class StyledInputTests(unittest.TestCase):
                 for hint in ('Ask about the current project and its tests', 'Another hint with no known wording'):
                     text = hint[:width - 2]
                     with self.subTest(agent=agent, width=width, text=text):
-                        top = '────\n' if agent == 'antigravity' else ''
-                        run = Screen(f'{top}\x1b[1m{marker}\x1b[0m \x1b[2m{text}\x1b[0m\n────\n', width)
+                        top, bottom = box(agent, width)
+                        run = Screen(f'{top}\x1b[1m{marker}\x1b[0m \x1b[2m{text}\x1b[0m\n{bottom}\n', width)
                         self.assertFalse(any(terminal.prompt_draft({'id': '%test', 'agent': agent}, run)))
 
     def test_typed_placeholder_words_are_still_a_draft(self):
@@ -75,8 +87,8 @@ class StyledInputTests(unittest.TestCase):
                 ('codex', '›', 'Ask Codex to do anything'),
                 ('antigravity', '>', 'Auto mode: edits & safe commands')):
             with self.subTest(agent=agent):
-                top = '────\n' if agent == 'antigravity' else ''
-                run = Screen(f'{top}\x1b[1m{marker}\x1b[0m {hint}\n────\n')
+                top, bottom = box(agent, 80)
+                run = Screen(f'{top}\x1b[1m{marker}\x1b[0m {hint}\n{bottom}\n')
                 self.assertEqual(terminal.prompt_draft({'id': '%test', 'agent': agent}, run), [hint])
 
     def test_antigravity_cut_hint_colour_needs_no_mode_words_or_ellipsis(self):
@@ -87,10 +99,10 @@ class StyledInputTests(unittest.TestCase):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             entry = {'id': '%test', 'agent': agent}
             with self.subTest(agent=agent):
-                top = '────\n' if agent == 'antigravity' else ''
-                run = Screen(f'{top}\x1b[2m{marker} a wrapped hint\n  with more words\x1b[0m\n────\n', 20)
+                top, bottom = box(agent, 20)
+                run = Screen(f'{top}\x1b[2m{marker} a wrapped hint\n  with more words\x1b[0m\n{bottom}\n', 20)
                 self.assertFalse(any(terminal.prompt_draft(entry, run)))
-                run = Screen(f'{top}{marker} \x1b[2ma hint\x1b[22m\n  typed continuation\n────\n', 20)
+                run = Screen(f'{top}{marker} \x1b[2ma hint\x1b[22m\n  typed continuation\n{bottom}\n', 20)
                 self.assertTrue(any(terminal.prompt_draft(entry, run)))
 
     def test_colour_parameters_do_not_change_faint_attribute(self):
@@ -121,6 +133,139 @@ class NarrowControlTests(unittest.TestCase):
             with self.assertRaises(terminal.DraftError):
                 terminal.unqueue({'id': '%test', 'agent': 'claude'}, run=run, sleep=lambda _: None)
         self.assertTrue(all(argv[1] in ('capture-pane', 'display-message') for argv in run.commands))
+
+    def test_unqueue_keeps_unproven_wrapped_draft_in_claude(self):
+        entry = {'id': '%test', 'agent': 'claude', 'agent_version': '2.1.336'}
+        capture = Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft' / 'unqueue_two.ansi'
+        run = Mock()
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'clear_draft') as clear, \
+                patch.object(terminal, 'capture', side_effect=['❯ Press up to edit queued messages', capture.read_text()]):
+            with self.assertRaises(RuntimeError) as caught:
+                terminal.unqueue(entry, run=run, sleep=lambda _: None)
+        self.assertIsInstance(caught.exception, terminal.DraftKept)
+        self.assertEqual(str(caught.exception),
+                         'Draft kept in Claude. The queued text is back in Claude’s input box; '
+                         'Tether could not tell where its lines break. '
+                         'Open the tab in Terminals to edit or send it. Tether checks this against '
+                         'Claude’s transcript; Claude 2.1.336 may have changed it.')
+        clear.assert_not_called()
+        run.assert_called_once_with([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
+                                    check=True, capture_output=True, timeout=5)
+
+    def test_unqueue_refuses_a_matching_prompt_without_a_transcript_offset(self):
+        entry = {'id': '%test', 'agent': 'claude', 'thread': 'e864ad36-3495-42f0-8d75-2bee0342d7b5'}
+        fixture = Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft' / 'soft_wrap.ansi'
+        capture = ['❯ Press up to edit queued messages', fixture.read_text()]
+        run = Mock()
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / 'transcript.jsonl'
+            entry['transcript'] = transcript
+            transcript.write_text(json.dumps({
+                'type': 'user', 'message': {'content': 'Probe four: write a 400 word essay about forests.'},
+            }) + '\n')
+            with patch.object(terminal, '_claude_transcript_mark', return_value=None), patch.object(terminal, 'verify'), \
+                    patch.object(terminal, 'capture', side_effect=capture), patch.object(terminal, 'clear_draft') as clear:
+                with self.assertRaises(terminal.DraftKept):
+                    terminal.unqueue(entry, run=run, sleep=lambda _: None)
+        clear.assert_not_called()
+        run.assert_called_once_with([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
+                                    check=True, capture_output=True, timeout=5)
+
+    def test_unqueue_keeps_draft_without_pop_all_after_up(self):
+        entry = {'id': '%test', 'agent': 'claude', 'thread': 'e864ad36-3495-42f0-8d75-2bee0342d7b5'}
+        fixture = Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft' / 'soft_wrap.ansi'
+        capture = ['❯ Press up to edit queued messages', fixture.read_text()]
+        record = json.dumps({
+            'type': 'queue-operation', 'operation': 'popAll',
+            'content': 'Probe four: write a 400 word essay about forests.',
+        }) + '\n'
+
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / 'transcript.jsonl'
+            entry['transcript'] = transcript
+            for old_record in ('', record):
+                with self.subTest(old_pop_all=bool(old_record)):
+                    transcript.write_text(old_record)
+                    run, sleep = Mock(), Mock()
+                    with patch.object(terminal, 'verify'), patch.object(terminal, 'clear_draft') as clear, \
+                            patch.object(terminal, 'capture', side_effect=capture):
+                        with self.assertRaises(terminal.DraftKept):
+                            terminal.unqueue(entry, run=run, sleep=sleep)
+                    clear.assert_not_called()
+                    self.assertEqual(sleep.call_args_list, [call(.15)] + [call(.2)] * 5)
+
+    def test_unqueue_keeps_a_draft_whose_row_looks_like_a_rule(self):
+        """B572 review: a pulled row that starts with ─ must not end the draft early and pass as one row."""
+        entry = {'id': '%test', 'agent': 'claude'}
+        screen = '──────────\n❯ first row\n─ keep this line\n──────────'
+        run = Mock()
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'clear_draft') as clear, \
+                patch.object(terminal, 'capture',
+                             side_effect=['❯ Press up to edit queued messages', screen] + ['redrawing'] * 30), \
+                patch.object(terminal, 'small_pane_reason', return_value=None):
+            with self.assertRaises(terminal.DraftKept):
+                terminal.unqueue(entry, run=run, sleep=Mock())
+        clear.assert_not_called()
+        run.assert_called_once_with([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
+                                    check=True, capture_output=True, timeout=5)
+
+    def test_unqueue_keeps_draft_if_rows_change_or_cannot_be_read_before_clear(self):
+        entry = {'id': '%test', 'agent': 'claude'}
+        rows = ['original']
+        for latest in (['edited'], RuntimeError('No input box')):
+            run = Mock()
+            with self.subTest(latest=latest), patch.object(terminal, 'verify'), \
+                    patch.object(terminal, 'capture', return_value='❯ Press up to edit queued messages'), \
+                    patch.object(terminal, 'prompt_draft', side_effect=[rows, latest]):
+                with self.assertRaises(terminal.DraftKept):
+                    terminal.unqueue(entry, run=run, sleep=Mock())
+            run.assert_called_once_with([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
+                                        check=True, capture_output=True, timeout=5)
+
+    def test_unqueue_measures_transcript_before_up_and_waits_for_complete_pop_all(self):
+        entry = {'id': '%test', 'agent': 'claude', 'thread': 'e864ad36-3495-42f0-8d75-2bee0342d7b5'}
+        folder = Path(__file__).parent / 'fixtures' / 'claude_2.1.336_wrapped_draft'
+        screen = (folder / 'unqueue_two.ansi').read_text()
+        capture = ['❯ Press up to edit queued messages', screen]
+        rows = ['Queued A: a note that is long enough to wrap', 'on this screen.', 'Queued B: short.']
+        records = (folder / 'transcript_queue.jsonl').read_bytes().splitlines(keepends=True)
+        first, second = (line for line in records if b'"popAll"' in line)
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / 'transcript.jsonl'
+            entry['transcript'] = transcript
+            transcript.write_bytes(b''.join(records))
+            actions = Mock()
+            actions.size.side_effect = terminal._claude_transcript_mark
+
+            def write_batch(*args, **kwargs):
+                with transcript.open('ab') as stream:
+                    stream.write(first)
+                    if not delayed:
+                        stream.write(second)
+
+            def write_on_third_read(_delay):
+                if delayed and actions.sleep.call_count == 3:
+                    with transcript.open('ab') as stream:
+                        stream.write(second)
+
+            actions.run.side_effect = write_batch
+            actions.sleep.side_effect = write_on_third_read
+            for delayed in (False, True):
+                with self.subTest(delayed=delayed):
+                    actions.reset_mock()
+                    transcript.write_bytes(b''.join(records))
+                    with patch.object(terminal, '_claude_transcript_mark', actions.size), patch.object(terminal, 'verify'), \
+                            patch.object(terminal, 'capture', side_effect=capture), \
+                            patch.object(terminal, 'clear_draft') as clear:
+                        self.assertEqual(terminal.unqueue(entry, run=actions.run, sleep=actions.sleep),
+                                         'Queued A: a note that is long enough to wrap on this screen.\nQueued B: short.')
+                    self.assertEqual(actions.mock_calls, [
+                        call.size(entry),
+                        call.run([terminal.paths.TMUX, 'send-keys', '-t', '%test', 'Up'],
+                                 check=True, capture_output=True, timeout=5),
+                        call.sleep(.15),
+                    ] + ([call.sleep(.2)] * 2 if delayed else []))
+                    clear.assert_called_once_with(entry, actions.run, expect=rows)
 
     def test_wrapped_login_code_instruction_stays_detected(self):
         self.assertTrue(terminal.login_link(['https://claude.com/cai/oauth/authorize', '', 'Paste', 'code here'])['code'])
@@ -193,8 +338,8 @@ class NarrowControlTests(unittest.TestCase):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             with self.subTest(agent=agent), patch.object(terminal, 'verify'), \
                     patch.object(terminal, 'live_status', return_value={'state': 'Idle'}):
-                top = '────\n' if agent == 'antigravity' else ''
-                run = Screen(f'{top}{marker} keep this draft\n────\n', 22)
+                top, bottom = box(agent, 22)
+                run = Screen(f'{top}{marker} keep this draft\n{bottom}\n', 22)
                 with self.assertRaises(terminal.DraftError):
                     model_picker.open_picker({'id': '%test', 'agent': agent}, run=run, sleep=lambda _: None)
                 self.assertTrue(all(argv[1] == 'capture-pane' for argv in run.commands))
@@ -215,10 +360,10 @@ class NarrowControlTests(unittest.TestCase):
                 else:
                     self.assertIsNone(pending['_once'])
                 run = Screen(screen, 22)
-                with patch.object(terminal, 'verify'), self.assertRaises(RuntimeError) as caught:
-                    terminal.respond_approval({'id': '%test', 'agent': 'claude'}, pending['id'],
-                                              action='approve', run=run)
-                self.assertNotIsInstance(caught.exception, terminal.PaneTooSmall)
+                entry = {'id': '%test', 'agent': 'claude', 'owner_pid': 1, 'writable': True}
+                identifier = terminal.live_status(entry, run)['approval']['id']
+                with patch.object(terminal, 'verify'), self.assertRaises(terminal.ScreenPromptChanged):
+                    terminal.respond_approval(entry, identifier, action='approve', run=run)
                 self.assertTrue(all(argv[1] == 'capture-pane' for argv in run.commands))
 
     def test_approval_last_option_continuation_is_bound_to_request(self):
@@ -277,8 +422,12 @@ class NarrowControlTests(unittest.TestCase):
 
     def test_model_cursor_uses_live_rows_instead_of_old_scrollback(self):
         history = 'Select Model and Effort\n› 1. Model A\n  2. Model B\n\n› 2. Model B\nenter select · esc back\n'
+        # Codex: only a live frame with the whole panel counts. A headless slice is refused, not filled from the
+        # scrollback (B1337 review r1 #1).
         visible = '  1. Model A\n› 2. Model B\nenter select · esc back\n'
-        parsed = model_picker.parse({'agent': 'codex'}, history, visible)
+        self.assertIsNone(model_picker.parse({'agent': 'codex'}, history, visible))
+        whole = 'Select Model and Effort\n' + visible
+        parsed = model_picker.parse({'agent': 'codex'}, history, whole)
         self.assertEqual([row['id'] for row in parsed['rows'] if row['selected']], ['2'])
 
     def test_multiple_or_duplicate_model_rows_never_choose_a_model(self):
@@ -314,8 +463,24 @@ class CapturedScreenTests(unittest.TestCase):
             if kind not in ('empty', 'typed', 'typed_hint', 'wrapped_hint', 'wrapped_draft'):
                 continue
             with self.subTest(agent=fixture['agent'], width=fixture['width'], kind=kind, source=fixture['source']):
-                run = Screen(fixture['screen'], fixture['width'])
+                screen = fixture['screen']
+                if fixture['agent'] == 'antigravity' and kind in ('wrapped_hint', 'wrapped_draft'):
+                    # These renderer replays have one logical input row. tmux -J joins its physical wraps.
+                    top, *rows, end = screen.splitlines()
+                    screen = '\n'.join((top, ''.join(rows), end))
+                run = Screen(screen, fixture['width'])
+                rows = terminal.ANSI_SGR.sub('', screen).split('\n')
+                if fixture['agent'] == 'codex' and any(row[:1] not in ('', ' ', '─', '›') for row in rows):
+                    # These replays wrap the input the way tmux soft-wraps a long line: the second row starts in
+                    # column 0 inside the rules. Codex indents its wrapped rows, so this is not a Codex frame and
+                    # Tether refuses before any key (B1323).
+                    with self.assertRaises(RuntimeError) as caught:
+                        terminal.prompt_draft({'id': '%test', 'agent': 'codex'}, run)
+                    self.assertNotIsInstance(caught.exception, terminal.DraftError)
+                    continue
                 draft = terminal.prompt_draft({'id': '%test', 'agent': fixture['agent']}, run)
+                if fixture['agent'] == 'antigravity':
+                    self.assertIn('-J', run.commands[0])
                 self.assertEqual(any(draft), kind in ('typed', 'typed_hint', 'wrapped_draft'))
                 if kind == 'typed':
                     self.assertEqual(draft, ['keep this draft'])
@@ -340,21 +505,42 @@ class CapturedScreenTests(unittest.TestCase):
                 agent = fixture['agent']
                 initial = next(item for item in self.fixtures if item['agent'] == agent
                                and item['width'] == fixture['width'] and item['kind'] == 'empty')
+                typed = next(item for item in self.fixtures if item['agent'] == agent
+                             and item['width'] == fixture['width'] and item['kind'] == 'typed')
                 state = Screen(initial['screen'], fixture['width'])
                 enters = []
+                message = '/rewind' if agent == 'claude' else '/model'
+                typed_screen = typed['screen']
+                # B878: these renderer replays draw no footer. Real agy captures always show the status under a
+                # one-row draft, and Tether presses Enter on a command only with a known footer.
+                status = 'Gemini 4 Hydrogen · high'
+                narrow_agy = agent == 'antigravity' and fixture['width'] < len(status) + 2
+                if agent == 'antigravity' and not narrow_agy:
+                    typed_screen = typed_screen.rstrip('\n') + '\n' + status.rjust(fixture['width']) + '\n'
 
                 def run(argv, **kwargs):
                     if argv[1] == 'send-keys':
                         self.assertEqual(argv[-1], 'Enter')
                         enters.append(True)
                         state.styled = fixture['screen']
-                    elif argv[1] not in ('load-buffer', 'paste-buffer', 'delete-buffer'):
+                    elif argv[1] == 'paste-buffer':
+                        state.styled = typed_screen.replace('keep this draft', message)
+                    elif argv[1] not in ('load-buffer', 'delete-buffer'):
                         return state(argv, **kwargs)
                     return subprocess.CompletedProcess(argv, 0, '', '')
 
                 with patch.object(terminal, 'verify'), patch.object(terminal, 'leave_scrollback'), own_time(terminal, sleep=Mock()):
-                    terminal.submit({'id': '%test', 'agent': agent}, '/model', run=run)
-                self.assertEqual(enters, [True])
+                    entry = {'id': '%9', 'agent': agent}
+                    if narrow_agy:
+                        # No capture shows an agy footer this narrow, so Tether refuses before Enter.
+                        with self.assertRaises(terminal.DraftError):
+                            terminal.submit(entry, message, run=run)
+                    elif fixture['kind'] == 'clipped_menu' and (agent == 'claude' or agent == 'codex' and fixture['width'] < 30):
+                        with self.assertRaises(terminal.DeliveryUncertain):
+                            terminal.submit(entry, message, run=run)
+                    else:
+                        terminal.submit(entry, message, run=run)
+                self.assertEqual(enters, [] if narrow_agy else [True])
 
     @unittest.skipUnless(shutil.which('tmux'), 'tmux is not installed')
     def test_real_tmux_22_column_styled_input_on_private_socket(self):

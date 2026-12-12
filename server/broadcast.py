@@ -11,7 +11,10 @@ messaging. It gets no approval authority; targets that wait on the user are skip
 """
 import subprocess
 
-from terminal_input import DraftError
+from ask_bridge import ScreenReplyBlocked
+import pane_transition
+import sleep_state
+from terminal_input import DeliveryUncertain, DraftError, DraftUnverified, with_unsent_note
 
 MAX_TEXT = 20000
 MAX_PANES = 100
@@ -52,6 +55,10 @@ def check(pane, thread, bound, entry, status):
     """Why this pane must not get the text now ('' = it may), and its fresh state."""
     if not entry:
         return 'The pane has ended.', None
+    if blocked := pane_transition.reason(pane):
+        return blocked, None
+    if bound and entry.get('sleeping') and thread != sleep_state.identity(entry)[1]:
+        return sleep_state.CHANGED, None
     if entry.get('agent') not in AGENTS:
         return 'Not an agent pane.', None
     if not entry.get('writable') or entry.get('ambiguous'):
@@ -74,6 +81,12 @@ def send_one(pane, entry, text, status, send, thread=None, bound=False):
         delivery = send(entry, text, state)
     except DraftError:
         return row(pane, entry, 'skipped', 'Its input box has an unsent draft.')
+    except ScreenReplyBlocked as exc:
+        return row(pane, entry, 'skipped', str(exc))
+    except DeliveryUncertain as exc:
+        return dict(row(pane, entry, 'failed', str(exc)), uncertain=True)
+    except DraftUnverified as exc:
+        return row(pane, entry, 'failed', str(exc))
     except RuntimeError as exc:
         message = str(exc)
         # submit() refuses these before it pastes anything, so nothing was typed.
@@ -82,8 +95,9 @@ def send_one(pane, entry, text, status, send, thread=None, bound=False):
         if 'pick an option' in message:
             return row(pane, entry, 'skipped', WAITING['Input needed'])
         return row(pane, entry, 'failed', message)
-    except (OSError, subprocess.SubprocessError):
-        return row(pane, entry, 'failed', 'Could not confirm delivery. Check the terminal.')
+    except (OSError, subprocess.SubprocessError) as exc:
+        # An Antigravity send that failed after its paste may have left text in the input box (B1038).
+        return row(pane, entry, 'failed', with_unsent_note('Could not confirm delivery. Check the terminal.', exc))
     return row(pane, entry, 'sent_busy' if delivery == 'queued' else 'sent')
 
 
@@ -102,7 +116,7 @@ def master_text(text, targets, cli):
 def deliver(text, panes, *, entries, status, send, via='direct', master=None, exclude=None, cli='tether'):
     """Send `text` to `panes` (None: every agent pane that is idle now). entries: () -> discovered panes; status: entry ->
     live status; send: (entry, text, state) -> 'queued' | 'submitted', raising like terminal_input.submit.
-    Returns {'via', 'results': [{'pane', 'name', 'agent', 'result', 'reason'?}], 'master'?}.
+    Returns {'via', 'results': [{'pane', 'name', 'agent', 'result', 'reason'?, 'uncertain'?}], 'master'?}.
     result: sent | sent_busy | skipped | failed | handed_off (Claude master only)."""
     if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT:
         raise ValueError(f'Enter a message of up to {MAX_TEXT} characters.')
@@ -142,6 +156,8 @@ def deliver(text, panes, *, entries, status, send, via='direct', master=None, ex
         return {'via': 'claude', 'results': results, 'master': row(master, boss, 'skipped', 'No target can take the message.')}
     head = send_one(master, boss, master_text(text, ready, cli), status, send)
     if head['result'] not in ('sent', 'sent_busy'):
-        results = [dict(item, result='skipped', reason='The master did not get the message.') if item['result'] == 'handed_off' else item
+        reason = ('Delivery to the master is unconfirmed. Check the tab before you retry.' if head.get('uncertain')
+                  else 'The master did not get the message.')
+        results = [dict(item, result='skipped', reason=reason) if item['result'] == 'handed_off' else item
                    for item in results]
     return {'via': 'claude', 'results': results, 'master': head}

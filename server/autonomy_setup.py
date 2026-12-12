@@ -155,7 +155,7 @@ def save_ping(preset, fields, base_url):
     command = [sys.executable, str(_briskbot_path()), '{title}', 'Needs you', '--space', space,
                *(['--mention', mention] if mention else []), '--urgent', '--tone', 'attention',
                '--topic', 'tether-urgent:{pane}', '--force', '--line', 'Question|{question}',
-               '--button', 'Open the tab|{url}']
+               '--button', urgent_ping.BUTTON]
     saved = {'space': space, **({'mention': mention} if mention else {})}
     with _LOCK:
         config = {'enabled': True, 'preset': preset, 'fields': saved, 'command': command, 'base_url': base_url}

@@ -6,8 +6,11 @@ from pathlib import Path
 import re
 import time
 
+import codex_efforts
 from model_picker import codex_effort_id
-from terminal_input import ANSI_SGR, dim_prompt_text
+from choice_state import terminal_columns
+from terminal_input import (ANSI_SGR, CLAUDE_SHELL_HINT, _codex_composer_end, claude_input_box_bottom, claude_shell_row,
+                            codex_composer_row, codex_unframed, dim_prompt_text)
 
 RULE = re.compile(r'^─+')
 EFFORT = re.compile(r'[○◔◐◕●]\s*(low|medium|high|xhigh|max)\b', re.I)
@@ -33,13 +36,24 @@ CARD_KEYS = {
 AGENT = re.compile(r'^\s*([●◯○])\s+(\S+)(?:\s{2,}(.*?))?(?:\s{2,}(\d[\dhms ]*\S.*))?\s*$')
 AGENT_LOOSE = re.compile(r'^\s*([●◯○])\s+(\S+)\s(.*)$')
 CODEX_CONTEXT = re.compile(r'\bContext\s+(\d+(?:\.\d+)?)%\s+(left|used)\b|(\d+(?:\.\d+)?)%\s+context\s+(left|used)\b', re.I)
-CODEX_MODEL = re.compile(r'^\s*([\w.-]+)(?:\s+(none|minimal|low|medium|high|xhigh|extra high|max|ultra))?'
+CODEX_MODEL = re.compile(r'^\s*([\w.-]+)(?:\s+(default|' + codex_efforts.PATTERN + r'))?'
                          r'(?:\s+(fast|ultrafast))?\s+·', re.I)
+CODEX_KEY_HINT = re.compile(r'(?:^|·)\s*esc\s+\S', re.I)
 
 
 def codex_screen(screen):
     """Only the bottom status line, never percentages quoted in conversation text."""
-    for line in reversed(ANSI_SGR.sub('', screen).splitlines()):
+    lines = ANSI_SGR.sub('', screen).splitlines()
+    if (start := codex_composer_row(lines)) is not None:
+        end = _codex_composer_end(lines, start)
+        lines = codex_unframed(lines, start)
+        status = [line.strip() for line in lines[end + 1:] if line.strip()][:-1]
+        if len(status) > 1 and CODEX_MODEL.match(status[0]):
+            # A verified composer footer can wrap the context field onto another physical row.
+            lines = [*lines[:end], ' '.join(status)]
+    for line in reversed(lines):
+        if CODEX_KEY_HINT.search(line):
+            continue  # a menu's key row ("enter default · s session · esc back"), never the status row
         context, model = CODEX_CONTEXT.search(line), CODEX_MODEL.match(line)
         if not model and not (context and re.match(r'^\s*(?:Context\s+)?\d', line, re.I)):
             continue
@@ -47,7 +61,7 @@ def codex_screen(screen):
         if context:
             value, direction = float(context[1] or context[3]), context[2] or context[4]
             result['context'] = {'percent': max(0, min(100, 100 - value if direction.lower() == 'left' else value))}
-        if model and model[2]:
+        if model and model[2] and model[2].lower() != 'default':
             result['effort'] = codex_effort_id(model[2])
         if model and model[3]:
             result['tier'] = model[3].lower()
@@ -65,7 +79,10 @@ def codex(report):
     """Expose Codex metrics through the same status/effort strip as Claude."""
     result = {key: report[key] for key in ('model', 'effort', 'tier', 'credits') if report.get(key) not in (None, '', {})}
     if isinstance(result.get('effort'), str):
-        result['effort'] = codex_effort_id(result['effort'])
+        if result['effort'].strip().lower() == 'default':
+            result.pop('effort')
+        else:
+            result['effort'] = codex_effort_id(result['effort'])
     context = report.get('context') or {}
     if context.get('percent') is not None:
         result['context'] = context
@@ -78,10 +95,12 @@ def codex(report):
 
 
 def input_anchor(plain):
-    """Require both borders so a sent ❯ message or a picker is not an input box."""
+    """Require both borders so a sent ❯ message or a picker is not an input box. A shell-mode box marks its input
+    row with "!" (terminal_input.claude_shell_row)."""
     for at in range(len(plain) - 1, 0, -1):
         border = plain[at - 1].strip()
-        if not plain[at].startswith('❯') or not border.startswith('─') and not border.endswith('─'):
+        if (not (plain[at].startswith('❯') or claude_shell_row(plain, at))
+                or not border.startswith('─') and not border.endswith('─')):
             continue
         if not any(RULE.match(line.strip()) for line in plain[at + 1:]):
             continue
@@ -140,7 +159,7 @@ def notice_styles(lines):
     return styles
 
 
-def parse(styled):
+def parse(styled, *, visible_keys=False):
     lines = [line.rstrip() for line in styled.splitlines()]
     plain = [ANSI_SGR.sub('', line) for line in lines]
     # Claude's input box: a ❯ line right under a rule. A sent message in the chat history also starts with ❯, but has no rule above it.
@@ -184,9 +203,11 @@ def parse(styled):
     below = plain[at + 1:]
     while below and not RULE.match(below[0].strip()):
         below = below[1:]
+    shell = claude_shell_row(plain, at)
     for line in below[1:]:
         stripped = line.strip()
-        if not stripped or re.search(r'paste again to expand', stripped, re.I):
+        # In shell mode the hint takes the place of the mode row: it is not a notice, and the mode stays unread.
+        if not stripped or re.search(r'paste again to expand', stripped, re.I) or shell and stripped == CLAUDE_SHELL_HINT:
             continue
         agent = AGENT.match(line)
         # A narrow pane puts one space after the name; the row is still an agent, not a notice.
@@ -196,9 +217,11 @@ def parse(styled):
         elif loose and loose[2] != '❯':
             result['agents'].append({'name': loose[2], 'task': loose[3].strip(), 'detail': '', 'main': loose[1] == '●'})
         elif stripped.startswith(('⏵', '⏸')) or 'shift+tab' in stripped or re.search(r'\bmode on\b', stripped):
-            mode, *tasks = re.sub(r'\s*\(shift\+tab to cycle\)', '', stripped).split(' · ')
+            mode, *tasks = stripped.split(' · ')
+            tasks = [re.sub(r'\s*\(shift\+tab to cycle\)', '', task) for task in tasks]
+            # The cycle hint only ends the label. A hint anywhere else leaves the label unknown, so mode_key refuses it.
             # "⧉ …" is the IDE context (open file or selected lines), not background work.
-            result['mode'] = mode
+            result['mode'] = mode.removesuffix(' (shift+tab to cycle)')
             result['tasks'] = [task.strip() for task in tasks if task.strip() and not task.strip().startswith('⧉')]
             result['ide'] = next((task.replace('⧉', '').strip() for task in tasks if task.strip().startswith('⧉')), '')
         elif not result['status']:
@@ -210,7 +233,7 @@ def parse(styled):
     if goal:
         result['goal'] = goal[1] or 'active'
         result['notices'] = [item for item in result['notices'] if not GOAL.search(item)]
-    transcript(plain[:notice_start], result)
+    transcript(plain[:notice_start], result, visible_keys=visible_keys)
     for item in result['notices'] + [result['status'], result['mode']]:
         if UPDATE.search(item):
             result['update'] = item
@@ -219,26 +242,139 @@ def parse(styled):
 
 
 MODES = ('default', 'accept', 'plan', 'auto', 'bypass')
+# The exact mode labels Claude Code prints, after parse() drops a trailing '(shift+tab to cycle)'. mode_key also reads
+# hook state with them; bypass is the label claude_hooks.MODES uses, with no screen capture.
+MODE_LABELS = {'⏸ manual mode on': 'default', '⏵⏵ accept edits on': 'accept', '⏸ plan mode on': 'plan',
+               '⏵⏵ auto mode on': 'auto', '⏵⏵ bypass permissions on': 'bypass'}
+# The labels set_mode acts on: each was captured on screen and switched live (server/fixtures/claude_2.1.337_modes).
+SWITCH_LABELS = {label: key for label, key in MODE_LABELS.items() if key != 'bypass'}
+# The newest Claude Code version whose mode labels were captured and switched live.
+CHECKED_MODES = '2.1.337'
+# The whole mode row as shown: a label, the cycle hint only right after it, then ' · ' parts.
+MODE_ROW = re.compile('(?P<label>' + '|'.join(map(re.escape, SWITCH_LABELS)) +
+                      r')(?: \(shift\+tab to cycle\))?(?P<rest>(?: · .*)?)')
+# The parts seen after the mode row's label in server/fixtures. Counts use the words of subagent_stop.TASK_COUNT.
+MODE_SUFFIX_ACTIONS = ('esc to interrupt', '← for agents', '↓ to manage', '↓ to resume subagent', 'enter to view tasks')
+MODE_SUFFIX_COUNT = r'\d+ (?:shells?|monitors?|(?:local |background )?agents?)'
+MODE_SUFFIX_COUNTS = re.compile(rf'{MODE_SUFFIX_COUNT}(?:, {MODE_SUFFIX_COUNT})*')
 
 
 def mode_key(mode):
-    """'⏵⏵ accept edits on' -> 'accept'; no mode line means Claude's default mode."""
-    text = (mode or '').lower()
-    if text in ('', 'default', 'dontask'):
+    """Return the key for an exact Claude mode label, or None. No label (older versions) and the hook state values
+    'default' and 'dontAsk' mean default."""
+    if (mode or '').lower() in ('', 'default', 'dontask'):
         return 'default'
-    return next((key for key in MODES[1:] if re.search(r'\b' + key + r'\b', text)), None)
+    return MODE_LABELS.get(mode)
 
 
-def set_mode(read, press, target, sleep=time.sleep, tries=6):
-    """Press Shift+Tab until the footer shows the target mode. read() returns the footer; press() sends one Shift+Tab.
-    Waits for each press to land, so fast taps on the phone cannot skip past the mode you asked for."""
-    if target not in MODES:
+def known_mode_suffix(part, clipped):
+    """A part after the mode label. clipped: the part ends the row and the row reaches the pane edge, so Claude may
+    have cut it with '…'."""
+    if part in MODE_SUFFIX_ACTIONS or MODE_SUFFIX_COUNTS.fullmatch(part):
+        return True
+    stem = part.removesuffix('…').rstrip()
+    if not clipped or stem == part or not stem:
+        return False
+    # The start of a known action, or whole counts then the start of one more.
+    if any(action.startswith(stem) for action in MODE_SUFFIX_ACTIONS):
+        return True
+    count = re.fullmatch(rf'(?:{MODE_SUFFIX_COUNT}, )*\d+(?: (.+))?', stem)
+    return count is not None and (count[1] is None or any(
+        word.startswith(count[1]) for word in ('shells', 'monitors', 'agents', 'local agents', 'background agents')))
+
+
+def _mode_like(stripped):
+    return stripped.startswith(('⏵', '⏸')) or 'shift+tab' in stripped or re.search(r'\bmode on\b', stripped)
+
+
+def mode_screen(styled):
+    """parse() for the mode switch, which presses Shift+Tab. The input box must pass the shared Claude input box check.
+    Under its closing rule every capture has the status rows
+    (any number, a custom status line can use several), then exactly one mode row, then only agent rows. The mode row
+    must match MODE_ROW as shown, with known parts; only a row that reaches the pane edge (the bottom rule's width) may
+    end in a part cut with '…'. A verified row is stored in 'mode_row'; any other shape sets 'mode_problem'.
+    set_mode acts only on a verified row."""
+    result = parse(styled)
+    if not result['observed']:
+        return result
+    plain = [ANSI_SGR.sub('', line).rstrip() for line in styled.splitlines()]
+    at = input_anchor(plain)
+    # The shared input box check (terminal_input.claude_input_box): a top rule, a closing rule as wide, no input or
+    # menu hint inside or under the box, and only captured draft rows (empty or indented) inside it. parse() must have
+    # read the footer under the same closing rule.
+    bottom = claude_input_box_bottom(plain, at, draft_layout=True)
+    loose = next((index for index in range(at + 1, len(plain)) if RULE.match(plain[index].strip())), None)
+    if bottom is None or loose != bottom:
+        result['mode_problem'] = 'Tether cannot verify the Claude input box.'
+        return result
+    width = terminal_columns(plain[bottom])
+    rows = [line for line in plain[bottom + 1:] if line.strip()]
+    agent = [bool((AGENT.match(line) or AGENT_LOOSE.match(line) or [None] * 3)[2] not in (None, '❯')) for line in rows]
+    modes = [index for index, line in enumerate(rows) if not agent[index] and _mode_like(line.strip())]
+    if len(modes) > 1:
+        result['mode_problem'] = 'The footer shows more than one permission mode row.'
+        return result
+    if any(RULE.match(line.strip()) for line in rows[:modes[0] if modes else len(rows)]):
+        # A border among the status rows: a taller input box or another dialog, not a footer in any capture.
+        result['mode_problem'] = 'Tether cannot verify the Claude input box.'
+        return result
+    if modes and not all(agent[modes[0] + 1:]):
+        extra = next(line.strip() for index, line in enumerate(rows) if index > modes[0] and not agent[index])
+        result['mode_problem'] = f'Unknown row under the permission mode: {extra!r}.'
+        return result
+    if not modes:
+        return result
+    row = rows[modes[0]]
+    match = MODE_ROW.fullmatch(row.strip())
+    if not match:
+        if result['mode'] in SWITCH_LABELS:
+            result['mode_problem'] = f'Unknown text in the permission mode row: {row.strip()!r}.'
+        return result
+    parts = match['rest'][3:].split(' · ') if match['rest'] else []
+    at_edge = 0 <= width - terminal_columns(row) <= 2
+    for index, part in enumerate(parts):
+        if not known_mode_suffix(part, at_edge and index == len(parts) - 1):
+            result['mode_problem'] = f'Unknown text after the permission mode: {part!r}.'
+            return result
+    result['mode_row'] = row.strip()
+    return result
+
+
+def _changed(version, what):
+    if version and version != CHECKED_MODES:
+        return f'Claude Code {version} may have changed it; Tether checked the modes on {CHECKED_MODES}.'
+    if version:
+        return f'Tether does not know {what} on Claude Code {version}.'
+    return f'A newer Claude Code version may have changed it; Tether checked the modes on {CHECKED_MODES}.'
+
+
+def unknown_mode(mode, version=None):
+    return f'Unknown permission mode {mode!r}. {_changed(version, "this label")} Use the terminal view.'
+
+
+def set_mode(read, press, target, sleep=time.sleep, tries=6, version=None):
+    """Press Shift+Tab until the footer shows the target mode. read() returns mode_screen(); press() sends one Shift+Tab.
+    Waits for each press to land, so fast taps on the phone cannot skip past the mode you asked for.
+    version: the running Claude Code version, named when a label is unknown."""
+    if target not in SWITCH_LABELS.values():
         raise ValueError('Unknown mode.')
     def current_mode():
         result = read()
-        current = mode_key(result.get('mode'))
-        if result.get('observed') is False or current is None:
-            raise RuntimeError('Cannot read the permission mode. Widen the pane or use the terminal view.')
+        mode = result.get('mode')
+        # Keys go only to a screen with an exact mode line. No line can be a dialog, an agent bar or a clipped
+        # footer: no capture shows a current Claude Code without one.
+        if result.get('observed') is False or not mode:
+            raise RuntimeError(f"Cannot read the permission mode. {_changed(version, 'this screen')} "
+                               'Widen the pane or use the terminal view.')
+        if result.get('mode_problem'):
+            raise RuntimeError(f"{result['mode_problem']} {_changed(version, 'this footer')} Use the terminal view.")
+        current = SWITCH_LABELS.get(mode)
+        if current is None:
+            raise RuntimeError(unknown_mode(mode, version))
+        if not result.get('mode_row'):
+            # Only mode_screen verifies the whole row as shown.
+            raise RuntimeError(f"Cannot read the permission mode. {_changed(version, 'this screen')} "
+                               'Widen the pane or use the terminal view.')
         return current
 
     current = current_mode()
@@ -259,6 +395,92 @@ def set_mode(read, press, target, sleep=time.sleep, tries=6):
     if current == target:
         return {'mode': target}
     raise RuntimeError(f'{target.capitalize()} mode is not offered in this session. Modes found: {", ".join(seen)}.')
+
+
+AGY_MODES = ('auto', 'plan', 'default', 'accept-edits')
+AGY_CHECKED_MODES = '1.5.28'
+
+
+def antigravity_mode_screen(styled):
+    """Read Antigravity CLI's active permission mode from a verified idle composer screen (agy 1.5.28)."""
+    from terminal_input import (AGY_KNOWN_EFFORTS, AGY_TASKS_STATUS, _antigravity_composer,
+                                antigravity_input_box)
+
+    plain = ANSI_SGR.sub('', styled)
+    rows = [line.rstrip() for line in plain.splitlines()]
+    if antigravity_input_box(rows, busy_ok=False) is None:
+        return {'observed': False, 'mode': ''}
+    box = _antigravity_composer(rows)
+    if box is None:
+        return {'observed': False, 'mode': ''}
+    footer_row = box[2]
+    if footer_row.startswith('? for shortcuts'):
+        rest = footer_row[len('? for shortcuts'):]
+        if not rest.startswith('  '):
+            return {'observed': False, 'mode': ''}
+        status = rest.strip()
+    elif footer_row.startswith('  '):
+        status = footer_row.strip()
+    else:
+        return {'observed': False, 'mode': ''}
+    if not status:
+        return {'observed': False, 'mode': ''}
+    tasks = AGY_TASKS_STATUS.fullmatch(status)
+    base = tasks[1] if tasks else status
+    parts = [part.strip() for part in base.split(' · ')]
+    if len(parts) == 3 and parts[1] and parts[2] in AGY_KNOWN_EFFORTS:
+        if parts[0] in ('auto', 'plan', 'accept-edits'):
+            return {'observed': True, 'mode': parts[0]}
+        return {'observed': True, 'mode': '', 'mode_problem': f'Unknown Antigravity mode {parts[0]!r}.'}
+    if len(parts) == 2 and parts[0] and parts[1] in AGY_KNOWN_EFFORTS:
+        return {'observed': True, 'mode': 'default'}
+    return {'observed': False, 'mode': ''}
+
+
+def set_antigravity_mode(read, press, target, sleep=time.sleep, tries=6):
+    """Press Shift+Tab until Antigravity's verified footer shows target mode (agy 1.5.28)."""
+    if target not in AGY_MODES:
+        raise ValueError('Unknown mode.')
+
+    def current_mode():
+        result = read()
+        if not result.get('observed'):
+            raise RuntimeError(
+                'Cannot read Antigravity’s mode from the screen. An Antigravity update may have changed it; '
+                f'Tether checked modes on Antigravity CLI {AGY_CHECKED_MODES}. Use the terminal view.'
+            )
+        if result.get('mode_problem'):
+            raise RuntimeError(
+                f"{result['mode_problem']} Tether checked modes on Antigravity CLI {AGY_CHECKED_MODES}. "
+                'Use the terminal view.'
+            )
+        mode = result.get('mode')
+        if mode not in AGY_MODES:
+            raise RuntimeError(
+                f'Unknown Antigravity mode {mode!r}. Tether checked modes on Antigravity CLI {AGY_CHECKED_MODES}. '
+                'Use the terminal view.'
+            )
+        return mode
+
+    current = current_mode()
+    seen = [current]
+    for _ in range(tries):
+        if current == target:
+            return {'mode': target}
+        press()
+        now = current
+        for _ in range(12):
+            sleep(.15)
+            now = current_mode()
+            if now != current:
+                break
+        current = now
+        if current in seen:
+            break
+        seen.append(current)
+    if current == target:
+        return {'mode': target}
+    raise RuntimeError(f'{target} mode is not offered in this session. Modes found: {", ".join(seen)}.')
 
 
 def card_actions(lines, start):
@@ -291,7 +513,7 @@ def action_prefix(choices, state):
     return True
 
 
-def heads_up(lines):
+def heads_up(lines, *, visible_keys=False):
     """One ✦ card from Claude Code's suggestion feature, in any state:
     offer (Learn more / Knew this already / Dismiss), making ("Making your page…", no keys), ready (a page link),
     explained (sections under the headline), asked, failed ("Couldn't …" with 0: OK).
@@ -337,8 +559,15 @@ def heads_up(lines):
             state = 'explained'
         if not action_prefix(choices, state):
             return None
-        options = [{'key': key, 'label': label} for key, label in CARD_KEYS[state]]
-    if not options and more and state in CARD_KEYS:
+        if visible_keys:
+            # A clipped label or missing row can describe the card, but cannot authorize a key.
+            options = [{'key': key, 'label': label} for (key, label), (_, shown) in zip(CARD_KEYS[state], choices)
+                       if re.sub(r'\s+', '', label) == re.sub(r'\s+', '', shown)]
+        else:
+            options = [{'key': key, 'label': label} for key, label in CARD_KEYS[state]]
+    elif visible_keys:
+        options = options if state == 'failed' and options == [{'key': '0', 'label': 'OK'}] else []
+    if not visible_keys and not options and more and state in CARD_KEYS:
         options = [{'key': key, 'label': label} for key, label in CARD_KEYS[state]]
     link = URL.search(' '.join([head] + detail))
     while detail and not detail[-1]:
@@ -348,7 +577,7 @@ def heads_up(lines):
     return {'text': head, 'state': state, 'detail': detail, 'url': link[0].rstrip('.,)') if link else None, 'more': more, 'options': options}
 
 
-def transcript(plain, result):
+def transcript(plain, result, *, visible_keys=False):
     """The live part of the screen above the input: the spinner, a running tool call and a Heads up card."""
     lines = plain[-40:]
     skip_to = 0
@@ -367,10 +596,10 @@ def transcript(plain, result):
     # Card headlines can remain visible above a long explanation. Tools still use only the last 40 rows.
     for index, line in enumerate(plain):
         if HEADS_UP.match(line):
-            card = heads_up(plain[index:])
+            card = heads_up(plain[index:], visible_keys=visible_keys)
             if card:
                 result['heads_up'] = card
-    if not result['heads_up']:
+    if not result['heads_up'] and not visible_keys:
         result['heads_up'] = clipped_card(plain)
     # A finished run leaves no spinner with an ellipsis, so a stale "Running" line is dropped with it.
     if not result['spinner']:

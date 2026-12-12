@@ -2,24 +2,25 @@ import { errorText } from './api'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import { ArrowLeft, ChevronRight, Search, X } from 'lucide-react'
-import type { Api } from './api'
+import type { Api, UsageData } from './api'
+import { RECENT_MODES, recentModeChoice } from './prefs'
 import type { Prefs } from './prefs'
+import { normalizeUsageData, shareUsage, sidebarUsageRows, toggleSidebarUsageRow, useSharedUsage } from './usage'
 import { useModal } from './hooks'
 import { SCHEMES, schemeById } from './schemes'
 import { canReadAloud } from './speech'
 import { playChime, prepareChime } from './sound'
-import { GlobalCodexLevel } from './CodexLevel'
 import { GlobalCommitGate } from './CommitGate'
-import { GlobalClaudeAdvisor } from './ClaudeAdvisor'
 import { AutoMergeSettings } from './AutoMerge'
 import { GlobalAutonomy } from './Autonomy'
 import { LevelUndoProvider } from './LevelUndo'
-import { HelperSettings } from './Helpers'
+import { AgentsRoles } from './AgentsRoles'
 import { LearningSettings } from './Learning'
 import { CleanUpSettings, OpsSettings } from './Upkeep'
 import { AutonomySetup } from './AutonomySetup'
 import { AgentBrowserSettings } from './AgentBrowser'
 import { Choice, Notifications, SessionSettings, SystemSettings } from './SettingsControls'
+import { TAB_FIT_LABEL } from './TabMenus'
 import { matchesSetting, SETTINGS_GROUPS } from './settingsIndex'
 import type { SettingIndex, SettingsGroup } from './settingsIndex'
 import { keyLabel } from './keys'
@@ -31,7 +32,12 @@ import { ActivitySettings } from './ActivityTime'
 import { UiUsageSettings } from './UiUsage'
 import { AppIdentitySettings } from './AppIdentity'
 import { ActivityLog } from './ActivityLog'
+import { CommandHistory } from './CommandHistory'
 import { TimeZoneSetting } from './TimeZoneSetting'
+import { UrgentCalls } from './UrgentCalls'
+import { Watches } from './Watches'
+import { OptimizationSettings } from './Optimizations'
+import { SpendLimits } from './SpendLimits'
 import './Settings.css'
 import { ASSISTANT } from './assistant'
 
@@ -88,10 +94,48 @@ function TaskAutoClose({ api }: { api: Api }) {
   </>
 }
 
-export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, start }: { api: Api; prefs: Prefs; update: (change: (current: Prefs) => Partial<Prefs>) => void; rejectedZone?: string; onReload: () => void; onClose: () => void; start?: 'layout-maker' | 'notifications' }) {
+function SidebarUsageSetting({ api, hidden, onChange }: { api: Api; hidden: string[]; onChange: (next: string[]) => void }) {
+  const shared = useSharedUsage()
+  const [fetched, setFetched] = useState<UsageData | null | undefined>(undefined)
+  useEffect(() => {
+    if (shared) return
+    const controller = new AbortController()
+    api<UsageData | null>('usage', undefined, controller.signal).then(
+      reply => {
+        if (controller.signal.aborted) return
+        const normalized = normalizeUsageData(reply)
+        shareUsage(normalized)
+        setFetched(normalized)
+      },
+      () => { if (!controller.signal.aborted) setFetched(null) },
+    )
+    return () => controller.abort()
+  }, [api, shared])
+  const data = shared ?? fetched
+  const loading = data === undefined
+  const rows = sidebarUsageRows(data)
+  const hiddenSet = new Set(hidden)
+  return <fieldset className="choice sidebar-usage-setting">
+    <legend>Usage in the sidebar</legend>
+    {rows.length ? <div className="sidebar-usage-rows">
+      {rows.map(row => {
+        const shown = !hiddenSet.has(row.id)
+        return <label key={row.id} className="sidebar-usage-row">
+          <input type="checkbox" checked={shown} onChange={event => onChange(toggleSidebarUsageRow(hidden, row.id, event.target.checked))} />
+          <span>{row.label}</span>
+        </label>
+      })}
+    </div> : <p className="setting-note">{loading ? 'Loading usage rows…' : 'No usage reports yet. Rows appear here once Claude, Codex, or Gemini reports plan usage.'}</p>}
+    <p className="setting-note">Choose which meters appear in the sidebar and rail. Turning every row off hides them. Plan usage still shows every window.</p>
+  </fieldset>
+}
+
+/** A deep link into Settings: the layout maker, the push switch, or the spend limits (a paused paid route's push). */
+export type SettingsStart = 'layout-maker' | 'notifications' | 'spend-limits'
+export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, onOpenUsage, start }: { api: Api; prefs: Prefs; update: (change: (current: Prefs) => Partial<Prefs>) => void; rejectedZone?: string; onReload: () => void; onClose: () => void; onOpenUsage?: () => void; start?: SettingsStart }) {
   const modal = useModal(true, onClose, undefined, { view: 'settings' })
   const wide = useWide()
-  const [selected, setSelected] = useState<SettingsGroup | null>(start === 'layout-maker' ? 'appearance' : start === 'notifications' ? 'notifications' : null)
+  const [selected, setSelected] = useState<SettingsGroup | null>(start === 'layout-maker' ? 'appearance' : start === 'notifications' ? 'notifications' : start === 'spend-limits' ? 'spend' : null)
   // The group to give focus back to when the phone returns to the index.
   const returnTo = useRef<SettingsGroup | null>(null)
   const heading = useRef<HTMLHeadingElement>(null)
@@ -112,8 +156,11 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
     item('app-identity', 'appearance', 'Installed app name and icon', 'app name icon colour color home screen pwa install installed launcher two servers hosts tell apart manifest', <Field scope="This server"><AppIdentitySettings api={api} /></Field>),
     item('sort', 'workspace', 'Session order', 'sidebar sort smart manual recent', <Field scope="All devices"><Choice legend="Session order" name="sort" value={prefs.sort} options={[["smart", "Smart"], ["recent", "Recent"], ["name", "Name"], ["manual", "Manual"]]} onChange={sort => update(() => ({ sort }))} /><p className="setting-note">{prefs.sort === 'smart' ? 'Needs you, then Done, Working, and most recent.' : prefs.sort === 'recent' ? 'Needs you, then the latest agent activity.' : prefs.sort === 'name' ? 'Needs you, then A to Z.' : 'Use Reorder in the sidebar to arrange sessions.'}</p></Field>),
     item('paths', 'workspace', 'Folder paths', 'sidebar location directory', <Toggle title="Folder paths" note="Show the folder under each session name." checked={prefs.showPaths} onChange={showPaths => update(() => ({ showPaths }))} />),
+    item('sidebar-usage', 'workspace', 'Usage in the sidebar', 'sidebar usage meters plan quota claude codex gemini fable week 5h hide show', <Field scope="All devices"><SidebarUsageSetting api={api} hidden={prefs.sidebarUsageHidden} onChange={sidebarUsageHidden => update(() => ({ sidebarUsageHidden }))} /></Field>),
     item('terms', 'workspace', 'tmux words', 'pane split tab terminology ctrl-b', <Toggle title="tmux words" note="Use pane, split and Ctrl-b in place of Tether’s terms." checked={prefs.tmuxWords} onChange={tmuxWords => update(() => ({ tmuxWords }))} />),
     item('header-swipe', 'workspace', 'Swipe on the tab bar scrolls it', 'trackpad two finger swipe gesture header tab bar stacks scroll back forward history mac', <Toggle title="Swipe on the tab bar scrolls it" note="On a trackpad, swipe with two fingers over a chat’s tabs or stacks, or just above them, to scroll that row. The swipe does not go Back or Forward anywhere in the chat’s header. Off: it goes Back or Forward, as on the rest of the page." scope="This device" checked={prefs.headerSwipe} onChange={headerSwipe => update(() => ({ headerSwipe }))} />),
+    item('tab-fit', 'workspace', TAB_FIT_LABEL, 'workspace tab bar width squeeze scroll fit', <Field scope="This device"><Choice legend={TAB_FIT_LABEL} name="tab-fit" value={prefs.tabFit} options={[[ 'squeeze', 'Squeeze' ], [ 'scroll', 'Scroll' ]]} onChange={tabFit => update(() => ({ tabFit }))} /></Field>),
+    item('recent-mode', 'workspace', 'Recent tabs', 'recent history tabs dropdown strip tab row inline', <Field scope="This device"><Choice legend="Recent tabs" name="recent-mode" value={prefs.recentMode} options={RECENT_MODES} onChange={recentMode => update(() => recentModeChoice(recentMode))} /></Field>),
     item('preview', 'workspace', 'Live reply preview', 'claude response stream messages', <Toggle title="Live reply preview" note="Show Claude’s reply as it arrives." checked={prefs.liveReplyPreview} onChange={liveReplyPreview => update(() => ({ liveReplyPreview }))} />),
     item('attention', 'workspace', 'Attention mode', 'waiting on you needs you ask oldest handled snooze remind tomorrow digest daily summary later stale automation', <>
       <Toggle title="Attention mode" note="Keep a tab in “Waiting on you” until you answer it, mark it handled or snooze it." checked={prefs.attention} onChange={attention => update(() => ({ attention }))} />
@@ -128,14 +175,17 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
       item('hands-free', 'voice', 'Hands-free', 'automatic mic voice conversation silence pause handsfree', <Toggle title="Hands-free" note="Start the mic after speech. Pause two seconds to send." scope="This device" checked={prefs.readAloud && prefs.handsFree && !prefs.voiceOff} disabled={!prefs.readAloud || prefs.voiceOff} onChange={handsFree => update(() => ({ handsFree }))} />),
     ] : []),
     item('friday-acts', 'voice', `${ASSISTANT} can act in Tether`, 'friday live assistant voice call act agency open show switch go to chat session tab panel screen window navigate', <Toggle title={`${ASSISTANT} can act in Tether`} note={`When you ask, ${ASSISTANT} opens chats, sessions and panels on your screen. Off: ${ASSISTANT} leaves your screen as it is.`} checked={prefs.fridayActs} onChange={fridayActs => update(() => ({ fridayActs }))} />),
+    item('command-history', 'voice', 'Command history', 'command history friday assistant voice call said spoken typed words answers transcript delete remove erase clear forget privacy search', <CommandHistory api={api} />),
     item('notifications', 'notifications', 'Push notifications', 'alerts permissions approvals urgent important background delivery sound silent test', <section className="preferences-nested"><Notifications api={api} /></section>),
+    item('urgent-calls', 'notifications', 'Urgent calls', 'urgent call phone ring briskbot teams pin approve deny do not disturb dnd daytime hours night test call', <Field scope="This server"><UrgentCalls api={api} /></Field>),
     item('autonomy', 'agents', 'Autonomy level', 'automation autopilot full auto ask questions check-in guided trusted level urgent', <Field scope="This server"><GlobalAutonomy api={api} /></Field>),
     item('autonomy-setup', 'agents', 'Setup', 'setup install hook teams briskbot urgent ping notification approve', <Field scope="This server"><AutonomySetup api={api} /></Field>),
+    item('watches', 'agents', 'Watches', 'watch watches monitor events wake script poll ci chat logs background daemon', <Field scope="This server"><Watches api={api} /></Field>),
+    item('agy-full-auto', 'agents', 'Antigravity full auto', 'antigravity agy neon gemini full auto sandbox permission approve prompt skip', <Toggle title="Antigravity full auto" note="Antigravity tabs that an agent starts approve their own commands inside agy's sandbox. Tabs you start keep Auto mode, which asks before risky commands. Without a working sandbox, every tab uses Auto mode." checked={prefs.agyFullAuto} onChange={agyFullAuto => update(() => ({ agyFullAuto }))} />),
     item('task-auto-close', 'agents', TASK_AUTO_CLOSE, 'done tasks auto close 24 hours tabs untouched', <TaskAutoClose api={api} />),
-    item('main-model', 'helpers', 'Main AI model', 'main model ai claude codex haiku local suggest groups helper tab name description brief', <Field scope="All devices"><Choice legend="Main AI model" name="main-model" value={prefs.mainModel} options={[["auto", "Automatic"], ["claude", "Claude"], ["codex", "Codex"], ["none", "Local only"]]} onChange={mainModel => update(() => ({ mainModel }))} /><p className="setting-note">{prefs.mainModel === 'auto' ? 'Suggest groups uses the first installed agent: Claude, then Codex. It sends session, folder and tab names to that agent. With no agent, it uses the local model.' : prefs.mainModel === 'claude' ? 'Suggest groups uses Claude Haiku. It sends session, folder and tab names to Claude.' : prefs.mainModel === 'codex' ? 'Suggest groups uses Codex at low effort. It sends session, folder and tab names to Codex.' : 'Suggest groups uses the local model on this server, then folders.'} {prefs.mainModel === 'none' ? 'AI tab names and descriptions are off.' : 'AI tab names and descriptions use the tab’s own agent: Claude Haiku, or Codex at low effort. They send the first prompts and replies of that tab.'}</p></Field>),
-    item('advisor', 'helpers', 'Advisor and reviewers', 'advisor reviewers review reviewer second opinion consult never guess decide critical normal light latest model effort claude codex fable opus gpt', <Field scope="This server"><HelperSettings api={api} /></Field>),
-    item('claude-advisor', 'helpers', 'Claude Code advisor', 'advisor tool advisormodel opus fable consult stronger model second opinion credits', <Field scope="This server"><GlobalClaudeAdvisor api={api} /></Field>),
-    item('codex', 'helpers', 'Codex helper', 'claude delegation level model effort fast runs limits', <Field scope="This server"><GlobalCodexLevel api={api} /></Field>),
+    item('agents-roles', 'helpers', 'Agents & roles', 'agents roles models helpers main ai model background jobs suggest groups tab name description brief friday new tabs test tabs implementer lane codex level codex helper delegation fast runs advisor second advisor second opinion claude advisor claude code advisor built-in advisor advisormodel reviewers review reviewer consult decide critical normal light latest model effort claude codex antigravity agy gemini neon hydrogen carbon vertex google foundry sign-in fable opus haiku gpt local credits', <Field scope="This server"><AgentsRoles api={api} update={update} onOpenSpend={() => choose('spend')} onOpenUsage={onOpenUsage} /></Field>),
+    item('optimizations', 'optimize', 'Agent optimizations', 'optimization optimizations performance cost tokens save saving context compact compaction trim effort default medium by job cap ceiling xhigh max connectors mcp tools unplug reuse test tabs reviewers warm quiet wake pings watches verification gates proof rules lean right-size toolbelt recycling', <OptimizationSettings api={api} onOpenGroup={group => choose(group)} />),
+    item('spend-limits', 'spend', 'Spend limits', 'spend cost money dollars usd budget daily limit cap paid sign-in route vertex gemini api key azure foundry pause paused raise passkey today', <Field scope="This server"><SpendLimits api={api} /></Field>),
     item('commit-gate', 'gates', 'Commit gate', 'commit gate verified trailer stamp verification observe enforce block false block rate git', <Field scope="This server"><GlobalCommitGate api={api} /></Field>),
     item('auto-merge', 'gates', 'Auto-merge', 'auto merge automerge branch main worker review approved trust ladder observe enforce revert risk', <Field scope="This server"><AutoMergeSettings api={api} /></Field>),
     item('learning', 'upkeep', 'Learning from feedback', 'learn learning lessons feedback self-learning reward punishment correct mistake memory remember improve', <Field scope="This server"><LearningSettings api={api} /></Field>),
@@ -154,6 +204,11 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
   // Desktop always shows a page: General until you choose another. A phone starts on the index.
   const current = selected ?? (wide ? 'general' : null)
   const visible = searching ? items.filter(item => matchesSetting(item, query)) : items.filter(item => item.group === current)
+  // The command history stays mounted, hidden, once it has shown: another page or a Settings search must not drop a
+  // delete that is still waiting for the server, or its result. It goes after the shown entries.
+  const [keepHistory, setKeepHistory] = useState(false)
+  if (!keepHistory && visible.some(item => item.id === 'command-history')) setKeepHistory(true)
+  const kept = keepHistory ? items.filter(item => item.id === 'command-history' && !visible.includes(item)) : []
   const group = SETTINGS_GROUPS.find(group => group.id === current)
   // Opened from /chat/?go=notifications: show the notification switch, not the top of its group.
   useEffect(() => { if (start === 'notifications') body.current?.querySelector('[data-setting="notifications"]')?.scrollIntoView({ block: 'start' }) }, [start])
@@ -209,7 +264,8 @@ export function Settings({ api, prefs, update, rejectedZone, onReload, onClose, 
       {searching ? <><div className="preferences-content-heading"><span className="preferences-eyebrow">Search results</span><h3>{visible.length} {visible.length === 1 ? 'match' : 'matches'}</h3><p role="status">Results for “{query.trim()}”</p></div>{!visible.length && <div className="preferences-empty"><Search size={24} aria-hidden="true" /><h4>No matching settings</h4><p>Try “folder”, “notifications”, “font” or “browser”.</p><button type="button" className="secondary" onClick={() => { setQuery(''); search.current?.focus() }}>Clear search</button></div>}</>
         : group ? <div className="preferences-content-heading"><button type="button" className="preferences-back" onClick={back}><ArrowLeft size={16} aria-hidden="true" />All settings</button><h3 ref={heading} tabIndex={-1}>{group.title}</h3><p>{group.description}</p></div>
         : <div className="preferences-index">{navigation('index')}</div>}
-      <div className="preferences-list">{visible.map((item, index) => <section key={item.id} className="preferences-entry" aria-label={item.title} data-setting={item.id}>{searching && (index === 0 || visible[index - 1].group !== item.group) && <button type="button" className="preferences-result-group" onClick={() => choose(item.group, true)}>{SETTINGS_GROUPS.find(group => group.id === item.group)!.title}<ChevronRight size={13} aria-hidden="true" /></button>}{item.content}</section>)}</div>
+      {/* One keyed list, so the history keeps its state when it moves between shown and kept. */}
+      <div className="preferences-list">{[...visible, ...kept].map((item, index) => <section key={item.id} className="preferences-entry" aria-label={item.title} data-setting={item.id} hidden={index >= visible.length}>{searching && index < visible.length && (index === 0 || visible[index - 1].group !== item.group) && <button type="button" className="preferences-result-group" onClick={() => choose(item.group, true)}>{SETTINGS_GROUPS.find(group => group.id === item.group)!.title}<ChevronRight size={13} aria-hidden="true" /></button>}{item.content}</section>)}</div>
     </div></div>
     </LevelUndoProvider>
   </dialog>

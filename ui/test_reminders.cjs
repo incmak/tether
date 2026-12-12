@@ -34,7 +34,7 @@ function loadReminders(tetherZone = 'Asia/Kolkata') {
   const zone = loadSource('zone.ts')
   zone.setTetherZone(tetherZone)
   // The polling hook is not called. Load the real chrono-node package via its CJS exports.
-  return loadSource('reminders.ts', name => name === './zone' ? zone : name === './hooks' ? {} : require(name))
+  return loadSource('reminders.ts', name => name === './zone' ? zone : ['./hooks', './outbox'].includes(name) ? {} : require(name))
 }
 
 if (process.argv[2] === '--elapsed-across-device-dst') {
@@ -124,11 +124,54 @@ test('labels use the New York day and the offset of the displayed time', () => {
   const labels = [
     ['2026-11-18T15:00:00Z', 'Today 10:00'], ['2026-11-19T15:00:00Z', 'Tomorrow 10:00'],
     ['2026-11-17T23:00:00Z', 'Yesterday 18:00'], ['2026-11-25T15:00:00Z', 'Wed 25 Nov 10:00'],
-    ['2027-11-25T15:00:00Z', 'Thu 25 Nov 2027 10:00'], ['2026-11-18T19:00:00Z', 'Today 14:00'],
+    ['2025-11-25T15:00:00Z', 'Tue 25 Nov 2025 10:00'], ['2026-11-18T19:00:00Z', 'Today 14:00'],
   ]
   for (const [iso, expected] of labels) assert.equal(whenLabel(seconds(iso), NOW), expected)
   assert.equal(fullLabel(seconds('2026-11-19T15:00:00Z')), 'Thu 19 Nov 2026, 10:00 UTC-05:00')
   assert.equal(fullLabel(seconds('2026-07-01T14:00:00Z')), 'Wed 1 Jul 2026, 10:00 UTC-04:00')
+})
+
+test('the offline save body carries the instant shown in the hint', async t => {
+  const { deviceWallTime, wallInstant, fullLabel } = loadReminders()
+  const labels = {
+    'America/New_York': {
+      '2026-03-08T02:30': 'Sun 8 Mar 2026, 03:30 UTC-04:00',
+      '2026-11-01T01:30': 'Sun 1 Nov 2026, 01:30 UTC-04:00',
+      '2026-03-07T10:00': 'Sat 7 Mar 2026, 10:00 UTC-05:00',
+      '2026-03-08T10:00': 'Sun 8 Mar 2026, 10:00 UTC-04:00',
+      '2026-07-14T10:00': 'Tue 14 Jul 2026, 10:00 UTC-04:00',
+    },
+    'Europe/Berlin': {
+      '2026-03-29T02:30': 'Sun 29 Mar 2026, 03:30 UTC+02:00',
+      '2026-10-25T02:30': 'Sun 25 Oct 2026, 02:30 UTC+02:00',
+      '2026-07-14T10:00': 'Tue 14 Jul 2026, 10:00 UTC+02:00',
+    },
+    'Asia/Kolkata': { '2026-03-08T10:00': 'Sun 8 Mar 2026, 10:00 UTC+05:30' },
+    'America/Havana': {
+      '2026-03-08T00:30': 'Sun 8 Mar 2026, 01:30 UTC-04:00',
+      '2026-07-14T10:00': 'Tue 14 Jul 2026, 10:00 UTC-04:00',
+    },
+  }
+  for (const { zone, when } of require('../server/fixtures/wall_time_vectors.json')) {
+    await t.test(`${zone} ${when}`, () => {
+      const instant = wallInstant(when, zone)
+      assert.ok(Number.isFinite(instant))
+      const hint = fullLabel(instant, null, zone)
+      if (labels[zone][when]) assert.equal(hint, labels[zone][when])
+      const body = deviceWallTime({ when, zone })
+      assert.deepEqual(body, { due: instant, zone })
+      assert.equal(fullLabel(body.due, null, body.zone), hint)
+    })
+  }
+})
+
+test('wall times preserve seconds and reject inputs the device cannot resolve', () => {
+  const { wallInstant } = loadReminders()
+  assert.equal(wallInstant('2026-03-08T02:30:59', 'America/New_York'), seconds('2026-03-08T07:30:59Z'))
+  assert.equal(wallInstant('2027-03-14T10:00', 'Not/AZone'), null)
+  for (const when of ['18:00:00', '2027-02-30T10:00', '2027-03-14T24:00']) {
+    assert.equal(wallInstant(when, 'UTC'), null, when)
+  }
 })
 
 test('repeat labels use the anchor weekday in IST', () => {
@@ -289,7 +332,7 @@ test('service worker sends the occurrence and opens Reminders from a stale notic
   }
   const file = path.join(__dirname, 'public/sw.js')
   vm.runInNewContext(readFileSync(file, 'utf8'), {
-    self, Date: { now: () => assert.fail('Snooze must use the server clock') },
+    self, URL, Date: { now: () => assert.fail('Snooze must use the server clock') },
     fetch: async (url, options) => {
       calls.push({ url, ...structuredClone(options), body: JSON.parse(options.body) })
       if (status === 409) await new Promise(resolve => { release = resolve })
@@ -325,7 +368,7 @@ test('service worker sends the occurrence and opens Reminders from a stale notic
   assert.deepEqual(calls[2], post('done', { id: 'R1', occ: 2 }))
   assert.equal(shown[1]?.title, 'Reminder: not done')
   assert.match(shown[1].body, /Reminder R1 was deleted\./)
-  assert.deepEqual(shown[1].data, { go: 'reminders' })
+  assert.deepEqual(shown[1].data, { go: 'reminders', reminder: 'R1' })
   status = 409
   const staleAction = click('reminder-snooze')
   await push(3)
@@ -338,9 +381,17 @@ test('service worker sends the occurrence and opens Reminders from a stale notic
   const error = active.get('reminder-R1-action')
   assert.equal(error.title, 'Reminder changed')
   assert.equal(error.body, stale)
-  assert.deepEqual(error.data, { go: 'reminders' })
+  assert.deepEqual(error.data, { go: 'reminders', reminder: 'R1' })
   assert.equal(shown[1].tag, 'reminder-R1-action')
   assert.deepEqual(opened, [], 'actions do not open a tab')
   await fire('notificationclick', { action: '', notification: { ...error, close() {} } })
-  assert.deepEqual(opened, ['/chat/?go=reminders'])
+  assert.deepEqual(opened, ['/chat/?go=reminders&reminder=R1'])
+  // B1241: an open Tether window gets the reminder too, and opens on it.
+  const sent = []
+  self.location = { origin: 'https://tether.test' }
+  self.clients.matchAll = async () => [{ url: 'https://tether.test/chat/', focused: true, postMessage: data => sent.push(structuredClone(data)), focus: async () => undefined }]
+  // The server's push data names the page (reminders.payload).
+  await fire('notificationclick', { action: '', notification: { ...notification, data: { ...notification.data, go: 'reminders' }, close() {} } })
+  assert.deepEqual(sent, [{ go: 'reminders', reminder: 'R1' }])
+  assert.equal(opened.length, 1)
 })

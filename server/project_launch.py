@@ -103,8 +103,28 @@ def own_settings(args):
     return False
 
 
+def _claude_optimizations(args):
+    try:
+        import optimizations
+        settings, applied = optimizations.optimization_args('claude', args) or ({}, [])
+        optimizations.log_launch('claude', applied)
+        return settings
+    except Exception:  # A failed optimization must leave the project settings and advisor intact.
+        return {}
+
+
+def _log_claude_own_settings(args):
+    if not any(arg in CLAUDE_PLAIN for arg in args):
+        try:
+            import optimizations
+            optimizations.log_launch('claude', [])
+        except Exception:
+            pass
+
+
 def claude_args(pid, args, group=None):
     if own_settings(args):
+        _log_claude_own_settings(args)
         return args
     import projects
     folder = projects.bundle(pid)
@@ -120,7 +140,7 @@ def claude_args(pid, args, group=None):
     # .claude/ folder, so nothing that only --add-dir loads (skills, commands, agents) is lost.
     settings['permissions'] = {'additionalDirectories': [str(folder), str(projects.bundle(group['pid']))] if group else [str(folder)]}
     settings.update(advisor)
-    return ['--settings', json.dumps(settings), *args]
+    return ['--settings', json.dumps({**_claude_optimizations(args), **settings}), *args]
 
 
 def advisor_settings(pid):
@@ -151,10 +171,11 @@ def mark_pane(value):
 
 
 def claude_plain_args(args):
-    """A Claude tab outside any project gets only the global advisor choice."""
+    """A Claude tab outside any project gets global optimizations and the advisor choice."""
     if own_settings(args):
+        _log_claude_own_settings(args)
         return args
-    entry = advisor_settings(None)
+    entry = {**_claude_optimizations(args), **advisor_settings(None)}
     return ['--settings', json.dumps(entry), *args] if entry else args
 
 
@@ -716,6 +737,48 @@ def codex_args(pid, args, group=None, cwd=None):
     options = args[:args.index('--')] if '--' in args else args
     if any(arg in CODEX_PLAIN for arg in options):
         return args
+    result = _codex_project_args(pid, args, options, group, cwd)
+    try:
+        import optimizations
+        result, applied = optimizations.optimization_args('codex', result) or (result, [])
+        optimizations.log_launch('codex', applied)
+    except Exception:  # A failed optimization must leave the project and standing rules intact.
+        pass
+    try:
+        if not _sets_config(options, NUDGE_KEY) and agent_started_tab():
+            result = ['-c', NUDGE_KEY + '=true', *result]
+    except Exception:  # A failed tmux read keeps the nudge: the user may still answer it.
+        pass
+    return result
+
+
+# Codex 0.170 and later ask "Switch to <model> for lower credit usage?" near a rate limit. Nobody answers that dialog in
+# a tab an agent started, so it stalls a review or a delegate run. Mak's own tabs keep it (B1214).
+NUDGE_KEY = 'notice.hide_rate_limit_model_nudge'
+
+
+def _sets_config(options, key):
+    return any(value.partition('=')[0].strip() == key for value in _option(options, '-c', '--config'))
+
+
+def agent_started_tab():
+    """True when this pane is a tab that Tether started for an agent: it has a helper record (agent_tab_cli start,
+    advisor, test tab) or is a reviewer. delegate.start sets both before it types the launch, and they stay on the pane,
+    so a resume, wake or restart in the same pane sees them too."""
+    pane = os.environ.get('TMUX_PANE', '')
+    if not os.environ.get('TMUX') or not re.fullmatch(r'%[0-9]+', pane):
+        return False
+    shown = _tmux('display-message', '-p', '-t', pane, '#{pane_id}\t#{@tether_role}\t#{@tether_helper}')
+    found, role, raw = (shown.stdout.rstrip('\n').split('\t', 2) + ['', '', ''])[:3]
+    if shown.returncode or found != pane:
+        return False
+    if role == 'reviewer':
+        return True
+    import helper_tabs
+    return helper_tabs._record(raw) is not None
+
+
+def _codex_project_args(pid, args, options, group, cwd):
     import autonomy
     import codex_level
     # Children inherit the root developer_instructions, and Codex rebuilds them after compaction. Do not set
@@ -822,6 +885,18 @@ def launch(agent, args):
 
 MOVED_NOTE = ('This tab moved here from another project. Until it restarts, it may not have file access to this '
               'project folder.')
+STACK_NOTE = ('This tab started outside this stack, or the stack changed its project. Until it restarts, it may not '
+              'have file access to the stack project folder.')
+
+
+def started_mark():
+    """This pane's @project_rev: the project and stack revisions its agent started with (record_revision). None
+    outside tmux or on a tmux failure."""
+    pane = os.environ.get('TMUX_PANE', '')
+    if not os.environ.get('TMUX') or not re.fullmatch(r'%[0-9]+', pane):
+        return None
+    shown = _tmux('display-message', '-p', '-t', pane, '#{@project_rev}')
+    return None if shown.returncode else shown.stdout.strip()
 
 
 def live_project(pid):
@@ -846,11 +921,17 @@ def hook(pid):
         live = live_project(pid)
         group = current_group()
         text = projects.render(live, 'claude', group=group, backlog_project=backlog.project_name())
-        if live == pid:
+        # File access holds the folders granted at start (claude_args). Record the new revision only when the start
+        # granted every folder the tab needs now; else the stale mark stays (projects.marks) until a restart (B631).
+        started = started_mark() if live == pid else None
+        stack_ok = started is not None and (not group or projects.started_stack(started) == group['pid'])
+        if live == pid and stack_ok:
             record_revision(pid, group)
         elif text:
-            # The stale mark stays (projects.marks): file access still holds the old project folder until a restart.
-            text += '\n\n' + MOVED_NOTE
+            if live != pid:
+                text += '\n\n' + MOVED_NOTE
+            elif started is not None:
+                text += '\n\n' + STACK_NOTE
     except Exception:  # noqa: BLE001 - a hook must never stop a session
         return
     if text:

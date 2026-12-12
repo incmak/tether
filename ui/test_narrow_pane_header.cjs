@@ -1,7 +1,7 @@
 // B378 workspace header interactions against an existing build. All requests use fixtures.
 const assert = require('node:assert/strict')
 const path = require('node:path')
-const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const origin = 'http://127.0.0.1:5378'
@@ -12,7 +12,6 @@ const panes = ['Alpha', 'Beta', 'Gamma', 'Delta'].map((name, index) => ({
 }))
 const selected = panes[0]
 const chatFailure = 'Fixture conversation unavailable'
-const savedPrefs = { prefs: {}, version: 1 }
 
 async function main() {
   const browser = await getBrowser({ local: true })
@@ -24,6 +23,7 @@ async function main() {
       'The browser must match the real desktop workspace media query at 1280×800')
 
     const errors = [], writes = []
+    let storedPrefs
     let failChat = false
     page.on('pageerror', error => errors.push(error.message))
     await page.routeWebSocket('**/*', socket => socket.close())
@@ -36,8 +36,9 @@ async function main() {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
         if (request.method() !== 'GET') {
           writes.push({ endpoint, method: request.method(), body: request.postData() })
-          return route.fulfill({ json: endpoint === 'prefs' ? savedPrefs : { ok: true } })
+          return route.fulfill({ json: endpoint === 'prefs' ? storedPrefs.post(request.postDataJSON()) : { ok: true } })
         }
+        if (endpoint === 'prefs') return route.fulfill({ json: storedPrefs.get() })
         if (endpoint === 'stream') return route.fulfill({ status: 204 })
         const pane = panes.find(item => item.id === url.searchParams.get('session')) ?? selected
         if (endpoint === 'chat') {
@@ -48,7 +49,7 @@ async function main() {
         const responses = {
           'autonomy/review': emptyApiFixtures['autonomy/review'],
           reminders: emptyApiFixtures.reminders,
-          sessions: { sessions: panes, default_thread: selected.thread }, prefs: savedPrefs,
+          sessions: { sessions: panes, default_thread: selected.thread },
           footer: { observed: true }, host: { name: 'Fixture' }, 'projects/marks': {}, 'projects/backlog': { text: '' },
           'side-shells': { shells: [] }, 'work/board': { revision: 1, projects: [], items: [], stages: [] },
           undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
@@ -85,9 +86,13 @@ async function main() {
           desks: { [session]: { count, cols, row, panes: panes.slice(0, count).map(pane => pane.id), focus: 0 } } },
       }
       await page.goto(origin)
+      storedPrefs = prefsStore({ prefs })
       await page.evaluate(prefs => {
+        indexedDB.deleteDatabase('tether-prefs')
         localStorage.setItem('tmux-chat.prefs.synced', '1')
         localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify(prefs))
+        localStorage.removeItem('tmux-chat.prefs.pending')
+        for (const key of Object.keys(localStorage)) if (key.startsWith('tmux-chat.prefs.queue.')) localStorage.removeItem(key)
       }, prefs)
       await page.goto(`${origin}/chat/?session=${encodeURIComponent(selected.id)}`)
       await panel.waitFor()
@@ -184,8 +189,8 @@ async function main() {
     assert.ok(await focused(keys), 'Returning to chat must restore focus to the … button')
     console.log(`ok terminal opens with focus on the pressed header toggle and closes with focus on the … button (${narrow}px slot)`)
 
-    // The 48px rail frees 12px across three equal slots. The slot remains in the same fold range.
-    await widthIn('Keyboard activation', 397, 399)
+    // Search and terminal fold at 420px. The slot picker stays in the header above 320px.
+    await widthIn('Keyboard activation', 320, 420)
     const [pinResponse] = await Promise.all([
       page.waitForResponse(response => {
         const request = response.request()
@@ -196,8 +201,10 @@ async function main() {
     ])
     await menu.waitFor({ state: 'hidden' })
     const focusAfterPin = await focused(keys)
-    assert.deepEqual(pinResponse.request().postDataJSON().changes.sidePins, [{ pane: selected.id }],
+    const sidePins = [{ pane: selected.id }]
+    assert.deepEqual(pinResponse.request().postDataJSON().changes.sidePins, sidePins,
       'Pin to side tab must save the selected pane in the mocked prefs request')
+    assert.deepEqual((await pinResponse.json()).prefs.sidePins, sidePins, 'The response must include the saved side pin')
 
     await activateMenuItem('Open terminal')
     await liveTerminal.waitFor()
@@ -239,7 +246,7 @@ async function main() {
     await page.mouse.click(zoom.x, zoom.y)
     const showAllSlots = header.getByRole('button', { name: 'Show all slots (Alt+Z)', exact: true })
     await showAllSlots.waitFor()
-    assert.equal(await page.locator('.workspace .slot').count(), 1, 'A mouse click in the short-row menu zooms the selected slot')
+    assert.equal(await page.locator('.workspace .slot:not([hidden])').count(), 1, 'A mouse click in the short-row menu zooms the selected slot')
     await showAllSlots.click()
     await page.getByRole('separator', { name: 'Resize rows' }).waitFor()
     await keys.click()
@@ -259,7 +266,7 @@ async function main() {
 
     await page.setViewportSize({ width: 1280, height: 500 })
     await open(4, { cols: { 4: [0.25] }, row: 0.15 })
-    const lastMenuButton = menu.getByRole('button').last()
+    const lastMenuButton = menu.getByRole('button', { disabled: false }).last()
     await tabToMenuItem(lastMenuButton)
     const beforeShrink = await menu.evaluate(element => ({ scrollTop: element.scrollTop, maxHeight: element.style.maxHeight }))
     assert.ok(beforeShrink.scrollTop > 0, 'Tab to the last … menu button must scroll the short menu')
@@ -322,7 +329,8 @@ async function main() {
     // Four slots form a 2×2 grid. Set an unequal column split to reach the smallest tier at the same viewport.
     await open(4, { cols: { 4: [0.25] } })
     const smallest = await widthIn('Slot actions from the menu', 0, 320)
-    await show('Smallest slot', { badge: false, swap: false, zoom: false })
+    await show('Smallest slot', { badge: true, swap: false, zoom: false })
+    assert.equal(await tools.badge.textContent(), '1', 'The slot number stays visible when its picker and Zoom fold')
     await activateMenuItem('Show another pane here')
     await closePickerWithEscape()
     console.log(`ok Enter opens the slot picker and Escape closes it (${smallest}px slot)`)
@@ -333,7 +341,7 @@ async function main() {
     await scrollToMenuButton(menu.getByRole('button').last())
     await menuItem('Zoom this slot Alt+Z').click()
     await showAllSlots.waitFor()
-    assert.equal(await page.locator('.workspace .slot').count(), 1, 'Zoom only shows the selected slot')
+    assert.equal(await page.locator('.workspace .slot:not([hidden])').count(), 1, 'Zoom only shows the selected slot')
     const zoomed = await widthIn('Zoomed slot', 420)
     await show('Zoomed slot', { search: true })
     assert.ok(await focused(keys), 'Zoom must restore focus to the … button')
@@ -367,12 +375,18 @@ async function main() {
     }
     await assertWideSlots()
     await tools.terminal.focus()
+    const panelShortcuts = header.getByRole('group', { name: 'Panel shortcuts' })
+    for (const name of [/^Terminal panel/, 'Changes', 'Browser', 'Files']) {
+      await page.keyboard.press('Tab')
+      assert.ok(await focused(panelShortcuts.getByRole('button', { name })), `Tab must reach the ${name} panel shortcut`)
+    }
     await page.keyboard.press('Tab')
     assert.ok(await focused(keys), 'Tab must focus the … button in slot 1')
     assert.equal(await selectedSlot.getAttribute('data-slot'), '0', 'Slot 1 starts selected')
     await clickSecondChat()
     await page.locator(`${secondSlot}.focused`).waitFor()
-    assert.ok(await page.evaluate(() => document.activeElement === document.body), 'Clicking the empty chat in slot 2 must leave focus on the body')
+    // B1207: clicking the empty chat area in an unfocused desktop slot puts focus in that slot's composer.
+    assert.ok(await focused(page.locator(`${secondSlot} .composer textarea`)), 'Clicking the empty chat in slot 2 must focus its composer')
 
     const resizeSlot = async (axis, size) => {
       await panel.evaluate((element, axis) => {
@@ -416,7 +430,8 @@ async function main() {
       await tabToMenuItem(menuItem(item))
       await clickSecondChat()
       await menu.waitFor({ state: 'detached' })
-      const bodyAfterClick = await page.evaluate(() => document.activeElement === document.body)
+      // B1207: clicking the empty chat area in an unfocused desktop slot puts focus in that slot's composer.
+      const composerAfterClick = await focused(page.locator(`${secondSlot} .composer textarea`))
       const selectedAfterClick = await selectedSlot.getAttribute('data-slot')
       if (viewport) {
         await resizeSlot('width', { width: viewport, height: 800 })
@@ -425,14 +440,14 @@ async function main() {
       }
       outsidePressResults.push({
         name,
-        bodyAfterClick,
+        composerAfterClick,
         selectedAfterClick,
         triggerFocused: await focused(keys),
         selectedSlot: await selectedSlot.getAttribute('data-slot'),
       })
     }
     assert.deepEqual(outsidePressResults, outsidePressCases.map(({ name }) => ({
-      name, bodyAfterClick: true, selectedAfterClick: '1', triggerFocused: false, selectedSlot: '1',
+      name, composerAfterClick: true, selectedAfterClick: '1', triggerFocused: false, selectedSlot: '1',
     })), 'An outside click and any following resize must leave slot 2 selected and focus away from slot 1’s … button')
     console.log('ok clicking outside the menu keeps slot 2 selected and focus away from the … button through dismissal and both fold breakpoints')
 

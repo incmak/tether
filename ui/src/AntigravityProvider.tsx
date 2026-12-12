@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { ChevronRight } from 'lucide-react'
 import { errorText } from './api'
+import { withApproval } from './approval'
 import type { AntigravityProvider, Api } from './api'
 import { FoundryTag } from './CodexProvider'
 import { useHost } from './host'
@@ -9,7 +10,7 @@ import './AntigravityProvider.css'
 const CHANGED = 'tether:antigravity-provider'
 const PROVIDERS = { google: 'Google sign-in', gemini: 'Gemini API key' } as const
 
-function useAntigravityProvider(api: Api) {
+function useAntigravityProvider(api: Api, refresh = 0) {
   const [data, setData] = useState<AntigravityProvider | null>(null)
   const [loadError, setLoadError] = useState('')
   const [attempt, setAttempt] = useState(0)
@@ -26,7 +27,7 @@ function useAntigravityProvider(api: Api) {
       failure => { if (!controller.signal.aborted) setLoadError(errorText(failure)) },
     )
     return () => { controller.abort(); window.removeEventListener(CHANGED, changed) }
-  }, [api, attempt])
+  }, [api, attempt, refresh])
   return { data, loadError, retry: () => { setLoadError(''); setAttempt(value => value + 1) } }
 }
 
@@ -49,9 +50,9 @@ export function ShellStartOptions({ api, ready, disabled, onStart }: {
 type Change = { provider: AntigravityProvider['provider'] } | { key: string } | { clear: true }
 
 // The switch in Plan usage, beside the Claude and Codex accounts.
-export function AntigravityProviderSwitch({ api }: { api: Api }) {
+export function AntigravityProviderSwitch({ api, refresh = 0 }: { api: Api; refresh?: number }) {
   const host = useHost()
-  const { data, loadError, retry } = useAntigravityProvider(api)
+  const { data, loadError, retry } = useAntigravityProvider(api, refresh)
   const [key, setKey] = useState('')
   const [editing, setEditing] = useState(false)
   const [removing, setRemoving] = useState(false)
@@ -80,7 +81,10 @@ export function AntigravityProviderSwitch({ api }: { api: Api }) {
     setPending(true)
     setError('')
     try {
-      const result = await api<AntigravityProvider>('antigravity-provider', body, undefined, undefined, 20_000)
+      // The Gemini API key makes every new Antigravity tab paid, so the server asks for your passkey (B1223).
+      const result = 'provider' in body && body.provider === 'gemini'
+        ? await withApproval<AntigravityProvider>(api, 'antigravity-provider', 'spend-raise', body)
+        : await api<AntigravityProvider>('antigravity-provider', body, undefined, undefined, 20_000)
       if ('key' in body || 'clear' in body) {
         restoreFocus.current = result.key_set ? 'replace' : 'input'
         setKey('')
@@ -102,6 +106,7 @@ export function AntigravityProviderSwitch({ api }: { api: Api }) {
 
   return <div className="antigravity-provider">
     {data ? <>
+      {data.account_warning && <p className="provider-warning" role="alert">{data.account_warning}</p>}
       <fieldset className="choice" aria-busy={pending}>
         <legend>Sign-in for new Antigravity tabs</legend>
         <div className="segmented">{(['google', 'gemini'] as const).map(provider =>
@@ -115,6 +120,9 @@ export function AntigravityProviderSwitch({ api }: { api: Api }) {
         <p className="hint">{data.provider === 'gemini'
           ? `New Antigravity tabs on ${host} use the Gemini API key. Google bills the key's project. Running tabs keep their sign-in.`
           : 'New Antigravity tabs use your Google sign-in. Running tabs keep their credential.'}</p>
+        {data.launch_mode && <p className="hint agy-launch-mode">{data.launch_mode === 'auto'
+          ? 'New Antigravity tabs start in Auto mode.'
+          : 'New Antigravity tabs start in Default mode (terminal sandbox unavailable).'}</p>}
       </fieldset>
       {data.key_set && <div className="agy-key-saved">
         <p className="hint" role="status">A key is saved on this server.</p>

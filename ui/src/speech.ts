@@ -36,7 +36,8 @@ let ttsDown = false
 const holdPrefix = 'tether-read-aloud-hold:'
 const playName = 'tether-read-aloud-play'
 const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined
-const channel = locks && typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('tether-read-aloud') : undefined
+const channel = typeof window !== 'undefined' && locks && typeof BroadcastChannel !== 'undefined'
+  ? new BroadcastChannel('tether-read-aloud') : undefined
 const ownHolds = new Set<string>()
 const watchedHolds = new Set<string>()
 const endedHolds = new Set<string>()
@@ -85,7 +86,7 @@ if (channel) {
     if (data?.t === 'hold' || data?.t === 'release') void refreshHeld()
   }
 }
-if (locks) window.addEventListener('focus', () => void refreshHeld())
+if (typeof window !== 'undefined' && locks) window.addEventListener('focus', () => void refreshHeld())
 
 /** How long Live waits for other tabs to stop reading aloud before it gives up. The mic stays closed. */
 export const READ_ALOUD_STOP_MS = 5000

@@ -18,6 +18,8 @@ from unittest import mock
 SPEC = importlib.util.spec_from_file_location('tether_installer', Path(__file__).resolve().parents[1] / 'install.py')
 installer = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(installer)
+host_occupied_ports = installer.occupied_ports
+PORT_FIXTURE_PATH = Path(__file__).resolve().parent / 'fixtures/installer_ports'
 
 
 class InstallTests(unittest.TestCase):
@@ -51,16 +53,20 @@ class InstallTests(unittest.TestCase):
             path = self.bin / name
             path.write_text(script)
             path.chmod(0o755)
-        patch = mock.patch.dict(os.environ, HOME=str(self.home), PATH=str(self.bin), INSTALL_TEST_LOG=str(self.log))
-        patch.start()
-        self.addCleanup(patch.stop)
+        python_path = os.pathsep.join(filter(None, (str(PORT_FIXTURE_PATH), os.environ.get('PYTHONPATH'))))
+        self.enterContext(mock.patch.dict(os.environ, HOME=str(self.home), PATH=str(self.bin),
+                                          INSTALL_TEST_LOG=str(self.log), PYTHONPATH=python_path))
         os.environ.pop('TETHER_WHISPER_PROMPT', None)
         os.environ.pop('MOBILE_TMUX_WHISPER_PROMPT', None)
-        # Bind only a kernel-assigned port; never bind or probe port 7683.
-        self.sock = socket.socket()
-        self.sock.bind(('127.0.0.1', 0))
-        self.port = self.sock.getsockname()[1]
-        self.sock.close()
+        # Fake services only need stable option values. Replace the OS probes
+        # so the real installer can still validate the range, owners and reservations.
+        sockets = mock.Mock(wraps=socket)
+        sockets.socket = mock.MagicMock()
+        self.enterContext(mock.patch.multiple(installer, occupied_ports=mock.Mock(return_value=set()), socket=sockets))
+        self.port = 18083
+
+    def use_host_ports(self):
+        self.enterContext(mock.patch.multiple(installer, occupied_ports=host_occupied_ports, socket=socket))
 
     def plan(self, *args):
         parsed = installer.parser().parse_args(['--plan', '--port', str(self.port), '--no-terminal', *args])
@@ -169,6 +175,7 @@ class InstallTests(unittest.TestCase):
                 self.apply(plan)
 
     def test_time_wait_rows_do_not_hold_a_port(self):
+        self.use_host_ports()
         rows = ('  sl  local_address rem_address   st\n'
                 '   0: 0100007F:1E03 0100007F:9C40 06 0\n'
                 '   1: 0100007F:1E04 00000000:0000 0A 0\n')
@@ -353,6 +360,7 @@ class InstallTests(unittest.TestCase):
         self.assertTrue(all(call[1] == '--user' and call[2] in ('show-environment', 'list-unit-files') for call in self.calls()))
 
     def test_picks_a_port_after_a_bound_socket(self):
+        self.use_host_ports()
         with socket.socket() as sock:
             sock.bind(('0.0.0.0', 0))
             port = sock.getsockname()[1]
@@ -379,7 +387,6 @@ class InstallTests(unittest.TestCase):
         self.assertFalse(plan['options']['push'])
 
     def test_reapply_accepts_only_a_port_owned_by_the_saved_service(self):
-        self.apply(self.plan())
         original = installer.probe
 
         def probe(*args):
@@ -388,8 +395,11 @@ class InstallTests(unittest.TestCase):
             return original(*args)
 
         with socket.socket() as sock:
-            sock.bind(('0.0.0.0', self.port))
+            sock.bind(('0.0.0.0', 0))
+            self.port = sock.getsockname()[1]
+            self.apply(self.plan())
             sock.listen()
+            self.use_host_ports()
             with mock.patch.object(installer, 'probe', side_effect=probe):
                 plan = self.plan()
             self.assertTrue(next(check['ok'] for check in plan['checks'] if check['name'] == 'chat port'))
@@ -654,12 +664,13 @@ class InstallTests(unittest.TestCase):
         on = self.plan('--ask-bridge')
         self.apply(on)
         data = json.loads(settings.read_text())
-        bridge = data['hooks']['PreToolUse'][-1]
-        self.assertEqual(bridge['matcher'], 'AskUserQuestion')
-        self.assertEqual(bridge['hooks'][0]['timeout'], 600)
-        self.assertEqual(bridge['hooks'][0]['statusMessage'], 'Question sent to Tether · back here in 30 s unless answered there')
+        bridge = data['hooks']['PermissionRequest'][-1]
+        self.assertEqual(set(bridge), {'hooks'})
+        self.assertEqual(bridge['hooks'][0]['timeout'], 43200)
+        self.assertNotIn('statusMessage', bridge['hooks'][0])
         self.assertTrue(self.plan()['options']['ask_bridge'])
-        self.assertEqual(data['hooks']['PreToolUse'][:-1], original['hooks']['PreToolUse'])
+        for event, groups in original['hooks'].items():
+            self.assertEqual(data['hooks'][event][:len(groups)], groups)
         for event, groups in original['hooks'].items():
             for group in groups:
                 self.assertEqual(group['hooks'][0].get('timeout'), None if event == 'SubagentStop' else 1)
@@ -670,40 +681,82 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(json.loads(settings.read_text()), original)
         self.assertFalse(self.plan()['options']['ask_bridge'])
 
-    def test_ask_bridge_independent_of_passive_hooks_and_uninstall(self):
+    def test_ask_bridge_warns_when_completion_hooks_are_partial_but_still_installs(self):
         settings = self.home / '.claude/settings.json'
         settings.parent.mkdir()
-        self.apply(self.plan('--ask-bridge'))
-        data = json.loads(settings.read_text())
-        self.assertEqual(list(data['hooks']), ['PreToolUse'])
-        self.assertEqual(len(data['hooks']['PreToolUse']), 1)
-        self.apply(self.plan('--uninstall'))
-        self.assertEqual(json.loads(settings.read_text()), {'hooks': {}})
+        lifecycle = installer.claude_hook_entries(self.repo)
+        settings.write_text(json.dumps({'hooks': {'PreToolUse': [lifecycle['PreToolUse']],
+                                                  'PostToolUse': [lifecycle['PostToolUse']]}}))
+        warning = "The ask bridge shows cards only in sessions where Tether's Claude hooks run. Install them with --hooks."
+        plan = self.plan('--ask-bridge', '--no-hooks')
+        self.assertIn(warning, plan['warnings'])
+        with mock.patch('builtins.print') as output:
+            installer.print_plan(plan)
+        output.assert_any_call('Warning: ' + warning)
+        self.apply(plan)
+        entry = installer.ask_bridge_entries(self.repo)['PermissionRequest']
+        self.assertIn(entry, json.loads(settings.read_text())['hooks']['PermissionRequest'])
 
-    def test_ask_bridge_wait_clamped_saved_and_existing_hook_updated(self):
+    def test_ask_bridge_keeps_existing_lifecycle_hooks_with_hooks_option_off(self):
+        (self.repo / 'server').mkdir()
+        (self.repo / 'server/claude_hooks.py').touch()
         settings = self.home / '.claude/settings.json'
         settings.parent.mkdir()
-        self.assertEqual(self.plan()['options']['ask_bridge_wait'], 30)
-        for value, seconds in [('1', 5), ('47', 47), ('999', 120)]:
-            plan = self.plan('--ask-bridge', '--ask-bridge-wait', value)
-            self.assertEqual(plan['options']['ask_bridge_wait'], seconds)
-            self.apply(plan)
-            self.assertEqual(self.plan()['options']['ask_bridge_wait'], seconds)
-            groups = json.loads(settings.read_text())['hooks']['PreToolUse']
-            self.assertEqual(len(groups), 1)
-            hook = groups[0]['hooks'][0]
-            self.assertEqual(hook['timeout'], 600)
-            self.assertEqual(hook['statusMessage'], f'Question sent to Tether · back here in {seconds} s unless answered there')
-        old = json.loads(settings.read_text())
-        old['hooks']['PreToolUse'][0]['hooks'][0]['timeout'] = 40
-        old['hooks']['PreToolUse'][0]['hooks'][0]['statusMessage'] = 'Answer on phone · back here when the phone stops'
-        settings.write_text(json.dumps(old))
-        self.apply(self.plan())
-        hook = json.loads(settings.read_text())['hooks']['PreToolUse'][0]['hooks'][0]
-        self.assertEqual(hook['timeout'], 600)
-        self.assertEqual(hook['statusMessage'], 'Question sent to Tether · back here in 120 s unless answered there')
-        self.apply(self.plan('--no-ask-bridge'))
-        self.assertEqual(json.loads(settings.read_text()), {'hooks': {}})
+        self.apply(self.plan('--ask-bridge', '--hooks'))
+        original = settings.read_text()
+        plan = self.plan('--no-hooks')
+        self.assertTrue(plan['options']['ask_bridge'])
+        self.assertFalse(plan['options']['hooks'])
+        self.assertFalse(any(warning.startswith('The ask bridge') for warning in plan['warnings']))
+        self.apply(plan)
+        self.assertEqual(settings.read_text(), original)
+        self.apply(self.plan('--uninstall'))
+        self.assertEqual(json.loads(settings.read_text())['hooks'], {})
+
+    def test_old_ask_bridge_migrates_with_other_hooks_untouched_and_wait_is_ignored(self):
+        settings = self.home / '.claude/settings.json'
+        settings.parent.mkdir()
+        legacy = installer.obsolete_ask_bridge_entries(self.repo)['PreToolUse']
+        owned = dict(legacy['hooks'][0], timeout=600, statusMessage='Old bridge')
+        user_hook = dict(type='command', command='echo user')
+        shared = dict(legacy, hooks=[owned, user_hook])
+        other_matcher = dict(legacy, matcher='Bash')
+        user_permission = dict(hooks=[user_hook], matcher='Write')
+        settings.write_text(json.dumps({'hooks': {'PreToolUse': [shared, other_matcher],
+                                                   'PermissionRequest': [user_permission]}}))
+        self.apply(self.plan('--ask-bridge', '--no-hooks'))
+        hooks = json.loads(settings.read_text())['hooks']
+        self.assertEqual(hooks['PreToolUse'], [dict(shared, hooks=[user_hook]), other_matcher])
+        self.assertEqual(hooks['PermissionRequest'], [user_permission, installer.ask_bridge_entries(self.repo)['PermissionRequest']])
+        plan = self.plan('--hooks', '--ask-bridge-wait', '47')
+        self.assertNotIn('ask_bridge_wait', plan['options'])
+        self.apply(plan)
+        hooks = json.loads(settings.read_text())['hooks']
+        self.assertEqual(hooks['PreToolUse'][:2], [dict(shared, hooks=[user_hook]), other_matcher])
+        self.assertEqual(hooks['PermissionRequest'][0], user_permission)
+        self.assertEqual(hooks['PermissionRequest'][-1], installer.ask_bridge_entries(self.repo)['PermissionRequest'])
+
+    def test_old_ask_bridge_removed_on_relocation_and_uninstall(self):
+        settings = self.home / '.claude/settings.json'
+        settings.parent.mkdir()
+        self.apply(self.plan('--ask-bridge', '--hooks'))
+        state = self.home / '.config/tether/install.json'
+        old_repo = self.home / 'old repo'
+        current = installer.ask_bridge_entries(self.repo)['PermissionRequest']
+        for event, repo in [('relocate', old_repo), ('uninstall', self.repo)]:
+            saved = json.loads(state.read_text())
+            saved['repo'] = str(repo)
+            state.write_text(json.dumps(saved))
+            settings.write_text(json.dumps({'hooks': {
+                'PermissionRequest': [installer.ask_bridge_entries(repo)['PermissionRequest']],
+                'PreToolUse': [installer.obsolete_ask_bridge_entries(repo)['PreToolUse']]}}))
+            self.apply(self.plan(*(['--uninstall'] if event == 'uninstall' else [])))
+            hooks = json.loads(settings.read_text())['hooks']
+            if event == 'uninstall':
+                self.assertEqual(hooks, {})
+            else:
+                self.assertIn(current, hooks['PermissionRequest'])
+                self.assertNotIn(installer.obsolete_ask_bridge_entries(repo)['PreToolUse'], hooks['PreToolUse'])
 
     def test_claude_hooks_preserve_malformed_configuration(self):
         settings = self.home / '.claude/settings.json'
@@ -822,12 +875,12 @@ class InstallTests(unittest.TestCase):
         self.apply(self.plan('--uninstall'))
 
     def test_cli_json_and_old_entry_point(self):
-        # An explicit isolated port prevents probing any production service port.
         for script in (installer.ROOT / 'install.py', installer.ROOT / 'server/deploy/install.py'):
             result = subprocess.run([sys.executable, str(script), '--plan', '--json', '--port', str(self.port),
                                      '--no-terminal', '--no-build-ui'], capture_output=True, text=True, check=True)
             parsed = json.loads(result.stdout)
             self.assertEqual(parsed['options']['port'], self.port)
+            self.assertTrue(next(check['ok'] for check in parsed['checks'] if check['name'] == 'chat port'))
             self.assertFalse((self.home / '.config').exists())
 
     def test_verbose_does_not_change_json_output(self):

@@ -1,0 +1,40 @@
+     ▀▀▀▀▀▀       user@example.com (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (Medium)
+   ▄▀▀    ▀▀▄     /workspace/project
+  ▄▀▀      ▀▀▄
+
+> /credits
+  ⎿  Exited /credits command
+
+> /agents
+  ⎿  Exited /agents command
+
+> /artifact
+  ⎿  Exited /artifact command
+
+> /diff
+  ⎿  Exited /diff command
+
+> /tasks
+  ⎿  Exited /tasks command
+
+> /skills
+  ⎿  Exited /skills command
+
+> /open
+  ⎿  Usage: /open <file_path>
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Hooks
+   5 hook types
+
+ > PreToolUse      Before tool execution
+   PostToolUse     After tool execution
+   PreInvocation   Before each LLM invocation
+   PostInvocation  After each LLM invocation
+   Stop            When agent tries to exit
+
+   ↑/↓ Navigate · enter Select
+                                                                                           auto · Gemini 4 Neon · medium

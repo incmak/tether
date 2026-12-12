@@ -3,7 +3,7 @@ import { Spinner } from './Skeleton'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { FocusEvent as ReactFocusEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { AppWindow, ArrowLeft, ArrowRight, Bot, Check, ChevronDown, Crosshair, FlaskConical, Gauge, HatGlasses, Image, Keyboard, KeyRound, Monitor, PenLine, PictureInPicture2, Plus, RotateCw, Send, Smartphone, Square, Star, StarOff, Tablet, Trash2, Type, UserRound, X } from 'lucide-react'
+import { AppWindow, ArrowLeft, ArrowRight, Bot, Check, ChevronDown, Crosshair, FlaskConical, Gauge, HatGlasses, Image, Keyboard, KeyRound, Layers, Monitor, PenLine, PictureInPicture2, Plus, RotateCw, Send, Smartphone, Square, Star, StarOff, Tablet, Trash2, Type, UserRound, X } from 'lucide-react'
 import { errorText } from './api'
 import { useBackStep } from './backNav'
 import type { Api, BrowserAvailability, BrowserId, Pane } from './api'
@@ -22,6 +22,7 @@ export interface BrowserPanelProps {
   pane: Pick<Pane, 'id'>
   folder: string | null
   active: boolean
+  docked?: boolean
   fullControls?: HTMLElement | null
   onPopOut?: (event: ReactMouseEvent<HTMLButtonElement>) => void
   onAttach?: (file: File) => Promise<string | null>
@@ -32,7 +33,7 @@ type Mode = 'private' | 'saved'
 // (controller 'user'); Stop gives the agent its own viewport back.
 interface BrowserTab { id: string; url: string; title: string; preset: string; mode: Mode | 'agent'; width: number; height: number; touch: boolean; owner?: { pane: string | null } | null; controller?: 'user' | 'agent'; blocked_popup_at?: number | null; opener?: string | null }
 interface Preset { id: string; label: string; width: number; height: number; touch: boolean }
-interface BrowserState { tabs: BrowserTab[]; presets: Preset[]; nav?: { back: boolean; forward: boolean }; browsers?: BrowserAvailability[]; live?: string; live_port?: number | null; live_run?: string | null; window_view?: boolean; front?: string | null; version?: number }
+interface BrowserState { tabs: BrowserTab[]; presets: Preset[]; nav?: { back: boolean; forward: boolean }; browsers?: BrowserAvailability[]; live?: string; live_port?: number | null; live_run?: string | null; window_view?: boolean; front?: string | null; cover?: string | null; version?: number }
 interface Bookmark { id: string; url: string; title: string; added: number }
 interface BookmarkList { bookmarks: Bookmark[] }
 interface FrameMessage { seq: number; width: number; height: number; jpeg: string; scrollOffsetX?: number; scrollOffsetY?: number }
@@ -108,6 +109,55 @@ async function supportsSharpPicture() {
   return false
 }
 
+// The dock clips its contents. Put Display in the top layer so it can use room beside the dock.
+function openDockedDisplay(menu: HTMLElement, bar: HTMLElement, maxHeight: number) {
+  const gap = 4, edge = 8, inset = 6
+  const trigger = menu.previousElementSibling
+  const place = (barBox: DOMRect) => {
+    const initialWidth = menu.offsetWidth
+    const opensBeside = initialWidth > barBox.width - 2 * inset + 1 && barBox.left - gap - initialWidth >= edge
+    const below = innerHeight - barBox.bottom - gap - edge
+    const above = barBox.top - gap - edge
+    const height = Math.min(maxHeight, menu.scrollHeight + (menu.offsetHeight - menu.clientHeight))
+    const opensAbove = !opensBeside && below < height && above > below
+    const roomByBar = opensAbove ? above : below
+    const room = opensBeside ? innerHeight - 2 * edge : roomByBar
+    menu.style.maxHeight = `${Math.max(0, Math.min(maxHeight, room))}px`
+    const width = menu.offsetWidth
+    const dockLeft = Math.max(edge, Math.min(barBox.right - inset - width, innerWidth - width - edge))
+    const triggerTop = trigger?.getBoundingClientRect().top ?? barBox.top
+    const besideTop = Math.max(edge, Math.min(triggerTop, innerHeight - menu.offsetHeight - edge))
+    const left = opensBeside ? barBox.left - gap - width : dockLeft
+    const top = opensBeside ? besideTop : barBox.bottom + gap
+    menu.style.left = `${left}px`
+    menu.style.top = opensAbove ? 'auto' : `${top}px`
+    menu.style.bottom = opensAbove ? `${innerHeight - barBox.top + gap}px` : 'auto'
+    if (menu.contains(document.activeElement)) document.activeElement?.scrollIntoView({ block: 'nearest' })
+  }
+  menu.showPopover()
+  let barBox = bar.getBoundingClientRect()
+  let viewWidth = innerWidth, viewHeight = innerHeight
+  place(barBox)
+  menu.querySelector<HTMLElement>('[data-initial-focus]')?.focus()
+  // A dock can move without resizing. Follow the toolbar while the menu is open.
+  const follow = () => {
+    const next = bar.getBoundingClientRect()
+    if (next.x !== barBox.x || next.y !== barBox.y || next.width !== barBox.width || next.height !== barBox.height
+      || innerWidth !== viewWidth || innerHeight !== viewHeight) {
+      barBox = next
+      viewWidth = innerWidth
+      viewHeight = innerHeight
+      place(barBox)
+    }
+    frame = requestAnimationFrame(follow)
+  }
+  let frame = requestAnimationFrame(follow)
+  return () => {
+    cancelAnimationFrame(frame)
+    if (menu.matches(':popover-open')) menu.hidePopover()
+  }
+}
+
 // Close a menu on Escape or on a click outside it. Arrow keys move between items in DOM order.
 function useMenu({ arrowKeys = false, maxHeight = 360 } = {}) {
   const [open, setOpen] = useState(false)
@@ -121,9 +171,12 @@ function useMenu({ arrowKeys = false, maxHeight = 360 } = {}) {
   }, [open])
   useLayoutEffect(() => {
     if (!open) return
+    const menu = ref.current?.querySelector<HTMLElement>('.browser-menu')
+    if (!menu) return
+    const bar = menu.closest<HTMLElement>('.browser-bar')
+    if (bar && menu.popover === 'manual' && typeof menu.showPopover === 'function') return openDockedDisplay(menu, bar, maxHeight)
     const fit = () => {
-      const menu = ref.current?.querySelector<HTMLElement>('.browser-menu')
-      if (menu) menu.style.maxHeight = `${Math.max(24, Math.min(maxHeight, innerHeight - menu.getBoundingClientRect().top - 8))}px`
+      menu.style.maxHeight = `${Math.max(24, Math.min(maxHeight, innerHeight - menu.getBoundingClientRect().top - 8))}px`
     }
     fit()
     window.addEventListener('resize', fit)
@@ -215,7 +268,7 @@ export function BrowserPanel(props: BrowserPanelProps) {
   return <BrowserView key={which} {...props} which={which} onSwitch={change} picture={picture} sharpSupported={sharpSupported} onPicture={changePicture} />
 }
 
-function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAttach, which, onSwitch, picture: localPicture, sharpSupported, onPicture }: BrowserPanelProps & {
+function BrowserView({ api: baseApi, pane, active, docked, fullControls, onPopOut, onAttach, which, onSwitch, picture: localPicture, sharpSupported, onPicture }: BrowserPanelProps & {
   which: BrowserId; onSwitch: (id: BrowserId) => void; picture: Picture; sharpSupported: boolean | null; onPicture: (id: Picture) => void
 }) {
   const host = useHost()
@@ -249,6 +302,8 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
   const retryLiveFocus = useRef(false)
   const [typing, setTyping] = useState(false)
   const [windowView, setWindowView] = useState(false)
+  // An agent page on top of the live display (server/browser.py covers). The panel does not follow it (B728).
+  const [cover, setCover] = useState<string | null>(null)
   const [changingWindow, setChangingWindow] = useState(false)
   const [dismissedPopups, setDismissedPopups] = useState<Set<string>>(() => new Set())
   const [draft, setDraft] = useState<string | null>(null)
@@ -296,6 +351,8 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
   const pendingPicture = useRef<Picture | null>(null)
   useLayoutEffect(() => { if (watching && document.activeElement === liveFrameRef.current) liveFrameRef.current?.blur() }, [watching])
   const owner = usePaneLabel(tab?.owner?.pane)
+  const coverTab = cover != null && cover !== tabId ? tabs.find(item => item.id === cover) ?? null : null
+  const coverOwner = usePaneLabel(coverTab?.owner?.pane)
   const liveMode = !!liveBase && !!tab
   const liveView = liveMode && !noting
   const liveOffline = liveView && liveReach === 'down'
@@ -355,6 +412,7 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
     if (next && previous !== next) choose(next)
     else if (state.nav) setNav(state.nav)
     setWindowView(state.window_view === true)
+    setCover(state.cover ?? null)
     setTabs(state.tabs)
     if (state.presets) setPresets(state.presets)
     if (state.browsers) setBrowsers(state.browsers)
@@ -1080,6 +1138,7 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
   const displayLabel = hasPicture ? `Display: ${presetLabel} · ${pictureLabel}` : `Device: ${presetLabel}`
   const focusPicture = hasPicture && (watching || windowView || !presets.length)
   const firstPicture = !picture || (picture === 'sharp' && !sharpSupported) ? (sharpSupported ? 'sharp' : 'standard') : picture
+  const firstDevice = hasPicture ? (focusPicture ? undefined : presets[0]?.id) : tab?.preset
   function sendPendingPicture() {
     const preset = pendingPicture.current
     const frame = liveFrameRef.current?.contentWindow
@@ -1204,9 +1263,9 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
       </div>}
       <div className="browser-menu-anchor" ref={deviceMenu.ref} onKeyDown={deviceMenu.onKeyDown} onBlur={deviceMenu.onBlur}>
         <button type="button" className="browser-icon" aria-label={displayLabel} title={displayLabel} aria-haspopup="menu" aria-expanded={deviceMenu.open} disabled={!tab || (!hasPicture && (watching || windowView))} onClick={() => deviceMenu.setOpen(!deviceMenu.open)}><DeviceIcon preset={tab?.preset ?? 'desktop'} /></button>
-        {deviceMenu.open && <div className="browser-menu end" role="menu">
-          {presets.map((item, index) => <button key={item.id} type="button" role="menuitemradio" aria-checked={item.id === tab?.preset} aria-disabled={watching || windowView || undefined}
-            autoFocus={hasPicture ? !focusPicture && index === 0 : item.id === tab?.preset} tabIndex={hasPicture ? -1 : undefined} onClick={() => { if (!watching && !windowView) void setDevice(item.id) }}>
+        {deviceMenu.open && <div className="browser-menu end browser-display-menu" role="menu" popover={docked ? 'manual' : undefined}>
+          {presets.map(item => <button key={item.id} type="button" role="menuitemradio" aria-checked={item.id === tab?.preset} aria-disabled={watching || windowView || undefined}
+            autoFocus={item.id === firstDevice} data-initial-focus={docked && item.id === firstDevice || undefined} tabIndex={hasPicture ? -1 : undefined} onClick={() => { if (!watching && !windowView) void setDevice(item.id) }}>
             <DeviceIcon preset={item.id} /><span>{item.label}<small>{item.id === 'desktop' ? 'Fits the panel' : `${item.width} × ${item.height}`}</small></span>{item.id === tab?.preset && <Check size={16} />}
           </button>)}
           {hasPicture && <>
@@ -1214,7 +1273,8 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
             <div role="group" aria-label="Picture">
               <div className="browser-menu-heading" aria-hidden="true">Picture</div>
               {PICTURES.map(item => <button key={item.id} type="button" role="menuitemradio" aria-checked={item.id === picture}
-                aria-disabled={item.id === 'sharp' && !sharpSupported ? true : undefined} autoFocus={focusPicture && item.id === firstPicture} tabIndex={-1} onClick={() => setPicture(item.id)}>
+                aria-disabled={item.id === 'sharp' && !sharpSupported ? true : undefined} autoFocus={focusPicture && item.id === firstPicture}
+                data-initial-focus={docked && focusPicture && item.id === firstPicture || undefined} tabIndex={-1} onClick={() => setPicture(item.id)}>
                 <item.icon size={17} /><span>{item.label}<small>{item.id === 'sharp' && sharpSupported === false ? 'This device cannot decode it' : item.hint}</small></span>{item.id === picture && <Check size={16} />}
               </button>)}
             </div>
@@ -1237,6 +1297,11 @@ function BrowserView({ api: baseApi, pane, active, fullControls, onPopOut, onAtt
         </span>
         <button type="button" className="browser-popup-dismiss" aria-label="Dismiss" title="Dismiss"
           onClick={() => setDismissedPopups(old => new Set(old).add(popupKey))}><X size={14} aria-hidden="true" /></button>
+      </p>}
+      {liveMode && coverTab && <p className="browser-cover">
+        <Layers size={13} aria-hidden="true" />
+        <span>The view shows a page from {coverOwner ?? 'an agent'}, not this tab.</span>
+        <button type="button" className="browser-text-button" onClick={() => { if (tabId) void pickTab(tabId) }}>Show this tab</button>
       </p>}
     </div>
     {!popupNotice && (windowView || tab?.mode === 'saved') && <p className="browser-saved">{which === 'signed' ? <><UserRound size={13} aria-hidden="true" />

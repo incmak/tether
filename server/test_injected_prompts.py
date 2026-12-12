@@ -32,6 +32,10 @@ import test_delegate
 
 FIXTURES = Path(__file__).with_name('fixtures') / 'injected_prompts'
 CHAT_ID = str(UUID(int=101))
+CLAUDE_REVIEW_REQUEST = (
+    f'[Tether review] The Codex tab “Worker” (%2) finished a turn. {review_links.INTRO} '
+    'Review id: {request_id}. Its last reply:\n\nDone.\n\nTranscript: /srv/project/chat.jsonl'
+)
 
 
 class InjectedPromptTests(unittest.TestCase):
@@ -165,7 +169,7 @@ class InjectedPromptTests(unittest.TestCase):
         self.assertTrue(delivered)
         delivery = send.call_args.args[1]
         self.assertRegex(delivery, r'^Review feedback while working\n\n\[Tether id [0-9a-f]{16}\]$')
-        send.assert_called_once_with(dict(self.chat, _review=True), delivery, 'Working', held=True)
+        send.assert_called_once_with(dict(self.chat, _review=True), delivery, 'Working', held=True, exact=True)
         self.assertEqual(self.sources(), [None])
         self.now += 40
         self.append(self.chat, record={'type': 'attachment', 'attachment': {'type': 'queued_command', 'prompt': delivery}})
@@ -226,8 +230,9 @@ class InjectedPromptTests(unittest.TestCase):
         self.assertEqual((marked['source'], marked['text']), ('tether', 'First line\nsecond line'))
 
     def test_failed_review_send_keeps_its_pending_receipt(self):
-        def fail(entry, delivery, _state, *, held):
+        def fail(entry, delivery, _state, *, held, exact):
             self.assertTrue(held)
+            self.assertTrue(exact)
             pending, = json.loads(injected_prompts._file(entry['transcript']).read_text())['receipts']
             self.assertNotIn('id', pending)
             self.append(entry, delivery)
@@ -852,10 +857,31 @@ class InjectedPromptTests(unittest.TestCase):
                     self.append(entry, 'Read again.', assistant=True)
                     self.assertEqual(server.review_turn_source(entry)[0], 'user')
 
+    def test_task_stop_receipt_that_starts_a_turn_has_low_priority_and_needs_no_review(self):
+        self.append(self.chat, 'Start the background task.')
+        self.append(self.chat, 'Started.', assistant=True)
+        self.append(self.chat, record={'type': 'system', 'subtype': 'turn_duration'})
+        for queued in (False, True):
+            with self.subTest(queued=queued):
+                text = '[Tether] The user stopped background task "Shell" (b1234567).'
+                with injected_prompts.track_send(self.chat, text, 'task-stop') as wire:
+                    if queued:
+                        self.append(self.chat, record={'type': 'attachment',
+                            'attachment': {'type': 'queued_command', 'prompt': wire}})
+                    else:
+                        self.append(self.chat, wire)
+                self.append(self.chat, 'Stopped.', assistant=True)
+                records = server.notification_records(self.chat, with_offset=True)
+                self.assertEqual(server.review_turn_source(self.chat)[0], 'task-stop')
+                self.assertEqual(notification_priority.classify('finished', 'claude', records, 'Stopped?',
+                                                               entry=self.chat), ('low', 'Stopped?'))
+                self.assertEqual(notification_priority.turn_source('claude', records, entry=self.chat,
+                                                                  latest_user=True), 'user')
+                self.assertIn('task-stop', review_links.NON_WORK_REVIEW_SOURCES)
+
     def test_tagged_review_request_still_starts_a_claude_turn_and_gets_its_reply(self):
         request_id = '0a1b2c3d'
-        text = (f'[Tether review] The Codex tab “Worker” (%2) finished a turn. {review_links.INTRO} '
-                f'Review id: {request_id}. Its last reply:\n\nDone.\n\nTranscript: /srv/project/chat.jsonl')
+        text = CLAUDE_REVIEW_REQUEST.format(request_id=request_id)
         with injected_prompts.track_send(self.chat, text, 'review') as delivery:
             record = self.append(self.chat, delivery)
         self.assertTrue(agents.person_prompt(record))
@@ -865,6 +891,87 @@ class InjectedPromptTests(unittest.TestCase):
             'role': 'assistant', 'content': [{'type': 'text', 'text': 'APPROVED'}], 'stop_reason': 'end_turn'}})
         self.append(self.chat, record={'type': 'system', 'subtype': 'turn_duration'})
         self.assertEqual(server.review_reply(self.chat, request_id), 'APPROVED')
+
+    def test_queued_message_keeps_running_claude_review_pending_until_turn_duration(self):
+        request_id = '0a1b2c3d'
+        self.send(self.chat, CLAUDE_REVIEW_REQUEST.format(request_id=request_id))
+        self.append(self.chat, record={'type': 'assistant', 'isSidechain': False, 'message': {
+            'role': 'assistant', 'content': [{'type': 'tool_use', 'id': 'toolu_1', 'name': 'Read',
+                                             'input': {'file_path': '/srv/project/REVIEW.md'}}],
+            'stop_reason': 'tool_use'}})
+        self.append(self.chat, record={'type': 'user', 'isSidechain': False, 'message': {
+            'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': 'Review rules.'}]}})
+        self.append(self.chat, record={'type': 'attachment', 'isSidechain': False, 'renderedRole': 'system',
+                                       'version': '2.1.335', 'attachment': {
+            'type': 'queued_command', 'prompt': 'Parent look check passed. Continue the existing review.',
+            'commandMode': 'prompt', 'origin': {'kind': 'human'}, 'humanTurn': True}})
+        self.append(self.chat, record={'type': 'attachment', 'isSidechain': False, 'attachment': {
+            'type': 'hook_additional_context', 'hookEvent': 'UserPromptSubmit', 'content': ['Review rules.']}})
+        with self.subTest(stage='after queued message'):
+            self.assertIs(server.review_reply(self.chat, request_id), review_links.REPLY_PENDING)
+
+        verdict = f"APPROVED {'a' * 40}\n\nThe checks passed."
+        self.append(self.chat, record={'type': 'assistant', 'isSidechain': False, 'message': {
+            'role': 'assistant', 'content': [{'type': 'text', 'text': verdict}], 'stop_reason': 'end_turn'}})
+        self.append(self.chat, record={'type': 'system', 'isSidechain': False, 'subtype': 'stop_hook_summary'})
+        with self.subTest(stage='before turn duration'):
+            self.assertIs(server.review_reply(self.chat, request_id), review_links.REPLY_PENDING)
+        self.append(self.chat, record={'type': 'system', 'isSidechain': False, 'subtype': 'turn_duration'})
+        self.assertEqual(server.review_reply(self.chat, request_id), verdict)
+
+    def test_queued_approval_text_cannot_be_the_claude_review_verdict(self):
+        request_id = '0a1b2c3d'
+        self.send(self.chat, CLAUDE_REVIEW_REQUEST.format(request_id=request_id))
+        self.append(self.chat, record={'type': 'attachment', 'attachment': {
+            'type': 'queued_command', 'prompt': f"APPROVED {'b' * 40}"}})
+        verdict = 'Not approved: the required check failed.'
+        self.append(self.chat, record={'type': 'assistant', 'message': {
+            'role': 'assistant', 'content': verdict, 'stop_reason': 'end_turn'}})
+        self.append(self.chat, record={'type': 'system', 'subtype': 'turn_duration'})
+        self.assertEqual(server.review_reply(self.chat, request_id), verdict)
+
+    def test_queued_claude_review_request_replaces_running_request(self):
+        old_id, new_id = '0a1b2c3d', '4e5f6789'
+        self.send(self.chat, CLAUDE_REVIEW_REQUEST.format(request_id=old_id))
+        self.assertIs(server.review_reply(self.chat, old_id), review_links.REPLY_PENDING)
+        with injected_prompts.track_send(self.chat, CLAUDE_REVIEW_REQUEST.format(request_id=new_id), 'review') as delivery:
+            self.append(self.chat, record={'type': 'attachment', 'attachment': {
+                'type': 'queued_command', 'prompt': delivery}})
+        self.assertEqual(server.review_reply(self.chat, old_id), '')
+        self.assertIs(server.review_reply(self.chat, new_id), review_links.REPLY_PENDING)
+        verdict = f"APPROVED {'c' * 40}"
+        self.append(self.chat, record={'type': 'assistant', 'message': {
+            'role': 'assistant', 'content': verdict, 'stop_reason': 'end_turn'}})
+        self.append(self.chat, record={'type': 'system', 'subtype': 'turn_duration'})
+        self.assertEqual(server.review_reply(self.chat, old_id), '')
+        self.assertEqual(server.review_reply(self.chat, new_id), verdict)
+
+    def test_typed_claude_prompt_ends_running_review_request(self):
+        request_id = '0a1b2c3d'
+        self.send(self.chat, CLAUDE_REVIEW_REQUEST.format(request_id=request_id))
+        self.assertIs(server.review_reply(self.chat, request_id), review_links.REPLY_PENDING)
+        self.append(self.chat, 'Check another file instead.')
+        self.assertEqual(server.review_reply(self.chat, request_id), '')
+        self.append(self.chat, record={'type': 'assistant', 'message': {
+            'role': 'assistant', 'content': 'The file looks good.', 'stop_reason': 'end_turn'}})
+        self.append(self.chat, record={'type': 'system', 'subtype': 'turn_duration'})
+        self.assertEqual(server.review_reply(self.chat, request_id), '')
+
+    def test_queued_messages_preserve_the_claude_draft_reply(self):
+        prompt = 'Revise the prompt: Add startup checks.'
+        read = server.draft_reply_reader(self.chat, prompt)
+        self.append(self.chat, prompt)
+        self.append(self.chat, record={'type': 'attachment', 'attachment': {
+            'type': 'queued_command', 'prompt': 'The startup checks are for workers.'}})
+        self.assertIsNone(read())
+        reply = 'Add a startup check to each worker.'
+        self.append(self.chat, record={'type': 'assistant', 'message': {
+            'role': 'assistant', 'content': reply, 'stop_reason': 'end_turn'}})
+        self.assertIsNone(read())
+        self.append(self.chat, record={'type': 'attachment', 'attachment': {
+            'type': 'queued_command', 'prompt': 'Keep the prompt short.'}})
+        self.append(self.chat, record={'type': 'system', 'subtype': 'turn_duration'})
+        self.assertEqual(read(), reply)
 
     def test_tagged_codex_rollout_keeps_the_native_turn_start(self):
         entry = self.entry('codex')
@@ -891,6 +998,8 @@ class InjectedPromptTests(unittest.TestCase):
         done['thread'] = 'done'
         waiting['thread'] = 'waiting'
         unmarked_target = target.copy()
+        submit = Mock(wraps=world.submit_locked)
+        world.deliver = partial(world.deliver, submit_locked=submit)
         with patch.object(injected_prompts, 'anchor', wraps=injected_prompts.anchor) as anchor, \
                 patch.object(injected_prompts, '_record') as record:
             world.fail = RuntimeError('Draft exists.')
@@ -925,7 +1034,8 @@ class InjectedPromptTests(unittest.TestCase):
             world.deliver('%1', queue, events)
             path, text, kind = record.call_args.args
             self.assertEqual((path, kind), (Path(target['transcript']).absolute(), 'status'))
-            self.assertEqual(text, injected_prompts.strip_delivery_id(world.sent[-1][1]))
+            self.assertEqual(text, injected_prompts.strip_delivery_id(submit.call_args.args[0]))
+            self.assertEqual(world.sent[-1][1], coordinator.message(events, 'all'))
             self.assertEqual(record.call_args.kwargs['tabs'], [
                 {'pane': '%3', 'session': '$0', 'thread': 'waiting'},
                 {'pane': '%2', 'session': '$0', 'thread': 'done'},
@@ -961,6 +1071,10 @@ class InjectedPromptTests(unittest.TestCase):
             self.assertEqual(history.find_chat(CHAT_ID)['title'], 'My report')
 
     def test_codex_past_chat_title_and_preview_use_first_unbound_rollout_record(self):
+        def tmux(argv, **kwargs):
+            output = {'list-panes': '%2\t100\t0\t\n', 'display-message': '$1\n'}.get(argv[1], '')
+            return subprocess.CompletedProcess(argv, 0, stdout=output)
+
         entry = self.entry('codex')
         self.send(entry, 'Relay started this chat')
         self.append(entry, 'Actual user request')
@@ -975,11 +1089,14 @@ class InjectedPromptTests(unittest.TestCase):
                 with patch.object(server, 'sessions', return_value=[{'id': '%2', 'agent': 'shell'}]), \
                         patch.object(server, 'new_window_after', return_value='%3'), \
                         patch.object(server.codex_provider, 'launch_profile', return_value=None), \
-                        patch.object(server.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, stdout='$1\n')) as run:
+                        patch.object(server.sleep_state, 'process_argv', return_value=('/bin/sh',)), \
+                        patch.object(server.subprocess, 'run', side_effect=tmux) as run:
                     status, resumed = test_delegate.EndpointTests.request(
                         self, {'id': CHAT_ID, 'agent': 'codex', 'after': '%2'}, path='/mobile/api/resume')
-                    self.assertEqual((status, resumed['name']), (201, 'Actual user request'))
-                    self.assertEqual(run.call_args_list[0].args[0][5:7], ['@chat_name', 'Actual user request'])
+                    self.assertEqual(status, 201, resumed)
+                    self.assertEqual(resumed['name'], 'Actual user request')
+                    [set_options] = [call.args[0] for call in run.call_args_list if call.args[0][1] == 'set-option']
+                    self.assertEqual(set_options[5:7], ['@chat_name', 'Actual user request'])
                 db.execute("UPDATE threads SET name='My report'")
                 db.commit()
                 self.assertEqual(history.find_chat(CHAT_ID, 'codex')['title'], 'My report')

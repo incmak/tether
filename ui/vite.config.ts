@@ -2,6 +2,7 @@ import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
 import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, extname, resolve } from 'node:path'
@@ -196,6 +197,28 @@ const panelManifest: Plugin = {
   },
 }
 
+// Keep the full chunk list in its own hashed file. The entry page only needs the startup assets.
+let shellAssets: { file: string; urls: string[] } | undefined
+const shellManifest: Plugin = {
+  name: 'shell-manifest',
+  apply: 'build',
+  transformIndexHtml: {
+    order: 'post',
+    handler(html, context) {
+      if (!context.bundle) return html
+      const urls = Object.keys(context.bundle).filter(name => name.startsWith('assets/')).sort().map(name => '/chat/' + name)
+      const boot = [...new Set([...html.matchAll(/(?:src|href)="(\/chat\/assets\/[^"]+)"/g)].map(match => match[1]))]
+      const version = createHash('sha256').update(html).update(JSON.stringify(urls)).digest('hex').slice(0, 16)
+      shellAssets = { file: `assets/tether-shell-${version.slice(0, 8)}.json`, urls }
+      const json = JSON.stringify({ version, boot, assets: '/chat/' + shellAssets.file }).replaceAll('<', '\\u003c')
+      return html.replace('</head>', `  <script type="application/json" id="tether-shell">${json}</script>\n  </head>`)
+    },
+  },
+  writeBundle(options) {
+    if (options.dir && shellAssets) writeFileSync(resolve(options.dir, shellAssets.file), JSON.stringify(shellAssets.urls))
+  },
+}
+
 // UI usage (server/ui_usage.py): the words of the UI code, one per line, in ui-words.txt. Before the server stores a
 // label such as "Restore <tab name>", it keeps only these words and makes the others "…". The JS files already hold
 // these words, so the list shows nothing new. Comments are left out; camelCase names add their parts too.
@@ -221,7 +244,7 @@ const usageWords: Plugin = {
 
 export default defineConfig({
   base: '/chat/',
-  plugins: [liveGuard, commitStamp, depsVerified, react(), tailwindcss(), vadAssets, bodyStylesheet, panelManifest, brotliAssets, usageWords],
+  plugins: [liveGuard, commitStamp, depsVerified, react(), tailwindcss(), vadAssets, bodyStylesheet, panelManifest, shellManifest, brotliAssets, usageWords],
   build: {
     rollupOptions: { output: { manualChunks: (id, { getModuleInfo }) => vendorChunk(id, getModuleInfo, vendorSeen) } },
   },

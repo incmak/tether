@@ -3,7 +3,7 @@ import { canMoveInto, doneByLabel, moveIntoTask, taskChildren } from './taskTree
 import { Bone, Skeleton } from './Skeleton'
 import { useWords, count } from './words'
 import { useEffect, useState } from 'react'
-import { FolderInput, Eye, Archive, ListChecks, ArchiveRestore, ArrowDown, BookMarked, ArrowUp, Bell, Check, Columns2, GitFork, LayoutDashboard, Merge, ArrowRightLeft, Plus, PanelBottom, PanelRight, Pencil, Pin, PinOff, Shapes, Sparkles, Rows2, Square, Trash2, Network, X } from 'lucide-react'
+import { FolderInput, Eye, Archive, ListChecks, ArchiveRestore, ArrowDown, ArrowLeft, ArrowRight, BookMarked, ArrowUp, Bell, Check, Columns2, GitFork, LayoutDashboard, Merge, ArrowRightLeft, Moon, Plus, PanelBottom, PanelRight, Pencil, Pin, PinOff, Shapes, Sparkles, Rows2, Square, Sun, Sunrise, Trash2, Network, X } from 'lucide-react'
 import { ColorRow, GroupPicker } from './Organize'
 import type { SessionGroup, TagColor } from './Organize'
 import { ReviewLinkPicker } from './ReviewLinks'
@@ -14,6 +14,7 @@ import { SelectMenu } from './SelectMenu'
 import { SESSION_NAME, SESSION_NAME_HELP, canFork, creditsLabel, errorText, usageLabel } from './api'
 import type { Api, Catalog, Footer, Pane, PastChat } from './api'
 import { closeTab } from './tabSelection'
+import { keepAwake, localSleepVeto, sleepNotice, sleepTab, wakeNotice, wakeTab } from './sleep'
 import { loadCatalog } from './Suggest'
 import { chatSlug, resumeChat } from './ChatPicker'
 import { useModal, usePopover } from './hooks'
@@ -24,6 +25,8 @@ import { KeepChoice, keepNeeded } from './Project'
 import type { Keep, ProjectMarks } from './Project'
 import { CopyNames } from './CopyNames'
 import { NewGroup, SuggestStacks, TabGroupPicker } from './Groups'
+import { TabFitMenu } from './TabMenus'
+import type { TabFitChoice } from './TabMenus'
 import type { MainModel } from './prefs'
 import { placeName } from './groups'
 import { fmtDateTime, useTetherZone } from './zone'
@@ -74,8 +77,8 @@ export function Usage({ footer, onClose }: { footer: Footer; onClose: () => void
     <div className="usage-detail">
       {context && <div className="usage-row"><div><strong>Context</strong><span>{context.percent.toFixed(1)}% used · {(100 - context.percent).toFixed(1)}% left</span></div>
         {context.tokens != null && context.limit != null && <small>{context.tokens.toLocaleString()} / {context.limit.toLocaleString()} tokens</small>}</div>}
-      {footer.windows?.map(window => <div className="usage-row" key={window.label}><div><strong>{usageLabel(window.label)}</strong><span>{window.percent}% used</span></div>
-        <div className="meter-bar" role="meter" aria-label={`${usageLabel(window.label)} used`} aria-valuenow={window.percent} aria-valuemin={0} aria-valuemax={100}><span style={{ width: `${Math.max(0, Math.min(100, window.percent))}%` }} /></div>
+      {footer.windows?.map(window => <div className="usage-row" key={window.label}><div><strong>{window.name ?? usageLabel(window.label)}</strong><span>{window.percent}% used</span></div>
+        <div className="meter-bar" role="meter" aria-label={`${window.name ?? usageLabel(window.label)} used`} aria-valuenow={window.percent} aria-valuemin={0} aria-valuemax={100}><span style={{ width: `${Math.max(0, Math.min(100, window.percent))}%` }} /></div>
         {window.resets_at != null && <small>Resets {fmtDateTime(window.resets_at * 1000)}</small>}</div>)}
       {credits && <dl className="info-list"><div><dt>Credits</dt><dd>{credits}</dd></div></dl>}
     </div>
@@ -169,7 +172,11 @@ export function SessionActions({ api, session, tabCount, pane, pinned, archived,
     // A busy agent keeps its own name: say so, and keep the sheet open.
     void (async () => {
       setPending(true); setError('')
-      try { const saved = await api<{ note?: string }>('rename', { pane, name: clean }); if (saved.note) setError(`Saved. ${saved.note}`); else onDone(undefined) }
+      try {
+        const target = session.panes.find(item => item.id === pane)
+        const saved = await api<{ note?: string }>('rename', { pane, name: clean, thread: target?.thread, holdEpoch: target?.holdEpoch })
+        if (saved.note) setError(`Saved. ${saved.note}`); else onDone(undefined)
+      }
       catch (failure) { setError(errorText(failure)); onMarks?.() } finally { setPending(false) }
     })()
   }
@@ -229,10 +236,14 @@ export function SessionActions({ api, session, tabCount, pane, pinned, archived,
   </dialog>
 }
 
-export function PaneActions({ api, session, tabCount, archived, pane, panes, at, place, targets, onArchive, onFork, onDone, onClose, color, onColor, mainModel, startClose = false, onSelect }: {
+export function PaneActions({ api, session, tabCount, archived, pane, panes, at, place, targets, onArchive, onFork, onDone, onClose, color, onColor, mainModel, startClose = false, onSelect, tabFit, tabMoves, drafts, onNotice }: {
   mainModel?: MainModel
   startClose?: boolean  // the × on a tab opens this sheet at the close question; Cancel then closes the sheet
   onSelect?: () => void  // "Select tabs": start choosing several tabs (the way to multi-select on touch)
+  tabFit?: TabFitChoice
+  tabMoves?: { left?: () => void; right?: () => void }
+  drafts?: Record<string, { text: string }>  // the page's drafts: Sleep refuses a tab with unsent text
+  onNotice?: (text: string) => void  // tell what Wake or Sleep found (a question, a slow start, a leftover process)
   color?: string; onColor?: (color: TagColor | null) => void
   api: Api; session: Session | undefined; tabCount: number; archived: boolean; pane: Pane; panes: Pane[]; at?: Anchor; place?: Place; targets: Session[]; onArchive: () => void; onFork?: () => void; onDone: (newPane?: string, direction?: 'right' | 'down') => void; onClose: () => void
 }) {
@@ -251,6 +262,8 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
   const cancelClose = () => startClose ? onClose() : setMode('menu')
   const moveTask = (target: Pane | null) => void run(async () => { await moveIntoTask(api, initialPane, target); return undefined })
   const last = tabCount <= 1
+  // A sleeping tab (sleep.ts) has no running agent: only Wake and the tab's own place and name apply.
+  const asleep = !!initialPane.sleeping
   async function run(action: () => Promise<string | undefined>, direction?: 'right' | 'down') {
     setPending(true); setError('')
     try { onDone(await action(), direction) } catch (failure) { setError(errorText(failure)) } finally { setPending(false) }
@@ -258,7 +271,7 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
   // A busy agent keeps its own name: say so, and keep the sheet open.
   async function rename() {
     setPending(true); setError('')
-    try { const saved = await api<{ note?: string }>('pane-name', { pane: pane.id, name }); if (saved.note) setError(`Saved in Tether. ${saved.note}`); else onDone(undefined) }
+    try { const saved = await api<{ note?: string }>('pane-name', { pane: pane.id, name, thread: pane.thread, holdEpoch: pane.holdEpoch }); if (saved.note) setError(`Saved in Tether. ${saved.note}`); else onDone(undefined) }
     catch (failure) { setError(errorText(failure)) } finally { setPending(false) }
   }
   const split = (direction: 'right' | 'down') => run(async () => (await api<{ pane: string }>('split', { session: pane.id, direction })).pane, direction)
@@ -305,24 +318,31 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
           <CopyNames pane={pane} disabled={pending} onCopied={onClose} />
           <button disabled={pending} onClick={() => setMode('icon')}><Shapes size={18} />Change icon</button>
           {pane.task && <button disabled={pending} onClick={() => moveTask(null)}><ArrowRightLeft size={18} />Move out of task</button>}
-          {pane.agent !== 'shell' && !taskChildren(pane, panes).length && !pane.coordinator && <button disabled={pending} onClick={() => setMode('task-move')}><FolderInput size={18} />Move into task…</button>}
-          {!pane.task && pane.agent !== 'shell' && <button disabled={pending || !initialPane.thread} onClick={() => void run(async () => {
+          {pane.agent !== 'shell' && !asleep && !taskChildren(pane, panes).length && !pane.coordinator && <button disabled={pending} onClick={() => setMode('task-move')}><FolderInput size={18} />Move into task…</button>}
+          {!pane.task && pane.agent !== 'shell' && !asleep && <button disabled={pending || !initialPane.thread} onClick={() => void run(async () => {
             await api('task-tree/done', { pane: initialPane.id, thread: initialPane.thread, done: !(initialPane.done || initialPane.done_mark) })
             return undefined
           })}><Check size={18} />{initialPane.done || initialPane.done_mark ? <>Reopen<small>{doneByLabel(initialPane)}</small></> : 'Mark done'}</button>}
           <button disabled={pending} onClick={() => setMode('move')}><ArrowRightLeft size={18} />Move to session…</button>
           {session && <button disabled={pending} onClick={() => setMode('group')}><FolderInput size={18} />Move to stack…{!!session.groups?.length && <small>{placeName(pane.group ?? '', session.groups)}</small>}</button>}
-          {(pane.agent === 'claude' || pane.agent === 'codex') && <button disabled={pending} onClick={() => setMode('review')}><Eye size={18} />Link a review…</button>}
-          {canCoordinate(pane) && <button disabled={pending} autoFocus={backFrom === 'coordinator'} onClick={() => { setError(''); setCoordinatorThread(pane.thread); setMode('coordinator') }}><Network size={18} />Coordinator…{pane.coordinator && <small>{coordinatorLabel(pane.coordinator)}</small>}</button>}
+          {tabMoves?.left && <button disabled={pending} onClick={() => { tabMoves.left?.(); onClose() }}><ArrowLeft size={18} />Move {words.pane} left</button>}
+          {tabMoves?.right && <button disabled={pending} onClick={() => { tabMoves.right?.(); onClose() }}><ArrowRight size={18} />Move {words.pane} right</button>}
+          {(pane.agent === 'claude' || pane.agent === 'codex' || (pane.agent === 'antigravity' && pane.agy_credential !== 'vertex')) && !asleep && <button disabled={pending} onClick={() => setMode('review')}><Eye size={18} />Link a review…</button>}
+          {canCoordinate(pane) && !asleep && <button disabled={pending} autoFocus={backFrom === 'coordinator'} onClick={() => { setError(''); setCoordinatorThread(pane.thread); setMode('coordinator') }}><Network size={18} />Coordinator…{pane.coordinator && <small>{coordinatorLabel(pane.coordinator)}</small>}</button>}
           <hr />
           <PlaceItems place={place} pending={pending} onClose={onClose} />
           <button disabled={pending} onClick={() => void split('right')}><Columns2 size={18} />{words.newRight}{words.tmux && <kbd>Ctrl-b %</kbd>}</button>
           <button disabled={pending} onClick={() => void split('down')}><Rows2 size={18} />{words.newBelow}{words.tmux && <kbd>Ctrl-b "</kbd>}</button>
-          {onFork && canFork(pane) && <button disabled={pending} onClick={onFork}><GitFork size={18} />New chat from this</button>}
+          {onFork && canFork(pane) && !asleep && <button disabled={pending} onClick={onFork}><GitFork size={18} />New chat from this</button>}
           <hr />
           {onSelect && <button disabled={pending} onClick={() => { onSelect(); onClose() }}><ListChecks size={18} />Select {words.panes}</button>}
+          {asleep
+            ? <button disabled={pending} onClick={() => void run(async () => { const woke = await wakeTab(api, initialPane); const text = wakeNotice(woke, agentNames[initialPane.sleeping!.agent]); if (text) onNotice?.(text); return undefined })}><Sunrise size={18} />{pending ? 'Waking…' : `Wake ${words.pane}`}<small>{agentNames[initialPane.sleeping!.agent]}</small></button>
+            : (pane.agent === 'claude' || pane.agent === 'codex') && <button disabled={pending} onClick={() => void run(async () => { const veto = localSleepVeto(initialPane, drafts); if (veto) throw new Error(veto); const text = sleepNotice(await sleepTab(api, initialPane)); if (text) onNotice?.(text); return undefined })}><Moon size={18} />{pending ? 'Putting to sleep…' : `Sleep ${words.pane}`}<small>frees memory</small></button>}
+          {!asleep && (pane.agent === 'claude' || pane.agent === 'codex') && <button disabled={pending} aria-pressed={!!initialPane.keep_awake} onClick={() => void run(async () => { await keepAwake(api, initialPane, !initialPane.keep_awake); return undefined })}><Sun size={18} />Keep awake<small>{initialPane.keep_awake ? 'on: never sleeps' : 'off'}</small></button>}
           <button disabled={pending} onClick={() => { onArchive(); onClose() }}>{archived ? <ArchiveRestore size={18} /> : <Archive size={18} />}{archived ? 'Restore' : 'Archive'} {words.pane}</button>
           <button className="danger-item" disabled={pending} onClick={() => setMode('close')}><Trash2 size={18} />Close {words.pane}{words.tmux && <kbd>Ctrl-b x</kbd>}</button>
+          {tabFit && <><hr /><div role="menu" aria-label="Tab fit"><TabFitMenu fit={tabFit.fit} onFit={fit => { tabFit.onFit(fit); onClose() }} /></div></>}
         </div>}
     {error && mode !== 'coordinator' && <p className="error" role="alert">{error}</p>}
   </dialog>
@@ -395,7 +415,7 @@ export function ResumeChat({ api, chat, sessions, onClose, onOpened }: { api: Ap
   </dialog>
 }
 
-export { Settings } from './Settings'
+export type { SettingsStart } from './Settings'
 
 // Everything the agent in this pane can use: tap a command or skill to put it in the message box.
 export function Tools({ api, pane, onPick, onClose }: { api: Api; pane: Pane; onPick: (text: string) => void; onClose: () => void }) {

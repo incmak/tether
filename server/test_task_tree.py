@@ -4,6 +4,7 @@ from contextlib import nullcontext
 import io
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import threading
@@ -11,12 +12,15 @@ import unittest
 from unittest.mock import Mock, patch
 
 import agent_tabs
+import auto_resume
 import backlog
+import backlog_release
 import helper_close
 import helper_tabs
 import injected_prompts
 import paths
 import server
+import sleep_state
 import task_tree
 import task_tree_api
 import task_tree_close
@@ -90,6 +94,12 @@ class FakeTmux:
             return subprocess.CompletedProcess(command, 0 if row else 1, stdout=identity)
         if command[1:] == ['display-message', '-p', '#{pid}:#{start_time}']:
             return subprocess.CompletedProcess(command, 0, stdout='10:20\n')
+        if command[1:4] == ['if-shell', '-F', '#{==:#{pid}:#{start_time},10:20}']:
+            kill, sep, mark = command[4].partition(' ; ')
+            assert sep and mark == 'display-message -p ' + auto_resume._DONE, command
+            assert command[5] == 'display-message -p ' + auto_resume._OTHER, command
+            self([command[0], *shlex.split(kill)])
+            return subprocess.CompletedProcess(command, 0, stdout=auto_resume._DONE + '\n')
         self.writes.append(command[1:])
         if command[1] == 'set-option':
             for part in ' '.join(command[1:]).split(' ; '):
@@ -158,6 +168,25 @@ class ClassificationTests(unittest.TestCase):
         self.assertNotIn('task', fields['%5'])
         self.assertNotIn('helper', fields['%5'])
 
+    def test_report_stamp_reaches_the_listing_only_from_the_opener(self):
+        root, child, other = chat(1), chat(2), chat(3)   # B1244: "Waiting on" drops a tab whose report arrived
+        entries = [root, child, other]
+        run = FakeTmux(entries)
+        run.set_record('%2', owner(root))
+        self.assertNotIn('reported', helper_tabs.listing_fields(run, entries)['%2'])
+        self.assertTrue(helper_tabs.mark_reported('%2', '%1', root['thread'], run, now=lambda: 50.0))
+        self.assertEqual(helper_tabs.listing_fields(run, entries)['%2']['reported'], 50.0)
+        for pane, by, thread in (('%2', '%3', other['thread']), ('%2', '%1', 'another-chat'), ('%2', '%1', None),
+                                 ('%3', '%1', root['thread']), ('%9', '%1', root['thread'])):
+            with self.subTest(pane=pane, by=by, thread=thread):
+                self.assertFalse(helper_tabs.mark_reported(pane, by, thread, run, now=lambda: 60.0))
+        self.assertEqual(helper_tabs.listing_fields(run, entries)['%2']['reported'], 50.0)
+        run.set_record('%2', owner(root, reported_at='soon'))
+        self.assertNotIn('reported', helper_tabs.listing_fields(run, entries)['%2'])
+        run.set_record('%2', owner(root, reported_at=True))
+        self.assertNotIn('reported', helper_tabs.listing_fields(run, entries)['%2'])
+
+
 
 class Routes(unittest.TestCase):
     def setUp(self):
@@ -175,6 +204,7 @@ class Routes(unittest.TestCase):
         self.enterContext(patch.object(task_tree_api.undo, 'note_released'))
         self.enterContext(patch.object(helper_close.auto_resume, 'server_id', return_value=('up', '10:20')))
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(paths, 'TETHER', self.folder / 'tether'))
         self.trace = self.folder / 'chat.jsonl'
         self.trace.write_text('{}\n')
         self.enterContext(patch.object(task_tree_api.undo, 'capture', side_effect=self.capture))
@@ -183,8 +213,21 @@ class Routes(unittest.TestCase):
         self.enterContext(patch.object(helper_close.review_links, 'close'))
 
     def capture(self, pane, run, entry):
-        return dict(pane=pane, thread=entry['thread'], agent=entry['agent'], folder=str(self.folder),
+        agent, thread = sleep_state.identity(entry)
+        return dict(pane=pane, thread=thread, agent=agent, folder=str(self.folder),
                     transcript=str(self.trace), server='10:20', name=entry['pane_name'], session='Fixture')
+
+    def seed_claims(self):
+        backlog.save(''.join(f'- [ ] Tab #{ref}\n  - Doing: codex · tmux $1 · pane {entry["id"]}'
+                             f' · chat {entry["thread"]}\n' for ref, entry in zip(('B1', 'B2', 'B3'), self.entries)),
+                     backlog.read()['version'])
+
+        def snapshot(pane, run, entry):
+            saved = self.capture(pane, run, entry)
+            saved['claims'] = backlog_release.capture(pane, helper_tabs.verified_thread(entry))
+            return saved
+
+        task_tree_api.undo.capture.side_effect = snapshot
 
     def tree(self):
         return task_tree_api.Tree(self.entries, self.run, lambda item: {'state': self.states.get(item['id'], 'Idle')},
@@ -200,7 +243,8 @@ class Routes(unittest.TestCase):
                            'X-Codex-Mobile': '1', **(headers or {})}
         handler.deny = Mock(return_value=deny)
         handler.respond = Mock()
-        with patch.object(server, 'live_task_tree', side_effect=self.tree):
+        with (patch.object(server, 'live_task_tree', side_effect=self.tree),
+              patch.object(server, 'current_sessions', side_effect=lambda: self.entries)):
             handler.do_POST()
         return handler.respond.call_args.args if handler.respond.called else None
 
@@ -208,6 +252,43 @@ class Routes(unittest.TestCase):
         return self.request('move', dict(pane=source['id'], thread=source['thread'],
                                         into=target['id'] if target else None,
                                         into_thread=target['thread'] if target else None))
+
+    def test_antigravity_answer_failures_after_the_paste_keep_the_unsent_note(self):
+        # B1038: an IO error after the paste and a paste that timed out both leave text in agy's input box. The task
+        # board's 503 must say so, as /mobile/api/message does.
+        import terminal_input
+        from own_time import own_time
+        busy = Path(__file__).parent / 'fixtures' / 'antigravity_1.5.25_busy'
+        empty = (busy / 'busy_before_send.ansi').read_text(encoding='utf-8')
+        draft = (busy / 'busy_draft.ansi').read_text(encoding='utf-8')
+        entry = {'id': '%2', 'agent': 'antigravity'}
+        cases = {
+            'io error after the paste': (OSError(5, 'pipe'), False),
+            'paste timeout': (None, True),
+        }
+        for label, (after_paste, paste_times_out) in cases.items():
+            with self.subTest(label):
+                reads = iter((empty, empty, draft, draft))
+
+                def run(argv, **_):
+                    if argv[1] == 'paste-buffer' and paste_times_out:
+                        raise subprocess.TimeoutExpired('tmux', 5)
+                    return Mock(stdout=next(reads) if argv[1] == 'capture-pane' else '')
+
+                def answer(body, tree, **_):
+                    terminal_input.submit(entry, body['text'], Mock(side_effect=run))
+
+                with patch.object(server, 'task_answer', side_effect=answer), \
+                        patch.object(terminal_input, 'verify'), own_time(terminal_input, sleep=Mock()), \
+                        patch.object(terminal_input, 'antigravity_submit', side_effect=after_paste) as enter:
+                    status, response = self.request('answer', {'pane': '%2', 'thread': self.worker['thread'],
+                                                               'text': 'Keep working.'})
+                if paste_times_out:
+                    enter.assert_not_called()
+                self.assertEqual(status, 503)
+                self.assertEqual(response['unsent'], terminal_input.UNSENT_KEPT)
+                self.assertEqual(response['error'], 'Tether could not complete the task change. Reload its tabs. '
+                                 + terminal_input.UNSENT_KEPT)
 
     def test_writes_require_cookie_origin_and_header(self):
         payload = {'pane': '%1', 'thread': self.root['thread'], 'done': True}
@@ -324,6 +405,7 @@ class Routes(unittest.TestCase):
                 self.assertEqual(self.run.writes, [])
 
     def test_close_plan_and_close_detach_before_kill(self):
+        self.seed_claims()
         self.states['%3'] = 'Working'
         self.asks['%3'] = {'kind': 'reply'}
         plan = task_tree_api.close_plan('%1', self.tree())
@@ -338,6 +420,19 @@ class Routes(unittest.TestCase):
         self.assertEqual((record['kind'], record['moved_by']), ('own', 'user'))
         self.assertNotIn('home_pane', record)
         self.assertIsNone(helper_close.Closer()._reason('%3', record, 'reviewer', {}, {}, {}, {'%3': 70}))
+        self.assertNotIn('- Doing:', backlog.show('B1'))
+        self.assertNotIn('- Doing:', backlog.show('B2'))
+        self.assertIn(f'chat {self.review["thread"]}', backlog.show('B3'))
+
+    def test_close_task_counts_and_closes_a_sleeping_member_as_idle(self):
+        thread = self.review['thread']
+        self.review.update(agent='shell', thread=None, writable=False, sleeping={'agent': 'codex', 'thread': thread})
+        self.states['%3'] = 'Sleeping'
+        plan = task_tree_api.close_plan('%1', self.tree())
+        sleeper = next(child for child in plan['idle'] if child['pane'] == '%3')
+        self.assertEqual((sleeper['thread'], sleeper['undo']), (thread, True))
+        self.assertEqual(self.request('close', self.close_request()), (200, {'ok': True, 'closed': ['%3', '%2', '%1'], 'kept': []}))
+        self.assertEqual(self.run.writes, [['kill-pane', '-t', pane] for pane in ('%3', '%2', '%1')])
 
     def test_close_checks_all_selected_threads_before_mutation(self):
         self.states['%3'] = 'Working'
@@ -470,6 +565,8 @@ class Routes(unittest.TestCase):
         self.assertEqual(self.run.writes, [])
 
     def close_with_first_kill_timeout(self, automatic):
+        self.seed_claims()
+
         def lost_acknowledgment(pane):
             steps = undo_store.entries()
             member = steps[0]['actions'][0]['closed'][-1]
@@ -508,10 +605,38 @@ class Routes(unittest.TestCase):
             self.assertEqual([change['pane'] for change in action['kept']], ['%3'])
         self.assertNotIn(expected, self.run.rows)
         self.assertIn('%1', self.run.rows)
+        self.assertNotIn('- Doing:', backlog.show(f'B{expected[1:]}'))
+        self.assertIn(f'chat {self.root["thread"]}', backlog.show('B1'))
 
     def test_partial_manual_close_journals_the_first_kill_and_detached_helper(self):
         self.states['%3'] = 'Working'
         self.close_with_first_kill_timeout(automatic=False)
+
+    def test_one_tab_task_close_reports_unknown_and_keeps_pending_undo(self):
+        self.entries = [self.root]
+        self.run = FakeTmux(self.entries)
+        current_server = '10:20'
+
+        def lose_server(_):
+            nonlocal current_server
+            current_server = '11:21'
+            raise auto_resume.ServerChanged('The tmux server stopped.', may_have_run=True)
+
+        self.run.on_kill = lose_server
+        with (patch.object(auto_resume, 'server_id', side_effect=lambda **_: ('up', current_server)),
+              patch.object(undo_store, '_ENABLED', True),
+              patch.object(undo_store, '_path', return_value=self.folder / 'undo.json')):
+            status, body = self.request('close', self.close_request())
+            step, = undo_store.entries()
+        self.assertEqual(status, 503)
+        self.assertEqual(body['error'], 'Tether could not confirm that the tabs closed. Reload the task tree.')
+        self.assertEqual(body['closed'], [])
+        self.assertEqual(body['unknown'], ['B446 Task'])
+        self.assertEqual(body['undo'], step['id'])
+        self.assertEqual(step['close_checkpoint'], 'unknown')
+        member, = step['actions'][0]['closed']
+        self.assertEqual(member['tab']['pane'], '%1')
+        self.assertIs(member['pending'], True)
 
     def test_partial_auto_close_journals_the_first_kill(self):
         self.close_with_first_kill_timeout(automatic=True)

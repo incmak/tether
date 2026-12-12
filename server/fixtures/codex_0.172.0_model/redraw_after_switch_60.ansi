@@ -1,0 +1,40 @@
+
+  [38;5;75m>_ [1m[39mOpenAI Codex[0;2m (v0.172.0)[0m
+     [2m~/.tether/…/work-20261204-081030-218c9ccf/main-60[0m
+
+[2m  To get started, describe a task or try one of these[0m
+[2mcommands:[0m
+
+  /init[2m - create an AGENTS.md file with instructions for[0m
+[2mCodex[0m
+  /status[2m - show current session configuration[0m
+  /permissions[2m - choose what Codex is allowed to do[0m
+  /model[2m - choose what model and reasoning effort to use[0m
+  /review[2m - review any changes and find issues[0m
+
+[38;5;255m[48;5;238m [39m
+[1;2m[38;5;255m› [0m[38;5;255m[48;5;238mReply with the single word OK.[39m
+[38;5;255m [39m
+[49m
+[2m• [0mOK
+
+[2m  Worked for 4s • 13:40
+[0m
+[2m• [0mModel changed to gpt-6.2-sol medium for this session only
+
+[2m• [0mModel changed to gpt-6-luna max for this session only
+
+
+
+
+
+
+
+
+
+
+
+[1m[38;5;215m›[0m [2mAsk Codex to do anything[0m
+
+   [38;5;223mGPT-6-Luna medium fast[39m · [38;5;151m~/.tether/codex-canary/work-2026
+[39m  [1m←[0m for agents · [1m?[0m for shortcuts  ⚠ [38;5;179m5 warnings[39m · [1mf2[0m to view

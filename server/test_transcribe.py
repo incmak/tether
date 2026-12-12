@@ -47,6 +47,24 @@ class ForwardTests(unittest.TestCase):
         value.send_response.assert_called_once_with(200)
         self.assertIsNone(self.sent()[0].get_header('X-live-phrase'))
 
+    def test_hinglish_header_reaches_worker_only_when_one(self):
+        value = handler('/mobile/api/transcribe')
+        value.headers.update({'Content-Length': '1', 'Content-Type': 'audio/webm', 'X-Hinglish': '1'})
+        value.rfile = io.BytesIO(b'x')
+        with mock.patch('urllib.request.urlopen', return_value=Reply()) as urlopen:
+            server.Handler.do_POST(value)
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.get_header('X-hinglish'), '1')
+        value.send_response.assert_called_once_with(200)
+        self.assertIsNone(self.sent()[0].get_header('X-hinglish'))
+        for bad in ('', '0', 'true'):
+            other = handler('/mobile/api/transcribe')
+            other.headers.update({'Content-Length': '1', 'Content-Type': 'audio/webm', 'X-Hinglish': bad})
+            other.rfile = io.BytesIO(b'x')
+            with mock.patch('urllib.request.urlopen', return_value=Reply()) as urlopen:
+                server.Handler.do_POST(other)
+            self.assertIsNone(urlopen.call_args.args[0].get_header('X-hinglish'), bad)
+
 
 if __name__ == '__main__':
     unittest.main()

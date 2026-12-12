@@ -1,5 +1,4 @@
 """Validate and launch a task in a new window beside its source chat."""
-import json
 import os
 from pathlib import Path
 import re
@@ -9,6 +8,10 @@ import time
 import unicodedata
 from uuid import uuid4
 
+import antigravity_accounts
+import antigravity_models
+import antigravity_provider
+import codex_models
 import codex_provider
 import helper_close
 import helper_tabs
@@ -16,20 +19,26 @@ import injected_prompts
 import model_catalog
 import paths
 import review_links
-from terminal_input import PROFILE_NAME, UUID, new_window_after
+import review_scope
+import sleep_state
+from terminal_input import PROFILE_NAME, UUID, antigravity_command, new_window_after
 
 
 CLAUDE_MODELS = [('fable', 'Fable'), ('opus', 'Opus'), ('sonnet', 'Sonnet'), ('haiku', 'Haiku'),
                  ('claude-fable-5-2', 'Fable 5.2'), ('claude-opus-5-5', 'Opus 5.5'), ('claude-sonnet-5-5', 'Sonnet 5.5'),
                  ('claude-haiku-5-5', 'Haiku 5.5')]
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
+# A reviewer tab with no effort of its own starts at high (Mak, 2026-12-09: high for bug fixes and all reviews).
+REVIEW_EFFORT = 'high'
 
 
-def task_models(home=None):
+def task_models(home=None, codex_signin=None):
+    """codex_signin: the Codex sign-in of this launch (B1203 2c); without one, the Plan-usage choice. A Foundry
+    launch runs the model its profile names, so it lists no Codex model."""
     codex = []
-    if codex_provider.chosen() != 'foundry':
+    if (codex_signin or codex_provider.chosen()) != 'foundry':
         try:
-            rows = json.loads((Path(home or paths.HOME) / '.codex' / 'models_cache.json').read_text())['models']
+            rows = codex_models.rows(Path(home or paths.HOME) / '.codex')
             codex = [{'id': row['slug'], 'label': row.get('display_name') or row['slug']}
                      for row in sorted((row for row in rows if row.get('visibility') == 'list'),
                                        key=lambda row: row.get('priority', 0))]
@@ -37,7 +46,150 @@ def task_models(home=None):
             pass
     claude = [{'id': model, 'label': label} for model, label in CLAUDE_MODELS[:4]]
     claude += [{'id': row['slug'], 'label': row['name']} for row in model_catalog.claude()['models']]
-    return {'claude': claude, 'codex': codex}
+    models = {'claude': claude, 'codex': codex}
+    if antigravity_provider.status()['agy_installed']:
+        # One read: the list and the loading flag belong to the same sign-in.
+        models['antigravity'], loading = antigravity_models.state()
+        if loading:
+            models['antigravity_loading'] = True
+    return models
+
+
+def _check_model(agent, model, models, *, credential=None, explicit_credential=False, entries=None):
+    if agent == 'antigravity':
+        scoped = explicit_credential or credential == antigravity_provider.VERTEX
+        installed = antigravity_provider.status()['agy_installed'] if models is None or scoped else agent in models
+        if not installed:
+            raise ValueError('Antigravity is not installed on this server.')
+        if model is None:
+            return
+        rows = (antigravity_models.models(credential) if scoped else
+                antigravity_models.models() if models is None else models[agent])
+        allowed = [row['id'] for row in rows]
+        if not isinstance(model, str) or model not in allowed:
+            effective = (credential if scoped else
+                         antigravity_provider.GEMINI_KEY if antigravity_provider._choice()[0] == 'gemini' else None)
+            raise ValueError(antigravity_accounts.model_refusal(model, rows, credential=effective, entries=entries))
+        return
+    if model is None:
+        return
+    models = task_models() if models is None else models
+    allowed = [row['id'] for row in models.get(agent, [])]
+    if agent == 'claude':
+        allowed += [slug for slug, _ in CLAUDE_MODELS]
+    if not isinstance(model, str) or model not in allowed:
+        raise ValueError('Choose a model from the list.')
+
+
+def _check_launch_model(agent, model, credential, *, entries=None, run=subprocess.run):
+    """Check the model again against the list of the credential this launch uses: the sign-in can change after
+    validate, and agy -i starts its default model without a word for a model it does not offer."""
+    if agent == 'antigravity' and model is not None:
+        rows = antigravity_models.models(credential)
+        if model not in [row['id'] for row in rows]:
+            raise ValueError(antigravity_accounts.model_refusal(model, rows, credential=credential,
+                                                                entries=entries, run=run, changed=True))
+
+
+def _check_effort(agent, model, effort):
+    if agent == 'antigravity' and model is not None and effort is not None:
+        raise ValueError('An Antigravity model sets its own effort. Send the model or the effort, not both.')
+    efforts = (*EFFORTS, 'ultra') if agent == 'codex' else EFFORTS
+    if effort is not None and effort not in efforts:
+        raise ValueError('Choose an effort from the list.')
+
+
+def _reviewer_role(request):
+    import roles
+    role = request.get('launch_role') if isinstance(request, dict) else None
+    return role if role in roles.TIERS else 'normal'
+
+
+def _launch_credential(agent, entry, request=None):
+    if agent == 'antigravity':
+        review = normalize_review(request.get('review', False)) if request else None
+        if request and 'signin' in request:
+            _check_signin(agent, request['signin'], request.get('launch_role'), review)
+            signin = request['signin']
+            if signin == 'google':
+                return None
+            if signin == antigravity_provider.VERTEX:
+                if not antigravity_provider.vertex_ready():
+                    raise ValueError(antigravity_provider.VERTEX_MISSING)
+                import spend_guard
+                try:
+                    spend_guard.check(spend_guard.VERTEX)
+                except spend_guard.Paused as exc:
+                    raise ValueError(str(exc)) from None
+                return antigravity_provider.VERTEX
+            if signin == antigravity_provider.GEMINI_KEY:
+                if not antigravity_provider._key_set():
+                    raise ValueError(antigravity_provider.MISSING_KEY)
+                import spend_guard
+                try:
+                    spend_guard.check(spend_guard.GEMINI_KEY)
+                except spend_guard.Paused as exc:
+                    raise ValueError(str(exc)) from None
+                return antigravity_provider.GEMINI_KEY
+        if review == 'new' and antigravity_provider._choice()[0] == 'gemini':
+            import roles
+            if not roles.paid_allowed(_reviewer_role(request), agent, antigravity_provider.GEMINI_KEY):
+                if antigravity_provider.google_ready():
+                    return None
+                raise ValueError(
+                    'Antigravity is set to Gemini API key in Plan usage, paid is off for reviewers, '
+                    'and Google sign-in is not ready. Sign in with Google in Plan usage to run an Antigravity reviewer.')
+        try:
+            credential = antigravity_provider.launch(entry)
+        except RuntimeError as exc:
+            raise ValueError(str(exc)) from exc
+        if review == 'new' and credential is not None:
+            import roles
+            if not roles.paid_allowed(_reviewer_role(request), agent, credential):
+                if antigravity_provider.google_ready():
+                    return None
+                raise ValueError(
+                    'Antigravity resolved to a paid sign-in, paid is off for reviewers, '
+                    'and Google sign-in is not ready. Sign in with Google in Plan usage to run an Antigravity reviewer.')
+        return credential
+    return None
+
+
+def _check_signin(agent, signin, role, review):
+    """A per-launch sign-in (B1203 2c). role comes from the server (agent_tabs, work_fix, canary_fix), never from a
+    browser body: check_place refuses a sign-in there. A paid sign-in needs roles.paid_allowed()."""
+    import roles
+    if not isinstance(signin, str) or signin not in roles.SIGNINS[agent]:
+        raise ValueError('That sign-in does not belong to this agent.')
+    if agent == 'antigravity' and signin == antigravity_provider.VERTEX and role != 'test':
+        raise ValueError(antigravity_provider.VERTEX_TEST_ONLY)
+    if roles.is_paid(agent, signin):
+        if review == 'new':
+            raise ValueError('A reviewer tab uses a free sign-in until the next update.')
+        if not roles.paid_allowed(role, agent, signin):
+            if signin == antigravity_provider.VERTEX:
+                raise ValueError('vertex is a paid sign-in, and paid is off for the test role. '
+                                 'Mak turns it on for Antigravity on Vertex AI in Settings.')
+            raise ValueError(f'{signin} is a paid sign-in, and paid is off for the {role or "new-tabs"} role. '
+                             'Mak turns it on in Settings, or chooses the sign-in in Plan usage.')
+
+
+def _launch_profile(agent, body):
+    """The Codex profile of this launch: a per-launch sign-in, checked again under the send lock (Mak can turn paid
+    off between validate and start), or else the Plan-usage choice."""
+    if agent != 'codex':
+        return None
+    if 'signin' not in body:
+        return codex_provider.launch_profile()
+    _check_signin(agent, body['signin'], body.get('launch_role'), normalize_review(body.get('review', False)))
+    if body['signin'] == 'plan':
+        return None
+    ready, hint, _ = codex_provider.readiness()
+    if not ready:
+        raise RuntimeError(hint)
+    import spend_guard
+    spend_guard.check(spend_guard.FOUNDRY)
+    return codex_provider.PROFILE
 
 
 def normalize_review(value):
@@ -57,22 +209,24 @@ def validate(body, entries, models=None):
     entry = next((item for item in entries if item['id'] == pane), None)
     if entry is None:
         raise ValueError('That session has ended. Select another tab.')
+    sleep_state.check_thread(entry, body.get('thread'))
     if body.get('thread') != entry.get('thread'):
         raise ValueError('This tab changed conversations. Reload it and try again.')
-    if body.get('agent') not in ('claude', 'codex'):
-        raise ValueError('Choose Claude or Codex for the new task.')
-    model = body.get('model')
-    if model is not None:
-        models = task_models() if models is None else models
-        allowed = [row['id'] for row in models.get(body['agent'], [])]
-        if body['agent'] == 'claude':
-            allowed += [slug for slug, _ in CLAUDE_MODELS]
-        if not isinstance(model, str) or model not in allowed:
-            raise ValueError('Choose a model from the list.')
-    efforts = (*EFFORTS, 'ultra') if body['agent'] == 'codex' else EFFORTS
-    if body.get('effort') is not None and body['effort'] not in efforts:
-        raise ValueError('Choose an effort from the list.')
+    agent = body.get('agent')
+    if agent not in ('claude', 'codex', 'antigravity'):
+        raise ValueError('Choose Claude, Codex or Antigravity for the new task.')
+    _check_effort(agent, body.get('model'), body.get('effort'))
     review = normalize_review(body.get('review', False))
+    if 'signin' in body:
+        _check_signin(agent, body['signin'], body.get('launch_role'), review)
+    reviewer_fallback = (agent == 'antigravity' and review == 'new' and 'signin' not in body
+                         and antigravity_provider._choice()[0] == 'gemini')
+    explicit_credential = agent == 'antigravity' and ('signin' in body or reviewer_fallback)
+    credential = _launch_credential(agent, entry, body) if explicit_credential else None
+    if models is None and agent == 'codex' and isinstance(body.get('signin'), str):
+        models = task_models(codex_signin=body['signin'])
+    _check_model(agent, body.get('model'), models, credential=credential, explicit_credential=explicit_credential,
+                 entries=entries)
     if 'worktree' in body and review == 'new':
         raise ValueError("A reviewer tab stays in this tab's folder, so it can see the work. Turn off the new worktree or the new tab review.")
     message = body.get('message')
@@ -91,19 +245,25 @@ def validate(body, entries, models=None):
         if (not isinstance(name, str) or not 1 <= len(name.strip()) <= 60
                 or any(unicodedata.category(char) == 'Cc' for char in name)):
             raise ValueError('Enter a tab name with 1 to 60 characters and no control characters.')
-    supported = entry.get('agent') in ('claude', 'codex')
+    supported = entry.get('agent') in ('claude', 'codex', 'antigravity')
     thread = entry.get('thread')
+    if review and entry.get('agent') == 'antigravity' and entry.get('agy_credential') == antigravity_provider.VERTEX:
+        raise ValueError('Vertex AI test tabs cannot join review links.')
     if review == 'new' and (not supported or not entry.get('writable')
                             or not isinstance(thread, str) or not UUID.fullmatch(thread)
                             or entry.get('pending_conversation') or not entry.get('transcript')):
-        raise ValueError('A reviewer tab needs a Claude or Codex chat with a saved conversation. Send a first message, then try again.')
+        raise ValueError('A reviewer tab needs a Claude, Codex or Antigravity chat with a saved conversation. Send a first message, then try again.')
     if review == 'new':
         review_links.check_cap(pane, thread)
     if body.get('context') and (not supported or not isinstance(thread, str)
                                 or not UUID.fullmatch(thread) or entry.get('pending_conversation')):
-        raise ValueError('Context needs a Claude or Codex chat with a saved conversation. Send a first message, then try again.')
+        raise ValueError('Context needs a Claude, Codex or Antigravity chat with a saved conversation. Send a first message, then try again.')
     if review == 'source' and (not supported or not entry.get('writable')):
-        raise ValueError('Review needs a writable Claude or Codex chat.')
+        raise ValueError('Review needs a writable Claude, Codex or Antigravity chat.')
+    if not explicit_credential:
+        credential = _launch_credential(agent, entry, body)
+    if review and agent == 'antigravity' and credential == antigravity_provider.VERTEX:
+        raise ValueError('Vertex AI test tabs cannot join review links.')
     return entry
 
 
@@ -150,10 +310,75 @@ def brief(messages):
     return '\n\n'.join(reversed(picked))
 
 
+def _git_marker(path):
+    """A .git folder with HEAD, or a .git file that points to a folder (a linked worktree or a submodule). Git skips
+    other .git entries, such as an empty folder, when it looks for the repository."""
+    if os.path.isdir(path):
+        return os.path.isfile(os.path.join(path, 'HEAD'))
+    try:
+        with open(path, encoding='utf-8') as stream:
+            line = stream.readline(4096).strip()
+    except (OSError, UnicodeDecodeError):
+        return False
+    target = line.removeprefix('gitdir:').strip() if line.startswith('gitdir:') else ''
+    return bool(target) and os.path.isdir(os.path.join(os.path.dirname(path), target))
+
+
+CLAUDE_MD = ('CLAUDE.md', os.path.join('.claude', 'CLAUDE.md'), 'CLAUDE.local.md')
+# Claude Code reads "@path" as an import, except in code blocks and code spans.
+CODE = re.compile(r'^(```|~~~).*?^\1[^\n]*$|`[^`\n]*`', re.M | re.S)
+IMPORT = re.compile(r'(?:^|\s)@[~./\w-]')
+
+
+def _imports(folder):
+    for name in CLAUDE_MD:
+        try:
+            with open(os.path.join(folder, name), encoding='utf-8', errors='replace') as stream:
+                text = stream.read(256 * 1024)
+        except OSError:
+            continue
+        if IMPORT.search(CODE.sub('', text)):
+            return True
+    return False
+
+
+def claude_start_folder(folder):
+    """Return (start folder, work folder or None) for a new Claude tab (B1272).
+
+    Claude Code loads the CLAUDE.md of each folder above its folder. When one imports a file outside the start folder
+    (such as "@AGENTS.md" in a project folder above it), Claude Code asks "allow external imports" once per new
+    folder, and a tab that automation starts waits on that dialog. So the tab starts at the highest folder whose
+    CLAUDE.md imports, where the import is inside, and its prompt names the work folder. The search stays below the
+    home folder and stops at the first git top, so a tab never leaves its own repository or worktree and keeps that
+    repository's .claude settings. A repository below an importing folder still asks once (not fixed here)."""
+    start = os.path.abspath(folder)
+    if not os.path.isdir(start):
+        return folder, None
+    stops = {os.path.abspath(str(paths.HOME)), os.path.abspath(os.path.expanduser('~'))}
+    found, path = None, start
+    while path not in stops and os.path.dirname(path) != path:
+        if _imports(path):
+            found = path
+        if _git_marker(os.path.join(path, '.git')):
+            break
+        path = os.path.dirname(path)
+    if found is None or found == start:
+        return folder, None
+    return found, start
+
+
+def work_folder_text(work):
+    return (f'\n\nWork folder: {work}. This tab starts in the project folder above it, so Claude Code loads the '
+            'project CLAUDE.md without an import question. Relative paths in this task start from the work folder.')
+
+
+_AGENT_NAMES = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}
+
+
 def prompt_text(entry, message, agent, *, context=False, review=False, recent=''):
     text = message.strip()
     if context:
-        source = 'Claude' if entry['agent'] == 'claude' else 'Codex'
+        source = _AGENT_NAMES.get(entry['agent'], 'Codex')
         head = f'Context: this task comes from another {source} chat in this project.'
         if recent:
             head += f' Its recent turns, cut short:\n\n{recent}\n\n'
@@ -171,7 +396,7 @@ def source_title(entry, fallback='that tab'):
 
 
 def reviewer_prompt(entry, message, recent):
-    agent = 'Claude' if entry['agent'] == 'claude' else 'Codex'
+    agent = _AGENT_NAMES.get(entry['agent'], 'Codex')
     text = (f'You are the reviewer of the {agent} tab “{source_title(entry)}” ({entry["id"]}) in this project.'
             f'\n\nWhat to check:\n{message.strip() or "Check the work in that tab."}')
     if recent:
@@ -204,25 +429,50 @@ def _check_profile(profile):
         raise ValueError('Choose a supported Codex provider.')
 
 
-def launch_command(entry, agent, path, name, *, context=False, profile=None, model=None, effort=None):
+def agy_full_auto():
+    """Settings › Agents › Antigravity full auto (synced pref agyFullAuto, default on). An unreadable store keeps Auto mode."""
+    import prefs_sync
+    try:
+        return prefs_sync.load().get('agyFullAuto', True) is not False
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def launch_command(entry, agent, path, name, *, context=False, profile=None, model=None, effort=None, credential=None,
+                   agent_started=False):
+    """agent_started: an agent or a review opened this tab. Codex then hides its rate-limit model nudge, which nobody
+    would answer (B1214). tether-codex adds the same flag on a resume in this pane (project_launch.agent_started_tab)."""
+    if credential is not None and agent in ('claude', 'codex'):
+        raise ValueError('Choose a supported Antigravity credential.')
     if agent == 'claude':
         command = 'claude'
         if model is not None:
             command += f' --model {shlex.quote(model)}'
         if effort is not None:
             command += f' --effort {shlex.quote(effort)}'
-    else:
+    elif agent == 'codex':
         _check_profile(profile)
         command = 'codex' + (f' -p {shlex.quote(profile)}' if profile is not None else '')
         if model is not None:
             command += f' -m {shlex.quote(model)}'
         if effort is not None:
             command += f' -c {shlex.quote("model_reasoning_effort=" + effort)}'
+        if agent_started:
+            command += ' -c notice.hide_rate_limit_model_nudge=true'
+    elif agent == 'antigravity':
+        command = antigravity_command(credential, full_auto=agent_started and agy_full_auto())
+        if model is not None:
+            command += f' --model {shlex.quote(model)}'
+        if effort is not None:
+            command += f' --effort {shlex.quote(effort)}'
+        command += ' -i'
+    else:
+        raise ValueError('Choose a supported agent.')
     return command + f' "$(cat {shlex.quote(str(path))})"'
 
 
 def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=None, worktree=None, owner=None, group=None,
-          name=None, by_user=False):
+          name=None, by_user=False, entries=None):
     """recent: returns source messages when context or a new reviewer needs them. name: the tab name (auto_stacks.py).
     group: None = the source tab's group; "" = Unstacked; a group id = that group (set before the launch command).
     by_user marks the tab as user-placed so auto stacks leave it alone."""
@@ -234,8 +484,16 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         if not isinstance(cwd, str) or not os.path.isabs(cwd) or not os.path.isdir(cwd):
             raise ValueError('Choose an absolute path to an existing directory.')
         folder = cwd
-    profile = codex_provider.launch_profile() if agent == 'codex' else None
+    work = None
+    if agent == 'claude' and worktree is None:
+        folder, work = claude_start_folder(folder)
+    profile = _launch_profile(agent, body)
     _check_profile(profile)
+    credential = _launch_credential(agent, entry, body)
+    if review and ((entry.get('agent') == 'antigravity' and entry.get('agy_credential') == antigravity_provider.VERTEX)
+                   or (agent == 'antigravity' and credential == antigravity_provider.VERTEX)):
+        raise ValueError('Vertex AI test tabs cannot join review links.')
+    _check_launch_model(agent, body.get('model'), credential, entries=entries, run=run)
     role = ROLES.get(body.get('role'))
     name = (name if name else body['name'].strip() if 'name' in body else
             f'{role[0]}: {source_title(entry)}'[:40] if role else
@@ -260,15 +518,24 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
     run(options,
         check=True, capture_output=True, timeout=5)
     if owner is not None:
+        owner = dict(owner, agent=agent)
         if owner.get('kind') == 'own':
-            owner = dict(owner, root_pane=pane)
+            owner['root_pane'] = pane
         helper_tabs.write_record(pane, None, owner, run)
     recent_text = brief(recent()) if context else ''
     prompt = (reviewer_prompt(entry, body['message'], recent_text) if review == 'new' else
               prompt_text(entry, body['message'], agent, context=context, review=review == 'source', recent=recent_text))
+    if work is not None:
+        prompt += work_folder_text(work)
     path = write_prompt(prompt)
+    effort = body.get('effort')
+    if effort is None and review == 'new' and (agent in ('claude', 'codex')
+                                               or agent == 'antigravity' and body.get('model') is None):
+        effort = REVIEW_EFFORT
     command = launch_command(entry, agent, path, name, context=context, profile=profile, model=body.get('model'),
-                             effort=body.get('effort'))
+                             effort=effort, credential=credential,
+                             agent_started=owner is not None or review == 'new')
+    start_head = review_scope.head(folder) if review == 'source' else None
     try:
         # The pty buffers input even while the new shell starts.
         run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
@@ -278,8 +545,9 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
                              name=source_title(entry), agent=entry['agent'], seen_working=True,
                              worker_thread=helper_tabs._thread(entry))
         elif review == 'source':
+            # B1267: the new tab's first done turn asks only for a commit newer than the one it starts from.
             review_links.add(worker=pane, reviewer=entry['id'], reviewer_thread=helper_tabs._thread(entry),
-                             name=name, agent=agent)
+                             name=name, agent=agent, source=True, done_base=start_head)
     except Exception as exc:
         if review:
             try:
@@ -293,6 +561,8 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
 def check_place(body):
     """The place fields of POST /mobile/api/delegate (the New tab and New stack popovers): cwd or worktree, and a stack
     id (group) or a new stack name (stack). Agent tabs use other rules: there "group" is a --stack name."""
+    if 'credential' in body or 'signin' in body or 'launch_role' in body:
+        raise ValueError('The sign-in for new tasks comes from Plan usage.')
     if 'cwd' in body and 'worktree' in body:
         raise ValueError('Choose a folder or a new worktree, not both.')
     if 'stack' in body and 'group' in body:
@@ -304,24 +574,26 @@ def check_place(body):
 
 
 def first_task(value, models=None):
-    """The optional first task of a new session (POST tmux-sessions "task"): {agent, message, model?}. Returns a clean
-    dict or raises ValueError. Check it before the session is made, so a bad task makes no session."""
-    if not isinstance(value, dict) or value.get('agent') not in ('claude', 'codex'):
-        raise ValueError('Choose Claude or Codex for the first task.')
+    """Check the optional first task and return a clean dict before creating a session."""
+    if not isinstance(value, dict) or value.get('agent') not in ('claude', 'codex', 'antigravity'):
+        raise ValueError('Choose Claude, Codex or Antigravity for the first task.')
+    agent = value['agent']
     message = value.get('message')
     if not isinstance(message, str) or not 1 <= len(message.strip()) <= 20000:
         raise ValueError('Enter a task with 1 to 20000 characters.')
     if any(unicodedata.category(char) == 'Cc' and char not in '\n\t' for char in message):
         raise ValueError('The task contains terminal control characters.')
     model = value.get('model')
+    effort = value.get('effort') if agent == 'antigravity' else None
+    _check_effort(agent, model, effort)
+    _check_model(agent, model, models)
+    _launch_credential(agent, None)
+    task = {'agent': agent, 'message': message}
     if model is not None:
-        models = task_models() if models is None else models
-        allowed = [row['id'] for row in models.get(value['agent'], [])]
-        if value['agent'] == 'claude':
-            allowed += [slug for slug, _ in CLAUDE_MODELS]
-        if not isinstance(model, str) or model not in allowed:
-            raise ValueError('Choose a model from the list.')
-    return {'agent': value['agent'], 'message': message, **({'model': model} if model is not None else {})}
+        task['model'] = model
+    if effort is not None:
+        task['effort'] = effort
+    return task
 
 
 def launch_in(pane, task, run=subprocess.run):
@@ -329,12 +601,15 @@ def launch_in(pane, task, run=subprocess.run):
     agent = task['agent']
     profile = codex_provider.launch_profile() if agent == 'codex' else None
     _check_profile(profile)
+    credential = _launch_credential(agent, None)
+    _check_launch_model(agent, task.get('model'), credential)
     name = task_name(task['message'])
     run([paths.TMUX, 'set-option', '-p', '-t', pane, '@chat_name', name, ';',
          'set-option', '-p', '-t', pane, '@chat_name_at', str(int(time.time() * 1000))],
         check=True, capture_output=True, timeout=5)
     path = write_prompt(task['message'].strip())
-    command = launch_command(None, agent, path, name, profile=profile, model=task.get('model'))
+    command = launch_command(None, agent, path, name, profile=profile, model=task.get('model'),
+                             effort=task.get('effort'), credential=credential)
     run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
     run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'], check=True, capture_output=True, timeout=5)
     return name

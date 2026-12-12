@@ -14,7 +14,8 @@ const DRAWN = '┌────────┬─────────┐\n│
 function fixtures(state) {
   const attention = ['saved', 'stale', 'fresh', 'other'].includes(state) ? null : { id: 'side-1', reason: 'side', requiresResponse: false, question: QUESTION,
     text: state === 'answering' ? '' : state === 'drawn' ? DRAWN : ANSWER, pending: state === 'answering',
-    markdown: state === 'answer', fork: state === 'answer' }
+    markdown: state === 'answer', fork: state === 'answer', screenPrompt: `side-screen-${state}`,
+    screenKeys: state === 'answer' ? ['Escape', 'f'] : ['Escape'] }
   const pane = { id: '%1', tmux_session: '$1', label: 'Side test', agent: 'claude', dir: '/srv/project', state: 'Idle',
     writable: true, thread: 'side-thread', approval: null }
   const messages = [{ id: 'm1', role: 'user', text: 'Start the work.', time: '2026-11-14T08:00:00Z' },
@@ -25,7 +26,7 @@ function fixtures(state) {
     undo: emptyApiFixtures.undo,
     sessions: { sessions: [pane], default_thread: pane.thread },
     chat: { messages, busy: false, thread: pane.thread, agent: pane.agent, writable: true, session: pane.id, earlier: 0, limit: 100,
-      state: ['stale', 'fresh', 'other'].includes(state) ? 'Working' : 'Idle', approval: null, attention },
+      state: ['stale', 'fresh', 'other'].includes(state) ? 'Working' : 'Idle', approval: null, attention, holdEpoch: 'side:3' },
     footer: { observed: true, model: 'Claude', mode: 'default', notices: [] },
     'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
     update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
@@ -79,7 +80,7 @@ async function main() {
           const endpoint = url.pathname.split('/api/')[1]
           if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
           if (request.method() !== 'GET') {
-            if (endpoint === 'key') keys.push(request.postDataJSON().key)
+            if (endpoint === 'key') keys.push(request.postDataJSON())
             return route.fulfill({ json: { ok: true, accepted: true } })
           }
           if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
@@ -141,7 +142,9 @@ async function main() {
           await card.getByRole('button', { name: 'Close', exact: true }).click()
           await page.waitForTimeout(150)
           const want = state === 'answer' ? ['f', 'Escape'] : ['Escape']
-          if (keys.join() !== want.join()) errors.push(`keys sent: ${keys.join() || 'none'}, want ${want.join()}`)
+          if (keys.map(({ key }) => key).join() !== want.join()) errors.push(`keys sent: ${JSON.stringify(keys)}, want ${want.join()}`)
+          if (keys.some(({ screenPrompt, holdEpoch }) => screenPrompt !== fixture.chat.attention.screenPrompt || holdEpoch !== fixture.chat.holdEpoch))
+            errors.push('a key omitted the card binding or the hold epoch')
           for (const button of await card.getByRole('button').all()) {
             const box = await button.boundingBox()
             if (box && box.height < 24) errors.push(`button ${(await button.innerText()) || 'icon'} is ${Math.round(box.height)} px high`)

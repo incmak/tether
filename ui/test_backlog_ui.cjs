@@ -1,14 +1,34 @@
 // The backlog page, its search and filters, the ⌥B keys, and backlog results in search (⌥Space), against an existing build.
-// Every API request stays in this page's fixtures. Run: pnpm run build --outDir <dir>, then DIST=<dir> node test_backlog_ui.cjs
+// Every API request stays in this page's fixtures. Run: pnpm exec vite build --outDir <dir>, then DIST=<dir> node test_backlog_ui.cjs
 const assert = require('node:assert/strict')
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, emptyApiFixtures, prefsStore, overlaysClosed } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('backlog-detail')
 const BACKLOG_API = '/mobile/api/projects/backlog'
+const SAVE_KEY = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+const backlogWrite = request => request.method() === 'POST' && new URL(request.url()).pathname === BACKLOG_API
+
+// Under page.clock.pauseAt(), React's Suspense throttle (300ms setTimeout after a
+// lazy chunk's fallback paints) stalls until the fake clock advances.
+async function waitLazyBacklog(page, dialog) {
+  const deadline = Date.now() + 10_000
+  while (Date.now() < deadline) {
+    if (await dialog.waitFor({ timeout: 50 }).then(() => true, () => false)) return
+    await page.clock.runFor(100)
+  }
+  await dialog.waitFor({ timeout: 2500 })
+}
+
+function assertDraftWrites(writes, expected) {
+  assert.deepEqual(writes.map(({ text, version }) => ({ text, version })), expected)
+  for (const { save } of writes) assert.match(save, SAVE_KEY)
+  assert.equal(writes[0].save === writes[1].save, expected[0].text === expected[1].text)
+}
+
 const backlog = [
   '- [ ] Write the release notes #B3',
   '',
@@ -37,7 +57,7 @@ const fixture = {
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, 'codex-runs': { pane: '', running: 0, runs: [] },
   'work/board': { revision: 1, projects: [], items: [], stages: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
   'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] }, usage: { claude: null, codex: null },
@@ -49,10 +69,9 @@ async function checkDraftSaves(page, origin, check) {
   const button = name => dialog.getByRole('button', { name, exact: true })
   const editor = dialog.getByRole('textbox', { name: 'Backlog text' })
   const shot = name => page.screenshot({ path: path.join(SHOTS, `draft-${name}.png`) })
-  const isWrite = request => request.method() === 'POST' && new URL(request.url()).pathname === BACKLOG_API
   const alert = dialog.getByRole('alert').filter({ hasText: 'Not saved.' })
   const startWrite = async action => (await Promise.all([
-    page.waitForRequest(isWrite, { timeout: 3000 }), action(),
+    page.waitForRequest(backlogWrite, { timeout: 3000 }), action(),
   ]))[0]
   const endpoint = '**' + BACKLOG_API
 
@@ -62,7 +81,7 @@ async function checkDraftSaves(page, origin, check) {
     const writes = [], gates = Array.from({ length: holds }, () => Promise.withResolvers())
     const serve = async route => {
       const request = route.request()
-      if (!isWrite(request)) return committedBeforeReply
+      if (!backlogWrite(request)) return committedBeforeReply
         ? route.fulfill({ json: committedBeforeReply, headers: { 'x-fixture-poll': 'committed' } })
         : route.fulfill({ json: current })
       const body = request.postDataJSON()
@@ -91,6 +110,7 @@ async function checkDraftSaves(page, origin, check) {
         if (!await backlogButton.isVisible()) await page.getByRole('button', { name: /^(Open sessions(?:\.|$)|(?:Sessions|Menu|Open menu|Home)$)/ }).first().click()
         await backlogButton.click()
       }
+      await waitLazyBacklog(page, dialog)
       await button('Edit as text').click()
       assert.equal(await editor.inputValue(), original)
       await run({ finish, writes, commitBeforeReply })
@@ -120,7 +140,7 @@ async function checkDraftSaves(page, origin, check) {
     await finish(2, second)
     await editor.waitFor({ state: 'detached' })
     await dialog.getByText('Typed second edit', { exact: true }).waitFor()
-    assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: laterText, version: 'v2' }])
+    assertDraftWrites(writes, [{ text: firstText, version: 'v1' }, { text: laterText, version: 'v2' }])
     assert.equal(await button('Edit as text').evaluate(node => node === document.activeElement), true)
     await shot('show-saved')
   })
@@ -150,7 +170,7 @@ async function checkDraftSaves(page, origin, check) {
     const second = await startWrite(() => finish(1, first))
     await finish(2, second)
     await editor.waitFor({ state: 'detached' })
-    assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: original, version: 'v2' }])
+    assertDraftWrites(writes, [{ text: firstText, version: 'v1' }, { text: original, version: 'v2' }])
     assert.equal(await dialog.getByText('Saved first edit', { exact: true }).count(), 0)
     await shot('revert-saved-320')
   })
@@ -170,7 +190,8 @@ async function checkDraftSaves(page, origin, check) {
     await conflict.waitFor({ state: 'detached' })
     await button('Close').press('Enter')
     await dialog.waitFor({ state: 'detached' })
-    assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: firstText, version: 'external' }])
+    await overlaysClosed(page)
+    assertDraftWrites(writes, [{ text: firstText, version: 'v1' }, { text: firstText, version: 'external' }])
   }, true)
 
   await scenario('failed save keeps a revert available to retry', 1280, 2, async ({ finish, writes }) => {
@@ -185,7 +206,7 @@ async function checkDraftSaves(page, origin, check) {
     await alert.waitFor({ state: 'detached' })
     await button('Show checklist').press('Enter')
     await editor.waitFor({ state: 'detached' })
-    assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: original, version: 'v1' }])
+    assertDraftWrites(writes, [{ text: firstText, version: 'v1' }, { text: original, version: 'v1' }])
   })
 
   await scenario('poll retries latest text after a 503', 320, 2, async ({ finish, writes }) => {
@@ -199,7 +220,7 @@ async function checkDraftSaves(page, origin, check) {
     await finish(2, second)
     await alert.waitFor({ state: 'detached' })
     assert.equal(await editor.inputValue(), laterText)
-    assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: laterText, version: 'v1' }])
+    assertDraftWrites(writes, [{ text: firstText, version: 'v1' }, { text: laterText, version: 'v1' }])
   })
 
   await scenario('opening another backlog search keeps the draft', 1280, 2, async ({ finish, writes }) => {
@@ -216,7 +237,7 @@ async function checkDraftSaves(page, origin, check) {
     await dialog.getByText('Typed second edit', { exact: true }).waitFor()
     assert.equal(await dialog.getByRole('searchbox').inputValue(), 'B3')
     assert.equal(await dialog.getByText('Review release notes', { exact: true }).count(), 0)
-    assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: laterText, version: 'external' }])
+    assertDraftWrites(writes, [{ text: firstText, version: 'v1' }, { text: laterText, version: 'external' }])
   })
 
   await scenario('oversized draft shows its limit after a 503', 320, 2, async ({ finish, writes }) => {
@@ -232,8 +253,388 @@ async function checkDraftSaves(page, origin, check) {
     const second = await startWrite(() => button('Try now').click())
     await finish(2, second)
     await alert.waitFor({ state: 'detached' })
-    assert.deepEqual(writes, [{ text: firstText, version: 'v1' }, { text: laterText, version: 'v1' }])
+    assertDraftWrites(writes, [{ text: firstText, version: 'v1' }, { text: laterText, version: 'v1' }])
   })
+}
+
+async function checkCloseSaves(page, origin, check) {
+  const original = '- [ ] Review release notes #B1\n- [ ] Check the build #B2\n'
+  const edited = original + '- [ ] Send the release notes #B3\n'
+  const dialog = page.locator('dialog.backlog-sheet')
+  const signIn = page.getByRole('heading', { name: 'Sign in', exact: true })
+  const alert = dialog.getByRole('alert')
+  const button = name => dialog.getByRole('button', { name, exact: true })
+  const toggle = name => dialog.getByRole('checkbox', { name, exact: true }).click()
+  const escape = () => page.keyboard.press('Escape')
+  const closed = async () => {
+    await dialog.waitFor({ state: 'detached', timeout: 2500 })
+    await overlaysClosed(page)
+  }
+  const visible = locator => locator.waitFor({ timeout: 2500 })
+  const startWrite = async action => (await Promise.all([
+    page.waitForRequest(backlogWrite, { timeout: 3000 }), action(),
+  ]))[0]
+  const endpoint = '**' + BACKLOG_API
+  const apiEndpoints = '**/mobile/api/**'
+  const now = new Date('2026-12-01T00:00:00Z')
+  await page.clock.install({ time: now })
+  await page.clock.pauseAt(now.getTime() + 60_000)
+
+  for (const width of [320, 1280]) {
+    const scenario = async (name, replies, run, { fullPage = false, conflictText = original + '- [ ] Added by another tab #B9\n' } = {}) => {
+      let current = { text: original, version: 'v1', limit: 50000 }
+      let signedOut = false
+      const writes = [], gates = replies.map(() => Promise.withResolvers())
+      const deny = route => route.fulfill({ status: 401, json: { error: 'Fixture signed out.' } })
+      const otherApi = route => signedOut ? deny(route) : route.fallback()
+      const serve = async route => {
+        const request = route.request()
+        if (!backlogWrite(request)) return signedOut ? deny(route) : route.fulfill({ json: current })
+        const body = request.postDataJSON()
+        const number = writes.push(body)
+        const status = gates[number - 1] ? await gates[number - 1].promise : 500
+        if (status === 'offline') return route.abort()
+        if (status === 401) { signedOut = true; return deny(route) }
+        if (status === 409) current = { ...current, text: conflictText, version: 'external' }
+        if (status !== 200 || body.version !== current.version) {
+          return route.fulfill({ status: status === 200 ? 409 : status, json: { error: 'Fixture save refused.' } })
+        }
+        current = { ...current, text: body.text, version: `saved-${number}` }
+        return route.fulfill({ json: current })
+      }
+      const finish = async (number, request) => {
+        const status = replies[number - 1]
+        gates[number - 1].resolve(status)
+        const response = await request.response()
+        assert.equal(response?.status() ?? 'offline', status)
+      }
+      const shot = label => page.screenshot({ path: path.join(SHOTS, `close-${label}-${width}.png`) })
+
+      await page.route(apiEndpoints, otherApi)
+      await page.route(endpoint, serve)
+      try {
+        await page.setViewportSize({ width, height: width === 320 ? 640 : 800 })
+        await page.goto(`${origin}/chat/`, { waitUntil: 'load' })
+        const backlogButton = page.getByRole('button', { name: /^Backlog\b/ }).first()
+        if (width === 320) await page.getByRole('button', { name: /^(Open sessions(?:\.|$)|(?:Sessions|Menu|Open menu|Home)$)/ }).first().click()
+        await backlogButton.click()
+        await waitLazyBacklog(page, dialog)
+        if (fullPage) {
+          await button('Open full page').click()
+          await visible(page.locator('dialog.backlog-page'))
+        }
+        await visible(dialog.getByRole('checkbox', { name: 'Review release notes', exact: true }))
+        await run({ finish, writes, shot, signInAgain: () => { signedOut = false }, signOut: () => { signedOut = true } })
+        check(`${width}px Close ${name}`, true)
+      } catch (failure) {
+        await shot(`failure-${name}`).catch(() => {})
+        check(`${width}px Close ${name}`, false, failure.message.split('\n')[0])
+      } finally {
+        for (const gate of gates) gate.resolve(500)
+        await page.unroute(endpoint, serve)
+        await page.unroute(apiEndpoints, otherApi)
+      }
+    }
+
+    const startToggle = () => startWrite(() => toggle('Review release notes'))
+    const waitOnClose = async (write = 'first POST') => {
+      await escape()
+      await visible(dialog.getByRole('status').filter({ hasText: 'Saving…' })).catch(() => {
+        throw new Error(`Close did not keep the editor open with Saving… during the held ${write}`)
+      })
+      assert.equal(await dialog.getByRole('alertdialog').count(), 0, 'Close asked to discard while the POST was held')
+    }
+    await scenario('413', [413], async ({ finish, shot }) => {
+      const first = await startToggle()
+      await waitOnClose()
+      await shot('waiting')
+      await finish(1, first)
+      await visible(alert.filter({ hasText: 'Fixture save refused.' }))
+      await escape()
+      await closed()
+    })
+    for (const status of width === 1280 ? [500, 'offline', 403] : [500, 'offline']) {
+      await scenario(status, [status], async ({ finish, writes, shot }) => {
+        const first = await startToggle()
+        await waitOnClose()
+        await finish(1, first)
+        await visible(alert.filter({ hasText: 'Not saved.' }).getByRole('button', { name: 'Try now' }))
+        await escape()
+        const confirm = dialog.getByRole('alertdialog', { name: /^Some text is not saved/ })
+        await visible(confirm)
+        if (status === 500) await shot('leave')
+        await confirm.getByRole('button', { name: 'Leave anyway' }).press('Enter')
+        await closed()
+        assert.equal(writes.length, 1)
+      })
+    }
+    await scenario('409 then two saves', [409, 200, 200], async ({ finish, shot }) => {
+      const first = await startToggle()
+      await toggle('Check the build')
+      await waitOnClose()
+      const retry = await startWrite(() => finish(1, first))
+      assert.equal(retry.postDataJSON().version, 'external')
+      assert.match(retry.postDataJSON().text, /Added by another tab/)
+      await waitOnClose('409 retry')
+      const second = await startWrite(() => finish(2, retry))
+      await waitOnClose('second POST')
+      assert.equal(second.postDataJSON().version, 'saved-2')
+      assert.match(second.postDataJSON().text, /\[x\] Review release notes.*\n- \[x\] Check the build/)
+      assert.equal(await alert.count(), 0)
+      await shot('queue')
+      await finish(3, second)
+      await closed()
+    }, { fullPage: width === 1280 })
+    if (width === 1280) {
+      await scenario('409 removes the target', [409], async ({ finish, writes }) => {
+        const first = await startToggle()
+        await waitOnClose()
+        await finish(1, first)
+        await visible(alert.filter({ hasText: 'That item was changed elsewhere' }))
+        await escape()
+        await closed()
+        assert.equal(writes.length, 1)
+      }, { conflictText: '- [ ] Check the build #B2\n' })
+      const conflicts = [409, 409, 409, 409, 409]
+      await scenario('409 exhausts retries', conflicts, async ({ finish }) => {
+        let pending = await startToggle()
+        await waitOnClose()
+        for (let number = 1; number < conflicts.length; number++) {
+          const previous = pending
+          pending = await startWrite(() => finish(number, previous))
+        }
+        await finish(conflicts.length, pending)
+        await visible(alert.filter({ hasText: 'The backlog keeps changing.' }))
+        await escape()
+        await visible(dialog.getByRole('alertdialog', { name: /^Some text is not saved/ }))
+        await button('Leave anyway').press('Enter')
+        await closed()
+      })
+      await scenario('413 then success', [413, 200], async ({ finish }) => {
+        const first = await startToggle()
+        await toggle('Check the build')
+        await waitOnClose()
+        const second = await startWrite(() => finish(1, first))
+        await finish(2, second)
+        await button('Edit as text').click({ trial: true })
+        await visible(alert.filter({ hasText: 'Fixture save refused.' }))
+        await escape()
+        await closed()
+      })
+      await scenario('with an unfinished item', [200], async ({ finish }) => {
+        const first = await startToggle()
+        await dialog.getByRole('textbox', { name: 'New backlog item' }).fill('Still typing')
+        await waitOnClose()
+        await finish(1, first)
+        const confirm = dialog.getByRole('alertdialog', { name: /^Some text is not saved/ })
+        await visible(confirm)
+        await confirm.getByRole('button', { name: 'Leave anyway' }).press('Enter')
+        await closed()
+      })
+    }
+
+    const signedOutAlert = async () => {
+      const notice = alert.filter({ hasText: 'You are signed out.' })
+      await visible(notice.or(signIn))
+      assert.equal(await signIn.count(), 0, 'The 401 replaced the editor with full-page Sign in')
+      const link = notice.getByRole('link', { name: 'Sign in' })
+      assert.equal(await link.getAttribute('href'), '/mobile/login?next=/chat/')
+      assert.equal(await link.getAttribute('target'), '_blank')
+      assert.equal(await link.getAttribute('rel'), 'noopener')
+      assert.doesNotMatch(await notice.innerText(), /will keep trying/)
+      return notice
+    }
+    await scenario('draft 401 and retry', [401, 200], async ({ finish, writes, shot }) => {
+      await button('Edit as text').click()
+      const editor = dialog.getByRole('textbox', { name: 'Backlog text' })
+      await editor.fill(edited)
+      const first = await startWrite(escape)
+      await finish(1, first)
+      const notice = await signedOutAlert()
+      assert.equal(await editor.inputValue(), edited)
+      await shot('draft-signed-out')
+      const second = await startWrite(() => notice.getByRole('button', { name: 'Try now' }).press('Enter'))
+      await finish(2, second)
+      await notice.waitFor({ state: 'detached' })
+      assertDraftWrites(writes, [{ text: edited, version: 'v1' }, { text: edited, version: 'v1' }])
+      assert.equal(await editor.inputValue(), edited)
+      await escape()
+      await closed()
+      assert.equal(await signIn.count(), 0)
+    })
+    await scenario('draft 401 after Keep mine', [409, 401, 200], async ({ finish, writes, signInAgain, shot }) => {
+      await button('Edit as text').click()
+      const editor = dialog.getByRole('textbox', { name: 'Backlog text' })
+      await editor.fill(edited)
+      const first = await startWrite(escape)
+      await finish(1, first)
+      const second = await startWrite(() => button('Keep mine').press('Enter'))
+      await finish(2, second)
+      const notice = await signedOutAlert()
+      assert.equal(await editor.inputValue(), edited)
+      await shot('conflict-signed-out')
+      signInAgain()
+      const third = await startWrite(() => notice.getByRole('button', { name: 'Try now' }).press('Enter'))
+      await finish(3, third)
+      await notice.waitFor({ state: 'detached' })
+      assertDraftWrites(writes.slice(1), [{ text: edited, version: 'external' }, { text: edited, version: 'external' }])
+      await escape()
+      await closed()
+    })
+    // Typed text that no save holds yet: the session poll's 401 must not swap the editor for Sign in.
+    const sessionsDenied = async () => {
+      const reply = page.waitForResponse(response => response.url().endsWith('/mobile/api/sessions') && response.status() === 401, { timeout: 3000 })
+      await Promise.all([reply, page.clock.runFor(5000)])
+      // The clock is paused, so step it to let React commit the 401 before the check.
+      await page.clock.runFor(100)
+      await page.evaluate(() => new Promise(resolve => queueMicrotask(resolve)))
+      assert.equal(await signIn.count(), 0, 'The 401 replaced typed text with full-page Sign in')
+    }
+    await scenario('typed add box 401', [], async ({ writes, signOut }) => {
+      const box = dialog.getByRole('textbox', { name: 'New backlog item' })
+      await box.fill('Typed before sign-out')
+      signOut()
+      await sessionsDenied()
+      assert.equal(await box.inputValue(), 'Typed before sign-out')
+      assert.equal(writes.length, 0)
+      await box.fill('')
+      await escape()
+      await closed()
+    })
+    await scenario('typed reword 401', [], async ({ writes, signOut }) => {
+      await button('Reword Review release notes').click()
+      const box = dialog.getByRole('textbox', { name: 'Reword Review release notes' })
+      await box.fill('Reworded before sign-out')
+      signOut()
+      await sessionsDenied()
+      assert.equal(await box.inputValue(), 'Reworded before sign-out')
+      assert.equal(writes.length, 0)
+    })
+    await scenario('checklist 401', [401], async ({ finish, writes, shot }) => {
+      const first = await startToggle()
+      await finish(1, first)
+      const notice = await signedOutAlert()
+      await visible(notice.getByRole('button', { name: 'Try now' }))
+      // One scheduled GET can check the session. An unauthorized GET does not resend the save.
+      const poll = page.waitForResponse(response => response.url().endsWith(BACKLOG_API) && response.request().method() === 'GET' && response.status() === 401, { timeout: 3000 })
+      await Promise.all([poll, page.clock.runFor(3000)])
+      assert.equal(writes.length, 1)
+      await shot('checklist-signed-out')
+      await escape()
+      await dialog.getByRole('button', { name: 'Leave anyway' }).press('Enter')
+      await closed()
+      await visible(signIn)
+      assert.equal(writes.length, 1)
+    })
+  }
+
+  const signedOut = route => route.fulfill({ status: 401, json: { error: 'Fixture signed out.' } })
+  await page.route(apiEndpoints, signedOut)
+  try {
+    const reply = page.waitForResponse(response => response.url().endsWith('/mobile/api/sessions') && response.status() === 401, { timeout: 3000 })
+    await Promise.all([reply, page.goto(`${origin}/chat/`, { waitUntil: 'load' })])
+    await visible(signIn)
+    assert.equal(await dialog.count(), 0)
+    check('401 without a backlog shows full-page Sign in', true)
+  } catch (failure) {
+    check('401 without a backlog shows full-page Sign in', false, failure.message.split('\n')[0])
+  } finally {
+    await page.unroute(apiEndpoints, signedOut)
+  }
+}
+
+async function checkSaveReplays(page, origin, check) {
+  const original = '- [ ] Keep this item #B1\n- [ ] Remove this item #B2\n'
+  const dialog = page.locator('dialog.backlog-page')
+  const button = name => dialog.getByRole('button', { name, exact: true })
+  const error = dialog.getByRole('alert')
+  const endpoint = '**' + BACKLOG_API
+  const shot = name => page.screenshot({ path: path.join(SHOTS, `save-replay-${name}.png`) })
+
+  const add = async () => {
+    await dialog.getByRole('textbox', { name: 'New backlog item' }).fill('Added by this tab')
+    await button('Add').click()
+  }
+  const remove = () => button('Delete Remove this item').click()
+  const waitForSave = action => Promise.all([
+    page.waitForResponse(response => backlogWrite(response.request()) && response.ok(), { timeout: 3000 }),
+    action(),
+  ]).then(([response]) => response.json())
+
+  for (const width of [320, 1280]) {
+    const scenario = async (name, write, verify, { loseAt = 1, foreign = false } = {}) => {
+      let current = { text: original, version: 'v1', limit: 50000, next_id: 3 }
+      const keys = new Set(), writes = []
+      const serve = async route => {
+        const request = route.request()
+        if (!backlogWrite(request)) return route.fulfill({ json: current })
+        const body = request.postDataJSON()
+        writes.push(body)
+        if (keys.has(body.save)) return route.fulfill({ json: { ...current, replayed: true } })
+        if (body.version !== current.version) return route.fulfill({ status: 409, json: { error: 'Fixture save refused.' } })
+        current = { ...current, text: body.text, version: `v${writes.length + 1}` }
+        if (body.save) keys.add(body.save)
+        if (writes.length !== loseAt) return route.fulfill({ json: current })
+        return route.abort()
+      }
+
+      await page.route(endpoint, serve)
+      try {
+        await page.setViewportSize({ width, height: width === 320 ? 640 : 800 })
+        await page.goto(`${origin}/chat/?go=backlog`, { waitUntil: 'load' })
+        await waitLazyBacklog(page, dialog)
+        await button('Keep this item').waitFor()
+        await write()
+        await error.filter({ hasText: 'Not saved.' }).waitFor({ timeout: 3000 })
+        if (foreign) current = { ...current, text: current.text + '- [ ] Added by another writer #B50\n', version: 'external' }
+        const reply = await waitForSave(() => page.clock.runFor(3000))
+        await error.filter({ hasText: 'Not saved.' }).waitFor({ state: 'detached' })
+        await verify()
+        assert.equal(await error.count(), 0)
+        assert.equal(reply.replayed, true)
+        assert.equal(reply.version, current.version)
+        assert.equal(writes.length, loseAt + 1)
+        for (const { save } of writes) assert.match(save, SAVE_KEY)
+        assert.deepEqual(writes.at(-1), writes.at(-2))
+        assert.equal(keys.size, loseAt)
+        await shot(`${name}-${width}`)
+        await button('Close').press('Enter')
+        await dialog.waitFor({ state: 'detached' })
+        await overlaysClosed(page)
+        check(`${width}px replay ${name}`, true)
+      } catch (failure) {
+        await shot(`failure-${name}-${width}`).catch(() => {})
+        check(`${width}px replay ${name}`, false, failure.message.split('\n')[0])
+      } finally {
+        await page.unroute(endpoint, serve)
+      }
+    }
+
+    const addedOnce = async () => {
+      await button('Added by this tab').waitFor()
+      assert.equal(await button('Added by this tab').count(), 1)
+    }
+    await scenario('add', add, addedOnce)
+    await scenario('undo-delete', async () => {
+      await waitForSave(remove)
+      await button('Undo').click()
+    }, async () => assert.equal(await button('Remove this item').count(), 1), { loseAt: 2 })
+    await scenario('delete', remove, async () => assert.equal(await button('Remove this item').count(), 0))
+    const editor = dialog.getByRole('textbox', { name: 'Backlog text' })
+    const draft = original + '- [ ] Typed in text mode #B3\n'
+    await scenario('text-mode', async () => {
+      await button('Edit as text').click()
+      await editor.fill(draft)
+      await page.clock.runFor(800)
+    }, async () => {
+      assert.equal(await dialog.getByRole('alertdialog').count(), 0)
+      assert.equal(await editor.inputValue(), draft)
+    })
+    await scenario('another-writer', add, async () => {
+      await button('Added by another writer').waitFor()
+      await addedOnce()
+    }, { foreign: true })
+  }
 }
 
 async function main() {
@@ -260,14 +661,18 @@ async function main() {
     page = await context.newPage()
     page.setDefaultTimeout(10000)
     page.on('pageerror', error => pageErrors.push(error.stack)); page.on('console', message => {
-      const expected = message.location().url.endsWith(BACKLOG_API) && /status of (409|503)\b/.test(message.text())
+      const url = message.location().url
+      const expected = (url.endsWith(BACKLOG_API) && /status of (403|409|413|500|503)\b|net::ERR_FAILED/.test(message.text()))
+        || (url.includes('/mobile/api/') && /status of 401\b/.test(message.text()))
       if (message.type() === 'error' && !expected) pageErrors.push(message.text().slice(0, 300))
     })
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
+      if (url.pathname === '/mobile/api/prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
       if (url.pathname.includes('/api/')) {
         const endpoint = url.pathname.split('/api/')[1]
         if (endpoint === 'projects/backlog') {
@@ -290,6 +695,10 @@ async function main() {
       await checkDraftSaves(page, origin, check)
       return
     }
+    if (process.argv.includes('--close-saves')) {
+      await checkCloseSaves(page, origin, check)
+      return
+    }
     const overflow = () => page.evaluate(() => document.documentElement.scrollWidth > innerWidth)
     // Loading bones reuse the row classes (Backlog.tsx BacklogBones); only loaded rows carry data-backlog-key.
     const titles = scope => scope.locator('.backlog-row[data-backlog-key] .backlog-text-line').allInnerTexts()
@@ -307,6 +716,61 @@ async function main() {
       check(`${at} views show counts`, (await sheet.getByRole('button', { name: /In progress/ }).innerText()).includes('1'))
       check(`${at} no page overflow`, !(await overflow()))
       await page.screenshot({ path: path.join(SHOTS, `page-${width}.png`) })
+
+      if (width === 1280 || width === 320) {
+        const poll = Promise.withResolvers()
+        const release = Promise.withResolvers()
+        const endpoint = '**/mobile/api/projects/backlog'
+        const text = 'Item just sent by the outbox'
+        const fresh = { ...saved, text: `- [ ] ${text} #B99\n${saved.text}`, version: 'replayed' }
+        const older = { ...saved, version: 'stale' }
+        await page.evaluate(() => {
+          const fetch = window.fetch
+          window.fetch = async (url, init) => {
+            if (String(url).endsWith('/projects/backlog') && init?.method === 'GET' && init.priority !== 'low') {
+              init = { ...init, headers: { ...init.headers, 'x-fixture-backlog-panel': '1' } }
+            }
+            const response = await fetch(url, init)
+            if (response.headers.has('x-fixture-stale-poll')) {
+              const json = response.json.bind(response)
+              response.json = async () => {
+                const payload = await json()
+                requestAnimationFrame(() => requestAnimationFrame(() => { window.stalePollRead = true }))
+                return payload
+              }
+            }
+            return response
+          }
+        })
+        let held = false
+        const routeLoad = async route => {
+          if (!route.request().headers()['x-fixture-backlog-panel']) return route.fallback()
+          if (!held) {
+            held = true
+            poll.resolve()
+            await release.promise
+            return route.fulfill({ json: older, headers: { 'x-fixture-stale-poll': '1' } })
+          }
+          return route.fulfill({ json: fresh })
+        }
+        await page.route(endpoint, routeLoad)
+        try {
+          // Start the panel poll now. The change event then starts a separate refresh.
+          await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+          await Promise.race([poll.promise, page.waitForEvent('close').then(() => { throw new Error('Page closed before poll') })])
+          await page.evaluate(() => window.dispatchEvent(new Event('tether-backlog-changed')))
+          const item = sheet.getByText(text, { exact: true })
+          await item.waitFor()
+          release.resolve()
+          await page.waitForFunction(() => window.stalePollRead === true)
+          check(`${at} older poll keeps the item from the outbox refresh`, await item.isVisible())
+        } finally {
+          release.resolve()
+          await page.unroute(endpoint, routeLoad)
+          await page.evaluate(() => window.dispatchEvent(new Event('tether-backlog-changed')))
+          await sheet.getByText(text, { exact: true }).waitFor({ state: 'detached' })
+        }
+      }
 
       // Search: every word, any case, details too. A match is marked.
       const search = sheet.getByRole('searchbox', { name: 'Search the backlog' })
@@ -343,12 +807,14 @@ async function main() {
       await page.screenshot({ path: path.join(SHOTS, `page-filtered-${width}.png`) })
       await page.keyboard.press('Escape')
       await sheet.waitFor({ state: 'detached' })
+      await overlaysClosed(page)
     }
 
     // The order and "Added by" stay per browser; the search does not.
     await page.setViewportSize({ width: 1280, height: 860 })
     await page.goto(`${origin}/chat/`, { waitUntil: 'load' })
-    await page.waitForTimeout(400)
+    await page.locator('.app-shell').waitFor()
+    await page.getByRole('button', { name: /^Backlog/ }).first().waitFor()
     await page.keyboard.press('Alt+KeyB')
     const small = page.locator('dialog.backlog-sheet:not(.backlog-page)')
     await small.locator('.backlog-row[data-backlog-key]').first().waitFor()
@@ -423,6 +889,7 @@ async function main() {
     check('no saves from filtering', !posts.length, JSON.stringify(posts))
     await page.keyboard.press('Escape')
     await menu.waitFor({ state: 'detached' })
+    await overlaysClosed(page)
 
     // B76: an item's details beside the list (1200px and wider) or over it. Esc or Back closes them and gives the cursor back to the row.
     for (const [width, height] of [[1280, 860], [390, 844], [320, 640]]) {
@@ -515,6 +982,7 @@ async function main() {
       check(`${at} the page stays open`, await sheet.isVisible())
       await page.keyboard.press('Escape')
       await sheet.waitFor({ state: 'detached' })
+      await overlaysClosed(page)
     }
 
     // ⌘/ (Ctrl+/ off a Mac) opens the keyboard shortcuts on any screen, including over a sheet.
@@ -700,7 +1168,10 @@ async function main() {
       await result(/^Backlog fixture|^Fix touch input/).count() === 50 && await result(/See all 51 in the backlog/).count() === 1)
     await page.keyboard.press('Escape')
     await menu.waitFor({ state: 'detached' })
+    await overlaysClosed(page)
     await checkDraftSaves(page, origin, check)
+    await checkSaveReplays(page, origin, check)
+    await checkCloseSaves(page, origin, check)
   } catch (error) {
     if (page) await page.screenshot({ path: path.join(SHOTS, 'error.png') }).catch(() => {})
     check('runner', false, error.message.split('\n')[0] + ' | ' + pageErrors.join('; '))

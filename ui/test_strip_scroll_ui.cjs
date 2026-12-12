@@ -1,12 +1,11 @@
-// Strip scroll (stripScroll.ts): real wheel events (CDP) over the stack switch or tab strip, or 10 px above them, scroll
-// that strip and never switch tabs. The title row cancels the swipe (no Back/Forward). The chat, also just below the tab
-// strip, has no listener and keeps B81.
+// Strip scroll (stripScroll.ts): real wheel events over the workspace strip scroll it and never switch tabs.
+// The tool row cancels horizontal swipes. Chat content keeps browser Back/Forward (B81).
 // With the setting off and on the phone, nothing changes. Every API request stays in this page's fixtures; no terminal
 // is touched.
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore, prefsSettled } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('header-scroll')
@@ -28,7 +27,7 @@ const fixture = {
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, stream: {}, 'codex-runs': { pane: '%1', running: 0, runs: [] },
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
@@ -61,11 +60,13 @@ async function main() {
     page.on('pageerror', error => pageErrors.push(error.stack))
     if (process.env.DEBUG) page.on('console', message => { if (message.type() === 'error') console.log('console:', message.text().slice(0, 600)) })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const url = new URL(route.request().url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
+        if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
         if (endpoint === 'sessions') return route.fulfill({ json: sessions })
@@ -83,94 +84,104 @@ async function main() {
     await page.addInitScript(() => {
       if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('off'))
       localStorage.clear()
+      indexedDB.deleteDatabase('tether-prefs')
       localStorage.setItem('tmux-chat.prefs.synced', '1')
+      localStorage.setItem('tether.openStacks.$1', JSON.stringify(['g0']))
       const off = new URL(location.href).searchParams.has('off')
-      localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'system', voiceOff: true, voiceSound: false, ...off ? { headerSwipe: false } : {} }))
+      localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'system', voiceOff: true, voiceSound: false, tabFit: 'scroll', ...off ? { headerSwipe: false } : {} }))
+      // Keep real browser wheel input. Only the gesture time read by the app is controlled.
+      window.__wheelTime = 0
+      addEventListener('wheel', event => {
+        window.__wheelTime += 16
+        Object.defineProperty(event, 'timeStamp', { value: window.__wheelTime })
+      }, { capture: true, passive: true })
       // Bubble phase on window: runs after the panel's listener, so defaultPrevented shows its decision.
       window.__wheels = []
       addEventListener('wheel', event => window.__wheels.push(event.defaultPrevented), { passive: true })
     })
-    await page.clock.install()
+    const DESKTOP = '.app-shell.with-rail', PHONE = '.app-shell.phone-tabs'
+    const DESKTOP_TITLE = `${DESKTOP} .workspace-slot-tools .chat-title`
+    const PHONE_TITLE = `${PHONE} .chat-header .chat-title`
+    const TABS = '.workspace-tabs > .pane-tabs', PILL = '.workspace-tabs .stack-pill[data-group-drop=g0]'
     const selected = () => page.locator('[role="tab"][aria-selected="true"]').first().getAttribute('data-pane')
-    const current = () => page.locator('.group-switch .group-name').first().textContent()
+    const current = () => page.locator('.workspace-tabs .tab-stack:has([role=tab][aria-selected=true]) .group-name').textContent()
     const finger = [2, 6, 14, 26, 38, 44, 40, 30, 26, 22, 18, 15, 12, 10, 8, 6, 5, 4, 3, 2, 1]
     const total = finger.reduce((sum, dx) => sum + dx, 0)
-    // One swipe: the finger part and its momentum, then a pause so the next swipe is a new gesture.
-    const swipe = async (sign, at, dy = 0) => {
+    const sendWheels = async (at, deltasX, dy = 0) => {
       await page.mouse.move(at.x, at.y)
-      await page.evaluate(() => { window.__wheels = [] })
-      for (const dx of finger) await page.mouse.wheel(sign * dx, dy)
-      await page.waitForFunction(count => window.__wheels.length === count, finger.length)
-      await page.clock.runFor(200)
+      await page.evaluate(() => {
+        window.__wheels = []
+        // Start beyond the previous gesture and its saved glide target.
+        window.__wheelTime += 500
+      })
+      for (const dx of deltasX) await page.mouse.wheel(dx, dy)
+      await page.waitForFunction(count => window.__wheels.length === count, deltasX.length)
       return page.evaluate(() => window.__wheels)
     }
+    const swipe = (sign, at) => sendWheels(at, finger.map(dx => sign * dx))
     const box = selector => page.locator(selector).first().boundingBox()
     const scrolled = selector => page.locator(selector).first().evaluate(element => element.scrollLeft)
     const setScroll = (selector, left) => page.locator(selector).first().evaluate((element, value) => { element.scrollLeft = value === 'end' ? element.scrollWidth : value }, left)
+    const waitForScroll = expected => page.waitForFunction(({ selector, expected }) =>
+      Math.abs(document.querySelector(selector).scrollLeft - expected) <= 1, { selector: TABS, expected })
     const open = async (width, query = '') => {
       await page.setViewportSize({ width, height: 800 })
       await page.goto(`${origin}/chat/?session=%252${query}`, { waitUntil: 'load' })
-      await page.locator('[role="tab"][data-pane="%2"][aria-selected="true"]').waitFor()
+      const shell = width >= 900 ? DESKTOP : PHONE
+      await page.locator(`${shell} [role="tab"][data-pane="%2"][aria-selected="true"]`).waitFor()
     }
-    const TABS = '.chat-panel .pane-tabs', SWITCH = '.chat-panel .group-switch'
     const all = list => list.length === finger.length && list.every(Boolean)
     const none = list => list.length > 0 && list.every(value => !value)
 
     await open(1280)
-    await page.locator(SWITCH).waitFor()
+    await page.locator(PILL).waitFor()
     check('desktop layout', await page.evaluate(() => matchMedia('(min-width: 900px) and (hover: hover) and (pointer: fine)').matches))
     check('the strip overflows at 1280 px', await page.locator(TABS).evaluate(el => el.scrollWidth > el.clientWidth + 100))
     check('the strip stops at its ends (overscroll-behavior-x: contain)', await page.locator(TABS).evaluate(el => getComputedStyle(el).overscrollBehaviorX === 'contain'))
     let tabs = await box(TABS)
-    const stackSwitch = await box(SWITCH)
+    const pill = await box(PILL)
     const x = 640
     // 1. Over the tab strip: it scrolls natively; no tab switch.
+    await setScroll(TABS, 0)
     let wheels = await swipe(1, { x, y: tabs.y + tabs.height / 2 })
-    let left = await scrolled(TABS)
+    await waitForScroll(total)
+    const left = await scrolled(TABS)
     check('tab strip: a swipe left scrolls it', left > 100, String(left))
     check('tab strip: no tab switch, events go to the native scroll', await selected() === '%2' && none(wheels), `${await selected()} ${JSON.stringify(wheels)}`)
     await page.screenshot({ path: path.join(SHOTS, 'strip-scroll-tabs-1280.png') })
     wheels = await swipe(-1, { x, y: tabs.y + tabs.height / 2 })
+    await waitForScroll(0)
     check('tab strip: a swipe right scrolls it back', await scrolled(TABS) < left && await selected() === '%2', String(await scrolled(TABS)))
-    // 2. The stack switch shares the tab strip's scroll zone.
+    // 2. A stack pill sits in the scrollable tab strip.
     const stack = await current()
     await setScroll(TABS, 0)
-    const overSwitch = { x: stackSwitch.x + stackSwitch.width / 2, y: stackSwitch.y + stackSwitch.height / 2 }
-    wheels = await swipe(1, overSwitch)
-    check('stack switch: the swipe scrolls tabs without opening or switching', await scrolled(TABS) > 100 && all(wheels) && await current() === stack && await selected() === '%2')
+    const overPill = { x: pill.x + pill.width / 2, y: pill.y + pill.height / 2 }
+    wheels = await swipe(1, overPill)
+    await waitForScroll(total)
+    check('stack pill: the native swipe scrolls without opening or switching', await scrolled(TABS) > 100 && none(wheels) && await current() === stack && await selected() === '%2')
     await page.screenshot({ path: path.join(SHOTS, 'strip-scroll-stacks-1280.png') })
-    // 3. The band above the tabs scrolls them. Below the tabs the chat has no listener.
+    // 3. The band just left of the strip uses the same wheel handler.
     await setScroll(TABS, 0)
-    wheels = await swipe(1, { x, y: tabs.y - 6 })
-    check('band above the tabs: scrolls the tab strip 1:1, cancelled', Math.abs(await scrolled(TABS) - total) <= 1 && all(wheels) && await selected() === '%2')
+    wheels = await swipe(1, { x: tabs.x - 6, y: tabs.y + tabs.height / 2 })
+    check('band beside tabs: scrolls the strip 1:1 and cancels navigation', Math.abs(await scrolled(TABS) - total) <= 1 && all(wheels))
     await setScroll(TABS, 0)
     wheels = await swipe(1, { x, y: tabs.y + tabs.height + 4 })
-    check('just below the tabs: no strip scroll or cancellation', none(wheels) && await scrolled(TABS) === 0)
+    check('tools below the strip: cancels navigation without scrolling the strip', all(wheels) && await scrolled(TABS) === 0)
     check('the chat has no wheel listener of the header swipe', await page.evaluate(() => {
       const scroll = document.querySelector('.chat-scroll'), event = new WheelEvent('wheel', { deltaX: 40, bubbles: true, cancelable: true })
       scroll.dispatchEvent(event)
       return !event.defaultPrevented
     }))
-    // Without stacks the band above the tab strip lies over the title row.
-    sessions = few
-    await open(1280)
-    await page.evaluate(s => { const e = document.querySelector(s); for (let i = 0; i < 12; i++) e.append(e.querySelector('[role="tab"]').cloneNode(true)) }, TABS)
-    tabs = await box(TABS)
-    wheels = await swipe(1, { x, y: tabs.y - 6 })
-    check('no stacks, band above the tab strip: scrolls the tab strip, cancelled', await scrolled(TABS) > 100 && all(wheels), `${await scrolled(TABS)} ${JSON.stringify(wheels)}`)
-    sessions = many
-    await open(1280)
-    tabs = await box(TABS)
     // 4. At the strip's end: the swipe stops there, cancelled.
     await setScroll(TABS, 'end')
     const end = await scrolled(TABS)
     wheels = await swipe(1, { x, y: tabs.y + tabs.height / 2 })
     check('at the end of the tab strip: no Back (cancelled), no tab switch', all(wheels) && await scrolled(TABS) === end && await selected() === '%2', JSON.stringify(wheels))
     await setScroll(TABS, 0)
-    wheels = await swipe(-1, overSwitch)
-    check('over the stack switch at the start: no Forward (cancelled)', all(wheels) && await scrolled(TABS) === 0, JSON.stringify(wheels))
+    wheels = await swipe(-1, overPill)
+    check('over the stack pill at the start: no Forward (cancelled)', all(wheels) && await scrolled(TABS) === 0, JSON.stringify(wheels))
     // 5. The title row outside the zone: cancelled, nothing moves. The chat: B81.
-    const title = await box('.chat-header .chat-title')
+    const title = await box(DESKTOP_TITLE)
     wheels = await swipe(1, { x: title.x + title.width / 2, y: title.y + title.height / 2 })
     check('title row: no Back/Forward (cancelled), no tab switch', all(wheels) && await selected() === '%2', JSON.stringify(wheels))
     await page.screenshot({ path: path.join(SHOTS, 'strip-scroll-title-1280.png') })
@@ -178,19 +189,9 @@ async function main() {
     check('chat: the swipe passes to the browser (B81 Back/Forward)', none(wheels), JSON.stringify(wheels))
     // 6. A mouse wheel (vertical) over a strip scrolls it sideways and glides; no tab switch. Up scrolls back.
     const notches = async (dy, count, at, expected) => {
-      // Advance the test clock past the previous wheel gesture and its saved glide target.
-      await page.clock.fastForward(500)
-      await page.mouse.move(at.x, at.y)
-      await page.evaluate(() => { window.__wheels = [] })
-      for (let i = 0; i < count; i++) {
-        await page.mouse.wheel(0, dy)
-        await page.waitForFunction(length => window.__wheels.length === length, i + 1)
-      }
-      if (expected !== undefined) {
-        await page.waitForFunction(({ selector, expected }) => Math.abs(document.querySelector(selector).scrollLeft - expected) <= 1,
-          { selector: TABS, expected })
-      }
-      return page.evaluate(() => window.__wheels)
+      const decisions = await sendWheels(at, Array(count).fill(0), dy)
+      if (expected !== undefined) await waitForScroll(expected)
+      return decisions
     }
     await setScroll(TABS, 0)
     wheels = await notches(100, 3, { x, y: tabs.y + tabs.height / 2 }, 300)
@@ -199,8 +200,8 @@ async function main() {
     await notches(-100, 1, { x, y: tabs.y + tabs.height / 2 }, right - 100)
     check('mouse wheel up over the tab strip: scrolls it back left', Math.abs(await scrolled(TABS) - (right - 100)) <= 2, `${right} -> ${await scrolled(TABS)}`)
     await setScroll(TABS, 0)
-    await notches(100, 2, overSwitch, 200)
-    check('mouse wheel over the stack switch: scrolls tabs right', await scrolled(TABS) >= 150, String(await scrolled(TABS)))
+    await notches(100, 2, overPill, 200)
+    check('mouse wheel over the stack pill: scrolls tabs right', await scrolled(TABS) >= 150, String(await scrolled(TABS)))
     await setScroll(TABS, 0)
     wheels = await notches(100, 1, { x: title.x + title.width / 2, y: title.y + title.height / 2 })
     check('mouse wheel over the title row: passes, no strip scroll', wheels.length > 0 && wheels.every(v => !v) && await scrolled(TABS) === 0, JSON.stringify(wheels))
@@ -229,28 +230,34 @@ async function main() {
     const toggle = page.getByRole('switch', { name: /Swipe on the tab bar scrolls it/ })
     check('settings: the switch is on by default', await toggle.isChecked())
     await page.setViewportSize({ width: 320, height: 700 })
+    await page.locator(PHONE).waitFor()
+    await toggle.waitFor()
     const size = await toggle.boundingBox()
     check('settings 320 px: the switch is visible, at least 24 px, no horizontal scroll', size && size.width >= 24 && size.height >= 24 && size.x + size.width <= 320 && !(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)), JSON.stringify(size))
     await page.screenshot({ path: path.join(SHOTS, 'settings-320.png') })
     await toggle.focus()
     await page.keyboard.press('Space')
-    check('settings: Space turns it off and saves it on this device (same key: headerSwipe)', !(await toggle.isChecked()) && await page.evaluate(() => JSON.parse(localStorage.getItem('tmux-chat.prefs.v1')).headerSwipe === false))
-    await page.keyboard.press('Escape')
+    const { prefs: saved } = await prefsSettled(page, { prefs: { headerSwipe: false } })
+    check('settings: Space turns it off and saves it on this device (same key: headerSwipe)', !(await toggle.isChecked()) && saved.headerSwipe === false)
+    await page.getByRole('button', { name: 'Close settings', exact: true }).click()
     await page.setViewportSize({ width: 1280, height: 800 })
-    await page.locator('.chat-header .chat-title').first().waitFor()
-    const t2 = await box('.chat-header .chat-title')
+    // B700: wait on the desktop shell's title, never on any '.chat-header .chat-title'. Right after the resize the
+    // phone title is still mounted; React swaps it for the desktop one about 250 ms later, and a box read on the
+    // phone node then returns null.
+    await page.locator(DESKTOP_TITLE).waitFor()
+    const t2 = await box(DESKTOP_TITLE)
     wheels = await swipe(1, { x: t2.x + t2.width / 2, y: t2.y + t2.height / 2 })
     check('settings: after the switch is off, the title-row swipe passes through', none(wheels), JSON.stringify(wheels))
     // 10. Phone width: no change.
     await open(390)
-    const t3 = await box('.chat-header .chat-title')
+    const t3 = await box(PHONE_TITLE)
     wheels = await swipe(1, { x: t3.x + t3.width / 2, y: t3.y + t3.height / 2 })
     check('phone width: no change', await selected() === '%2' && none(wheels), JSON.stringify(wheels))
     // 11. B147: a press on the add button, or a gap of the strip, is not a tab drag. The chat panel
     // around the strip also has data-pane; a move after the press must not drag the whole panel.
     sessions = few
     await open(1280)
-    const add = await box('.chat-header-tabs .tab-add')
+    const add = await box('.workspace-tabs > .tab-add')
     const panelMoved = () => page.evaluate(() => { const p = document.querySelector('.chat-panel'); return p.style.transform || getComputedStyle(p).transform !== 'none' ? p.style.transform || getComputedStyle(p).transform : '' })
     await page.mouse.move(add.x + add.width / 2, add.y + add.height / 2)
     await page.mouse.down()
@@ -259,7 +266,7 @@ async function main() {
     await page.mouse.up()
     check('press on + and move 40 px: the chat panel does not move', !pressMove && !(await page.locator('.pane-tabs .dragging').count()), pressMove)
     const gap = { x: add.x + add.width + 12, y: add.y + add.height / 2 }
-    const gapOk = await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.matches('.chat-header-tabs'), gap)
+    const gapOk = await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.matches('.workspace-tabs'), gap)
     await page.mouse.move(gap.x, gap.y)
     await page.mouse.down()
     await page.mouse.move(gap.x - 60, gap.y, { steps: 4 })
@@ -271,13 +278,13 @@ async function main() {
     await page.mouse.move(add.x + add.width / 2 - 10, add.y + add.height / 2, { steps: 2 })
     await page.mouse.move(add.x + add.width / 2, add.y + add.height / 2, { steps: 2 })
     await page.mouse.up()
-    check('press on +, small move, release on +: the new-task popover opens', await page.locator('.chat-header-tabs .tab-add').getAttribute('aria-expanded') === 'true')
+    check('press on +, small move, release on +: the new-task popover opens', await page.locator('.workspace-tabs > .tab-add').getAttribute('aria-expanded') === 'true')
     await page.keyboard.press('Escape')
     sessions = many
     check('no page errors', !pageErrors.length, pageErrors.join('; '))
   } catch (error) {
     if (page) await page.screenshot({ path: path.join(SHOTS, 'error.png') }).catch(() => {})
-    check('runner', false, error.message.split('\n')[0] + ' | ' + pageErrors.join('; '))
+    check('runner', false, error.stack + ' | ' + pageErrors.join('; '))
   } finally {
     if (page) await page.close().catch(() => {})
     if (browser) await browser.close().catch(() => {})

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import runpy
 import shlex
 import shutil
 import socket
@@ -302,7 +303,7 @@ def parser():
     result.add_argument('--updates', choices=('notify', 'auto', 'off'))
     result.add_argument('--release-current', type=Path, help=argparse.SUPPRESS)
     result.add_argument('--defer-restart', action='store_true', help=argparse.SUPPRESS)
-    result.add_argument('--ask-bridge-wait', type=int, help='Time for the phone to start answering, in seconds (5..120; default 30)')
+    result.add_argument('--ask-bridge-wait', type=int, help='Ignored. Kept for compatibility with earlier installers.')
     for name in ('terminal', 'voice', 'push', 'images', 'hooks', 'ask-bridge', 'resources', 'build-ui'):
         result.add_argument('--' + name, action=argparse.BooleanOptionalAction, default=None)
     return result
@@ -322,13 +323,17 @@ def claude_hook_entries(repo):
             for event in events}
 
 
-def ask_bridge_entries(repo, notice=30):
-    return {'PreToolUse': {'matcher': 'AskUserQuestion', 'hooks': [{
+def ask_bridge_entries(repo):
+    return {'PermissionRequest': {'hooks': [{
         'type': 'command', 'command': shlex.join([sys.executable, str(repo / 'server/ask_bridge.py')]),
-        'timeout': 600, 'statusMessage': f'Question sent to Tether · back here in {notice} s unless answered there'}]}}
+        'timeout': 43200}]}}
 
 
-def merge_claude_hooks(data, entries, remove=False):
+def obsolete_ask_bridge_entries(repo):
+    return {'PreToolUse': {'matcher': 'AskUserQuestion', 'hooks': ask_bridge_entries(repo)['PermissionRequest']['hooks']}}
+
+
+def merge_claude_hooks(data, entries, remove=False, *, exact_matcher=False):
     """Append our groups without changing existing order; remove only our command."""
     if not isinstance(data, dict) or not isinstance(data.get('hooks', {}), dict):
         return None
@@ -344,15 +349,18 @@ def merge_claude_hooks(data, entries, remove=False):
             return (handler.get('type') == 'command' and handler.get('command') == command or
                     remove and owned_command(handler, Path(shlex.split(command)[1])))
         if remove:
-            if not any(owned(handler) for group in groups for handler in group['hooks']):
-                continue
             remaining = []
             for group in groups:
+                if exact_matcher and group.get('matcher') != entry.get('matcher'):
+                    remaining.append(group)
+                    continue
                 handlers = [handler for handler in group['hooks'] if not owned(handler)]
                 if len(handlers) == len(group['hooks']):
                     remaining.append(group)
                 elif handlers or set(group) - {'hooks', 'matcher'}:
                     remaining.append(dict(group, hooks=handlers))
+            if remaining == groups:
+                continue
             if remaining:
                 hooks[event] = remaining
             else:
@@ -374,14 +382,28 @@ def cli_link_plan(home, service_repo, uninstall=False):
     return dict(path=str(link), target=str(target), action=action)
 
 
-def owned_command(value, script):
+def reconcile_claude_hooks(data, entries, remove, old_entries=None, obsolete=(), replace=False):
+    for legacy in obsolete:
+        data = merge_claude_hooks(data, legacy, remove=True, exact_matcher=True)
+    if old_entries:
+        data = merge_claude_hooks(data, old_entries, remove=True)
+    if replace and not remove:
+        data = merge_claude_hooks(data, entries, remove=True)
+    return merge_claude_hooks(data, entries, remove=remove)
+
+
+def command_words(value):
     if (not isinstance(value, dict) or value.get('type') != 'command' or
             not isinstance(value.get('command'), str)):
-        return False
+        return []
     try:
-        words = shlex.split(value.get('command', ''))
+        return shlex.split(value['command'])
     except ValueError:
-        return False
+        return []
+
+
+def owned_command(value, script):
+    words = command_words(value)
     return (len(words) == 2 or (len(words) == 4 and words[2] == '--then')) and words[1] == str(script)
 
 
@@ -411,15 +433,13 @@ def make_plan(args, repo=ROOT, home=None):
         raise ValueError('Release unit paths must use the managed current symlink.')
     options = {}
     defaults = dict(host='127.0.0.1', auth='token', terminal=bool(shutil.which('ttyd')),
-                    voice=False, push=False, images=False, hooks=False, ask_bridge=False, ask_bridge_wait=30, resources=False, build_ui=None, updates=saved.get('updates', 'notify'))
+                    voice=False, push=False, images=False, hooks=False, ask_bridge=False, resources=False, build_ui=None, updates=saved.get('updates', 'notify'))
     reused = []
     for key, default in defaults.items():
         value = getattr(args, key)
         options[key] = value if value is not None else previous.get(key, default)
         if value is None and key in previous:
             reused.append(key)
-    value = options['ask_bridge_wait']
-    options['ask_bridge_wait'] = max(5, min(120, value)) if type(value) is int else 30
     options['port'] = args.port if args.port is not None else previous.get('port')
     if args.port is None and 'port' in previous:
         reused.append('port')
@@ -671,6 +691,7 @@ def make_plan(args, repo=ROOT, home=None):
                               value=dict(type='command', command=shlex.join(command), **extra)))
             if original is not None:
                 hooks[-1]['original'] = original
+    planned_lifecycle_settings = None
     if options['hooks'] or args.uninstall or relocating:
         settings = home / '.claude/settings.json'
         if settings.parent.is_dir():
@@ -686,8 +707,9 @@ def make_plan(args, repo=ROOT, home=None):
                                       for handler in group['hooks'])}
                 if relocating:
                     data = merge_claude_hooks(data, claude_hook_entries(old_repo), remove=True)
-                merged = merge_claude_hooks(data, entries, remove=args.uninstall) if data is not None else None
-                status = 'preserve' if merged is None or merged == original else 'remove' if args.uninstall else 'merge'
+                planned_lifecycle_settings = merge_claude_hooks(data, entries, remove=args.uninstall) if data is not None else None
+                status = ('preserve' if planned_lifecycle_settings is None or planned_lifecycle_settings == original
+                          else 'remove' if args.uninstall else 'merge')
             except ValueError:
                 status = 'preserve invalid JSON'
             hooks.append(dict(path=str(settings), action=status, entries=entries,
@@ -697,23 +719,27 @@ def make_plan(args, repo=ROOT, home=None):
     settings = home / '.claude/settings.json'
     if settings.parent.is_dir():
         bridge_remove = args.uninstall or not options['ask_bridge']
-        entries = ask_bridge_entries(old_repo if args.uninstall else service_repo, options['ask_bridge_wait'])
+        bridge_repo = old_repo if args.uninstall else service_repo
+        entries = ask_bridge_entries(bridge_repo)
         old_entries = ask_bridge_entries(old_repo) if relocating else None
+        obsolete = [obsolete_ask_bridge_entries(repo) for repo in dict.fromkeys((old_repo, bridge_repo))]
         try:
             data = json.loads(settings.read_text()) if settings.exists() else {}
-            original = data
-            if old_entries:
-                data = merge_claude_hooks(data, old_entries, remove=True)
-            if data is not None and not bridge_remove:
-                data = merge_claude_hooks(data, entries, remove=True)
-            merged = merge_claude_hooks(data, entries, remove=bridge_remove) if data is not None else None
+            # The lifecycle merge runs first, even when the bridge entry is already installed.
+            original = planned_lifecycle_settings if planned_lifecycle_settings is not None else data
+            merged = reconcile_claude_hooks(original, entries, bridge_remove, old_entries, obsolete, replace=True)
             status = 'preserve' if merged is None or merged == original else 'remove' if bridge_remove else 'merge'
         except ValueError:
             status = 'preserve invalid JSON'
         hooks.append(dict(path=str(settings), action=status, entries=entries,
-                          old_entries=old_entries, remove=bridge_remove, replace=True))
+                          old_entries=old_entries, obsolete=obsolete, remove=bridge_remove, replace=True))
     cli_link = cli_link_plan(home, service_repo, args.uninstall)
     warnings = []
+    if not args.uninstall and options['ask_bridge'] and not options['hooks']:
+        completion_hooks_configured = runpy.run_path(str(ROOT / 'server/claude_hooks.py'))['completion_hooks_configured']
+        lifecycle_repo = old_repo if relocating else service_repo
+        if not completion_hooks_configured(settings, lifecycle_repo / 'server/claude_hooks.py'):
+            warnings.append("The ask bridge shows cards only in sessions where Tether's Claude hooks run. Install them with --hooks.")
     if cli_link:
         if cli_link['action'] == 'preserve foreign path':
             warnings.append(f'Existing {cli_link["path"]} belongs to another install; kept unchanged. Use {cli_link["target"]}.')
@@ -821,11 +847,8 @@ def apply_plan(plan, home=None):
         except ValueError:
             continue
         original = data
-        if hook.get('old_entries'):
-            data = merge_claude_hooks(data, hook['old_entries'], remove=True)
-        if data is not None and hook.get('replace') and not hook['remove']:
-            data = merge_claude_hooks(data, hook['entries'], remove=True)
-        merged = merge_claude_hooks(data, hook['entries'], remove=hook.get('remove', plan['action'] == 'uninstall')) if data is not None else None
+        merged = reconcile_claude_hooks(data, hook['entries'], hook.get('remove', plan['action'] == 'uninstall'),
+                                        hook.get('old_entries'), hook.get('obsolete', ()), hook.get('replace', False))
         if merged is None or merged == original:
             continue
         if settings.exists():

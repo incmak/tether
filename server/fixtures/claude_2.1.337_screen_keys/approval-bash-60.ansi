@@ -1,0 +1,40 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.337[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mHaiku 5.5 with medium effort · Claude Ultra[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m/workspace/probe-00/work[39m
+
+
+[38;5;246m[48;5;237m❯ [38;5;231mUse the Bash tool to run exactly: touch probe-1   Do [39m
+  [38;5;231mnothing else.[39m
+
+[38;5;246m[49m [39m Creating empty file probe-1 in working directory
+[38;5;246m  ⎿  $ touch probe-1[39m
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;153m────────────────────────────────────────────────────────────
+[39m [1m[38;5;153mBash command[0m
+ [38;5;246mCreate empty file probe-1 in working directory[39m
+
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+[39m touch probe-1
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+[39m Do you want to proceed?
+ [38;5;153m❯[39m [38;5;246m1. [38;5;153mYes[39m
+   [38;5;246m2. [39mYes, and always allow access to
+      [1m/workspace/probe-00/work[0m from this project
+   [38;5;246m3. [39mYes, and switch to auto mode[38;5;246m · auto mode handles [39m
+      [38;5;246mthese prompts for you[39m
+   [38;5;246m4. [39mNo
+
+ [38;5;246mEsc to cancel · Tab to amend[39m

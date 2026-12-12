@@ -14,7 +14,8 @@ import './AgentMap.css'
 export type AgentState = 'running' | 'finished' | 'failed' | 'stopped'
 export interface SubAgent { id: string; description: string; type: string; model: string | null; effort: string | null; background: boolean; state: AgentState; started: string | null; ended: string | null; seconds: number | null; tokens: number | null; tools: number; depth: number; parent: string | null; summary: string | null; can_stop?: boolean }
 export interface BgTask { id: string; kind: 'shell' | 'monitor'; description: string | null; command: string | null; state: AgentState; started: string | null; ended: string | null; seconds: number | null; parent: string | null; summary: string | null }
-export interface SubAgents { main: { model: string | null; context: number | null; title: string | null }; agents: SubAgent[]; tasks?: BgTask[]; thread?: string | null }
+export interface SubAgents { main: { model: string | null; context: number | null; title: string | null }; agents: SubAgent[]; tasks?: BgTask[]; thread?: string | null; holdEpoch?: string }
+type StopScope = { session: string; thread?: string | null; holdEpoch?: string }
 interface TaskDetail extends BgTask { output: string; output_cut?: boolean }
 type Step = { kind: 'text'; text: string } | ({ kind: 'tool' } & ToolSummary)
 interface AgentDetail extends SubAgent { prompt: string; steps: Step[]; steps_cut?: boolean; report: string | null }
@@ -103,9 +104,10 @@ export function AgentMap({ api, session, list, onClose }: { api: Api; session: s
   const chosen = agents.find(agent => agent.id === open)
   const chosenTask = chosen ? undefined : tasks.find(task => task.id === open)
   const owner = (id: string | null | undefined) => id ? agents.find(agent => agent.id === id) : undefined
+  const scope = { session, thread: list?.thread, holdEpoch: list?.holdEpoch }
   return <dialog {...modal} className={`sheet agent-map ${chosen || chosenTask ? 'agent-detail' : ''}`} aria-labelledby="agent-map-title">
-    {chosen ? <AgentView key={chosen.id} api={api} session={session} agent={chosen} parent={owner(chosen.parent)} onBack={() => setOpen(null)} onClose={onClose} />
-      : chosenTask ? <TaskView key={chosenTask.id} api={api} session={session} task={chosenTask} parent={owner(chosenTask.parent)} onBack={() => setOpen(null)} onClose={onClose} /> : <>
+    {chosen ? <AgentView key={chosen.id} api={api} scope={scope} agent={chosen} parent={owner(chosen.parent)} onBack={() => setOpen(null)} onClose={onClose} />
+      : chosenTask ? <TaskView key={chosenTask.id} api={api} scope={scope} task={chosenTask} parent={owner(chosenTask.parent)} onBack={() => setOpen(null)} onClose={onClose} /> : <>
       <div className="sheet-heading"><h2 id="agent-map-title">Agent map</h2><button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X /></button></div>
       {agents.length > 0 && <>
         <p className="sheet-sub">{facts(count(agents.length, 'agent'), ...stateCounts(agents))}</p>
@@ -146,7 +148,8 @@ function Children({ agents, parent, onOpen }: { agents: SubAgent[]; parent: stri
   </ul>
 }
 
-function AgentView({ api, session, agent, parent, onBack, onClose }: { api: Api; session: string; agent: SubAgent; parent: SubAgent | undefined; onBack: () => void; onClose: () => void }) {
+function AgentView({ api, scope, agent, parent, onBack, onClose }: { api: Api; scope: StopScope; agent: SubAgent; parent: SubAgent | undefined; onBack: () => void; onClose: () => void }) {
+  const { session } = scope
   const [detail, setDetail] = useState<AgentDetail | null>(null)
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
@@ -157,7 +160,7 @@ function AgentView({ api, session, agent, parent, onBack, onClose }: { api: Api;
   // Stop drives Claude's /tasks dialog in the pane; the server checks the screen after every key and closes it again.
   const stop = async () => {
     setStopping(true); setStopError('')
-    try { await api('subagent-stop', { session, id: agent.id }) } catch (reason) { setStopError(errorText(reason)) }
+    try { await api('subagent-stop', { ...scope, id: agent.id }) } catch (reason) { setStopError(errorText(reason)) }
     setStopping(false)
   }
   // Reload when the list says the agent moved on (more tools, a new state).
@@ -214,7 +217,8 @@ function AgentView({ api, session, agent, parent, onBack, onClose }: { api: Api;
 }
 
 // One background shell or monitor: its command, its output (live while it runs), and Stop task.
-function TaskView({ api, session, task, parent, onBack, onClose }: { api: Api; session: string; task: BgTask; parent: SubAgent | undefined; onBack: () => void; onClose: () => void }) {
+function TaskView({ api, scope, task, parent, onBack, onClose }: { api: Api; scope: StopScope; task: BgTask; parent: SubAgent | undefined; onBack: () => void; onClose: () => void }) {
+  const { session } = scope
   const [detail, setDetail] = useState<TaskDetail | null>(null)
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
@@ -238,7 +242,7 @@ function TaskView({ api, session, task, parent, onBack, onClose }: { api: Api; s
   }, [api, session, task.id, task.state, tick, attempt])
   const stop = async () => {
     setStopping(true); setStopError('')
-    try { await api('subagent-stop', { session, id: task.id }) } catch (reason) { setStopError(errorText(reason)) }
+    try { await api('subagent-stop', { ...scope, id: task.id }) } catch (reason) { setStopError(errorText(reason)) }
     setStopping(false)
   }
   const shown = detail ?? task

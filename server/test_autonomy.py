@@ -20,6 +20,7 @@ import decisions
 import lessons
 import paths
 import projects
+import review_links
 import model_catalog
 import server
 from test_approval import HAS_CRYPTO, Handler as PasskeyHandler, PasskeyCase
@@ -53,6 +54,7 @@ class Base(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         self.enterContext(mock.patch.object(model_catalog.shutil, 'which', return_value=None))
+        self.enterContext(mock.patch.object(review_links, 'FILE', self.root / 'cache' / 'review-links.json'))
         models = mock.patch.object(codex_level, 'models', return_value=[])
         models.start()
         self.addCleanup(models.stop)
@@ -103,13 +105,13 @@ class Resolve(Base):
 
 class Rules(Base):
     def test_codex_standing_rules_fit_for_each_level(self):
-        safety = ('At every level, ask before you delete data, force-push, run a destructive migration, spend money, '
-                  'make a public release, or send a message to another person.')
+        safety = autonomy.SAFETY
         for level, (name, _) in enumerate(autonomy.LEVELS):
             for codex, (codex_name, _) in enumerate(codex_level.LEVELS):
                 with self.subTest(autonomy=level, codex=codex):
                     text = autonomy.codex_standing_rules({'level': level}, {'level': codex})
-                    self.assertLessEqual(len(text), 1200)
+                    # B1269: the named message cases add about 200 characters; still a short block.
+                    self.assertLessEqual(len(text), 1400)
                     self.assertIn(f'Autonomy level {level} ({name})', text)
                     self.assertIn(f'Codex level {codex} ({codex_name})', text)
                     self.assertEqual('Proceed on a known reversible choice.' in text, level == 5)
@@ -121,9 +123,23 @@ class Rules(Base):
                     self.assertEqual(text.splitlines()[-1],
                                      'Tether may send newer rules in this chat; the newest rules win.')
 
+    def test_safety_names_the_messages_that_need_an_ask(self):
+        # B1269 (Mak 2026-12-09): an email, chat or post as the user needs an ask; tabs and backlog notes do not.
+        claude = autonomy.rules({'level': 4, 'source': 'global'}).splitlines()
+        codex = autonomy.codex_standing_rules({'level': 4}, {'level': 1}).splitlines()
+        for where, lines in (('claude', claude), ('codex', codex)):
+            with self.subTest(where=where):
+                line = next(line for line in lines if line.startswith('At every level, ask before'))
+                self.assertEqual(line, autonomy.SAFETY)
+                for case in ('delete data', 'force-push', 'spend money', 'public release',
+                             'send a message as the user to a person', 'an email', 'a chat message (Teams, Slack)',
+                             'a post or comment (Jira, GitHub, Confluence)',
+                             'Messages to Tether tabs or agent sessions, and backlog notes, do not count.'):
+                    self.assertIn(case, line)
+                self.assertNotIn('send a message to another person', line)
+
     def test_each_level_has_its_rules_and_safety_and_last_line(self):
-        safety = ('At every level, ask before you delete data, force-push, run a destructive migration, spend money, '
-                  'make a public release, or send a message to another person.')
+        safety = autonomy.SAFETY
         for level, (name, _) in enumerate(autonomy.LEVELS):
             with self.subTest(level=level):
                 text = autonomy.rules({'level': level, 'source': 'global'})
@@ -150,11 +166,16 @@ class Rules(Base):
             self.assertNotIn('sensible defaults', autonomy.RULES[level])
             self.assertNotIn('assumptions', autonomy.RULES[level])
 
-    def test_full_auto_selects_the_oldest_eligible_backlog_item(self):
+    def test_full_auto_takes_priority_items_then_the_most_valuable_under_the_tab_limit(self):
         rule = autonomy.RULES[5]
         self.assertIn('skip items marked doing, items in the Inbox, and items that need a product, business or safety '
                       'decision from the user.', rule)
-        self.assertIn('Take the oldest item that is left. If none is left, stop.', rule)
+        self.assertIn('Take the items the user marked as priority first. If none is open and under 5 other agent '
+                      'tabs are working in this tmux session, take the open item you judge most valuable, not just '
+                      'the oldest; else start no new backlog tab.', rule)
+        self.assertIn(f'`{paths.agent_cli("agent_backlog_cli.py")} next` checks this', rule)
+        self.assertIn('If none is left, stop.', rule)
+        self.assertNotIn('oldest item that is left', rule)
         self.assertIn('hand the next open backlog item of this project to a new tab (see Backlog)', rule)
 
     def test_full_auto_uses_a_supported_reversible_choice_and_keeps_user_authority(self):
@@ -283,10 +304,15 @@ class Reviewers(Base):
         default = autonomy.reviewer_rules(reviewers())
         self.assertTrue(default.startswith('Choose a reviewer by the risk of the task:\n- Critical:'))
         self.assertIn('with the strongest model and high effort.', default)
-        self.assertIn('with its default model and medium effort.', default)
+        self.assertIn('with its default model and high effort.', default)
         self.assertIn('Do not start a reviewer tab. Review the change yourself.', default)
-        self.assertIn(f'`python3 {Path(autonomy.__file__).parent / "agent_tab_cli.py"} start --reviews-me '
-                      '--agent AGENT [--model MODEL] [--effort EFFORT]`.', default)
+        self.assertIn('\nEffort: medium for feature work with a clear scope and for side jobs, high for bug fixes and '
+                      'all reviews, xhigh or max when a review or task requires it (say why).', default)
+        self.assertIn('Fable only when the user asks or for a critical review; Sonnet only for side jobs.', default)
+        self.assertIn('Rounds: one for a normal fix, at most 3 for a risky fix (terminal keys, login, security, '
+                      'deploy); later findings to the backlog.', default)
+        self.assertIn(f'`{paths.AGENT_PYTHON} {Path(autonomy.__file__).resolve().parent / "agent_tab_cli.py"} start --reviews-me --tier TIER` '
+                      'or `--reviews-me --agent AGENT [--model MODEL] [--effort EFFORT]`. Run it as its own command', default)
         self.assertNotIn('The user set', default)
         value = reviewers(critical={'agent': 'codex', 'model': 'gpt-6.1-sol', 'effort': 'xhigh'},
                           normal={'effort': 'high'}, light={'agent': 'none'})
@@ -375,8 +401,11 @@ class Hook(Base):
         checkout = str(Path(autonomy.__file__).resolve().parent.parent)
         normalized = text.replace(str(paths.TETHER), '/srv/user/.tether')
         normalized = normalized.replace(checkout, '/srv/user/apps/tether')
+        normalized = normalized.replace(paths.AGENT_PYTHON, '/usr/bin/python3')
         normalized = normalized.replace(sys.executable, '/usr/bin/python3')
-        self.assertLess(len(normalized), 9000)
+        # B1269: the named message cases took the worst case from about 8980 to 9170. Keep it under the 10,000
+        # characters of a hook's output (projects.BUDGET_MAX).
+        self.assertLess(len(normalized), 9400)
         self.assertIn('Autonomy level 5', text)
         self.assertIn('second advisor (Codex, GPT New (latest), high effort)', text)
         self.assertIn('The user saved answers', text)
@@ -384,11 +413,31 @@ class Hook(Base):
             self.assertIn(f'{tier.title()} reviewer: Codex, model gpt-new, effort ultra', text)
         for word in ('AskUserQuestion', 'Claude Code', 'UserPromptSubmit', 'hooks'):
             self.assertNotIn(word, text)
-        self.assertIn('agent_tab_cli.py', text)
+        tab_cli = f'{paths.AGENT_PYTHON} {Path(autonomy.__file__).resolve().parent / "agent_tab_cli.py"}'
+        self.assertIn(f'start reviewers with `{tab_cli} start`, run as its own command.', text)
+        self.assertIn('--effort EFFORT]`. Run it as its own command, not after `cd`, `&&` or `;`.', text)
         for level in range(6):
             text = autonomy.rules({'level': level, 'source': 'global'}, agent='codex')
             for word in ('AskUserQuestion', 'Claude Code', 'hooks'):
                 self.assertNotIn(word, text)
+
+    def test_worker_with_a_linked_reviewer_learns_when_tether_asks_it(self):
+        tmux = mock.Mock(side_effect=lambda *args: SimpleNamespace(returncode=0, stdout=''))
+        env = {'TMUX': '/fixture', 'TMUX_PANE': '%7'}
+        for agent in ('claude', 'codex'):
+            for linked, broken in ((None, False), ({'%7': ['%12']}, False), ({'%8': ['%12']}, False), (None, True)):
+                with self.subTest(agent=agent, linked=linked, broken=broken):
+                    found = mock.Mock(side_effect=OSError('store')) if broken else mock.Mock(return_value=linked or {})
+                    with mock.patch.object(review_links, 'reviewed_by', found):
+                        out = json.loads(autonomy.hook_output({'cwd': '/work'}, env, tmux, agent=agent))
+                    text = out['hookSpecificOutput']['additionalContext']
+                    self.assertEqual(autonomy.REVIEW_DONE in text, linked == {'%7': ['%12']})
+        # The real store: a saved link to this pane gives the line.
+        review_links.FILE.parent.mkdir(parents=True, exist_ok=True)
+        review_links.FILE.write_text(json.dumps([{'worker': '%7', 'reviewer': '%12', 'name': 'Fix'}]))
+        out = json.loads(autonomy.hook_output({'cwd': '/work'}, env, tmux))
+        self.assertIn('unless your reply ends with "Needs you: yes"',
+                      out['hookSpecificOutput']['additionalContext'])
 
     def test_tmux_failure_uses_global(self):
         for error in (OSError('missing tmux'), subprocess.TimeoutExpired('tmux', 2)):
@@ -1001,7 +1050,7 @@ class Learning(Base):
 
     def test_review_check_conflict_and_disabled_advisor(self):
         for message, code in ((autonomy.lessons_check.BUSY, 409),
-                              ('Turn on the advisor in Settings › Models & helpers first.', 400),
+                              ('Turn on the advisor in Settings › Agents & roles first.', 400),
                               ('There are no lessons to check.', 400)):
             with mock.patch.object(autonomy.lessons_check, 'start', side_effect=ValueError(message)):
                 handler = Handler(autonomy.PATH + '/review', {'action': 'check'})
@@ -1034,6 +1083,26 @@ class Learning(Base):
                         autonomy.set_reviewers(choice)
                 else:
                     autonomy.set_reviewers(choice)
+
+    def test_antigravity_reviewers_validate_and_format_rules_without_conflicting_effort(self):
+        import antigravity_models
+        agy_rows = [{'id': 'gemini-4-neon-high', 'label': 'Gemini 4 Neon (High)'},
+                    {'id': 'gemini-4-neon-low', 'label': 'Gemini 4 Neon (Low)'}]
+        with mock.patch.object(antigravity_models, 'state', return_value=(agy_rows, False)):
+            value = reviewers(
+                critical={'agent': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'high'},
+                normal={'agent': 'antigravity', 'model': 'auto', 'effort': 'high'},
+                light={'agent': 'antigravity', 'model': 'latest', 'effort': 'low'},
+            )
+            autonomy.set_reviewers(value)
+            self.assertEqual(autonomy.read_reviewers(), value)
+            text = autonomy.reviewer_rules(autonomy.read_reviewers())
+            self.assertIn('The user set the Critical reviewer: Antigravity, model gemini-4-neon-high.', text)
+            self.assertNotIn('gemini-4-neon-high, effort', text)
+            self.assertIn('The user set the Normal reviewer: Antigravity, effort high.', text)
+            self.assertIn('The user set the Light reviewer: Antigravity, model gemini-4-neon-low.', text)
+            with self.assertRaises(autonomy.LevelError):
+                autonomy.set_reviewers(reviewers(critical={'agent': 'antigravity', 'model': 'gemini-4-neon', 'effort': 'max'}))
 
 
 @unittest.skipUnless(HAS_CRYPTO, 'cryptography is not installed')

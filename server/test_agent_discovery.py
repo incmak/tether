@@ -28,6 +28,7 @@ class AgentDiscoveryTest(unittest.TestCase):
         self.enterContext(patch.object(agents, 'codex_database', side_effect=self.codex_database))
         self.enterContext(patch.object(agents.codex_provider, 'pane_profile', return_value=None))
         self.enterContext(patch.object(agents.antigravity_provider, 'pane_credential', return_value=None))
+        self.enterContext(patch.object(agents.antigravity_provider, 'pane_root', return_value=Path('/agy-home/.gemini/antigravity-cli')))
         self.enterContext(patch.object(agents, 'codex_names', return_value={}))
         self.enterContext(patch.object(agents.procinfo, 'fd_targets',
                                        side_effect=lambda pid: [('7', '/r/rollout-' + str(pid) + '.jsonl')]))
@@ -64,6 +65,13 @@ class AgentDiscoveryTest(unittest.TestCase):
                          ('%13', 'feature/fix', 'group', 'advisor'))
         self.assertEqual(agents.process_start.call_args_list, [call(100), call(200)])
 
+    def test_canary_role_marks_the_tab_without_making_it_a_helper(self):
+        self.run.return_value.stdout = '%13\t$1\twork\t0.0\t100\t/work\t\t\t\t\t\t\tcanary\t0\n'
+        entry = self.discover(self.registry(200, HELPER, 'cli'))
+        self.assertTrue(entry['canary'])
+        self.assertNotIn('role', entry)
+        self.assertTrue(entry['writable'])
+
     def test_missing_pane_pid_does_not_hide_live_pane(self):
         self.run.return_value.stdout = ('%14\t$1\twork\t0.1\t101\t/work\t\t\t\t\t\t\t\t0\n'
                                         + self.run.return_value.stdout)
@@ -85,6 +93,11 @@ class AgentDiscoveryTest(unittest.TestCase):
 
     def test_process_start_permission_error_propagates(self):
         agents.process_start.side_effect = PermissionError('/proc/100/stat')
+        with self.assertRaises(PermissionError):
+            agents.discover({}, self.run)
+
+    def test_agent_process_start_permission_error_propagates(self):
+        agents.process_start.side_effect = ['100', PermissionError('/proc/200/stat')]
         with self.assertRaises(PermissionError):
             agents.discover({}, self.run)
 
@@ -132,11 +145,20 @@ class AgentDiscoveryTest(unittest.TestCase):
                 self.assertEqual(helper_tabs.send_message(body, owner, entries, run, status, send, reply,
                                                           threading.Lock())[0], 200)
                 send.assert_called_once_with(helper, 'Follow up', 'Idle')
-                with patch.object(agent_tabs.helper_close, 'close_pane') as close, \
+                with patch.object(agent_tabs.tab_tidy.helper_close, 'close_pane') as close, \
+                        patch.object(agent_tabs.tab_tidy.terminal_input, 'capture', return_value='idle'), \
+                        patch.object(agent_tabs.tab_tidy.terminal_input, '_captured_draft', return_value=[]), \
+                        patch.object(agent_tabs.tab_tidy.projects, 'session_project', return_value=(None, 'work')), \
+                        patch.object(agent_tabs.tab_tidy, '_recent_closes', {}), \
                         patch.object(agent_tabs.undo, 'capture_safe', return_value=None), \
-                        patch.object(agent_tabs.undo, 'record_tab_close'), patch.object(agent_tabs.audit, 'record'):
-                    self.assertEqual(agent_tabs.close_tab(body, owner, entries, run, status), {'closed': '%13'})
-                close.assert_called_once_with('%13', run)
+                        patch.object(agent_tabs.audit, 'record'):
+                    result = agent_tabs.close_tab(
+                        dict(action='close', session='%12', pane='%13'), sessions=lambda: entries, fresh=lambda: entries,
+                        run=run, status=status, send_lock=threading.Lock(), timeline=lambda _: {}, last_turn=reply,
+                        user_prompt_at=lambda _: 0, watching=lambda _: False, web_draft=lambda _, **__: '', screen_write=None)
+                    self.assertEqual(result, {'closed': '%13'})
+                close.assert_called_once()
+                self.assertEqual(close.call_args.args, ('%13', run))
 
     def test_pending_outer_claude_ignores_the_nested_registry(self):
         helper = self.discover(self.registry(2, OTHER, 'sdk-cli'))
@@ -183,4 +205,5 @@ class AgentDiscoveryTest(unittest.TestCase):
         self.assertEqual((helper['agent'], helper['owner_pid']), ('antigravity', 200))
         self.assertEqual(helper['agy_credential'], 'gemini-key')
         agents.antigravity_provider.pane_credential.assert_called_once_with(200)
-        live.assert_called_once_with([200], cwd='/work')
+        live.assert_called_once_with([200], cwd='/work', root=Path('/agy-home/.gemini/antigravity-cli'))
+        self.assertEqual(helper['agy_root'], '/agy-home/.gemini/antigravity-cli')

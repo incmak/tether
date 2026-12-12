@@ -12,9 +12,10 @@ from types import SimpleNamespace
 from unittest import mock
 
 import browser
+import browser_api
 import browser_container
 import prefs_sync
-from test_browser import FakeChrome
+from test_browser import FakeChrome, FakeHandler
 
 
 class Runner:
@@ -299,13 +300,14 @@ class WindowChrome(FakeChrome):
     window_state = 'normal'
     screen_size = None
     window_size = None
+    windows = {}  # target -> Chromium window id; tests that need separate windows set their own dict
 
     def answer(self, message):
         if message['method'] == 'Browser.getWindowForTarget':
             bounds = {'windowState': self.window_state}
             if self.window_size:
                 bounds.update(zip(('width', 'height'), self.window_size))
-            return {'windowId': 7, 'bounds': bounds}
+            return {'windowId': self.windows.get(message['params'].get('targetId'), 7), 'bounds': bounds}
         if message['method'] == 'Emulation.getScreenInfos' and self.screen_size:
             width, height = self.screen_size
             return {'screenInfos': [{'isPrimary': True, 'width': width, 'height': height, 'devicePixelRatio': 2}]}
@@ -342,6 +344,12 @@ class BrowserInContainerTests(unittest.TestCase):
         self.container = FakeContainer(self.fake)
         self.browser = browser.Browser(container=self.container)
         self.addCleanup(self.fake.close_browser, self.browser)
+
+    def agent_tab(self, target, context='AC', client=None, opener=None):
+        with self.browser.lock:
+            tab = self.browser._adopt(target, {'openerId': opener}, 'agent', context)
+            tab.agent_client = client
+            return tab
 
     def test_tabs_open_fullscreen_and_the_desktop_page_fills_the_window(self):
         state = self.browser.list_tabs()
@@ -519,6 +527,144 @@ class BrowserInContainerTests(unittest.TestCase):
         with self.assertRaises(browser.BrowserError):
             self.browser.show('gone')
 
+    def test_tabs_reports_cover_and_show_on_the_same_front_clears_it(self):
+        front = self.browser.list_tabs()['front']
+        agent = self.agent_tab('agent')
+        version = self.browser.popup_version
+        self.browser.agent_front(agent.target)
+        tabs = FakeHandler(browser_api.PREFIX + f'tabs?wait_version={version}')
+        browser_api.get(tabs, self.browser)
+        status, state = tabs.replies[0]
+        self.assertEqual((status, state['front'], state['cover']), (200, front, agent.target))
+        self.assertGreater(self.browser.popup_version, version)
+        version = self.browser.popup_version
+        self.browser.agent_front(agent.target)
+        self.assertEqual(self.browser.popup_version, version)
+
+        show = FakeHandler(browser_api.PREFIX + 'show', {'tab': front})
+        browser_api.post(show, self.browser)
+        self.assertEqual(show.replies[0][0], 200)
+        state = self.browser.state()
+        self.assertEqual((state['front'], state['cover']), (front, None))
+        self.assertGreater(self.browser.popup_version, version)
+
+    def test_agent_brings_the_panel_tab_itself_to_the_front(self):
+        self.browser.list_tabs()
+        first, second = self.agent_tab('agent-1'), self.agent_tab('agent-2')
+        self.browser.show(first.target)
+        self.browser.agent_front(second.target)
+        self.assertEqual(self.browser.state()['cover'], second.target)
+        self.browser.agent_front(first.target)
+        self.assertIsNone(self.browser.state()['cover'])
+        self.browser.agent_front(second.target)
+        self.browser.stop()
+        self.assertEqual(self.browser.covers, [])
+        self.assertIsNone(self.browser.state()['cover'])
+
+    def test_close_cover_keeps_the_newest_agent_tab_of_its_window(self):
+        front = self.browser.list_tabs()['front']
+        self.browser.tab(front).window_id = 1
+        self.fake.windows = {'agent-1': 7, 'agent-2': 7, 'closing': 7, 'other-window': 8, 'other-client': 9}
+        client = object()
+        first = self.agent_tab('agent-1', client=client)
+        sibling = self.agent_tab('agent-2', client=client)
+        self.agent_tab('other-window', 'other', client)
+        self.agent_tab('other-client', client=object())
+        closing = self.agent_tab('closing', client=client)
+        self.browser.agent_front(closing.target)
+        version = self.browser.popup_version
+        # Focus can read wrong right after a close; the window still holds agent tabs, so it is not consulted.
+        with mock.patch.object(self.browser, '_read_front', return_value=front) as read_front:
+            state = self.browser.close_tab(closing.target)
+            self.assertEqual((state['front'], state['cover']), (front, sibling.target))
+            self.assertGreater(self.browser.popup_version, version)
+            self.assertEqual(self.browser.close_tab(sibling.target)['cover'], first.target)
+        read_front.assert_not_called()
+
+    def test_closed_popup_tab_shows_its_opener(self):
+        # Review P1a: a plain window.open from Y adds a tab to Y's window and raises it over the user's tab.
+        front = self.browser.list_tabs()['front']
+        self.browser.tab(front).window_id = 1
+        self.fake.windows = {'Y': 7, 'later': 7, 'pop': 7}
+        opener = self.agent_tab('Y')
+        self.agent_tab('later')
+        popup = self.agent_tab('pop', opener='Y')
+        self.browser.agent_front(popup.target)
+        with mock.patch.object(self.browser, '_read_front', return_value=None):
+            state = self.browser.close_tab(popup.target)
+        self.assertEqual((state['front'], state['cover']), (front, opener.target))
+
+    def test_closed_cover_in_its_own_window_leaves_no_agent_cover(self):
+        # Review P1b and P1c: a pop-up window or a newWindow page has its own window; Y's window stays below.
+        front = self.browser.list_tabs()['front']
+        self.browser.tab(front).window_id = 1
+        self.fake.windows = {'Y': 7, 'own': 8}
+        self.agent_tab('Y')
+        own = self.agent_tab('own', opener='Y')
+        self.browser.agent_front(own.target)
+        for focused in (front, None):
+            with self.subTest(focused=focused):
+                self.browser.agent_front(own.target)
+                with mock.patch.object(self.browser, '_read_front', return_value=focused):
+                    with self.browser.lock:
+                        self.browser._forget(own)
+                state = self.browser.state()
+                self.assertEqual((state['front'], state['cover']), (front, None))
+                with self.browser.lock:
+                    self.browser.tabs[own.target] = own
+                    self.browser.order.append(own.target)
+
+    def test_closing_an_agent_front_reports_the_tab_its_window_shows(self):
+        # Review P2: the panel shows agent tab Y; the agent closes Y and Chromium shows B of the same window.
+        self.browser.tab(self.browser.list_tabs()['front']).window_id = 1
+        self.fake.windows = {'B': 7, 'Y': 7}
+        sibling = self.agent_tab('B')
+        shown = self.agent_tab('Y')
+        self.browser.show(shown.target)
+        with mock.patch.object(self.browser, '_read_front', return_value=None):
+            state = self.browser.close_tab(shown.target)
+        self.assertEqual((state['front'], state['cover']), (None, sibling.target))
+
+    def test_close_last_cover_reads_only_user_tabs_and_keeps_front_if_focus_is_unknown(self):
+        first = self.browser.list_tabs()['front']
+        second = self.browser.new_tab()['id']
+        self.browser.tab(first).window_id, self.browser.tab(second).window_id = 1, 2
+        self.fake.windows = {'unrelated': 8, 'cover': 9}
+        unrelated = self.agent_tab('unrelated', 'other')
+        answer = self.fake.answer
+        for focused in (unrelated.target, second):
+            with self.subTest(focused=focused):
+                self.browser.show(first)
+                cover = self.agent_tab('cover')
+                self.browser.agent_front(cover.target)
+                version = self.browser.popup_version
+
+                def focus_reply(message):
+                    return {
+                        'Page.getFrameTree': {'frameTree': {'frame': {'id': 'root'}}},
+                        'Page.createIsolatedWorld': {'executionContextId': 1},
+                        'Runtime.evaluate': {'result': {'value': message.get('sessionId') == 'S-' + focused}},
+                    }.get(message['method']) or answer(message)
+
+                with mock.patch.object(self.fake, 'answer', side_effect=focus_reply):
+                    state = self.browser.close_tab(cover.target)
+                self.assertEqual(state['front'], first if focused == unrelated.target else second)
+                self.assertIsNone(state['cover'])
+                self.assertGreater(self.browser.popup_version, version)
+        probes = self.fake.sent('Runtime.evaluate')
+        self.assertEqual([cmd['sessionId'] for cmd in probes], ['S-' + first, 'S-' + second] * 2)
+
+    def test_closing_panel_front_preserves_the_agent_cover(self):
+        opener = self.browser.list_tabs()['front']
+        front = self.browser.new_tab()['id']
+        self.browser.tab(front).opener = opener
+        agent = self.agent_tab('agent')
+        self.browser.agent_front(agent.target)
+        self.assertFalse(self.fake.sent('Page.bringToFront'))
+        state = self.browser.close_tab(front)
+        self.assertEqual((state['front'], state['cover']), (None, agent.target))
+        self.assertFalse(self.fake.sent('Page.bringToFront'))
+
     def test_show_clears_fit_only_in_whole_window_view(self):
         signed = browser.Browser(signed=True, container=self.container)
         self.addCleanup(self.fake.close_browser, signed)
@@ -595,6 +741,20 @@ class LocalBrowserUnchangedTests(unittest.TestCase):
         self.assertNotIn('live', local.list_tabs())
         self.assertFalse(fake.sent('Browser.setWindowBounds'))
         self.assertFalse(fake.sent('Emulation.clearDeviceMetricsOverride'))
+
+    def test_agent_foreground_has_no_cover_without_a_container(self):
+        fake = WindowChrome()
+        self.addCleanup(fake.close)
+        local = browser.Browser(launcher=fake.launcher, chrome_finder=lambda: '/fake/chrome', profile=Path('/nonexistent/p'))
+        self.addCleanup(local.stop)
+        front = local.list_tabs()['front']
+        with local.lock:
+            agent = local._adopt('agent', mode='agent')
+        version = local.popup_version
+        local.agent_front(agent.target)
+        state = local.state()
+        self.assertEqual((state['front'], state['cover']), (front, None))
+        self.assertEqual(local.popup_version, version)
 
 
 if __name__ == '__main__':

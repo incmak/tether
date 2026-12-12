@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { ReactNode } from 'react'
+import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react'
 import { ChevronUp, Search, X } from 'lucide-react'
 import type { Pane } from './api'
 import type { DesktopLayout } from './prefs'
@@ -7,14 +7,16 @@ import { useModal } from './hooks'
 import { agentNames, paneTitle, shownIndex } from './Sidebar'
 import { profileSuffix } from './provider'
 import type { Session } from './Sidebar'
-import { DRAG_CHAT, DRAG_PANE, DRAG_SESSION, DRAG_SLOT, clampRow, columnBounds, equalBounds, moveBound, splitSlot, tracks } from './workspace'
+import { DRAG_CHAT, DRAG_PANE, DRAG_SESSION, DRAG_SLOT, clampRow, columnBounds, equalBounds, moveBound, edgeDrop, panelCols, tracks } from './workspace'
 import type { Side } from './workspace'
+import { setSlotTarget } from './slotDrop'
 
 const PAD = 8, GAP = 8
 
 interface WorkspaceProps {
-  /** No view: one pane, no workspace chrome. Same element types and keys as the full tree, so the chat stays mounted across the breakpoint (B505). */
+  /** No view: one visible pane, no workspace chrome. The same tree keeps chats mounted across the breakpoint. */
   bare?: boolean
+  inert?: boolean
   layout: DesktopLayout
   slots: Pane[]
   focus: number
@@ -22,8 +24,10 @@ interface WorkspaceProps {
   onFocus: (index: number) => void
   onLayout: (patch: Partial<DesktopLayout>) => void
   renderSlot: (pane: Pane, index: number, shown: number) => ReactNode
-  recent?: { strip: ReactNode; choices: ReactNode; onHide: () => void }
-  panels?: ReactNode
+  tabs?: ReactNode
+  tabsOnTop?: boolean
+  recent?: ReactNode
+  panels?: (hidden: boolean) => ReactNode
   /** Drops from the sidebar (a pane or a whole session) and from another slot's header. A side means "next to this slot". */
   onDropPane: (id: string, index: number, side: Side | null) => void
   onDropSession: (id: string) => void
@@ -33,12 +37,43 @@ interface WorkspaceProps {
 }
 
 type Drop = { index: number; mode: 'replace' | 'swap' | 'session' | Side }
-// How close to an edge (as a share of the slot) a drop must be to land beside the slot instead of in it.
-const EDGE = 0.28
+
+export function RecentStrip({ strip, choices, onHide }: { strip: ReactNode; choices: ReactNode; onHide: () => void }) {
+  return <div className="recent-tabs-row" id="tabs-and-layout-strip">
+    {strip}
+    {choices}
+    <button type="button" className="icon-button recent-toggle" aria-label="Hide tabs and layout strip" title="Hide tabs and layout strip"
+      aria-controls="tabs-and-layout-strip" onClick={onHide}><ChevronUp size={16} aria-hidden="true" /></button>
+  </div>
+}
 
 /** Desktop workspace: a grid of slots with dividers you can drag, or move with the arrow keys. */
-export function Workspace({ bare, layout, slots, focus, zoomed, onFocus, onLayout, renderSlot, recent, panels, onDropPane, onDropSession, onDropChat, onSwap }: WorkspaceProps) {
-  const shown = zoomed ? slots.slice(focus, focus + 1) : slots
+// Targets that do their own thing on a click, plus selectable chat content.
+// Activating an unfocused window on its title or empty chat area puts the caret in its message box (B1207).
+// Clicking inside the already-focused window or on message text must not hijack focus into the composer,
+// which would expand the compact composer and jump the chat mid-selection or double-click.
+const OWN_CLICK = 'a[href], button, input, textarea, select, summary, label, [contenteditable]:not([contenteditable="false"]), [role="button"], [role="menuitem"], [role="tab"], [role="option"], dialog, [draggable="true"], [data-msg-id], .assistant-message, .user-message, .peer-message, .terminal-block, .shell-command, .shell-output, .status-content, .choice-text, .tool-row, .notice-line, .watch-row, .working-line, .notice-stack, pre, code'
+
+function focusComposer(slot: Element) {
+  const box = slot.querySelector<HTMLTextAreaElement>('.composer textarea')
+  if (!box || box.disabled || box.readOnly || !box.getClientRects().length || box.closest('[inert]')) return
+  box.focus({ preventScroll: true })
+}
+
+export function Workspace({ bare = false, inert, layout, slots, focus, zoomed, onFocus, onLayout, renderSlot, tabs, tabsOnTop, recent, panels, onDropPane, onDropSession, onDropChat, onSwap }: WorkspaceProps) {
+  const shown = bare || zoomed ? slots.slice(focus, focus + 1) : slots
+  const [lastSlotIds, setLastSlotIds] = useState<string[]>([])
+  // Keep previously rendered slots in desk order so their iframe nodes never move when a slot is hidden.
+  const rendered = slots.filter(pane => shown.includes(pane) || lastSlotIds.includes(pane.id))
+  if (rendered.length !== lastSlotIds.length || rendered.some((pane, index) => pane.id !== lastSlotIds[index])) {
+    setLastSlotIds(rendered.map(pane => pane.id))
+  }
+  // Below the breakpoint, hold the panel column only with the same panels it showed: another desk's column never mounts hidden.
+  const panelIds = panels ? panelCols(layout).flatMap(col => col.items.map(item => item.id)).join(' ') : ''
+  const [heldPanelIds, setHeldPanelIds] = useState('')
+  const renderPanels = !bare || (!!panelIds && panelIds === heldPanelIds)
+  if ((renderPanels ? panelIds : '') !== heldPanelIds) setHeldPanelIds(renderPanels ? panelIds : '')
+
   const count = shown.length
   const stacked = count === 2 && !!layout.stack
   const columns = count === 4 ? 2 : stacked ? 1 : count
@@ -58,6 +93,30 @@ export function Workspace({ bare, layout, slots, focus, zoomed, onFocus, onLayou
   }
   useEffect(() => () => cancelAnimationFrame(frame.current), [])
   const grid = useRef<HTMLDivElement>(null)
+  // The window that a press is about to focus. Its first click only focuses it (B1207: a click on the title of a
+  // window without the focus opened the Session details dialog, so the user had to close it and click again).
+  const activating = useRef<number | null>(null)
+  // Saved at pointerdown: some browsers send a click as a plain MouseEvent without pointerType.
+  const pressType = useRef('')
+  const clickSlot = (event: ReactMouseEvent<HTMLElement>, index: number) => {
+    const first = activating.current === index
+    activating.current = null
+    // Keyboard clicks (detail 0) keep their action: the Tab key already moved the focus into this window.
+    if (!first || event.detail === 0 || event.button !== 0) return
+    const target = event.target as Element
+    const touch = pressType.current === 'touch'
+    if (target.closest('.chat-title')) {
+      event.preventDefault()
+      event.stopPropagation()
+      if (!touch) focusComposer(event.currentTarget)
+      return
+    }
+    // Touch skips this: a tap on the chat must not open the on-screen keyboard.
+    if (touch || target.closest(OWN_CLICK) || !document.getSelection()?.isCollapsed) return
+    const active = document.activeElement
+    if (active && active !== document.body && active !== event.currentTarget && event.currentTarget.contains(active)) return
+    focusComposer(event.currentTarget)
+  }
   useLayoutEffect(() => {
     if (!bare) return
     cancelAnimationFrame(frame.current)
@@ -74,15 +133,9 @@ export function Workspace({ bare, layout, slots, focus, zoomed, onFocus, onLayou
     if (types.includes(DRAG_SLOT)) return { index, mode: 'swap' }
     if (types.includes(DRAG_SESSION)) return { index, mode: 'session' }
     if (!types.includes(DRAG_PANE) && !types.includes(DRAG_CHAT)) return null
-    if (zoomed) return { index, mode: 'replace' }
-    // The pane being dragged is unknown until the drop, so test each edge with a new pane. Nearest allowed edge wins.
+    // The pane being dragged is unknown until the drop, so edgeDrop tests each edge with a new pane.
     const box = event.currentTarget.getBoundingClientRect()
-    const x = (event.clientX - box.left) / box.width, y = (event.clientY - box.top) / box.height
-    const ids = slots.map(item => item.id)
-    const edges = ([['left', x], ['right', 1 - x], ['top', y], ['bottom', 1 - y]] as [Side, number][])
-      .filter(([side, gap]) => gap < EDGE && splitSlot(ids, stacked, index, side, '\u0000'))
-      .sort((a, b) => a[1] - b[1])
-    return { index, mode: edges[0]?.[0] ?? 'replace' }
+    return { index, mode: edgeDrop(slots.map(item => item.id), stacked, zoomed, index, (event.clientX - box.left) / box.width, (event.clientY - box.top) / box.height) }
   }
   const dropProps = (index: number) => ({
     onDragOver: (event: React.DragEvent<HTMLElement>) => {
@@ -105,6 +158,30 @@ export function Workspace({ bare, layout, slots, focus, zoomed, onFocus, onLayou
       else onDropPane(data.getData(DRAG_PANE), index, next.mode === 'replace' ? null : next.mode)
     },
   })
+  // A pointer drag (the top tab strip) uses the same targets and hint. The real pane is known, so edges test it.
+  const pointer = useRef({ slots, stacked, zoomed, onDropPane })
+  useEffect(() => { pointer.current = { slots, stacked, zoomed, onDropPane } })
+  useEffect(() => {
+    if (bare) return
+    const at = (x: number, y: number, id: string): Drop | null => {
+      const slot = document.elementFromPoint(x, y)?.closest<HTMLElement>('.slot[data-slot]')
+      if (!slot || !grid.current?.contains(slot) || slot.hidden) return null
+      const index = Number(slot.dataset.slot), box = slot.getBoundingClientRect(), now = pointer.current
+      return { index, mode: edgeDrop(now.slots.map(item => item.id), now.stacked, now.zoomed, index, (x - box.left) / box.width, (y - box.top) / box.height, id) }
+    }
+    const show = (next: Drop | null) => setDrop(old => old?.index === next?.index && old?.mode === next?.mode ? old : next)
+    return setSlotTarget({
+      over: (x, y, id) => { const next = at(x, y, id); show(next); return !!next },
+      drop: (x, y, id) => {
+        const next = at(x, y, id)
+        show(null)
+        if (!next) return false
+        pointer.current.onDropPane(id, next.index, next.mode === 'replace' ? null : next.mode as Side)
+        return true
+      },
+      clear: () => show(null),
+    })
+  }, [bare])
   const hint = (mode: Drop['mode']) => ({ swap: 'Swap slots', session: 'Show all panes of this session', replace: 'Show here', left: 'Open on the left', right: 'Open on the right', top: 'Open above', bottom: 'Open below' })[mode]
 
   const divider = (kind: 'col' | 'row', j: number, share: number, cells: number) => {
@@ -144,31 +221,33 @@ export function Workspace({ bare, layout, slots, focus, zoomed, onFocus, onLayou
       }}><span aria-hidden="true" /></div>
   }
 
-  return <div className={bare ? 'pane-host' : 'workspace'}>
-    {!bare && recent && <div className="recent-tabs-row" id="tabs-and-layout-strip">
-      {recent.strip}
-      {recent.choices}
-      <button type="button" className="icon-button recent-toggle" aria-label="Hide tabs and layout strip" title="Hide tabs and layout strip"
-        aria-controls="tabs-and-layout-strip" onClick={recent.onHide}><ChevronUp size={16} aria-hidden="true" /></button>
-    </div>}
+  return <div className={bare && !tabs ? 'pane-host' : 'workspace'} data-top-tabs={tabsOnTop || undefined} inert={inert}>
+    {recent}
+    {tabs}
     <div className={bare ? 'pane-host-body' : 'workspace-body'}>
       <div ref={grid} className={bare ? 'pane-host-slots' : count > 1 ? 'slots multi' : 'slots single'}
         style={bare ? undefined : { gridTemplateColumns: columns > 1 ? tracks(bounds) : undefined, gridTemplateRows: rows > 1 ? tracks([row]) : undefined }}>
-        {shown.map((pane, at) => {
-          const index = zoomed ? focus : at
-          const focusSlot = bare ? undefined : () => { if (index !== focus) onFocus(index) }
+        {rendered.map(pane => {
+          const index = slots.indexOf(pane)
+          const held = !shown.includes(pane)
+          const interactive = !bare && !held
+          const focusSlot = interactive ? () => { if (index !== focus) onFocus(index) } : undefined
           return <section key={pane.id} className={bare ? 'pane-host-slot' : index === focus ? 'slot focused' : 'slot'}
-            data-slot={bare ? undefined : index} aria-label={bare ? undefined : `Slot ${index + 1}`}
-            onPointerDownCapture={focusSlot} onFocusCapture={focusSlot} {...(bare ? undefined : dropProps(index))}>
+            hidden={held || undefined}
+            id={!held && (tabs || tabsOnTop) ? `workspace-slot-${bare ? 0 : index}` : undefined}
+            data-slot={bare ? undefined : index} aria-label={interactive ? `Slot ${index + 1}` : undefined}
+            onPointerDownCapture={interactive ? event => { activating.current = event.button === 0 && index !== focus ? index : null; pressType.current = event.pointerType; focusSlot?.() } : undefined}
+            onClickCapture={interactive ? event => clickSlot(event, index) : undefined}
+            onFocusCapture={focusSlot} {...(interactive ? dropProps(index) : undefined)}>
             {renderSlot(pane, index, count)}
-            {!bare && <div className="drop-hint touch-drop-hint" aria-hidden="true" />}
-            {!bare && drop?.index === index && <div className={`drop-hint ${drop.mode}`} aria-hidden="true"><span>{hint(drop.mode)}</span></div>}
+            {interactive && <div className="drop-hint touch-drop-hint" aria-hidden="true" />}
+            {interactive && drop?.index === index && <div className={`drop-hint ${drop.mode}`} aria-hidden="true"><span>{hint(drop.mode)}</span></div>}
           </section>
         })}
         {!bare && columns > 1 && bounds.map((share, j) => divider('col', j, share, columns))}
         {!bare && rows > 1 && divider('row', 0, row, 2)}
       </div>
-      {!bare && panels}
+      {renderPanels && panels?.(bare)}
     </div>
   </div>
 }

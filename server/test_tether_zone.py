@@ -1,5 +1,5 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+from zoneinfo import ZoneInfo
 
 import advisor_log
 import agent_audit_cli
@@ -110,6 +111,36 @@ class TetherZoneTests(unittest.TestCase):
                 handler.respond.assert_called_once_with(
                     200, {'prefs': {'task_auto_close': False, 'timeZone': chosen}, 'version': version, 'zone': chosen})
 
+    def test_post_prefs_passes_ordering_context_and_returns_skipped(self):
+        handler = object.__new__(server.Handler)
+        handler.command, handler.path = 'POST', '/mobile/api/prefs'
+        handler.deny = mock.Mock(return_value=False)
+        handler.respond = mock.Mock()
+        for at, theme, skipped in [(10, 'dark', []), (9, 'light', ['theme'])]:
+            body = json.dumps({'changes': {'theme': theme}, 'stamps': {'theme': [at, 'tab']}, 'browser': 'a'}).encode()
+            handler.rfile = io.BytesIO(body)
+            handler.headers = {'Host': 'local', 'Origin': 'http://local', 'Content-Length': str(len(body)),
+                               'X-Codex-Mobile': '1'}
+            handler.do_POST()
+            status, reply = handler.respond.call_args.args
+            self.assertEqual(status, 200)
+            self.assertEqual(reply['prefs']['theme'], 'dark')
+            self.assertEqual(reply['skipped'], skipped)
+
+    def test_r11_post_prefs_returns_invalid_draft_ids(self):
+        handler = object.__new__(server.Handler)
+        handler.command, handler.path = 'POST', '/mobile/api/prefs'
+        handler.deny = mock.Mock(return_value=False)
+        handler.respond = mock.Mock()
+        body = b'{"changes":{"drafts":{"z":{"text":"draft","at":NaN},"a":{"text":"draft","at":true}}}}'
+        handler.rfile = io.BytesIO(body)
+        handler.headers = {'Host': 'local', 'Origin': 'http://local', 'Content-Length': str(len(body)),
+                           'X-Codex-Mobile': '1'}
+        handler.do_POST()
+        handler.respond.assert_called_once_with(400, {'error': 'Invalid preference: drafts.',
+                                                      'invalid': {'drafts': ['a', 'z']}})
+        self.assertFalse(prefs_sync.FILE.exists())
+
     def test_repeated_hour_stamp_reads_as_the_later_occurrence(self):
         prefs_sync.save({'timeZone': 'America/New_York'})
         at = datetime(2026, 11, 1, 6, 30, tzinfo=timezone.utc).timestamp()
@@ -138,6 +169,15 @@ class TetherZoneTests(unittest.TestCase):
                 at = datetime.fromisoformat(row['instant']).timestamp()
                 self.assertEqual(tether_zone.stamp_exact(at), row['stamp'])
                 self.assertEqual(tether_zone.parse(tether_zone.stamp_exact(at)), at)
+
+    def test_reminder_wall_time_vectors_round_trip_with_an_explicit_offset(self):
+        rows = json.loads((Path(__file__).parent / 'fixtures' / 'wall_time_vectors.json').read_text())
+        for row in rows:
+            prefs_sync.save({'timeZone': row['zone']})
+            wall = datetime.fromisoformat(row['when'])
+            for due in tether_zone.wall_times(wall, ZoneInfo(row['zone'])):
+                with self.subTest(**row, due=due):
+                    self.assertEqual(tether_zone.parse(tether_zone.stamp_exact(due)), due)
 
     def test_explicit_offset_ignores_the_current_zone(self):
         prefs_sync.save({'timeZone': 'Pacific/Auckland'})
@@ -224,10 +264,14 @@ class TetherZoneTests(unittest.TestCase):
                 self.assertEqual(work_triage.parse_time(exact), minute)
 
     def test_day_start_uses_the_first_instant_at_a_fold_or_gap(self):
-        for zone, day, instant in (('America/Havana', '2026-11-01', '2026-11-01T04:00:00Z'),
-                                    ('America/Havana', '2026-03-08', '2026-03-08T05:00:00Z'),
+        for zone, day, instant in (('America/Havana', '2025-11-02', '2025-11-02T04:00:00Z'),
+                                    ('America/Havana', '2025-03-09', '2025-03-09T05:00:00Z'),
                                     ('Asia/Kathmandu', '1986-01-01', '1985-12-31T18:30:00Z')):
             with self.subTest(zone=zone, day=day):
+                if zone == 'America/Havana':
+                    midnight = datetime.fromisoformat(day).replace(tzinfo=ZoneInfo(zone))
+                    self.assertNotEqual((midnight + timedelta(days=1)).timestamp() - midnight.timestamp(), 86400,
+                                        f'{zone} {day} is no longer a clock change in this tzdata; pick another past transition')
                 prefs_sync.save({'timeZone': zone})
                 at = datetime.fromisoformat(instant).timestamp()
                 self.assertEqual(tether_zone.day_start(day), at)

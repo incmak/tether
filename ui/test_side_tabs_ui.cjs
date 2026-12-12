@@ -27,6 +27,9 @@ const messages = Array.from({ length: 40 }, (_, i) => ({
 }))
 const fixture = {
   'autonomy/review': emptyApiFixtures['autonomy/review'],
+  'friday-notes': emptyApiFixtures['friday-notes'],
+  'friday-think': emptyApiFixtures['friday-think'],
+  'saved-layouts': emptyApiFixtures['saved-layouts'],
   sessions: { sessions: panes, default_thread: 't1' },
   chat: { messages, busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Claude', mode: 'default', notices: [] },
@@ -71,7 +74,7 @@ async function openPage(page, origin, side) {
   if (await page.evaluate(() => matchMedia('(min-width: 900px) and (hover: hover) and (pointer: fine)').matches)) {
     await page.locator('.slots.multi > .slot').nth(1).waitFor()
     await page.keyboard.press('Alt+z')
-    await page.locator('.slots.single > .slot').waitFor()
+    await page.locator('.slots.single > .slot:not([hidden])').waitFor()
   }
 }
 
@@ -179,7 +182,11 @@ async function checkControl(page, cdp, { selector, opened, resting }, side, labe
     if (cdp) {
       await page.getByRole('button', { name: /^More/ }).click()
       await page.getByRole('menuitem', { name: 'Friday', exact: true }).click()
-    } else await page.getByRole('button', { name: 'Friday Live mode' }).click()
+      await page.getByRole('button', { name: 'Call Friday' }).click()
+    } else {
+      await page.locator('.app-rail').getByRole('button', { name: 'More', exact: true }).click()
+      await page.getByRole('dialog', { name: 'More', exact: true }).getByRole('button', { name: 'Friday Live mode', exact: true }).click()
+    }
     await rest(page, opened)
     await shrink.click()
     await page.mouse.move(1, 1)

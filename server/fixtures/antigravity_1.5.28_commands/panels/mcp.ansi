@@ -1,0 +1,40 @@
+   [38;5;78m▄[48;5;74m▀[38;5;73m▀[39m[49m    [38;5;68m[48;5;69m▀▀[49m▄[39m     [90m/workspace/project[39m
+  [38;5;75m▄[38;5;79m[48;5;75m▀[38;5;75m[49m▀[39m      [38;5;69m▀[48;5;69m▀[49m▄[39m
+
+[1m[34m> /credits[0m
+[1m[34m  ⎿  [0m[37mExited /credits command[39m
+
+[1m[34m> /agents[0m
+[1m[34m  ⎿  [0m[37mExited /agents command[39m
+
+[1m[34m> /artifact[0m
+[1m[34m  ⎿  [0m[37mExited /artifact command[39m
+
+[1m[34m> /diff[0m
+[1m[34m  ⎿  [0m[37mExited /diff command[39m
+
+[1m[34m> /tasks[0m
+[1m[34m  ⎿  [0m[37mExited /tasks command[39m
+
+[1m[34m> /skills[0m
+[1m[34m  ⎿  [0m[37mExited /skills command[39m
+
+[1m[34m> /open[0m
+[1m[34m  ⎿  [0m[37mUsage: /open <file_path>[39m
+
+[1m[34m> /hooks[0m
+[1m[34m  ⎿  [0m[37mExited /hooks command[39m
+
+[1m[34m> /config[0m
+[1m[34m  ⎿  [0m[37mExited /config command[39m
+
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[94m>[39m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[1m[39mMCP Servers[0m
+
+[2m  No MCP servers configured.[0m
+
+[1mKeyboard: [0m[94m↑/↓[39m [90mNavigate[39m  [94menter[39m [90mActions[39m  [94mesc[39m [90mExit[39m
+
+                                                                                           [33mauto[2m[39m · Gemini 4 Neon · medium

@@ -3,7 +3,7 @@ const assert = require('node:assert/strict')
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const TIMEOUT = 10000
@@ -14,7 +14,6 @@ const fixture = {
   chat: { messages: [], busy: false, thread: pane.thread, agent: pane.agent, writable: true,
     session: pane.id, earlier: 0, limit: 100, state: pane.state, approval: null },
   footer: { observed: true, model: 'Claude', mode: 'default', notices: [] },
-  prefs: { prefs: {}, version: 1 },
   'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
   'work/board': { revision: 1, projects: [], items: [], stages: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false },
@@ -189,6 +188,23 @@ async function navigateWithSheet(page, url, { rendererInitiated = false, replace
   await assertNewDocument(page, otherUrl, 'navigate')
 }
 
+async function openDetails(page, layer = 1) {
+  await page.locator('button.chat-title').click()
+  await page.waitForSelector('dialog.session-details[open]')
+  if (layer !== null) await page.waitForFunction(layer => history.state?.layer === layer, layer)
+}
+
+async function closeDetails(page) {
+  await page.locator('dialog.session-details').getByRole('button', { name: 'Close', exact: true }).click()
+  await page.waitForSelector('dialog.session-details', { state: 'detached' })
+}
+
+async function escapeDetails(page) {
+  await page.keyboard.press('Escape')
+  await page.waitForSelector('dialog.session-details', { state: 'detached' })
+  await page.waitForFunction(() => history.state?.layer === 0)
+}
+
 async function pushDuringLeave(page, url) {
   await page.addInitScript(() => {
     const push = history.pushState
@@ -209,21 +225,21 @@ async function pushDuringLeave(page, url) {
     observer.observe(document, { childList: true, subtree: true })
   })
   await openChat(page, url)
-  await openSheet(page)
+  // B745 closes the attach menu on focusin outside it, so use a modal sheet (Session details) under Shortcuts.
+  await openDetails(page)
   const openedState = await page.evaluate(() => ({ ...history.state, layer: 2, index: history.state.index + 1 }))
-  const backdrop = await page.locator('.attach-backdrop').boundingBox()
   const otherUrl = new URL('/away', url).href
   const pushed = waitForConsole(page, 'B33 pushed layer 2')
   const closed = waitForConsole(page, 'B33 shortcuts closed')
   let outcome
-  await holdDocument(page, otherUrl, '.attach-layer', openedState, async requested => {
+  await holdDocument(page, otherUrl, 'dialog.session-details', openedState, async requested => {
     outcome = page.goto(otherUrl).catch(error => error)
     await requested()
     await page.keyboard.press('Control+Slash')
     await checked(pushed)
     await page.keyboard.press('Control+Slash')
     await checked(closed)
-    await page.mouse.click(backdrop.x + 20, backdrop.y + 20)
+    await page.keyboard.press('Escape')
   })
   await checked(outcome)
   await assertNewDocument(page, otherUrl, 'navigate')
@@ -268,7 +284,7 @@ const cases = [
     })
     await openChat(page, url)
     const openBoth = async layer => {
-      await openSheet(page, layer)
+      await openDetails(page, layer)
       await page.keyboard.press('Control+Slash')
       await page.waitForSelector(shortcuts + '[open]')
       await page.waitForFunction(() => history.state?.layer === 2)
@@ -276,7 +292,7 @@ const cases = [
     const closeBoth = async () => {
       await page.keyboard.press('Control+Slash')
       await page.waitForSelector(shortcuts, { state: 'detached' })
-      await closeSheet(page)
+      await closeDetails(page)
     }
     await openBoth()
     const entries = await page.evaluate(() => history.length)
@@ -304,10 +320,10 @@ const cases = [
     await page.goBack({ waitUntil: 'commit' })
     await page.waitForFunction(() => history.state?.layer === 0)
     assert.equal(await page.evaluate(() => window.backNavLeaveMarker), true, 'Back stays in the original document')
-    await openSheet(page)
-    await escapeSheet(page)
+    await openDetails(page)
+    await escapeDetails(page)
     assert.ok(await page.evaluate(() => history.length) <= entries)
-    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'Add photos and files')
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'Session details')
     await page.waitForSelector('.composer textarea:enabled')
   }],
   ['Back clears the leave mark after the user stops a navigation', { width: 390, height: 844 }, async (page, url) => {
@@ -393,11 +409,13 @@ async function main() {
         await page.setViewportSize(viewport)
         await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
         await page.routeWebSocket('**/*', socket => socket.close())
+        const prefs = prefsStore()
         await page.route('**/*', async route => {
           const { pathname, origin: requestOrigin } = new URL(route.request().url())
           if (requestOrigin !== origin) return route.abort('blockedbyclient')
           if (pathname.includes('/api/')) {
             const endpoint = pathname.split('/api/')[1]
+            if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
             if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
             return route.fulfill({ json: fixture[endpoint] ?? {} })
           }

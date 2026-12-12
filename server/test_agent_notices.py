@@ -9,6 +9,8 @@ from unittest.mock import Mock, patch
 
 import agents
 import antigravity
+import paths
+import plan_usage
 import quota_notices
 import server
 from own_time import own_time
@@ -47,35 +49,43 @@ class AgentNoticeTests(unittest.TestCase):
             self.assertEqual(current[0]['time'], first['time'])
             self.assertIn('1h.', current[0]['text'])
 
-    def test_unexpired_allowances_can_fall_back_but_context_cannot(self):
-        with tempfile.TemporaryDirectory() as folder, patch.object(agents, 'METRICS', Path(folder)):
+    def test_claude_tab_uses_account_windows_and_its_own_context(self):
+        with tempfile.TemporaryDirectory() as folder, own_time(agents, time=lambda: 100):
             folder = Path(folder)
-            prior = {'context_window': {'used_percentage': 80}, 'reported_at': time.time() - 60,
-                     'rate_limits': {'five_hour': {'used_percentage': 26, 'resets_at': time.time() + 600},
-                                     'seven_day': {'used_percentage': 98, 'resets_at': time.time() + 3600}}}
-            (folder / 'previous.json').write_text(json.dumps(prior))
-            (folder / 'new.json').write_text(json.dumps({'context_window': {'used_percentage': None}}))
-            entry = {'thread': 'new', 'transcript': str(folder / 'empty.jsonl')}
-            report = agents.claude_snapshot(entry, lambda text: text)['usage']
-            self.assertEqual(report['five_hour']['percent'], 26)
-            self.assertEqual(report['weekly']['percent'], 98)
-            self.assertIsNone(report['context']['percent'])
-            self.assertTrue(report['allowance_inherited'])
-            self.assertEqual(report['allowance_reported_at'], prior['reported_at'])
-            (folder / 'new.json').write_text(json.dumps({'rate_limits': {
-                'five_hour': {'used_percentage': 30, 'resets_at': time.time() + 600}}}))
-            report = agents.claude_snapshot(entry, lambda text: text)['usage']
-            self.assertEqual(report['five_hour']['percent'], 30)
-            self.assertFalse(report['allowance_inherited'])
+            with patch.object(paths, 'CACHE', folder), patch.object(agents, 'METRICS', folder):
+                (folder / 'old.json').write_text(json.dumps({'context_window': {'used_percentage': 80},
+                    'rate_limits': {'seven_day': {'used_percentage': 98, 'resets_at': 300}}}))
+                entry = {'thread': 'new', 'transcript': str(folder / 'empty.jsonl')}
+                report = agents.claude_snapshot(entry, lambda text: text)['usage']
+                self.assertEqual(report['weekly'], {})
+                self.assertIsNone(report['context']['percent'])
+                (folder / 'new.json').write_text(json.dumps({'context_window': {'used_percentage': 20}}))
+                plan_usage.save('claude', {'reported_at': 90, 'source': 'live', 'session_limit': True, 'windows': [
+                    {'label': 'weekly', 'name': 'Current week (Fable)', 'period': 'weekly_scoped', 'percent': 99,
+                     'resets_at': 300, 'headline': False, 'severity': 'critical'},
+                    {'label': '7d', 'name': 'Current week (all models)', 'period': 'weekly', 'percent': 25,
+                     'resets_at': 300, 'headline': True, 'severity': 'normal'},
+                    {'label': 'session', 'name': 'Current session', 'period': 'session', 'percent': 0,
+                     'resets_at': 200, 'headline': False, 'severity': 'normal'},
+                ]})
+                report = agents.claude_snapshot(entry, lambda text: text)['usage']
+                self.assertEqual(report['context']['percent'], 20)
+                self.assertEqual(report['weekly']['percent'], 25)
+                self.assertEqual(report['five_hour']['percent'], 0)
 
-    def test_expired_allowance_is_not_reused(self):
-        with tempfile.TemporaryDirectory() as folder, patch.object(agents, 'METRICS', Path(folder)):
+    def test_expired_account_allowance_displays_zero(self):
+        with tempfile.TemporaryDirectory() as folder, own_time(agents, time=lambda: 100):
             folder = Path(folder)
-            (folder / 'expired.json').write_text(json.dumps({'rate_limits': {
-                'five_hour': {'used_percentage': 99, 'resets_at': time.time() - 1}}}))
-            report = agents.claude_snapshot({'thread': 'new', 'transcript': str(folder / 'empty')}, lambda text: text)['usage']
-            self.assertEqual(report['five_hour'], {})
-            self.assertFalse(report['allowance_inherited'])
+            with patch.object(paths, 'CACHE', folder), patch.object(agents, 'METRICS', folder):
+                plan_usage.save('claude', {'reported_at': 90, 'source': 'live', 'session_limit': True, 'windows': [
+                    {'label': '5h', 'name': 'Current session', 'period': 'session', 'percent': 99,
+                     'resets_at': 100, 'headline': True, 'severity': 'critical'},
+                ]})
+                entry = {'thread': 'new', 'transcript': str(folder / 'empty.jsonl')}
+                report = agents.claude_snapshot(entry, lambda text: text)['usage']
+                self.assertEqual(report['five_hour']['percent'], 0)
+                self.assertIsNone(report['five_hour']['resets_at'])
+                self.assertEqual(plan_usage.latest('claude')['windows'][0]['percent'], 99)
 
     def test_claude_native_error_and_terminal_warning_do_not_duplicate(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -145,6 +155,44 @@ class AgentNoticeTests(unittest.TestCase):
                     server.monitor_notices()
             self.assertEqual(len(quota_notices.saved(entry)), 1)
 
+    def test_notice_monitor_excludes_test_tabs_from_attention_and_coordinator(self):
+        test_tab = {'id': '%1', 'agent': 'claude'}
+        normal_tab = {'id': '%2', 'agent': 'codex'}
+        entries = [test_tab, normal_tab]
+        fresh_entries = [dict(entry, writable=True) for entry in entries]
+        record = {'kind': 'helper', 'test': {'agent': 'claude'}, 'owner_pane': '%2', 'sent_at': 0}
+        options = {'%1': server.helper_tabs.PaneOptions(record)}
+        attention = Mock()
+        attention.digest_due.return_value = None
+        feed = Mock()
+        with (
+            patch.multiple(server, REVIEW_PARSERS=Mock(), HELPER_CLOSER=Mock(), WORK_WATCHER=Mock(), UPKEEP=Mock()),
+            patch.object(server, 'sessions', return_value=entries),
+            patch.object(server, 'fresh_sessions', return_value=fresh_entries) as fresh_sessions,
+            patch.object(server.helper_tabs, 'read_panes', return_value=options),
+            patch.object(server.subprocess, 'run'),
+            patch.object(server.review_links, 'observe') as review,
+            patch.object(server.attention, 'STORE', attention),
+            patch.object(server.coordinator, 'FEED', feed),
+            own_time(server, sleep=Mock(side_effect=StopIteration)),
+        ):
+            with self.assertRaises(StopIteration):
+                server.monitor_notices()
+            attention.observe.assert_called_once()
+            self.assertEqual(attention.observe.call_args.args[0], [normal_tab])
+            feed.observe.assert_called_once()
+            self.assertEqual(feed.observe.call_args.args[0], [normal_tab])
+            self.assertEqual(feed.observe.call_args.kwargs['fresh'](), [fresh_entries[1]])
+            self.assertIs(feed.observe.call_args.args[2].keywords['fresh'], fresh_sessions)
+            self.assertEqual(review.call_args.args[0], entries)
+
+            with patch.object(server.optimizations, 'enabled', return_value=False):
+                with self.assertRaises(StopIteration):
+                    server.monitor_notices()
+            self.assertEqual(attention.observe.call_args.args[0], entries)
+            self.assertEqual(feed.observe.call_args.args[0], entries)
+            self.assertEqual(feed.observe.call_args.kwargs['fresh'](), fresh_entries)
+
 
 
 class StartupBannerTests(unittest.TestCase):
@@ -165,6 +213,67 @@ class StartupBannerTests(unittest.TestCase):
         text = terminal_replies.banner_text('antigravity', self.AGY)
         self.assertIn('Antigravity CLI 1.4.0', text)
         self.assertIn('Verbosity now defaults to medium', text)
+        self.assertNotIn('@', text)
+
+    def test_agy_trust_prompt_is_not_a_banner(self):
+        import terminal_replies
+        fixtures = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust'
+        for width in (120, 50, 36):
+            with self.subTest(width=width):
+                screen = (fixtures / f'trust_{width}.txt').read_text()
+                self.assertEqual(terminal_replies.banner_text('antigravity', screen), '')
+
+    def test_agy_banner_after_trusting_folder(self):
+        import terminal_replies
+        fixtures = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust'
+        text = terminal_replies.banner_text('antigravity', (fixtures / 'after_yes_120.txt').read_text())
+        self.assertTrue(text.startswith('Antigravity CLI 1.5.25'))
+        self.assertIn('Gemini 4 Hydrogen (High)', text)
+        self.assertNotIn('@', text)
+
+    def test_agy_trust_folder_name_does_not_start_banner(self):
+        import terminal_replies
+        fixtures = Path(__file__).with_name('fixtures')
+        screen = (fixtures / 'antigravity_1.5.25_trust' / 'trust_50.txt').read_text()
+        for folder in ('/workspace/Antigravity CLI 1.5.25', '/workspace/\nAntigravity CLI 1.5.25'):
+            with self.subTest(folder=folder):
+                self.assertEqual(terminal_replies.banner_text(
+                    'antigravity', screen.replace('/workspace/probe', folder)), '')
+        older = (fixtures / 'antigravity_1.5.24_trust' / 'trust_50.txt').read_text()
+        self.assertEqual(terminal_replies.banner_text('antigravity', older), '')
+
+    def test_agy_banner_requires_exact_header_and_adjacent_logo(self):
+        import terminal_replies
+        for screen in (
+            self.AGY.replace('CLI 1.4.0', 'CLI 1.4.0 notes'),
+            self.AGY.replace('Antigravity CLI 1.4.0', '/workspace/Antigravity CLI 1.4.0'),
+            '  ▄▀▀▄\n\n  /workspace/\n\n  Antigravity CLI 1.5.25\n',
+        ):
+            with self.subTest(screen=screen):
+                self.assertEqual(terminal_replies.banner_text('antigravity', screen), '')
+
+    def test_agy_full_trust_card_suppresses_a_valid_banner_header(self):
+        import terminal_replies
+        fixture = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust' / 'trust_50.txt'
+        self.assertEqual(terminal_replies.banner_text('antigravity', self.AGY + '\n' + fixture.read_text()), '')
+
+    def test_agy_banner_survives_trust_text_outside_a_card(self):
+        import terminal_replies
+        fixture = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust' / 'after_yes_120.txt'
+        screen = fixture.read_text()
+        expected = 'Antigravity CLI 1.5.25\nGemini 4 Hydrogen (High)\n/workspace/probe'
+        for text in ('> Explain the prompt "Do you trust the contents of this project?"', '  ❯ No, exit'):
+            with self.subTest(text=text):
+                self.assertEqual(terminal_replies.banner_text(
+                    'antigravity', screen.replace('\n>\n', '\n' + text + '\n')), expected)
+
+    def test_agy_narrow_banner_with_logo_on_preceding_row(self):
+        import prompt_actions
+        import terminal_replies
+        fixture = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_busy' / 'busy_narrow50.ansi'
+        text = terminal_replies.banner_text('antigravity', prompt_actions.plain(fixture.read_text()))
+        self.assertTrue(text.startswith('Antigravity CLI 1.5.25'))
+        self.assertIn('Gemini 4 Hydrogen (High)', text)
         self.assertNotIn('@', text)
 
     def test_no_banner_on_other_screens(self):

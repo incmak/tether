@@ -39,6 +39,15 @@ function sourceOf(agent: string, rest: string): Source {
   return source
 }
 
+/** A reminder's `by` field (agent_backlog_cli.source): "claude · tmux $3 · pane %12 · chat 019a". "you", or an agent
+ * name alone (a cron job, a shell), names no tab. */
+export function sourceOfCreator(by: string): Source | undefined {
+  const agent = /^(claude|codex|antigravity)(?= · )/.exec(by)?.[1]
+  if (!agent) return undefined
+  const source = sourceOf(agent, by.slice(agent.length))
+  return source.chat || source.pane ? source : undefined
+}
+
 function parseSource(text: string): { text: string; source?: Source } {
   const found = SOURCE.exec(text)
   if (!found || found.index === 0) return { text }

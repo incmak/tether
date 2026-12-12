@@ -4,6 +4,7 @@ from pathlib import Path
 import os
 import tempfile
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 import media_files as media
@@ -43,6 +44,18 @@ class MediaFileTests(unittest.TestCase):
         (self.home / 'proj/big.log').write_bytes(b'x' * (media.TEXT_LIMIT + 1))
         with self.assertRaises(ValueError):
             self.open('big.log')
+
+    def test_calls_credentials_refused_from_any_config_folder(self):
+        # MOBILE_TMUX_CONFIG can point at an ordinary folder under home; the calls file stays closed there too.
+        config = self.home / 'proj/tether-config'
+        for name in ('briskbot.json', 'notes.txt'):
+            (config / 'calls' / name).parent.mkdir(parents=True, exist_ok=True)
+            (config / 'calls' / name).write_text('{}')
+        with mock.patch.object(media.paths, 'CALLS_CONFIG', config / 'calls/briskbot.json'):
+            for name in ('tether-config/calls/briskbot.json', 'tether-config/calls/notes.txt', str(config / 'calls/briskbot.json')):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    self.open(name)
+            self.assertEqual(self.open('notes.txt')[1], media.TEXT)
 
     def test_other_types_download(self):
         for name in ('Asset-Inventory-v0.2.xlsx', 'brief.docx', 'logs.zip', 'tool.bin'):

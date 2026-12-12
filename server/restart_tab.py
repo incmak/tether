@@ -1,8 +1,13 @@
-"""Restart a moved agent in its existing tmux pane."""
+"""Restart a moved agent, or return a confirmation for uncertain Codex background work."""
+import hmac
+import json
 import os
+import re
+import secrets
 import subprocess
+from threading import Lock
 import time
-from time import monotonic
+from time import monotonic, monotonic_ns
 
 import audit
 import auto_resume
@@ -12,8 +17,16 @@ import delegate
 import paths
 import procinfo
 import projects
+import sleep_state
 import terminal_input
 import tmux_merge
+
+
+_CONFIRM_SECRET = secrets.token_bytes(32)
+_CONFIRM_LIFETIME_NS = 120 * 10**9
+_CONFIRM_FORMAT = re.compile(r'([0-9a-f]{1,16})-[0-9a-f]{12}\.[0-9a-f]{32}')
+_CONFIRM_LOCK = Lock()
+_USED_CONFIRMS = {}
 
 
 class Refused(RuntimeError):
@@ -22,30 +35,81 @@ class Refused(RuntimeError):
         self.status = status
 
 
+def _confirm_token(identity, reasons, issued):
+    payload = json.dumps([*identity, sorted(reasons), issued], separators=(',', ':')).encode()
+    mac = hmac.digest(_CONFIRM_SECRET, payload, 'sha256')[:16].hex()
+    return f'{issued}.{mac}'
+
+
+def _consume_confirm(token, identity, reasons):
+    match = _CONFIRM_FORMAT.fullmatch(token)
+    if not match:
+        return False
+    stamp = int(match[1], 16)
+    issued = token.partition('.')[0]
+    if not hmac.compare_digest(token, _confirm_token(identity, reasons, issued)):
+        return False
+    with _CONFIRM_LOCK:
+        now = monotonic_ns()
+        for used, expires in list(_USED_CONFIRMS.items()):
+            if now >= expires:
+                del _USED_CONFIRMS[used]
+        expires = stamp + _CONFIRM_LIFETIME_NS
+        if not stamp <= now < expires or token in _USED_CONFIRMS:
+            return False
+        _USED_CONFIRMS[token] = expires
+        return True
+
+
 def _pane_format(run, pane, fmt):
     return run([paths.TMUX, 'display-message', '-p', '-t', pane, fmt],
                check=True, capture_output=True, text=True, timeout=5).stdout.removesuffix('\n')
 
 
-def _tmux_literal(value):
-    # tmux treats an unescaped semicolon at the end of any argument as a command separator.
-    return value[:-1] + r'\;' if value.endswith(';') else value
+_tmux_literal = sleep_state.literal
 
 
-def _started(run, pane, commands, sleep, *, timeout=10):
-    deadline = monotonic() + timeout
-    while (remaining := deadline - monotonic()) > 0:
+def wait_for(probe, sleep, *, timeout, now=None):
+    now = now or monotonic
+    deadline = now() + timeout
+    while (remaining := deadline - now()) > 0:
+        result = probe(remaining)
+        if result:
+            return result
+        pause = min(.1, deadline - now())
+        if pause > 0:
+            sleep(pause)
+    return None
+
+
+def _started(run, pane, commands, sleep, *, timeout=10, now=None, ready=lambda: True):
+    def probe(remaining):
         try:
             result = run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_current_command}'],
                          capture_output=True, text=True, timeout=min(5, remaining))
-            if result.returncode == 0 and result.stdout.strip() in commands:
-                return True
+            return result.returncode == 0 and result.stdout.strip() in commands and ready()
         except (OSError, subprocess.TimeoutExpired):
-            pass  # Unconfirmed startup leaves the pane open for the user to check.
-        pause = min(.1, deadline - monotonic())
-        if pause > 0:
-            sleep(pause)
-    return False
+            return False
+    return bool(wait_for(probe, sleep, timeout=timeout, now=now))
+
+
+def default_shell(run, pane):
+    shell = _pane_format(run, pane, '#{default-shell}')
+    if not shell:
+        raise RuntimeError('Tether could not find the default shell.')
+    return shell
+
+
+def respawn_resume(run, pane, folder, shell, thread, command, sleep, *, on_respawn=lambda: None, now=None,
+                   ready=lambda: True):
+    """Start the login shell so the user's launcher is available, then type the resume command."""
+    run([paths.TMUX, 'respawn-pane', '-k', '-t', pane, '-c', sleep_state.directory(folder),
+         _tmux_literal(shell), '-l'], check=True, capture_output=True, timeout=5)
+    on_respawn()
+    if not _started(run, pane, (os.path.basename(shell),), sleep, timeout=5, now=now, ready=ready):
+        return False
+    sleep_state.send_resume(run, pane, thread, command)
+    return True
 
 
 def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.sleep):
@@ -59,10 +123,25 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
     if (not isinstance(project, str) or (project and not projects.ID.fullmatch(project))
             or not isinstance(session, str) or not 0 < len(session) <= 200):
         raise ValueError('Choose a valid tab.')
+    confirmed = body.get('confirmed', '')
+    if not isinstance(confirmed, str) or len(confirmed) > 64:
+        raise ValueError('Choose a valid restart confirmation.')
     forget_sessions()
-    entry = next((item for item in sessions() if item['id'] == pane), None)
+    entries = list(sessions())
+    entry = next((item for item in entries if item['id'] == pane), None)
+    # A bound Friday helper cannot restart, so there is no replacement owner to check.
+    if (entry is not None and (entry.get('friday_think') or entry.get('friday_ask'))
+            and entry['agent'] in ('claude', 'codex')
+            and entry.get('thread') == thread and not entry.get('pending_conversation')):
+        sleep_state.check_thread(entry, thread)
+        if entry.get('friday_ask'):
+            raise Refused(409, 'The Friday Ask helper cannot restart.')
+        raise Refused(409, 'Ask Friday to open a thinking chat again.')
+    # Restart replaces this live owner. A separate live owner or sleep marker still vetoes it.
+    sleep_state.check_thread_owner(thread, entries, replacing=entry, run=run)
     if entry is None:
         raise Refused(404, 'That tab has closed.')
+    sleep_state.check_thread(entry, thread)
     agent = entry['agent']
     if agent not in ('claude', 'codex'):
         raise Refused(409, 'Only Claude and Codex tabs can restart.')
@@ -88,22 +167,56 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
         raise Refused(409, 'Stop its background tasks first: a restart ends them.')
     if status.get('crons'):
         raise Refused(409, 'This tab has scheduled jobs. A restart ends them.')
-    if agent == 'codex':
-        try:
-            terminals = codex_tasks.background_terminals(entry)
-        except codex_tasks.Unchecked as exc:
-            version = terminal_input._agent_version(entry) or 'unknown'
-            raise Refused(409, f'Tether could not check this tab for Codex {version} background terminals, '
-                               'so it did not restart it.') from exc
-        if terminals:
-            raise Refused(409, 'Stop its background terminals first: a restart ends them. '
-                               'Type /stop in the tab, or /ps to see them.')
     try:
         terminal_input.empty_prompt(entry, run, read_only=True)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         raise Refused(409, str(exc)) from exc
     if not os.path.isfile(entry.get('transcript') or ''):
         raise Refused(409, "Tether cannot find this chat's history file.")
+
+    override = False
+    if agent == 'codex':
+        try:
+            work = codex_tasks.background_work(entry)
+        except codex_tasks.Unchecked as exc:
+            version = terminal_input._agent_version(entry) or 'unknown'
+            raise Refused(409, f'Tether could not check this tab for Codex {version} background work: {exc}') from exc
+        if work.get('turn'):
+            raise Refused(409, 'Codex is running a turn. Wait until it finishes, then try again.')
+        if work['terminals']:
+            raise Refused(409, 'Stop its background terminals first: a restart ends them. '
+                               'Type /stop in the tab, or /ps to see them.')
+        if subagents := work['subagents']:
+            name = subagents[0]['name']
+            if len(subagents) > 1:
+                member = f', including {name}' if name else ''
+                raise Refused(409, f'{len(subagents)} Codex subagents are still working{member}. '
+                                   'A restart ends them. Wait until they finish.')
+            label = f' ({name})' if name else ''
+            raise Refused(409, f'A Codex subagent{label} is still working: a restart ends it. Wait until it finishes.')
+        if cells := work['cells']:
+            cell = cells[0]['cell']
+            cell_thread = cells[0]['thread']
+            if cell_thread != thread:
+                name = cells[0]['name'] or cell_thread
+                target = f'{name} (thread {cell_thread})' if name != cell_thread else name
+                raise Refused(409, f'Codex subagent {name} has not collected Code Mode cell {cell}. '
+                                   f'Ask Codex to have {target} wait for cell {cell} in a new turn, then restart.')
+            raise Refused(409, f'Codex has not collected Code Mode cell {cell}. '
+                               f'Ask Codex to wait for cell {cell}, then restart.')
+        if work['hooks']:
+            raise Refused(409, 'A Codex hook is still running: a restart ends it. Try again when it finishes.')
+        if reasons := work['blocked']:
+            version = terminal_input._agent_version(entry) or 'unknown'
+            raise Refused(409, f'Tether could not read all Codex history for this tab: {reasons[0]} (Codex {version})')
+        if reasons := work['uncertain']:
+            identity = (pane, thread, project, session)
+            override = _consume_confirm(confirmed, identity, reasons)
+            if not override:
+                # Use a nonce so another offer at the same clock tick has a new token.
+                issued = f'{monotonic_ns():x}-{secrets.token_hex(6)}'
+                return {'status': 'confirm', 'reasons': reasons, 'token': _confirm_token(identity, reasons, issued),
+                        'changed': 'confirmed' in body}
 
     try:
         folder = procinfo.cwd(entry['owner_pid'])
@@ -117,22 +230,17 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
     if agent == 'codex':
         saved = auto_resume.saved_tab(pane) or {}
         profile = saved['profile'] if 'profile' in saved else codex_provider.launch_profile()
+        import spend_guard
+        spend_guard.check_profile(agent, profile)  # a restart starts a paid Codex process again
     command = terminal_input.resume_command(thread, agent=agent, profile=profile)
-    shell = _pane_format(run, pane, '#{default-shell}')
-    if not shell:
-        raise RuntimeError('Tether could not find the default shell.')
-
-    audit.record('tab.restart', f'Restarted tab {delegate.source_title(entry, fallback=pane)}', pane=pane)
-    # tmux expands formats in -c. A process working directory is literal.
-    run([paths.TMUX, 'respawn-pane', '-k', '-t', pane, '-c', _tmux_literal(folder.replace('#', '##')),
-         _tmux_literal(shell), '-l'],
-        check=True, capture_output=True, timeout=5)
+    shell = default_shell(run, pane)
+    title = delegate.source_title(entry, fallback=pane)
+    suffix = ' without a full background-work check' if override else ''
+    audit.record('tab.restart', f'Restarted tab {title}{suffix}', pane=pane)
     reply = {'pane': pane, 'thread': thread, 'agent': agent, 'started': False}
-    if not _started(run, pane, (os.path.basename(shell),), sleep, timeout=5):
+    if not respawn_resume(run, pane, folder, shell, thread, command, sleep):
         reply['warning'] = 'The tab restarted, but its shell did not start. Open the tab to check.'
         return reply
-    run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
-    run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'], check=True, capture_output=True, timeout=5)
     reply['started'] = _started(run, pane, ('claude',) if agent == 'claude' else ('node', 'codex'), sleep)
     if not reply['started']:
         name = 'Claude' if agent == 'claude' else 'Codex'

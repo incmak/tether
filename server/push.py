@@ -1,18 +1,22 @@
 """Web Push notifications for agent state changes (finished, needs approval, needs input)."""
 import base64
 from contextlib import contextmanager
-import fcntl
+import errno
+import file_lock
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
+import attention
 import injected_prompts
+import needs
 import paths
 from notification_priority import classify
 
@@ -38,12 +42,12 @@ LOCK = threading.Lock()
 
 
 def notification_title(entry):
-    """Session name plus the pane's own name, not the "session:0.1" label."""
+    """The pane's own name followed by the session name."""
     # tmux_session is the session id ("$0"); the name is the label without its ":W.P" pane position.
     session = re.sub(r':\d+\.\d+$', '', entry.get('label') or '')
     pane = entry.get('pane_name') or entry.get('agent_name') or ''
     if session and pane and pane != session:
-        return f'{session} · {pane}'
+        return f'{pane} · {session}'
     return pane or session or entry.get('label') or 'Agent'
 
 
@@ -55,24 +59,79 @@ def b64url(data):
     return base64.urlsafe_b64encode(data).rstrip(b'=').decode()
 
 
-def vapid_keys(path=KEYS):
-    """The server's VAPID identity, created on first use and kept private to the owner."""
-    with LOCK:
-        try:
-            stored = json.loads(path.read_text())
-            return stored['private_pem'], stored['public']
-        except (OSError, ValueError, KeyError):
-            pass
-        vapid = Vapid02()
-        vapid.generate_keys()
-        pem = vapid.private_pem().decode()
-        public = b64url(vapid.public_key.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix('.tmp')
-        temporary.write_text(json.dumps({'private_pem': pem, 'public': public}))
-        temporary.chmod(0o600)
-        temporary.replace(path)
+class KeyFileError(RuntimeError):
+    """An existing VAPID key file cannot be read or is invalid."""
+
+
+def _read_vapid_keys(path):
+    try:
+        stored = json.loads(path.read_text())
+        if not isinstance(stored, dict):
+            raise ValueError('The push key file must contain a JSON object.')
+        pem, public = stored.get('private_pem'), stored.get('public')
+        if not all(isinstance(key, str) and key for key in (pem, public)):
+            raise ValueError('The push key file must contain non-empty private_pem and public strings.')
         return pem, public
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError, RecursionError) as exc:
+        raise KeyFileError(f'{path}: Tether does not replace an existing push key file.') from exc
+
+
+def _new_vapid_identity():
+    vapid = Vapid02()
+    vapid.generate_keys()
+    pem = vapid.private_pem().decode()
+    return pem, b64url(vapid.public_key.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint))
+
+
+def _create_vapid_keys(path):
+    pem, public = _new_vapid_identity()
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix='.' + path.name + '.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            json.dump({'private_pem': pem, 'public': public}, out)
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            return _read_vapid_keys(path)
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK):
+                raise
+            try:
+                return _read_vapid_keys(path)
+            except FileNotFoundError:
+                os.replace(temporary, path)
+        try:
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError:
+            pass
+        return pem, public
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def vapid_keys(path=KEYS):
+    """Read the server's VAPID identity or create it on first use."""
+    try:
+        return _read_vapid_keys(path)
+    except FileNotFoundError:
+        pass
+    with LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Older processes use replace without this lock until they restart. Only this version shares the lock.
+        with file_lock.exclusive(path.with_name(path.name + '.lock'), legacy=False):
+            try:
+                return _read_vapid_keys(path)
+            except FileNotFoundError:
+                pass
+            return _create_vapid_keys(path)
 
 
 def valid_subscription(value):
@@ -116,12 +175,8 @@ def save(data, store=STORE):
 def _subscription_lock(store):
     """Serialize subscription writes in the server and Friday across each JSON replacement."""
     store.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(store.with_name(store.name + '.lock'), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    with file_lock.exclusive(store.with_name(store.name + '.lock')):
         yield
-    finally:
-        os.close(fd)
 
 
 def subscribe(subscription, store=STORE):
@@ -299,13 +354,17 @@ RISKY = re.compile(r'\brm\b|\brmdir\b|\bdelete\b|\bdrop\b|\btruncate\b|--force\b
 
 
 def quick_approval(approval):
-    """The approval id when a notification may offer Approve and Deny: a live plain prompt with a one-time Yes and a No.
-    Plan menus and folder-trust prompts need the full view, so they get no buttons."""
+    """The approval id when a notification may offer Approve and Deny: a live plain prompt where the screen parser found
+    the one-time Yes and the No rows that respond_approval answers with (its `answers`). Plan menus and folder-trust
+    prompts need the full view, so they get no buttons."""
     if not isinstance(approval, dict) or not approval.get('actionable') or not approval.get('id'):
         return None
-    texts = [str(option.get('text', '')) for option in approval.get('options') or [] if isinstance(option, dict)]
-    once = any(re.match(r'Yes\b', text, re.I) and not re.search(r'always|don.t ask|remember|auto|manually|trust', text, re.I) for text in texts)
-    deny = any(re.match(r'No\b', text, re.I) for text in texts)
+    options = [option for option in approval.get('options') or [] if isinstance(option, dict)]
+    texts = [str(option.get('text', '')) for option in options]
+    answers = approval.get('answers') if isinstance(approval.get('answers'), dict) else {}
+    label = {option.get('id'): str(option.get('text', '')) for option in options}
+    once = answers.get('approve') in label
+    deny = re.match(r'No\b', label.get(answers.get('reject'), ''), re.I) is not None  # Deny never picks Cancel or Exit.
     special = any(re.search(r'keep planning|trust|auto mode|manually approve', text, re.I) for text in texts)
     summary = ' '.join(re.sub(r'[\u2500-\u257f]', ' ', str(approval.get('text') or '')).split())
     # Risky or long requests are approved in the app, where the whole request is on screen.
@@ -350,14 +409,14 @@ class Notifier:
 
     MESSAGES = {'done': 'Finished', 'approval': 'Needs approval', 'input': 'Needs your input'}
 
-    def __init__(self, send, watching=lambda session: False, settle=4, minimum_work=5, clock=time.monotonic, muted=lambda: (), reply=lambda entry: '', context=None, levels=lambda: {}, delivery=lambda: DEFAULT_DELIVERY, finished_low=lambda entry: False, quiet=lambda entry: False):
+    def __init__(self, send, watching=lambda session: False, settle=4, minimum_work=5, clock=time.monotonic, muted=lambda: (), reply=lambda entry: '', context=None, levels=lambda: {}, delivery=lambda: DEFAULT_DELIVERY, finished_low=lambda entry: False):
         self.send, self.watching, self.settle, self.minimum_work, self.clock, self.muted = send, watching, settle, minimum_work, clock, muted
         self.reply, self.context, self.levels, self.delivery = reply, context, levels, delivery
         self.finished_low = finished_low
-        self.quiet = quiet
         self.seen = {}
+        self.holds = needs.AutoBlockHold()
 
-    def observe(self, entry, status):
+    def observe(self, entry, status, *, opened_by_tab=False):
         if not isinstance(status, dict):
             return
         state, now = status.get('state'), self.clock()
@@ -365,18 +424,23 @@ class Notifier:
         if state != record['state']:
             record['state'], record['since'] = state, now
         if state == 'Working':
+            self.holds.forget(entry['id'])
             record['worked'] = record['worked'] if record['worked'] is not None else now
             record['sent'] = None
             return
         kind, token = None, None
+        pending = {}
         if state == 'Approval':
-            kind, token = 'approval', (status.get('approval') or {}).get('id')
+            pending = status.get('approval') if isinstance(status.get('approval'), dict) else {}
+            kind, token = 'approval', pending.get('text_id') or pending.get('id')
         elif state == 'Input needed':
             kind, token = 'input', (status.get('attention') or {}).get('id')
         elif state == 'Idle' and record['worked'] is not None and record['since'] - record['worked'] >= self.minimum_work:
             kind = 'done'
         if state == 'Idle' and kind is None and record['worked'] is not None and now - record['since'] >= self.settle:
             record['worked'] = None  # a turn too short to be worth a notification
+        if self.holds.holding(entry['id'], token if kind in ('approval', 'input') else None, status, now):
+            return
         if kind is None or now - record['since'] < self.settle or record['sent'] == (kind, token):
             return
         record['sent'] = (kind, token)
@@ -385,8 +449,8 @@ class Notifier:
         if self.watching(entry['id']) or entry['id'] in self.muted():
             return
         reply, records, unknown = '', [], False
-        attention = status.get('attention') if isinstance(status.get('attention'), dict) else {}
-        if kind == 'done' or (kind == 'input' and not (attention.get('question') or attention.get('text'))):
+        ask = status.get('attention') if isinstance(status.get('attention'), dict) else {}
+        if kind == 'done' or (kind == 'input' and not (ask.get('question') or ask.get('text'))):
             try:
                 if self.context:
                     reply, records = self.context(entry)
@@ -397,26 +461,33 @@ class Notifier:
             except Exception:  # A broken transcript must not prevent delivery.
                 pass
         priority, preview = classify(kind, entry.get('agent'), records, reply, entry=entry, source_unknown=unknown)
-        if kind == 'done' and priority == 'important' and self.finished_low(entry):
+        if kind == 'done' and priority == 'important' and (self.finished_low(entry) or opened_by_tab):
             priority = 'low'
-        if priority != 'urgent' and self.quiet(entry):
-            return
         mode = self.delivery().get(priority, DEFAULT_DELIVERY[priority])
         if mode == 'off' or not allows(self.levels().get(entry['id'], 'all'), priority):
             return
         payload = {'title': notification_title(entry), 'body': self.MESSAGES[kind], 'tag': 'session-' + entry['id'],
                    'session': entry['id'], 'priority': priority, 'silent': mode == 'silent', 'url': '/mobile/#session=' + quote(entry['id'], safe='')}
-        pending = status.get('approval') if kind == 'approval' and isinstance(status.get('approval'), dict) else {}
-        summary = approval_summary(pending.get('text'))
-        if kind in ('done', 'input'):
-            attention = status.get('attention') if isinstance(status.get('attention'), dict) else {}
-            summary = reply_summary(attention.get('question') or attention.get('text')) if kind == 'input' else ''
-            if not summary:
-                summary = reply_summary(preview)
-        if summary:
-            payload['body'] = self.MESSAGES[kind] + ': ' + summary  # say what it wants, not only that it waits
+        if kind == 'done':
+            if priority == 'urgent':
+                if urgent := attention.urgent_text(reply):
+                    payload['body'] = 'Urgent: ' + urgent
+                else:
+                    _, question = attention.reply_ask(reply)
+                    payload['body'] = 'Needs you: ' + question if question else 'Needs you'
+            elif summary := reply_summary(preview):
+                payload['body'] = summary
+        else:
+            summary = (approval_summary(pending.get('text')) if kind == 'approval'
+                       else reply_summary(ask.get('question') or ask.get('text')) or reply_summary(preview))
+            if summary:
+                payload['body'] += ': ' + summary
         quick = quick_approval(pending)
         if quick:
-            # The service worker answers with this exact id; the server refuses it once the prompt on screen changes.
+            # The service worker answers with this request instance's id.
             payload.update(approval=quick, thread=entry.get('thread'))
+            if entry.get('agent') == 'antigravity':
+                payload['deny'] = False  # Approve and Open only: a quick Deny is not bound to the verified chooser (B967).
+            if 'holdEpoch' in status:
+                payload['holdEpoch'] = status['holdEpoch']
         self.send(payload, priority == 'urgent')

@@ -15,8 +15,8 @@ import type { SavedAnswer } from './AutonomySetup'
 // active level's rules and the reviewer rules. The person sets both; agents never change them.
 export interface AutonomyLevelInfo { level: number; name: string; summary: string }
 export type Tier = 'critical' | 'normal' | 'light'
-export interface Reviewer { agent: 'auto' | 'claude' | 'codex' | 'none'; model: string; effort: string }
-export interface HelperChoice { agent: 'claude' | 'codex' | 'none'; model: string; effort: string }
+export interface Reviewer { agent: 'auto' | 'claude' | 'codex' | 'antigravity' | 'none'; model: string; effort: string }
+export interface HelperChoice { agent: 'claude' | 'codex' | 'antigravity' | 'none'; model: string; effort: string }
 export interface Advisor { main: HelperChoice; second: HelperChoice }
 export interface CatalogModel {
   slug: string; name: string; efforts: string[]

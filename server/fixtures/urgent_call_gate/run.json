@@ -1,0 +1,22 @@
+[
+  {"seq": 1, "at": 1795248885094, "changeType": "updated", "kind": "call", "state": "establishing"},
+  {"seq": 2, "at": 1795248902257, "changeType": "updated", "kind": "call", "state": "established"},
+  {"seq": 3, "at": 1795248902640, "changeType": "updated", "kind": "call", "state": "established"},
+  {"seq": 4, "at": 1795248910571, "changeType": "deleted", "kind": "operation", "resultInfo": {"@odata.type": "#microsoft.graph.resultInfo", "code": 200, "subcode": 0, "message": "Action completed successfully."}, "opType": "#microsoft.graph.playPromptOperation", "opStatus": "completed", "clientContext": "a02f9bcc-a0ad-4478-80d0-23a4576584ef"},
+  {"seq": 5, "at": 1795248920324, "changeType": "updated", "kind": "call", "state": "established", "toneInfo": {"@odata.type": "#microsoft.graph.toneInfo", "sequenceId": 1, "tone": "tone1"}},
+  {"seq": 6, "at": 1795248920880, "changeType": "updated", "kind": "call", "state": "established", "toneInfo": {"@odata.type": "#microsoft.graph.toneInfo", "sequenceId": 2, "tone": "tone2"}},
+  {"seq": 7, "at": 1795248921338, "changeType": "updated", "kind": "call", "state": "established", "toneInfo": {"@odata.type": "#microsoft.graph.toneInfo", "sequenceId": 3, "tone": "tone3"}},
+  {"seq": 8, "at": 1795248921856, "changeType": "updated", "kind": "call", "state": "established", "toneInfo": {"@odata.type": "#microsoft.graph.toneInfo", "sequenceId": 4, "tone": "tone4"}},
+  {"seq": 9, "at": 1795248922270, "changeType": "updated", "kind": "call", "state": "established", "toneInfo": {"@odata.type": "#microsoft.graph.toneInfo", "sequenceId": 5, "tone": "tone5"}},
+  {"seq": 10, "at": 1795248922693, "changeType": "updated", "kind": "call", "state": "established", "toneInfo": {"@odata.type": "#microsoft.graph.toneInfo", "sequenceId": 6, "tone": "tone6"}},
+  {"seq": 11, "at": 1795248923130, "changeType": "updated", "kind": "call", "state": "established", "toneInfo": {"@odata.type": "#microsoft.graph.toneInfo", "sequenceId": 7, "tone": "tone7"}},
+  {"seq": 12, "at": 1795248923532, "changeType": "updated", "kind": "call", "state": "established", "toneInfo": {"@odata.type": "#microsoft.graph.toneInfo", "sequenceId": 8, "tone": "tone8"}},
+  {"seq": 13, "at": 1795248923890, "changeType": "updated", "kind": "call", "state": "established", "toneInfo": {"@odata.type": "#microsoft.graph.toneInfo", "sequenceId": 9, "tone": "tone9"}},
+  {"seq": 14, "at": 1795248924286, "changeType": "updated", "kind": "call", "state": "established", "toneInfo": {"@odata.type": "#microsoft.graph.toneInfo", "sequenceId": 10, "tone": "tone0"}},
+  {"seq": 15, "at": 1795248924680, "changeType": "updated", "kind": "call", "state": "established", "toneInfo": {"@odata.type": "#microsoft.graph.toneInfo", "sequenceId": 11, "tone": "pound"}},
+  {"seq": 16, "at": 1795248932200, "changeType": "deleted", "kind": "operation", "resultInfo": {"@odata.type": "#microsoft.graph.resultInfo", "code": 200, "subcode": 0, "message": "Action completed successfully."}, "opType": "#microsoft.graph.playPromptOperation", "opStatus": "completed", "clientContext": "692c1805-47d7-4942-b6dd-326e82826ca9"},
+  {"seq": 17, "at": 1795248945065, "changeType": "updated", "kind": "call", "state": "established", "toneInfo": {"@odata.type": "#microsoft.graph.toneInfo", "sequenceId": 12, "tone": "pound"}},
+  {"seq": 18, "at": 1795248945105, "changeType": "deleted", "kind": "operation", "resultInfo": {"@odata.type": "#microsoft.graph.resultInfo", "code": 200, "subcode": 8514, "message": "Action completed as stop tone was detected."}, "opType": "#microsoft.graph.recordOperation", "opStatus": "completed", "clientContext": "e6226931-fa1f-4b73-bdb9-55e9200bdd00"},
+  {"seq": 19, "at": 1795248953604, "changeType": "updated", "kind": "call", "state": "established", "toneInfo": {"@odata.type": "#microsoft.graph.toneInfo", "sequenceId": 13, "tone": "pound"}},
+  {"seq": 20, "at": 1795248964379, "changeType": "deleted", "kind": "operation", "resultInfo": {"@odata.type": "#microsoft.graph.resultInfo", "code": 200, "subcode": 0, "message": "Action completed successfully."}, "opType": "#microsoft.graph.playPromptOperation", "opStatus": "completed", "clientContext": "07c2560c-54a4-42b7-8ce5-df125b2e7cff"}
+]

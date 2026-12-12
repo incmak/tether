@@ -5,7 +5,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('app-identity')
@@ -28,7 +28,6 @@ const fixture = {
   'work/board': { projects: [], items: [] },
 }
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
-let prefs = {}, version = 1
 const COLORS = [['clay', 'Clay', '#C96442'], ['blue', 'Blue', '#2F6BD8'], ['green', 'Green', '#2E7D4F']].map(([id, label, hex]) => ({ id, label, hex }))
 const BLANK = { name: 'Tether', color: 'clay', icon: 'color', art: null, draft: null, job: null }
 let identity = { ...BLANK }
@@ -63,6 +62,7 @@ async function main() {
     page.on('console', message => { if (message.type() === 'error') pageErrors.push(message.text()) })
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
+    let prefs = prefsStore()
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
@@ -76,10 +76,7 @@ async function main() {
           }
           const body = request.postDataJSON(); posts.push({ endpoint, body })
           if (endpoint === 'app-identity/generate') return route.fulfill({ status: 202, json: { job: 'j1' } })
-          if (endpoint === 'prefs') {
-            prefs = { ...prefs, ...body.changes }; version++
-            return route.fulfill({ json: { prefs, version } })
-          }
+          if (endpoint === 'prefs') return route.fulfill({ json: prefs.post(body) })
           if (endpoint === 'app-identity') {
             if (body.useDraft) identity = { ...identity, icon: 'custom', art: identity.draft, draft: null }
             else if (body.discardDraft) identity = { ...identity, draft: null }
@@ -88,7 +85,7 @@ async function main() {
           }
           return route.fulfill({ json: { ok: true } })
         }
-        if (endpoint === 'prefs') return route.fulfill({ json: { prefs, version } })
+        if (endpoint === 'prefs') return route.fulfill({ json: prefs.get() })
         if (endpoint === 'app-identity') {
           if (settingsLoad) await settingsLoad.promise
           return route.fulfill({ json: { ...identity, colors: COLORS } })
@@ -121,7 +118,7 @@ async function main() {
     const overflow = () => page.evaluate(() => document.documentElement.scrollWidth > innerWidth)
     for (const [width, height] of sizes) {
       const at = `${width}px`
-      prefs = { selected: '%1' }; version++
+      prefs = prefsStore({ prefs: { selected: '%1' }, version: prefs.get().version + 1 })
       identity = { ...BLANK }
       posts.length = 0
       await page.setViewportSize({ width, height })

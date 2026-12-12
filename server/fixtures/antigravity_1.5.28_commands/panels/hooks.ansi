@@ -1,0 +1,40 @@
+     [38;5;149m[48;5;113m▀[38;5;143m[48;5;107m▀[38;5;173m[48;5;173m▀[38;5;209m[48;5;209m▀[38;5;203m[48;5;167m▀▀[39m[49m       [90muser@example.com (Google AI Ultra)[39m
+    [38;5;107m[48;5;113m▀[38;5;71m[48;5;72m▀[38;5;72m[48;5;68m▀[38;5;67m[49m▀[38;5;103m▀[38;5;98m[48;5;68m▀[38;5;97m[48;5;62m▀[38;5;132m[48;5;97m▀[39m[49m      [90mGemini 4 Neon (Medium)[39m
+   [38;5;78m▄[48;5;74m▀[38;5;73m▀[39m[49m    [38;5;68m[48;5;69m▀▀[49m▄[39m     [90m/workspace/project[39m
+  [38;5;75m▄[38;5;79m[48;5;75m▀[38;5;75m[49m▀[39m      [38;5;69m▀[48;5;69m▀[49m▄[39m
+
+[1m[34m> /credits[0m
+[1m[34m  ⎿  [0m[37mExited /credits command[39m
+
+[1m[34m> /agents[0m
+[1m[34m  ⎿  [0m[37mExited /agents command[39m
+
+[1m[34m> /artifact[0m
+[1m[34m  ⎿  [0m[37mExited /artifact command[39m
+
+[1m[34m> /diff[0m
+[1m[34m  ⎿  [0m[37mExited /diff command[39m
+
+[1m[34m> /tasks[0m
+[1m[34m  ⎿  [0m[37mExited /tasks command[39m
+
+[1m[34m> /skills[0m
+[1m[34m  ⎿  [0m[37mExited /skills command[39m
+
+[1m[34m> /open[0m
+[1m[34m  ⎿  [0m[37mUsage: /open <file_path>[39m
+
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[94m>[39m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m [1mHooks[0m
+ [2m  5 hook types[0m
+
+ [94m> PreToolUse    [39m  [2mBefore tool execution[0m
+   PostToolUse     [2mAfter tool execution[0m
+   PreInvocation   [2mBefore each LLM invocation[0m
+   PostInvocation  [2mAfter each LLM invocation[0m
+   Stop            [2mWhen agent tries to exit[0m
+
+   [1m[94m↑/↓[0m[90m Navigate · [1m[94menter[0m[90m Select
+[39m                                                                                           [33mauto[2m[39m · Gemini 4 Neon · medium

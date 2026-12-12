@@ -4,7 +4,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('advisor-consent')
@@ -20,9 +20,29 @@ const fixture = {
   sessions: { sessions: [owner], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: footer('Fable 5.2', []), 'claude-advisor': advisorState([]),
+  'agent-catalog': {
+    at: 1797000000,
+    agents: [
+      { id: 'claude', name: 'Claude Code', installed: true, signins: [{ id: 'plan', name: 'Claude plan', paid: false, current: true, status: 'ready', hint: null, account: { plan: 'Max' }, used_up_until: null, loading: false, default_model: 'claude-opus-4-6', models: [] }] },
+    ],
+  },
+  roles: {
+    roles: {
+      'new-tabs': { agent: 'last', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+      lane: { agent: 'codex', signin: 'plan', model: 'auto', effort: 'auto', paid: false, fast: false, level: 0 },
+      test: { agent: 'same', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+      background: { agent: 'auto', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+      advisor: { agent: 'claude', signin: 'plan', model: 'latest', effort: 'high', paid: false },
+      second: { agent: 'codex', signin: 'plan', model: 'latest', effort: 'high', paid: false },
+      critical: { agent: 'auto', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+      normal: { agent: 'auto', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+      light: { agent: 'auto', signin: 'auto', model: 'auto', effort: 'auto', paid: false },
+    },
+    routes: {}, paid_signins: [], limit_enforced: true, carried_over: [], spend: {},
+  },
   'model-options': { agent: 'claude', models: [{ id: 'fable', label: 'Fable 5.2', current: true, effort: true }], efforts: ['high'], current_effort: 'high' },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, stream: {}, 'codex-runs': { pane: '%1', running: 0, runs: [] },
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
@@ -55,11 +75,13 @@ async function main() {
     page.setDefaultTimeout(10000)
     page.on('pageerror', error => pageErrors.push(error.stack))
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const url = new URL(route.request().url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
+        if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
         // An endpoint outside this test answers like a server error: an empty object would break other settings.
@@ -109,12 +131,14 @@ async function main() {
         await page.screenshot({ path: path.join(SHOTS, `model-sheet-${width}-${main.split(' ')[0].toLowerCase()}-${warned ? 'problem' : 'clean'}.png`) })
         await page.keyboard.press('Escape')
         await sheet.waitFor({ state: 'detached' })
-        // Settings > Claude Code advisor.
+        // Settings > Agents & roles > Claude Code > Claude's built-in advisor.
         if (width < 800) await page.getByRole('button', { name: /menu|sessions|open the list/i }).first().click().catch(() => {})
         await page.getByRole('button', { name: 'Settings' }).first().click()
         const search = page.getByPlaceholder(/Search settings/)
-        if (await search.count()) await search.fill('Claude Code advisor')
-        const group = page.locator('section.settings-group[aria-labelledby="settings-claude-advisor"]')
+        await search.waitFor()
+        await search.fill('Claude Code advisor')
+        await page.locator('#agent-row-claude').click()
+        const group = page.locator('dialog.agent-sheet[open] section.settings-group[aria-labelledby="settings-claude-advisor"]')
         await group.getByRole('radio', { name: 'Fable' }).waitFor()
         await group.scrollIntoViewIfNeeded()
         const text = await group.innerText()

@@ -18,6 +18,7 @@
 
 /* Floating panels. */
 .app-shell[data-gap] { gap: var(--l-gap); padding: var(--l-gap); background: var(--bg); }
+.app-shell.with-rail[data-gap] { padding-top: calc(var(--desktop-row-height) + var(--l-gap)); }
 .app-shell[data-gap] > :is(.app-rail, .sidebar, .workspace, .inbox, .l-panel) { border: 1px solid var(--line); border-radius: var(--l-radius); overflow: clip; }
 .app-shell[data-gap] > .workspace { background: var(--surface); }
 
@@ -51,8 +52,8 @@
 /* Layouts with an activity panel mark the open screen with a bar. */
 .app-shell[data-activity] .app-rail-button[aria-current="page"] { background: none; box-shadow: inset 2px 0 0 var(--accent); border-radius: 0; }
 
-/* VS Code: square tabs with an accent line on the open tab, and a short bottom panel. */
-.app-shell[data-layout="vscode"][data-grid] .pane-tabs button.active { box-shadow: inset 0 2px 0 var(--accent); }
+/* VS Code: an accent line on the open chat-local tab and a short bottom panel. */
+.app-shell[data-layout="vscode"][data-grid] :where(.chat-panel) .pane-tabs button.active { box-shadow: inset 0 2px 0 var(--accent); }
 .app-shell[data-layout="vscode"][data-grid] > .l-waiting[data-edge] { max-height: 170px; }
 
 /* Zed: no lines under the header or the tabs, centred tabs. */
@@ -74,7 +75,7 @@
 .app-shell[data-layout="islands"][data-grid] > .workspace { --card: rgb(22 17 52 / .50); }
 .app-shell[data-layout="islands"][data-grid] > .l-waiting { --card: rgb(60 40 10 / .30); box-shadow: inset 0 1px 0 rgb(255 255 255 / .18), 0 0 0 1px rgb(251 191 36 / .25), 0 0 26px rgb(251 191 36 / .22), 0 14px 34px rgb(0 0 0 / .4); }
 .app-shell[data-layout="islands"][data-grid] :is(.chat-header, .pane-tabs, .recent-tabs-row) { border-bottom-color: transparent; }
-.app-shell[data-layout="islands"][data-grid] .pane-tabs button.active { box-shadow: 0 0 14px rgb(167 139 250 / .45), inset 0 1px 0 rgb(255 255 255 / .25); }
+.app-shell[data-layout="islands"][data-grid] :where(.chat-panel) .pane-tabs button.active { box-shadow: 0 0 14px rgb(167 139 250 / .45), inset 0 1px 0 rgb(255 255 255 / .25); }
 .app-shell[data-layout="islands"][data-grid] .composer { background: rgb(255 255 255 / .06); border-color: rgb(255 255 255 / .14); box-shadow: inset 0 1px 0 rgb(255 255 255 / .14); }
 .app-shell[data-layout="islands"][data-grid] .slots.multi .slot { background: transparent; }
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) { .app-shell[data-layout="islands"][data-grid] > :is(.app-rail, .sidebar, .workspace, .inbox, .l-panel) { --card: #1a1440; } }
@@ -232,10 +233,10 @@ button.look-confirm.primary, button.look-confirm.secondary { background: color-m
 .app-shell[data-v-sessions="compact"] :where(.sidebar-inner:not(.sidebar-compact)) .session-main { min-height: 28px; gap: 8px; }
 .app-shell[data-v-sessions="compact"] :where(.sidebar-inner:not(.sidebar-compact)) .session-title { font-size: 13px; }
 .app-shell[data-v-chat="bubbles"] .assistant-message:not(.bang-run) { width: fit-content; max-width: min(92%, 760px); padding: 12px 16px; border-radius: 18px 18px 18px 5px; background: color-mix(in srgb, var(--text) 5%, var(--surface)); border: 1px solid var(--line); }
-/* Two attribute checks beat the Glass tab rule (glass.css), which loads later. */
-.app-shell[data-v-tabs="underline"][data-v-tabs] .pane-tabs :is(.pane-tab-pill, button.active) { border-color: transparent; border-radius: 0; background: transparent; box-shadow: inset 0 -2px var(--accent); }
-.app-shell[data-v-tabs="square"] :is(.pane-tab-pill, .pane-tabs button) { border-radius: 0; }
-.app-shell[data-v-tabs="square"][data-v-tabs] .pane-tabs :is(.pane-tab-pill, button.active) { box-shadow: inset 0 2px var(--accent), 0 0 0 1px var(--line); }
+/* The workspace draws its own active shape. Two attribute checks beat the later Glass rule for chat-local tabs. */
+.app-shell[data-v-tabs="underline"][data-v-tabs] :where(.chat-panel) .pane-tabs :is(.pane-tab-pill, button.active) { border-color: transparent; border-radius: 0; background: transparent; box-shadow: inset 0 -2px var(--accent); }
+.app-shell[data-v-tabs="square"] :where(.chat-panel) :is(.pane-tab-pill, .pane-tabs button) { border-radius: 0; }
+.app-shell[data-v-tabs="square"][data-v-tabs] :where(.chat-panel) .pane-tabs :is(.pane-tab-pill, button.active) { box-shadow: inset 0 2px var(--accent), 0 0 0 1px var(--line); }
 .app-shell[data-v-density="compact"] { --control: 30px; }
 .app-shell[data-v-density="compact"] :is(.assistant-message) { margin: 14px 0 18px; line-height: 1.5; }
 .app-shell[data-v-density="compact"] .user-message { margin: 10px 0 16px auto; padding: 8px 14px; }

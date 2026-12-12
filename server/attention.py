@@ -8,6 +8,7 @@ Urgent asks get a three-minute grace period before an unopened ask can send a Te
 Full-auto blocking replies can get one daily Teams follow-up before the stale rule moves them to Later.
 The state lives in one JSON file (paths.ATTENTION), written atomically, so asks survive a restart.
 """
+from contextlib import contextmanager
 from datetime import datetime
 import hashlib
 import json
@@ -280,11 +281,29 @@ class Attention:
                     urgent=ask.get('urgent', False),
                     later={key: later.get(key) for key in ('at', 'by', 'entry')} if later else None)
 
-    def ask(self, pane, thread=None):
+    def ask(self, pane, thread=None, *, nonblocking=False):
         """The pane's ask for the session list, or None. Snoozed asks are included; snoozed_until says until when."""
-        with self.lock:
+        if not self.lock.acquire(blocking=not nonblocking):
+            raise RuntimeError('Tether could not check the open question. Try again.')
+        try:
             ask = self.asks.get(pane)
             return self.public(ask) if ask and (ask.get('thread') or None) == (thread or None) else None
+        finally:
+            self.lock.release()
+
+    @contextmanager
+    def holding(self, pane, thread, ask_id, *, due=False):
+        """Hold the lock and report whether the ask is current. With due, an ask in Later or still snoozed is not.
+
+        Keep the body short (one tmux call). Do not call other Attention methods because the lock is not reentrant.
+        """
+        now = self.clock() if due else None
+        with self.lock:
+            ask = self.asks.get(pane)
+            current = ask is not None and (ask.get('thread') or None) == (thread or None) and ask['id'] == ask_id
+            if current and due:
+                current = not ask.get('later') and (ask.get('snoozed_until') or 0) <= now
+            yield current
 
     def reply_identity(self, pane, thread):
         """The open reply ask and its transcript turn, read together."""
@@ -337,7 +356,7 @@ class Attention:
         moved, followups = False, []
         for entry in entries:
             pane = entry['id']
-            if entry.get('agent') in AGENTS and PANE.fullmatch(pane) and not entry.get('ambiguous'):
+            if entry.get('agent') in AGENTS and PANE.fullmatch(pane) and not (entry.get('ambiguous') or entry.get('canary')):
                 live[pane] = None if entry.get('pending_conversation') else (entry.get('thread') or None)
         with self.lock:
             changed = self._needs_save
@@ -689,11 +708,13 @@ class Attention:
             except Exception:  # A notification must never stop observation.
                 pass
 
-    def clear(self, pane, thread=None, save=True):
+    def clear(self, pane, thread=None, save=True, *, ask_id=None):
         """You answered the pane (any write that submits text to it). Returns True when an ask cleared."""
         now = self.clock()
         with self.lock:
             ask = self.asks.get(pane)
+            if ask_id is not None and (not ask or ask['id'] != ask_id or ask.get('thread') != thread):
+                return False
             self.quiet[pane] = now + QUIET
             if not ask or (thread is not None and (ask.get('thread') or None) != (thread or None)):
                 return False
@@ -708,7 +729,7 @@ class Attention:
             self.seen.setdefault(pane, {'thread': ask.get('thread')})['dismissed'] = ask['next']
         del self.asks[pane]
 
-    def act(self, pane, thread, action, ask_id=None, entry_id=None):
+    def act(self, pane, thread, action, ask_id=None, entry_id=None, *, seconds=None):
         """Return the updated ask, False for a stale target, or None if there is no ask and no id was given."""
         now = self.clock()
         with self.lock:
@@ -724,7 +745,9 @@ class Attention:
             if action == 'handled':
                 self._forget(pane, ask)
             elif action == 'snooze':
-                ask.update(snoozed_until=now + SNOOZE, later=None)
+                if seconds is not None and (type(seconds) not in (int, float) or not 60 <= seconds <= SNOOZE):
+                    raise ValueError('Snooze for between one minute and 24 hours.')
+                ask.update(snoozed_until=now + (SNOOZE if seconds is None else seconds), later=None)
             elif action == 'opened':
                 if ask.get('opened'):
                     return self.public(ask)

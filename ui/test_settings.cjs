@@ -18,7 +18,7 @@ assert(!match(mic, 'notifications'), 'Category descriptions must not return unre
 assert(match(colors, 'rose'), 'Search accepts unaccented palette names')
 assert(match(colors, 'appearance'))
 assert(!match(colors, 'no-such-setting'))
-assert.equal(output.SETTINGS_GROUPS.length, 14)
+assert.equal(output.SETTINGS_GROUPS.length, 16)
 assert.deepEqual([...new Set(output.SETTINGS_GROUPS.map(group => group.section))], ['Tether', 'Agents', 'More'])
 for (const { id, section, description } of output.SETTINGS_GROUPS) {
   assert(section?.trim(), `${id} has a section`)

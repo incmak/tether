@@ -1,0 +1,40 @@
+
+  1. Start a named session.
+  2. Split the window into panes and move between them.
+  3. Detach from the session.
+  4. List sessions and attach to one.
+
+  After that, a user can learn windows, a few settings in the configuration file, and the copy mode. Most users never
+  need more. The best advice is to add one feature at a time, when a real need appears.
+
+  Conclusion
+
+  The terminal multiplexer is an old idea that still fits modern work. It separates the program from the connection. It
+  turns a single stream of text into a workspace with many parts. It keeps long jobs safe from network failures. And it
+  gives scripts and tools a reliable way to control interactive programs.
+
+  Screen proved the idea. Tmux made it exact and programmable. Newer tools make it easier to learn. The costs are real,
+  but small compared to the gain. For anyone who works in a terminal for long hours, a multiplexer is one of the best
+  tools to learn. It does one simple thing: it keeps your work where you left it.
+
+  Needs you: no
+
+[38;5;246m✻[39m [38;5;246mCogitated for 26s · done 1:29 AM[39m
+
+[38;5;114m●[39m Background command "Sleep for 25 seconds in background" completed (exit code 0)
+
+[38;5;231m●[39m The background [38;5;153msleep 25[39m ([38;5;153mbtsfysfn5[39m) finished with exit code 0. Nothing is running now.
+
+  Needs you: no
+
+[38;5;246m✻[39m [38;5;246mWorked for 1s · done 1:29 AM[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mWrite a 2000-word essay about the history of shells in plain text, no tools.[39m
+[49m
+[38;5;174m·[39m [38;5;174mBoondoggling… [38;5;246m(6s · ↓[39m [38;5;246m489 tokens · [38;5;247mthinking with medium effort[38;5;246m)[39m
+
+[38;5;211m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[38;5;246m! [39mecho keep-me
+[38;5;211m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;246mSonnet 5.5 | ctx 38% (75k/1000k) | 7d 93% | tether[39m
+  [38;5;211m! for shell mode[39m

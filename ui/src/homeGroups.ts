@@ -7,6 +7,12 @@ import { formatElapsed, isDone, needsYou } from './paneState'
 export interface HomeCard extends InboxItem { session?: Session }
 export interface HomeGroups { needs: HomeCard[]; working: HomeCard[]; done: HomeCard[] }
 
+export const HOME_GROUPS: { key: keyof HomeGroups; label: string; dot: string; empty: string }[] = [
+  { key: 'needs', label: 'Needs you', dot: 'approval', empty: 'Nothing waits on you.' },
+  { key: 'working', label: 'Working', dot: 'working', empty: 'No agent is working.' },
+  { key: 'done', label: 'Done', dot: 'done', empty: 'You saw every finished turn.' },
+]
+
 const oldestFirst = (a: HomeCard, b: HomeCard) =>
   (a.at || Infinity) - (b.at || Infinity) || a.pane.id.localeCompare(b.pane.id)
 

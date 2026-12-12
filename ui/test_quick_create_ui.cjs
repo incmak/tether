@@ -4,7 +4,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, serveLocal, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, serveLocal, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('search-anywhere')
@@ -20,7 +20,7 @@ const fixture = {
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, 'codex-runs': { pane: '', running: 0, runs: [] },
   'work/board': { revision: 1, projects: [], items: [], stages: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
   'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] }, usage: { claude: null, codex: null },
@@ -33,7 +33,7 @@ async function main() {
   const pageErrors = [], calls = []
   let saved = { text: '- [ ] Write the release notes #B3\n', version: 'v1', limit: 50000, next_id: 4 }
   // Each test sets how the quick-tab endpoints answer.
-  let routeAnswer = { place: audio, source: 'ai' }, routeDelay = 0, startFails = 0
+  let routeAnswer = { place: audio, source: 'ai' }, startFails = 0
   let backlogPending
   // Held answers: routeGate for quick-tab/route, startGate for the start of startGate.message.
   let routeGate, startGate
@@ -61,13 +61,15 @@ async function main() {
     page.on('console', message => { if (message.type() === 'error' && !/503/.test(message.text())) pageErrors.push(message.text().slice(0, 300)) })
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.includes('/api/')) {
         const endpoint = url.pathname.split('/api/')[1]
+        if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
         const body = request.method() === 'POST' ? request.postDataJSON() : null
-        if (endpoint.startsWith('quick-tab/') || (endpoint === 'projects/backlog' && body)) calls.push({ endpoint, body, request })
+        if (endpoint.startsWith('quick-tab/') || (endpoint === 'projects/backlog' && body)) calls.push({ endpoint, body })
         if (endpoint === 'projects/backlog') {
           if (body) {
             const next = Math.max(saved.next_id, ...[...body.text.matchAll(/#B(\d+)/g)].map(match => Number(match[1]) + 1))
@@ -78,7 +80,6 @@ async function main() {
         }
         if (endpoint === 'quick-tab/route') {
           if (routeGate) await routeGate
-          if (routeDelay) await new Promise(resolve => setTimeout(resolve, routeDelay))
           return route.fulfill({ json: routeAnswer }).catch(() => {})
         }
         if (endpoint === 'quick-tab/start') {
@@ -128,6 +129,9 @@ async function main() {
     }
 
     await page.setViewportSize({ width: 1280, height: 860 })
+    // A fake clock that runs in real time until a step pauses it. It goes in before the page loads: it cannot clear a
+    // timer that the page set before the install.
+    await page.clock.install()
     await page.goto(`${origin}/chat/`, { waitUntil: 'load' })
     await page.locator('.sidebar, main').first().waitFor()
 
@@ -178,20 +182,43 @@ async function main() {
     await page.screenshot({ path: path.join(SHOTS, 'toast-tab-1280.png') })
     await toast.getByRole('button', { name: 'Dismiss' }).click()
 
-    // Tether answers late: the tab starts in General · Triage after 3 s, then the toast offers the later place.
+    // The default start waits ROUTE_WAIT_MS (3 s, src/quickTab.ts) on the page's clock. The test pauses that clock and
+    // holds the route answer, so it decides which comes first; load on the machine cannot change the result.
+    const holdRoute = () => {
+      let release
+      routeGate = new Promise(resolve => { release = resolve })
+      return () => { routeGate = undefined; release() }
+    }
+    const pauseClock = async () => page.clock.pauseAt(await page.evaluate(() => Date.now()) + 1000)
+    const startCall = () => calls.find(call => call.endpoint === 'quick-tab/start')
+
+    // Tether answers 1 ms before the wait ends: the tab starts in Tether's place.
     calls.length = 0
-    routeDelay = 4500
+    await searchFor('Tune the delay', 'Start a new tab for “Tune the delay”')
+    let answerRoute = holdRoute()
+    await pauseClock()
+    await page.keyboard.press('Enter')
+    await toast.getByText('Choosing a place for “Tune the delay”…').waitFor()
+    await page.clock.runFor(2999)
+    answerRoute()
+    await toast.getByText('Started “Tune the delay” in tether · Audio stack.').waitFor()
+    check('an answer before 3 s chooses the place', startCall().body.session === '$1' && startCall().body.group === 'g1' && !startCall().body.default, JSON.stringify(startCall().body))
+    await toast.getByRole('button', { name: 'Dismiss' }).click()
+    await page.clock.resume()
+
+    // Tether answers late: at 3 s the tab starts in General · Triage, then the toast offers the later place.
+    calls.length = 0
     await searchFor('Tune the reverb', 'Start a new tab for “Tune the reverb”')
+    answerRoute = holdRoute()
+    await pauseClock()
     await page.keyboard.press('Enter')
     await toast.getByText('Choosing a place for “Tune the reverb”…').waitFor()
+    await page.clock.runFor(3000)
     await toast.getByText('Started “Tune the reverb” in General · Triage.').waitFor()
-    check('the default start has no place', calls.find(call => call.endpoint === 'quick-tab/start').body.default === true)
+    check('at 3 s the tab starts with no place', startCall().body.default === true && !('session' in startCall().body), JSON.stringify(startCall().body))
     check('the toast says why', await toast.getByText('Tether took too long to choose, so the tab started in the default place.').isVisible())
+    answerRoute()
     await toast.getByRole('button', { name: 'Move to tether · Audio stack' }).waitFor()
-    // Both responses are in. Measure browser dispatch times before the fixture's request handling.
-    const startTime = endpoint => calls.find(call => call.endpoint === endpoint).request.timing().startTime
-    const waited = startTime('quick-tab/start') - startTime('quick-tab/route')
-    check('the default start waits about 3 s', waited >= 2900 && waited < 4400, `${Math.round(waited)} ms`)
     await page.screenshot({ path: path.join(SHOTS, 'toast-late-1280.png') })
     await toast.getByRole('button', { name: 'Move to tether · Audio stack' }).click()
     await toast.getByText('Moved “Tune the reverb” to tether · Audio stack.').waitFor()
@@ -199,7 +226,7 @@ async function main() {
     check('Move sends the tab and the place', JSON.stringify(move.body) === JSON.stringify({ pane: '%50', session: '$1', group: 'g1' }), JSON.stringify(move.body))
     check('the toast says the agent keeps its folder', await toast.getByText('The agent keeps its folder.').isVisible())
     await toast.getByRole('button', { name: 'Dismiss' }).click()
-    routeDelay = 0
+    await page.clock.resume()
 
     // The picker: Tab on the row opens it, the choice skips the AI.
     calls.length = 0

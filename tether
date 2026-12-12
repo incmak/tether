@@ -4,7 +4,7 @@ change work board items (item: run `tether item --help`), keep a triage ledger a
 --project P --view FILE help`), connect Jira (jira: run `tether jira --help`), connect
 Microsoft 365 for feeds (graph: run `tether graph --help`), show the feeds (feed: run `tether feed --help`),
 read Microsoft task sources (`tether tasks --help`), list agent commands (`tether tools`),
-and manage reminders (`tether remind --help`)."""
+manage reminders (`tether remind --help`), and run event watches (`tether watch --help`)."""
 import argparse
 import ast
 import contextlib
@@ -328,11 +328,13 @@ def broadcast(args, opener=urlopen):
     (POST /mobile/api/broadcast). Panes that wait on an approval or a picker are skipped. This pane ($TMUX_PANE) is never a target."""
     import auth  # server/auth.py: the token file and the cookie the server expects
     port = server_port()
+    caller = os.environ.get('TMUX_PANE') or ''
     body = {'message': args.text, 'via': 'claude' if args.master else 'direct', 'master': args.master,
-            'exclude': os.environ.get('TMUX_PANE') or None}
+            'exclude': caller or None}
     if args.panes:
         body['panes'] = [pane for item in args.panes for pane in item.replace(',', ' ').split()]
-    headers = {'Content-Type': 'application/json', 'X-Codex-Mobile': '1', 'Origin': f'http://127.0.0.1:{port}'}
+    headers = {'Content-Type': 'application/json', 'X-Codex-Mobile': '1', 'Origin': f'http://127.0.0.1:{port}',
+               'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': caller}
     try:
         secret = auth.TOKEN_FILE.read_text().strip()
     except OSError:
@@ -458,6 +460,9 @@ def main(argv=None):
     if argv[:1] == ['remind']:
         import agent_reminder_cli
         return agent_reminder_cli.main(argv[1:])
+    if argv[:1] == ['watch']:
+        import agent_watch_cli
+        return agent_watch_cli.main(argv[1:], prog='tether watch')
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     commands.add_parser('tools', help='List Tether agent commands with their full paths and purposes.')
@@ -485,7 +490,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.command == 'tools':
         server = Path(__file__).resolve().parent / 'server'
-        for script in sorted(server.glob('agent_*_cli.py')):
+        commands = [*server.glob('agent_*_cli.py'), server / 'worktree_release_cli.py']
+        for script in sorted(commands):
             module = ast.parse(script.read_text(encoding='utf-8'), filename=str(script))
             doc = ast.get_docstring(module) or ''
             purpose = re.split(r'(?<=[.!?])\s+', ' '.join(doc.split()), maxsplit=1)[0]

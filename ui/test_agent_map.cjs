@@ -45,6 +45,7 @@ const fixture = {
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
   'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] }, usage: { claude: null, codex: null },
   'work/board': { revision: 1, projects: [], items: [], stages: [] },
+  'saved-layouts': { layouts: [] },
   reminders: { reminders: [], deleted: [], now }, feedback: { ratings: {} },
 }
 

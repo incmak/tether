@@ -39,6 +39,7 @@ function fixtures(state) {
     'projects/marks': {},
     'projects/backlog': { text: '' },
     'work/board': { revision: 1, projects: [], items: [], stages: [] },  // Home and the sidebar read the work board
+    'saved-layouts': { layouts: [] },
     'side-shells': { shells: [] },
     update: { current: '0.0.0', latest: '0.0.0', available: false },
     host: { name: 'Test server', office: false },
@@ -275,6 +276,7 @@ async function main() {
         if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('Fixture disables service workers'))
         const query = new URL(location.href).searchParams
         localStorage.clear()
+        indexedDB.deleteDatabase('tether-prefs')
         localStorage.setItem('tmux-chat.prefs.synced', '1')
         localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', theme: 'light',
           voiceOff: true, voiceSound: false, sidePins: [{ pane: '%1', note: 'Overlay fixture' }],

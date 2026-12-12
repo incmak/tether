@@ -5,7 +5,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('responsive/nav')
@@ -35,7 +35,7 @@ const fixture = {
   chat: { messages: [], busy: false, thread: 't3', agent: 'claude', writable: true, session: '%3', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, stream: {}, 'codex-runs': { pane: '%3', running: 0, runs: [] },
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
@@ -69,11 +69,13 @@ async function main() {
     page.on('pageerror', error => pageErrors.push(error.stack))
     if (process.env.DEBUG) page.on('console', message => { if (message.type() === 'error') console.log('console:', message.text().slice(0, 600)) })
     await context.routeWebSocket('**/*', socket => socket.close())
+    let storedPrefs
     await context.route('**/*', async route => {
       const url = new URL(route.request().url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
+        if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? storedPrefs.get() : storedPrefs.post(route.request().postDataJSON()) })
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
         if (delays[endpoint]) await new Promise(resolve=>setTimeout(resolve,delays[endpoint]))
@@ -97,6 +99,7 @@ async function main() {
       if (asked === null || sessionStorage.getItem('kept') === asked) return
       sessionStorage.setItem('kept', asked)
       localStorage.clear()
+      indexedDB.deleteDatabase('tether-prefs')
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'system', voiceOff: false, voiceSound: false, ...JSON.parse(asked) }))
     })
@@ -125,6 +128,7 @@ async function main() {
         page.on('pageerror',error=>pageErrors.push(error.stack))
         await page.emulateMedia({reducedMotion:'reduce',colorScheme:'light'})
       }
+      storedPrefs = prefsStore()
       await page.setViewportSize({width,height})
       await page.goto(`${origin}/chat/?session=%253&go=${go}&prefs=${encodeURIComponent(JSON.stringify({sideMode:'sessions', attention:false, testSerial:++serial,...prefs}))}`)
       await page.locator('.sidebar-inner').first().waitFor({state:'attached'})
@@ -142,8 +146,7 @@ async function main() {
         if (box.left < -.5 || box.right > viewport.width+.5 || box.top < -.5 || box.bottom > viewport.height+.5) out.push('root leaves viewport')
         if (document.documentElement.scrollWidth > innerWidth) out.push('page horizontal scroll')
         if (!el.matches('.app-shell') && el.scrollWidth > el.clientWidth+1) out.push(`root overflow ${el.scrollWidth}/${el.clientWidth}`)
-        const controls = [...el.querySelectorAll(el.matches('.app-shell') ? '.panel-close, .panel-reopen, .panel-grip, .app-rail button' : 'button, [role=option], input, select, textarea, a[href]')].filter(visible)
-        const undersized = area => area.width < 24 || area.height < 24
+        const controls = [...el.querySelectorAll(el.matches('.app-shell') ? '.panel-close, .panel-reopen, .panel-grip, .app-rail button, .desktop-top-lead button' : 'button, [role=option], input, select, textarea, a[href]')].filter(visible)
         for (const n of controls) {
           const r=n.getBoundingClientRect(), s=getComputedStyle(n)
           // Off-screen items in scroll lists are intentionally reachable by scrolling.
@@ -156,20 +159,6 @@ async function main() {
           if (n.matches('.panel-grip')) continue // 12px existing divider needs dedicated layout space; see report.
           const pseudo=getComputedStyle(n,'::before'), hitWidth=parseFloat(pseudo.width)||r.width, hitHeight=parseFloat(pseudo.height)||r.height
           if(n.tagName==='INPUT' && n.closest('label')?.getBoundingClientRect().height>=24) continue
-          // WCAG 2.5.8 measures the spacing of desktop history targets from their actual centers.
-          if (n.matches('.app-rail-history .history-step') && undersized(r)) {
-            const x = r.x + r.width / 2, y = r.y + r.height / 2
-            if (controls.every(other => {
-              if (other === n) return true
-              const area = other.getBoundingClientRect()
-              if (undersized(area)) {
-                return Math.hypot(x - area.x - area.width / 2, y - area.y - area.height / 2) >= 24
-              }
-              const dx = Math.max(area.left - x, 0, x - area.right)
-              const dy = Math.max(area.top - y, 0, y - area.bottom)
-              return Math.hypot(dx, dy) >= 12
-            })) continue
-          }
           if (Math.max(r.width,hitWidth) < 23.5 || Math.max(r.height,hitHeight) < 23.5) out.push(`small target: ${n.className} ${r.width}x${r.height}`)
         }
         for (const n of el.querySelectorAll(el.matches('.app-shell') ? '.panel-close, .panel-reopen' : 'button')) {
@@ -345,7 +334,8 @@ async function main() {
         await page.locator('.phone-tab-more').click()
       }
       if(await page.locator('.group-add:visible').count()) await page.locator('.group-add:visible').first().click()
-      else { await page.locator('.group-switch:visible').first().click(); await page.getByRole('button',{name:'New stack',exact:true}).click() }
+      else if(await page.locator('.group-switch:visible').count()) { await page.locator('.group-switch:visible').first().click(); await page.getByRole('button',{name:'New stack',exact:true}).click() }
+      else { await page.locator('.workspace-tabs .tab-add:visible').first().click({button:'right'}); await page.getByRole('menuitem',{name:'New stack',exact:true}).click() }
       await page.getByRole('textbox',{name:'Stack name',exact:true}).fill(LONG.slice(0,40))
       await inspect(`new-stack-${w}`,'dialog.task-pop')
       await close()

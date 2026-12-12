@@ -1,21 +1,23 @@
 import { DoneTasks, TaskBranch } from './TaskFold'
 import { helperLabel, TaskDot, TaskFrom } from './TaskChips'
 import { needsMak } from './helperTabs'
-import { canMoveInto, doneByLabel, taskChildren, taskRole, taskState, taskStateLabel } from './taskTree'
-import { Inbox, MoreHorizontal } from 'lucide-react'
-import { BacklogButton } from './Backlog'
+import { canMoveInto, doneByLabel, taskRole, taskState, taskStateLabel } from './taskTree'
+import { allTabsVisible, hasTabRows, quietTabVisibility, sidebarPlaces, splitTaskBranches, taskBranches } from './sidebarModel'
+import { Hourglass, Inbox, Moon, MoreHorizontal } from 'lucide-react'
+import { ASLEEP } from './sleep'
+import { BacklogButton } from './BacklogTrigger'
 import { RemindersButton } from './Reminders'
-import { WorkButton, WorkMark } from './WorkBoard'
+import { WorkButton, WorkMark } from './WorkTrigger'
 import { ContextMark } from './ContextMark'
-import type { WorkLinks } from './WorkBoard'
+import type { WorkLinks } from './WorkTrigger'
 import { Bone, SkeletonRows, Spinner } from './Skeleton'
 import { RetryButton } from './Retry'
 import { rememberCount, rememberedCount } from './skeletonCounts'
 import { needsYou, isDone } from './paneState'
-import { groupOf, placesOf, tabFor, topState } from './groups'
+import { groupOf, tabFor, topState } from './groups'
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
-import { Archive, CalendarClock, ArchiveRestore, ListFilter, History, Asterisk, BarChart3, BookMarked, BookOpen, Bug, Cpu, Database, FileText, FlaskConical, GitBranch, Globe, LayoutDashboard, MessageSquare, MessagesSquare, Mic, Palette, Rocket, Server, Shield, Sparkles, Wrench, Zap, ChevronRight, ChevronsDownUp, ChevronsUpDown, Code2, GripVertical, Layers, Network, Pin, PinOff, Plus, RefreshCw, RotateCw, Search, Settings, SlidersHorizontal, Terminal, Trash2, X, Factory } from 'lucide-react'
+import { Archive, CalendarClock, ArchiveRestore, ListFilter, History, Asterisk, BarChart3, BookMarked, BookOpen, Bug, Cpu, Database, FileText, FlaskConical, GitBranch, Globe, LayoutDashboard, MessageSquare, MessagesSquare, Mic, Palette, Rocket, Server, Shield, Sparkles, Wrench, Zap, ChevronRight, ChevronsDownUp, ChevronsUpDown, Code2, GripVertical, Layers, Network, Orbit, Pin, PinOff, Plus, RefreshCw, RotateCw, Search, Settings, SlidersHorizontal, Terminal, Trash2, X, Factory } from 'lucide-react'
 import { KeepChoice, keepNeeded } from './Project'
 import { FolderMenu } from './SelectMenu'
 import type { Keep, ProjectMark, ProjectMarks } from './Project'
@@ -29,11 +31,12 @@ import { orderAround, pickMode } from './tabSelection'
 import type { TabPickControls } from './tabSelection'
 import { CodexProviderSwitch } from './CodexProvider'
 import { AntigravityProviderSwitch } from './AntigravityProvider'
+import { CallsSetup } from './CallsSetup'
 import type { Prefs } from './prefs'
 import { DRAG_CHAT, DRAG_PANE, DRAG_SESSION } from './workspace'
 import { resumeChat, resumeInNewSession, useChatHistory, useRemovedChat } from './ChatPicker'
 import type { ResumeTarget } from './ChatPicker'
-import { contextWarning, percentLeft, usePlanUsage, useSharedUsage } from './usage'
+import { STALE_AFTER, ageText, checkedLabel, contextWarning, percentLeft, percentUsed, reportAge, shortWindow, sidebarUsageRows, usageTone, usePlanUsage, useSharedUsage, visibleSidebarUsageRows, windowName } from './usage'
 import { useHost } from './host'
 import { HostMenu } from './HostMenu'
 import { UpdateBanner } from './UpdateBanner'
@@ -50,6 +53,7 @@ import { exactField, field, matchSessions, searchWords } from './search'
 import type { SearchEntry, SessionMatch } from './search'
 import { fmtDateTime, useTetherZone } from './zone'
 import { loadLazyModule } from './staleChunk'
+import { type WaitingOn, waitStateLabel, waitingSummary } from './waitingOn'
 import './SidebarCompact.css'
 
 // The avatars layout variant (layouts.css) shows a round avatar per session and tab: up to two initials, a colour from the name.
@@ -68,6 +72,16 @@ const LucideIcon = lazy(() => loadLazyModule(import('lucide-react/dynamic')).the
 // Claude gets an asterisk, like the ✳ Claude Code shows in its own title. icon: the pane's own icon, when it has one.
 // A tab with session cron jobs (Claude's CronCreate) shows a clock; its name, schedule and next run are in the tooltip
 // and in the row's accessible name.
+/** The tabs and watches this tab waits on (B1244): an hourglass with the count; the names are in the tooltip. */
+function WaitMark({ waiting }: { waiting?: WaitingOn }) {
+  if (!waiting) return null
+  const text = waitingText(waiting)
+  return <span className="cron-mark wait-mark" title={text}><Hourglass size={12} aria-hidden="true" /><span aria-hidden="true">{waiting.tabs.length + waiting.watches.length}</span><span className="visually-hidden">, {waitingSummary(waiting)}</span></span>
+}
+/** "Waiting on 1 tab and 1 watch: B1243 Neon blind test, Working; coord-stalls" */
+export function waitingText(waiting: WaitingOn) {
+  return `${waitingSummary(waiting)}: ${[...waiting.tabs.map(({ pane, state }) => `${paneTitle(pane)}, ${waitStateLabel[state]}`), ...waiting.watches.map(watch => watch.name)].join('; ')}`
+}
 function CronMark({ pane }: { pane: Pane }) {
   useTetherZone()
   if (!pane.crons?.length) return null
@@ -75,7 +89,8 @@ function CronMark({ pane }: { pane: Pane }) {
   return <span className="cron-mark" title={`Scheduled: ${text}`}><CalendarClock size={12} aria-hidden="true" /><span className="visually-hidden">, scheduled: {text}</span></span>
 }
 export function AgentIcon({ agent, icon, size = 16 }: { agent: Agent; icon?: string; size?: number }) {
-  const Own = agent === 'shell' ? Terminal : agent === 'codex' ? Code2 : Asterisk
+  // Each agent has its own mark: the New task switch shows Claude and Antigravity side by side.
+  const Own = agent === 'shell' ? Terminal : agent === 'codex' ? Code2 : agent === 'antigravity' ? Orbit : Asterisk
   if (icon?.startsWith('svg-')) return <span className="drawn-icon" aria-hidden="true" style={{ width: size, height: size, ['--icon' as string]: `url("/mobile/api/icon/${encodeURIComponent(icon.slice(4))}.svg")` }} />
   if (icon && icon in PANE_ICONS) { const Icon = PANE_ICONS[icon as PaneIcon]; return <Icon size={size} aria-hidden="true" /> }
   if (icon && /^[a-z0-9-]+$/.test(icon)) return <Suspense fallback={<Own size={size} aria-hidden="true" />}><LucideIcon name={icon as never} size={size} aria-hidden="true" fallback={() => <Own size={size} aria-hidden="true" />} /></Suspense>
@@ -87,10 +102,10 @@ export function AgentIcon({ agent, icon, size = 16 }: { agent: Agent; icon?: str
 export const chatTitle = (pane: Pane, session?: { name: string }) => pane.pane_name || pane.agent_name || session?.name || pane.label
 
 // One tmux session with all its panes. "ESEF:0.1" is session ESEF, window 0, pane 1.
-export interface Session { id: string; name: string; panes: Pane[]; agent: Agent; state: string; dir: string; groups?: GroupInfo[] }
+export interface Session { id: string; name: string; panes: Pane[]; agent: Agent; state: string; dir: string; groups?: GroupInfo[]; unstackedAt?: number }
 
 export { needsYou, isDone } from './paneState'
-type Status = { kind: 'approval' | 'working' | 'done' | 'background' | 'unknown' | 'idle' | 'unavailable'; label: string; at: number }
+type Status = { kind: 'approval' | 'working' | 'done' | 'background' | 'unknown' | 'idle' | 'asleep' | 'unavailable'; label: string; at: number }
 export function status(panes: Pane[], seen: Record<string, number>, selected?: string): Status {
   // Only the agent's own activity counts. Opening a session is not activity, so it does not move the session up.
   const at = Math.max(0, ...panes.map(pane => Math.max(pane.since ?? 0, pane.finished ?? 0)))
@@ -103,9 +118,11 @@ export function status(panes: Pane[], seen: Record<string, number>, selected?: s
   if (panes.some(pane => pane.state === 'Unknown')) return { kind: 'unknown', label: 'Unknown', at }  // the server cannot read this pane: never show it as idle
   if (panes.some(pane => pane.state === 'Stopped')) return { kind: 'idle', label: 'Stopped', at }
   if (panes.every(pane => pane.state === 'Unavailable')) return { kind: 'unavailable', label: 'Unavailable', at }
+  // Every tab sleeps (sleep.ts): the agent is not running and frees its memory until Wake.
+  if (panes.length && panes.every(pane => pane.state === ASLEEP)) return { kind: 'asleep', label: 'Asleep', at }
   return { kind: 'idle', label: 'Idle', at }
 }
-const RANK = { approval: 0, done: 1, working: 2, background: 3, unknown: 4, idle: 5, unavailable: 6 }
+const RANK = { approval: 0, done: 1, working: 2, background: 3, unknown: 4, idle: 5, asleep: 6, unavailable: 7 }
 // Smart order: what needs you first, then the most recent agent activity (a state change or a finished turn).
 export function sortSmart(sessions: Session[], seen: Record<string, number>, selected?: string) {
   const keyed = sessions.map(session => ({ session, status: status(session.panes, seen, selected) }))
@@ -211,6 +228,7 @@ export function ago(time: string) {
 // Every row starts with the same status column, so the marks line up from row to row. Idle is a quiet ring.
 export const dot = (state: Status) => <span className="state-slot">{state.kind === 'background'
   ? <Layers size={14} className="state-background" role="img" aria-label={`Running: ${state.label}`} />
+  : state.kind === 'asleep' ? <Moon size={12} className="state-asleep" role="img" aria-label={state.label} />
   : <span className={`state-dot ${state.kind}`} role="img" aria-label={state.label} title={state.label} />}</span>
 
 // Agents that work now or wait for you, across every session, so one look answers "what is running?" (and "can I restart?").
@@ -232,8 +250,9 @@ export function runningSummary(running: ReturnType<typeof runningPanes>) {
   return running.length ? [waiting && `${waiting} need you`, working && `${working} working`].filter(Boolean).join(' · ') : 'All idle'
 }
 
-export function RunningList({ running, selected, seen = {}, onOpen }: { running: ReturnType<typeof runningPanes>; selected?: string; seen?: Record<string, number>; onOpen: (pane: Pane) => void }) {
-  return <ul className="running-list">{running.map(({ pane, session }) => <li key={pane.id} data-ui-item><button type="button" className={pane.id === selected ? 'selected' : ''} aria-current={pane.id === selected ? 'page' : undefined} onClick={() => onOpen(pane)}>
+/** `rowProps`: B1212 drag and tab menu props for a row in a popover (paneRowProps). */
+export function RunningList({ running, selected, seen = {}, onOpen, rowProps }: { running: ReturnType<typeof runningPanes>; selected?: string; seen?: Record<string, number>; onOpen: (pane: Pane) => void; rowProps?: (id: string) => object }) {
+  return <ul className="running-list">{running.map(({ pane, session }) => <li key={pane.id} data-ui-item><button type="button" className={pane.id === selected ? 'selected' : ''} aria-current={pane.id === selected ? 'page' : undefined} onClick={() => onOpen(pane)} {...rowProps?.(pane.id)}>
     {dot(status([pane], seen, undefined))}
     <span className="running-name"><strong>{paneTitle(pane)}</strong><small>{session.name} · {agentNames[pane.agent]}</small></span>
     <ContextMark warning={contextWarning(pane)} />
@@ -265,8 +284,12 @@ type Carry = { session: string; pane?: string; chat?: PastChat; taskSource?: Pan
 // The server's answer to a merge: the session that now holds the moved panes, for the rename prompt.
 type Moved = { session: string; name: string; pane: string; warning?: string }
 interface Props {
+  /** pane ID -> the tabs and watches it waits on (waitingOn.ts, B1244). */
+  waitsOn?: Map<string, WaitingOn>
   onDeck?: () => void
   now?: number  // the app's clock, so Catch up and the deck agree on when a snooze ends
+  quietTabs: ReadonlyMap<string, ReturnType<typeof quietTabVisibility>>
+  onToggleQuietTabs: (session: string) => void
   review?: ReviewEntry
   /** Due reminders: a row in Needs you, and the count on the Reminders button. */
   reminder?: DueReminders
@@ -332,7 +355,7 @@ interface Props {
 // The drawer unmounts on close; the wide sidebar keeps its own scroll.
 let drawerScrollTop = 0
 
-export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api, sessions, selected, prefs, update, loaded, error, onRetry, onReload, onOpen, onNew, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onPastChat, onSettings, onSharedUsage, compact = false, onUndoHistory, onBacklog, work, onClose, slots, drag, onDropPane, onDropSession, onDropChat, onCommandMenu, onMessageAll, onFactory, marks, onMarks, onOpenShell, onShellsEnded, onAddPane, archivedTabs, onRestoreTab, stacks, tabPick }: Props) {
+export function Sidebar({ waitsOn, onDeck, now: appNow, quietTabs, onToggleQuietTabs, review, reminder, reminders, api, sessions, selected, prefs, update, loaded, error, onRetry, onReload, onOpen, onNew, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onPastChat, onSettings, onSharedUsage, compact = false, onUndoHistory, onBacklog, work, onClose, slots, drag, onDropPane, onDropSession, onDropChat, onCommandMenu, onMessageAll, onFactory, marks, onMarks, onOpenShell, onShellsEnded, onAddPane, archivedTabs, onRestoreTab, stacks, tabPick }: Props) {
   const host = useHost()
   const [query, setQuery] = useState('')
   const [reorder, setReorder] = useState<Section | null>(null)
@@ -548,15 +571,17 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
   const closedAtFirst = (key: Section) => key === 'past' || key === 'archived'
   const toggle = (key: Section) => update(current => ({ collapsed: { ...current.collapsed, [key]: !(current.collapsed[key] ?? closedAtFirst(key)) } }))
   const isOpen = (key: Section) => !!search || !(prefs.collapsed[key] ?? closedAtFirst(key))
-  // Collapse all / Expand all (Sessions view): folds or opens every session with several tabs, the chevron rows.
-  // Expand all also opens the folded sections, except Past chats and Archived, which start closed on purpose.
+  // Collapse all / Expand all (Sessions view): folds or opens every group (and Shells) and every session with
+  // several tabs. Past chats and Archived start closed on purpose, so neither button touches them.
+  // The button offers Collapse all while any group is open. Shells is left out of that test: its row shows only
+  // when shells exist, and an open but hidden Shells would keep the button on Collapse all.
   // Both write the same prefs as one chevron does (expanded, collapsed), so the state persists the same way.
-  const foldable = groups.filter(group => !closedAtFirst(group.key)).flatMap(group => group.items).filter(session => session.panes.length > 1)
-  const sessionOpen = (session: Session) => prefs.expanded[session.id] ?? (waitCount(session.panes, now, prefs.attention) > 0 || session.panes.some(pane => pane.id === selected))
-  const anyOpen = groups.some(group => !closedAtFirst(group.key) && isOpen(group.key) && group.items.some(session => session.panes.length > 1 && sessionOpen(session)))
+  const foldGroups = groups.filter(group => !closedAtFirst(group.key))
+  const foldable = foldGroups.flatMap(group => group.items).filter(session => session.panes.length > 1)
+  const anyOpen = foldGroups.some(group => isOpen(group.key))
   const foldAll = (open: boolean) => update(current => ({
     expanded: { ...current.expanded, ...Object.fromEntries(foldable.map(session => [session.id, open])) },
-    ...(open ? { collapsed: { ...current.collapsed, ...Object.fromEntries(groups.filter(group => !closedAtFirst(group.key)).map(group => [group.key, false])) } } : {}),
+    collapsed: { ...current.collapsed, ...Object.fromEntries([...foldGroups.map(group => group.key), 'shells'].map(key => [key, !open])) },
   }))
   // After the refresh, a target the list does not show (search, closed group) gets no rename box later.
   const shown = groups.filter(group => isOpen(group.key)).flatMap(group => group.items.map(session => session.id))
@@ -598,7 +623,7 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
         </button>
         <button type="button" aria-pressed={!catchUp} onClick={() => update(() => ({ sideMode: 'sessions' }))}>Sessions</button>
       </div>
-      {(compact || (!catchUp && foldable.length > 0)) && <button type="button" className="side-fold" data-slot-hidden={compact && (catchUp || !foldable.length) ? '' : undefined} aria-label={anyOpen ? 'Collapse all sessions' : 'Expand all sessions'} title={anyOpen ? 'Collapse all' : 'Expand all'} onClick={() => foldAll(!anyOpen)}>{anyOpen ? <ChevronsDownUp size={16} aria-hidden="true" /> : <ChevronsUpDown size={16} aria-hidden="true" />}</button>}
+      {(compact || (!catchUp && foldGroups.length > 0)) && <button type="button" className="side-fold" data-slot-hidden={compact && (catchUp || !foldGroups.length) ? '' : undefined} aria-label={anyOpen ? 'Collapse all sessions' : 'Expand all sessions'} title={anyOpen ? 'Collapse all' : 'Expand all'} onClick={() => foldAll(!anyOpen)}>{anyOpen ? <ChevronsDownUp size={16} aria-hidden="true" /> : <ChevronsUpDown size={16} aria-hidden="true" />}</button>}
       {(compact || !catchUp) && <button type="button" className="side-active" data-slot-hidden={compact && catchUp ? '' : undefined} aria-pressed={prefs.activeOnly} title={prefs.activeOnly ? 'Show quiet sessions and tabs' : 'Fold sessions and tabs with nothing new'} aria-label="Active only" onClick={() => update(current => ({ activeOnly: !current.activeOnly }))}><ListFilter size={16} aria-hidden="true" /></button>}
     </div>}
     {organizing && <OrganizeMenu api={api} sessions={sessions.filter(session => !isArchived(session, prefs.archived))} prefs={prefs} update={update} at={organizing.at} onClose={() => setOrganizing(null)} />}
@@ -621,7 +646,7 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
           {compact && waits > 0 && <span className="rollup" id={`tablet-group-${group.key}-waiting`}>{waits} need you</span>}
         </div>
         {isOpen(group.key) && group.key === 'archived' && !group.items.length ? null : isOpen(group.key) && (group.items.length
-          ? <SessionList compact={compact} workMarks={work?.marks} items={items} now={now} activeOnly={foldQuiet(group.key)} reorder={reorder === group.key} selected={selected} prefs={prefs} update={update} onOpen={onOpen} onActions={onActions} onPaneActions={onPaneActions} onTaskMove={onTaskMove} onDropStack={onDropStack} onStackActions={onStackActions} onMove={ids => moveWithin(group.items, ids)} pinned={group.key === 'pinned'} slots={slots ?? []} canDrag={!!drag} swipe={!drawer} api={api} carry={carry} onCarry={startCarry} onDrop={dropOn} onHold={holdStart} touchOver={touchOver} renaming={renameRow} onRenamed={renamed} marks={marks} onAddPane={onAddPane} matches={matches} tabPick={tabPick} />
+          ? <SessionList waitsOn={waitsOn} compact={compact} workMarks={work?.marks} items={items} now={now} activeOnly={foldQuiet(group.key)} quietTabs={quietTabs} onToggleQuietTabs={onToggleQuietTabs} reorder={reorder === group.key} selected={selected} prefs={prefs} update={update} onOpen={onOpen} onActions={onActions} onPaneActions={onPaneActions} onTaskMove={onTaskMove} onDropStack={onDropStack} onStackActions={onStackActions} onMove={ids => moveWithin(group.items, ids)} pinned={group.key === 'pinned'} slots={slots ?? []} canDrag={!!drag} swipe={!drawer} api={api} carry={carry} onCarry={startCarry} onDrop={dropOn} onHold={holdStart} touchOver={touchOver} renaming={renameRow} onRenamed={renamed} marks={marks} onAddPane={onAddPane} matches={matches} tabPick={tabPick} />
           : !loaded ? !error && <SkeletonRows count={rememberedCount(`sidebar.${group.key}`, 2, 6)} label="Finding sessions…" className="sidebar-skeleton" meta={false} />
           : <p className="group-empty">{search ? 'No sessions or tabs match.' : group.key === 'terminals' ? 'No plain terminals. Create one with New session.' : 'Nothing here yet.'}</p>)}
         {isOpen(group.key) && quiet.length > 0 && <button type="button" className="quiet-more" aria-expanded={showQuiet} onClick={() => setQuietOpen(list => showQuiet ? list.filter(key => key !== group.key) : [...list, group.key])}>{showQuiet ? 'Fold' : 'Show'} {quiet.length} quiet {quiet.length === 1 ? 'session' : 'sessions'}</button>}
@@ -643,7 +668,7 @@ export function Sidebar({ onDeck, now: appNow, review, reminder, reminders, api,
     <footer className="sidebar-footer">
       {!compact && <RunningNow sessions={sessions} selected={selected} onOpen={onOpen} />}
       <UpdateBanner />
-      {!compact && (onSharedUsage ? <SharedUsage onOpen={onSharedUsage} /> : <Usage api={api} />)}
+      {!compact && (onSharedUsage ? <SharedUsage hidden={prefs.sidebarUsageHidden} onOpen={onSharedUsage} /> : <Usage api={api} hidden={prefs.sidebarUsageHidden} />)}
       <div className="footer-row">
         <HostMenu host={host} hosts={prefs.hosts ?? []} onChange={hosts => update(() => ({ hosts }))} />
         {compact && <>{factory}{messageAll}</>}
@@ -672,7 +697,7 @@ function projectMark(mark: ProjectMark | undefined) {
 // The stack state dot, as in the chat header's stack row (Groups.tsx).
 const STACK_DOT = { needs: 'approval', done: 'done', working: 'working', idle: 'idle' } as const
 
-function SessionList({ compact, now, activeOnly, matches, workMarks, items, reorder, selected, prefs, update, onOpen, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onMove, pinned, slots, canDrag, swipe, api, carry, onCarry, onDrop, onHold, touchOver, renaming, onRenamed, marks, onAddPane, tabPick }: { compact: boolean; tabPick?: TabPickControls; now: number; activeOnly: boolean; workMarks?: WorkLinks['marks']; onAddPane?: Props['onAddPane']; marks?: ProjectMarks; onHold: (event: React.TouchEvent, carried: Carry | null, label: string, menu: () => void) => void; touchOver: string | null; items: Session[]; reorder: boolean; selected: string | undefined; prefs: Prefs; update: Props['update']; onOpen: Props['onOpen']; onActions: Props['onActions']; onPaneActions: Props['onPaneActions']; onTaskMove: Props['onTaskMove']; onDropStack?: Props['onDropStack']; onStackActions?: Props['onStackActions']; onMove: (ids: string[]) => void; pinned: boolean; slots: string[]; canDrag: boolean; swipe: boolean; api: Api; carry: Carry | null; onCarry: (carry: Carry | null) => void; onDrop: (target: Session) => void; renaming: Moved | null; onRenamed: () => void; matches?: Map<string, SessionMatch> | null }) {
+function SessionList({ waitsOn, compact, now, activeOnly, quietTabs, onToggleQuietTabs, matches, workMarks, items, reorder, selected, prefs, update, onOpen, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onMove, pinned, slots, canDrag, swipe, api, carry, onCarry, onDrop, onHold, touchOver, renaming, onRenamed, marks, onAddPane, tabPick }: { waitsOn?: Props['waitsOn']; compact: boolean; tabPick?: TabPickControls; now: number; activeOnly: boolean; quietTabs: Props['quietTabs']; onToggleQuietTabs: Props['onToggleQuietTabs']; workMarks?: WorkLinks['marks']; onAddPane?: Props['onAddPane']; marks?: ProjectMarks; onHold: (event: React.TouchEvent, carried: Carry | null, label: string, menu: () => void) => void; touchOver: string | null; items: Session[]; reorder: boolean; selected: string | undefined; prefs: Prefs; update: Props['update']; onOpen: Props['onOpen']; onActions: Props['onActions']; onPaneActions: Props['onPaneActions']; onTaskMove: Props['onTaskMove']; onDropStack?: Props['onDropStack']; onStackActions?: Props['onStackActions']; onMove: (ids: string[]) => void; pinned: boolean; slots: string[]; canDrag: boolean; swipe: boolean; api: Api; carry: Carry | null; onCarry: (carry: Carry | null) => void; onDrop: (target: Session) => void; renaming: Moved | null; onRenamed: () => void; matches?: Map<string, SessionMatch> | null }) {
   const stackListId = useId()
   // A row with focus unmounts when its stack folds again (the selection moved out of it). Focus then goes to that stack's fold button.
   // Only a removed row counts: a blur while the row is still in the page clears the record, so focus the user moved stays put.
@@ -750,8 +775,6 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
     onDrop: (event: React.DragEvent) => { event.preventDefault(); setOver(null); onDrop(session) },
   } : {}
   const words = useWords()
-  // Active only: each session's quiet tabs fold into one row until you show them.
-  const [quietShown, setQuietShown] = useState<string[]>([])
   // A tab that waits on you shows the Needs you dot, also when only its ask (not its state) says so: the same rule as the counts.
   const statusOf = (panes: Pane[]) => { const state = status(panes, prefs.seen, selected); return state.kind !== 'approval' && waitCount(panes, now, prefs.attention) ? { ...state, kind: 'approval' as const, label: 'Needs you' } : state }
   // Ctrl/Cmd+click adds or removes a chat row, Shift+click picks a range; while choosing on touch, a tap picks.
@@ -765,7 +788,7 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
     {/* eslint-disable-next-line react-hooks/refs -- Sample the drag marker on reorder renders; state would add visible updates on pointer down and up. */}
     {(preview ? [...items].sort((a, b) => preview.indexOf(a.id) - preview.indexOf(b.id)) : items).map((session, sessionIndex) => {
       const first = session.panes[0]
-      const multi = session.panes.length > 1 || !!session.groups?.length || !!(first.done || first.from)
+      const multi = hasTabRows(session)
       const active = session.panes.some(pane => pane.id === selected)
       const state = statusOf(session.panes)
       // During a search each session shows its matching tabs, open, and the session row opens the first match (not the last-used tab).
@@ -781,14 +804,8 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
       const foldedCount = compact && multi && !open && renaming?.session !== session.id
       const countId = foldedCount ? `${stackListId}-session-${sessionIndex}` : undefined
       const toggleOpen = () => update(current => ({ expanded: { ...current.expanded, [session.id]: !open } }))
-      const quietTabs = new Set(activeOnly && multi && !only
-        ? tabs.filter(pane => isQuiet(pane, prefs.seen, selected, now, prefs.attention)).map(pane => pane.id) : [])
-      // An active helper keeps its task row visible as context.
-      for (const pane of tabs) {
-        if (pane.task && !quietTabs.has(pane.id)) quietTabs.delete(pane.task)
-      }
-      const showQuiet = quietShown.includes(session.id)
-      const visibleTab = (pane: Pane) => showQuiet || !quietTabs.has(pane.id)
+      const { quietCount = 0, showQuiet = false, visible: visibleTab = allTabsVisible } =
+        (activeOnly && !only ? quietTabs.get(session.id) : undefined) ?? {}
 
       const dropping = (over === session.id || touchOver === session.id) && !!carry
       const tag = tagDot(prefs.colors?.[session.id] ?? (session.panes.length === 1 ? prefs.colors?.[session.panes[0].id] : undefined))
@@ -800,7 +817,8 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
         const doneBy = state === 'done' ? doneByLabel(pane) : ''
         const label = pane.task ? helperLabel(pane) : `${name}${from}, Task, ${doneBy || taskStateLabel[state]}`
         const context = contextWarning(pane)
-        const named = [label, pane.coordinator && 'Coordinator', context?.label, picked && 'selected'].filter(Boolean).join(', ')
+        const waiting = waitsOn?.get(pane.id)
+        const named = [label, waiting && waitingSummary(waiting), pane.coordinator && 'Coordinator', context?.label, picked && 'selected'].filter(Boolean).join(', ')
         const source = carry?.taskSource
         const drop = !!source && canMoveInto(source, pane, session.panes, session.groups)
         const actions = (event: React.MouseEvent) => onPaneActions(pane, anchorOf(event))
@@ -820,7 +838,7 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
               <TaskFrom pane={pane} />
             </span>
             {!compact && pane.task && <span className="task-role">{taskRole(pane)}</span>}{pane.coordinator && <Network size={13} className="side-coordinator" aria-hidden="true" />}
-            <WorkMark mark={workMarks?.[pane.id]} /><CronMark pane={pane} />{tagDot(prefs.colors?.[pane.id])}
+            <WorkMark mark={workMarks?.[pane.id]} /><WaitMark waiting={waiting} /><CronMark pane={pane} />{tagDot(prefs.colors?.[pane.id])}
             <ContextMark warning={context} />{slotKey(pane.id)}
           </button>
           {controls}
@@ -830,20 +848,18 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
       }
       const rows = (list: Pane[]) => {
         const matchIds = new Set(tabs.map(pane => pane.id))
-        const roots = list.filter(pane => !pane.task && visibleTab(pane))
-        const branches = roots.flatMap(task => {
-          const children = taskChildren(task, list).filter(visibleTab)
+        const branches = taskBranches(list.filter(visibleTab)).flatMap(({ task, children }) => {
           const matching = children.filter(child => matchIds.has(child.id))
           if (!matchIds.has(task.id) && !matching.length) return []
           return [{ task, children: !only || matchIds.has(task.id) ? children : matching }]
         })
         const branch = ({ task, children }: typeof branches[number]) => <TaskBranch key={task.id} task={task} children={children} selected={selected} search={!!only} row={paneRow} />
-        const done = branches.filter(({ task, children }) => taskState(task, children) === 'done')
-        return <>{branches.filter(item => !done.includes(item)).map(branch)}
+        const { open, done } = splitTaskBranches(branches)
+        return <>{open.map(branch)}
           {done.length > 0 && <DoneTasks count={done.length} openForSelection={!!only || done.some(({ task }) => task.id === selected)}>{done.map(branch)}</DoneTasks>}
         </>
       }
-      const stacked = !only && session.groups?.length ? placesOf(tabs, session.groups).filter(place => place.panes.some(visibleTab)) : null
+      const stacked = !only && session.groups?.length ? sidebarPlaces(tabs, session.groups).filter(place => place.panes.some(visibleTab)) : null
       const draggedTab = carry?.session === session.id ? carry.taskSource : undefined
       return <li key={session.id} data-id={session.id} className={`${dragging.current === session.id ? 'dragging' : ''} ${dropping ? 'drop-over' : ''} ${carry && !carry.pane && carry.session === session.id ? 'carried' : ''}`} {...dropTarget(session)}>
         <div className={`swipe-row ${swiped === session.id ? 'swiped' : ''}`}
@@ -917,7 +933,7 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
           <button type="button" className="swipe-delete" tabIndex={swiped === session.id ? 0 : -1} onClick={() => { setSwiped(null); onActions(session, true) }}><Trash2 size={18} />Delete</button>
         </span>
         <div data-panel-active={compact && active ? true : undefined} className={`session-row ${active && !multi ? 'selected' : ''} ${multi ? 'session-head' : ''}`}>
-          {renaming?.session === session.id ? <RenameRow key={renaming.pane} api={api} moved={renaming} onDone={onRenamed} /> : <button className={!multi && tabPick?.picked.has(session.panes[0].id) ? 'session-main picked' : 'session-main'} {...dragAs(multi ? DRAG_SESSION : DRAG_PANE, multi ? session.id : session.panes[0].id, { session: session.id })} data-select-pane={multi ? undefined : session.panes[0].id} aria-current={active && !multi ? 'page' : undefined} aria-expanded={multi && !filtered ? open : undefined} aria-describedby={countId} onMouseEnter={clipTitle} onTouchStart={event => onHold(event, { session: session.id }, session.name, () => onActions(session))} onClick={event => { if (swiped) { setSwiped(null); return } if (multi && !filtered) toggleOpen(); else if (multi) onOpen(target); else pickOr(event, target.id, () => onOpen(target)) }} onContextMenu={event => { event.preventDefault(); onActions(session, false, anchorOf(event)) }}>
+          {renaming?.session === session.id ? <RenameRow key={renaming.pane} api={api} moved={renaming} target={session.panes.find(item => item.id === renaming.pane)} onDone={onRenamed} /> : <button className={!multi && tabPick?.picked.has(session.panes[0].id) ? 'session-main picked' : 'session-main'} {...dragAs(multi ? DRAG_SESSION : DRAG_PANE, multi ? session.id : session.panes[0].id, { session: session.id })} data-select-pane={multi ? undefined : session.panes[0].id} aria-current={active && !multi ? 'page' : undefined} aria-expanded={multi && !filtered ? open : undefined} aria-describedby={countId} onMouseEnter={clipTitle} onTouchStart={event => onHold(event, { session: session.id }, session.name, () => onActions(session))} onClick={event => { if (swiped) { setSwiped(null); return } if (multi && !filtered) toggleOpen(); else if (multi) onOpen(target); else pickOr(event, target.id, () => onOpen(target)) }} onContextMenu={event => { event.preventDefault(); onActions(session, false, anchorOf(event)) }}>
             {multi && !filtered && <ChevronRight size={14} className="chevron" aria-hidden="true" />}
             {(!multi || compact) && dot(state)}
             {!compact && !multi && avatar(session.name)}
@@ -926,7 +942,7 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
                 {pinned ? null : prefs.pinned.includes(session.id) && <Pin size={11} aria-label="Pinned" />}{projectMark(marks?.[session.id])}
                 {!multi && <>
                   {first.coordinator && <Network size={13} className="side-coordinator" role="img" aria-label="Coordinator" />}
-                  <WorkMark mark={workMarks?.[first.id]} /><CronMark pane={first} /><ContextMark warning={contextWarning(first)} />
+                  <WorkMark mark={workMarks?.[first.id]} /><WaitMark waiting={waitsOn?.get(first.id)} /><CronMark pane={first} /><ContextMark warning={contextWarning(first)} />
                 </>}
               </span>
               {prefs.showPaths && <span className="session-folder"><bdi dir="ltr">{session.dir}</bdi></span>}
@@ -1003,14 +1019,14 @@ function SessionList({ compact, now, activeOnly, matches, workMarks, items, reor
               </li>
             })
           : rows(session.panes)}
-          {quietTabs.size > 0 && <li><button type="button" className="quiet-more" aria-expanded={showQuiet} onClick={() => setQuietShown(list => showQuiet ? list.filter(id => id !== session.id) : [...list, session.id])}>{showQuiet ? 'Fold' : 'Show'} {quietTabs.size} quiet {quietTabs.size === 1 ? 'tab' : 'tabs'}</button></li>}</ul>}
+          {quietCount > 0 && <li><button type="button" className="quiet-more" aria-expanded={showQuiet} onClick={() => onToggleQuietTabs(session.id)}>{showQuiet ? 'Fold' : 'Show'} {quietCount} quiet {quietCount === 1 ? 'tab' : 'tabs'}</button></li>}</ul>}
       </li>
     })}
   </ul>
 }
 
 // After a merge: name the session that now holds the moved panes. Enter saves; Esc or leaving the box keeps the name.
-function RenameRow({ api, moved, onDone }: { api: Api; moved: Moved; onDone: () => void }) {
+function RenameRow({ api, moved, target, onDone }: { api: Api; moved: Moved; target?: Pane; onDone: () => void }) {
   const [name, setName] = useState(moved.name)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
@@ -1020,7 +1036,7 @@ function RenameRow({ api, moved, onDone }: { api: Api; moved: Moved; onDone: () 
     if (clean === moved.name) { onDone(); return }
     if (!SESSION_NAME.test(clean)) { setError(SESSION_NAME_HELP); return }
     setSaving(true)
-    api<{ note?: string }>('rename', { pane: moved.pane, name: clean }).then(saved => { if (saved.note) { setSaving(false); setError(`Saved. ${saved.note}`) } else onDone() }, failure => { setSaving(false); setError(errorText(failure)) })
+    api<{ note?: string }>('rename', { pane: moved.pane, name: clean, thread: target?.thread, holdEpoch: target?.holdEpoch }).then(saved => { if (saved.note) { setSaving(false); setError(`Saved. ${saved.note}`) } else onDone() }, failure => { setSaving(false); setError(errorText(failure)) })
   }
   return <form className="rename-row" onSubmit={save}>
     <input aria-label="Session name" value={name} readOnly={saving} autoFocus onFocus={event => event.currentTarget.select()} onChange={event => { setName(event.target.value); setError('') }}
@@ -1089,38 +1105,46 @@ export function resetsIn(resets: number | null) {
 }
 
 function Meter({ name, window }: { name: string; window: UsageWindow }) {
-  const percent = Math.max(0, Math.min(100, Math.round(window.percent)))
+  const percent = percentUsed(window.percent)
   const reset = resetsIn(window.resets_at)
-  const level = percent >= 90 ? 'high' : percent >= 70 ? 'warn' : ''
-  return <li className="meter" aria-label={`${name} ${window.label} limit: ${percent}% used${reset ? `, resets in ${reset}` : ''}`}>
-    <span className="meter-name">{name}</span><span className="meter-window">{window.label}</span>
-    <span className={`meter-bar ${level}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
+  const label = windowName(window)
+  return <li className="meter" aria-label={`${name} ${label}: ${percent}% used${reset ? `, resets in ${reset}` : ''}`}>
+    <span className="meter-name">{name}</span><span className="meter-window">{shortWindow(window)}</span>
+    <span className={`meter-bar ${usageTone(window)}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
     <span className="meter-value">{percent}%</span><span className="meter-reset">{reset}</span>
   </li>
 }
 
-function UsageMeters({ data, onOpen }: { data: UsageData; onOpen: () => void }) {
-  const rows = [['Claude', data.claude], ['Codex', data.codex]] as const
+function UsageMeters({ data, hidden, onOpen }: { data: UsageData; hidden: readonly string[]; onOpen: () => void }) {
+  const reported = sidebarUsageRows(data)
+  if (reported.length) {
+    const visible = visibleSidebarUsageRows(data, hidden)
+    if (!visible.length) return null
+    return <button type="button" className="usage-button" aria-label="Plan usage. Show details" onClick={onOpen}>
+      <ul className="usage">
+        {visible.map(row => <Meter key={row.id} name={row.agentName} window={row.window} />)}
+      </ul>
+    </button>
+  }
+  const empty = ['Claude', 'Codex']
   return <button type="button" className="usage-button" aria-label="Plan usage. Show details" onClick={onOpen}>
     <ul className="usage">
-      {rows.map(([name, report]) => report?.windows.length
-        ? report.windows.map(window => <Meter key={name + window.label} name={name} window={window} />)
-        : <li key={name} className="meter empty"><span className="meter-name">{name}</span><span className="meter-none">No usage report yet</span></li>)}
+      {empty.map(name => <li key={name} className="meter empty"><span className="meter-name">{name}</span><span className="meter-none">No usage report yet</span></li>)}
     </ul>
   </button>
 }
 
-function SharedUsage({ onOpen }: { onOpen: () => void }) {
+function SharedUsage({ hidden, onOpen }: { hidden: readonly string[]; onOpen: () => void }) {
   const data = useSharedUsage()
-  return data ? <UsageMeters data={data} onOpen={onOpen} /> : null
+  return data ? <UsageMeters data={data} hidden={hidden} onOpen={onOpen} /> : null
 }
 
-function Usage({ api }: { api: Api }) {
+function Usage({ api, hidden }: { api: Api; hidden: readonly string[] }) {
   const { data, refresh } = usePlanUsage(api)
   const [details, setDetails] = useState(false)
   if (!data) return null
   return <>
-    <UsageMeters data={data} onOpen={() => { void refresh(); setDetails(true) }} />
+    <UsageMeters data={data} hidden={hidden} onOpen={() => { void refresh(); setDetails(true) }} />
     {details && <UsageSheet data={data} api={api} onDone={refresh} onClose={() => setDetails(false)} />}
   </>
 }
@@ -1134,7 +1158,6 @@ export function PlanUsage({ api, onClose }: { api: Api; onClose: () => void }) {
   return <UsageSheet data={data} api={api} onDone={() => load(false)} onClose={onClose} />
 }
 
-const WINDOW_NAMES: Record<string, string> = { '5h': '5-hour limit', '7d': 'Weekly limit' }
 const when = (seconds: number) => fmtDateTime(seconds * 1000, { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })
 function MergeConfirm({ source, target, marks, onMerge, onCancel }: { source: Session; target: Session; marks?: ProjectMarks; onMerge: (keep?: Keep) => void; onCancel: () => void }) {
   const modal = useModal(true, onCancel)
@@ -1149,45 +1172,59 @@ function MergeConfirm({ source, target, marks, onMerge, onCancel }: { source: Se
   </dialog>
 }
 
-function reportedAgo(value: string | number | null) {
-  if (value === null) return ''
-  const time = typeof value === 'number' ? value * 1000 : Date.parse(value)
-  if (Number.isFinite(time) && Date.now() - time < 60000) return 'just now'
-  return Number.isFinite(time) ? ago(new Date(time).toISOString()) : ''
-}
-
 export function UsageSheet({ data, api, onDone, onClose, error, pending }: { data: UsageData; api: Api; onDone: () => Promise<void> | void; onClose: () => void; error?: string; pending?: boolean }) {
   useTetherZone()
   const modal = useModal(true, onClose)
   const [loading, setLoading] = useState(false)
-  // Refresh asks the server for a live Codex check (at most 30 s old), then redraws the meters from it.
-  // Claude's live check asks Claude Code in SDK mode (no prompt, about 15 s).
-  const reload = () => { setLoading(true); void api('usage?live=1').catch(() => {}).then(() => onDone()).finally(() => setLoading(false)) }
-  const section = (name: string, report: UsageReport | null, missing: React.ReactNode, agent: 'claude' | 'codex') => <section className="usage-detail">
-    <h3>{name}{report?.reported_at != null && <small>{report.source === 'live' ? 'Live' : 'Saved report'} · {reportedAgo(report.reported_at)}</small>}</h3>
-    {data.live_errors?.[agent] && <p className="hint">{data.live_errors[agent]}</p>}
-    {/* A sign-in or account switch changes whose limits these are: check live at once. */}
-    <AccountLogin agent={agent} api={api} account={data.accounts?.[agent]} onDone={reload} />
-    {agent === 'codex' && <CodexProviderSwitch api={api} />}
-    {report?.windows.length ? [...report.windows.map(window => {
-      const left = percentLeft(window.percent)
-      const percent = 100 - left
-      return <div key={window.label} className="usage-row">
-        <div><strong>{WINDOW_NAMES[window.label] ?? window.label}</strong><span>{percent}% used · {left}% left</span></div>
-        <span className={`meter-bar ${percent >= 90 ? 'high' : percent >= 70 ? 'warn' : ''}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
-        <small>{window.resets_at ? `Resets ${when(window.resets_at)} (in ${resetsIn(window.resets_at)})` : 'Reset time not reported'}</small>
-      </div>
-    }), !report.windows.some(window => window.label === '5h') && <p key="no-5h" className="hint">No 5-hour limit reported. {name} sends only the weekly limit for this plan.</p>] : <p className="hint">{missing}</p>}
-  </section>
+  const [refreshTick, setRefreshTick] = useState(0)
+  // Refresh asks the server for a live check of both agents (at most 30 s old), then redraws the meters from it.
+  // Claude's check sends /usage to Claude Code in SDK mode (no prompt, no cost, about 10 s); Codex's reads its app-server.
+  const reload = () => { setLoading(true); setRefreshTick(n => n + 1); void api('usage?live=1').catch(() => {}).then(() => onDone()).finally(() => setLoading(false)) }
+  const now = Date.now() / 1000
+  const section = (name: string, report: UsageReport | null, missing: string, agent: 'claude' | 'codex', noSession: string) => {
+    const age = report ? reportAge(report, now) : null
+    // live: Tether asked the agent; saved: the agent's last reply in a chat; account: the saved account list.
+    const source = report?.source === 'saved' ? `Last ${name} reply ${ageText(age) ?? 'time unknown'}`
+      : report?.source === 'account' ? `Saved account · ${ageText(age) ?? 'time unknown'}` : checkedLabel(age)
+    return <section className="usage-detail">
+      <h3>{name}{report?.reported_at != null && <small>{source}</small>}</h3>
+      {data.live_errors?.[agent] && <p className="hint">{data.live_errors[agent]}</p>}
+      {report && (age === null || age > STALE_AFTER) && <p className="hint">These figures may be out of date. Refresh to check again.</p>}
+      {/* A sign-in or account switch changes whose limits these are: check live at once. */}
+      <AccountLogin agent={agent} api={api} account={data.accounts?.[agent]} onDone={reload} />
+      {agent === 'codex' && <CodexProviderSwitch api={api} />}
+      {report?.windows.length ? report.windows.map(window => {
+        const percent = percentUsed(window.percent)
+        return <div key={window.label + windowName(window)} className="usage-row">
+          <div><strong>{windowName(window)}</strong><span>{percent}% used · {percentLeft(window.percent)}% left</span></div>
+          <span className={`meter-bar ${usageTone(window)}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
+          <small>{window.resets_at ? `Resets ${when(window.resets_at)} (in ${resetsIn(window.resets_at)})` : 'Reset time not reported'}</small>
+        </div>
+      }) : <p className="hint">{report ? `${name} reports no plan limits for this account.` : missing}</p>}
+      {report?.session_limit === false && report.windows.length > 0 && <p className="hint">{noSession}</p>}
+    </section>
+  }
   return <dialog {...modal} className="sheet" aria-labelledby="usage-title">
     <div className="sheet-heading"><h2 id="usage-title">Plan usage</h2><button type="button" className="icon-button usage-refresh" aria-label="Refresh" aria-busy={loading} disabled={loading} onClick={reload}><RefreshCw className={loading ? 'spin' : undefined} /></button><button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X /></button></div>
     <p className="sheet-sub sheet-note">Limits are for your whole account, not one session.</p>
     {error && <p className="hint" role="alert">{error}</p>}
     {pending && <p className="hint" role="status">Loading usage…</p>}
-    {section('Claude', data.claude, <>No report yet. In a Claude chat, send <code>! bash ~/apps/tmux-chat/tools/enable-claude-usage.sh</code> once. The meter fills in after the next Claude reply.</>, 'claude')}
-    {section('Codex', data.codex, 'No report yet. The meter fills in after the next Codex reply.', 'codex')}
-    <p className="hint">For Codex's full panel, send <code>/status</code> in a Codex chat. It opens in the terminal.</p>
-    <section className="usage-detail"><h3>Antigravity</h3><AntigravityProviderSwitch api={api} /></section>
+    {section('Claude', data.claude, 'No reply from Claude yet. Tether asks Claude Code for its /usage figures every 10 minutes.', 'claude', 'No session limit on this account right now.')}
+    {section('Codex', data.codex, 'No reply from Codex yet. Tether asks Codex for its /status figures every 10 minutes.', 'codex', 'No 5-hour limit on this account right now.')}
+    <p className="hint">These are the figures <code>/usage</code> shows in Claude and <code>/status</code> shows in Codex.</p>
+    <section className="usage-detail">
+      <h3>Antigravity{data.gemini?.reported_at != null && <small>Last Gemini report {ageText(reportAge(data.gemini, now)) ?? 'time unknown'}</small>}</h3>
+      <AntigravityProviderSwitch api={api} refresh={refreshTick} />
+      {data.gemini?.windows.length ? data.gemini.windows.map(window => {
+        const percent = percentUsed(window.percent)
+        return <div key={'gemini:' + window.label + windowName(window)} className="usage-row">
+          <div><strong>{windowName(window)}</strong><span>{percent}% used · {percentLeft(window.percent)}% left</span></div>
+          <span className={`meter-bar ${usageTone(window)}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
+          <small>{window.resets_at ? `Resets ${when(window.resets_at)} (in ${resetsIn(window.resets_at)})` : 'Reset time not reported'}</small>
+        </div>
+      }) : null}
+    </section>
+    <section className="usage-detail"><h3>Urgent calls</h3><CallsSetup api={api} /></section>
   </dialog>
 }
 

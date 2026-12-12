@@ -95,11 +95,27 @@ diff is ignored.
 ## R14: Tests stop their private tmux servers
 - Paths: `^server/test_.*\.py$`
 - Text: `new-session`
-- Check: Use `private_tmux` from `server/test_tmux_isolation.py`. The detached watcher starts each server as its own foreground child on a private socket with `-f /dev/null`. Clients use `-N` to prevent replacement servers. The watcher reaps its children before it removes their folders, even if `timeout` kills the test process.
-- Incident: B465; note test-tmux-leak.md
+- Check: Use `private_tmux` from `server/test_tmux_isolation.py`. The detached watcher starts each server as its own foreground child on a private socket with `-f /dev/null`. Clients use `-N` to prevent replacement servers. The watcher reaps its children before it removes their folders, even if `timeout` kills the test process. It also stops processes that leave the pane tree, such as the Codex app-server daemon: the server is their subreaper on Linux, and the `TMUX_TMPDIR` tag finds them after the server exits.
+- Incident: B465; note test-tmux-leak.md. B632, 2026-11-28: live probes left 28 Codex app-server daemons running.
 
 ## R15: Files claims the final name without replacing it
 - Paths: `^server/files\.py$`
 - Text: `\bos\.(rename|replace)\(|\b(rename_noreplace|copy_item|copy_tree)\(`
-- Check: Run `test_files`. For Rename, Move, Copy and Duplicate, a writer at the regular or numbered path survives publication. Copy and Duplicate preserve read-only folder modes. A nested write error leaves no partial result. Opening the destination reclaims a stage after the copy process stops and keeps one that is still active. Copy works across filesystems and a cross-filesystem Move preserves the source.
-- Incident: B710
+- Check: Run `test_files`. For Rename, Move, Copy and Duplicate, a writer at the regular or numbered path survives publication. Copy and Duplicate preserve read-only folder modes. A nested write error leaves no partial result. Opening the destination reclaims a stage after the copy process stops and keeps one that is still active. A stop before the lease record is written leaves an empty lease: opening the folder removes it with an empty stage and keeps a stage that is not empty. Copy works across filesystems and a cross-filesystem Move preserves the source.
+- Incident: B710, B736
+
+## R16: Runtime theme styles win by specificity, not by their place in the page
+- Paths: `^ui/(vite\.config\.ts|index\.html|src/.*\.tsx?)$`
+- Text: `createElement\(['"]style['"]\)|rel="stylesheet"|body-stylesheet|:root:root`
+- Check: Run `ui/test_colour_scheme_ui.cjs` against a build, not the dev server: only the build moves the app stylesheet to the end of `<body>`. App CSS < scheme (`schemes.ts`) < layout theme (`layouts.ts`) in light, forced dark and system dark. A runtime `<style>` that must beat the app CSS needs a more specific selector; a later place in `<head>` does not win.
+- Incident: 2026-12-03, branch appearance-colours commit 42e737c0. ce075fee moved the stylesheet into `<body>` on 2026-11-11, and every colour scheme except Claude stopped showing in the built app.
+
+## R17: A deploy that touches urgent calls checks that calls can ring on the live service
+- Paths: `^server/(briskbot_calls|call_setup|call_driver|call_worker|urgent_call|urgent_call_api)\.py$|^server/deploy/tether-call\.service$`
+- Check: After the deploy, run `python3 scripts/check_calls.py` on the Tether host. It must exit 0: `available` (BriskBot connected) and `ready` (the speech worker answers) are both true on the live service. A test on a scratch store does not show this.
+- Incident: B350 (d5918d9d) shipped with calls off: the live service had no BriskBot settings and no call worker ran. The deploy check tested answers on a scratch store. Fix and in-app setup: B1143.
+
+## R18: A test or live probe never gives an agent the account home with test folders
+- Paths: `^server/(unittest_environment|unittest_isolated|test_tmux_isolation)\.py$`
+- Check: Run `test_unittest_isolation.AccountHomeGuardTest`. `isolate()` sets no `XDG_*_HOME`, so a child given another HOME uses that HOME's folders. A test fails when it changes a shell rc file or `.gitconfig` in the account home, or leaves a link out of the home or a mention of its temp folder in `~/.local/bin`. The failure prints the fix command; the guard never rewrites the link. Run `readlink ~/.local/bin/claude` after a live probe that starts Claude with the real HOME.
+- Incident: B1202, 2026-12-08. A one-off B1196 probe imported `unittest_isolated`, then started Claude in `private_tmux` with the real HOME. Claude kept the test `XDG_DATA_HOME` and linked the real `~/.local/bin/claude` into the temp folder. Every `claude` call failed until a hand repair.

@@ -1,4 +1,5 @@
 import type { PipecatClient } from '@pipecat-ai/client-js'
+import { audioLevel } from './audioLevel'
 import { DeviceVoice, type VoiceKind } from './deviceVoice'
 
 const fridayPeerConnections = new Set<RTCPeerConnection>()
@@ -22,18 +23,24 @@ export type AgentTurn = 'listening' | 'thinking' | 'speaking'
 export type ToolResult = Record<string, unknown>
 export type ToolHandler = (args: Record<string, unknown>) => Promise<ToolResult>
 export const UNBOUND_APPROVAL = 'Friday could not check which request you meant. Nothing was decided.'
+export const UNBOUND_SEND = 'This send has no confirmed chat. Nothing was sent.'
 export interface AgentMetrics { turn: number; stop_to_first_audio: number; stt: number; llm_ttft: number; tts_ttfb: number }
-export interface AgentEvent { id: string; chat: string; kind: 'approval' | 'question' | 'plan' | 'done' | 'error'; text: string; priority: 'now' | 'idle' }
+// Speech order (B347, Mak's design Q9): answers to Mak first, then the thinking chat ('plan'), then all other news in
+// arrival order. 'now' is the old approval level; the server files it with the other news.
+export interface AgentEvent { id: string; chat: string; kind: 'approval' | 'question' | 'plan' | 'done' | 'error'; text: string; priority: 'now' | 'idle' | 'plan' }
+export type SayPriority = 'answer' | 'plan' | 'idle'
+/** The thinking chat Friday passes Mak's words to, while it does (null: Friday answers itself). */
+export interface AgentThinking { id: string; title: string }
 // Kept small: the state goes into the LLM prompt on most turns (about 7 ms per token on this CPU).
 export interface AgentChats {
   target: string
-  busy: string[]
+  groups: { name: string; count: number; chats: string[] }[]
+  group_members: Record<string, { chat: string; pane: string; thread: string | null }[]>
   needs: { chat: string; needs: string }[]
-  idle: number
   approvals: { chat: string; pane: string; ticket: string }[]
 }
 export interface AgentChatList { target: string; chats: string[]; sessions: string[] }
-export interface AgentShowDraft { id: string; rev: number }
+export interface AgentShowDraft { id: string; rev: number; request?: string }
 type PeerChannel = { pc_id?: string | null; dc?: RTCDataChannel | null }
 
 export interface AgentEvents {
@@ -43,9 +50,13 @@ export interface AgentEvents {
   onBotText: (text: string, fresh: boolean) => void
   onMetrics?: (metrics: AgentMetrics) => void
   onVoice?: (kind: VoiceKind | null) => void
-  onShowDraft?: (draft: AgentShowDraft) => void
+  onShowDraft?: (draft: AgentShowDraft, onShown?: () => void) => void
+  onThinking?: (thinking: AgentThinking | null) => void
+  onThinkWatch?: (id: string, n: number) => void
   onApprovalBinding?: () => void
   onClosed: (reason: string) => void
+  /** Reports a nonfatal error during an open call. */
+  onWarning?: (reason: string) => void
   tools: Record<string, ToolHandler>
 }
 
@@ -61,6 +72,8 @@ export async function agentReady(): Promise<{ ok: boolean; error?: string }> {
     return typeof error === 'string' && error ? { ok: false, error } : { ok: false }
   } catch { return { ok: false } }
 }
+
+export class FridayRefused extends Error {}
 
 export class FridayAgent {
   turn: AgentTurn = 'listening'
@@ -121,7 +134,7 @@ export class FridayAgent {
   level() {
     if (this.isMuted && this.turn !== 'speaking') return 0
     const bot = this.voice.kind ? this.voice.level() : this.botLevel
-    return Math.min(1, (this.turn === 'speaking' ? bot : this.micLevel) * 3)
+    return audioLevel((this.turn === 'speaking' ? bot : this.micLevel) * 3)
   }
 
   /** Connect the call. Mic denial stays a DOMException. */
@@ -146,6 +159,8 @@ export class FridayAgent {
     }) as InstanceType<typeof SmallWebRTCTransport> & PeerChannel
     this.transport = transport
     this.approvalConnection = null
+    let opened = false
+    let onStartDrop: (() => void) | undefined
     const client = new PipecatClient({
       transport,
       enableMic: !this.isMuted,
@@ -156,8 +171,8 @@ export class FridayAgent {
           this.audio.srcObject = new MediaStream([track])
           void this.audio.play().catch(() => {})
         },
-        onLocalAudioLevel: level => { this.micLevel = level },
-        onRemoteAudioLevel: level => { this.botLevel = level },
+        onLocalAudioLevel: level => { this.micLevel = audioLevel(level) },
+        onRemoteAudioLevel: level => { this.botLevel = audioLevel(level) },
         onUserStartedSpeaking: () => this.setTurn('listening'),
         onUserStoppedSpeaking: () => this.setTurn('thinking'),
         // Messages sent before the data channel opens are dropped, so tell the server the voice mode again here.
@@ -175,7 +190,29 @@ export class FridayAgent {
         },
         onServerMessage: (message: { t?: string; d?: unknown }) => {
           if (message?.t === 'metrics') this.events.onMetrics?.(message.d as AgentMetrics)
-          else if (message?.t === 'show_draft') this.events.onShowDraft?.(message.d as AgentShowDraft)
+          else if (message?.t === 'show_draft' && !this.closed) {
+            const draft = message.d as AgentShowDraft | null
+            if (!draft || typeof draft.id !== 'string' || !Number.isSafeInteger(draft.rev)) return
+            const channel = transport.dc
+            this.events.onShowDraft?.(draft, typeof draft.request === 'string' && draft.request ? () => {
+              // A delayed render belongs to the call and channel that asked for it.
+              if (!this.closed && this.transport === transport && channel === transport.dc && channel?.readyState === 'open') {
+                this.send('draft_shown', draft)
+              }
+            } : undefined)
+          }
+          else if (message?.t === 'thinking') this.events.onThinking?.((message.d as AgentThinking | null) ?? null)
+          else if (message?.t === 'think_watch' && !this.closed) {
+            const watch = message.d as { id?: unknown; n?: unknown } | null
+            if (this.events.onThinkWatch && typeof watch?.id === 'string' && watch.id &&
+                typeof watch.n === 'number' && Number.isSafeInteger(watch.n) && watch.n > 0) {
+              const channel = transport.dc
+              this.events.onThinkWatch(watch.id, watch.n)
+              if (!this.closed && this.transport === transport && channel === transport.dc && channel?.readyState === 'open') {
+                this.send('think_watch_started', { id: watch.id, n: watch.n })
+              }
+            }
+          }
           else if (message?.t === 'approval_binding') {
             const peer = (message.d as { peer?: unknown } | null)?.peer
             const channel = transport.dc
@@ -191,8 +228,25 @@ export class FridayAgent {
           // The server heard no words (noise, echo, or a short overlap): no reply comes, so stop showing thinking.
           else if (message?.t === 'idle') { if (this.turn === 'thinking') this.setTurn('listening') }
         },
-        onDisconnected: () => { this.approvalConnection = null; void this.stopStats(); if (!this.closed) this.events.onClosed('Friday hung up.') },
-        onError: message => { if (!this.closed) this.events.onClosed(String((message.data as { message?: string })?.message ?? 'Friday stopped.')) },
+        onDisconnected: () => {
+          this.approvalConnection = null
+          void this.stopStats()
+          if (this.closed) return
+          if (opened) this.events.onClosed('Friday hung up.')
+          else onStartDrop?.()
+        },
+        onError: message => {
+          if (!opened || this.closed) return
+          const data = message.data as { fatal?: unknown; error?: unknown; message?: unknown } | null
+          if (data?.fatal === true) {
+            this.events.onClosed(typeof data?.message === 'string' && data.message ? data.message : 'Friday stopped.')
+          } else {
+            const reason = [data?.error, data?.message].find(
+              (value): value is string => typeof value === 'string' && value.length > 0,
+            ) ?? 'Friday stopped.'
+            this.events.onWarning?.(reason)
+          }
+        },
       },
     })
     this.client = client
@@ -216,9 +270,18 @@ export class FridayAgent {
           peers.add(this)
         }
       }
+      let dropTimer: ReturnType<typeof setTimeout> | undefined
+      const dropped = new Promise<never>((_, reject) => {
+        onStartDrop = () => {
+          // Give the transport's connect rejection a chance to carry the real reason.
+          dropTimer ??= setTimeout(() => reject(new Error('Friday hung up.')), 0)
+        }
+      })
       try {
-        await withTimeout(client.connect(), 20000, 'Friday did not answer.')
+        await withTimeout(Promise.race([client.connect(), dropped]), 20000, 'Friday did not answer.')
       } finally {
+        onStartDrop = undefined
+        clearTimeout(dropTimer)
         window.RTCPeerConnection = OriginalPeerConnection
       }
     } catch (failure) {
@@ -227,9 +290,20 @@ export class FridayAgent {
         for (const track of Object.values(client.tracks().local)) track?.stop()
       } catch { /* Tracks may be unavailable before device initialization finishes. */ }
       try { void client.disconnect().catch(() => {}) } catch { /* Preserve the startup failure. */ }
+      const cause = failure && typeof failure === 'object' && 'cause' in failure ? failure.cause : undefined
+      if (cause && cause instanceof Response && cause.status >= 400 && cause.status < 500) {
+        const fallback = `Friday refused the call (status ${cause.status}).`
+        let message = fallback
+        try {
+          const body = await withTimeout(cause.json(), 2000, fallback) as { error?: unknown } | null
+          if (typeof body?.error === 'string') message = body.error.trim() || fallback
+        } catch { /* The response may not contain readable JSON. */ }
+        throw new FridayRefused(message)
+      }
       throw failure
     }
     if (!this.closed && !this.statsStop) this.statsTimer = setInterval(() => { void this.reportStats() }, 5000)
+    opened = true
   }
 
   private reportStats() {
@@ -290,7 +364,7 @@ export class FridayAgent {
     })
   }
 
-  send(t: 'state' | 'event' | 'say' | 'note' | 'voice' | 'spoken' | 'interrupt' | 'stats' | 'bye', d: unknown) {
+  send(t: 'state' | 'event' | 'say' | 'note' | 'voice' | 'spoken' | 'interrupt' | 'stats' | 'bye' | 'draft_shown' | 'think_watch_started', d: unknown) {
     try { this.client?.sendClientMessage(t, d) } catch { /* not connected yet */ }
   }
   private hasApprovalBinding() {
@@ -300,10 +374,10 @@ export class FridayAgent {
   }
   state(chats: AgentChats) {
     const { approvals, ...state } = chats
-    this.send('state', this.hasApprovalBinding() ? { ...state, approvals } : state)
+    this.send('state', { ...state, send_binding: true, close_binding: true, ...(this.hasApprovalBinding() ? { approvals } : {}) })
   }
   event(event: AgentEvent) { this.send('event', event) }
-  say(text: string) { this.send('say', { text }) }
+  say(text: string, priority?: SayPriority) { this.send('say', priority ? { text, priority } : { text }) }
   note(text: string) { this.send('note', { text }) }
   /** Stop Friday now. Phones on speaker often hide the user's voice from the server, so a tap must work too. */
   interrupt(source = 'tap', phase?: string) { this.send('interrupt', { source, ...(phase !== undefined ? { phase } : {}) }); this.voice.stop(); this.setTurn('listening') }

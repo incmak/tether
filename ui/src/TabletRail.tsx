@@ -5,8 +5,8 @@ import { useModal } from './hooks'
 import { useBacklogNews } from './backlogNews'
 import { PhoneNavigation, type PhoneNavigationProps } from './PhoneTabs'
 import { RunningList, UsageSheet, runningPanes, runningSummary, type Session } from './Sidebar'
-import { usePlanUsage } from './usage'
-import type { WorkLinks } from './WorkBoard'
+import { highestPlanUsage, sidebarUsageRows, usePlanUsage, visibleSidebarUsageRows } from './usage'
+import type { WorkLinks } from './WorkTrigger'
 import './TabletRail.css'
 
 interface Props {
@@ -22,6 +22,7 @@ interface Props {
   reminders: { due: number; onOpen: () => void }
   work?: WorkLinks
   usageOpen: boolean
+  usageHidden: readonly string[]
   onOpenUsage: () => void
   onCloseUsage: () => void
   onSettings: () => void
@@ -47,9 +48,9 @@ function RunningSheet({ running, selected, onOpen, onClose }: { running: ReturnT
   </dialog>
 }
 
-const NO_USAGE = { claude: null, codex: null }
+const NO_USAGE = { claude: null, codex: null, gemini: null }
 
-export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp, sessions, selected, onOpenPane, onBacklog, reminders, work, usageOpen, onOpenUsage, onCloseUsage, onSettings }: Props) {
+export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp, sessions, selected, onOpenPane, onBacklog, reminders, work, usageOpen, usageHidden, onOpenUsage, onCloseUsage, onSettings }: Props) {
   const { open, fresh } = useBacklogNews(api)
   const usage = usePlanUsage(api)
   const [showRunning, setShowRunning] = useState(false)
@@ -57,8 +58,9 @@ export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp,
   const running = runningPanes(sessions)
   const working = running.filter(item => item.pane.state === 'Working').length
   const runningTone = running.length > working ? 'attention' : working ? 'working' : ''
-  const windows = [usage.data?.claude, usage.data?.codex].flatMap(report => report?.windows ?? [])
-  const highest = windows.length ? Math.min(100, Math.round(windows.reduce((max, window) => Math.max(max, window.percent), 0))) : null
+  // The highest of the visible agents' headline figures, matching the desktop rail.
+  const highest = highestPlanUsage(usage.data, usageHidden)
+  const allUsageHidden = sidebarUsageRows(usage.data).length > 0 && visibleSidebarUsageRows(usage.data, usageHidden).length === 0
 
   return <>
     <nav className="tablet-rail" aria-label="Tether">
@@ -82,8 +84,8 @@ export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp,
       <span className="tablet-rail-spacer" aria-hidden="true" />
       {hasAgents && <RailItem label="Running" name={`Running now: ${runningSummary(running)}`}
         figure={<><span className={`running-mark ${runningTone}`} />{working}</>} onClick={() => setShowRunning(true)} />}
-      <RailItem label="Usage" name={highest === null ? 'Plan usage' : `Plan usage, highest ${highest}% used`}
-        figure={highest === null ? '–' : <span className={highest >= 80 ? 'tablet-rail-attention' : undefined}>{highest}%</span>} onClick={onOpenUsage} />
+      {!allUsageHidden && <RailItem label="Used" name={highest === null ? 'Plan usage' : `Plan usage, highest ${highest}% used`}
+        figure={highest === null ? '–' : <span className={highest >= 80 ? 'tablet-rail-attention' : undefined}>{highest}%</span>} onClick={onOpenUsage} />}
       <RailItem label="Settings" figure={<Settings size={20} />} onClick={onSettings} />
     </nav>
     {hasAgents && showRunning && <RunningSheet running={running} selected={selected} onOpen={onOpenPane} onClose={() => setShowRunning(false)} />}

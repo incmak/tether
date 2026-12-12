@@ -33,9 +33,22 @@ OTHER = '2f8fad5b-d9cb-469f-a165-70867728950e'
 REVIEW_SEND = server.review_send
 UNCONFIRMED_HELPER = "Tether cannot confirm that helper's conversation right now. Try again in a moment."
 UNCONFIRMED_OWNER = "Tether cannot confirm this tab's conversation right now. Try again in a moment."
+REVIEWER_SEND_ERROR = (
+    'That tab is a reviewer. Tether sends each review request and counts the round. '
+    'Commit your work and end your turn with a clean tree; Tether then asks the reviewer. To pause the review, use hold.'
+)
 
 
 class PaneOptionsTests(unittest.TestCase):
+    def test_only_a_dict_marks_a_test_tab(self):
+        records = (None, {'kind': 'helper'}, {'test': True}, {'test': 'claude'}, {'test': []},
+                   {'test': {}}, {'kind': 'helper', 'test': {'agent': 'claude'}})
+        options = {f'%{i}': helpers.PaneOptions(record) for i, record in enumerate(records)}
+        for record, expected in zip(records, (False, False, False, False, False, True, True)):
+            with self.subTest(record=record):
+                self.assertIs(helpers.is_test(record), expected)
+        self.assertEqual(helpers.test_panes(options), {'%5', '%6'})
+
     def test_read_panes_preserves_done_author_and_existing_columns(self):
         rows = f'%12\tuser\treviewer\t\t$1\t{OWNER}\t{HELPER}\t123\tagent\n%13\t\t\t\t$1\t\t\t\t\n'
         run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=rows))
@@ -54,6 +67,8 @@ class Tmux:
 
     def __call__(self, args, **kwargs):
         self.calls.append((args, kwargs))
+        if args == [paths.TMUX, 'display-message', '-p', '#{pid}:#{start_time}']:  # auto_resume.server_id on a close
+            return subprocess.CompletedProcess(args, 0, stdout='10:20\n')
         if args[:4] == [paths.TMUX, 'display-message', '-p', '-t'] and args[5] == '#{pane_pid}\t#{pane_current_command}':
             assert kwargs == dict(capture_output=True, text=True, timeout=5)
             command = self.commands.get(args[4])
@@ -109,6 +124,8 @@ class HelperTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        self.review_file = self.root / 'review-links.json'
+        self.enterContext(patch.object(review_links, 'FILE', self.review_file))
         self.entries = [dict(id='%12', agent='codex', thread=OWNER, codex_binding='open', writable=True),
                         dict(id='%13', agent='claude', thread=HELPER, registry='/fake/13.json',
                              codex_binding='open', writable=True)]
@@ -131,6 +148,7 @@ class HelperTests(unittest.TestCase):
         record.update(changes)
         self.run.options['%13'] = json.dumps(record)
         self.run.calls.clear()
+        self.original = record
         return record
 
     def request(self, action, *, real_response=False, headers=None, peer='127.0.0.1', **body):
@@ -150,6 +168,15 @@ class HelperTests(unittest.TestCase):
         handler.respond = Mock()
         handler.do_POST()
         return handler.respond.call_args.args
+
+    def reported_saves(self):
+        """The report stamps that saves wrote; fails when a save changed anything else in the record."""
+        stamps, original = [], dict(self.original)
+        for args in self.run.saves():
+            saved = json.loads(args[-1])
+            stamps.append(saved.pop('reported_at'))
+            self.assertEqual(saved, original)
+        return stamps
 
     def poll(self, now=1010, caller=True):
         return helpers.poll({'pane': '%13', 'session': '%12'}, self.entries[0] if caller else None,
@@ -270,7 +297,8 @@ class HelperTests(unittest.TestCase):
         self.status.return_value = {'state': 'Idle'}
         self.reply.return_value = 'New reply'
         self.assertEqual(self.poll(), dict(status='finished', pane='%13', reply='New reply', truncated=False))
-        self.assertEqual(self.run.saves(), [])
+        self.assertEqual(self.reported_saves(), [1010])
+        self.run.calls.clear()
         # A send writes nothing until the helper is confirmed, so a parallel wait never sees a send that fails.
         code, payload = self.request('send')
         self.assertEqual((code, payload['error']), (503, 'That helper is still starting. Try again in a moment.'))
@@ -331,6 +359,77 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(self.request('send', message=message)[0], 200)
             self.assertEqual(self.send.call_args.args[1], message)
 
+    def link_reviewer(self, thread=HELPER):
+        review_links.add(worker='%12', worker_thread=OWNER, reviewer='%13', reviewer_thread=thread,
+                         name='Review the work', agent='codex')
+
+    def assert_reviewer_send_refused(self):
+        record = self.run.record()
+        review_rows = self.review_file.read_bytes()
+        self.assertEqual(self.request('send'), (400, {'error': REVIEWER_SEND_ERROR}))
+        self.send.assert_not_called()
+        self.assertEqual(self.run.record(), record)
+        self.assertEqual(self.review_file.read_bytes(), review_rows)
+
+    def test_agent_send_refuses_live_reviewer_and_wait_still_works(self):
+        self.entries[1]['helper'] = 'reviewer'
+        self.link_reviewer(thread=None)
+        for thread in (None, HELPER):
+            with self.subTest(helper_thread=thread):
+                self.reset_record(helper_thread=thread)
+                self.assert_reviewer_send_refused()
+        self.assertEqual(self.request('wait')[0], 200)
+        self.send.assert_not_called()
+
+    def test_agent_send_refuses_held_reviewer_without_role(self):
+        self.link_reviewer()
+        self.assertTrue(review_links.hold('%12', '%13'))
+        self.assert_reviewer_send_refused()
+
+    def test_agent_send_delivers_to_a_source_reviewer_without_an_owner_record(self):
+        # New task with Review on (browser) writes no helper record for the new tab: the link's source flag decides.
+        review_links.add(worker='%14', reviewer='%13', reviewer_thread=HELPER, name='Review the work', agent='codex',
+                         source=True)
+        self.assertEqual(self.request('send')[0], 200)
+        self.send.assert_called_once()
+
+    def test_agent_send_refuses_a_plain_link_without_an_owner_record(self):
+        review_links.add(worker='%14', reviewer='%13', reviewer_thread=HELPER, name='Review the work', agent='codex')
+        self.assert_reviewer_send_refused()
+
+    def test_agent_send_delivers_to_a_helper_that_reviews_its_own_helper(self):
+        self.run.options['%14'] = json.dumps(dict(owner_pane='%13', sent_at=1000))
+        review_links.add(worker='%14', reviewer='%13', reviewer_thread=HELPER, name='Review the work', agent='codex')
+
+        with patch.object(review_links, 'mark_parent_send') as stamp, \
+                patch.object(review_links, 'agent_prompt') as mark:
+            self.assertEqual(self.request('send'), (200, {'sent': True, 'pane': '%13', 'delivery': 'queued'}))
+        self.send.assert_called_once_with(self.entries[1], 'Follow up', 'Idle', held=True)
+        stamp.assert_called_once_with('%13', worker_thread=HELPER)
+        mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER)
+
+    def test_agent_send_refuses_a_reviewer_when_its_worker_has_a_different_owner(self):
+        self.run.options['%14'] = json.dumps(dict(owner_pane='%12', sent_at=1000))
+        review_links.add(worker='%14', reviewer='%13', reviewer_thread=HELPER, name='Review the work', agent='codex')
+
+        self.assert_reviewer_send_refused()
+
+    def test_agent_send_refuses_reviewer_role_after_link_stops(self):
+        self.entries[1]['helper'] = 'reviewer'
+        self.link_reviewer()
+        self.assertTrue(review_links.remove('%12', '%13'))
+        self.assert_reviewer_send_refused()
+
+    def test_agent_send_ignores_review_link_for_a_previous_conversation(self):
+        self.link_reviewer(thread=OTHER)
+        self.assertEqual(self.request('send')[0], 200)
+        self.send.assert_called_once_with(self.entries[1], 'Follow up', 'Idle', held=True)
+
+    def test_agent_send_delivers_to_an_advisor(self):
+        self.entries[1]['role'] = 'advisor'  # discovery uses this for both advisor marks
+        self.assertEqual(self.request('send')[0], 200)
+        self.send.assert_called_once_with(self.entries[1], 'Follow up', 'Idle', held=True)
+
     def test_agent_send_stamps_the_review_cap_before_delivery_and_keeps_it_on_failure(self):
         # B292: a parent's turn can finish before the send returns, so the stamp must already be stored. A failed
         # send keeps it: the upgrade pause then holds for at most AGENT_PROMPT_TTL.
@@ -361,6 +460,10 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(self.request('send')[0], 409)
             mark.assert_not_called()
             self.reset_record()
+            self.assertEqual(self.request('send')[0], 200)
+            mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER)
+            mark.reset_mock()
+            self.entries[0]['helper'] = 'reviewer'
             self.assertEqual(self.request('send')[0], 200)
             mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER)
             # A guessed owner id is no proof for a review grant.
@@ -632,7 +735,8 @@ class HelperTests(unittest.TestCase):
                         self.assertEqual(result, dict(status='no_turn', pane='%13', state=state))
                         self.assertNotIn('reply', result)
                     self.assertEqual(self.poll(now), result)
-                    self.assertEqual(self.run.saves(), [])
+                    # A finished poll writes only the report stamp (B1244); nothing else binds or changes.
+                    self.assertEqual(self.reported_saves(), [now] if expected == 'finished' else [])
             self.reply.return_value = '😀' * (helpers.MAX_REPLY + 1)
             self.assertEqual(len(self.poll()['reply']), helpers.MAX_REPLY)
             self.assertTrue(self.poll()['truncated'])
@@ -765,7 +869,7 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(calls[0][5], '@chat_name')
             if record is not None:
                 self.assertEqual(calls[2][5], helpers.OPTION)
-                self.assertEqual(json.loads(calls[2][6]), owner)
+                self.assertEqual(json.loads(calls[2][6]), dict(owner, agent='claude'))
                 self.assertEqual(calls[3][1], 'send-keys')
             else:
                 self.assertEqual(calls[1][1], 'send-keys')

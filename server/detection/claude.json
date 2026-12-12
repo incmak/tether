@@ -2,8 +2,13 @@
   "version": 1,
   "comment": "Claude status area, dialogs, model picker details, and startup banner.",
   "patterns": {
+    "AUTO_BLOCK_NOTICE": {
+      "regex": "^⚠ Claude Code will automatically block this request in (\\d+):([0-5]\\d), to avoid holding up an unattended session$",
+      "flags": [],
+      "comment": "Read the auto-block countdown on a Claude permission prompt."
+    },
     "SPINNER": {
-      "regex": "^[✻✶✽✢·*]\\s+[A-Z][\\w']*…",
+      "regex": "^[✻✶✽✢·*]\\s+[^\\W\\d_](?:[^\\W\\d_]|[-'’ ])*…(?:\\s*\\((?:\\d+(?:h|m|s)\\b|[↑↓]\\s*\\d)|\\s*$)",
       "flags": [],
       "comment": "Find an active Claude spinner at the start of a status row."
     },
@@ -54,9 +59,9 @@
       "comment": "Read the level on the Claude effort slider."
     },
     "PERMISSIONS_TAB_ROW": {
-      "regex": "^\\s*Permissions\\s{2,}(Recently blocked|Allow)\\b",
+      "regex": "^\\s*Permissions\\s{2,}(\\S)",
       "flags": [],
-      "comment": "Read the first tab after the Permissions heading."
+      "comment": "Find the Permissions tab row, even when a tab name is unknown."
     },
     "PERMISSIONS_HINT": {
       "regex": "\\bEsc\\b.*(?:cancel|close|appl(?:y|ies))|←/→.*(?:switch|tabs?)",

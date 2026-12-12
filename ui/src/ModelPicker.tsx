@@ -16,17 +16,19 @@ const title = (level: string) => level[0].toUpperCase() + level.slice(1)
 const costly = new Set(['max', 'ultra'])
 
 type Busy = { kind: 'model' | 'effort'; value: string }
-type Frame = { className: string; label: string; busy?: boolean; onClose: () => void; onKeyDown: (event: React.KeyboardEvent<HTMLElement>) => void; children: ReactNode }
+/** A popover or sheet that a composer pill opens. `titleId` names the sheet's heading (default: the model picker's). */
+export type Frame = { className: string; label: string; titleId?: string; busy?: boolean; onClose: () => void; onKeyDown?: (event: React.KeyboardEvent<HTMLElement>) => void; children: ReactNode }
 
 /**
  * Model and effort for one tab. A popover above the composer pill on a wide screen, a bottom sheet on a phone.
  * Choosing a model or an effort level applies it at once; the terminal switch takes about a second.
  */
-export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort, advisor, onClose, onApplied, onContinue }: {
-  api: Api; pane: Pane; thread: string | null; at?: Anchor; currentLabel?: string; currentEffort?: string; advisor?: Footer['advisor']
-  onClose: () => void; onApplied: (message: string, shown: boolean) => void; onContinue?: () => void
+export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, currentEffort, advisor, onClose, onApplied, onContinue }: {
+  api: Api; pane: Pane; thread: string | null; holdEpoch?: string; at?: Anchor; currentLabel?: string; currentEffort?: string; advisor?: Footer['advisor']
+  onClose: () => void; onApplied: (message: string, shown: boolean, wrap: boolean) => void; onContinue?: () => void
 }) {
   const [data, setData] = useState<ModelOptions | null>(() => cachedFor(pane.agent, currentLabel, currentEffort))
+  const [optionsEpoch, setOptionsEpoch] = useState(holdEpoch)
   const [loading, setLoading] = useState(!data)
   const [busy, setBusy] = useState<Busy | null>(null)
   const [note, setNote] = useState<{ text: string; error?: boolean } | null>(null)
@@ -49,13 +51,14 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
 
   const reread = useRef<string | undefined>(undefined)
   const load = useCallback(() => {
-    api<ModelOptions>('model-options', { session: pane.id, thread }).then(result => {
+    api<ModelOptions>('model-options', { session: pane.id, thread, holdEpoch }).then(result => {
       if (!live.current) return
       store(pane.agent, result)
       reread.current = footer.current.currentLabel  // this read already looked for the live model
+      setOptionsEpoch(holdEpoch)
       setData(markCurrent(result, footer.current.currentLabel, footer.current.currentEffort)); setLoading(false)
     }, failure => { if (live.current) { setNote({ text: errorText(failure), error: true }); setLoading(false) } })
-  }, [api, pane.id, pane.agent, thread])
+  }, [api, pane.id, pane.agent, thread, holdEpoch])
   const refresh = () => { setLoading(true); setNote(null); load() }
   useEffect(() => { if (!data) load() }, [])  // eslint-disable-line react-hooks/exhaustive-deps -- first open only
   // The live model left the list (changed in the terminal): read the list once more for that model.
@@ -79,15 +82,16 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
     setBusy(next); setNote(null)
     try {
       // active: an effort pick keeps the current model. The server refuses when that row is no longer current.
-      const result = await api<{ message?: string }>('model', { session: pane.id, thread, model, label, active: next.kind === 'effort', effort: next.kind === 'effort' ? next.value : null })
+      const result = await api<{ message?: string; note?: string }>('model', { session: pane.id, thread, holdEpoch: optionsEpoch, model, label, active: next.kind === 'effort', effort: next.kind === 'effort' ? next.value : null })
       const message = result.message || 'Model changed.'
+      const feedback = result.note ? `${message} · ${result.note}` : message
       // Open: the note shows the result. Closed during the switch: the caller shows a toast.
-      onApplied(message, live.current)
+      onApplied(feedback, live.current, !!result.note)
       if (!live.current) return
       const effort = effortIn(message, data.efforts) ?? (next.kind === 'effort' ? next.value : data.current_effort)
       const updated = { ...data, current_effort: effort, models: data.models.map(item => ({ ...item, current: item.id === model })) }
       setData(updated); store(pane.agent, updated)
-      setNote({ text: message })
+      setNote({ text: feedback })
     } catch (failure) {
       if (live.current) setNote({ text: errorText(failure), error: true })
     } finally {
@@ -169,9 +173,9 @@ export function ModelPicker({ api, pane, thread, at, currentLabel, currentEffort
 }
 
 /** Phone: the app's modal bottom sheet. */
-function SheetFrame({ className, busy, onClose, onKeyDown, children }: Frame & { at?: Anchor }) {
+export function SheetFrame({ className, titleId = 'model-pop-title', busy, onClose, onKeyDown, children }: Frame & { at?: Anchor }) {
   const modal = useModal(true, () => onClose())
-  return <dialog {...modal} className={`sheet ${className}`} aria-labelledby="model-pop-title" aria-busy={busy || undefined} onKeyDown={onKeyDown}>{children}</dialog>
+  return <dialog {...modal} className={`sheet ${className}`} aria-labelledby={titleId} aria-busy={busy || undefined} onKeyDown={onKeyDown}>{children}</dialog>
 }
 
 /**
@@ -179,7 +183,7 @@ function SheetFrame({ className, busy, onClose, onKeyDown, children }: Frame & {
  * chat overlay draws over it. It sits above the message box and scrolls when the space above is short.
  * Escape, a click outside, or a window resize closes it; focus goes back to the control that opened it.
  */
-function PopoverFrame({ at, className, label, busy, onClose, onKeyDown, children }: Frame & { at?: Anchor }) {
+export function PopoverFrame({ at, className, label, busy, onClose, onKeyDown, children }: Frame & { at?: Anchor }) {
   const ref = useRef<HTMLDivElement>(null)
   const close = useRef(onClose)
   useLayoutEffect(() => { close.current = onClose })

@@ -1,9 +1,11 @@
 """Restart validation and tmux command ordering, without starting agents."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import json
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -12,6 +14,7 @@ from unittest.mock import Mock, call, patch
 import paths
 import restart_tab
 import server
+import sleep_state
 import terminal_input
 from test_tmux_isolation import private_tmux
 
@@ -27,6 +30,7 @@ ANTIGRAVITY_RULE = '─' * 32
 
 class RestartTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(sleep_state, '_resume_reservations', {}))
         self.folder = Path(self.enterContext(TemporaryDirectory()))
         transcript = self.folder / 'chat.jsonl'
         transcript.touch()
@@ -44,7 +48,10 @@ class RestartTests(unittest.TestCase):
         self.events.cwd.return_value = str(self.folder)
         self.events.saved_tab.return_value = None
         self.events.launch_profile.return_value = None
-        self.terminals = self.enterContext(patch.object(restart_tab.codex_tasks, 'background_terminals', return_value=[]))
+        self.real_background_work = restart_tab.codex_tasks.background_work
+        self.work = self.enterContext(patch.object(restart_tab.codex_tasks, 'background_work',
+                                                 return_value=dict(terminals=[], subagents=[], cells=[], hooks=[],
+                                                                   uncertain=[], blocked=[])))
         self.enterContext(patch.object(restart_tab.procinfo, 'cwd', self.events.cwd))
         self.enterContext(patch.object(restart_tab.audit, 'record', self.events.audit))
         self.enterContext(patch.object(restart_tab.auto_resume, 'saved_tab', self.events.saved_tab))
@@ -56,9 +63,28 @@ class RestartTests(unittest.TestCase):
         self.screen = '────────────────\n❯\n────────────────\n'
         self.clock = 0
         self.enterContext(patch.object(restart_tab, 'monotonic', side_effect=lambda: self.clock))
+        self.enterContext(patch.object(restart_tab, 'monotonic_ns', side_effect=lambda: int(self.clock * 10**9)))
+        self.enterContext(patch.object(restart_tab, '_USED_CONFIRMS', {}))
+
+    def ready_codex(self):
+        self.entry['agent'] = 'codex'
+        self.screen = (FIXTURES / 'codex_0.170.0_restart' / 'idle.ansi').read_text()
+        self.probes = ['sh', 'codex']
+
+    def offer(self, body=REQUEST, *, changed=False):
+        reply = self.restart(body)
+        self.assertEqual(reply, {'status': 'confirm', 'reasons': self.work.return_value['uncertain'],
+                                 'token': reply['token'], 'changed': changed})
+        self.assertLessEqual(len(reply['token']), 64)
+        self.assertEqual(self.writes(), [])
+        self.events.audit.assert_not_called()
+        self.events.cwd.assert_not_called()
+        return reply['token']
 
     def tmux(self, argv, **kwargs):
-        if argv[1] == 'capture-pane':
+        if argv[1] == 'list-panes':
+            output = '%7\t1234\t0\t\n'
+        elif argv[1] == 'capture-pane':
             output = self.screen
         elif argv[1] == 'display-message':
             fmt = argv[-1]
@@ -90,7 +116,7 @@ class RestartTests(unittest.TestCase):
 
     def writes(self):
         return [call.args[0] for call in self.events.run.call_args_list
-                if call.args[0][1] not in ('capture-pane', 'display-message')]
+                if call.args[0][1] not in ('capture-pane', 'display-message', 'list-panes')]
 
     def assert_refused(self, message, status=409, body=REQUEST):
         with self.assertRaises(restart_tab.Refused) as raised:
@@ -108,7 +134,7 @@ class RestartTests(unittest.TestCase):
     def test_missing_pane(self):
         self.events.sessions.return_value = [dict(self.entry, id='%8')]
         self.assert_refused('That tab has closed.', 404)
-        self.assertEqual([item[0] for item in self.events.mock_calls], ['forget', 'sessions'])
+        self.assertEqual([item[0] for item in self.events.mock_calls], ['forget', 'sessions', 'run'])
 
     def test_unsupported_agent_and_stale_or_pending_thread(self):
         for fields, message in [({'agent': 'antigravity'}, 'Only Claude and Codex tabs can restart.'),
@@ -116,7 +142,7 @@ class RestartTests(unittest.TestCase):
                                 ({'pending_conversation': True}, 'That tab now holds another chat. Reload and try again.')]:
             with self.subTest(fields=fields), patch.dict(self.entry, fields):
                 self.assert_refused(message)
-        self.events.run.assert_not_called()
+        self.assertEqual([item.args[0][1] for item in self.events.run.call_args_list], ['list-panes'] * 3)
 
     def test_already_current_project(self):
         self.project_mark = '$3\t111111111111:0\t111111111111\tSame project\n'
@@ -156,29 +182,307 @@ class RestartTests(unittest.TestCase):
                 self.assert_refused(message)
         self.prompt.assert_not_called()
 
-    def test_busy_codex_tab_is_refused_before_checking_for_terminals(self):
+    def test_busy_codex_tab_is_refused_before_checking_background_work(self):
         self.entry['agent'] = 'codex'
         self.status['state'] = 'Working'
         self.assert_refused('Wait until the agent finishes its turn.')
-        self.terminals.assert_not_called()
+        self.work.assert_not_called()
 
     def test_codex_background_terminals_refuse_restart(self):
-        self.entry['agent'] = 'codex'
-        self.terminals.return_value = [{'pid': 3472384, 'command': 'codex-linux-san'}]
+        self.ready_codex()
+        self.work.return_value.update(terminals=[{'pid': 3472384, 'command': 'codex-linux-san'}],
+                                      subagents=[{'name': 'Archimedes'}])
         self.assert_refused('Stop its background terminals first: a restart ends them. '
                             'Type /stop in the tab, or /ps to see them.')
-        self.terminals.assert_called_once_with(self.entry)
-        self.prompt.assert_not_called()
+        self.work.assert_called_once_with(self.entry)
+        self.prompt.assert_called_once_with(self.entry, self.events.run, read_only=True)
 
-    def test_unchecked_codex_terminals_refuse_restart_with_the_chat_version(self):
-        self.entry['agent'] = 'codex'
-        self.terminals.side_effect = restart_tab.codex_tasks.Unchecked
+    def test_codex_refusals_report_the_first_kind_of_background_work(self):
+        self.ready_codex()
+        self.work.return_value['uncertain'] = ['Temporary chats may be active.']
+        token = self.offer()
+        for work, message in [
+            ({'turn': True}, 'Codex is running a turn. Wait until it finishes, then try again.'),
+            ({'terminals': [{'pid': 42}]}, 'Stop its background terminals first: a restart ends them. '
+             'Type /stop in the tab, or /ps to see them.'),
+            ({'subagents': [{'name': 'Archimedes'}], 'cells': [{'cell': '1'}]},
+             'A Codex subagent (Archimedes) is still working: a restart ends it. Wait until it finishes.'),
+            ({'subagents': [{'name': None}]},
+             'A Codex subagent is still working: a restart ends it. Wait until it finishes.'),
+            ({'subagents': [{'name': 'Archimedes'}, {'name': 'Atlas'}]},
+             '2 Codex subagents are still working, including Archimedes. '
+             'A restart ends them. Wait until they finish.'),
+            ({'cells': [{'thread': THREAD, 'name': None, 'cell': '1'}], 'hooks': [{'pid': 42}]},
+             'Codex has not collected Code Mode cell 1. Ask Codex to wait for cell 1, then restart.'),
+            ({'cells': [{'thread': 'child', 'name': 'Archimedes', 'cell': '1'}]},
+             'Codex subagent Archimedes has not collected Code Mode cell 1. '
+             'Ask Codex to have Archimedes (thread child) wait for cell 1 in a new turn, then restart.'),
+            ({'hooks': [{'pid': 42}]},
+             'A Codex hook is still running: a restart ends it. Try again when it finishes.'),
+        ]:
+            with self.subTest(work=work), patch.dict(self.work.return_value, work):
+                self.assert_refused(message)
+                self.assert_refused(message, body=dict(REQUEST, confirmed=token))
+        self.assertTrue(self.restart(dict(REQUEST, confirmed=token))['started'])
+
+    def test_unchecked_codex_work_refuses_restart_with_the_chat_version(self):
+        self.ready_codex()
+        self.work.return_value['uncertain'] = ['Temporary chats may be active.']
+        token = self.offer()
+        reason = 'Tether could not read the Codex process or history. Try again.'
+        self.work.side_effect = restart_tab.codex_tasks.Unchecked(reason)
         for meta, version in (('{"type":"session_meta","payload":{"cli_version":"0.170.0"}}\n', '0.170.0'), ('', 'unknown')):
             with self.subTest(version=version):
                 Path(self.entry['transcript']).write_text(meta)
-                self.assert_refused(f'Tether could not check this tab for Codex {version} background terminals, '
-                                    'so it did not restart it.')
-        self.prompt.assert_not_called()
+                message = f'Tether could not check this tab for Codex {version} background work: {reason}'
+                self.assert_refused(message)
+                self.assert_refused(message, body=dict(REQUEST, confirmed=token))
+
+    def recorded_work(self, *children):
+        """Use the real rollout scan with a fake process and index."""
+        self.ready_codex()
+        self.entry['agent_version'] = '0.172.0'
+        index = self.folder / 'state.sqlite'
+        with sqlite3.connect(index) as db:
+            db.executescript('CREATE TABLE threads (id TEXT, rollout_path TEXT);'
+                             'CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT);')
+            for thread, parent, data in children:
+                path = self.folder / f'rollout-{thread}.jsonl'
+                if data is not None:
+                    path.write_bytes(data)
+                db.execute('INSERT INTO threads VALUES (?, ?)', (thread, str(path)))
+                db.execute('INSERT INTO thread_spawn_edges VALUES (?, ?)', (parent, thread))
+        root = Path(self.entry['transcript'])
+        root.write_bytes(self.record('session_meta', id=THREAD, cli_version='0.172.0'))
+        owner = self.entry['owner_pid']
+        self.enterContext(patch.object(restart_tab.codex_tasks, '_process_table', return_value={owner: (1, 'S')}))
+        self.enterContext(patch.object(restart_tab.procinfo, 'environ', return_value=[]))
+        self.enterContext(patch.object(restart_tab.procinfo, 'fd_targets',
+                                       return_value=[('7', str(self.folder / f'rollout-{THREAD}.jsonl'))]))
+        self.enterContext(patch.object(restart_tab.procinfo, 'fd_flags', return_value=1))
+        self.enterContext(patch.object(restart_tab.codex_tasks.agents, 'codex_database',
+                                       side_effect=lambda: sqlite3.connect(index)))
+        self.open_rollout = self.enterContext(patch.object(restart_tab.procinfo, 'open_fd_file',
+                                                          side_effect=lambda *_: root.open('rb')))
+        self.work.side_effect = self.real_background_work
+        return root
+
+    @staticmethod
+    def record(kind, **payload):
+        return json.dumps({'type': kind, 'timestamp': '2026-12-05T07:00:00Z', 'payload': payload}).encode() + b'\n'
+
+    def yielding_turn(self, middle=b''):
+        return b''.join((self.record('event_msg', type='task_started', turn_id='turn'), middle,
+                         self.record('response_item', type='custom_tool_call', name='exec', call_id='exec'),
+                         self.record('response_item', type='custom_tool_call_output', call_id='exec',
+                                     output='Script running with cell ID 7'),
+                         self.record('event_msg', type='task_complete', turn_id='turn')))
+
+    def assert_recorded_cell_refuses(self, thread, *, blocked=False):
+        work = self.work(self.entry)
+        self.assertEqual([(item['thread'], item['cell']) for item in work['cells']], [(thread, '7')])
+        self.assertEqual(bool(work.get('blocked')), blocked)
+        identity = (REQUEST['pane'], THREAD, PROJECT, REQUEST['session'])
+        token = restart_tab._confirm_token(identity, work['uncertain'], '0-000000000000')
+        with patch.object(restart_tab, '_USED_CONFIRMS', {}):
+            self.assertTrue(restart_tab._consume_confirm(token, identity, work['uncertain']))
+        with patch.object(restart_tab, '_consume_confirm', wraps=restart_tab._consume_confirm) as consume:
+            with self.assertRaises(restart_tab.Refused) as raised:
+                self.restart(dict(REQUEST, confirmed=token))
+            self.assertEqual(raised.exception.status, 409)
+            self.assertIn('has not collected Code Mode cell 7', str(raised.exception))
+            consume.assert_not_called()
+        self.assertEqual(self.writes(), [])
+        return work
+
+    def test_unreadable_root_preserves_indexed_child_cell(self):
+        child = self.record('session_meta', id='child') + self.yielding_turn()
+        self.recorded_work(('child', THREAD, child))
+        self.open_rollout.side_effect = PermissionError
+        work = self.assert_recorded_cell_refuses('child', blocked=True)
+        self.assertIn('could not read an open Codex history', ' '.join(work['blocked']))
+
+    def test_unreadable_child_preserves_indexed_grandchild_cell(self):
+        grandchild = self.record('session_meta', id='grandchild') + self.yielding_turn()
+        self.recorded_work(('child', THREAD, None), ('grandchild', 'child', grandchild))
+        work = self.assert_recorded_cell_refuses('grandchild', blocked=True)
+        self.assertIn('indexed Codex subagent history file is missing', ' '.join(work['blocked']))
+
+    def assert_history_refused(self, reason):
+        work = self.work(self.entry)
+        identity = (REQUEST['pane'], THREAD, PROJECT, REQUEST['session'])
+        token = restart_tab._confirm_token(identity, work['uncertain'], '0-000000000000')
+        with patch.object(restart_tab, '_USED_CONFIRMS', {}):
+            self.assertTrue(restart_tab._consume_confirm(token, identity, work['uncertain']))
+        message = f'Tether could not read all Codex history for this tab: {reason} (Codex 0.172.0)'
+        with patch.object(restart_tab, '_consume_confirm', wraps=restart_tab._consume_confirm) as consume:
+            self.assert_refused(message)
+            self.assert_refused(message, body=dict(REQUEST, confirmed=token))
+            consume.assert_not_called()
+        self.assertIn(reason, work['blocked'])
+        self.assertNotIn(reason, work['uncertain'])
+
+    def test_index_errors_block_restart_when_the_index_has_an_uncollected_child_cell(self):
+        child = self.record('session_meta', id='child') + self.yielding_turn()
+        self.recorded_work(('child', THREAD, child))
+        for module, source, reason in (
+            (restart_tab.codex_tasks.agents, 'codex_database', 'Tether could not read the Codex index. Try again.'),
+            (restart_tab.codex_tasks, '_thread_tree', 'Tether could not read the Codex subagent index. Try again.'),
+        ):
+            with self.subTest(source=source), patch.object(
+                module, source, side_effect=sqlite3.OperationalError('injected index read error'),
+            ):
+                self.assert_history_refused(reason)
+
+    def test_invalid_exec_record_blocks_restart_even_if_the_cell_is_hidden(self):
+        root = self.recorded_work()
+        meta = root.read_bytes()
+        turn = self.yielding_turn()
+        for line, field, value in ((2, 'timestamp', 'invalid'), (1, 'payload', None)):
+            with self.subTest(field=field):
+                records = [json.loads(raw) for raw in turn.splitlines()]
+                records[line][field] = value
+                root.write_bytes(meta + b''.join(json.dumps(record).encode() + b'\n' for record in records))
+                self.assert_history_refused('Codex history has an unreadable or invalid record. Codex 0.172.0 '
+                                            'may have changed its format. Open the Codex tab to check its work.')
+
+    def test_new_scan_reason_defaults_to_blocked(self):
+        self.recorded_work()
+        reason = 'Tether could not check a newly recorded kind of work.'
+
+        def terminal_work(_roots, _table, reasons):
+            reasons.append(reason)
+            return []
+
+        with patch.object(restart_tab.codex_tasks, '_terminal_work', side_effect=terminal_work):
+            self.assert_history_refused(reason)
+
+    def test_allowlisted_reasons_can_be_confirmed(self):
+        root = self.recorded_work()
+        root_turn = 'Codex history shows an open turn. Tether cannot verify that it ended.'
+        order = 'Tether could not verify the order of Codex subagent work.'
+        untracked = 'Codex can run temporary side chats and reviewer threads that leave no history.'
+        with root.open('ab') as stream:
+            stream.write(self.record('event_msg', type='task_started', turn_id='root'))
+
+        def retired_cells(_histories, _parents, _held, _root, reasons):
+            # Inject only the reason here. A real order conflict retains a cell and takes the busy path.
+            reasons.append(order)
+            return set()
+
+        with patch.object(restart_tab.codex_tasks, '_retired_cells', side_effect=retired_cells):
+            reply = self.restart()
+            self.assertEqual(reply['status'], 'confirm')
+            self.assertCountEqual(reply['reasons'], [untracked, root_turn, order])
+            self.assertEqual(self.writes(), [])
+            self.assertTrue(self.restart(dict(REQUEST, confirmed=reply['token']))['started'])
+
+    def test_complete_bad_record_preserves_later_cells(self):
+        root = self.recorded_work()
+        meta = root.read_bytes()
+        for records, reason in (
+            (self.record('new_record') + self.yielding_turn(), 'unrecognised record type'),
+            (b'{invalid json}\n' + self.yielding_turn(), 'unreadable or invalid record'),
+            (self.yielding_turn(self.record('event_msg', type='new_event', turn_id='turn')),
+             'unrecognised event type'),
+            (self.yielding_turn(self.record('response_item', type='new_item')), 'unrecognised response item type'),
+            (self.record('response_item', type='message') + self.yielding_turn(), 'records outside a known turn'),
+            (self.record('event_msg', type='item_started', turn_id='missing') + self.yielding_turn(),
+             'events outside a known turn'),
+        ):
+            with self.subTest(reason=reason):
+                root.write_bytes(meta + records)
+                work = self.assert_recorded_cell_refuses(THREAD, blocked=True)
+                self.assertIn(reason, ' '.join(work['blocked']))
+
+    def test_unknown_record_blocks_even_with_no_cell(self):
+        root = self.recorded_work()
+        with root.open('ab') as stream:
+            stream.write(self.record('new_record') + self.record('response_item', type='new_item'))
+        self.assert_history_refused('Codex history has an unrecognised record type. Codex 0.172.0 '
+                                    'may have changed its format. Open the Codex tab to check its work.')
+        self.assertRegex(' '.join(self.work(self.entry)['blocked']), 'unrecognised record type.*outside a known turn')
+
+    def test_partial_tail_blocks_restart_even_with_a_token(self):
+        root = self.recorded_work()
+        token = self.restart()['token']
+        with root.open('ab') as stream:
+            stream.write(b'{"type":"event_msg"')
+        message = ('Tether could not read all Codex history for this tab: '
+                   'Codex history has an incomplete record. Try again. (Codex 0.172.0)')
+        self.assert_refused(message)
+        self.assert_refused(message, body=dict(REQUEST, confirmed=token))
+
+    def test_mid_read_failure_keeps_scanned_cells_and_blocks_restart(self):
+        class BrokenRollout(BytesIO):
+            def __next__(self):
+                line = self.readline()
+                if not line:
+                    raise OSError('injected read failure')
+                return line
+
+        root = self.recorded_work()
+        data = root.read_bytes()
+        self.open_rollout.side_effect = lambda *_: BrokenRollout(data + self.yielding_turn())
+        work = self.assert_recorded_cell_refuses(THREAD, blocked=True)
+        self.assertIn('could not finish reading a Codex history', ' '.join(work['blocked']))
+
+    def test_uncertain_codex_restart_needs_a_single_use_confirmation_and_audits_override(self):
+        self.ready_codex()
+        self.work.return_value['uncertain'] = ['Temporary chats may be active.', 'A turn may be open.']
+        body = dict(REQUEST, confirmed=self.offer())
+        self.work.return_value['uncertain'].reverse()
+        self.assertEqual(self.restart(body), dict(REPLY, agent='codex', started=True))
+        self.assertEqual(len(self.writes()), 3)
+        self.events.audit.assert_called_once_with(
+            'tab.restart', 'Restarted tab Review without a full background-work check', pane='%7')
+        self.events.reset_mock()
+        # The restart reserves the chat until the resumed agent shows (sleep_state). Free it, so the second call
+        # reaches the token check, as it does once the resumed Codex appears.
+        sleep_state._resume_reservations.clear()
+        self.assertNotEqual(self.offer(body, changed=True), body['confirmed'])
+
+    def test_confirmation_cannot_be_used_for_another_restart_identity(self):
+        self.ready_codex()
+        self.work.return_value['uncertain'] = ['Temporary chats may be active.']
+        token = self.offer()
+        for field, value in [('pane', '%8'), ('thread', '22345678-1234-1234-1234-123456789abc'),
+                             ('project', '333333333333'), ('session', 'Gamma')]:
+            with self.subTest(field=field):
+                body = dict(REQUEST, confirmed=token, **{field: value})
+                with patch.dict(self.entry, id=body['pane'], thread=body['thread']):
+                    self.project_mark = f"$3\t111111111111:0\t{body['project']}\t{body['session']}\n"
+                    self.assertNotEqual(self.offer(body, changed=True), token)
+
+    def test_expired_changed_and_invalid_confirmations_get_a_fresh_offer(self):
+        self.ready_codex()
+        self.work.return_value['uncertain'] = ['Temporary chats may be active.']
+        token = self.offer()
+        self.work.return_value['uncertain'].append('A turn may be open.')
+        body = dict(REQUEST, confirmed=token)
+        replacement = self.offer(body, changed=True)
+        self.clock = 120
+        for invalid in (replacement, replacement[:-1] + 'g', '☃', ''):
+            with self.subTest(invalid=invalid):
+                self.assertNotEqual(self.offer(dict(REQUEST, confirmed=invalid), changed=True), invalid)
+
+    def test_concurrent_confirmation_can_be_consumed_only_once(self):
+        self.ready_codex()
+        reasons = self.work.return_value['uncertain'] = ['Temporary chats may be active.']
+        token = self.offer()
+        identity = tuple(REQUEST[key] for key in ('pane', 'thread', 'project', 'session'))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            attempts = [pool.submit(restart_tab._consume_confirm, token, identity, reasons) for _ in range(2)]
+            self.assertCountEqual([attempt.result() for attempt in attempts], [True, False])
+
+    def test_confirmed_codex_restart_checks_for_a_draft_before_checking_background_work(self):
+        self.ready_codex()
+        self.work.return_value['uncertain'] = ['Temporary chats may be active.']
+        body = dict(REQUEST, confirmed=self.offer())
+        self.work.reset_mock()
+        self.screen = '› An unsent draft\n\n  ? for shortcuts\n'
+        self.assert_refused('There is an unsent draft in the agent input. Clear it, then send again.', body=body)
+        self.work.assert_not_called()
 
     def test_draft_is_preserved(self):
         for agent, screen in [('claude', '────────────────\n❯ unsent text\n────────────────\n'),
@@ -203,8 +507,10 @@ class RestartTests(unittest.TestCase):
             with self.subTest(capture=capture), patch.dict(self.entry, agent=agent):
                 self.screen = (FIXTURES / capture).read_text()
                 terminal_input.empty_prompt(self.entry, self.events.run, read_only=True)
+                # A Codex read takes the pane width in the same tmux command: frame rules must span it (B1323).
+                width = [';', 'display-message', '-p', '-t', '%7', 'tether-width=#{pane_width}'] * (agent == 'codex')
                 self.assertEqual(self.events.run.call_args.args[0],
-                                 [paths.TMUX, 'capture-pane', '-e', '-p', '-t', '%7'])
+                                 [paths.TMUX, 'capture-pane', '-e', '-p', '-t', '%7', *width])
         self.assertEqual(self.writes(), [])
 
     def test_named_rule_needs_a_matching_input_box(self):
@@ -310,7 +616,7 @@ class RestartTests(unittest.TestCase):
             (True, 'Tether cannot verify the Antigravity input box, so it did not restart the tab. '
              'Open the tab to check. An Antigravity update may have changed its screen.'),
             (False, 'Cannot verify the Antigravity input box on screen. Open the pane in Terminals to see what it shows. '
-             'An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.19.'),
+             'An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.29.'),
         ]
         for screen in ['>\n', f'{ANTIGRAVITY_RULE}\n>\n{ANTIGRAVITY_RULE[:-1]}\n']:
             self.screen = screen
@@ -339,7 +645,7 @@ class RestartTests(unittest.TestCase):
     def test_claude_restarts_in_process_folder_then_confirms_start(self):
         self.probes = ['cat', 'sh', 'claude']
         self.assertEqual(self.restart(), dict(REPLY, agent='claude', started=True))
-        self.terminals.assert_not_called()
+        self.work.assert_not_called()
         self.assertEqual(self.writes(), [[paths.TMUX, 'respawn-pane', '-k', '-t', '%7', '-c', str(self.folder), '/bin/sh', '-l'],
                                         [paths.TMUX, 'send-keys', '-t', '%7', '-l', 'claude --resume ' + THREAD],
                                         [paths.TMUX, 'send-keys', '-t', '%7', 'Enter']])
@@ -355,9 +661,9 @@ class RestartTests(unittest.TestCase):
     def test_codex_uses_saved_profile_or_current_default(self):
         for saved, agent_command, profile in [({'profile': 'foundry'}, 'node', 'foundry'),
                                               ({'profile': None}, 'codex', None), (None, 'codex', 'foundry')]:
-            with self.subTest(saved=saved):
+            with self.subTest(saved=saved), patch.object(sleep_state, '_resume_reservations', {}):
                 self.events.reset_mock()
-                self.entry['agent'] = 'codex'
+                self.entry.update(agent='codex', codex_binding='open')
                 self.screen = (FIXTURES / 'codex_0.170.0_restart' / 'idle.ansi').read_text()
                 self.probes = ['sh', agent_command]
                 self.events.cwd.side_effect = FileNotFoundError
@@ -417,7 +723,8 @@ class RestartRouteTests(unittest.TestCase):
 
     def test_route_reports_validation_and_refusals(self):
         self.assertEqual(self.post(self.headers, dict(REQUEST, thread='wrong')), (400, {'error': 'Choose a valid chat id.'}))
-        with patch.object(server, 'discover', return_value=[]) as discover:
+        with patch.object(server, 'discover', return_value=[]) as discover, \
+                patch.object(server.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')):
             for invalid in (REPLY, dict(REQUEST, project=None), dict(REQUEST, session=3),
                             dict(REQUEST, project='x' * 201), dict(REQUEST, session='x' * 201),
                             dict(REQUEST, project='not-a-project')):
@@ -426,6 +733,19 @@ class RestartRouteTests(unittest.TestCase):
             discover.assert_not_called()
             self.assertEqual(self.post(self.headers), (404, {'error': 'That tab has closed.'}))
             self.assertEqual(discover.call_args.kwargs, {'repair_zoom': False})
+
+    def test_route_rejects_malformed_confirmation_before_discovery(self):
+        with patch.object(server, 'discover') as discover:
+            for confirmed in (None, 7, {}, [], True, 'x' * 65):
+                with self.subTest(confirmed=confirmed):
+                    self.assertEqual(self.post(self.headers, dict(REQUEST, confirmed=confirmed)),
+                                     (400, {'error': 'Choose a valid restart confirmation.'}))
+            discover.assert_not_called()
+
+    def test_route_passes_through_confirmation(self):
+        reply = {'status': 'confirm', 'reasons': ['Check incomplete.'], 'token': 'token', 'changed': False}
+        with patch.object(restart_tab, 'restart', return_value=reply):
+            self.assertEqual(self.post(self.headers), (200, reply))
 
     def test_route_restarts_under_send_lock(self):
         reply = dict(REPLY, agent='claude', started=True)
@@ -455,7 +775,7 @@ class RestartRouteTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertEqual(reply['restart'],
                                  {'project': PROJECT, 'name': 'Beta site', 'pane': '%7', 'session': 'Beta', 'thread': thread})
-                self.assertEqual(cache.mock_calls, [call.forget(), call.sessions()])
+                self.assertEqual(cache.mock_calls, [call.forget(), call.sessions(allow_stale=False)])
         with patch.object(server.undo, 'record_merge', return_value=lambda result: None), \
                 patch.object(server.tmux_merge, 'merge', return_value={'session': '$2', 'name': 'Beta', 'pane': '%7'}), \
                 patch.object(server, 'sessions') as listed:
@@ -487,12 +807,14 @@ class RestartRouteTests(unittest.TestCase):
                 status, reply = self.post(self.headers, body, '/mobile/api/quick-tab/move')[:2]
                 self.assertEqual(status, 200)
                 self.assertEqual(reply, {'pane': '%7', 'place': place, 'restart': dict(offer, pane='%7', thread=thread)})
-                self.assertEqual(cache.mock_calls, [call.sessions(), call.forget(), call.sessions()])
+                self.assertEqual(cache.mock_calls, [call.sessions(allow_stale=False), call.forget(),
+                                                     call.sessions(allow_stale=False)])
 
 
 @unittest.skipUnless(shutil.which('tmux'), 'tmux is required')
 class RealTmuxRestartTests(unittest.TestCase):
     def test_respawn_replaces_the_old_command_and_keeps_the_last_pane(self):
+        self.enterContext(patch.object(sleep_state, '_resume_reservations', {}))
         tmux = private_tmux(self, 'trestart-')
         folder = Path(tmux.folder) / 'new folder-#{pane_id};'
         folder.mkdir()
@@ -511,7 +833,7 @@ class RealTmuxRestartTests(unittest.TestCase):
         entry = {'id': pane, 'thread': THREAD, 'tmux_session': session, 'agent': 'claude',
                  'transcript': str(transcript), 'owner_pid': 123, 'pane_name': 'Review'}
 
-        def started(run, pane, commands, sleep, *, timeout=10):
+        def started(run, pane, commands, sleep, **_options):
             if commands == ('sh',):
                 return True  # The mock tests exercise startup polling with an injected clock.
             tmux.run([paths.TMUX, 'wait-for', 'restart-ready'], check=True, capture_output=True, timeout=5)

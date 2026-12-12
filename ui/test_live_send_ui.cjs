@@ -1,0 +1,175 @@
+// Drive the real Live tools through Friday's registered handlers. All writes stay in the fixture.
+const assert = require('node:assert/strict')
+const { existsSync } = require('node:fs')
+const path = require('node:path')
+const esbuild = require('esbuild')
+const { getBrowser } = require('./browser_test_helper.cjs')
+
+const entry = `
+import { flushSync } from 'react-dom'
+import { createRoot } from 'react-dom/client'
+import { request } from './api'
+import { Live } from './Live'
+
+const root = createRoot(document.getElementById('root'))
+window.updatePanes = panes => flushSync(() => root.render(
+  <Live api={request} panes={panes} sessions={[]} visibleSidebarTab={() => true}
+    home={{ needs: [], working: [], done: [] }} selected={panes[0]} attention={{ asks: [], count: 0, done: [] }}
+    commands={[]} acts onShowPane={() => null} onShowSession={() => ({})} onClose={() => {}} />
+))
+window.updatePanes(window.initialPanes)
+`
+const mocks = {
+  '@pipecat-ai/client-js': `
+    export class PipecatClient {
+      constructor({ transport }) {
+        this.tools = new Map()
+        this.transport = transport
+      }
+      async initDevices() {}
+      async connect() {
+        this.transport.dc = { readyState: 'open' }
+        window.fridaySend = (name, args) => this.tools.get(name)({ arguments: args })
+      }
+      async disconnect() {}
+      registerFunctionCallHandler(name, handler) { this.tools.set(name, handler) }
+      sendClientMessage() {}
+    }
+  `,
+  '@pipecat-ai/small-webrtc-transport': 'export class SmallWebRTCTransport {}',
+  './deviceVoice': 'export class DeviceVoice { async open() {} close() {} stop() {} }',
+}
+const origin = 'http://fixture.invalid'
+const pane = {
+  id: '%41', pane_name: 'Docs Later', tmux_session: '$1', label: 'example:0.1', agent: 'codex',
+  dir: '/srv/example', state: 'Idle', thread: 'bound-thread', writable: true,
+}
+const archive = { ...pane, id: '%42', pane_name: 'Docs Later Archive', thread: 'archive-thread' }
+const twin = { ...archive, pane_name: 'Docs Later' }
+const antigravity = { ...pane, id: '%43', pane_name: 'Gravity', agent: 'antigravity', thread: 'gravity-thread' }
+const claude = { ...pane, id: '%44', pane_name: 'Claude tab', agent: 'claude', thread: 'claude-thread', holdEpoch: 'fixture:3' }
+const holdError = 'Claude is applying the answer. Wait a moment, then try again.'
+const send = { chat: 'Docs Later', pane: '%41', thread: 'bound-thread', prompt: 'Check the docs.' }
+const changed = { error: 'Docs Later changed after I read it back. Nothing was sent.' }
+const unbound = { error: 'This send has no confirmed chat. Nothing was sent.' }
+const message = { path: '/mobile/api/message', body: {
+  session: '%41', thread: 'bound-thread', message: 'Check the docs.',
+} }
+const submitted = { ok: true, chat: 'Docs Later', delivery: 'submitted' }
+
+async function exercise(browser, code, width) {
+  const context = await browser.newContext({ viewport: { width, height: 844 }, serviceWorkers: 'block' })
+  try {
+    const page = await context.newPage()
+    page.setDefaultTimeout(5000)
+    const writes = []
+    await page.route('**/*', route => {
+      const request = route.request()
+      const url = new URL(request.url())
+      if (url.origin !== origin) return route.abort('blockedbyclient')
+      if (request.method() === 'POST') writes.push({ path: url.pathname, body: request.postDataJSON() })
+      switch (url.pathname) {
+        case '/': return route.fulfill({ contentType: 'text/html', body: '<!doctype html><div id="root"></div>' })
+        case '/mobile/api/live/agent': return route.fulfill({ json: { ok: true } })
+        case '/mobile/api/friday-notes': return route.fulfill({ json: { topics: [] } })
+        case '/mobile/api/chat': return route.fulfill({ json: { thread: 'thread-from-chat-read', messages: [] } })
+        case '/mobile/api/projects/backlog': return route.fulfill({ json: { text: '- [ ] Review docs #B12' } })
+        case '/mobile/api/message':
+          if (request.postDataJSON().session === claude.id) {
+            return route.fulfill({ status: 409, json: { hold: true, error: holdError } })
+          }
+          return route.fulfill({ json: { ok: true } })
+        case '/mobile/api/projects/backlog-start':
+          assert.equal(request.method(), 'POST')
+          return route.fulfill({ json: { ok: true } })
+        default: return route.fulfill({ status: 404 })
+      }
+    })
+    await page.goto(origin)
+    await page.evaluate(panes => { window.initialPanes = panes }, [pane])
+    await page.addScriptTag({ content: code })
+    await page.waitForFunction(() => typeof window.fridaySend === 'function')
+    const update = panes => page.evaluate(panes => window.updatePanes(panes), panes)
+    const call = (name, args) => page.evaluate(({ name, args }) => window.fridaySend(name, args), { name, args })
+
+    assert.deepEqual(await call('send_to_chat', send), submitted)
+    assert.deepEqual(writes.splice(0), [message], 'A chat read cannot replace the bound thread')
+
+    for (const [label, panes, args, error] of [
+      ['changed thread', [{ ...pane, thread: 'new-thread' }], send, changed],
+      ['closed pane with an archive still open', [archive], send, changed],
+      ['missing pane binding', [pane], { ...send, pane: undefined }, unbound],
+      ['missing thread binding', [pane], { ...send, thread: undefined }, unbound],
+    ]) {
+      await update(panes)
+      const result = await call('send_to_chat', args)
+      assert.deepEqual(writes, [], `${label}: nothing is written`)
+      assert.deepEqual(result, error, label)
+    }
+
+    for (const other of [archive, twin]) {
+      await update([other, pane])
+      assert.deepEqual(await call('send_to_chat', send), submitted)
+      assert.deepEqual(writes.splice(0), [message], `${other.pane_name}: only the bound pane receives the send`)
+    }
+
+    const backlog = { chat: send.chat, pane: send.pane, thread: send.thread, item: 'B12' }
+    assert.deepEqual(await call('backlog_send', backlog), { ...submitted, item: 'B12' })
+    assert.deepEqual(writes.splice(0), [
+      { path: '/mobile/api/message', body: { session: '%41', thread: 'bound-thread', message:
+        'Backlog item B12: Review docs\n\nWhen it is finished, mark B12 done in the backlog with what you did.' } },
+      { path: '/mobile/api/projects/backlog-start', body: { item: 'B12', who: 'codex · pane %41 · chat bound-thread' } },
+    ], 'The backlog message and start record use the bound thread')
+
+    await update([pane, antigravity])
+    assert.deepEqual(await call('backlog_send', { ...backlog, chat: 'Gravity', pane: '%43', thread: 'gravity-thread' }),
+      { error: 'No Claude or Codex chat called Gravity.' })
+    assert.deepEqual(writes, [], 'A bound Antigravity pane receives no backlog write')
+
+    await update([pane, claude])
+    const claudeBinding = { chat: claude.pane_name, pane: claude.id, thread: claude.thread }
+    for (const [tool, args] of [['send_to_chat', send], ['backlog_send', backlog]]) {
+      assert.deepEqual(await call(tool, { ...args, ...claudeBinding }), { error: holdError })
+      const [write] = writes
+      assert.equal(writes.length, 1, 'A refused send cannot start the backlog item')
+      assert.equal(write.path, '/mobile/api/message')
+      assert.equal(write.body.session, claude.id)
+      assert.equal(write.body.thread, claude.thread)
+      assert.equal(write.body.holdEpoch, claude.holdEpoch)
+      writes.length = 0
+    }
+    console.log(`Live send binding passed 11 cases at ${width}px`)
+  } finally {
+    await context.close()
+  }
+}
+
+async function main() {
+  const { outputFiles: [code] } = await esbuild.build({
+    stdin: { contents: entry, sourcefile: 'live-send-harness.tsx', loader: 'tsx', resolveDir: path.join(__dirname, 'src') },
+    bundle: true, write: false, format: 'iife', jsx: 'automatic',
+    define: { 'process.env.NODE_ENV': '"production"' },
+    loader: { '.css': 'empty', '.svg': 'empty', '.png': 'empty' },
+    plugins: [{
+      name: 'mock-friday-transport',
+      setup(build) {
+        build.onResolve({ filter: /^(?:@pipecat-ai\/(?:client-js|small-webrtc-transport)|\.\/deviceVoice)$/ },
+          args => ({ path: args.path, namespace: 'friday-fixture' }))
+        // Resolve the exact case for pairs such as reminders.ts and Reminders.tsx.
+        build.onResolve({ filter: /^\.\.?\// }, ({ resolveDir, path: name }) => {
+          const source = ['.ts', '.tsx'].map(ext => path.resolve(resolveDir, name + ext)).find(existsSync)
+          if (source) return { path: source }
+        })
+        build.onLoad({ filter: /.*/, namespace: 'friday-fixture' }, args => ({ contents: mocks[args.path] }))
+      },
+    }],
+  })
+  const browser = await getBrowser({ local: true })
+  try {
+    for (const width of [320, 1280]) await exercise(browser, code.text, width)
+  } finally {
+    await browser.close()
+  }
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1 })

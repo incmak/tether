@@ -13,6 +13,7 @@ from pathlib import Path
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import tarfile
 import threading
@@ -53,7 +54,7 @@ class DiscoveryTests(unittest.TestCase):
         with TemporaryDirectory() as temp, mock.patch.object(updates.paths, 'CACHE', Path(temp)), \
                 mock.patch.object(updates, 'mode', return_value='notify'), \
                 mock.patch.object(updates, 'fetch_release', return_value={
-                    'tag_name': 'v0.2.0', 'html_url': 'https://example.invalid/release', 'body': 'Changes'}) as fetch:
+                    'tag_name': 'v99.0.0', 'html_url': 'https://example.invalid/release', 'body': 'Changes'}) as fetch:
             with mock.patch.object(updates.threading, 'Thread') as thread:
                 first = updates.payload()
                 self.assertIsNone(first['latest'])
@@ -75,7 +76,7 @@ class DiscoveryTests(unittest.TestCase):
             updates._ATTEMPTED.clear()
             with mock.patch.object(updates, 'fetch_release', side_effect=OSError('offline')):
                 updates.refresh(file, cache)
-            self.assertEqual(updates.read_cache(file)['latest'], 'v0.2.0')
+            self.assertEqual(updates.read_cache(file)['latest'], 'v99.0.0')
             self.assertGreater(updates.read_cache(file)['checked_at'], cache['checked_at'])
             with mock.patch.object(updates.threading, 'Thread') as thread:
                 self.assertFalse(updates.payload()['checking'])
@@ -638,6 +639,12 @@ class ReleaseTests(unittest.TestCase):
     apply = install_tests.InstallTests.apply
     calls = install_tests.InstallTests.calls
 
+    def occupy_chat_port(self):
+        listener = self.enterContext(socket.socket())
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()
+        self.port = listener.getsockname()[1]
+
     def prepare(self, mode='notify'):
         self.root = self.home / '.local/share/tether'
         self.releases = self.root / 'releases'
@@ -799,6 +806,7 @@ class ReleaseTests(unittest.TestCase):
             cli.extract(archive, self.asset_dir / 'out')
 
     def test_successful_switch_saved_choices_and_two_releases(self):
+        self.occupy_chat_port()
         self.prepare('auto')
         (self.releases / '0.0.1').mkdir()
         (self.releases / '0.0.1/VERSION').write_text('0.0.1\n')
@@ -920,6 +928,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(self.link.resolve(), self.old)
 
     def test_git_checkout_refusal(self):
+        self.occupy_chat_port()
         self.prepare()
         state = json.loads(self.state.read_text())
         state['repo'] = str(ROOT)

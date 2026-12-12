@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.337
+▝▜██████▀  Haiku 5.5 with medium effort · Claude Ultra
+ ▝▝   ▝▝   ~/workspace/probe-00/xxxxxxxxxxxxxxxxxxxxxxxxxxprobe-repo
+
+
+❯ Throwaway probe tab for B722. Reply with the single word ready and do nothing else. Do not run tools.
+
+● ready
+
+✻ Baked for 13s · done 10:42 PM
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Haiku 5.5 | ctx 14% (54k/1000k) | 7d 21% | probe-repo | master
+  ⏵⏵ auto mode on (shift+tab to cycle)

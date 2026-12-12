@@ -122,14 +122,160 @@ class ChoiceStateTests(unittest.TestCase):
                 self.assertNotIn('choice', found)
 
     def test_numbered_menu_over_nine_keeps_ids_and_existing_fields(self):
-        screen = frame(80, [styled('› 1. One')] + [f'  {i}. Option {i}' for i in range(2, 13)],
-                       'enter select · esc back', [styled('Select Model and Effort', '1'), ''])
+        # Codex shows at most 8 model rows: a long list scrolls, and ↑ marks the rows above (review r2 #3).
+        rows = ['↑', styled('› 5. Five')] + [f'  {i}. Option {i}' for i in range(6, 13)]
+        screen = frame(80, rows, 'enter select · esc back', [styled('Select Model and Effort', '1'), ''])
         found = self.attention(screen, 'codex')
         self.assertTrue(found['menu_verified'])
-        self.assertEqual([i['id'] for i in found['options']], list(range(1, 13)))
-        self.assertEqual([i['id'] for i in found['choice']['items']], list(range(1, 13)))
-        self.assertEqual(found['options'][0]['text'], 'One')
+        self.assertEqual([i['id'] for i in found['options']], list(range(5, 13)))
+        self.assertEqual([i['id'] for i in found['choice']['items']], list(range(5, 13)))
+        self.assertEqual(found['options'][0]['text'], 'Five')
         self.assertEqual(found['id'], self.attention(terminal.ANSI_SGR.sub('', screen), 'codex')['id'])
+        # Twelve rows on one screen is not the Codex model picker: no card.
+        long = frame(80, [styled('› 1. One')] + [f'  {i}. Option {i}' for i in range(2, 13)],
+                     'enter select · esc back', [styled('Select Model and Effort', '1'), ''])
+        self.assertFalse(self.attention(long, 'codex').get('menu_verified'))
+
+    def test_numbered_prompt_refuses_a_heading_above_the_dialog(self):
+        fixtures = Path(__file__).with_name('fixtures')
+        dialog = (fixtures / 'codex_0.172.0_app_signin/calling-bullet.ansi').read_text()
+        untitled = dialog.replace(styled('GitHub', '1'), 'GitHub')
+        work = (fixtures / 'codex_0.170.0_working/working_tool.ansi').read_text().splitlines()
+        status = next(row for row in work if terminal.ANSI_SGR.sub('', row).startswith('• Working ('))
+        for outside in (status, '  ' + styled('A bold reply', '1')):
+            with self.subTest(row=terminal.ANSI_SGR.sub('', outside)):
+                screen = f'{outside}\x1b[0m\n\n{untitled}'
+                self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
+
+    def test_numbered_prompt_requires_the_sign_in_layout(self):
+        fixture = Path(__file__).with_name('fixtures') / 'codex_0.172.0_app_signin/calling-bullet.ansi'
+        captured = fixture.read_text()
+        title = '  ' + styled('GitHub', '1')
+        # Start at the title so a missing style cannot change the five visible header rows.
+        dialog = captured[captured.index(title):]
+        self.assertIsNotNone(choice_state.numbered_prompt(dialog, 'codex'))
+        edits = (
+            ('footer', '\x1b[0;2m close', '\x1b[0;2m back'),
+            ('title style', title, '  GitHub'),
+            ('title indent', title, title[1:]),
+            ('description', 'Sign in to GitHub on ChatGPT to use it in Codex.', 'Choose your workspace to continue.'),
+            ('URL label', styled('URL', '2'), styled('Link', '2')),
+            ('URL scheme', 'https://example.invalid/', 'http://example.invalid/'),
+            ('instructions', 'then return here.', 'then close this window.'),
+            ('choices', '2. Back', '2. Cancel'),
+        )
+        for part, original, replacement in edits:
+            with self.subTest(part=part):
+                screen = dialog.replace(original, replacement, 1)
+                self.assertNotEqual(screen, dialog)
+                self.assertIsNotNone(choice_state.parse(screen, 'codex'))
+                self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
+
+    def test_numbered_prompt_reads_the_codex_rate_limit_nudge_at_each_width(self):
+        # B1214: Codex 0.172.0's nudge left reviewer tabs on Input needed.
+        folder = Path(__file__).with_name('fixtures') / 'codex_0.172.0_rate_nudge'
+        for width in (120, 59, 47):
+            with self.subTest(width=width):
+                found = choice_state.numbered_prompt((folder / f'nudge_{width}.ansi').read_text(), 'codex')
+                self.assertEqual(found['dialog'], 'rate-nudge')
+                self.assertEqual(found['question'],
+                                 'Approaching rate limits. Switch to gpt-6-luna for lower credit usage?')
+                self.assertEqual([(o['id'], o['text'], o['selected']) for o in found['options']],
+                                 [(1, 'Switch to gpt-6-luna', True), (2, 'Keep current model', False),
+                                  (3, 'Keep current model (never show again)', False)])
+        signin = Path(__file__).with_name('fixtures') / 'codex_0.172.0_app_signin/calling-bullet.ansi'
+        self.assertEqual(choice_state.numbered_prompt(signin.read_text(), 'codex')['dialog'], 'app-signin')
+
+    def test_numbered_prompt_refuses_a_changed_rate_limit_nudge(self):
+        folder = Path(__file__).with_name('fixtures') / 'codex_0.172.0_rate_nudge'
+        dialog = (folder / 'nudge_120.ansi').read_text()
+        self.assertIsNotNone(choice_state.numbered_prompt(dialog, 'codex'))
+        edits = (
+            ('title', 'Approaching rate limits', 'Approaching usage limits'),
+            ('question', 'for lower credit usage?', 'for lower usage?'),
+            ('model', 'Switch to gpt-6-luna for', 'Switch to gpt 6 luna for'),
+            ('switch option', '1. Switch to gpt-6-luna', '1. Switch to gpt-6-astr'),
+            ('keep option', '2. Keep current model', '2. Keep current mode!'),
+            ('never option', 'Keep current model (never show again)', 'Keep current model (never ask again) '),
+            ('never detail', 'Hide future rate limit reminders', 'Show future rate limit reminders'),
+            ('hints', '\x1b[0;2m back', '\x1b[0;2m quit'),
+            ('ellipsis', 'Approaching rate limits', 'Approaching rate limi…'),
+        )
+        for part, original, replacement in edits:
+            with self.subTest(part=part):
+                self.assertIn(original, dialog)
+                screen = dialog.replace(original, replacement, 1)
+                self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
+        rows = dialog.splitlines()
+        keep = next(index for index, row in enumerate(rows) if '2. Keep current model' in row)
+        with self.subTest(part='extra option'):
+            extra = rows[keep].replace('2. Keep current model', '4. Keep current model')
+            self.assertIsNone(choice_state.numbered_prompt('\n'.join([*rows[:keep + 2], extra, *rows[keep + 2:]]),
+                                                           'codex'))
+        with self.subTest(part='detail on Keep'):
+            detailed = rows[keep] + '  Stay on this model'
+            self.assertIsNone(choice_state.numbered_prompt('\n'.join([*rows[:keep], detailed, *rows[keep + 1:]]),
+                                                           'codex'))
+
+    def test_numbered_prompt_refuses_hidden_choices(self):
+        fixtures = Path(__file__).with_name('fixtures')
+        for name in ('codex_0.169.0_model_menu.ansi', 'codex_0.170.0_menus/model-wide.ansi'):
+            with self.subTest(frame=name):
+                screen = (fixtures / name).read_text()
+                self.assertNotEqual(choice_state.parse(screen, 'codex')['more_below'], 0)
+                self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
+        # A native sign-in frame also loses its identity if the viewport shows hidden rows.
+        model = (fixtures / 'codex_0.170.0_menus/model-wide.ansi').read_text().splitlines()
+        scroll = next(row for row in model if terminal.ANSI_SGR.sub('', row).strip() == '↓')
+        dialog = (fixtures / 'codex_0.172.0_app_signin/calling-bullet.ansi').read_text().splitlines()
+        screen = '\n'.join([*dialog[:-1], scroll, dialog[-1]])
+        self.assertNotEqual(choice_state.parse(screen, 'codex')['more_below'], 0)
+        self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
+
+    def test_codex_effort_card_requires_continuations_at_the_detail_column(self):
+        fixtures = Path(__file__).with_name('fixtures')
+        screen = (fixtures / 'codex_0.172.0_model' / 'effort_wrapped_60.ansi').read_text()
+        menu = choice_state.codex_numbered_menu(screen)
+        self.assertEqual(menu['question'], 'Select Reasoning Level for GPT-6-Luna')
+        self.assertEqual([option['text'] for option in menu['options']],
+                         ['Low (current)', 'Medium (default)', 'High', 'Extra high', 'More reasoning…'])
+        self.assertEqual([option['id'] for option in menu['options'] if option['selected']], [1])
+        self.assertEqual(menu['options'][1]['detail'], 'Balances speed and reasoning depth for everyday tasks')
+        plain = terminal.ANSI_SGR.sub('', screen)
+        continuation = '\n' + ' ' * 23 + 'for everyday tasks'
+        self.assertIn(continuation, plain)
+        for indent in (22, 24):
+            with self.subTest(indent=indent):
+                shifted = plain.replace(continuation, '\n' + ' ' * indent + 'for everyday tasks')
+                self.assertIsNone(choice_state.codex_numbered_menu(shifted))
+
+    def test_existing_codex_effort_and_model_card_fixtures(self):
+        fixtures = Path(__file__).with_name('fixtures')
+        for name, verified in (
+                ('codex_0.170.0_menus/effort-120.ansi', True),
+                ('codex_0.170.0_menus/effort-44.ansi', True),
+                ('codex_0.170.0_menus/more-120.ansi', True),
+                # B1329: a window of a longer model list verifies when its ↓ mark and row numbers agree.
+                ('codex_0.170.0_menus/model-wide.ansi', True),
+                ('codex_0.172.0_replies/pwd_then_model_after.ansi', True),
+                # Live 2026-12-07: details on one row at 120 columns, current level More reasoning.
+                ('codex_0.172.0_model/effort_details_120.ansi', True),
+                ('codex_0.172.0_narrow_menus/model-9.ansi', False)):
+            with self.subTest(name=name):
+                screen = (fixtures / name).read_text()
+                self.assertIs(choice_state.codex_numbered_menu(screen) is not None, verified)
+
+    def test_numbered_prompt_refuses_an_ellipsis_in_a_claude_question(self):
+        fixture = Path(__file__).with_name('fixtures') / 'claude_2.1.332_ask_ellipsis/screen.ansi'
+        screen = fixture.read_text()
+        self.assertTrue(choice_state.ask_current(screen)['ellipsis'])
+        self.assertIsNone(choice_state.numbered_prompt(screen, 'claude'))
+
+    def test_numbered_prompt_refuses_an_ellipsis_in_a_codex_header(self):
+        fixture = Path(__file__).with_name('fixtures') / 'codex_0.172.0_app_signin/calling-bullet.ansi'
+        screen = fixture.read_text().replace('GitHub', 'GitH…')
+        self.assertIsNotNone(choice_state.parse(screen, 'codex'))
+        self.assertIsNone(choice_state.numbered_prompt(screen, 'codex'))
 
     def test_codex_request_user_input_with_wrapped_details(self):
         for width in (23, 40, 80):

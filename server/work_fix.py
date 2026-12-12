@@ -10,6 +10,7 @@ import threading
 import delegate
 import groups
 import paths
+import roles
 import work_items
 from projects import ProjectError
 
@@ -49,8 +50,8 @@ def brief(item, question=''):
 
 
 def live_fix(item, entries, role='fix'):
-    """A tab of this item in the role whose pane still runs an agent, or None. A pane left at a shell does not count."""
-    live = {entry['id'] for entry in entries if entry.get('agent') not in (None, 'shell')}
+    """A tab of this item in the role with a live agent or a saved sleeping chat, or None."""
+    live = {entry['id'] for entry in entries if entry.get('agent') not in (None, 'shell') or entry.get('sleeping')}
     return next((tab for tab in item.get('tabs', []) if tab.get('role') == role and tab.get('pane') in live), None)
 
 
@@ -63,7 +64,7 @@ def triage_running(item, entries, run):
             continue
         entry = known.get(tab.get('pane'))
         if entry is not None:
-            if entry.get('agent') != 'shell':
+            if entry.get('agent') != 'shell' or entry.get('sleeping'):
                 return tab
             continue
         try:
@@ -148,9 +149,10 @@ def start(item_id, version, entries, run=subprocess.run, lock=None, question='')
         project = work_items.project(item['project'])
         source, folder = _where(project, 'work', entries, 'use Start fix tab')
         name = f'{item["id"]} fix'
-        body = {'agent': 'claude', 'message': brief(item, question), 'name': name,
+        body = {'message': brief(item, question), 'name': name,
                 'session': source['id'], 'thread': source.get('thread')}
         try:
+            body.update(roles.tether_tab())  # the agent comes from the new-tabs role (B1203 2c)
             delegate.validate(body, entries)
         except ValueError as exc:
             raise NotStarted(str(exc)) from exc
@@ -205,9 +207,10 @@ def start_triage(item, entries, run=subprocess.run, lock=None):
         project = work_items.project(item['project'])
         source, folder = _where(project, 'triage', entries, f'ask an agent there to triage {item["id"]}')
         name = f'{item["id"]} triage'
-        body = {'agent': 'claude', 'message': triage_brief(item), 'name': name,
+        body = {'message': triage_brief(item), 'name': name,
                 'session': source['id'], 'thread': source.get('thread')}
         try:
+            body.update(roles.tether_tab())  # the agent comes from the new-tabs role (B1203 2c)
             delegate.validate(body, entries)
         except ValueError as exc:
             raise NotStarted(str(exc)) from exc

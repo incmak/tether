@@ -122,7 +122,10 @@ class DraftTests(unittest.TestCase):
             else:
                 self.fail(f'Unexpected format {fmt}')
         elif action == 'list-panes':
-            output = ''.join(pane + '\n' for pane in self.panes)
+            if command[-1] == '#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{@tether_sleep}':
+                output = ''.join(f"{pane}\t{entry['pane_pid']}\t0\t\n" for pane, entry in self.panes.items())
+            else:
+                output = ''.join(pane + '\n' for pane in self.panes)
         elif action == 'load-buffer':
             self.launch_buffer = kwargs['input'].decode()
             output = ''
@@ -347,6 +350,17 @@ class DraftTests(unittest.TestCase):
         drafts.start(self.hold(), runtime=self.runtime)
         self.assertEqual(self.panes['%12']['cwd'], str(nested))
 
+    def test_draft_below_an_importing_claude_md_starts_beside_it(self):
+        # B1272: the draft agent is Claude. In a subfolder of a project whose CLAUDE.md imports @AGENTS.md, Claude
+        # Code asks "allow external imports" and the unattended draft would never start.
+        (self.project / 'CLAUDE.md').write_text('@AGENTS.md\n')
+        notes_folder = self.project / '.release-work' / '2026-12-09' / 'review'
+        notes_folder.mkdir(parents=True)
+        self.target['cwd'] = str(notes_folder)
+        self.trust(self.project)
+        drafts.start(self.hold(), runtime=self.runtime)
+        self.assertEqual(self.panes['%12']['cwd'], str(self.project))
+
     def test_bad_claude_json_is_untrusted(self):
         for index, payload in enumerate((b'{bad', b'[]', b'{"projects":[]}', b'\xff')):
             with self.subTest(payload=payload):
@@ -446,6 +460,24 @@ class DraftTests(unittest.TestCase):
         self.assertStartTimeout(self.stored(topic)['draft']['error'])
         self.assertEqual(self.kills, ['%12'])
         self.assertFalse(notes._open_chat(self.stored(topic)['draft']))
+
+    def test_draft_start_retains_the_chat_when_prompt_delivery_is_unconfirmed(self):
+        for error in (drafts.terminal_input.DeliveryUncertain(), drafts.terminal_input.DraftUnverified()):
+            with self.subTest(error=error):
+                topic = self.hold(title=type(error).__name__)
+                self.send.side_effect = error
+                drafts.start(topic, runtime=self.runtime)
+                self.job()
+                saved = self.stored(topic)['draft']
+                self.assertEqual(saved['state'], 'failed')
+                if isinstance(error, drafts.terminal_input.DeliveryUncertain):
+                    self.assertEqual(saved['error'], str(error))
+                    self.assertTrue(notes._open_chat(saved))
+                    self.assertEqual(self.kills, [])
+                else:
+                    self.assertEqual(saved['error'], 'The prompt did not reach the draft chat.')
+                    self.assertFalse(notes._open_chat(saved))
+                    self.assertEqual(self.kills, ['%12'])
 
     def test_failed_start_can_be_closed_over_http_with_empty_thread(self):
         self.sign_in()
@@ -698,11 +730,13 @@ class DraftTests(unittest.TestCase):
         self.assertNotIn('role', entry)
         self.assertFalse(server.auto_resume._eligible(entry))
         self.assertTrue(server.auto_resume._eligible(dict(entry, friday_draft=False)))
-        with self.assertRaisesRegex(restart_tab.Refused, 'Ask Friday to make the prompt again.') as error:
+        self.panes['%12'] = entry
+        with patch.object(server.sleep_state, 'process_argv', return_value=('/bin/sh',)), \
+                self.assertRaisesRegex(restart_tab.Refused, 'Ask Friday to make the prompt again.') as error:
             restart_tab.restart(dict(pane='%12', thread=THREAD, session='Friday chats', project=''),
                                 sessions=lambda: [entry], forget_sessions=Mock(), run=self.run)
         self.assertEqual(error.exception.status, 409)
-        self.run.assert_not_called()
+        self.assertEqual([command[0] for command in self.commands], ['list-panes'])
 
     def test_send_delivers_stored_text_exactly_and_marks_topic_sent_once(self):
         text = '/research\n\n  Keep each line.\n\n'
@@ -1111,13 +1145,75 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(self.request('GET', '?topic=Server&scope=draft')[1]['topics'][0]['draft']['state'], 'closed')
         self.assertEqual(self.kills, [temp['pane']])
 
-    def friday_target(self, chat='Work Chat', *, token='test-friday', **kwargs):
+    def test_http_draft_scope_matches_the_requested_symbol_title(self):
+        self.sign_in()
+        first = self.hold('First')
+        second = self.hold('Second')
+        # Seed both titles directly so the lookup test reaches GET even if hold merges symbol titles.
+        self.change(first, title='!!!', draft=draft(chat={'pane': '%12', 'thread': THREAD, 'name': 'First draft'}))
+        self.change(second, title='???', draft=draft(chat={'pane': '%13', 'thread': REUSED, 'name': 'Second draft'}))
+        status, result = self.request('GET', '?topic=%3F%3F%3F&scope=draft')
+        self.assertEqual(status, 200, result)
+        self.assertEqual([(item['id'], item['title']) for item in result['topics']], [(second, '???')])
+
+    def test_name_match_draft_scope_does_not_partially_match_punctuation(self):
+        self.sign_in()
+        identifier = self.hold('!!! ???')
+        self.change(identifier, draft=draft())
+        status, result = self.request('GET', '?topic=%3F%3F%3F&scope=draft')
+        self.assertEqual(status, 404, result)
+        self.assertIn('No topic matches ???.', result['error'])
+
+    def test_name_match_draft_scope_rejects_a_keycap_query_for_a_plain_title(self):
+        self.sign_in()
+        identifier = self.hold('Release')
+        self.change(identifier, draft=draft())
+        query = urlencode({'topic': 'Release 1️⃣', 'scope': 'draft'})
+        status, result = self.request('GET', '?' + query)
+        self.assertEqual(status, 404, result)
+
+    def test_name_match_draft_scope_prefers_a_closed_full_match(self):
+        self.sign_in()
+        closed = self.hold('Release')
+        self.change(closed, draft=draft())
+        self.assertEqual(self.request('POST', '/draft-close', {'id': closed, 'pane': '%12', 'thread': THREAD}),
+                         (200, {'state': 'closed'}))
+        opened = self.hold('Another title')
+        self.change(opened, title='Release 🚀',
+                    draft=draft(chat={'pane': '%13', 'thread': REUSED, 'name': 'Open draft'}))
+        status, result = self.request('GET', '?topic=Release&scope=draft')
+        self.assertEqual(status, 200, result)
+        self.assertEqual([(item['id'], item['draft']['state']) for item in result['topics']], [(closed, 'closed')])
+
+    def test_name_match_draft_scope_refuses_ambiguous_spoken_matches_across_states(self):
+        self.sign_in()
+        closed = self.hold('Release 🚀')
+        self.change(closed, draft=draft())
+        self.assertEqual(self.request('GET', '?topic=release&scope=draft')[1]['topics'][0]['id'], closed)
+        self.assertEqual(self.request('POST', '/draft-close', {'id': closed, 'pane': '%12', 'thread': THREAD}),
+                         (200, {'state': 'closed'}))
+        opened = self.hold('Release 🛑')
+        self.change(opened, draft=draft(chat={'pane': '%13', 'thread': REUSED, 'name': 'Open draft'}))
+        status, result = self.request('GET', '?topic=release&scope=draft')
+        self.assertEqual(status, 400, result)
+        self.assertEqual(result['error'], 'Several topics match: Release 🛑, Release 🚀. Which one?')
+
+    def test_name_match_draft_scope_accepts_an_unambiguous_spoken_match(self):
+        self.sign_in()
+        opened = self.hold('Release 🚀')
+        self.change(opened, draft=draft())
+        status, result = self.request('GET', '?topic=release&scope=draft')
+        self.assertEqual(status, 200, result)
+        self.assertEqual([(item['id'], item['title']) for item in result['topics']], [(opened, 'Release 🚀')])
+
+    def friday_target(self, chat='Work Chat', *, token='test-friday', query=None, **kwargs):
         headers = kwargs.pop('extra_headers', {})
         if token is not None:
             headers[server.command_history.FRIDAY_HEADER] = token
         options = {'signed_in': False, 'origin': None, **kwargs}
         with patch.object(server.command_history, 'friday_token', return_value='test-friday'):
-            return self.request('GET', '/friday-target?' + urlencode({'chat': chat}), extra_headers=headers, **options)
+            return self.request('GET', '/friday-target?' + urlencode({'chat': chat, **(query or {})}),
+                                extra_headers=headers, **options)
 
     def test_friday_target_requires_loopback_peer(self):
         self.assertEqual(self.friday_target(peer='192.0.2.7'), (403, {'error': 'Friday access refused.'}))
@@ -1149,23 +1245,108 @@ class DraftTests(unittest.TestCase):
                          (409, {'error': 'Several chats are called Work Chat: Work Chat, WORK CHAT. Which one?'}))
         self.assertEqual(self.jobs, [])
 
-    def test_target_resolve_matches_only_the_exact_visible_name(self):
+    def test_friday_target_close_adds_the_close_refusal(self):
+        checked = []
+
+        def refusal(entry):
+            checked.append(entry['id'])
+            return 'Work Chat is working, so it stays open.'
+
+        with patch.object(server, 'friday_close_refusal', side_effect=refusal):
+            self.assertEqual(self.friday_target(), (200, {'pane': '%42', 'thread': TARGET, 'name': 'Work Chat',
+                                                          'agent': 'claude'}))
+            self.assertEqual(checked, [])
+            headers = {server.command_history.FRIDAY_HEADER: 'test-friday'}
+            with patch.object(server.command_history, 'friday_token', return_value='test-friday'):
+                status, body = self.request('GET', '/friday-target?' + urlencode({'chat': 'Work Chat', 'close': '1'}),
+                                            extra_headers=headers, signed_in=False, origin=None)
+        self.assertEqual((status, body), (200, {'pane': '%42', 'thread': TARGET, 'name': 'Work Chat', 'agent': 'claude',
+                                                'refusal': 'Work Chat is working, so it stays open.'}))
+        self.assertEqual(checked, ['%42'])
+
+    def test_friday_target_exact_close_binds_each_pane_with_the_same_title(self):
+        self.panes['%41'] = agent('%41', REUSED, 'Work Chat', kind='codex')
+        self.panes['%41']['codex_binding'] = 'resume'
+        self.panes['%43'] = agent('%43', THREAD, 'Work Chat', kind='antigravity')
+        with patch.object(server, 'friday_close_refusal', return_value=None) as check:
+            for pane, thread, kind in (('%41', REUSED, 'codex'), ('%42', TARGET, 'claude'),
+                                       ('%43', THREAD, 'antigravity')):
+                with self.subTest(pane=pane):
+                    self.assertEqual(self.friday_target('Old title', query={'pane': pane, 'thread': thread, 'close': '1'}),
+                                     (200, {'pane': pane, 'thread': thread, 'name': 'Work Chat', 'agent': kind,
+                                            'refusal': None}))
+            self.assertEqual([call.args[0]['id'] for call in check.call_args_list], ['%41', '%42', '%43'])
+            self.assertEqual(self.friday_target(query={'close': '1'})[0], 409)
+
+    def test_friday_target_exact_close_refuses_gone_changed_and_unverified_panes(self):
+        mode = {'close': '1', 'thread': TARGET}
+        with patch.object(server, 'friday_close_refusal', return_value=None) as check:
+            for pane, thread, name, kind, reason in (
+                ('%4', TARGET, 'Page title', None, 'Page title is gone, so it stays open.'),
+                ('%42', REUSED, 'Work Chat', 'claude', 'Work Chat changed or is not confirmed yet, so it stays open.'),
+            ):
+                with self.subTest(pane=pane):
+                    self.assertEqual(self.friday_target('Page title', query=dict(mode, pane=pane, thread=thread)),
+                                     (200, {'pane': pane, 'thread': thread, 'name': name, 'agent': kind,
+                                            'refusal': reason}))
+            self.target['pending_conversation'] = True
+            self.assertEqual(self.friday_target('Page title', query=dict(mode, pane='%42')),
+                             (200, {'pane': '%42', 'thread': TARGET, 'name': 'Work Chat', 'agent': 'claude',
+                                    'refusal': 'Work Chat changed or is not confirmed yet, so it stays open.'}))
+            check.assert_not_called()
+
+    def test_friday_target_exact_close_does_not_fall_back_to_the_title(self):
+        for query in ({'pane': '%42'}, {'pane': '', 'thread': ''}, {'thread': TARGET}):
+            with self.subTest(query=query):
+                self.assertEqual(self.friday_target(query=dict(query, close='1'))[0], 400)
+
+    def test_target_resolve_matches_the_spoken_chat_title(self):
         self.sign_in()
 
         def resolve(name):
             return self.request('GET', '/target?' + urlencode({'chat': name}))
 
-        self.assertEqual(resolve('  woRK \t CHat '), (200, {'pane': '%42', 'thread': TARGET,
-                                                            'name': 'Work Chat', 'agent': 'claude'}))
-        for name in ('Work', 'Work-Chat', 'Work Chats', 'Missing'):
+        expected = (200, {'pane': '%42', 'thread': TARGET, 'name': 'Work Chat', 'agent': 'claude'})
+        for name in ('  woRK \t CHat ', 'Work-Chat', 'the work chat tab'):
+            with self.subTest(name=name):
+                self.assertEqual(resolve(name), expected)
+        for name in ('Work', 'Work Chats', 'Missing'):
             self.assertEqual(resolve(name), (404, {'error': f'No chat called {name}.'}))
         self.panes['%41'] = agent('%41', REUSED, 'WORK  CHAT', kind='codex')
         self.assertEqual(resolve('Work Chat'),
                          (409, {'error': 'Several chats are called Work Chat: Work Chat, WORK  CHAT. Which one?'}))
         self.panes.pop('%41')
         self.target.update(pending_conversation=True)
-        self.assertEqual(resolve('Work Chat'), (404, {'error': 'No chat called Work Chat.'}))
+        self.assertEqual(resolve('Work Chat'), (409, {
+            'error': 'Tether cannot confirm the conversation in Work Chat yet, so nothing was sent.',
+        }))
         self.assertEqual(self.jobs, [])
+
+    def test_target_resolve_refuses_partial_titles_and_ambiguous_spoken_names(self):
+        self.sign_in()
+        self.panes = {f'%{i}': agent(f'%{i}', TARGET, name) for i, name in enumerate(
+            ('Docs', 'Docs Later Archive', 'Twin', 'Twin', 'weekly-reporting', 'Straße'), start=1)}
+
+        def resolve(name):
+            return self.request('GET', '/target?' + urlencode({'chat': name}))
+
+        for name in ('Docs Later', 'STRASSE', 'Claude', '$3'):
+            with self.subTest(name=name):
+                self.assertEqual(resolve(name), (404, {'error': f'No chat called {name}.'}))
+        self.assertEqual(resolve('Twin'), (409, {'error': 'Several chats are called Twin: Twin, Twin. Which one?'}))
+        self.assertEqual(resolve('the weekly reporting chat'), (200, {
+            'pane': '%5', 'thread': TARGET, 'name': 'weekly-reporting', 'agent': 'claude',
+        }))
+
+    def test_target_resolve_refuses_empty_spoken_names(self):
+        self.sign_in()
+        self.panes = {'%41': agent('%41', REUSED, '🔥'), '%42': agent('%42', TARGET, 'Docs')}
+        for name in ('🚀', '...', '?!', '🔥', 'the chat'):
+            with self.subTest(name=name):
+                self.assertEqual(self.request('GET', '/target?' + urlencode({'chat': name})),
+                                 (404, {'error': f'No chat called {name}.'}))
+        self.assertEqual(self.request('GET', '/target?chat=Docs'),
+                         (200, {'pane': '%42', 'thread': TARGET, 'name': 'Docs', 'agent': 'claude'}))
 
 
 class TranscriptTests(unittest.TestCase):

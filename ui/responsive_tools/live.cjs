@@ -33,8 +33,7 @@ const detail = id => ({ ...agents.find(item => item.id === id), prompt: 'Find th
 const messages = Array.from({ length: 12 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? 'assistant' : 'user', text: `Message ${i + 1}.`, time: '2026-11-11T08:00:00Z' }))
 const pane = { id: '%1', tmux_session: '$1', label: 'Agent map test', agent: 'claude', dir: '/srv/project', state: 'Working', writable: true, thread: 'map-thread', approval: null }
 const fixture = {
-  reminders: emptyApiFixtures.reminders,
-  undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
+  ...emptyApiFixtures,
   sessions: { sessions: [pane], default_thread: pane.thread },
   chat: { messages, busy: true, thread: pane.thread, agent: 'claude', writable: true, session: pane.id, earlier: 0, limit: 100, state: 'Working', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
@@ -106,7 +105,8 @@ async function main() {
   })
   await page.addInitScript(()=>{
    if('serviceWorker'in navigator)navigator.serviceWorker.register=()=>Promise.reject(new Error('off'))
-   localStorage.clear();localStorage.setItem('tmux-chat.prefs.synced','1');localStorage.setItem('tmux-chat.prefs.v1',JSON.stringify({theme:'light',voiceOff:true,voiceSound:false,selected:'%1'}))
+   // Seed the page only: the same-origin terminal frame would store these prefs again, and the page adopts that write.
+   if(window===window.top){localStorage.clear();localStorage.setItem('tmux-chat.prefs.synced','1');localStorage.setItem('tmux-chat.prefs.v1',JSON.stringify({theme:'light',voiceOff:true,voiceSound:false,selected:'%1'}))}
    Object.defineProperty(navigator,'mediaDevices',{value:{getUserMedia:async()=>{throw new DOMException('Blocked','NotAllowedError')}}})
   })
   const audit=async(selector,label)=>{const bad=await page.locator(selector).first().evaluate((root,selector)=>{const box=root.getBoundingClientRect();return [...root.querySelectorAll('button')].filter(el=>el.getClientRects().length).flatMap(el=>{const r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width<24||r.height<24||r.left<box.left-1||r.right>box.right+1||(selector==='.live'&&(r.top<box.top-1||r.bottom>box.bottom+1))||el.textContent.trim()&&el.scrollWidth>el.clientWidth+1&&s.textOverflow!=='ellipsis'?[{text:el.textContent,label:el.ariaLabel,w:r.width,h:r.height,left:r.left,right:r.right,top:r.top,bottom:r.bottom,scroll:el.scrollWidth,client:el.clientWidth}]:[]})},selector);check(label,!bad.length,JSON.stringify(bad))}
@@ -144,8 +144,11 @@ async function main() {
    await page.getByRole('button',{name:'Codex read-only'}).click();await page.locator('.codex-trust').waitFor()
    await shot(`codex-trust-${width}`);await fit('.codex-trust',`${width} codex trust fits`);await page.getByRole('button',{name:'Trust folder',exact:true}).click();await page.locator('.codex-trust-error').waitFor();await shot(`codex-trust-error-${width}`);await fit('.codex-trust',`${width} codex trust error fits`)
    fixture.sessions.sessions[0].approval={id:'approval1',text:long,options:[{text:'Yes',value:'yes'},{text:'No',value:'no'}]};await page.goto(`${origin}/chat/?session=%251`);await page.locator('.chat-panel').waitFor();if(await page.locator('dialog.action-deck[open]').count())await page.keyboard.press('Escape')
-   if(width>=900)await page.getByRole('button',{name:'Friday Live mode',exact:true}).click()
-   else {await page.getByRole('button',{name:'More',exact:true}).click();await page.getByRole('menuitem',{name:/Friday/}).click()}
+   if(width>=900){
+    await page.locator('.app-rail').getByRole('button',{name:'More',exact:true}).click()
+    await page.getByRole('dialog',{name:'More',exact:true}).getByRole('button',{name:'Friday Live mode',exact:true}).click()
+   }
+   else {await page.getByRole('button',{name:'More',exact:true}).click();await page.getByRole('menuitem',{name:/Friday/}).click();await page.getByRole('button',{name:'Call Friday'}).click()}
    await page.locator('.live').waitFor();await page.locator('.live-approval').waitFor();await page.locator('.live[data-phase=idle]').waitFor();await page.waitForTimeout(250);await shot(`live-window-${width}`);await fit('.live',`${width} Live window fits`);await audit('.live',`${width} Live window controls fit`);await voiceFits(`${width} voice stays between header and approval`)
    if(width===740){await page.setViewportSize({width:740,height:640});await page.waitForTimeout(100);await page.setViewportSize({width:740,height:360});await page.waitForTimeout(100);await page.getByRole('button',{name:'Resize Friday window. Use the arrow keys.'}).press('ArrowDown');await fit('.live','Live tall to landscape then keyboard resize fits');check('Live stored geometry fits landscape',await page.locator('.live').evaluate(el=>parseFloat(el.style.height)<=344))}
    await page.getByRole('button',{name:/Choose chat:/}).click();await shot(`live-menu-${width}`);await fit('.live-popover',`${width} Live menu fits`)

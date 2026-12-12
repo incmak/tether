@@ -1,10 +1,12 @@
 """Discover live tmux chats and use each agent's own transcript and message route."""
+from collections import Counter, defaultdict
 import json
 import os
 from pathlib import Path
 import html
 import re
 import sqlite3
+import threading
 import time
 from datetime import datetime
 from antigravity import live_entry as antigravity_entry, process_start
@@ -15,14 +17,18 @@ import tool_details
 import activity
 import history
 import paths
+import plan_usage
 import procinfo
 import pane_view
+import sleep_state
 from side_shells import SESSION as SIDE_SHELLS
 
 HOME = paths.HOME
 ICON = re.compile(r"[a-z0-9][a-z0-9-]{0,43}")  # tmux option @chat_icon: a lucide icon name, or svg-<name> (pane_icons.py)
 METRICS = paths.CACHE / 'usage'
 FRIDAY_DRAFT_ROLE = 'friday-draft'  # Internal only: a temporary chat must keep its read-only launch options.
+FRIDAY_THINK_ROLE = 'friday-think'
+FRIDAY_ASK_ROLE = 'friday-ask'
 
 
 def records(path):
@@ -36,13 +42,26 @@ def records(path):
                 continue
 
 
-def descendants(pid, processes):
+def _process_children(processes):
+    children = defaultdict(list)
+    for pid, (parent, _) in processes.items():
+        children[parent].append(pid)
+    return children
+
+
+def _descendants(pid, children):
     found = {pid}
-    while True:
-        children = {child for child, (parent, _) in processes.items() if parent in found}
-        if children <= found:
-            return found
-        found |= children
+    pending = [pid]
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child not in found:
+                found.add(child)
+                pending.append(child)
+    return found
+
+
+def descendants(pid, processes):
+    return _descendants(pid, _process_children(processes))
 
 
 def _pane_agent(pane_pid, processes, tree, registered=()):
@@ -222,32 +241,47 @@ def is_codex_daemon_command(arguments):
     return b'app-server' in arguments and b'--listen' in arguments
 
 
+def _holds_no_threads(pid):
+    """True when the process has exited or runs as another user."""
+    try:
+        return procinfo.uid(pid) != os.geteuid()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except OSError:
+        return False
+
+
 def daemon_threads(connection, processes, strict=False):
     """The threads that a Codex app-server holds loaded (their rollouts open), or None when no app-server runs.
     Plain `codex` 0.169 is a client of the shared daemon (`codex app-server --listen`): the daemon, not the client,
     holds the rollout, and it unloads a thread within about a minute after its last client leaves (/clear, /new,
-    exit). So a client's conversation is always one of these."""
+    exit). So a client's conversation is always one of these.
+    Skip unreadable processes that have exited or run as another user."""
     servers = []
     for pid, (_, name) in processes.items():
         if name == 'codex':
             try:
                 arguments = procinfo.argv(pid)
             except OSError:
+                if _holds_no_threads(pid):
+                    continue
                 if strict:
                     raise
                 continue
             if is_codex_daemon_command(arguments):
                 servers.append(pid)
-    if not servers:
-        return None
-    loaded = set()
+    loaded = None
     for pid in servers:
         try:
             targets = [target for _, target in procinfo.fd_targets(pid)]
         except OSError:
+            if _holds_no_threads(pid):
+                continue
             if strict:  # a send check must not widen the set it checked last time
                 raise
             return None  # an unreadable daemon says nothing: no filter rather than a wrong one
+        if loaded is None:
+            loaded = set()
         rollouts = [target for target in targets if Path(target).name.startswith('rollout-') and target.endswith('.jsonl')]
         for index in range(0, len(rollouts), 500):
             batch = rollouts[index:index + 500]
@@ -256,25 +290,69 @@ def daemon_threads(connection, processes, strict=False):
     return loaded
 
 
+class _CodexConnection(sqlite3.Connection):
+    rollout_database = None
+
+
+_ROLLOUT_FILTER = "archived=0 AND source IN ('cli','vscode')"
+_rollout_cache = (None, {})
+_rollout_lock = threading.Lock()
+
+
+def _rollout_stamp(path, identity):
+    try:
+        db = path.stat()
+        if (db.st_dev, db.st_ino) != identity:
+            return None  # The connection may still read the inode that was replaced.
+        try:
+            wal = path.with_name(path.name + '-wal').stat()
+        except FileNotFoundError:
+            wal_stamp = None
+        else:
+            wal_stamp = (wal.st_ino, wal.st_size, wal.st_mtime_ns)
+    except OSError:
+        return None
+    return (path, identity, db.st_size, db.st_mtime_ns, wal_stamp)
+
+
+def _cached_rollouts(connection):
+    global _rollout_cache
+    if not isinstance(connection, _CodexConnection) or connection.rollout_database is None or connection.in_transaction:
+        return None  # A stand-in or explicit transaction has its own view of the table.
+    with _rollout_lock:
+        stamp = _rollout_stamp(*connection.rollout_database)
+        if stamp is None:
+            return None
+        cached_stamp, cached_rows = _rollout_cache
+        if stamp == cached_stamp:
+            return cached_rows
+        rows = {}
+        for row in connection.execute('SELECT id,rollout_path FROM threads WHERE ' + _ROLLOUT_FILTER):
+            rows.setdefault(row[1], tuple(row))  # Keep the first match, as fetchone() did.
+        if stamp == _rollout_stamp(*connection.rollout_database):
+            _rollout_cache = (stamp, rows)
+        return rows
+
+
 def open_rollout(connection, pid, *, strict=False):
     """The interactive thread whose rollout this process holds open. In-process Codex holds it; a client of the shared
     app-server daemon holds none, and several open rollouts say nothing."""
     try:
-        candidates = set()
-        for _, target in procinfo.fd_targets(pid):
-            if not Path(target).name.startswith('rollout-') or not target.endswith('.jsonl'):
-                continue
-            row = connection.execute(
-                "SELECT id,rollout_path FROM threads WHERE rollout_path=? AND archived=0 AND source IN ('cli','vscode')",
-                (target,)).fetchone()
-            if row:
-                candidates.add(tuple(row))
-        if len(candidates) == 1:
-            return candidates.pop()
+        targets = {target for _, target in procinfo.fd_targets(pid)
+                   if target.endswith('.jsonl') and Path(target).name.startswith('rollout-')}
     except OSError:
         if strict:
             raise
-    return None
+        return None
+    if not targets:
+        return None
+    rows = _cached_rollouts(connection)
+    if rows is None:
+        candidates = {tuple(row) for target in targets if (row := connection.execute(
+            'SELECT id,rollout_path FROM threads WHERE rollout_path=? AND ' + _ROLLOUT_FILTER, (target,)).fetchone())}
+    else:
+        candidates = {rows[target] for target in targets if target in rows}
+    return candidates.pop() if len(candidates) == 1 else None
 
 
 def resume_argument(connection, pid):
@@ -437,7 +515,7 @@ def pending_codex(entry):
     entry.pop('thread_cwd', None)
 
 
-def bind_codex(connection, entries, run, processes=None, strict=False):
+def bind_codex(connection, entries, run, processes=None, strict=False, *, pane_id=None):
     """Give each live Codex pane its own conversation, or an empty one. Two plain `codex` panes in one folder share the
     app-server daemon (0.169), so neither holds a rollout and the folder and time cannot tell them apart. A guess or a
     tie never takes a thread that another pane is bound to; panes that share a guess or a tie all wait (pending) and
@@ -451,7 +529,7 @@ def bind_codex(connection, entries, run, processes=None, strict=False):
         claim = codex_claim(connection, entry['owner_pid'], entry['process_start'], entry['cwd'])
         if claim['kind'] != 'open':
             if titles is None:
-                titles = pane_titles(run) or {}
+                titles = {pane_id: pane_title(run, pane_id)} if pane_id else pane_titles(run) or {}
                 loaded = daemon_threads(connection, processes if processes is not None else procinfo.table(run), strict)
             claim = codex_claim(connection, entry['owner_pid'], entry['process_start'], entry['cwd'], titles.get(entry['id']), loaded)
         claim['cwd'] = entry['cwd']
@@ -513,6 +591,8 @@ def bind_codex(connection, entries, run, processes=None, strict=False):
         if bound.get(entry['id']) or kind == 'guess' and guesses[rows[0][0]] == 1:
             entry.update(thread=rows[0][0], transcript=rows[0][1], thread_cwd=claim['cwd'], codex_binding=kind,
                          codex_title_read=claim.get('readable', False))
+            if kind == 'title' and loaded is not None and rows[0][0] in loaded:
+                entry['codex_daemon_loaded'] = True
             entry.pop('pending_conversation', None)
             if kind == 'guess' and len(rows) + len(claim.get('also', [])) > 1:
                 # The newest of several threads the pane could show: fine to read, never enough to send or resume.
@@ -529,12 +609,23 @@ def bind_codex(connection, entries, run, processes=None, strict=False):
                 entry['codex_unresolved'] = True
 
 
+def codex_database_path():
+    found = sorted((paths.CODEX).glob('state_*.sqlite'), key=lambda p: [int(n) for n in re.findall(r'\d+', p.name)])
+    return found[-1] if found else None
+
+
 def codex_database():
     """Codex's thread index (newest state_N.sqlite), read-only; an empty stand-in when Codex has never run on this machine."""
-    found = sorted((paths.CODEX).glob('state_*.sqlite'), key=lambda p: [int(n) for n in re.findall(r'\d+', p.name)])
-    if found:
+    if path := codex_database_path():
         try:
-            return sqlite3.connect('file:' + str(found[-1]) + '?mode=ro', uri=True)
+            info = path.stat()
+            database = (path, (info.st_dev, info.st_ino))
+        except OSError:
+            database = None
+        try:
+            connection = sqlite3.connect('file:' + str(path) + '?mode=ro', uri=True, factory=_CodexConnection)
+            connection.rollout_database = database
+            return connection
         except sqlite3.Error:
             pass
     connection = sqlite3.connect(':memory:')
@@ -563,6 +654,24 @@ def claude_transcript(cwd, session):
         return guess  # a new session writes its first line here
     _transcripts[session] = found[0]
     return found[0]
+
+
+def sleeping_transcript(marker, connection):
+    thread = marker['thread']
+    if marker['agent'] == 'claude':
+        found = next(history.transcript_files(thread), None)
+        return str(found[0]) if found else ''
+    try:
+        row = connection.execute('SELECT rollout_path FROM threads WHERE id=?', (thread,)).fetchone()
+        if row and isinstance(row[0], str) and os.path.isabs(row[0]):
+            path = Path(row[0]).resolve(strict=True)
+            home = paths.CODEX.resolve()
+            if (path.name.endswith('-' + thread + '.jsonl') and path.is_file()
+                    and any(path.is_relative_to(home / folder) for folder in ('sessions', 'archived_sessions'))):
+                return str(path)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        pass
+    return ''
 
 
 def claude_registries(processes):
@@ -610,33 +719,48 @@ def codex_recheck(entry, run):
     return fresh if fresh and (fresh['owner_pid'], fresh['process_start']) == (entry['owner_pid'], entry['process_start']) else None
 
 
-def discover(config, run, *, repair_zoom=True):
+def discover(config, run, *, repair_zoom=True, pane_id=None):
+    """Discover sessions, or read one pane with a fresh process table for a Wake commit."""
+    observed_at = time.monotonic()
     if repair_zoom:
         pane_view.zoom_repair_all()
-    result = run([paths.TMUX, 'list-panes', '-a', '-F',
-                  '#{pane_id}\t#{session_id}\t#{session_name}\t#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_path}\t#{@chat_name_at}\t#{@chat_name}\t#{@chat_icon}\t#{@worktree}\t#{@group}\t#{@zoom_for}\t#{@tether_role}\t#{pane_dead}'],
+    pane_filter = ['-f', '#{==:#{pane_id},' + pane_id + '}'] if pane_id else []
+    result = run([paths.TMUX, 'list-panes', '-a', *pane_filter, '-F',
+                  '#{pane_id}\t#{session_id}\t#{session_name}\t#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_path}\t#{@chat_name_at}\t#{@chat_name}\t#{@chat_icon}\t#{@worktree}\t#{@group}\t#{@zoom_for}\t#{@tether_role}\t#{pane_dead}'
+                  '\t@tether_sleep:\t#{?@tether_sleep,1,0}\t#{==:#{@tether_keep_awake},1}'],
                  capture_output=True, text=True, timeout=5)
     if result.returncode:
+        if pane_id:
+            result.check_returncode()
         return ([{'id': 'saved', 'label': 'Last chat', 'agent': 'codex',
                   'thread': config['thread'], 'transcript': config['transcript'], 'writable': False}] if config.get('thread') else [])
     panes, positions = [], {}
     for line in result.stdout.splitlines():
+        prefix, sep, suffix = line.rpartition('\t@tether_sleep:\t')
+        marked, _, options = suffix.partition('\t')
+        keep_awake, _, _ = options.partition('\t')
+        if sep:
+            line = prefix
         fields = line.split('\t')
-        if len(fields) > 13 and fields.pop() == '1':
-            continue  # #{pane_dead}: tmux can keep panes after their process exits.
+        if pane_id and fields[0] != pane_id:
+            continue
+        dead = len(fields) > 13 and fields.pop() == '1'
+        if dead and marked != '1':
+            continue  # Only a sleeping marker can make a dead pane usable in Tether.
         # @tether_role (delegate.ROLES): a helper tab's job, such as "advisor". Older callers send no such field.
         role = fields.pop() if len(fields) > 12 else ''
         zoom_for = fields.pop() if len(fields) > 9 else ''
         if zoom_for:
             positions[(fields[1], zoom_for)] = fields[3]
             continue  # @zoom_for identifies the placeholder, never a chat.
-        panes.append((fields, role))
-    processes = procinfo.table(run)
+        panes.append((fields, role, marked, keep_awake, dead))
+    processes = procinfo.table(run, fresh=True, strict=True) if pane_id else procinfo.table(run)
     claude = claude_registries(processes)
+    children = _process_children(processes)
     connection = codex_database()
     entries = []
     try:
-        for fields, role in panes:
+        for fields, role, marked, keep_awake, dead in panes:
             group = fields.pop() if len(fields) > 10 else ''  # @group (groups.py); older callers send no such field
             worktree = fields.pop() if len(fields) > 9 else ''
             pane, tmux_session, label, position, pid = fields[:5]
@@ -655,28 +779,55 @@ def discover(config, run, *, repair_zoom=True):
             else:
                 cwd, pane_name = '\t'.join(fields[5:]), ''
             pane_pid = int(pid)
-            try:
-                pane_start = process_start(pane_pid)
-            except (FileNotFoundError, ProcessLookupError):
-                continue  # The pane process exited after tmux listed it.
-            tree = descendants(pane_pid, processes)
-            registered = _pane_registries(claude, pane, tree)
-            owner, agent = _pane_agent(pane_pid, processes, tree, registered)
+            marker = None
+            if marked == '1':
+                current_pid, current_dead, raw = sleep_state.pane_state(run, pane)
+                if current_pid is not None and (marker := sleep_state.parse(raw)):
+                    pane_pid, dead = current_pid, current_dead
+            pane_start, owner, agent = None, None, None
+            if not dead:
+                try:
+                    pane_start = process_start(pane_pid)
+                except (FileNotFoundError, ProcessLookupError):
+                    if not marker:
+                        continue  # The pane process exited after tmux listed it.
+                if pane_start is not None:
+                    tree = _descendants(pane_pid, children)
+                    registered = _pane_registries(claude, pane, tree)
+                    owner, agent = _pane_agent(pane_pid, processes, tree, registered)
             if agent in ('claude', 'codex'):
                 try:
                     started = process_start(owner)
                 except (FileNotFoundError, ProcessLookupError):
-                    continue
+                    if not marker:
+                        continue
+                    owner, agent = None, None
             entry = {'id': pane, 'tmux_session': tmux_session, 'label': label, 'position': position,
                      'agent': 'shell', 'writable': False, 'worktree': worktree.strip()[:200], 'group': group.strip()[:16],
                      'pane_pid': pane_pid, 'pane_start': pane_start, 'cwd': cwd, 'pane_name': pane_name.strip()[:40], 'tmux_pane_name': pane_name.strip()[:40], 'full_pane_name': pane_name.strip(), 'pane_icon': icon if ICON.fullmatch(icon) else '',
                      'pane_named_at': int(named_at) if named_at.isdigit() else 0}
+            if keep_awake == '1':
+                entry['keep_awake'] = True
+            if marker:
+                entry['sleep_marker'] = raw
+                entry['sleeping'] = {key: value for key, value in marker.items() if key != 'v'}
+                entry['sleeping']['transcript'] = sleeping_transcript(marker, connection)
+            if dead:
+                if not entry.get('sleeping'):
+                    continue
+                entry.update(dead=True, thread=None)
             if role in ('advisor', 'second-advisor'):
                 entry['role'] = 'advisor'
             elif role == 'reviewer':
                 entry['helper'] = 'reviewer'  # not a role: reviewers keep their AI tab names (tab_brief.py)
             elif role == FRIDAY_DRAFT_ROLE:
                 entry['friday_draft'] = True
+            elif role == FRIDAY_THINK_ROLE:
+                entry['friday_think'] = True
+            elif role == FRIDAY_ASK_ROLE:
+                entry['friday_ask'] = True
+            elif role == 'canary':
+                entry['canary'] = True
             elif role in ('coordinator', 'coordinator-needs', 'coordinator-off'):
                 entry['coordinator'] = role.partition('-')[2] or 'all'  # the session's coordinator tab and what it gets (coordinator.py)
             live = registered.get(owner) if agent == 'claude' else None
@@ -685,6 +836,8 @@ def discover(config, run, *, repair_zoom=True):
                 entry.update(agent='claude', thread=live['sessionId'], transcript=str(transcript),
                              registry=live['registry'], writable=True, owner_pid=owner, process_start=started,
                              busy=live.get('status') == 'busy', agent_version=live.get('version'))
+                if role == FRIDAY_ASK_ROLE:
+                    entry['registry_proc_start'] = live.get('procStart')
                 # A name the user gave (/rename or claude --name). Claude's own derived names ("projects-40") are not shown.
                 if live.get('nameSource') == 'user' and isinstance(live.get('name'), str) and live['name'].strip():
                     entry['agent_name'] = ' '.join(live['name'].split())
@@ -702,19 +855,38 @@ def discover(config, run, *, repair_zoom=True):
             elif agent in ('agy', 'exe'):
                 entry['agent'] = 'antigravity'
                 entry['agy_credential'] = antigravity_provider.pane_credential(owner)
+                entry['agy_mode'] = antigravity_provider.pane_mode(owner)
+                agy_root = antigravity_provider.pane_root(owner)
+                entry['agy_root'] = str(agy_root)
                 # The native binary can hold the conversation lock inside the agy wrapper.
-                pids = [owner] + sorted(p for p in descendants(owner, processes)
+                pids = [owner] + sorted(p for p in _descendants(owner, children)
                                         if p != owner and processes[p][1] in ('agy', 'exe'))
-                entry.update(antigravity_entry(pids, cwd=cwd))
+                entry.update(antigravity_entry(pids, cwd=cwd, root=agy_root))
             entries.append(entry)
-        bind_codex(connection, entries, run, processes)
+        if pane_id:
+            bind_codex(connection, entries, run, processes, strict=True, pane_id=pane_id)
+        else:
+            bind_codex(connection, entries, run, processes)
     finally:
         connection.close()
-    counts = {e['label']: sum(other['label'] == e['label'] for other in entries) for e in entries}
+    if pane_id:
+        return entries
+    counts = Counter(entry['label'] for entry in entries)
     for entry in entries:
         if counts[entry['label']] > 1:
             entry['label'] += ':' + entry['position']
     names = codex_names() if any(e['agent'] == 'codex' and not e.get('pending_conversation') for e in entries) else {}
+    sleepers = [entry for entry in entries if entry.get('sleeping')]
+    if sleepers:
+        import auto_resume
+        saved_names = auto_resume.sleeping_names()
+        for entry in sleepers:
+            identity = (entry['id'], *sleep_state.identity(entry))
+            if identity in saved_names:
+                name, pane_name, named_at = saved_names[identity]
+                if (name and name != pane_name and entry['full_pane_name'] == pane_name
+                        and entry['pane_named_at'] == (int(named_at) if named_at.isdigit() else 0)):
+                    entry.update(agent_name=name, pane_name='')
     for entry in entries:
         if entry['agent'] == 'codex' and not entry.get('pending_conversation') and names.get(entry['thread']):
             entry['agent_name'], entry['agent_named_at'] = names[entry['thread']]
@@ -723,6 +895,7 @@ def discover(config, run, *, repair_zoom=True):
         # A Tether name saved before tmux-chat kept the time counts as older.
         if entry.get('agent_name') and entry.get('pane_name') and entry.get('agent_named_at', 0) >= entry['pane_named_at']:
             entry['pane_name'] = ''
+    sleep_state.observe_resume_owners(entries, observed_at=observed_at)
     return entries
 
 
@@ -769,7 +942,7 @@ def codex_names():
     return _codex_names['names']
 
 
-def usage(context=None, rates=None, reported=None):
+def usage(context=None, rates=None, reported=None, *, period_only=False):
     context = context or {}
     rates = rates or []
     percent = context.get('percent')
@@ -778,8 +951,10 @@ def usage(context=None, rates=None, reported=None):
     eligible = [r for r in rates if r.get('percent') is not None and r.get('active', True)
                 and (not r.get('resets_at') or r['resets_at'] > time.time())]
     account = max(eligible, key=lambda r: r['percent']) if eligible else {}
-    five_hour = next((r for r in eligible if r.get('period') == 'five_hour' or r.get('window_minutes') == 300 or r.get('label') in ('5h', 'five hour')), {})
-    weekly = next((r for r in eligible if r.get('period') == 'weekly' or r.get('window_minutes') == 10080 or r.get('label') in ('168h', 'seven day', 'weekly')), {})
+    five_hour = next((r for r in eligible if r.get('period') in ('five_hour', 'session') or
+                      (not period_only and (r.get('window_minutes') == 300 or r.get('label') in ('5h', 'five hour')))), {})
+    weekly = next((r for r in eligible if r.get('period') == 'weekly' or
+                   (not period_only and (r.get('window_minutes') == 10080 or r.get('label') in ('168h', 'seven day', 'weekly')))), {})
     return {'context': context, 'account': account, 'five_hour': five_hour, 'weekly': weekly,
             'windows': rates, 'reported_at': reported}
 
@@ -831,7 +1006,9 @@ def task_notice(text, index, time):
         title = 'Subagent report' if peer[1] == 'agent-message' else 'From ' + (name[1] if name else 'another session')
         return {'id': str(index), 'role': 'assistant', 'kind': 'peer', 'title': title, 'text': peer_text(peer[3]), 'time': time}
     if text.lstrip().startswith('<bash-'):
-        parts = dict((kind, html.unescape(activity.ANSI.sub('', value)).strip()) for kind, value in BASH.findall(text))
+        # Claude 2.1.340 stores the typed command as typed and escapes only the output (&amp;, &lt;).
+        parts = dict((kind, (activity.ANSI.sub('', value) if kind == 'input' else html.unescape(activity.ANSI.sub('', value))).strip())
+                     for kind, value in BASH.findall(text))
         if 'input' in parts:
             return {'id': str(index), 'role': 'user', 'text': '! ' + parts['input'], 'time': time}
         output = '\n'.join(part for part in (parts.get('stdout'), parts.get('stderr')) if part)
@@ -940,10 +1117,12 @@ def claude_advisor_result(messages, part, ts):
         break
 
 
-def claude_consume(messages, index, record, clean):
+def claude_consume(messages, index, record, clean, *, state=None):
     """Fold one transcript record into the list of chat messages."""
     fire = scheduled_fire(record)
     if fire:
+        if state is not None:
+            state['turn_start'] = index
         # A session cron job (CronCreate) started this turn. Claude Code writes its prompt as a hidden record.
         import session_crons
         messages.append({'id': str(index), 'role': 'assistant', 'kind': 'notice', 'title': 'Scheduled run',
@@ -952,6 +1131,13 @@ def claude_consume(messages, index, record, clean):
         return
     if record.get('isSidechain') or record.get('isMeta'):
         return
+    if record.get('type') == 'system' and record.get('subtype') == 'turn_duration':
+        activity.mark_worked(messages, record.get('durationMs'), state.get('turn_start', 0) if state is not None else 0)
+        if state is not None:
+            state['turn_start'] = index + 1
+        return
+    if state is not None and (record.get('interruptedMessageId') or record.get('isAbortedMidStream')):
+        state['turn_start'] = index + 1
     if record.get('type') == 'attachment':
         # A message sent while Claude is busy is delivered as an attachment, not as a user record.
         attachment = record.get('attachment') or {}
@@ -974,6 +1160,14 @@ def claude_consume(messages, index, record, clean):
             if isinstance(record.get('uuid'), str):
                 item['_record_id'] = record['uuid']
             messages.append(item)
+        return
+    if record.get('type') == 'system' and record.get('subtype') in ('error', 'api_error'):
+        # An error ends the preceding attempt even if there is no quota notice to display.
+        if state is not None:
+            state['turn_start'] = index + 1
+        text = error_message(record)
+        if text:
+            messages.append(activity.notice(index, record.get('timestamp'), text))
         return
     message = record.get('message', {})
     role = message.get('role')
@@ -1002,17 +1196,15 @@ def claude_consume(messages, index, record, clean):
             messages.append({'id': str(index), 'role': 'assistant', 'kind': 'notice', 'title': notice,
                              'text': text, 'time': record.get('timestamp')})
             return
-        if record.get('type') == 'system' and record.get('subtype') in ('error', 'api_error'):
-            text = error_message(record)
-            if text:
-                messages.append({'id': str(index), 'role': 'assistant', 'kind': 'notice',
-                                 'text': text, 'time': record.get('timestamp')})
         return
     content = message.get('content', '')
-    notice = task_notice(content if isinstance(content, str) else '\n'.join(
-        part.get('text', '') for part in content if isinstance(part, dict) and part.get('type') == 'text'),
-        index, record.get('timestamp')) if role == 'user' and isinstance(content, (str, list)) else None
+    text = content if isinstance(content, str) else '\n'.join(
+        item.get('text', '') for item in content if isinstance(item, dict) and item.get('type') == 'text')
+    notice = task_notice(text, index, record.get('timestamp')) if role == 'user' else None
     if notice:
+        # Task notifications can start a turn without adding a user row. Queued attachments can arrive mid-turn.
+        if state is not None and text.lstrip().startswith('<task-notification>'):
+            state['turn_start'] = index
         messages.append(notice)
         return
     if role == 'user' and isinstance(content, str):
@@ -1027,8 +1219,6 @@ def claude_consume(messages, index, record, clean):
                 messages.append({'id': str(index), 'role': 'assistant', 'kind': 'terminal', 'text': result,
                                  'time': record.get('timestamp')})
             return
-    text = content if isinstance(content, str) else '\n'.join(
-        item.get('text', '') for item in content if isinstance(item, dict) and item.get('type') == 'text')
     text = clean(text)
     if role == 'user':
         text = tidy_user_text(text)
@@ -1082,7 +1272,9 @@ def ask_questions(part):
     for item in ((part.get('input') or {}).get('questions') or [])[:4]:
         if not isinstance(item, dict) or not text(item.get('question'), 2000):
             continue
-        options = [{'label': text(option.get('label'), 300), 'description': text(option.get('description'), 1000)}
+        options = [{'label': text(option.get('label'), 300), 'description': text(option.get('description'), 1000),
+                    **({'preview': preview} if isinstance(preview := option.get('preview'), str) and preview.strip()
+                       else {})}
                    for option in (item.get('options') or [])[:8] if isinstance(option, dict) and text(option.get('label'), 300)]
         questions.append({'question': text(item.get('question'), 2000), 'header': text(item.get('header'), 60),
                           'multi': bool(item.get('multiSelect')), 'options': options})
@@ -1199,7 +1391,7 @@ def claude_report(thread):
 def claude_snapshot(entry, clean):
     def consume(state, index, record):
         claude_queue(state, index, record)
-        claude_consume(state['messages'], index, record, clean)
+        claude_consume(state['messages'], index, record, clean, state=state)
         scheduled_runs(state, index, record)
         if record.get('type') == 'custom-title' and isinstance(record.get('customTitle'), str):
             state['name'] = ' '.join(record['customTitle'].split()) or None  # set by /rename or claude --name
@@ -1229,33 +1421,12 @@ def claude_snapshot(entry, clean):
                 queued.append({'id': item['id'], 'text': display, 'time': item['time']})
     metrics = claude_report(entry['thread'])
     context = metrics.get('context_window', {})
-    rate_metrics = metrics
-    inherited = False
-    if not metrics.get('rate_limits'):
-        def modified(path):
-            try:
-                return path.stat().st_mtime
-            except OSError:  # replaced or removed since the glob
-                return 0
-        candidates = sorted(METRICS.glob('*.json'), key=modified, reverse=True)
-        for path in candidates:
-            try:
-                candidate = json.loads(path.read_text())
-            except (OSError, ValueError):
-                continue
-            if any(isinstance(value, dict) and isinstance(value.get('resets_at'), (int, float))
-                   and value['resets_at'] > time.time() and value.get('used_percentage') is not None
-                   for value in (candidate.get('rate_limits') or {}).values()):
-                rate_metrics = candidate
-                inherited = True
-                break
-    rates = [{'label': name.replace('_', ' '), 'percent': value.get('used_percentage'),
-              'resets_at': value.get('resets_at')}
-             for name, value in (rate_metrics.get('rate_limits') or {}).items() if isinstance(value, dict)]
+    allowance = plan_usage.latest('claude') or {}
+    rates = plan_usage.current_windows(allowance.get('windows', []), time.time())
     report = usage({'percent': context.get('used_percentage'),
                     'tokens': context.get('total_input_tokens'),
-                    'limit': context.get('context_window_size')}, rates, metrics.get('reported_at'))
-    report.update(allowance_inherited=inherited, allowance_reported_at=rate_metrics.get('reported_at'),
+                    'limit': context.get('context_window_size')}, rates, metrics.get('reported_at'), period_only=True)
+    report.update(allowance_inherited=False, allowance_reported_at=allowance.get('reported_at'), allowance_source='account',
                   model=(metrics.get('model') or {}).get('display_name') or (metrics.get('model') or {}).get('id') or '')
     return {'messages': merge_quota_notices(dict(entry, agent='claude'), messages), 'dropped': state['dropped'],
             'busy': entry.get('busy', False), 'usage': report, 'plan': state.get('plan'), 'ask': state.get('ask'), 'claude_name': state.get('name'),

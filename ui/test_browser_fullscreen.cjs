@@ -260,7 +260,11 @@ async function main() {
       assert(full.height > before.height)
       assert.equal(await page.evaluate(() => document.elementFromPoint(innerWidth / 2, innerHeight / 2)?.className), 'browser-live')
       await page.waitForFunction(size => window.liveSizes.includes(size), `${full.width}x${full.height}`)
-      await page.setViewportSize({ width: 360, height: 430 })
+      // Resize via CDP device metrics so chrome-headless-shell does not reject Browser.setWindowBounds in native fullscreen.
+      const cdp = await page.context().newCDPSession(page)
+      try {
+        await cdp.send('Emulation.setDeviceMetricsOverride', { width: 360, height: 430, deviceScaleFactor: 1, mobile: false })
+      } finally { await cdp.detach() }
       await page.waitForFunction(() => window.liveSizes.includes('360x430'))
       await page.evaluate(() => history.back())
       await exits(page)

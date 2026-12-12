@@ -37,11 +37,11 @@
                              hardest and
                              longest-runn
                              ing tasks
-  ↓ 10. Opus 4.8             Best for
+    10. Opus 4.8             Best for
                              everyday,
                              complex
                              tasks
-     … +3 models
+    ↓ 3 more
 
   ◐ Medium effort (default) ←/→ to adjust
 
@@ -50,4 +50,3 @@
 
   Enter to set as default · s to use this
   session only · Esc to cancel
-

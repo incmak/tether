@@ -79,6 +79,20 @@ const fixture = {
   'projects/advisor-log': { entries: [], keep: 200 },
   'claude-advisor': { models: [{ model: 'off', name: 'Off', summary: 'Tether adds no advisor.' }], global: 'off', model: 'off', source: 'global', project: { override: false, model: 'off' }, user_setting: null, problems: {} },
   'commit-gate': { modes: [{ mode: 'observe', name: 'Observe', summary: 'Report commits that would be blocked.' }], global: 'observe', mode: 'observe', source: 'global', project: { override: false, mode: 'observe' }, stats: { days: 7, commits: 0, passed: 0, would_block: 0, blocked: 0, let_through: 0, unknown: 0, stamped: 0, unstamped: 0, false_blocks: 0, rate: null }, max_blocks: 3 },
+  // Settings › Agents & roles: the Implementer lane sheet changes the global Codex level (B1203). Only the level
+  // changes in this test, so a POST to roles is unexpected.
+  'agent-catalog': { at: now, agents: [
+    { id: 'claude', name: 'Claude Code', installed: true, signins: [{ id: 'plan', name: 'Claude plan', paid: false, current: true, status: 'ready', hint: null, account: { plan: 'Max' }, used_up_until: null, loading: false, default_model: 'claude-opus-5-5',
+      models: [{ id: 'claude-opus-5-5', name: 'Opus 5.5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], launch: {}, access: 'ok', used_up_until: null }] }] },
+    { id: 'codex', name: 'Codex', installed: true, signins: [{ id: 'plan', name: 'ChatGPT plan', paid: false, current: true, status: 'ready', hint: null, account: { plan: 'Pro' }, used_up_until: null, loading: false, default_model: 'gpt-6.2-sol',
+      models: [{ id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', efforts: ['low', 'medium', 'high', 'xhigh'], launch: {}, access: 'ok', used_up_until: null }] }] },
+  ] },
+  roles: {
+    roles: Object.fromEntries(['new-tabs', 'lane', 'test', 'background', 'advisor', 'second', 'critical', 'normal', 'light'].map(role => [role,
+      role === 'lane' ? { agent: 'codex', signin: 'plan', model: 'auto', effort: 'auto', paid: false, fast: false, level: 3 }
+        : { agent: ['advisor', 'second'].includes(role) ? 'none' : 'auto', signin: 'auto', model: 'auto', effort: 'auto', paid: false }])),
+    routes: {}, agents: { lane: ['codex'] }, disabled_agents: {}, disabled_signins: {}, paid_signins: [], limit_enforced: true, carried_over: [], spend: {},
+  },
 }
 
 async function main() {
@@ -497,13 +511,26 @@ async function main() {
       nextFilter.release()
       await page.waitForFunction(() => document.querySelectorAll('section.activity-log .audit-row').length === 1)
 
-      // The Undo toast after a Codex level change, inside the open Settings sheet. Undo sends the old level with undo: true.
+      // The Undo toast after an Implementer lane level change (Settings › Agents & roles, B1203), inside the open
+      // Settings sheet. The lane sheet closes on Save; the toast stays in Settings. Undo sends the old level with undo: true.
+      const laneRow = page.locator('#role-row-lane'), laneBadge = laneRow.locator('.ar-badge')
+      const laneSheet = page.locator('dialog.role-sheet')
+      const laneAt = value => laneBadge.filter({ hasText: new RegExp(`^Level ${value}:`) }).waitFor()
+      const laneSet = async value => {
+        await laneRow.click()
+        const input = `input[name="role-sheet-lane-level"][value="${value}"]`
+        await laneSheet.locator(input).waitFor({ state: 'attached' })
+        await laneSheet.locator('label', { has: page.locator(input) }).click()
+        await laneSheet.getByRole('button', { name: 'Save' }).click()
+        // The toast shows before the sheet closes; the checks below need the sheet gone.
+        await laneSheet.waitFor({ state: 'detached' })
+      }
       await open(width, 'codex level')
-      await page.locator('input[name="codex-level-global"][value="1"]').waitFor({ state: 'attached' })
-      await page.locator('label', { has: page.locator('input[name="codex-level-global"][value="1"]') }).click()
+      await laneAt(3)
+      await laneSet(1)
       const toast = page.locator('dialog[open] .undo-toast')
       await toast.waitFor()
-      check(`${at} the toast names the change`, (await toast.innerText()).includes('Codex level 3 → 1'))
+      check(`${at} the toast names the change`, (await toast.innerText()).includes('Implementer lane 3 → 1'), await toast.innerText())
       check(`${at} the toast is inside the open dialog and on screen`, await toast.evaluate(el => { const r = el.getBoundingClientRect(); const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2); return !!el.closest('dialog[open]') && !!hit && el.contains(hit) }))
       check(`${at} the change sends X-Tether-Client: web`, posts[0]?.client === 'web' && posts[0].body.level === 1 && !posts[0].body.undo, JSON.stringify(posts))
       check(`${at} no page overflow (toast)`, !(await overflow()))
@@ -517,9 +544,9 @@ async function main() {
       await page.evaluate(() => { document.documentElement.dataset.theme = 'light' })
       await shot(`toast-${width}`, toast)
       await toast.getByRole('button', { name: 'Undo' }).click()
-      await toast.getByText('Undid: Codex level 1 → 3').waitFor()
+      await toast.getByText('Undid: Implementer lane 1 → 3').waitFor()
       check(`${at} Undo sends the old level with undo: true and the revision of its change`, posts[1]?.body.level === 3 && posts[1].body.undo === true && posts[1].body.revision === `r${rev - 1}` && posts[1].client === 'web', JSON.stringify(posts[1]))
-      check(`${at} the level is back to 3`, await page.locator('input[name="codex-level-global"][value="3"]').isChecked())
+      check(`${at} the level is back to 3`, /^Level 3:/.test(await laneBadge.innerText()), await laneBadge.innerText())
       check(`${at} the done toast has no second Undo`, await toast.getByRole('button', { name: 'Undo' }).count() === 0)
       // The log shows both records, the undo marked.
       await page.getByPlaceholder(/Search settings/).fill('activity log')
@@ -529,50 +556,51 @@ async function main() {
 
       // The server holds 4 while this tab still shows 3: the toast and its Undo use the server's 4.
       await open(width, 'codex level')
-      await page.locator('input[name="codex-level-global"][value="3"]').waitFor({ state: 'attached' })
+      await laneAt(3)
       level = 4; rev++
-      await page.locator('label', { has: page.locator('input[name="codex-level-global"][value="1"]') }).click()
-      await toast.getByText('Codex level 4 → 1').waitFor()
-      check(`${at} the toast names the value the server replaced`, (await toast.innerText()).includes('Codex level 4 → 1'))
-      // Another device writes 1 → 2 → 1. The value matches again, but the Undo is stale: the server refuses it.
+      await laneSet(1)
+      await toast.getByText('Implementer lane 4 → 1').waitFor()
+      check(`${at} the toast names the value the server replaced`, (await toast.innerText()).includes('Implementer lane 4 → 1'))
+      // Another device writes 1 → 2 → 1. The value matches again, but the Undo is stale: the server refuses it. The lane
+      // sheet closed on Save, so the toast is the one place that says why.
       level = 2; rev++; level = 1; rev++
       const sent = posts.length
       await toast.getByRole('button', { name: 'Undo' }).click()
-      await page.locator('dialog[open] section[aria-labelledby="settings-codex"] .error').waitFor()
+      await toast.getByRole('alert').waitFor()
       check(`${at} a stale Undo sends the old revision and is refused`, posts[sent]?.body.level === 4 && posts[sent].body.revision === `r${rev - 2}` && level === 1, JSON.stringify(posts[sent]))
-      check(`${at} a refused Undo says why`, (await page.locator('dialog[open] section[aria-labelledby="settings-codex"] .error').innerText()).includes('The level changed after this change'))
       check(`${at} a refused Undo says why in its toast`, (await toast.getByRole('alert').innerText()).includes('Could not undo. The level changed after this change') && await toast.getByRole('button', { name: 'Undo' }).count() === 0)
       await shot(`toast-failed-${width}`, toast)
       await toast.getByRole('button', { name: 'Dismiss' }).click()
 
-      // One sheet, one toast: an autonomy change, then a Codex change, leave only the Codex offer.
+      // One sheet, one toast: an autonomy change, then a lane level change, leave only the lane offer.
       await open(width, 'level')
+      await laneAt(1)
       await page.locator('input[name="autonomy-global"][value="3"]').waitFor({ state: 'attached' })
       await page.locator('label', { has: page.locator('input[name="autonomy-global"][value="3"]') }).click()
       await page.locator('dialog[open] .undo-toast', { hasText: 'Autonomy level 4 → 3' }).waitFor()
-      await page.locator('label', { has: page.locator('input[name="codex-level-global"][value="2"]') }).click()
-      await page.locator('dialog[open] .undo-toast', { hasText: 'Codex level 1 → 2' }).waitFor()
+      await laneSet(2)
+      await page.locator('dialog[open] .undo-toast', { hasText: 'Implementer lane 1 → 2' }).waitFor()
       check(`${at} a second change replaces the first offer: one toast`, await page.locator('dialog[open] .undo-toast').count() === 1)
       level = 3; rev++
 
-      // B56 review 3: while an Undo is on its way, the level controls wait, so no newer change can cross it.
-      const codexInput = value => page.locator(`input[name="codex-level-global"][value="${value}"]`)
-      const codexPick = value => page.locator('label', { has: codexInput(value) }).click()
+      // B56 review 3: while an Undo is on its way, the level controls wait, so no newer change can cross it. The lane
+      // sheet is closed then, so its row waits.
       await open(width, 'level')
-      await page.locator('input[name="codex-level-global"][value="3"]:checked').waitFor({ state: 'attached' })
-      await codexPick(1)
-      await toast.getByText('Codex level 3 → 1').waitFor()
+      await laneAt(3)
+      await page.locator('input[name="autonomy-global"][value="3"]:checked').waitFor({ state: 'attached' })
+      await laneSet(1)
+      await toast.getByText('Implementer lane 3 → 1').waitFor()
       let heldUndo = hold(request => isUndo('codex-level', request))
       await toast.getByRole('button', { name: 'Undo' }).click()
       await heldUndo.seen
-      check(`${at} while an Undo runs, the Codex and autonomy levels wait`, await codexInput(2).isDisabled() && await page.locator('input[name="autonomy-global"][value="2"]').isDisabled())
+      check(`${at} while an Undo runs, the lane row and the autonomy level wait`, await laneRow.isDisabled() && await page.locator('input[name="autonomy-global"][value="2"]').isDisabled())
       check(`${at} the running Undo says so`, await toast.getByRole('button', { name: 'Undoing…' }).isDisabled())
       heldUndo.release()
-      await toast.getByText('Undid: Codex level 1 → 3').waitFor()
-      check(`${at} after the Undo, the levels work again`, await codexInput(2).isEnabled() && await page.locator('input[name="autonomy-global"][value="2"]').isEnabled())
+      await toast.getByText('Undid: Implementer lane 1 → 3').waitFor()
+      check(`${at} after the Undo, the levels work again`, await laneRow.isEnabled() && await page.locator('input[name="autonomy-global"][value="2"]').isEnabled())
       // Dismissed while its Undo runs: the answer does not bring the toast back.
-      await codexPick(1)
-      await toast.getByText('Codex level 3 → 1').waitFor()
+      await laneSet(1)
+      await toast.getByText('Implementer lane 3 → 1').waitFor()
       heldUndo = hold(request => isUndo('codex-level', request))
       await toast.getByRole('button', { name: 'Undo' }).click()
       await heldUndo.seen
@@ -582,23 +610,24 @@ async function main() {
       await undoEnded; await settle()
       check(`${at} an Undo dismissed while it runs shows no toast after`, await page.locator('dialog[open] .undo-toast').count() === 0 && level === 3)
       // The setting left the screen (search moved to the log). A refused Undo still says why; a good one still says Undid.
-      await codexPick(1)
-      await toast.getByText('Codex level 3 → 1').waitFor()
+      await laneAt(3)
+      await laneSet(1)
+      await toast.getByText('Implementer lane 3 → 1').waitFor()
       await page.getByPlaceholder(/Search settings/).fill('activity log')
       await section.locator('.audit-row').first().waitFor()
       level = 2; rev++  // another device
       await toast.getByRole('button', { name: 'Undo' }).click()
       await toast.getByRole('alert').waitFor()
-      check(`${at} away from the setting, a refused Undo says why`, (await toast.getByRole('alert').innerText()).includes('Could not undo. The level changed after this change') && await page.locator('dialog[open] section[aria-labelledby="settings-codex"]').count() === 0)
+      check(`${at} away from the setting, a refused Undo says why`, (await toast.getByRole('alert').innerText()).includes('Could not undo. The level changed after this change') && await laneRow.count() === 0)
       await toast.getByRole('button', { name: 'Dismiss' }).click()
       await page.getByPlaceholder(/Search settings/).fill('level')
-      await page.locator('input[name="codex-level-global"][value="2"]:checked').waitFor({ state: 'attached' })
-      await codexPick(1)
-      await toast.getByText('Codex level 2 → 1').waitFor()
+      await laneAt(2)
+      await laneSet(1)
+      await toast.getByText('Implementer lane 2 → 1').waitFor()
       await page.getByPlaceholder(/Search settings/).fill('activity log')
       await section.locator('.audit-row').first().waitFor()
       await toast.getByRole('button', { name: 'Undo' }).click()
-      await toast.getByText('Undid: Codex level 1 → 2').waitFor()
+      await toast.getByText('Undid: Implementer lane 1 → 2').waitFor()
       check(`${at} away from the setting, a good Undo says Undid`, level === 2)
       // An autonomy Undo that the server refuses for another reason: the toast says that reason.
       await page.getByPlaceholder(/Search settings/).fill('level')
@@ -612,7 +641,6 @@ async function main() {
       await toast.getByRole('alert').waitFor()
       check(`${at} a failed autonomy Undo says why in its toast`, (await toast.getByRole('alert').innerText()).includes('Could not undo. Tether could not save the autonomy level.'))
       await toast.getByRole('button', { name: 'Dismiss' }).click()
-
       // The Project sheet: a project Codex level from "global" offers Undo back to global (override off).
       projectCodex = { override: false, level: 3 }
       await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
@@ -648,7 +676,12 @@ async function main() {
     // step sees the fake clock. The "Undid" note goes after 8 s unless hovered or focused.
     await page.clock.install()
     await open(sizes[sizes.length - 1][0], 'codex level')
-    await page.locator('label', { has: page.locator('input[name="codex-level-global"][value="1"]') }).click()
+    const lane = page.locator('#role-row-lane'), sheet = page.locator('dialog.role-sheet')
+    await lane.locator('.ar-badge', { hasText: /^Level 3:/ }).waitFor()
+    await lane.click()
+    await sheet.locator('label', { has: page.locator('input[name="role-sheet-lane-level"][value="1"]') }).click()
+    await sheet.getByRole('button', { name: 'Save' }).click()
+    await sheet.waitFor({ state: 'detached' })
     const offer = page.locator('dialog[open] .undo-toast')
     await offer.getByRole('button', { name: 'Undo' }).waitFor()
     await page.clock.fastForward(60000)
@@ -656,7 +689,7 @@ async function main() {
     await offer.getByRole('button', { name: 'Undo' }).click()
     // The confirmation can open directly under the pointer left by the Undo click.
     await page.mouse.move(0, 0)
-    await offer.getByText('Undid: Codex level 1 → 3').waitFor()
+    await offer.getByText('Undid: Implementer lane 1 → 3').waitFor()
     await offer.hover()
     await settle()
     await page.clock.fastForward(9000)

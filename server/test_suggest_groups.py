@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 import urllib.error
 
 import auth
+import codex_models
 import server
 import suggest_groups
 from test_tts import handler
@@ -445,6 +446,17 @@ class CodexFastModelTests(unittest.TestCase):
                     (Path(folder) / 'models_cache.json').write_text(json.dumps(cache), encoding='utf-8')
                     self.assertEqual(suggest_groups.codex_fast_model(), 'gpt-6-luna')
 
+    def test_hidden_luna_is_skipped_and_a_row_without_visibility_counts_as_listed(self):
+        models = [{'slug': 'gpt-6.4-luna', 'visibility': 'hide'}, {'slug': 'gpt-6-luna', 'visibility': 'list'}]
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CODEX_HOME=folder):
+            cache = Path(folder) / 'models_cache.json'
+            cache.write_text(json.dumps({'models': models}), encoding='utf-8')
+            self.assertEqual(suggest_groups.codex_fast_model(), 'gpt-6-luna')
+            cache.write_text(json.dumps({'models': models[:1]}), encoding='utf-8')
+            self.assertIsNone(suggest_groups.codex_fast_model())
+            cache.write_text(json.dumps({'models': models[:1] + [{'slug': 'gpt-5.6-luna'}]}), encoding='utf-8')
+            self.assertEqual(suggest_groups.codex_fast_model(), 'gpt-5.6-luna')
+
     def test_missing_cache_returns_none(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CODEX_HOME=folder):
             self.assertIsNone(suggest_groups.codex_fast_model())
@@ -462,7 +474,7 @@ class CodexFastModelTests(unittest.TestCase):
 
     def test_empty_codex_home_uses_default_path(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CODEX_HOME=''), \
-                patch.object(suggest_groups.paths, 'CODEX', Path(folder)):
+                patch.object(codex_models.paths, 'CODEX', Path(folder)):
             (Path(folder) / 'models_cache.json').write_text('[{"slug":"gpt-6-luna"}]', encoding='utf-8')
             self.assertEqual(suggest_groups.codex_fast_model(), 'gpt-6-luna')
 

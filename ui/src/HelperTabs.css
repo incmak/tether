@@ -7,7 +7,9 @@
 .opened-by-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
 @media (pointer: coarse) { .opened-by-link { min-height: 24px; } }
 
-.task-dot, .task-check { flex: none; }
+.task-dot, .task-check, .task-asleep { flex: none; }
+/* A sleeping tab (sleep.ts): a quiet moon, the same weight as the idle ring. */
+.task-asleep { color: var(--muted); }
 .task-dot { width: 8px; height: 8px; box-sizing: border-box; border-radius: 50%; border: 1px solid var(--muted); }
 .task-dot.working { border-color: var(--accent-ink); background: var(--accent-ink); }
 .task-dot.needs { border-color: var(--attention); background: var(--attention); border-radius: 1px; transform: rotate(45deg) scale(.85); }
@@ -85,22 +87,36 @@
 
 .task-done .task-branch .task-kids { margin-left: 18px; }
 
-.task-answers { display: grid; gap: 8px; overflow: auto; max-height: 36dvh;
-  padding: 2px 18px 8px; flex: 0 1 auto; min-height: 0; overscroll-behavior: contain; }
-.task-answer { display: grid; gap: 8px; padding: 9px 11px; min-width: 0; font-size: 13px; overflow-wrap: anywhere;
-  background: color-mix(in srgb, var(--attention) 12%, var(--bg));
-  border: 1px solid color-mix(in srgb, var(--attention) 48%, var(--line)); border-radius: var(--radius-lg); }
+/* A helper's question (TaskNeeds.tsx): a card in the composer's column, above the notice tray that tucks under the
+   composer. It uses the terminal question drawer's look (.choice-dock): the surface, a hairline and the attention dot. */
+.task-answers { --answer-column: calc(var(--composer-width, 808px) - 28px);
+  display: grid; gap: 8px; flex: 0 1 auto; min-height: 0; max-height: 36dvh; overflow: auto; overscroll-behavior: contain;
+  max-width: var(--answer-column); padding: 2px 0 8px;
+  margin-left: max(14px, (100% - var(--answer-column)) / 2, var(--tab-gutter-left, 0px));
+  margin-right: max(14px, (100% - var(--answer-column)) / 2, var(--tab-gutter-right, 0px)); }
+.task-answer { display: grid; gap: 8px; min-width: 0; padding: 10px 12px 12px 14px; font-size: 14px; line-height: 1.45; overflow-wrap: anywhere;
+  border: 1px solid var(--line); border-radius: var(--radius-xl); background: var(--surface); box-shadow: 0 -4px 18px rgb(0 0 0 / .07); }
 .task-answer p { margin: 0; }
+.task-answer-head { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 28px; }
+.task-answer-who { flex: 1; min-width: 0; color: var(--muted); font-size: 13px; }
+.task-answer-who strong { color: var(--text); font-weight: 600; }
+.task-answer .task-answer-open { display: inline-flex; flex: none; align-items: center; gap: 4px; min-height: 28px; margin-right: -4px; padding: 0 8px;
+  border: 0; border-radius: var(--radius-sm); background: none; color: var(--muted); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer; }
+.task-answer .task-answer-open:hover { background: var(--hover); color: var(--text); }
+.task-question { color: var(--text); white-space: pre-wrap; }
 .task-draft-change:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; }
-.task-question strong { color: color-mix(in srgb, var(--attention) 60%, var(--text)); }
-.task-answer-field { display: flex; min-width: 0; min-height: 36px; align-items: center; gap: 4px;
-  border: 1px solid color-mix(in srgb, var(--attention) 55%, var(--line)); border-radius: var(--radius); background: var(--bg); padding: 2px; }
-.task-answer-field input { flex: 1; min-width: 0; width: 0; padding: 3px 7px; border: 0; border-radius: var(--radius); background: none; color: var(--text); font-size: var(--field-text); }
+.task-answer-field { display: flex; min-width: 0; align-items: center; gap: 4px; padding: 3px 3px 3px 0;
+  border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--bg); transition: border-color .15s; }
 .task-answer-field:focus-within { outline: 2px solid var(--accent-ink); outline-offset: 1px; }
-.task-answer .task-answer-field button, .task-answer .task-answer-actions button { min-height: var(--control-xs); padding: 2px 9px; font-size: 13px; max-width: 100%; white-space: normal; }
-.task-answer-field button { flex: none; }
-.task-answer-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.task-destination { margin-left: auto; color: color-mix(in srgb, var(--muted) 75%, var(--text)); font-size: 12px; }
+.task-answer-field input { flex: 1; min-width: 0; width: 0; min-height: 32px; padding: 0 10px; border: 0; outline: 0; background: none; color: var(--text); font: inherit; font-size: var(--field-text); }
+.task-answer-field input::placeholder { color: var(--muted); }
+.task-answer .task-answer-send { display: grid; flex: none; place-items: center; width: 32px; height: 32px; min-height: 32px; padding: 0;
+  border: 0; border-radius: var(--radius); background: var(--accent-fill); color: var(--accent-text); cursor: pointer; transition: opacity .15s, background-color .15s; }
+.task-answer .task-answer-send:disabled { background: var(--hover); color: var(--muted); cursor: default; }
+.task-answer .task-answer-actions button { min-height: var(--control-xs); padding: 2px 10px; font-size: 13px; max-width: 100%; white-space: normal; }
+.task-answer :is(.task-answer-open, .task-answer-send, .task-answer-actions button):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.task-answer-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.task-destination { color: var(--muted); font-size: 12px; }
 .task-close-confirm { overflow-wrap: anywhere; }
 .task-close-confirm h3 { margin: 0 0 8px; }
 .task-close-list { display: grid; gap: 4px; margin: 4px 0 0; padding: 0; list-style: none; }
@@ -115,10 +131,30 @@
   .chat-panel .task-phone-title { display: inline; }
   .chat-panel .task-desktop-title, .chat-panel .chat-title .group-crumb, .chat-panel .chat-title .group-crumb + .header-separator,
   .chat-panel[data-task-tree] > :is(.group-strip, .pane-tabs) { display: none; }
-  .task-answers { padding-inline: 10px; }
   .task-destination { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .task-answer-field input { font-size: 16px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .task-fold, .task-fold-toggle .chevron, .task-done-toggle .chevron { transition: none; }
 }
+
+/* What this tab waits on (WaitingPill.tsx, B1248): a composer pill, after the agents pill. A tab that needs you puts
+   its diamond and the attention color on the pill; a stopped tab or watch puts its square there. */
+.wait-pill { gap: 4px; font-variant-numeric: tabular-nums; }
+.wait-pill.needs { color: var(--attention-ink, var(--attention)); font-weight: 600; }
+.wait-pill.stopped { color: var(--text); }
+/* The list it opens: the model popover's frame (ModelPicker.css), with rows for tabs and plain rows for watches. */
+.wait-rows, .wait-watches { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1px; min-width: 0; margin: 0; padding: 0; list-style: none; }
+.wait-rows > button, .wait-watches > li { display: flex; align-items: center; gap: 8px; width: 100%; min-height: var(--control); padding: 6px 10px;
+  border-radius: 8px; font-size: 13.5px; line-height: 1.35; text-align: left; color: var(--text); }
+.wait-rows > button:hover { background: var(--hover); }
+.wait-rows > button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.wait-rows + .wait-watches { margin-top: 2px; padding-top: 3px; border-top: 1px solid var(--line); }
+.wait-watches > li { flex-wrap: wrap; column-gap: 8px; row-gap: 0; }
+.wait-watches > li > svg { flex: none; color: var(--muted); }
+.wait-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wait-state { flex: none; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.wait-state.needs { color: var(--attention-ink, var(--attention)); font-weight: 600; }
+/* A watch's last event goes under its name when the row is narrow. */
+.wait-watches .wait-state { flex: 0 1 auto; min-width: 0; white-space: normal; }
+.wait-watches > li.failed .wait-state { color: var(--text); }

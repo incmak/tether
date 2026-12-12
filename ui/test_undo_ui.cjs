@@ -5,7 +5,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
@@ -28,9 +28,10 @@ const fixture = {
 
 // A small model of server/undo.py: entries newest last.
 const now = () => Date.now() / 1000
-let entries, posts, armed = false
+let entries, posts, restarted, restartAnswers = [], armed = false, delegated = { pane: '%2', name: 'Docs pass' }
 function reset() {
   posts = []
+  restarted = []
   entries = [
     { id: 'u000000000001', at: now() - 600, who: { by: 'agent', tab: 'Helper' }, label: 'Started tab `Helper`', state: 'done', redo: false, undone_at: null, critical: true, why: null },
     { id: 'u000000000002', at: now() - 60, who: { by: 'user' }, label: 'Moved tab `Docs pass` to stack `API`', state: 'done', redo: false, undone_at: null, why: null },
@@ -41,7 +42,7 @@ const nextOf = direction => direction === 'undo'
   : [...entries].filter(entry => entry.state === 'undone' && entry.redo).sort((a, b) => b.undone_at - a.undone_at)[0]
 function history() {
   const undo = nextOf('undo'), redo = nextOf('redo')
-  return { entries: [...entries].reverse().map(({ critical, refuse, ...entry }) => ({ ...entry, why: refuse || null })), next_undo: undo?.id ?? null, next_redo: redo?.id ?? null, next_undo_label: undo?.label ?? null, next_redo_label: redo?.label ?? null }
+  return { entries: [...entries].reverse().map(({ critical, refuse, restart, warnings, ...entry }) => ({ ...entry, why: refuse || null })), next_undo: undo?.id ?? null, next_redo: redo?.id ?? null, next_undo_label: undo?.label ?? null, next_redo_label: redo?.label ?? null }
 }
 let effectsVersion = 1  // the server's confirm token changes when the effects change
 const tokenOf = entry => `${entry.id}-v${effectsVersion}`
@@ -53,7 +54,9 @@ function runUndo(body) {
   if (entry.critical && body.confirmed !== tokenOf(entry)) return { status: 200, json: { status: 'confirm', id: entry.id, label: entry.label, direction: body.action, token: tokenOf(entry), effects: ['Closes tab `Helper`. Claude in it stops.', 'It is working now. The running turn stops and its unfinished work is lost.'] } }
   if (body.action === 'undo') Object.assign(entry, { state: 'undone', redo: true, undone_at: now() })
   else Object.assign(entry, { state: 'done', redo: false, undone_at: null })
-  return { status: 200, json: { status: 'done', id: entry.id, label: entry.label, direction: body.action } }
+  const restart = entry.restart?.[body.action], warning = entry.warnings?.[body.action]
+  return { status: 200, json: { status: 'done', id: entry.id, label: entry.label, direction: body.action,
+    ...(restart && { restart }), ...(warning && { warnings: [warning] }) } }
 }
 
 async function main() {
@@ -81,7 +84,7 @@ async function main() {
     page.on('pageerror', error => pageErrors.push(error.stack))
     page.on('console', message => { if (message.type() === 'error' && !/Failed to load resource/.test(message.text())) pageErrors.push(message.text().slice(0, 600)) })
     await page.routeWebSocket('**/*', socket => socket.close())
-    let prefsVersion = 1
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const request = route.request()
       const url = new URL(request.url())
@@ -90,17 +93,31 @@ async function main() {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
+        // The phone Files screen: an empty folder.
+        if (endpoint.startsWith('files')) return route.fulfill({ json: { path: '/srv/project', parent: null, entries: [], hits: [], truncated: false, places: [] } })
         if (endpoint === 'undo' && request.method() === 'GET') return route.fulfill({ json: history() })
+        // New task: the server starts the tab and names the step (undo_api.headers); the page stays where it was.
+        if (endpoint === 'delegate') return route.fulfill({ json: delegated,
+          headers: { 'X-Tether-Undo': 'u000000000009', 'X-Tether-Undo-Label': encodeURIComponent(`Started tab \`${delegated.name}\``) } })
         if (endpoint === 'undo') { const answer = runUndo(request.postDataJSON()); return route.fulfill({ status: answer.status, json: answer.json }) }
-        if (endpoint === 'prefs' && request.method() === 'POST' && armed &&
-            Object.values(request.postDataJSON()?.changes?.drafts ?? {}).some(draft => typeof draft?.text === 'string' && draft.text.length > 0)) {
+        if (endpoint === 'restart-tab') {
+          restarted.push(request.postDataJSON())
+          // A queued answer first (a "cannot verify" confirm ask); then the tab restarts.
+          return route.fulfill(restartAnswers.shift() ?? { json: { started: true } })
+        }
+        if (endpoint === 'prefs') {
+          if (request.method() === 'GET') return route.fulfill({ json: prefs.get() })
+          const body = request.postDataJSON()
+          const saved = prefs.post(body)
+          if (!armed || !Object.values(body.changes?.drafts ?? {}).some(draft => typeof draft?.text === 'string' && draft.text.length > 0)) {
+            return route.fulfill({ json: saved })
+          }
           armed = false
           // A reorder the server recorded: it names the step in the answer, as undo_api.headers does.
           const step = { id: 'u000000000003', at: now(), who: { by: 'user' }, label: 'Reordered tabs `a` & “b”', state: 'done', redo: false, undone_at: null, why: null }
           if (!entries.some(entry => entry.id === step.id)) entries.push(step)
-          return route.fulfill({ json: { prefs: {}, version: ++prefsVersion }, headers: { 'X-Tether-Undo': step.id, 'X-Tether-Undo-Label': encodeURIComponent(step.label) } })
+          return route.fulfill({ json: saved, headers: { 'X-Tether-Undo': step.id, 'X-Tether-Undo-Label': encodeURIComponent(step.label) } })
         }
-        if (endpoint === 'prefs') return route.fulfill({ json: { prefs: {}, version: prefsVersion } })
         return route.fulfill({ json: fixture[endpoint] || {} })
       }
       // The shared browser may not reach this machine's ports: serve the build from here.
@@ -133,7 +150,7 @@ async function main() {
     await page.emulateMedia({ colorScheme: 'light', reducedMotion: 'no-preference' })
     await open(1280, 900)
     check('toast region is a polite live region', await region.getAttribute('aria-live') === 'polite' && await region.getAttribute('role') === 'status')
-    const historyUndo = page.locator('.app-rail .history-buttons [aria-label^="Undo: "]')
+    const historyUndo = page.locator('.desktop-top-lead .history-buttons [aria-label^="Undo: "]')
     await historyUndo.waitFor()
     check('rail shows Undo with the next step', (await historyUndo.getAttribute('aria-label')) === 'Undo: Moved tab `Docs pass` to stack `API`', await historyUndo.getAttribute('aria-label'))
 
@@ -144,6 +161,7 @@ async function main() {
     await page.keyboard.type('half a prompt')
     await toast.waitFor({ state: 'visible' })
     check('a recorded step shows its toast with Undo', (await toast.textContent()).includes('Reordered tabs `a` & “b”') && await toast.getByRole('button', { name: 'Undo', exact: true }).count() === 1, await toast.textContent())
+    check('a step that started no tab offers no Open', await toast.locator('.undo-toast-open').count() === 0)
 
     // In the composer, the key undoes text, not a Tether step.
     await page.keyboard.press(`${mod}+z`)
@@ -155,7 +173,9 @@ async function main() {
     await page.keyboard.press(`${mod}+z`)
     await page.waitForFunction(() => document.querySelector('.undo-toast')?.textContent?.includes('Undid'))
     check('⌘Z undoes the newest step', posts.at(-1)?.action === 'undo' && !posts.at(-1)?.id && entries.find(entry => entry.id === 'u000000000003').state === 'undone', JSON.stringify(posts))
-    check('the toast says Undid and offers Redo', (await toast.textContent()).includes('Undid: Reordered tabs') && await toast.getByRole('button', { name: 'Redo', exact: true }).count() === 1)
+    check('Undo without a restart offer keeps the plain toast with Redo', await toast.locator('.undo-toast-text').textContent() === 'Undid: Reordered tabs `a` & “b”'
+      && (await toast.locator('.undo-toast-action').allTextContents()).join() === 'Redo' && await toast.getByRole('button', { name: 'Undo history' }).count() === 1
+      && !await toast.evaluate(element => element.classList.contains('undo-toast-restart')))
     await page.keyboard.press(`${mod}+Shift+z`)
     await page.waitForFunction(() => document.querySelector('.undo-toast')?.textContent?.includes('Redid'))
     check('⌘⇧Z redoes it', posts.at(-1)?.action === 'redo' && entries.find(entry => entry.id === 'u000000000003').state === 'done')
@@ -207,7 +227,7 @@ async function main() {
     check('⌘Z does nothing while a confirm box (alertdialog) is open', posts.length === sent)
 
     // The rail Redo button, then History with a refused older step.
-    await page.locator('.app-rail .history-buttons [aria-label^="Redo"]').click()
+    await page.locator('.desktop-top-lead .history-buttons [aria-label^="Redo"]').click()
     await dialog.waitFor({ state: 'visible' })
     await dialog.getByRole('button', { name: 'Cancel' }).click()
     Object.assign(entries[1], { state: 'done', refuse: 'Tab `Docs pass` moved to another stack since.' })
@@ -229,12 +249,34 @@ async function main() {
     check('shortcuts sheet lists undo and redo', shortcuts.includes('Undo the last tab, session or stack step') && shortcuts.includes('Redo it'))
     await page.keyboard.press('Escape')
 
+    // New task starts a tab in the background: the toast names it in bold and offers Open, which opens that tab.
+    const startTask = async text => {
+      await page.locator('.tab-add:visible').first().click()
+      await page.locator('dialog.task-pop[open] textarea').fill(text)
+      await page.locator('dialog.task-pop[open] .task-create').click()
+      await page.locator('dialog.task-pop').waitFor({ state: 'detached' })
+    }
+    await startTask('Write the docs')
+    const started = toast.filter({ hasText: 'Started tab Docs pass' })
+    await started.waitFor({ state: 'visible' })
+    check('the started-tab toast shows the name in bold, without backticks', await started.locator('.undo-name').textContent() === 'Docs pass' && !(await started.textContent()).includes('`'), await started.textContent())
+    const openButton = started.getByRole('button', { name: 'Open Docs pass' })
+    check('the started-tab toast offers Open and Undo', await openButton.count() === 1 && await started.getByRole('button', { name: 'Undo', exact: true }).count() === 1)
+    await openButton.click()
+    await page.locator('.chat-panel[data-pane="%2"]').waitFor()
+    check('Open opens the started tab and closes the toast', await toast.count() === 0)
+    // From the tab it started, there is nothing to open.
+    await startTask('Check the docs')
+    await started.waitFor({ state: 'visible' })
+    check('the toast offers no Open for the tab already open', await started.locator('.undo-toast-open').count() === 0 && await started.getByRole('button', { name: 'Undo', exact: true }).count() === 1)
+    await started.getByRole('button', { name: 'Dismiss' }).click()
+
     // The command menu names the newest step and runs it; then it offers Redo for that step.
     await open(1280, 900)
     const STEP = 'Moved tab `Docs pass` to stack `API`'
     const menuRow = name => page.locator('dialog.command-menu [role="option"]').filter({ hasText: name })
     const openMenu = async words => { await away(); await page.keyboard.press(`${mod}+k`); await page.locator('dialog.command-menu input').fill(words) }
-    await page.waitForFunction(() => document.querySelector('.app-rail .history-buttons [aria-label^="Undo: "]'))
+    await page.waitForFunction(() => document.querySelector('.desktop-top-lead .history-buttons [aria-label^="Undo: "]'))
     await openMenu('undo')
     check('command menu offers Undo with the step', await menuRow(`Undo: ${STEP}`).count() === 1 && await menuRow('Undo history').count() === 1, (await page.locator('dialog.command-menu [role="option"]').allTextContents()).join(' | '))
     check('command menu offers no Redo when nothing is undone', await menuRow('Redo: ').count() === 0)
@@ -243,7 +285,7 @@ async function main() {
     await page.waitForFunction(() => document.querySelector('.undo-toast')?.textContent?.includes('Undid'))
     check('the command menu Undo entry undoes the newest step', posts.length === sentBefore + 1 && posts.at(-1).action === 'undo' && entries[1].state === 'undone', JSON.stringify(posts.at(-1)))
     check('the command menu closes after Undo', await page.locator('dialog.command-menu').count() === 0)
-    await page.waitForFunction(() => document.querySelector('.app-rail .history-buttons [aria-label^="Redo: "]'))
+    await page.waitForFunction(() => document.querySelector('.desktop-top-lead .history-buttons [aria-label^="Redo: "]'))
     await openMenu('redo')
     await menuRow(`Redo: ${STEP}`).click()
     await page.waitForFunction(() => document.querySelector('.undo-toast')?.textContent?.includes('Redid'))
@@ -296,6 +338,157 @@ async function main() {
       await step('Redo: ').tap().catch(() => step('Redo: ').click())
       await page.waitForFunction(() => document.querySelector('.undo-toast')?.textContent?.includes('Redid'))
       check(`${width}px: the ⋯ menu Redo redoes it`, posts.at(-1).action === 'redo' && entries[1].state === 'done')
+
+      // History and Dismiss wrap as one group and keep to the right edge of the toast.
+      for (const [index, label] of ['Moved tab `Docs pass` to stack `API`', 'Moved tab `Review of the deploy fix` to stack `API docs`'].entries()) {
+        await page.evaluate(([id, label]) => window.dispatchEvent(new CustomEvent('tether-undo-step', { detail: { id, label } })), [`u00000000001${index}`, label])
+        const plain = toast.filter({ hasText: label })
+        await plain.waitFor({ state: 'visible' })
+        const [box, history, dismiss] = await Promise.all([plain, plain.locator('.undo-toast-more'), plain.locator('.undo-toast-close')].map(item => item.boundingBox()))
+        check(`${width}px: History and Dismiss share a row at the right (${index + 1})`, Math.abs(history.y - dismiss.y) < 1 && box.x + box.width - (dismiss.x + dismiss.width) < 12
+          && box.x >= 0 && box.x + box.width <= width, JSON.stringify({ box, history, dismiss }))
+        await plain.locator('.undo-toast-close').click()
+        await toast.waitFor({ state: 'detached' })
+      }
+
+      // The settings toast (LevelUndo.tsx) uses the same classes: text, an optional Undo, then Dismiss at the right edge.
+      for (const withUndo of [false, true]) {
+        const edge = await page.evaluate(withUndo => {
+          const region = document.createElement('div'); region.className = 'undo-toast-region'
+          region.innerHTML = `<div class="toast undo-toast"><span class="undo-toast-text">Codex level is now 3</span>${withUndo ? '<button type="button" class="undo-toast-action">Undo</button>' : ''}<button type="button" class="icon-button undo-toast-close" aria-label="Dismiss">×</button></div>`
+          document.body.append(region)
+          const box = region.firstElementChild.getBoundingClientRect(), close = region.querySelector('.undo-toast-close').getBoundingClientRect()
+          region.remove()
+          return box.right - close.right
+        }, withUndo)
+        check(`${width}px: a settings toast keeps Dismiss at the right edge${withUndo ? ' after Undo' : ''}`, edge < 12, String(edge))
+      }
+
+      // Open from the toast shows the started tab's chat, also from another screen. A name with backticks shows whole.
+      await page.locator('.phone-tabbar button', { hasText: 'Files' }).click()
+      await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Files' }).waitFor()
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent('tether-undo-step', { detail: { id: 'u000000000009',
+        label: 'Started tab `Fix `PATH` lookup`', started: { pane: '%2', name: 'Fix `PATH` lookup' } } })))
+      const phoneStarted = toast.filter({ hasText: 'Started tab' })
+      await phoneStarted.waitFor({ state: 'visible' })
+      check(`${width}px: a name with backticks shows whole, in bold`, await phoneStarted.locator('.undo-name').textContent() === 'Fix `PATH` lookup', await phoneStarted.textContent())
+      const phoneBox = await phoneStarted.boundingBox()
+      check(`${width}px: the started-tab toast fits the screen`, phoneBox && phoneBox.x >= 0 && phoneBox.x + phoneBox.width <= width, JSON.stringify(phoneBox))
+      await phoneStarted.getByRole('button', { name: 'Open Fix `PATH` lookup' }).click()
+      await page.locator('.chat-panel[data-pane="%2"]').waitFor({ state: 'visible' })
+      check(`${width}px: Open from Files shows the started tab's chat`, await toast.count() === 0
+        && await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Chats' }).count() === 1)
+
+      // From a terminal view, Open shows the new tab's chat, not its terminal: the chat or terminal view is kept per tab.
+      await page.locator('.phone-tabbar button', { hasText: 'Terminals' }).click()
+      await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Terminals' }).waitFor()
+      check(`${width}px: Terminals shows the terminal view of the open tab`, await page.locator('.chat-panel[data-pane="%2"] .terminal-toggle[aria-pressed="true"]').count() === 1)
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent('tether-undo-step', { detail: { id: 'u00000000000a',
+        label: 'Started tab `Deploy fix`', started: { pane: '%1', name: 'Deploy fix' } } })))
+      const fromTerminal = toast.filter({ hasText: 'Started tab Deploy fix' })
+      await fromTerminal.waitFor({ state: 'visible' })
+      await fromTerminal.getByRole('button', { name: 'Open Deploy fix' }).click()
+      await page.locator('.chat-panel[data-pane="%1"]').waitFor({ state: 'visible' })
+      await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Chats' }).waitFor()
+      check(`${width}px: Open from Terminals shows the started tab's chat`, await toast.count() === 0
+        && await page.locator('.chat-panel[data-pane="%1"] .terminal-toggle[aria-pressed="false"]').count() === 1, await page.locator('.chat-panel[data-pane="%1"] .terminal-toggle').getAttribute('aria-pressed').catch(() => 'none'))
+      // A started tab last seen in its terminal (%2, above) still opens in its chat.
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent('tether-undo-step', { detail: { id: 'u00000000000b',
+        label: 'Started tab `Docs pass`', started: { pane: '%2', name: 'Docs pass' } } })))
+      const savedTerminal = toast.filter({ hasText: 'Started tab Docs pass' })
+      await savedTerminal.waitFor({ state: 'visible' })
+      await savedTerminal.getByRole('button', { name: 'Open Docs pass' }).click()
+      await page.locator('.chat-panel[data-pane="%2"]').waitFor({ state: 'visible' })
+      await page.locator('.chat-panel[data-pane="%2"] .terminal-toggle[aria-pressed="false"]').waitFor({ timeout: 3000 }).catch(() => {})
+      check(`${width}px: Open shows the chat of a tab last seen in its terminal`, await page.locator('.chat-panel[data-pane="%2"] .terminal-toggle[aria-pressed="false"]').count() === 1
+        && await page.locator('.phone-tabbar button[aria-current="page"]', { hasText: 'Chats' }).count() === 1)
+    }
+    await page.clock.install()
+    for (const width of [1280, 320]) {
+      await open(width, 900)
+      const entry = entries[1]
+      const thread = '12345678-1234-1234-1234-123456789abc'
+      const undoOffer = { pane: '%2', thread, project: 'a1a1a1a1a1a1', name: 'Alpha work', session: 'alpha' }
+      const redoOffer = { pane: '%2', thread, project: 'b2b2b2b2b2b2', name: 'Beta work', session: 'beta' }
+      Object.assign(entry, { label: 'Moved `Docs pass` to session `beta`', restart: { undo: undoOffer, redo: redoOffer },
+        // One warning without a final period and one with: the toast adds exactly one period before the offer.
+        warnings: { undo: 'Tether kept an extra shell tab', redo: 'Close it from the sidebar.' } })
+      await page.evaluate(() => {
+        window.undoAnnouncements = 0
+        window.addEventListener('tether-undo-step', () => window.undoAnnouncements++)
+      })
+      await away()
+      await page.keyboard.press(`${mod}+z`)
+      const undone = toast.filter({ hasText: 'Undid:' })
+      await undone.waitFor({ state: 'visible' })
+      const actions = () => toast.locator('.undo-toast-action').allTextContents()
+      check(`${width}px: Undo shows one toast with Restart and Redo`, await toast.count() === 1
+        && await toast.locator('.undo-toast-text').textContent() === `Undid: ${entry.label}. Tether kept an extra shell tab. Restart this tab to load project Alpha work.`
+        && (await actions()).join() === 'Restart,Redo', await toast.textContent())
+      const bounds = await toast.boundingBox()
+      check(`${width}px: the Restart toast fits the screen`, bounds && bounds.x >= 0 && bounds.x + bounds.width <= width)
+      await page.screenshot({ path: path.join(SHOTS, `undo-restart-${width}.png`) })
+      await page.mouse.move(0, 0)
+      await page.clock.fastForward(8001)
+      check(`${width}px: the Restart offer stays past eight seconds`, await undone.getByRole('button', { name: 'Restart', exact: true }).isVisible())
+
+      await undone.getByRole('button', { name: 'Redo', exact: true }).click()
+      const redone = toast.filter({ hasText: 'Redid:' })
+      await redone.waitFor({ state: 'visible' })
+      check(`${width}px: Redo shows the destination offer with Undo second`, await toast.count() === 1
+        && await toast.locator('.undo-toast-text').textContent() === `Redid: ${entry.label}. Close it from the sidebar. Restart this tab to load project Beta work.`
+        && (await actions()).join() === 'Restart,Undo', await toast.textContent())
+      check(`${width}px: the Undo and Redo responses emit no step announcement`, await page.evaluate(() => window.undoAnnouncements) === 0)
+
+      await redone.getByRole('button', { name: 'Undo', exact: true }).click()
+      const restart = undone.getByRole('button', { name: 'Restart', exact: true })
+      // Cannot verify (server/restart_tab.py): the server asks first and restarts only with the token of a yes.
+      // Only doubts that cannot hide recorded work get a confirm (codex_tasks.py allowlist); exact server texts.
+      const reasons = ['Codex can run temporary side chats and reviewer threads that leave no history.',
+        'Codex history shows an open turn. Tether cannot verify that it ended.']
+      const moved = { pane: '%2', thread, project: undoOffer.project, session: 'alpha' }
+      restartAnswers = [{ json: { status: 'confirm', reasons, token: 'tok-1' } }]
+      await restart.press('Enter')
+      const unverified = toast.filter({ hasText: 'Tether could not fully check this tab.' })
+      await unverified.waitFor({ state: 'visible' })
+      const anyway = unverified.getByRole('button', { name: 'Restart anyway…', exact: true })
+      check(`${width}px: cannot verify shows the first reason and Restart anyway, and nothing restarts`,
+        await unverified.locator('.undo-toast-text').textContent() === `Tether could not fully check this tab. ${reasons[0]} (1 more)`
+        && await anyway.isVisible() && restarted.length === 1 && JSON.stringify(restarted[0]) === JSON.stringify(moved), JSON.stringify(restarted))
+      await anyway.press('Enter')
+      const dialog = page.getByRole('alertdialog', { name: 'Restart without a full check?' })
+      await dialog.waitFor({ state: 'visible' })
+      const cancel = dialog.getByRole('button', { name: 'Cancel', exact: true })
+      const yes = dialog.getByRole('button', { name: 'Restart anyway', exact: true })
+      check(`${width}px: the confirm lists every reason and the warning, with Cancel focused`,
+        (await dialog.locator('#restart-confirm-reasons li').allTextContents()).join('|') === reasons.join('|')
+        && (await dialog.locator('#restart-confirm-warning').textContent()).includes('the restart ends it')
+        && await cancel.evaluate(element => element === document.activeElement))
+      const box = await dialog.boundingBox()
+      check(`${width}px: the confirm fits the screen`, box && box.x >= 0 && box.x + box.width <= width)
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'hidden' })
+      check(`${width}px: Escape closes the confirm without a restart and keeps the offer`, restarted.length === 1 && await anyway.isVisible())
+      await anyway.press('Enter')
+      await dialog.waitFor({ state: 'visible' })
+      await page.keyboard.press('Tab')
+      const ring = await yes.evaluate(element => element === document.activeElement && element.matches(':focus-visible')
+        && getComputedStyle(element).outlineStyle !== 'none' && parseFloat(getComputedStyle(element).outlineWidth) >= 2)
+      check(`${width}px: Tab reaches Restart anyway with a visible focus ring`, ring)
+      await page.screenshot({ path: path.join(SHOTS, `undo-restart-anyway-${width}.png`) })
+      // The tab changed after the yes: the server asks again with new reasons, and the dialog says so.
+      const later = ['Codex history shows an open turn. Tether cannot verify that it ended.']
+      restartAnswers = [{ json: { status: 'confirm', reasons: later, token: 'tok-2', changed: true } }]
+      await page.keyboard.press('Enter')
+      await dialog.locator('#restart-confirm-changed').waitFor({ state: 'visible' })
+      check(`${width}px: a changed answer keeps the dialog with the new reasons`, restarted.length === 2
+        && JSON.stringify(restarted[1]) === JSON.stringify({ ...moved, confirmed: 'tok-1' })
+        && (await dialog.locator('#restart-confirm-reasons li').allTextContents()).join('|') === later.join('|'), JSON.stringify(restarted))
+      await yes.press('Enter')
+      await toast.filter({ hasText: 'Restarted. The tab now loads project Alpha work.' }).waitFor({ state: 'visible' })
+      check(`${width}px: Restart anyway restarts with the newest token and closes the dialog`, restarted.length === 3
+        && JSON.stringify(restarted[2]) === JSON.stringify({ ...moved, confirmed: 'tok-2' }) && !await dialog.isVisible(), JSON.stringify(restarted))
+      restarted = []
     }
     check('no page errors', !pageErrors.length, pageErrors.join('; '))
   } catch (error) {

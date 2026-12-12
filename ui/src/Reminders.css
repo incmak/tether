@@ -68,3 +68,20 @@
 .reminder-undo { position: sticky; bottom: 0; margin-top: 12px; }
 .sidebar-reminders { margin-top: -4px; }
 .reminder-deleted-note { margin: 0 0 6px; color: var(--muted); font-size: 12.5px; }
+.reminder-waiting { list-style: none; margin: 0; padding: 0; }
+/* The reminder a notification opened. */
+.reminder-row.focused { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: -2px; }
+.reminder-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* Start a tab for a reminder: the chats to put the new tab beside. It spans the row under the text and actions. */
+.reminder-row:has(> .reminder-start) { flex-wrap: wrap; }
+.reminder-start { display: grid; flex: 1 0 100%; gap: 4px; margin: 2px 0 0; padding: 8px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface, var(--bg)); }
+.reminder-start-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 12px; font-weight: 600; }
+.reminder-start-head .icon-button { width: 26px; height: 26px; min-width: 0; min-height: 0; }
+.reminder-start ul { display: grid; margin: 0; padding: 0; list-style: none; }
+.reminder-start li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 5px 0; }
+.reminder-start li + li { border-top: 1px solid var(--line); }
+.reminder-start-name { display: grid; flex: 1 1 120px; min-width: 0; font-size: 13px; line-height: 1.35; }
+.reminder-start-name strong { overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.reminder-start-name > span { overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.reminder-start li button { display: inline-flex; align-items: center; gap: 4px; min-height: 32px; padding: 0 10px; font-size: 13px; white-space: nowrap; }
+.reminder-start-empty { margin: 0; color: var(--muted); font-size: 13px; }

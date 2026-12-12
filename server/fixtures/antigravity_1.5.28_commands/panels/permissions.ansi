@@ -1,0 +1,40 @@
+[1m[34m> /credits[0m
+[1m[34m  ⎿  [0m[37mExited /credits command[39m
+
+[1m[34m> /agents[0m
+[1m[34m  ⎿  [0m[37mExited /agents command[39m
+
+[1m[34m> /artifact[0m
+[1m[34m  ⎿  [0m[37mExited /artifact command[39m
+
+[1m[34m> /diff[0m
+[1m[34m  ⎿  [0m[37mExited /diff command[39m
+
+[1m[34m> /tasks[0m
+[1m[34m  ⎿  [0m[37mExited /tasks command[39m
+
+[1m[34m> /skills[0m
+[1m[34m  ⎿  [0m[37mExited /skills command[39m
+
+[1m[34m> /open[0m
+[1m[34m  ⎿  [0m[37mUsage: /open <file_path>[39m
+
+[1m[34m> /hooks[0m
+[1m[34m  ⎿  [0m[37mExited /hooks command[39m
+
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[94m>[39m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[1m[39mPermission Config Editor[0m
+
+[2mSelect a config scope to edit:[0m
+
+[94m> Project[39m               [94m [39m
+  Shared with Antigravity
+  Global
+
+  [2mRules that apply only to this project (highest priority)[0m
+
+[1mKeyboard: [0m[94m↑/↓[39m [90mNavigate[39m  [94menter[39m [90mSave[39m  [94mesc[39m [90mClose[39m
+
+                                                                                           [33mauto[2m[39m · Gemini 4 Neon · medium

@@ -12,10 +12,11 @@ const question = 'Which screenshot format should the report use?'
 const revision = 'c'.repeat(64)
 const options = [{ id: 1, text: 'PNG', selected: true }, { id: 2, text: 'WebP' }, { id: 3, text: 'Type something.', free: true }]
 const pane = { id: '%21', tmux_session: '$1', label: 'Legacy', dir: '/fixture', agent: 'claude', state: 'Input needed',
-  writable: true, thread: 'legacy-thread', approval: null }
+  writable: true, thread: 'legacy-thread', holdEpoch: 'fixture-epoch', approval: null }
+const target = { session: pane.id, thread: pane.thread, holdEpoch: pane.holdEpoch }
 const multi = { index: 0, total: 1, header: 'Features', multi: true, question, options, tabs: [], keys: [] }
 const cases = [
-  { name: 'verified', attention: { menu_verified: revision }, card: true },
+  { name: 'verified', attention: { menu_verified: revision, screenPrompt: 'legacy-menu-screen', screenKeys: ['Escape'] }, card: true },
   { name: 'unverified', attention: { menu_verified: false }, card: false },
   { name: 'multi-select', attention: { menu_verified: revision, ask_current: multi }, card: false },
 ]
@@ -29,7 +30,8 @@ async function main() {
     const page = await browser.contexts()[0].newPage()
     page.setDefaultTimeout(4000)
     const errors = [], writes = []
-    let current
+    let current, approval = null, agentName = pane.agent, rejectKey = false, busy = false
+    const changedPrompt = 'Claude Code 2.1.337 changed the terminal prompt.'
     page.on('pageerror', error => errors.push(error.message))
     await page.routeWebSocket('**/*', socket => socket.close())
     await page.route('**/*', async route => {
@@ -39,11 +41,13 @@ async function main() {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
         if (request.method() !== 'GET') {
           writes.push({ endpoint, body: request.postDataJSON() })
+          if (endpoint === 'key' && rejectKey) return route.fulfill({ status: 409, json: { error: changedPrompt } })
           return route.fulfill({ json: { accepted: true } })
         }
-        const attention = attentionFor(current)
-        if (endpoint === 'sessions') return route.fulfill({ json: { sessions: [{ ...pane, attention }], default_thread: pane.thread } })
-        if (endpoint === 'chat') return route.fulfill({ json: { ...pane, session: pane.id, messages: [], busy: false, earlier: 0, attention } })
+        const shown = { ...pane, agent: agentName, approval,
+          attention: !approval && current ? attentionFor(current) : null }
+        if (endpoint === 'sessions') return route.fulfill({ json: { sessions: [shown], default_thread: pane.thread } })
+        if (endpoint === 'chat') return route.fulfill({ json: { ...shown, session: pane.id, messages: [], busy, earlier: 0 } })
         return route.fulfill({ json: {} })
       }
       if (url.pathname === '/mobile/chat/') return route.fulfill({ contentType: 'text/html', body: await fs.readFile(path.join(server, 'index.html')) })
@@ -71,7 +75,7 @@ async function main() {
           await buttons.filter({ hasText: 'WebP' }).click()
           const request = await posted
           assert.equal(new URL(request.url()).pathname, '/mobile/api/menu')
-          assert.deepEqual(request.postDataJSON(), { session: pane.id, thread: pane.thread, choice: 2, label: 'WebP', revision })
+          assert.deepEqual(request.postDataJSON(), { ...target, choice: 2, label: 'WebP', revision })
         } else {
           // No raw key on a question nobody verified: the interactive terminal instead.
           assert.equal(await page.locator('#attention-keys button:visible').count(), 0, `${current.name}: no raw keys`)
@@ -81,6 +85,8 @@ async function main() {
           const frame = page.locator('#model-frame')
           await page.waitForFunction(() => document.querySelector('#model-frame')?.getAttribute('src')?.includes('/terminal/live/'))
           assert.equal(new URL(await frame.getAttribute('src'), origin).searchParams.get('arg'), 'z' + pane.id)
+          assert.equal(await page.locator('#model-keys [data-key="Enter"]').isDisabled(), true)
+          assert.equal(await page.getByRole('button', { name: 'Ctrl+C', exact: true }).isEnabled(), true)
           await page.locator('#close-model').click()
         }
         assert.equal(writes.filter(({ endpoint }) => ['key', 'type'].includes(endpoint)).length, 0)
@@ -92,34 +98,114 @@ async function main() {
     await page.goto(`${origin}/mobile/chat/?session=%2521`)
     await page.locator('#attention').waitFor()
     const visible = selector => page.locator(selector).isVisible()
+    const post = async (endpoint, action) => {
+      const [request] = await Promise.all([
+        page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname === '/mobile/api/' + endpoint),
+        action(),
+      ])
+      return request.postDataJSON()
+    }
     for (const [step, terminal, card, typing, keys] of [
       [cases[1], true, false, false, []],
-      [cases[0], false, true, true, ['Escape']],
+      [cases[0], false, true, false, ['Escape']],
       [cases[2], true, false, false, []],
-      [yesNo, false, false, true, ['Up', 'Down', 'Enter', 'Escape', 'Tab', 'y', 'n']],
+      [yesNo, true, false, false, []],
     ]) {
       current = step
       await page.evaluate(value => updateAttention(value), attentionFor(step))
       assert.equal(await visible('#attention-terminal'), terminal, `${step.name}: Open terminal`)
       assert.equal(await visible('#attention-card'), card, `${step.name}: card`)
       assert.equal(await visible('#attention-type'), typing, `${step.name}: typing`)
-      assert.deepEqual(await page.locator('#attention-keys button:visible').evaluateAll(nodes => nodes.map(node => node.dataset.key)),
+      assert.deepEqual(await page.locator('#attention-keys button:visible:enabled').evaluateAll(nodes => nodes.map(node => node.dataset.key)),
         keys, `${step.name}: keys`)
     }
-    // Second caller of the live terminal: the read-only screen's Interact. Both callers show the selected pane ("z%N",
-    // never the tmux session's active tab), and the dialog's key buttons act on that same pane.
-    await page.evaluate(() => document.querySelector('#screen-dialog').showModal())
-    await page.locator('#screen-interact').click()
-    await page.waitForFunction(() => document.querySelector('#model-frame')?.getAttribute('src')?.includes('/terminal/live/'))
-    assert.equal(new URL(await page.locator('#model-frame').getAttribute('src'), origin).searchParams.get('arg'), 'z' + pane.id)
-    const [keyed] = await Promise.all([
-      page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname === '/mobile/api/key'),
-      page.locator('#model-keys button[data-key="Escape"]').click(),
+
+    const permissions = { name: 'permissions', attention: { reason: 'permissions', text: 'Permissions',
+      screenPrompt: 'legacy-permissions-screen', screenKeys: ['Down'] } }
+    for (const width of [320, 1280]) {
+      await page.setViewportSize({ width, height: 800 })
+      current = permissions
+      await page.goto(`${origin}/mobile/chat/?session=%2521`)
+      const keys = page.locator('#attention-keys')
+      const down = keys.getByRole('button', { name: 'Down', exact: true })
+      const enter = keys.getByRole('button', { name: 'Enter', exact: true })
+      await down.waitFor()
+      assert.equal(await enter.isDisabled(), true)
+      rejectKey = true
+      assert.deepEqual(await post('key', () => down.press('Enter')), {
+        ...target, key: 'Down', screenPrompt: permissions.attention.screenPrompt })
+      await page.locator('#attention-error').filter({ hasText: changedPrompt }).waitFor()
+      rejectKey = false
+
+      // Interact opens the same pane and sends its current card binding with each enabled key.
+      await page.evaluate(() => document.querySelector('#screen-dialog').showModal())
+      await page.locator('#screen-interact').click()
+      await page.waitForFunction(() => document.querySelector('#model-frame')?.getAttribute('src')?.includes('/terminal/live/'))
+      assert.equal(new URL(await page.locator('#model-frame').getAttribute('src'), origin).searchParams.get('arg'), 'z' + pane.id)
+      const toolbar = page.locator('#model-keys')
+      assert.equal(await toolbar.getByRole('button', { name: 'Enter', exact: true }).isDisabled(), true)
+      assert.deepEqual(await post('key', () => toolbar.getByRole('button', { name: 'Down', exact: true }).click()), {
+        ...target, key: 'Down', screenPrompt: permissions.attention.screenPrompt })
+      const copy = toolbar.getByRole('button', { name: 'Ctrl+C', exact: true })
+      assert.deepEqual(await post('key', () => copy.click()), { ...target, key: 'C-c' })
+      current = cases[0]
+      await page.evaluate(() => refresh())
+      const escape = toolbar.locator('[data-key="Escape"]:enabled')
+      await escape.waitFor()
+      assert.equal(await toolbar.getByRole('button', { name: 'Down', exact: true }).isDisabled(), true)
+      assert.deepEqual(await post('key', () => escape.click()), {
+        ...target, key: 'Escape', screenPrompt: current.attention.screenPrompt, escape: 'key' })
+      assert.equal(await toolbar.evaluate(node => node.scrollWidth <= innerWidth), true)
+      await page.locator('#close-model').click()
+    }
+
+    const login = { url: 'https://example.invalid/sign-in', code: true }
+    current = { name: 'sign-in', attention: { reason: 'login', text: 'Paste code here', login } }
+    await page.goto(`${origin}/mobile/chat/?session=%2521`)
+    await page.locator('#attention-input').fill('fixture-code')
+    assert.deepEqual(await post('type', () => page.getByRole('button', { name: 'Type + Enter', exact: true }).click()), {
+      ...target, text: 'fixture-code', enter: true, login_url: login.url })
+
+    current = null
+    busy = true
+    await page.goto(`${origin}/mobile/chat/?session=%2521`)
+    assert.deepEqual(await post('key', () => page.getByRole('button', { name: 'Stop', exact: true }).click()), {
+      ...target, key: 'Escape', stop: true })
+    busy = false
+
+    agentName = 'codex'
+    current = yesNo
+    await page.goto(`${origin}/mobile/chat/?session=%2521`)
+    assert.deepEqual(await post('key', () => page.locator('#attention-keys [data-key="y"]').click()), { ...target, key: 'y' })
+    agentName = 'claude'
+    await page.goto(`${origin}/mobile/chat/?session=%2521`)
+    await page.locator('#attention').waitFor()
+
+    // Keep the selected option through a new instance of the same prompt, then send the new instance ID.
+    const update = async value => {
+      approval = value
+      await page.evaluate(value => updateApproval(value), approval)
+    }
+    await update({ id: 'instance-1', text_id: 'text-1', text: 'Bash command\n  git status --short\nDo you want to proceed?', actionable: true,
+      options: [{ id: 1, text: 'Yes' }, { id: 2, text: 'No' }] })
+    const no = page.locator('#approval').getByRole('radio', { name: '2. No' })
+    const submit = page.locator('#approval-submit')
+    await no.check()
+    await update({ ...approval, id: 'instance-2' })
+    assert.equal(await no.isChecked(), true, 'same approval text keeps the chosen option')
+    const [approved] = await Promise.all([
+      page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname === '/mobile/api/approval'),
+      submit.click(),
     ])
-    assert.equal(keyed.postDataJSON().session, pane.id)
-    await page.locator('#close-model').click()
+    assert.deepEqual(approved.postDataJSON(), { ...target, approval: 'instance-2', choice: 2 })
+    await page.locator('#approval-submit:enabled').waitFor()
+    assert.equal(await no.isChecked(), true)
+    await update({ ...approval, id: 'instance-3', text_id: 'text-2', text: 'Bash command\n  git diff --stat\nDo you want to proceed?' })
+    assert.equal(await no.isChecked(), false, 'different approval text clears the choice')
+    assert.equal(await submit.isDisabled(), true)
+    console.log('Legacy approval card: same text keeps the selection and posts the new instance; different text clears the selection.')
     assert.deepEqual(errors, [])
-    console.log('Legacy card: verified one-choice answers post /menu with the revision; unverified and multi-select offer only the terminal, at 320 px and 1280 px.')
+    console.log('Legacy card: revision-bound menu, screen-bound Down, disabled Enter, 409 text, and free Ctrl+C at 320 px and 1280 px. Sign-in, Stop and Codex retain their request contracts.')
   } finally { await browser.close() }
 }
 

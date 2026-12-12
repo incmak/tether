@@ -92,6 +92,8 @@ async function main() {
       catch { return route.fulfill({ status: 404, body: '' }) }
     })
     await page.addInitScript(() => {
+      // Seed the page only: the same-origin terminal frame would store these prefs again, and the page adopts that write.
+      if (window !== window.top) return
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%12', voiceOff: true, uiUsage: false }))
     })

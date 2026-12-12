@@ -237,6 +237,22 @@ class DarwinTests(DarwinFixtures):
                 stdout='p21765\nn127.0.0.1:55001->127.0.0.1:29000\n', returncode=1)):
             self.assertIsNone(procinfo.socket_owner(55001, 29000, 501, addresses=('127.0.0.1', '127.0.0.1')))
 
+    def test_socket_owner_returns_first_match_with_explicit_addresses_by_default(self):
+        stdout = 'p21765\nn127.0.0.1:55001->127.0.0.1:29000\np21766\nn127.0.0.1:55001->127.0.0.1:29000\n'
+        with patch.object(procinfo.subprocess, 'run', return_value=SimpleNamespace(stdout=stdout, returncode=0)):
+            self.assertEqual(procinfo.socket_owner(55001, 29000, 501, addresses=('127.0.0.1', '127.0.0.1')), 21765)
+
+    def test_tcp_peer_uid_requires_a_unique_lsof_match_for_our_uid(self):
+        match = 'p21765\nn127.0.0.1:55001->127.0.0.1:29000\n'
+        other = 'p21765\nn127.0.0.2:55001->127.0.0.1:29000\n'
+        reversed_end = 'p21765\nn127.0.0.1:29000->127.0.0.1:55001\n'
+        for stdout, expected in ((match, 501), (other, None), (reversed_end, None), ('', None), (match * 2, None)):
+            with self.subTest(stdout=stdout), patch.object(procinfo.os, 'getuid', return_value=501), \
+                    patch.object(procinfo.subprocess, 'run', return_value=SimpleNamespace(stdout=stdout, returncode=0)) as run:
+                self.assertEqual(procinfo.tcp_peer_uid(('127.0.0.1', 55001), ('127.0.0.1', 29000)), expected)
+                run.assert_called_once_with(['lsof', '-nP', '-a', '-u', '501', '-iTCP:55001',
+                                            '-sTCP:ESTABLISHED', '-F', 'pn'], capture_output=True, text=True, timeout=1)
+
 
 class SysctlIOTests(unittest.TestCase):
     def test_size_query_then_read(self):
@@ -348,7 +364,7 @@ class CallerTests(DarwinFixtures):
         import terminal_input
         self.ps.return_value = PS.replace('21717 21716 21717 21765', '21717 21716 21717 21717')
         entry = {'agent': 'shell', 'id': '%12', 'pane_pid': 21717, 'pane_start': '1700000000.123456'}
-        run = Mock(side_effect=[SimpleNamespace(stdout='21717\tzsh\t0\t0\t2\t80\n'),
+        run = Mock(side_effect=[SimpleNamespace(stdout='21717\tzsh\t0\t0\t2\t80\t0\n'),
                                 SimpleNamespace(stdout='$ \n')])
         self.assertEqual(terminal_input.shell_prompt(entry, run), '$')
 

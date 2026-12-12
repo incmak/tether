@@ -21,6 +21,6 @@ Each frame uses `tmux capture-pane -e -p`. The pane is 100 columns by
 - `idle_reply_quotes_queue.ansi` shows an idle tab with an assistant
   reply that quotes queue text.
 
-There are no live steer-section captures for this version. The steer sent
-during a tool call entered the transcript at once. The test for steer sections
-uses the layout from the Codex widget source.
+The steer sent during a tool call entered the transcript at once. See the
+[Codex 0.172.0 captures](../codex_0.172.0_queue/README.md) for pending and
+rejected steer sections.

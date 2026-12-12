@@ -3,7 +3,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('responsive/files', process.env.PHASE || 'after')
@@ -12,6 +12,8 @@ const NOW = Math.floor(Date.now() / 1000)
 const pane = (id, session, name, label, extra) => ({ id, tmux_session: session, label, pane_name: name, agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: `t${id.slice(1)}`, approval: null, ask: null, ...extra })
 const sessions = { sessions: [pane('%3', '$1', 'W'.repeat(80), 'fixture', {})], default_thread: 't3' }
 const LONG = 'W'.repeat(80), OTHER = 'folder_' + 'm'.repeat(93)
+const cleanNote = '# A heading\n\n' + LONG + '\n\nA link: [example](https://example.com)'
+const diskNote = `${cleanNote}\n\n<p><b>Keep this HTML</b></p>`
 const XLSX = require('xlsx')
 const workbook = XLSX.utils.book_new()
 for (const name of ['Sheet_' + 'W'.repeat(25), 'Second sheet']) XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([['Long cell', LONG, OTHER], ['Second row', 12345, 'Value']]), name)
@@ -41,7 +43,7 @@ const fixture = {
   chat: { messages: [], busy: false, thread: 't3', agent: 'claude', writable: true, session: '%3', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, stream: {}, 'codex-runs': { pane: '%3', running: 0, runs: [] },
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
@@ -74,11 +76,13 @@ async function main() {
     page.on('pageerror', error => pageErrors.push(error.stack))
     if (process.env.DEBUG) page.on('console', message => { if (message.type() === 'error') console.log('console:', message.text().slice(0, 600)) })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const url = new URL(route.request().url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
+        if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
         const key = endpoint.split('?')[0]
         const respond = json => route.fulfill({ json })
         if (key === 'files/places') return respond({ pinned: ['~/' + LONG], sessions: [{ session: '%3', name: LONG, cwd: '~' }], disk: { used: 1234, total: 12345678 }, home: '~' })
@@ -100,7 +104,8 @@ async function main() {
           }
           return pdfThumb ? route.fulfill({ contentType: 'image/jpeg', body: pdfThumb }) : route.fulfill({ status: 404 })
         }
-        if (key === 'files/raw') return route.fulfill({ contentType: 'text/plain', body: '# A heading\n\n' + LONG + '\n\nA link: [example](https://example.com)' })
+        if (key === 'files/raw') return route.fulfill({ contentType: 'text/plain', body: url.searchParams.get('path')?.endsWith('.md') ? diskNote : cleanNote })
+        if (key === 'files/save') return route.fulfill({ status: 409, json: { code: 'changed' } })
         if (key === 'files/upload' || key === 'share/upload') {
           if (uploadIndex++ === 0 || finishUploads) return route.fulfill({ status: 403, json: { error: errorText } })
           pending.push(route); return
@@ -189,14 +194,19 @@ async function main() {
       await page.goto(`${origin}/chat/?session=%253&prefs=${encodeURIComponent(JSON.stringify({ voiceOff: true }))}`, { waitUntil: 'load' })
       await page.locator('.chat-panel').first().waitFor()
       const wide = width >= 900
-      if (wide) await page.locator('.app-rail').getByRole('button', { name: screen, exact: true }).click()
-      else if (screen === 'Files') await page.locator('.phone-tabbar').getByRole('button', { name: 'Files', exact: true }).click()
-      else { await page.locator('.phone-tabbar').getByRole('button', { name: 'More', exact: true }).click(); await page.locator('.phone-more-menu').getByRole('menuitem', { name: 'Share', exact: true }).click() }
+      const tablet = !wide && width >= 744 && height >= 600
+      const nav = page.locator(wide ? '.app-rail' : tablet ? '.tablet-rail' : '.phone-tabbar')
+      if (screen === 'Files') await nav.getByRole('button', { name: 'Files', exact: true }).click()
+      else {
+        await nav.getByRole('button', { name: 'More', exact: true }).click()
+        if (wide) await page.getByRole('dialog', { name: 'More', exact: true }).getByRole('button', { name: 'Share', exact: true }).click()
+        else await page.locator('.phone-more-menu').getByRole('menuitem', { name: 'Share', exact: true }).click()
+      }
       await page.locator(screen === 'Share' ? '.share' : wide ? '.explorer' : '.xp').waitFor()
       await page.waitForTimeout(300)
       return wide
     }
-    const sizes = [[320, 640], [390, 844], [740, 360], [768, 1024], [900, 640], [1024, 768], [1440, 900]].filter(([w]) => !process.env.WIDTH || w === Number(process.env.WIDTH))
+    const sizes = [[320, 640], [390, 844], [740, 360], [768, 1024], [900, 640], [1024, 768], [1280, 900], [1440, 900]].filter(([w]) => !process.env.WIDTH || w === Number(process.env.WIDTH))
     const fileUploads = Array.from({ length: 30 }, (_, i) => ({ name: `${i}_${i % 2 ? OTHER : LONG}.txt`, mimeType: 'text/plain', buffer: Buffer.from('fixture') }))
     for (const [w, h] of sizes) {
       const wide = await open('Files', w, h)
@@ -284,19 +294,37 @@ async function main() {
         await audit(`${w}-text-preview`, '.xp-preview')
         await page.locator('.xp-preview-head button[aria-label^=Edit]').click()
       }
-      await page.locator('.rich-editor, .source-editor').waitFor()
+      await page.locator('.source-editor').waitFor()
       await audit(`${w}-text-editor`, '.text-viewer[open]')
-      const rich = page.getByRole('button', { name: 'Rich', exact: true })
-      if (await rich.count()) { await rich.click(); await page.locator('.rich-toolbar').waitFor(); await audit(`${w}-rich-editor`, '.text-viewer[open]')
-        await page.locator('.rich-doc p').last().click({ clickCount: 3 })
-        await page.locator('.rich-toolbar').getByRole('button', { name: 'Link', exact: true }).click()
-        await audit(`${w}-rich-link`, '.text-viewer[open]')
-        await audit(`${w}-rich-link-form`, '.rich-link')
-        await page.locator('.rich-link').getByRole('button', { name: 'Cancel', exact: true }).click()
-        await page.locator('.text-edit-bar').getByRole('button', { name: 'Source', exact: true }).click()
-        await page.locator('.source-editor').waitFor()
-        await audit(`${w}-source-editor`, '.text-viewer[open]')
-      }
+      const viewer = page.locator('.text-viewer[open]')
+      const rich = viewer.getByRole('button', { name: 'Rich', exact: true })
+      const save = viewer.getByRole('button', { name: 'Save', exact: true })
+      const hint = viewer.getByRole('status').filter({ hasText: 'Rich editing is off:' })
+      const source = viewer.locator('.cm-content')
+      check(`${w}: raw HTML note starts in Source`, await rich.getAttribute('aria-disabled') === 'true' && (await hint.textContent()).includes('raw HTML'))
+      await source.fill('---\ntitle: A draft\n---\n\n[^1]: A note with several words.')
+      await rich.press('Enter')
+      await hint.filter({ hasText: 'front matter and footnotes' }).waitFor()
+      check(`${w}: Rich refusal keeps unsaved Source text`, (await source.textContent()).includes('[^1]: A note with several words.') && await save.isEnabled())
+      await source.fill(cleanNote)
+      await rich.press('Enter')
+      await viewer.locator('.rich-toolbar').waitFor()
+      check(`${w}: keyboard retry opens Rich once Source is safe`, await rich.getAttribute('aria-pressed') === 'true' && await rich.getAttribute('aria-disabled') === null)
+      await audit(`${w}-rich-editor`, '.text-viewer[open]')
+      await viewer.locator('.rich-doc p').last().click({ clickCount: 3 })
+      await viewer.locator('.rich-toolbar').getByRole('button', { name: 'Link', exact: true }).click()
+      await audit(`${w}-rich-link`, '.text-viewer[open]')
+      await audit(`${w}-rich-link-form`, '.rich-link')
+      await viewer.locator('.rich-link').getByRole('button', { name: 'Cancel', exact: true }).click()
+      await viewer.getByRole('button', { name: 'Source', exact: true }).click()
+      await source.waitFor()
+      await rich.click()
+      await viewer.locator('.rich-toolbar').waitFor()
+      await save.click()
+      await viewer.getByRole('button', { name: 'Load disk version', exact: true }).click()
+      await hint.filter({ hasText: 'raw HTML' }).waitFor()
+      check(`${w}: loading the disk copy from Rich opens clean Source`, (await source.textContent()).includes('<p><b>Keep this HTML</b></p>') && await save.isDisabled())
+      await audit(`${w}-source-editor`, '.text-viewer[open]')
       await open('Files', w, h)
       if (wide) await page.locator('.fx-row[data-path]').nth(3).dblclick()
       else {

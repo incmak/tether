@@ -2,7 +2,7 @@
 const { strict: assert } = require('node:assert')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const taskName = 'B446 Task tree'
 const reviewName = 'B446 review'
@@ -74,7 +74,7 @@ async function main() {
   const listing = fixture()
   const writes = []
   const errors = []
-  let setting = false
+  const prefs = prefsStore({ prefs: { task_auto_close: false, uiUsage: false } })
   let staleAnswer = true
   let staleClose = true
   const dist = path.resolve(process.env.DIST || 'dist')
@@ -93,17 +93,18 @@ async function main() {
           const body = req.postDataJSON()
           writes.push({ endpoint, body })
           if (endpoint === 'task-tree/answer' && staleAnswer) return route.fulfill({ status: 409, json: { error: 'The helper’s question changed.' } })
+          if (endpoint === 'ask-answer') return route.fulfill({ json: { status: 'submitted' } })
           if (endpoint === 'task-tree/close' && staleClose) {
             staleClose = false
             listing.sessions.find(pane => pane.id === '%84').state = 'Working'
             return route.fulfill({ status: 409, json: { error: 'The helpers changed. Review the list again.' } })
           }
-          if (endpoint === 'prefs' && typeof body.changes.task_auto_close === 'boolean') setting = body.changes.task_auto_close
-          if (endpoint !== 'prefs') return route.fulfill({ json: { ok: true, accepted: true } })
+          if (endpoint === 'prefs') return route.fulfill({ json: prefs.post(body) })
+          return route.fulfill({ json: { ok: true, accepted: true } })
         }
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         if (endpoint === 'sessions') return route.fulfill({ json: listing })
-        if (endpoint === 'prefs') return route.fulfill({ json: { prefs: { task_auto_close: setting, uiUsage: false }, version: setting ? 2 : 1 } })
+        if (endpoint === 'prefs') return route.fulfill({ json: prefs.get() })
         if (endpoint === 'task-tree/close-plan') return route.fulfill({ json: plan(listing) })
         if (endpoint === 'chat') return route.fulfill({ json: { messages: [], busy: false, thread: pane.thread,
           agent: pane.agent, writable: true, session: pane.id, earlier: 0, limit: 100, state: pane.state, approval: null } })
@@ -121,6 +122,13 @@ async function main() {
   }
   await loadFixture(page)
   const openOn = async (target, id, width, reducedMotion) => {
+    prefs.post({ changes: { selected: id } })
+    if (target.url().startsWith(origin)) {
+      await target.evaluate(() => {
+        for (const key of Object.keys(localStorage)) if (key.startsWith('tmux-chat.prefs.queue.')) localStorage.removeItem(key)
+        return new Promise(resolve => { const r = indexedDB.deleteDatabase('tether-prefs'); r.onsuccess = r.onerror = r.onblocked = () => resolve() })
+      })
+    }
     await target.emulateMedia({ reducedMotion })
     await target.setViewportSize({ width, height: 800 })
     await target.goto(`${origin}/chat/?session=${encodeURIComponent(id)}`)
@@ -128,7 +136,7 @@ async function main() {
   }
   const open = (id = '%1', width = 1280, reducedMotion = 'reduce') => openOn(page, id, width, reducedMotion)
   const panel = page.locator('.chat-panel')
-  const tasks = () => panel.getByRole('tablist', { name: /^Tasks in/ })
+  const tasks = () => page.getByRole('tablist', { name: /^Tasks in/ })
   const chips = () => panel.getByRole('tablist', { name: `Tabs in ${taskName}` })
   const side = () => page.locator('.sidebar')
   const write = (endpoint) => writes.filter(item => item.endpoint === endpoint).at(-1)?.body
@@ -174,10 +182,10 @@ async function main() {
   const waitChoice = (id) => page.locator(`.chat-panel[data-pane="${id}"] .task-chips [data-chip="${id}"][aria-selected=true]`).waitFor()
   const waitWriteOn = (target, endpoint) => target.waitForResponse(response => new URL(response.url()).pathname === '/mobile/api/' + endpoint && response.request().method() === 'POST')
   const runTouchTail = async (page, width) => {
-    const tablet = width >= 1024
+    const tablet = width >= 744
     const open = async (id = '%1', at = width, reducedMotion = 'reduce') => {
       await openOn(page, id, at, reducedMotion)
-      await page.locator(at >= 1024 ? '.app-shell.tablet-shell' : '.app-shell.phone-tabs').waitFor()
+      await page.locator(at >= 744 ? '.app-shell.tablet-shell' : '.app-shell.phone-tabs').waitFor()
       assert(await page.evaluate(() => matchMedia('(hover: none)').matches), 'Touch coverage keeps hover off')
     }
     const panel = page.locator('.chat-panel')
@@ -204,14 +212,19 @@ async function main() {
     // Active only keeps the task and its working or escalated helpers in view.
     listing.sessions[0].state = 'Idle'
     await open()
+    const overlayPanel = tablet && width < 1024
+    const toggleOverlay = () => page.locator('.tablet-rail-panel button').tap()
+    if (overlayPanel) await toggleOverlay()
     await side().getByRole('button', { name: 'Active only' }).tap()
-    const stack = { name: /^Tether bugs, 1 tab/ }
+    if (overlayPanel) await toggleOverlay()
     if (tablet) {
-      await panel.getByRole('button', { name: /^Stack: / }).tap()
-      await page.getByRole('dialog', { name: 'Stacks' }).getByRole('button', { name: /^Tether bugs/ }).tap()
+      const bugsPill = page.locator('.stack-pill[data-group-drop="bugs"]')
+      if (await bugsPill.getAttribute('aria-expanded') !== 'true') await bugsPill.tap()
+      await page.getByRole('tab', { name: /B401 Sidebar fix, Task, idle/ }).tap()
     } else {
-      await panel.getByRole('button', stack).tap()
+      await panel.getByRole('button', { name: /^Tether bugs, 1 tab/ }).tap()
     }
+    if (overlayPanel) await toggleOverlay()
     await side().locator('button[data-select-pane="%88"][aria-current="page"]').waitFor()
     assert.equal(await side().locator('button[data-select-pane="%82"]').isVisible(), true)
     assert.equal(await side().getByRole('button', { name: /B446 server review, Worker's review, needs you/ }).isVisible(), true)
@@ -222,7 +235,9 @@ async function main() {
     const nonUndo = listing.sessions.find(pane => pane.id === '%83')
     nonUndo.agent = 'antigravity'
     await open()
-    await panel.locator('[data-close-for="%1"]').tap()
+    const treePill = page.locator('.stack-pill[data-group-drop="tree"]')
+    if (await treePill.count() && await treePill.getAttribute('aria-expanded') !== 'true') await treePill.tap()
+    await page.locator('[data-close-for="%1"]').tap()
     const irreversible = close.getByRole('group', { name: 'Cannot be undone' })
     const optIn = irreversible.getByRole('checkbox', { name: /B446 advisor/ })
     await optIn.waitFor()
@@ -235,7 +250,7 @@ async function main() {
     assert(write('task-tree/close').close_idle.includes('%84'), 'Other idle tabs with Undo still close')
     await close.waitFor({ state: 'hidden' })
 
-    await panel.locator('[data-close-for="%1"]').tap()
+    await page.locator('[data-close-for="%1"]').tap()
     await optIn.press('Space')
     await Promise.all([waitWrite('task-tree/close'), confirm.tap()])
     assert.deepEqual(write('task-tree/close').close_also, ['%83'], 'An idle tab without Undo closes after opt-in')
@@ -273,18 +288,86 @@ async function main() {
     console.log(`Task tree at ${width}px touch: Active only, no-Undo opt-in and auto-close setting pass (${tablet ? 'tablet shell' : 'phone layout'})`)
   }
   const waitWrite = endpoint => waitWriteOn(page, endpoint)
+  async function checkHelperBridgeMismatch() {
+    const worker = listing.sessions.find(pane => pane.id === '%82')
+    const saved = { ...worker }
+    const askBridge = { id: 'old-ask', nonce: 'old-nonce', expires: 2000000000, idle: 60,
+      questions: [{ question: 'Which layout?', header: 'Layout', options: [{ label: 'Columns' }] }] }
+    Object.assign(worker, { state: 'Input needed', attention: { id: askBridge.id, reason: 'prompt', askBridge },
+      answer_digest: replyDigest })
+    try {
+      for (const width of [320, 1280]) {
+        await open('%1', width)
+        const helper = page.getByRole('region', { name: `${workerName} needs you` })
+        const status = helper.getByRole('status')
+        await status.waitFor()
+        assert.equal(await status.textContent(), 'Tether is updating. Wait a minute, then reload this page to answer.')
+        assert.equal(await helper.locator('button:not(.task-answer-open), input, textarea').count(), 0)
+        assert(await helper.evaluate(node => node.scrollWidth <= node.clientWidth))
+        assert.deepEqual(errors, [])
+      }
+      console.log('Helper bridge mismatch at 320 and 1280 px: the status replaces answer controls.')
+    } finally {
+      Object.assign(worker, saved, { attention: undefined, answer_digest: undefined })
+    }
+  }
+  async function checkHelperAsk() {
+    const worker = listing.sessions.find(pane => pane.id === '%82')
+    const question = 'Which layout should I use?'
+    const saved = { ...worker }
+    for (const width of [320, 1280]) {
+      const previewText = width === 320 ? 'A   | B\n' + '-'.repeat(240) : '設定  | Name\n' + '項目 | '.repeat(90)
+      const askBridge = { id: 'helper-ask', nonce: `ask-${width}`, kind: 'ask', waiting: 1, agent: null, choices: [],
+        questions: [{ question, options: [{ label: 'Columns', preview: previewText }, { label: 'List' }] }] }
+      Object.assign(worker, { state: 'Input needed', attention: { reason: 'prompt', askBridge }, answer_digest: undefined })
+      await open('%1', width)
+      const helper = page.getByRole('region', { name: `${workerName} needs you` })
+      const preview = helper.getByRole('region', { name: 'Preview: Columns' })
+      assert.equal(await preview.textContent(), previewText)
+      await preview.focus()
+      const dimensions = await preview.evaluate(el => ({
+        focused: document.activeElement === el, content: el.scrollWidth, box: el.clientWidth,
+        row: el.parentElement.clientWidth, card: el.closest('.task-answer').clientWidth,
+      }))
+      assert(dimensions.focused && dimensions.content > dimensions.box && dimensions.box <= dimensions.card && dimensions.row <= dimensions.card,
+        `Helper preview at ${width}px: ${JSON.stringify(dimensions)}`)
+      assert(await helper.getByRole('button', { name: `Open ${workerName}` }).isVisible())
+      if (process.env.SHOTS) {
+        await fs.mkdir(process.env.SHOTS, { recursive: true })
+        await helper.screenshot({ path: path.join(process.env.SHOTS, `helper-ask-${width}.png`) })
+      }
+      const option = helper.getByRole('button', { name: 'Columns' })
+      assert(await option.evaluate(el => !!document.getElementById(el.getAttribute('aria-describedby'))))
+      await option.focus()
+      await Promise.all([waitWrite('ask-answer'), page.keyboard.press('Enter')])
+      const { requestId, ...posted } = write('ask-answer')
+      assert(requestId)
+      assert.deepEqual(posted, { session: worker.id, thread: worker.thread, id: askBridge.id, nonce: askBridge.nonce,
+        choice: 'answer', answers: { [question]: 'Columns' } })
+      await helper.getByText(`Sent to ${workerName}.`).waitFor()
+    }
+    Object.assign(worker, saved, { attention: undefined })
+    console.log('Helper ask at 320 and 1280 px: preview fits and keyboard answer posts the option label.')
+  }
   try {
+    await checkHelperBridgeMismatch()
+    if (process.env.PART === 'bridge-mismatch') return
+    await checkHelperAsk()
+    if (process.env.PART === 'helper-ask') return
     await open()
     assert.equal(await tasks().getByRole('tab').count(), 3, 'Only the three roots in this stack')
     const parent = tasks().getByRole('tab', { name: /B446 Task tree, Task, needs you, 5 helpers/ })
     assert.equal(await parent.getAttribute('aria-selected'), 'true')
-    assert.equal(await parent.getAttribute('aria-controls'), await panel.getByRole('tabpanel').getAttribute('id'))
+    const controlsId = await parent.getAttribute('aria-controls')
+    assert.ok(controlsId && await page.locator(`[id="${controlsId}"]`).locator('.chat-panel[data-pane="%1"]').count() === 1)
     assert.equal(await tasks().getByRole('tab', { name: /B447 Settings, from B446 Task tree/ }).count(), 1, 'Legacy helper flag does not hide a separate task')
     // B474: the visible label is the source's backlog id; the full name stays in the tooltip and the accessible name.
-    for (const from of [tasks().getByRole('tab', { name: /B447 Settings/ }).locator('.task-from'), side().locator('.task-row', { hasText: separateName }).locator('.task-from')]) {
-      assert.equal((await from.innerText()).trim(), 'from B446')
-      assert.equal(await from.getAttribute('title'), `Started by ${taskName}`)
-    }
+    const tabItem = tasks().getByRole('tab', { name: /B447 Settings/ })
+    assert.equal((await tabItem.locator('.task-from').innerText()).trim(), 'from B446')
+    assert.match(await tabItem.getAttribute('title'), new RegExp(`from ${taskName}`))
+    const sideFrom = side().locator('.task-row', { hasText: separateName }).locator('.task-from')
+    assert.equal((await sideFrom.innerText()).trim(), 'from B446')
+    assert.equal(await sideFrom.getAttribute('title'), `Started by ${taskName}`)
     assert.equal(await tasks().locator('[tabindex="0"]').count(), 1)
     await parent.focus()
     await parent.press('ArrowRight')
@@ -439,7 +522,7 @@ async function main() {
     await Promise.all([waitWrite('task-tree/done'), dialog.getByRole('button', { name: 'Reopen' }).click()])
     assert.deepEqual(write('task-tree/done'), { pane: '%87', thread: 'thread-%87', done: false })
     await dialog.waitFor({ state: 'hidden' })
-    await panel.locator('[data-close-for="%1"]').click()
+    await page.locator('[data-close-for="%1"]').click()
     const close = page.getByRole('dialog', { name: 'Close B446 Task tree?' })
     await assertCloseLayout(close, 1)
     const closeReview = close.getByRole('checkbox', { name: /B446 review/ })
@@ -467,8 +550,9 @@ async function main() {
     assert.deepEqual(write('prefs'), { changes: { task_auto_close: true } })
 
     await page.getByRole('button', { name: 'Close settings' }).click()
-    await panel.getByRole('button', { name: /^Stack: / }).click()
-    await page.getByRole('dialog', { name: 'Stacks' }).getByRole('button', { name: /^Tether bugs/ }).click()
+    const bugsPill = page.locator('.stack-pill[data-group-drop="bugs"]')
+    if (await bugsPill.getAttribute('aria-expanded') !== 'true') await bugsPill.click()
+    await page.getByRole('tab', { name: /B401 Sidebar fix, Task, idle/ }).click()
     await tasks().getByRole('tab', { name: /B401 Sidebar fix, Task, idle/ }).waitFor()
     assert.equal(await tasks().getByRole('tab').count(), 1, 'A single-task stack has a task row')
 

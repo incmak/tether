@@ -1,7 +1,8 @@
 import type { AgentChatList } from './fridayAgent'
+import type { ChatGroup } from './sidebarModel'
 
 interface Session { id: string; name: string }
-interface Chat { session: string; chat: string; agent: string; state: string; busy: boolean }
+interface Chat { id?: string; session: string; chat: string; agent: string; state: string; busy: boolean }
 
 export const normalize = (name: string) => name.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
 
@@ -23,13 +24,23 @@ export function distance(left: string, right: string): number {
 }
 
 /** Match spoken session names and fall back to chat titles. No terminal access. */
-export function fridayChatList(chats: Chat[], sessions: Session[], target: string, wanted?: string):
+export function fridayChatList(chats: Chat[], sessions: Session[], target: string, wanted?: string, groups: ChatGroup[] = []):
   AgentChatList | { session: string; chats: string[]; note?: string } | { error: string } {
   const names = new Map(sessions.map(session => [session.id, session.name]))
   for (const chat of chats) if (!names.has(chat.session)) names.set(chat.session, '')
   const nameOf = (id: string) => names.get(id) || id
   const entries = [...names].map(([id, name]) => ({ id, name, normalized: normalize(name) }))
-  const line = (chat: Chat) => `${chat.chat}, ${chat.agent}, ${chat.state}, in ${nameOf(chat.session)}`
+  const memberships = new Map<string, string[]>()
+  for (const group of groups) {
+    const rows = group.annotations ?? group.members.map(member => ({ id: member.id, detail: '' }))
+    for (const { id, detail } of rows) {
+      const label = `in ${group.name}${detail ? ` (${detail})` : ''}`
+      const labels = memberships.get(id) ?? []
+      labels.push(label)
+      memberships.set(id, labels)
+    }
+  }
+  const line = (chat: Chat) => [chat.chat, chat.agent, chat.state, ...(memberships.get(chat.id ?? '') ?? []), `in ${nameOf(chat.session)}`].join(', ')
   if (wanted !== undefined) {
     const named = entries.filter(entry => entry.name)
     const name = wanted.trim().replace(/^the\s+/i, '').replace(/\s+(session|chat|tab)$/i, '')

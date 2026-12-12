@@ -3,16 +3,14 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const ORIGIN = 'http://localhost:7813'
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.json': 'application/json' }
 const pane = { id: '%1', tmux_session: '$1', label: 'test:0.0', pane_name: 'Test chat', agent: 'claude', dir: '/srv/test', state: 'Idle', writable: true, thread: 't1', approval: null }
 const fixture = {
-  'autonomy/review': emptyApiFixtures['autonomy/review'],
-  reminders: emptyApiFixtures.reminders,
-  undo: emptyApiFixtures.undo,
+  ...emptyApiFixtures,
   sessions: { sessions: [pane], default_thread: 't1' },
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
@@ -23,7 +21,6 @@ const fixture = {
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
   'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] },
   usage: { claude: null, codex: null },
-  prefs: { prefs: { selected: '%1', voiceOff: true }, version: 1, zone: 'UTC' },
   host: { name: 'Test server', office: false },
   update: { current: '0.0.0', latest: '0.0.0', available: false },
   'work/board': { projects: [], items: [] },
@@ -41,11 +38,13 @@ async function main() {
     page.on('pageerror', error => errors.push(error.stack))
     await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore({ prefs: { selected: '%1', voiceOff: true }, zone: 'UTC' })
     await page.route('**/*', async route => {
       const { origin, pathname } = new URL(route.request().url())
       if (origin !== ORIGIN) return route.abort('blockedbyclient')
       if (pathname.startsWith('/mobile/api/')) {
         const endpoint = pathname.slice('/mobile/api/'.length)
+        if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
         if (endpoint === 'stream') return route.fulfill({ status: 204 })
         return route.fulfill({ json: fixture[endpoint] || (endpoint.startsWith('chat') ? fixture.chat : {}) })
       }
@@ -85,10 +84,10 @@ async function main() {
     await heading.filter({ hasText: /^General$/ }).waitFor()
     assert.equal(await general.getAttribute('aria-current'), 'page')
     assert.deepEqual(await nav.locator('h3.preferences-section:visible').allTextContents(), ['Tether', 'Agents', 'More'])
-    assert.equal(await nav.getByRole('button').count(), 14)
+    assert.equal(await nav.getByRole('button').count(), 16)
     const dimensions = await aside.evaluate(el => ({ scroll: el.scrollHeight, client: el.clientHeight, top: el.scrollTop }))
     assert(dimensions.scroll <= dimensions.client && dimensions.top === 0, JSON.stringify(dimensions))
-    console.log('ok 1280x800: General opens, and all 14 buttons fit under three section labels')
+    console.log('ok 1280x800: General opens, and all 16 buttons fit under three section labels')
 
     const search = settings.getByRole('searchbox', { name: 'Search settings' })
     const folder = settings.getByRole('region', { name: 'Default folder', exact: true })
@@ -143,7 +142,7 @@ async function main() {
     await index.waitFor()
     assert.deepEqual(await index.locator('h3.preferences-section:visible').allTextContents(), ['Tether', 'Agents', 'More'])
     const rows = await index.getByRole('button').all()
-    assert.equal(rows.length, 14)
+    assert.equal(rows.length, 16)
     for (const row of rows) {
       const description = row.locator('small')
       assert(await description.isVisible() && (await description.textContent()).trim(), 'Each index row shows a description')
@@ -155,7 +154,7 @@ async function main() {
     assert.equal(await heading.getAttribute('tabindex'), '-1')
     await settings.getByRole('button', { name: 'All settings', exact: true }).click()
     await page.waitForFunction(() => document.activeElement?.matches('.preferences-index [data-group="voice"]'))
-    console.log('ok 320px: 14 described index rows, Voice heading focus, and focus return to the Voice row')
+    console.log('ok 320px: 16 described index rows, Voice heading focus, and focus return to the Voice row')
     await voice.click()
     await focusedHeading('Voice')
     await search.fill('microphone')

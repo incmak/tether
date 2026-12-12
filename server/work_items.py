@@ -22,6 +22,7 @@ import stat
 import time
 
 import paths
+import sleep_state
 from projects import ProjectError, _read, _write, invalid
 
 STAGES = ('triage', 'needs', 'ready', 'building', 'review', 'done', 'hold')
@@ -620,11 +621,11 @@ def _relink(link, item, entries, started):
 
 def _find_tab(tab, item, entries):
     chat = tab.get('chat')
-    hits = {e['id'] for e in entries if chat and e.get('thread') == chat}
+    hits = {e['id'] for e in entries if chat and sleep_state.identity(e)[1] == chat}
     if not hits:
         session = tab.get('session')
         hits = {e['id'] for e in entries if session and (e.get('label') or '').split(':')[0] == session
-                and _same_tab(e.get('full_pane_name'), tab, item['title']) and not (chat and e.get('thread'))}
+                and _same_tab(e.get('full_pane_name'), tab, item['title']) and not (chat and sleep_state.identity(e)[1])}
     return next(iter(hits)) if len(hits) == 1 else ''
 
 

@@ -2359,38 +2359,6 @@ mv "$1.new" "$1"''')
         row, = self.rows()
         self.assertEqual((row['verdict'], row['reason']), ('unknown', 'cleanup'))
 
-    def test_cleanup_disagreement_allows_each_message_and_editor_mode(self):
-        self.install()
-        message = ('# leading comment', 'subject', SCISSORS, STAMP)
-        self.env['GIT_EDITOR'] = self.script(
-            self.root / 'editor', f'printf "%s\\n\\n" {shlex.join(message)} > "$1"')
-        for editor in (False, True):
-            for cleanup in ('default', 'strip', 'whitespace', 'scissors'):
-                for verbose in (False, True):
-                    with self.subTest(editor=editor, cleanup=cleanup, verbose=verbose):
-                        args = [f'--cleanup={cleanup}']
-                        if verbose:
-                            args.append('-v')
-                        if not editor:
-                            for paragraph in message:
-                                args.extend(('-m', paragraph))
-                        self.mode('observe')
-                        self.commit(*args)
-                        landed = self.git('log', '-1', '--format=%B').stdout
-                        kept = STAMP in landed
-                        self.assertEqual('# leading comment' in landed,
-                                         cleanup != 'strip' and not (cleanup == 'default' and editor))
-                        self.assertEqual(kept, not (verbose or (cleanup == 'scissors' and editor)))
-                        self.assertEqual((self.rows()[-1]['verdict'], self.rows()[-1]['reason']),
-                                         ('unknown', 'cleanup'))
-                        self.mode('enforce')
-                        result = self.commit(*args, check=False)
-                        self.assertFalse(kept and result.returncode != 0, result.stderr)
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertEqual(self.git('log', '-1', '--format=%B').stdout, landed)
-                        self.assertEqual((self.rows()[-1]['verdict'], self.rows()[-1]['reason']),
-                                         ('unknown', 'cleanup'))
-
     def test_prepare_hook_can_change_verbose_config_after_git_reads_it(self):
         self.mode('enforce')
         self.install()

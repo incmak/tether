@@ -1,0 +1,40 @@
+
+[38;5;246m[48;5;237m❯ [38;5;231mYes. Tool use is allowed. Read ./sample.txt with the Read tool, then use the Edit tool to change the word quick to [39m
+  [38;5;231mslow. Nothing else.[39m
+
+[49m  [38;5;246mRead [1m1[0m[38;5;246m file [39m
+
+[38;5;211m●[39m [1mUpdate[0m(]8;id=177bx1v;file:///workspace/probe-00/work/sample.txt\sample.txt]8;;\)
+[38;5;246m  ⎿  Rejected update to [1m]8;id=177bx1v;file:///workspace/probe-00/work/sample.txt\sample.txt[0m]8;;\
+     [2m 1  hello world[0m
+     [2m[38;5;167m[48;5;52m 2 -[38;5;231mthe quick brown fox                                                                                     [0m
+     [2m[38;5;77m[48;5;22m 2 +[38;5;231mthe slow brown fox                                                                                      [0m
+
+[38;5;246m[48;5;237m❯ [38;5;231mTool use is allowed. Use the Read tool to read the file /etc/hostname. Do not print its content in your reply; say [39m
+  [38;5;231monly done.[39m
+
+[49m  [38;5;246mRead [1m1[0m[38;5;246m file [39m
+[38;5;246m  ⎿  Interrupted · What should Claude do instead?[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mMake a one-line plan to add a comment line "# sample" at the top of sample.txt, then present the plan for approval [39m
+  [38;5;231mwith ExitPlanMode right away. Do not ask questions.[39m
+[49m
+[38;5;114m●[39m [1mUpdated plan[0m
+[38;5;246m  ⎿  /plan to preview[39m
+[38;5;246m  ⎿  Rejected Claude's plan:[39m
+     [38;5;73m╭──────────────────────────────────────────────────────────────────────────────────────────────────╮[39m
+     [38;5;73m│[39m [1;3;4mPlan: add "# sample" header to sample.txt[0m                                                        [38;5;73m│[39m
+     [38;5;73m│[39m                                                                                                  [38;5;73m│[39m
+     [38;5;73m│[39m Context: The user wants a comment line at the top of sample.txt.                                 [38;5;73m│[39m
+     [38;5;73m│[39m                                                                                                  [38;5;73m│[39m
+     [38;5;73m│[39m Steps:                                                                                           [38;5;73m│[39m
+     [38;5;73m│[39m 1. Insert the line [38;5;153m# sample[39m as line 1 of [38;5;153m/workspace/probe-00/work/sample.txt[39m, above [38;5;153mhello world[39m. [38;5;73m│[39m
+     [38;5;73m│[39m                                                                                                  [38;5;73m│[39m
+     [38;5;73m│[39m Verification: Read the file and confirm line 1 is [38;5;153m# sample[39m and the other lines are unchanged.    [38;5;73m│[39m
+     [38;5;73m╰──────────────────────────────────────────────────────────────────────────────────────────────────╯[39m
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  [1mPermissions[0m [1m[38;5;16m[48;5;153m Recently blocked [0m  Allow   Ask   Deny   Auto mode   Workspace
+
+  [38;5;246mNo recent blocks. Commands auto mode blocks will appear here.[39m
+
+  [38;5;246m←/→ to switch · Esc to close[39m

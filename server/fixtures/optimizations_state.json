@@ -1,0 +1,1394 @@
+{
+ "master": true,
+ "groups": [
+  {
+   "id": "context",
+   "name": "Lean Context",
+   "about": "Context and memory: keep every turn small.",
+   "switchable": true,
+   "on": true,
+   "credit": null,
+   "optimizations": [
+    {
+     "id": "early-trim",
+     "name": "Early Trim",
+     "kind": "launch",
+     "summary": "Compact the conversation at 200K tokens, not near the model limit.",
+     "description": "Each turn resends the whole conversation. A long tab pays for its full history on every turn. Early Trim compacts at 200K tokens, so long tabs cost less per turn. The tab keeps a summary of the earlier work.",
+     "source": null,
+     "switch": true,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": "new-tabs",
+     "since": "2026-12-08T09:12:00Z",
+     "settings_group": null,
+     "not_covered": [
+      "Tabs that are already open keep their old limit until they restart.",
+      "A tab that you start with your own --settings or --autocompact keeps your value."
+     ],
+     "note": null,
+     "items": [
+      {
+       "id": "claude-trim",
+       "name": "Claude Code compacts at 200K",
+       "agent": "claude",
+       "mechanism": "--settings {\"autoCompactWindow\": 200000}",
+       "switch": true,
+       "default_on": true,
+       "effective": true,
+       "usage": null,
+       "measured_tokens": null
+      },
+      {
+       "id": "codex-trim",
+       "name": "Codex compacts at 200K",
+       "agent": "codex",
+       "mechanism": "-c model_auto_compact_token_limit=200000",
+       "switch": true,
+       "default_on": true,
+       "effective": true,
+       "usage": null,
+       "measured_tokens": null
+      }
+     ],
+     "metrics": [
+      {
+       "id": "claude-context",
+       "label": "Average context per Claude turn",
+       "unit": "tokens",
+       "better": "lower",
+       "kind": "measured",
+       "status": "ready",
+       "series": [
+        {
+         "day": "2026-11-24",
+         "value": 159554.2,
+         "n": 2754
+        },
+        {
+         "day": "2026-11-25",
+         "value": 160942.7,
+         "n": 2649
+        },
+        {
+         "day": "2026-11-26",
+         "value": 154636.9,
+         "n": 3148
+        },
+        {
+         "day": "2026-11-27",
+         "value": 155061.2,
+         "n": 3196
+        },
+        {
+         "day": "2026-11-28",
+         "value": 154354.5,
+         "n": 3119
+        },
+        {
+         "day": "2026-11-29",
+         "value": 157419.5,
+         "n": 2688
+        },
+        {
+         "day": "2026-11-30",
+         "value": 161702.1,
+         "n": 2671
+        },
+        {
+         "day": "2026-12-01",
+         "value": 157927.4,
+         "n": 3164
+        },
+        {
+         "day": "2026-12-02",
+         "value": 161523.6,
+         "n": 3179
+        },
+        {
+         "day": "2026-12-03",
+         "value": 155641.6,
+         "n": 2828
+        },
+        {
+         "day": "2026-12-04",
+         "value": 165555.0,
+         "n": 3196
+        },
+        {
+         "day": "2026-12-05",
+         "value": 171757.2,
+         "n": 3190
+        },
+        {
+         "day": "2026-12-06",
+         "value": 164673.2,
+         "n": 2650
+        },
+        {
+         "day": "2026-12-07",
+         "value": 172315.5,
+         "n": 2647
+        },
+        {
+         "day": "2026-12-08",
+         "value": 119205.1,
+         "n": 2736
+        },
+        {
+         "day": "2026-12-09",
+         "value": 115410.8,
+         "n": 2747
+        },
+        {
+         "day": "2026-12-10",
+         "value": 118978.1,
+         "n": 3184
+        },
+        {
+         "day": "2026-12-11",
+         "value": 115678.9,
+         "n": 3298
+        },
+        {
+         "day": "2026-12-12",
+         "value": 113863.8,
+         "n": 3195
+        },
+        {
+         "day": "2026-12-13",
+         "value": 119411.7,
+         "n": 2792
+        },
+        {
+         "day": "2026-12-14",
+         "value": 116587.0,
+         "n": 3160
+        },
+        {
+         "day": "2026-12-15",
+         "value": 121413.7,
+         "n": 3177
+        },
+        {
+         "day": "2026-12-16",
+         "value": 112142.8,
+         "n": 2810
+        },
+        {
+         "day": "2026-12-17",
+         "value": 118349.1,
+         "n": 3144
+        },
+        {
+         "day": "2026-12-18",
+         "value": 117371.2,
+         "n": 2921
+        },
+        {
+         "day": "2026-12-19",
+         "value": 117911.3,
+         "n": 3064
+        },
+        {
+         "day": "2026-12-20",
+         "value": 116433.4,
+         "n": 2854
+        },
+        {
+         "day": "2026-12-21",
+         "value": 122582.5,
+         "n": 3315
+        }
+       ],
+       "baseline": {
+        "from": "2026-12-01",
+        "to": "2026-12-07",
+        "value": 163000
+       },
+       "current": {
+        "from": "2026-12-08",
+        "to": "2026-12-21",
+        "value": 118400
+       },
+       "change_pct": -27.4
+      },
+      {
+       "id": "codex-context",
+       "label": "Average context per Codex turn",
+       "unit": "tokens",
+       "better": "lower",
+       "kind": "measured",
+       "status": "ready",
+       "series": [
+        {
+         "day": "2026-11-24",
+         "value": 167129.8,
+         "n": 2683
+        },
+        {
+         "day": "2026-11-25",
+         "value": 163144.1,
+         "n": 3137
+        },
+        {
+         "day": "2026-11-26",
+         "value": 161605.2,
+         "n": 2951
+        },
+        {
+         "day": "2026-11-27",
+         "value": 166152.2,
+         "n": 2894
+        },
+        {
+         "day": "2026-11-28",
+         "value": 163814.2,
+         "n": 2674
+        },
+        {
+         "day": "2026-11-29",
+         "value": 154288.9,
+         "n": 3028
+        },
+        {
+         "day": "2026-11-30",
+         "value": 155198.9,
+         "n": 2950
+        },
+        {
+         "day": "2026-12-01",
+         "value": 154947.1,
+         "n": 3100
+        },
+        {
+         "day": "2026-12-02",
+         "value": 160180.6,
+         "n": 3284
+        },
+        {
+         "day": "2026-12-03",
+         "value": 153504.1,
+         "n": 3171
+        },
+        {
+         "day": "2026-12-04",
+         "value": 163117.0,
+         "n": 2921
+        },
+        {
+         "day": "2026-12-05",
+         "value": 158597.7,
+         "n": 2958
+        },
+        {
+         "day": "2026-12-06",
+         "value": 163531.2,
+         "n": 3193
+        },
+        {
+         "day": "2026-12-07",
+         "value": 167460.9,
+         "n": 2670
+        },
+        {
+         "day": "2026-12-08",
+         "value": 145607.4,
+         "n": 2876
+        },
+        {
+         "day": "2026-12-09",
+         "value": 139465.2,
+         "n": 3280
+        },
+        {
+         "day": "2026-12-10",
+         "value": 132597.2,
+         "n": 3348
+        },
+        {
+         "day": "2026-12-11",
+         "value": 143282.6,
+         "n": 3262
+        },
+        {
+         "day": "2026-12-12",
+         "value": 141208.6,
+         "n": 3297
+        },
+        {
+         "day": "2026-12-13",
+         "value": 145304.5,
+         "n": 2891
+        },
+        {
+         "day": "2026-12-14",
+         "value": 143536.7,
+         "n": 3284
+        },
+        {
+         "day": "2026-12-15",
+         "value": 137331.5,
+         "n": 3072
+        },
+        {
+         "day": "2026-12-16",
+         "value": 137473.5,
+         "n": 3225
+        },
+        {
+         "day": "2026-12-17",
+         "value": 133471.8,
+         "n": 2660
+        },
+        {
+         "day": "2026-12-18",
+         "value": 135169.3,
+         "n": 2894
+        },
+        {
+         "day": "2026-12-19",
+         "value": 133677.4,
+         "n": 2853
+        },
+        {
+         "day": "2026-12-20",
+         "value": 138185.9,
+         "n": 3108
+        },
+        {
+         "day": "2026-12-21",
+         "value": 132858.8,
+         "n": 3059
+        }
+       ],
+       "baseline": {
+        "from": "2026-12-01",
+        "to": "2026-12-07",
+        "value": 161700
+       },
+       "current": {
+        "from": "2026-12-08",
+        "to": "2026-12-21",
+        "value": 139900
+       },
+       "change_pct": -13.5
+      },
+      {
+       "id": "claude-over-200k",
+       "label": "Claude turns above 200K",
+       "unit": "percent",
+       "better": "lower",
+       "kind": "measured",
+       "status": "ready",
+       "series": [
+        {
+         "day": "2026-11-24",
+         "value": 13.6,
+         "n": 2884
+        },
+        {
+         "day": "2026-11-25",
+         "value": 16.4,
+         "n": 3040
+        },
+        {
+         "day": "2026-11-26",
+         "value": 16.3,
+         "n": 2885
+        },
+        {
+         "day": "2026-11-27",
+         "value": 15.4,
+         "n": 2967
+        },
+        {
+         "day": "2026-11-28",
+         "value": 15.2,
+         "n": 2989
+        },
+        {
+         "day": "2026-11-29",
+         "value": 16.8,
+         "n": 2754
+        },
+        {
+         "day": "2026-11-30",
+         "value": 11.8,
+         "n": 2754
+        },
+        {
+         "day": "2026-12-01",
+         "value": 12.7,
+         "n": 2838
+        },
+        {
+         "day": "2026-12-02",
+         "value": 11.4,
+         "n": 3203
+        },
+        {
+         "day": "2026-12-03",
+         "value": 12.4,
+         "n": 2888
+        },
+        {
+         "day": "2026-12-04",
+         "value": 11.4,
+         "n": 3029
+        },
+        {
+         "day": "2026-12-05",
+         "value": 14.4,
+         "n": 3224
+        },
+        {
+         "day": "2026-12-06",
+         "value": 14.6,
+         "n": 2728
+        },
+        {
+         "day": "2026-12-07",
+         "value": 15.3,
+         "n": 3127
+        },
+        {
+         "day": "2026-12-08",
+         "value": 2.5,
+         "n": 3270
+        },
+        {
+         "day": "2026-12-09",
+         "value": 2.2,
+         "n": 2655
+        },
+        {
+         "day": "2026-12-10",
+         "value": 2.1,
+         "n": 3398
+        },
+        {
+         "day": "2026-12-11",
+         "value": 2.5,
+         "n": 3296
+        },
+        {
+         "day": "2026-12-12",
+         "value": 2.4,
+         "n": 3001
+        },
+        {
+         "day": "2026-12-13",
+         "value": 2.0,
+         "n": 3003
+        },
+        {
+         "day": "2026-12-14",
+         "value": 1.8,
+         "n": 3249
+        },
+        {
+         "day": "2026-12-15",
+         "value": 2.0,
+         "n": 2795
+        },
+        {
+         "day": "2026-12-16",
+         "value": 1.7,
+         "n": 2813
+        },
+        {
+         "day": "2026-12-17",
+         "value": 2.1,
+         "n": 2712
+        },
+        {
+         "day": "2026-12-18",
+         "value": 2.0,
+         "n": 2653
+        },
+        {
+         "day": "2026-12-19",
+         "value": 1.8,
+         "n": 3180
+        },
+        {
+         "day": "2026-12-20",
+         "value": 1.8,
+         "n": 2703
+        },
+        {
+         "day": "2026-12-21",
+         "value": 2.5,
+         "n": 3228
+        }
+       ],
+       "baseline": {
+        "from": "2026-12-01",
+        "to": "2026-12-07",
+        "value": 14.2
+       },
+       "current": {
+        "from": "2026-12-08",
+        "to": "2026-12-21",
+        "value": 2.1
+       },
+       "change_pct": -85.2
+      }
+     ],
+     "launches_7d": 412
+    }
+   ]
+  },
+  {
+   "id": "effort",
+   "name": "Right-size",
+   "about": "Models and effort: no more thinking than the job needs.",
+   "switchable": true,
+   "on": true,
+   "credit": null,
+   "optimizations": [
+    {
+     "id": "effort-ceiling",
+     "name": "Effort by Job",
+     "kind": "launch",
+     "summary": "New tabs start at medium effort. Reviewers start at high. A start that asks for more gets it.",
+     "description": "Effort: medium for feature work with a clear scope and for side jobs, high for bug fixes and all reviews, xhigh or max when a review or task requires it (say why). Extra high and max think much longer for each answer. Effort by Job sets only the level a tab starts at. It never blocks a higher level.",
+     "source": null,
+     "switch": true,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": "new-tabs",
+     "since": "2026-12-08T09:12:00Z",
+     "settings_group": null,
+     "not_covered": [
+      "A start with its own effort keeps it: --effort for Claude Code, model_reasoning_effort for Codex. Reviewer tabs start at high.",
+      "Inside a tab, /effort in Claude Code and the model picker in Codex change the level."
+     ],
+     "note": null,
+     "items": [
+      {
+       "id": "claude-effort-cap",
+       "name": "Claude Code starts at medium",
+       "agent": "claude",
+       "mechanism": "--settings {\"effortLevel\": \"medium\"}",
+       "switch": true,
+       "default_on": true,
+       "effective": true,
+       "usage": null,
+       "measured_tokens": null
+      },
+      {
+       "id": "codex-effort-cap",
+       "name": "Codex starts at medium when its config sets more",
+       "agent": "codex",
+       "mechanism": "-c model_reasoning_effort=\"medium\"",
+       "switch": true,
+       "default_on": true,
+       "effective": true,
+       "usage": null,
+       "measured_tokens": null
+      },
+      {
+       "id": "codex-plan-effort-cap",
+       "name": "Codex Plan mode starts at medium when its config sets more",
+       "agent": "codex",
+       "mechanism": "-c plan_mode_reasoning_effort=\"medium\"",
+       "switch": false,
+       "default_on": true,
+       "effective": false,
+       "usage": null,
+       "measured_tokens": null
+      }
+     ],
+     "metrics": [
+      {
+       "id": "claude-above-high",
+       "label": "Claude turns above high effort",
+       "unit": "percent",
+       "better": "lower",
+       "kind": "measured",
+       "status": "ready",
+       "series": [
+        {
+         "day": "2026-11-24",
+         "value": 19.4,
+         "n": 2812
+        },
+        {
+         "day": "2026-11-25",
+         "value": 21.9,
+         "n": 2752
+        },
+        {
+         "day": "2026-11-26",
+         "value": 22.0,
+         "n": 2955
+        },
+        {
+         "day": "2026-11-27",
+         "value": 21.8,
+         "n": 3085
+        },
+        {
+         "day": "2026-11-28",
+         "value": 19.8,
+         "n": 3099
+        },
+        {
+         "day": "2026-11-29",
+         "value": 23.5,
+         "n": 3077
+        },
+        {
+         "day": "2026-11-30",
+         "value": 21.3,
+         "n": 2919
+        },
+        {
+         "day": "2026-12-01",
+         "value": 19.6,
+         "n": 2704
+        },
+        {
+         "day": "2026-12-02",
+         "value": 22.5,
+         "n": 3358
+        },
+        {
+         "day": "2026-12-03",
+         "value": 20.4,
+         "n": 3308
+        },
+        {
+         "day": "2026-12-04",
+         "value": 20.0,
+         "n": 2623
+        },
+        {
+         "day": "2026-12-05",
+         "value": 20.1,
+         "n": 3140
+        },
+        {
+         "day": "2026-12-06",
+         "value": 20.8,
+         "n": 3306
+        },
+        {
+         "day": "2026-12-07",
+         "value": 21.6,
+         "n": 2627
+        },
+        {
+         "day": "2026-12-08",
+         "value": 0.0,
+         "n": 2905
+        },
+        {
+         "day": "2026-12-09",
+         "value": 0.0,
+         "n": 2693
+        },
+        {
+         "day": "2026-12-10",
+         "value": 0.0,
+         "n": 2867
+        },
+        {
+         "day": "2026-12-11",
+         "value": 0.0,
+         "n": 2771
+        },
+        {
+         "day": "2026-12-12",
+         "value": 0.0,
+         "n": 2828
+        },
+        {
+         "day": "2026-12-13",
+         "value": 0.0,
+         "n": 3397
+        },
+        {
+         "day": "2026-12-14",
+         "value": 0.0,
+         "n": 3251
+        },
+        {
+         "day": "2026-12-15",
+         "value": 0.0,
+         "n": 3376
+        },
+        {
+         "day": "2026-12-16",
+         "value": 0.0,
+         "n": 2845
+        },
+        {
+         "day": "2026-12-17",
+         "value": 0.0,
+         "n": 3357
+        },
+        {
+         "day": "2026-12-18",
+         "value": 0.0,
+         "n": 2804
+        },
+        {
+         "day": "2026-12-19",
+         "value": 0.0,
+         "n": 2964
+        },
+        {
+         "day": "2026-12-20",
+         "value": 0.0,
+         "n": 2628
+        },
+        {
+         "day": "2026-12-21",
+         "value": 0.0,
+         "n": 3083
+        }
+       ],
+       "baseline": {
+        "from": "2026-12-01",
+        "to": "2026-12-07",
+        "value": 21.4
+       },
+       "current": {
+        "from": "2026-12-08",
+        "to": "2026-12-21",
+        "value": 0.0
+       },
+       "change_pct": -100.0
+      },
+      {
+       "id": "codex-above-high",
+       "label": "Codex turns above high effort",
+       "unit": "percent",
+       "better": "lower",
+       "kind": "measured",
+       "status": "collecting",
+       "series": [
+        {
+         "day": "2026-11-24",
+         "value": 7.8,
+         "n": 3309
+        },
+        {
+         "day": "2026-11-25",
+         "value": 9.0,
+         "n": 2952
+        },
+        {
+         "day": "2026-11-26",
+         "value": 8.4,
+         "n": 3340
+        },
+        {
+         "day": "2026-11-27",
+         "value": 10.3,
+         "n": 2973
+        },
+        {
+         "day": "2026-11-28",
+         "value": 7.2,
+         "n": 2704
+        },
+        {
+         "day": "2026-11-29",
+         "value": 7.7,
+         "n": 2801
+        },
+        {
+         "day": "2026-11-30",
+         "value": 8.0,
+         "n": 3094
+        },
+        {
+         "day": "2026-12-01",
+         "value": 9.0,
+         "n": 3224
+        },
+        {
+         "day": "2026-12-02",
+         "value": 9.8,
+         "n": 3090
+        },
+        {
+         "day": "2026-12-03",
+         "value": 10.0,
+         "n": 2952
+        },
+        {
+         "day": "2026-12-04",
+         "value": 9.6,
+         "n": 2686
+        },
+        {
+         "day": "2026-12-05",
+         "value": 9.8,
+         "n": 2722
+        },
+        {
+         "day": "2026-12-06",
+         "value": 10.0,
+         "n": 3328
+        },
+        {
+         "day": "2026-12-07",
+         "value": 9.5,
+         "n": 3089
+        },
+        {
+         "day": "2026-12-08",
+         "value": 0.5,
+         "n": 3044
+        },
+        {
+         "day": "2026-12-09",
+         "value": 0.4,
+         "n": 2940
+        },
+        {
+         "day": "2026-12-10",
+         "value": 0.3,
+         "n": 3339
+        },
+        {
+         "day": "2026-12-11",
+         "value": 0.4,
+         "n": 3011
+        },
+        {
+         "day": "2026-12-12",
+         "value": 0.4,
+         "n": 2686
+        },
+        {
+         "day": "2026-12-13",
+         "value": 0.4,
+         "n": 2774
+        },
+        {
+         "day": "2026-12-14",
+         "value": 0.5,
+         "n": 2628
+        },
+        {
+         "day": "2026-12-15",
+         "value": 0.3,
+         "n": 3076
+        },
+        {
+         "day": "2026-12-16",
+         "value": 0.4,
+         "n": 2749
+        },
+        {
+         "day": "2026-12-17",
+         "value": 0.4,
+         "n": 3210
+        },
+        {
+         "day": "2026-12-18",
+         "value": 0.5,
+         "n": 3273
+        },
+        {
+         "day": "2026-12-19",
+         "value": 0.5,
+         "n": 2759
+        },
+        {
+         "day": "2026-12-20",
+         "value": 0.4,
+         "n": 2734
+        },
+        {
+         "day": "2026-12-21",
+         "value": 0.3,
+         "n": 3343
+        }
+       ],
+       "baseline": {
+        "from": "2026-12-01",
+        "to": "2026-12-07",
+        "value": 8.6
+       },
+       "current": null,
+       "change_pct": null
+      }
+     ],
+     "launches_7d": 412
+    },
+    {
+     "id": "model-by-job",
+     "name": "Model by Job",
+     "kind": "rule",
+     "summary": "Opus does the work and Claude reviews at high effort. Sonnet does small side jobs. Fable only on request.",
+     "description": "This rule lives in AGENTS.md. Agents read it there. Tether shows it here but cannot switch it.",
+     "source": "AGENTS.md › Cost rules",
+     "switch": null,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": null,
+     "since": null,
+     "settings_group": null,
+     "not_covered": [],
+     "note": null,
+     "items": [],
+     "metrics": [],
+     "launches_7d": null
+    }
+   ]
+  },
+  {
+   "id": "tools",
+   "name": "Light Toolbelt",
+   "about": "Tools and connectors: carry only the tools agents use.",
+   "switchable": true,
+   "on": true,
+   "credit": null,
+   "optimizations": [
+    {
+     "id": "unplug-unused",
+     "name": "Unplug the Unused",
+     "kind": "launch",
+     "summary": "Switch off connectors that agents do not call.",
+     "description": "Each connector adds its tool names to every turn. Claude Code loads the full tool details only when an agent needs them, so the saving is small. Switch a connector off only when no agent here uses it.",
+     "source": null,
+     "switch": true,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": "new-tabs",
+     "since": null,
+     "settings_group": null,
+     "not_covered": [
+      "A tab without a connector cannot call it. Switch the connector back on and start a new tab.",
+      "Connectors that you add later show here after the next scan."
+     ],
+     "note": null,
+     "items": [
+      {
+       "id": "connector:claude:plugin:atlassian:atlassian",
+       "name": "plugin:atlassian:atlassian",
+       "agent": "claude",
+       "mechanism": "--settings {\"deniedMcpServers\": [{\"serverName\": \"plugin:atlassian:atlassian\"}]}",
+       "switch": false,
+       "default_on": false,
+       "effective": false,
+       "usage": {
+        "calls_30d": 1584,
+        "sessions_30d": 67
+       },
+       "measured_tokens": null
+      },
+      {
+       "id": "connector:claude:plugin:playwright:playwright",
+       "name": "plugin:playwright:playwright",
+       "agent": "claude",
+       "mechanism": "--settings {\"deniedMcpServers\": [{\"serverName\": \"plugin:playwright:playwright\"}]}",
+       "switch": false,
+       "default_on": false,
+       "effective": false,
+       "usage": {
+        "calls_30d": 1275,
+        "sessions_30d": 64
+       },
+       "measured_tokens": null
+      },
+      {
+       "id": "connector:claude:claude.ai Google Drive",
+       "name": "claude.ai Google Drive",
+       "agent": "claude",
+       "mechanism": "--settings {\"deniedMcpServers\": [{\"serverName\": \"claude.ai Google Drive\"}]}",
+       "switch": false,
+       "default_on": false,
+       "effective": false,
+       "usage": {
+        "calls_30d": 44,
+        "sessions_30d": 4
+       },
+       "measured_tokens": 740
+      },
+      {
+       "id": "connector:claude:scrut",
+       "name": "scrut",
+       "agent": "claude",
+       "mechanism": "--settings {\"deniedMcpServers\": [{\"serverName\": \"scrut\"}]}",
+       "switch": false,
+       "default_on": false,
+       "effective": false,
+       "usage": {
+        "calls_30d": 164,
+        "sessions_30d": 2
+       },
+       "measured_tokens": 133
+      },
+      {
+       "id": "connector:claude:posthog",
+       "name": "posthog",
+       "agent": "claude",
+       "mechanism": "--settings {\"deniedMcpServers\": [{\"serverName\": \"posthog\"}]}",
+       "switch": true,
+       "default_on": false,
+       "effective": true,
+       "usage": {
+        "calls_30d": 0,
+        "sessions_30d": 0
+       },
+       "measured_tokens": 4
+      },
+      {
+       "id": "connector:codex:shadcn",
+       "name": "shadcn",
+       "agent": "codex",
+       "mechanism": "-c mcp_servers.shadcn.enabled=false",
+       "switch": false,
+       "default_on": false,
+       "effective": false,
+       "usage": {
+        "calls_30d": 0,
+        "sessions_30d": 0
+       },
+       "measured_tokens": null
+      }
+     ],
+     "metrics": [],
+     "launches_7d": null
+    },
+    {
+     "id": "helper-calls",
+     "name": "Lean Helper Calls",
+     "kind": "builtin",
+     "summary": "Tether's own quick Claude calls start without claude.ai connectors.",
+     "description": "Tab names, tab briefs, pane icons, live mode and probes run short Claude Code calls with ENABLE_CLAUDEAI_MCP_SERVERS=false. This is built in. Switching it off would only add cost.",
+     "source": "Tether server",
+     "switch": null,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": null,
+     "since": null,
+     "settings_group": null,
+     "not_covered": [],
+     "note": null,
+     "items": [],
+     "metrics": [],
+     "launches_7d": null
+    }
+   ]
+  },
+  {
+   "id": "waits",
+   "name": "Quiet Wake",
+   "about": "Waiting and wake-ups: wake agents and you only when something happens.",
+   "switchable": true,
+   "on": true,
+   "credit": null,
+   "optimizations": [
+    {
+     "id": "quiet-test-tabs",
+     "name": "Quiet Test Tabs",
+     "kind": "server",
+     "summary": "Test tabs report to the tab that started them, never to you.",
+     "description": "A test tab runs checks for another agent. Its replies go to that agent. You get no push, no Needs you and no call from it.",
+     "source": "B1164",
+     "switch": true,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": "live",
+     "since": null,
+     "settings_group": null,
+     "not_covered": [],
+     "note": null,
+     "items": [],
+     "metrics": [],
+     "launches_7d": null
+    },
+    {
+     "id": "quiet-autoblock",
+     "name": "No Ping for Blocked Prompts",
+     "kind": "builtin",
+     "summary": "No ping when auto mode blocks a permission prompt by itself.",
+     "description": "Claude Code's auto mode can deny a tool call without you. Tether waits a moment and sends no ping for that prompt. This is a fix for false pings, so it has no switch.",
+     "source": "B1125",
+     "switch": null,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": null,
+     "since": null,
+     "settings_group": null,
+     "not_covered": [],
+     "note": null,
+     "items": [],
+     "metrics": [],
+     "launches_7d": null
+    },
+    {
+     "id": "event-watches",
+     "name": "Event-only Watches",
+     "kind": "rule",
+     "summary": "Agents wait with tether watch, which wakes them only on events, not with a polling Monitor.",
+     "description": "On 7 Dec a 30-minute Monitor woke one tab about 25 times with nothing new. Tether's project text tells agents to use tether watch for long waits. Tether shows the rule here but cannot switch it yet.",
+     "source": "Tether project text › Watchers",
+     "switch": null,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": null,
+     "since": null,
+     "settings_group": null,
+     "not_covered": [],
+     "note": null,
+     "items": [],
+     "metrics": [],
+     "launches_7d": null
+    }
+   ]
+  },
+  {
+   "id": "tabs",
+   "name": "Tab Recycling",
+   "about": "Tabs and reviews: reuse helpers instead of starting new ones.",
+   "switchable": true,
+   "on": true,
+   "credit": null,
+   "optimizations": [
+    {
+     "id": "reuse-test-tabs",
+     "name": "Reuse Test Tabs",
+     "kind": "server",
+     "summary": "start --test sends the task to your idle test tab instead of a new one.",
+     "description": "Each new tab loads its whole start context again. In the 7 days before this change, agents started 125 test tabs.",
+     "source": "B1149",
+     "switch": true,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": "live",
+     "since": null,
+     "settings_group": null,
+     "not_covered": [],
+     "note": null,
+     "items": [],
+     "metrics": [],
+     "launches_7d": null
+    },
+    {
+     "id": "keep-helpers-open",
+     "name": "Keep Reviewers Warm",
+     "kind": "server",
+     "summary": "Linked reviewers and advisors stay open 3 hours, and while a review waits on you.",
+     "description": "A warm reviewer keeps its context, so the next review does not start from zero. In the 7 days before this change, agents started 316 reviewer tabs.",
+     "source": "B1148",
+     "switch": true,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": "live",
+     "since": null,
+     "settings_group": null,
+     "not_covered": [],
+     "note": null,
+     "items": [],
+     "metrics": [],
+     "launches_7d": null
+    },
+    {
+     "id": "review-round-cap",
+     "name": "Review Round Cap",
+     "kind": "rule",
+     "summary": "One review round for a normal fix, at most 3 for a risky one.",
+     "description": "This rule lives in AGENTS.md. Agents read it there. Tether shows it here but cannot switch it.",
+     "source": "AGENTS.md › Cost rules",
+     "switch": null,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": null,
+     "since": null,
+     "settings_group": null,
+     "not_covered": [],
+     "note": null,
+     "items": [],
+     "metrics": [],
+     "launches_7d": null
+    },
+    {
+     "id": "private-tmux",
+     "name": "Private tmux for Probes",
+     "kind": "rule",
+     "summary": "Live probes start agents in a private tmux server and close their whole process tree.",
+     "description": "A probe that only killed its tmux server left Codex daemons running (B632). The rule lives in AGENTS.md. Tether shows it here but cannot switch it.",
+     "source": "AGENTS.md",
+     "switch": null,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": null,
+     "since": null,
+     "settings_group": null,
+     "not_covered": [],
+     "note": null,
+     "items": [],
+     "metrics": [],
+     "launches_7d": null
+    }
+   ]
+  },
+  {
+   "id": "proof",
+   "name": "Proof Before Push",
+   "about": "Verification and quality gates: show the work before it ships.",
+   "switchable": false,
+   "on": true,
+   "credit": "From the post How the Claude Code Team Thinks About Verification (Addy Osmani, 16 Nov 2026), which Mak shared on 17 Nov.",
+   "optimizations": [
+    {
+     "id": "verified-stamps",
+     "name": "Verified Stamps",
+     "kind": "safety",
+     "summary": "Every commit and deploy says how it was checked. The commit gate reads the Verified line.",
+     "description": "Each commit message and deploy record ends with a Verified line that names the tests, screenshots and review. The master switch never changes this gate. Change it on its own settings page.",
+     "source": "B189 · Commit gate",
+     "switch": null,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": null,
+     "since": null,
+     "settings_group": "gates",
+     "not_covered": [],
+     "note": null,
+     "items": [],
+     "metrics": [],
+     "launches_7d": null
+    },
+    {
+     "id": "review-gate",
+     "name": "Exact-hash Review Gate",
+     "kind": "safety",
+     "summary": "A push to main, a deploy or an auto-merge needs the hash that every live reviewer approved.",
+     "description": "An approval counts only for the commit it names. The master switch never changes this gate. It has no off switch.",
+     "source": "review_gate.py",
+     "switch": null,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": null,
+     "since": null,
+     "settings_group": null,
+     "not_covered": [],
+     "note": null,
+     "items": [],
+     "metrics": [],
+     "launches_7d": null
+    },
+    {
+     "id": "auto-merge",
+     "name": "Approved-only Auto-merge",
+     "kind": "safety",
+     "summary": "Auto-merge needs the exact approved commit and a clean tree.",
+     "description": "The master switch never changes this gate. Change it on its own settings page.",
+     "source": "Auto-merge",
+     "switch": null,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": null,
+     "since": null,
+     "settings_group": "gates",
+     "not_covered": [],
+     "note": null,
+     "items": [],
+     "metrics": [],
+     "launches_7d": null
+    },
+    {
+     "id": "screenshot-proof",
+     "name": "Screenshot Proof",
+     "kind": "rule",
+     "summary": "A UI commit shows screenshots at 320 px and 1280 px from the real built UI.",
+     "description": "This rule lives in AGENTS.md and the verify skill. Tether shows it here but cannot switch it.",
+     "source": "AGENTS.md · verify skill",
+     "switch": null,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": null,
+     "since": null,
+     "settings_group": null,
+     "not_covered": [],
+     "note": null,
+     "items": [],
+     "metrics": [],
+     "launches_7d": null
+    },
+    {
+     "id": "no-flaky-tests",
+     "name": "No Flaky Tests",
+     "kind": "rule",
+     "summary": "A test that passes once and fails once is a failure. Fix the cause; never add a sleep or a retry.",
+     "description": "This rule lives in AGENTS.md. Tether shows it here but cannot switch it.",
+     "source": "AGENTS.md › Flaky tests",
+     "switch": null,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": null,
+     "since": null,
+     "settings_group": null,
+     "not_covered": [],
+     "note": null,
+     "items": [],
+     "metrics": [],
+     "launches_7d": null
+    },
+    {
+     "id": "reliability-checklist",
+     "name": "Reliability Checklist",
+     "kind": "rule",
+     "summary": "Agents run the checklist before a review. Each incident adds a row.",
+     "description": "This rule lives in scripts/checklist.py and AGENTS.md. Tether shows it here but cannot switch it.",
+     "source": "scripts/checklist.py",
+     "switch": null,
+     "effective": true,
+     "default_on": true,
+     "takes_effect": null,
+     "since": null,
+     "settings_group": null,
+     "not_covered": [],
+     "note": null,
+     "items": [],
+     "metrics": [],
+     "launches_7d": null
+    }
+   ]
+  }
+ ],
+ "measured_connectors": {
+  "measured_on": "2026-12-07",
+  "agent_version": "Claude Code 2.1.337",
+  "base_tokens": 43087,
+  "rows": [
+   {
+    "name": "All claude.ai connectors",
+    "tokens": 2364
+   },
+   {
+    "name": "claude.ai Google Drive",
+    "tokens": 740
+   },
+   {
+    "name": "scrut",
+    "tokens": 133
+   },
+   {
+    "name": "cloudflare",
+    "tokens": 6
+   },
+   {
+    "name": "posthog",
+    "tokens": 4
+   }
+  ]
+ },
+ "launches_7d": {
+  "claude": 288,
+  "codex": 124
+ },
+ "scanned_at": "2026-12-21T08:00:00Z",
+ "scan_error": null
+}

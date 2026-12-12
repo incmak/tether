@@ -67,6 +67,13 @@ async function main() {
   fixture['ui-usage']={enabled:true,days:30,device:'all',visits:123,clicks:123,controls:123,ready:true,top:[usageRow],demote:[usageRow],promote:[usageRow],unused:[usageRow],views:[]}
   fixture.activity={enabled:true,agents:true,zone:'UTC',since:now-86400,store:`/srv/${long}`,days:[{day:'2026-11-16',you:36000,agents:72000}],projects:[{name:long,you:36000,agents:72000}],publish:{folder:`/srv/${long}`,file:`${long}.json`,busy:false,pending:false,published:null,last:{at:now,ok:false,error:long}}}
   fixture['push/config']={supported:false,publicKey:''}
+  // Agents & roles (Settings › helpers): long sign-in names in the role sheets the sweep opens.
+  const signin=id=>({id,name:long,paid:false,current:true,status:'ready',hint:null,account:{plan:long},used_up_until:null,loading:false,default_model:null,models:[]})
+  fixture['agent-catalog']={at:1797000000,agents:[{id:'claude',name:'Claude Code',installed:true,signins:[signin('plan')]},{id:'codex',name:'Codex',installed:true,signins:[signin('plan')]}]}
+  const autoRole={agent:'auto',signin:'auto',model:'auto',effort:'auto',paid:false}
+  fixture.roles={roles:{'new-tabs':{...autoRole,agent:'last'},lane:{agent:'codex',signin:'plan',model:'auto',effort:'auto',paid:false,fast:false,level:0},test:{...autoRole,agent:'same'},background:autoRole,
+    advisor:{agent:'claude',signin:'plan',model:'latest',effort:'high',paid:false},second:{agent:'codex',signin:'plan',model:'latest',effort:'high',paid:false},critical:autoRole,normal:autoRole,light:autoRole},
+    routes:{},paid_signins:[],limit_enforced:true,carried_over:[],spend:{}}
   fixture.backgrounds={items:[]}
   try {
     await fs.mkdir(SHOTS,{recursive:true})
@@ -132,24 +139,27 @@ async function main() {
       await page.getByRole('button',{name:'Settings',exact:true}).first().click()
       await page.locator('dialog.preferences[open]').waitFor()
       await audit(`${width}-index`)
-      for(const category of ['appearance','workspace','voice','notifications','agents','helpers','gates','upkeep','browser','usage','shortcuts','system']){
-        const nav=page.locator(`nav.preferences-nav:visible button[data-group="${category}"]`)
-        if(await nav.count()===0)await page.getByRole('button',{name:'All settings',exact:true}).click()
-        await nav.click()
+      const nav = page.locator('nav.preferences-nav:visible')
+      // Follow the pages that now contain the original sweep's controls, using stable Settings group IDs.
+      const groups = ['general', 'appearance', 'workspace', 'voice', 'notifications', 'agents', 'helpers',
+        'gates', 'upkeep', 'browser', 'usage', 'shortcuts', 'system']
+      for (const group of groups) {
+        if (!await nav.isVisible()) await page.getByRole('button', { name: 'All settings', exact: true }).click()
+        await nav.locator(`button[data-group="${group}"]`).click()
         await page.waitForTimeout(200)
-        await audit(`${width}-${category}`)
-        if(category==='agents'){
+        await audit(`${width}-${group}`)
+        if (group === 'agents') {
           await page.getByRole('button',{name:'Review change'}).click()
           await page.locator('.setup-review').scrollIntoViewIfNeeded();await audit(`${width}-setup-review`)
         }
-        if(category==='helpers'){
+        if (group === 'helpers') {
           for(const role of ['advisor','critical']){
-            await page.locator(`#helper-row-${role}`).click();const sheet=page.locator('dialog.helper-sheet[open]');await sheet.waitFor();
+            await page.locator(`#role-row-${role}`).click();const sheet=page.locator('dialog.helper-sheet[open]');await sheet.waitFor();
             const b=await sheet.boundingBox();if(b.x<0||b.y<0||b.x+b.width>width+1||b.y+b.height>height+1)failures.push(`${width}-${role} dialog outside viewport`);
             await audit(`${width}-helper-${role}`);await page.keyboard.press('Escape');await sheet.waitFor({state:'detached'})
           }
         }
-        if(category==='appearance'){
+        if (group === 'appearance') {
           await page.locator('input[name="look-surface"][value="glass"]').check({force:true})
           await page.locator('input[name="look-backdrop"][value="photo"]').check({force:true})
           await page.locator('.look-photos').scrollIntoViewIfNeeded();await audit(`${width}-photo`)

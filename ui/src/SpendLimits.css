@@ -1,0 +1,29 @@
+/* Settings › Spend limits (SpendLimits.tsx): one block per paid sign-in. */
+.spend-limits { display: grid; gap: 0; }
+.spend-limits > .setting-note:first-child { margin: 0 0 4px; }
+.spend-route { display: grid; gap: 8px; padding-block: 16px; border-top: 1px solid var(--line); }
+.spend-limits > .setting-note:first-child + .spend-route { border-top: 0; }
+.spend-route-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.preferences .spend-route-head h3 { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.4; }
+.spend-route-spent { margin: 0; color: var(--text); font-size: 13.5px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.spend-route-spent > span { color: var(--muted); }
+.spend-route .meter-bar { height: 6px; }
+.preferences .spend-route .provider-warning { margin: 0; overflow-wrap: anywhere; }
+.spend-route-today { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.preferences .spend-route-today .setting-note { margin: 0; flex: 1 1 220px; }
+.spend-route form { display: grid; gap: 12px; margin-top: 4px; }
+.preferences .spend-route .switch-row { min-height: 44px; padding: 0; border: 0; }
+.spend-route-amount { display: grid; gap: 6px; }
+.spend-route-amount > label { font-size: 13px; font-weight: 550; }
+.spend-route-usd { width: 100%; max-width: 180px; }
+.spend-route-usd > span { color: var(--muted); font-size: var(--field-text); }
+.spend-route-usd input { font-variant-numeric: tabular-nums; }
+.preferences .spend-route-amount .error { margin: 0; font-size: 12.5px; }
+.preferences .spend-route-scope { margin: 0; padding: 0; border: 0; min-width: 0; }
+.preferences .spend-route-scope legend { margin: 0 0 6px; padding: 0; font-size: 13px; font-weight: 550; }
+.spend-route-scope .segmented { max-width: 320px; }
+.preferences .spend-route-scope .setting-note { margin: 6px 0 0; }
+.spend-route-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.preferences .spend-route-actions .setting-note { margin: 0; }
+.preferences .spend-route > .error, .preferences .spend-route > [role="status"] { margin: 0; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
+.spend-limits .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

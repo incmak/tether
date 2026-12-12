@@ -148,7 +148,7 @@ class Ping(Base):
             'command': [sys.executable, str(self.script), '{title}', 'Needs you', '--space', 'team',
                         '--mention', 'user@example.test', '--urgent', '--tone', 'attention', '--topic',
                         'tether-urgent:{pane}', '--force', '--line', 'Question|{question}', '--button',
-                        'Open the tab|{url}']})
+                        '{label}|{url}']})
         self.assertEqual(stat.S_IMODE((paths.CONFIG / 'urgent-ping.json').stat().st_mode), 0o600)
         self.assertEqual(setup.ping_status()['state'], 'on')
         self.assertEqual(setup.ping_status()['fields'], config['fields'])
@@ -159,6 +159,27 @@ class Ping(Base):
         self.assertIn('Question|Choose?', argv)
         self.assertIn('Open the tab|https://tether.test/chat/open/12', argv)
 
+    def test_button_names_what_it_opens_also_for_configs_saved_before_b1240(self):
+        self.save()
+        saved = self.config()
+        legacy = dict(saved, command=[arg.replace('{label}', 'Open the tab') for arg in saved['command']])
+        self.assertIn('Open the tab|{url}', legacy['command'])
+        runner = mock.Mock(return_value=mock.Mock(returncode=0))
+        for config in (saved, legacy):
+            (paths.CONFIG / 'urgent-ping.json').write_text(json.dumps(config))
+            with self.subTest(legacy=config is legacy):
+                buttons = lambda argv: argv[argv.index('--button') + 1]
+                self.assertEqual(buttons(urgent_ping._argv({'pane': '%12', 'name': 'Tab', 'next': 'Go?'})),
+                                 'Open the tab|https://tether.test/chat/open/12')
+                urgent_ping._REMINDERS.clear()
+                urgent_ping.remind({'id': 'R1', 'occ': 1, 'text': 'QA bug job failed'}, runner=runner)
+                self.assertEqual(buttons(runner.call_args.args[0]), 'Open reminder|https://tether.test/chat/?go=reminders&reminder=R1')
+                self.assertEqual(buttons(urgent_ping._argv({'pane': '', 'name': 'Test', 'next': 'Test ping'})),
+                                 'Open Tether|https://tether.test/chat/')
+        # Only the exact old default is rewritten: a hand-made label stays as written.
+        (paths.CONFIG / 'urgent-ping.json').write_text(json.dumps(dict(saved, command=['ping', 'Look|{url}'])))
+        self.assertEqual(urgent_ping._argv({'pane': '', 'name': 'Test'}), ['ping', 'Look|https://tether.test/chat/'])
+
     def test_dm_needs_no_mention_and_is_the_default(self):
         # The 1:1 chat always reaches the BriskBot approver, so a mention is dropped, even a bad one.
         for fields in ({}, {'space': 'dm'}, {'space': 'dm', 'mention': 'a;sh'}, {'mention': 'user'}):
@@ -168,7 +189,7 @@ class Ping(Base):
                 self.assertEqual(config['fields'], {'space': 'dm'})
                 self.assertEqual(config['command'], [sys.executable, str(self.script), '{title}', 'Needs you',
                     '--space', 'dm', '--urgent', '--tone', 'attention', '--topic', 'tether-urgent:{pane}',
-                    '--force', '--line', 'Question|{question}', '--button', 'Open the tab|{url}'])
+                    '--force', '--line', 'Question|{question}', '--button', '{label}|{url}'])
                 self.assertNotIn('--mention', config['command'])
         self.assertEqual(setup.ping_status()['fields'], {'space': 'dm'})
         argv = urgent_ping._argv({'pane': '%3', 'name': 'Tab', 'next': 'Go?'})

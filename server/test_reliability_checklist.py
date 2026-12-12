@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -268,6 +269,9 @@ class RepositoryTests(unittest.TestCase):
                     self.assertIsNone(result['ui'])
                 finally:
                     folder.chmod(0o700)
+                    # Remove the previous subtest's untracked tree so git status --untracked-files=normal cannot stop
+                    # early at a readable sibling under ui/ before descending into the next unreadable directory.
+                    shutil.rmtree(self.repo / 'ui')
 
     def test_total_untracked_limit_is_shared_and_allows_an_exact_fit(self):
         with patch.object(checklist, 'MAX_UNTRACKED_BYTES', 10, create=True):

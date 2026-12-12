@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import agents
 import history
@@ -66,7 +66,7 @@ class PlanReviewTests(unittest.TestCase):
     def test_feedback_checks_choice_and_waits_for_empty_prompt(self):
         cursor = [1]
         done, keys = [], []
-        entry = {'id': 'fake', 'agent': 'claude'}
+        entry = {'id': 'fake', 'agent': 'claude', 'owner_pid': 1, 'writable': True}
         def screen():
             if done:
                 return '❯ \n────────────────'
@@ -81,7 +81,7 @@ class PlanReviewTests(unittest.TestCase):
                 if argv[-1] == 'Enter':
                     done.append(True)
             return subprocess.CompletedProcess(argv, 0, stdout='')
-        identifier = terminal.approval(screen())['id']
+        identifier = terminal.live_status(entry, run)['approval']['id']
         with patch.object(terminal, 'verify'), patch.object(terminal, 'submit') as submit:
             for choice, feedback, error in ((1, 'Change it', ValueError), (3, '\x1b', ValueError), (3, 42, ValueError)):
                 with self.assertRaises(error):
@@ -94,13 +94,18 @@ class PlanReviewTests(unittest.TestCase):
             submit.assert_called_once_with(entry, 'Change it', run=run)
 
     def test_feedback_does_not_overwrite_a_draft(self):
-        identifier = terminal.approval(SCREEN)['id']
-        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', return_value=SCREEN), patch.object(terminal, 'empty_prompt', side_effect=terminal.DraftError('draft')), patch.object(terminal, 'submit') as submit:
+        entry = {'id': 'fake', 'agent': 'claude', 'owner_pid': 1, 'writable': True}
+        selected = SCREEN.replace('❯ 1.', '  1.').replace('  3.', '❯ 3.')
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', return_value=selected) as capture, \
+                patch.object(terminal, 'empty_prompt', side_effect=terminal.DraftError('draft')), \
+                patch.object(terminal, 'submit') as submit:
+            identifier = terminal.live_status(entry)['approval']['id']
             # A draft after rejection blocks feedback; the rejection itself is explicit.
-            selected = terminal.approval(SCREEN.replace('❯ 1.', '  1.').replace('  3.', '❯ 3.'))
-            with patch.object(terminal, 'approval', side_effect=[selected, selected, None]), patch.object(terminal, 'menu_question', return_value=None):
-                with self.assertRaises(terminal.DraftError):
-                    terminal.respond_approval({'id': 'fake', 'agent': 'claude'}, identifier, choice=3, feedback='Change', run=lambda *args, **kwargs: None)
+            capture.side_effect = [selected, selected, '❯ existing draft']
+            run = Mock()
+            with self.assertRaises(terminal.DraftError):
+                terminal.respond_approval(entry, identifier, choice=3, feedback='Change', run=run)
+            self.assertEqual(run.call_args.args[0][-1], 'Enter')
             submit.assert_not_called()
 
 

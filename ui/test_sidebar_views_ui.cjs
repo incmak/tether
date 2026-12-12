@@ -3,7 +3,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('sidebar-catchup')
@@ -33,7 +33,7 @@ const fixture = {
   chat: { messages: [], busy: false, thread: 't3', agent: 'claude', writable: true, session: '%3', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, stream: {}, 'codex-runs': { pane: '%3', running: 0, runs: [] },
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
@@ -66,11 +66,13 @@ async function main() {
     page.on('pageerror', error => pageErrors.push(error.stack))
     if (process.env.DEBUG) page.on('console', message => { if (message.type() === 'error') console.log('console:', message.text().slice(0, 600)) })
     await page.routeWebSocket('**/*', socket => socket.close())
+    let storedPrefs
     await page.route('**/*', async route => {
       const url = new URL(route.request().url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
+        if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? storedPrefs.get() : storedPrefs.post(route.request().postDataJSON()) })
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
         if (endpoint.startsWith('chat')) return route.fulfill({ json: fixture.chat })
         if (endpoint === 'sessions') return route.fulfill({ json: sessions })
@@ -92,6 +94,7 @@ async function main() {
       if (asked === null || sessionStorage.getItem('kept') === asked) return
       sessionStorage.setItem('kept', asked)
       localStorage.clear()
+      indexedDB.deleteDatabase('tether-prefs')
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'system', voiceOff: true, voiceSound: false, ...JSON.parse(asked) }))
     })
@@ -99,9 +102,16 @@ async function main() {
     // The urgent ask opens the answer deck by itself; close it to reach the sidebar.
     const closeDeck = async () => { if (await page.locator('dialog.action-deck[open]').count()) { await page.keyboard.press('Escape'); await page.locator('dialog.action-deck[open]').waitFor({ state: 'detached' }).catch(() => {}) } }
     // keepDeck: leave a deck that opened by itself, so a test can see it.
-    const open = async (id, width = 1280, height = 800, prefs = {}, { keepDeck = false } = {}) => {
+    let prefsSeed
+    // synced: prefs the server holds at the start (custom groups and other synced keys).
+    const open = async (id, width = 1280, height = 800, prefs = {}, { keepDeck = false, synced } = {}) => {
+      const seed = JSON.stringify(prefs)
+      if (seed + JSON.stringify(synced) !== prefsSeed) {
+        prefsSeed = seed + JSON.stringify(synced)
+        storedPrefs = prefsStore({ prefs: synced })
+      }
       await page.setViewportSize({ width, height })
-      await page.goto(`${origin}/chat/?session=${encodeURIComponent(id)}&prefs=${encodeURIComponent(JSON.stringify(prefs))}`, { waitUntil: 'load' })
+      await page.goto(`${origin}/chat/?session=${encodeURIComponent(id)}&prefs=${encodeURIComponent(seed)}`, { waitUntil: 'load' })
       await page.locator('.chat-panel').first().waitFor()
       await page.waitForTimeout(300)
       if (!keepDeck) await closeDeck()
@@ -351,6 +361,63 @@ async function main() {
       await page.screenshot({ path: path.join(SHOTS, `side-modes-${width}.png`), clip: { x: 0, y: 0, width: Math.min(width + 80, 1280), height: 260 } })
     }
     sessions = busy
+
+    // 9. Collapse all folds every group as well as every session; Expand all opens them again (B1101).
+    // Past chats stays closed both ways; a folded group keeps its need-you count.
+    const customGroups = { groupBy: 'custom', groups: [{ id: 'rel', name: 'Release work' }, { id: 'bot', name: 'Bot' }, { id: 'notes', name: 'Notes' }], groupOf: { $1: 'rel', $2: 'bot', $3: 'notes' } }
+    const fold = (scope = SIDE) => page.locator(`${scope} .side-fold`)
+    const heads = async (scope = SIDE) => Object.fromEntries(await page.locator(`${scope} .session-groups .group-toggle`).evaluateAll(list => list.map(el => [el.querySelector('.side-group-name')?.textContent ?? el.firstChild.textContent, el.getAttribute('aria-expanded')])))
+    const allFolded = state => Object.values(state).every(value => value === 'false')
+    const allOpenButPast = state => Object.entries(state).every(([name, value]) => value === (name === 'Past chats' ? 'false' : 'true'))
+    await open('%3', 1280, 800, { sideMode: 'sessions' }, { synced: customGroups })
+    await page.locator(`${SIDE} .group-toggle`, { hasText: 'Release work' }).waitFor()
+    let state = await heads()
+    check('B1101: the groups start open and the button offers Collapse all', JSON.stringify(Object.keys(state)) === '["Release work","Bot","Notes","Ungrouped","Past chats"]' && allOpenButPast(state) && await fold().getAttribute('aria-label') === 'Collapse all sessions', JSON.stringify(state))
+    await page.screenshot({ path: path.join(SHOTS, '1280-fold-open.png') })
+    await fold().focus(); await page.keyboard.press('Enter')
+    state = await heads()
+    check('B1101: Collapse all folds every group header', allFolded(state), JSON.stringify(state))
+    check('B1101: no session row shows after Collapse all', await page.locator(`${SIDE} .session-groups .session-main`).count() === 0)
+    check('B1101: the button flips to Expand all and keeps focus', await fold().getAttribute('aria-label') === 'Expand all sessions' && await fold().getAttribute('title') === 'Expand all' && await fold().evaluate(el => el === document.activeElement))
+    const botHead = page.locator(`${SIDE} .group-head`, { hasText: 'Bot' })
+    check('B1101: a folded group keeps its need-you count', await botHead.locator('.rollup').isVisible() && (await botHead.locator('.rollup').textContent()).startsWith('1'), await botHead.innerText())
+    await page.screenshot({ path: path.join(SHOTS, '1280-fold-collapsed.png') })
+    await page.reload({ waitUntil: 'load' }); await page.locator(`${SIDE} .group-toggle`, { hasText: 'Release work' }).waitFor(); await closeDeck()
+    state = await heads()
+    check('B1101: the folded groups stay folded after a reload', allFolded(state) && await fold().getAttribute('aria-label') === 'Expand all sessions', JSON.stringify(state))
+    await page.locator(`${SIDE} .group-toggle`, { hasText: 'Notes' }).click()
+    check('B1101: one group opened by hand turns the button back to Collapse all', await fold().getAttribute('aria-label') === 'Collapse all sessions')
+    await fold().click()
+    check('B1101: Collapse all folds that group again', allFolded(await heads()) && await fold().getAttribute('aria-label') === 'Expand all sessions')
+    await fold().click()
+    state = await heads()
+    check('B1101: Expand all opens every group but Past chats', allOpenButPast(state) && await fold().getAttribute('aria-label') === 'Collapse all sessions', JSON.stringify(state))
+    check('B1101: Expand all opens the sessions with several tabs', await page.locator(`${SIDE} [data-select-pane="%4"]`).isVisible() && await page.locator(`${SIDE} [data-select-pane="%21"]`).isVisible())
+    // A second input: only one-tab sessions (no session chevron at all) and one shell.
+    sessions = calm
+    fixture['side-shells'] = { shells: [{ pane: '%90', folder: 'project', command: '', idle: true, monitor: false }] }
+    await open('%3', 1280, 800, { sideMode: 'sessions', groupBy: 'agent' })
+    const shellsHead = page.locator(`${SIDE} .shell-group .group-toggle`)
+    await shellsHead.waitFor()
+    check('B1101: with only one-tab sessions the button still shows', await fold().getAttribute('aria-label') === 'Collapse all sessions')
+    await fold().click()
+    state = await heads()
+    check('B1101: one-tab sessions: Collapse all folds the groups and Shells', allFolded(state) && await shellsHead.getAttribute('aria-expanded') === 'false' && await shellsHead.isVisible(), JSON.stringify(state))
+    await fold().click()
+    check('B1101: Expand all opens the groups and Shells', allOpenButPast(await heads()) && await shellsHead.getAttribute('aria-expanded') === 'true')
+    fixture['side-shells'] = { shells: [] }
+    sessions = busy
+    // Phone, 320 px: the drawer's button folds and opens every group too.
+    await open('%3', 320, 700, { sideMode: 'sessions' }, { synced: customGroups })
+    await page.locator('.mobile-menu').locator('visible=true').first().click()
+    await page.locator('.drawer .group-toggle', { hasText: 'Release work' }).waitFor()
+    await fold('.drawer').click()
+    state = await heads('.drawer')
+    check('320 px: Collapse all folds every group', allFolded(state) && await fold('.drawer').getAttribute('aria-label') === 'Expand all sessions', JSON.stringify(state))
+    check('320 px: the folded list fits', await fits())
+    await page.screenshot({ path: path.join(SHOTS, '320-fold-collapsed.png') })
+    await fold('.drawer').click()
+    check('320 px: Expand all opens them again', allOpenButPast(await heads('.drawer')))
 
     // A snooze that ends: Catch up and the deck read one clock, so both show the tab after the same tick (320 px).
     // It runs last: the fake clock stays on this page.

@@ -55,23 +55,58 @@ ALLOWED = {
         # Settings and local capability summaries. Update checks are seeded off; the browser never starts.
         'update', 'prefs', 'layouts', 'app-identity', 'push/config', 'shortcuts',
         'browser/agents', 'browser/signed/access', 'ui-usage',
+        # Settings › Command history reads the fixture's own command store (CONFIG is inside the fixture root).
+        'command-history',
+        # Saved layouts (B1211) live in the fixture cache.
+        'saved-layouts',
     },
-    # Edits to the fixture's preferences, backlog, Factory history and UI usage log.
-    'POST': {'prefs', 'projects/backlog', 'factory/history', 'ui-usage'},
+    # Edits to the fixture's preferences, backlog, Factory history, UI usage log, command history and saved layouts.
+    'POST': {'prefs', 'projects/backlog', 'factory/history', 'ui-usage', 'command-history/count', 'command-history/delete',
+             'saved-layouts/save', 'saved-layouts/rename', 'saved-layouts/update', 'saved-layouts/delete',
+             'saved-layouts/restore', 'saved-layouts/opened'},
 }
 def factory_fixture(_pane):
     import factory_history
     return {'now': int(time.time()), 'tools': {}, 'deployed': [], 'commits': [], 'history': factory_history.history()}
 
 
+def thinking_fixture(pane):
+    now = int(time.time())
+
+    def turn(n, at, said, reply, short):
+        return dict(n=n, said=said, skill=None, at=at, reply=reply, short=short,
+                    short_cut=False, replied_at=at + 1)
+
+    def chat(n, title, turns, closed_at=None):
+        ident = f'T{n}'
+        return dict(id=ident, title=title, state='ready' if closed_at is None else 'closed', error=None,
+                    folder=f'/srv/user/.tether/projects/friday-think/{ident}', context=None,
+                    started=turns[0]['at'], updated=closed_at or turns[-1]['replied_at'], closed_at=closed_at,
+                    chat=dict(pane=pane if closed_at is None else '%99', thread=SESSION, name=f'Think {title}'),
+                    asked_close=closed_at is not None, turns=turns)
+
+    return {'open': 'T2', 'chats': [
+        chat(2, 'Weekly review', [
+            turn(1, now - 120, 'I want a shorter weekly review.', 'Start with the work that needs a decision.', 'Start with decisions.'),
+            turn(2, now - 60, 'What do I keep for later?', 'Keep a list of work you can defer.', 'List the work you can defer.'),
+        ]),
+        chat(1, 'Home office', [turn(1, now - 86500, 'Where should the desk go?', 'Put it near daylight.', 'Use daylight.')],
+             now - 86400),
+    ]}
+
+
 FIXTURES = {
     'browser/bookmarks': lambda _pane: {'bookmarks': []},
     'codex-runs': lambda pane: {'pane': pane, 'running': 0, 'runs': []},
     'host': lambda _pane: {'name': 'Fixture', 'resources': False, 'terminal': False, 'office': False},
+    'optimizations': lambda _pane: json.loads((SERVER / 'fixtures' / 'optimizations_state.json').read_text()),
     'reminders': lambda _pane: {'reminders': [], 'deleted': [], 'now': time.time()},
     # No task app is connected in the fixture. A recipe stubs the listing to show tasks.
     'tasks': lambda _pane: {'sources': [], 'tasks': []},
+    # No watch runs in the fixture. A recipe stubs the listing to show watches.
+    'watches': lambda _pane: {'watches': []},
     'factory': factory_fixture,
+    'friday-think': thinking_fixture,
 }
 # The UI calls these routes, but the fixture server leaves them off. This list
 # documents the decision for the source scan. The request gate stays default-deny.
@@ -81,8 +116,10 @@ REFUSED = {
         # These inspect host services, credentials, processes, or live account data.
         'accounts', 'antigravity-provider', 'browser/extension/devices', 'browser/extension/download',
         'browser/live', 'browser/snapshot', 'browser/stream', 'browser/tabs',
-        'dev-preview', 'foundry-spend', 'friday-notes', 'host-stats', 'live/agent', 'live/brief',
+        'dev-preview', 'foundry-spend', 'friday-notes', 'friday-think/friday-grant', 'host-stats', 'host-stats/group', 'live/agent', 'live/brief',
         'login/state', 'passkeys', 'upkeep/ops', 'upkeep/ops/note', 'upkeep/prune', 'usage?live=1',
+        # Agent catalog and paid-route spend and limits (Settings › Agents & roles / Spend limits). A recipe stubs them.
+        'agent-catalog', 'roles',
         # These browse or expose files outside the fixture chat transcript.
         'file', 'files', 'files/list', 'files/places', 'files/preview', 'files/raw',
         'files/search', 'files/size', 'files/stat', 'files/zip', 'office/copy',
@@ -97,34 +134,41 @@ REFUSED = {
         'claude-advisor', 'codex-level', 'codex-provider', 'commit-gate', 'groups/context',
         'history', 'history/hidden', 'live', 'projects/advisor-entry', 'projects/advisor-log',
         'projects/note', 'search', 'side-shells', 'stream', 'subagent', 'subagent-task', 'subagent-tool', 'tool',
-        'task-tree/close-plan',
+        'task-tree/close-plan', 'urgent-calls',
     },
     # These can close a pane or session.
     'DELETE': {'session', 'tmux-sessions'},
     # WebRTC signaling connects to the live voice worker.
     'PATCH': {'live/offer'},
     'POST': {
+        # Raising a spend limit needs the passkey; agent-catalog recheck probes live agent CLIs.
+        'agent-catalog', 'roles',
         # These can type into, start, stop, or reconfigure a terminal or agent.
-        'approval', 'ask-answer', 'ask-engage', 'attention/back', 'attention/digest', 'attention/handled',
-        'attention/later', 'attention/opened', 'attention/rules', 'attention/snooze', 'auto-resume', 'broadcast', 'clear-draft',
+        'approval', 'ask-answer', 'attention/back', 'attention/digest', 'attention/handled',
+        'attention/later', 'attention/opened', 'attention/rules', 'attention/snooze', 'auto-resume', 'broadcast', 'clear-draft', 'input-draft',
         'continue', 'continue-preview', 'coordinator-role', 'delegate', 'dialog', 'fork', 'groups/close', 'key',
         'live/summary',
         'menu', 'merge', 'message', 'mode', 'model', 'model-options', 'pane-icon', 'pane-icon/draw',
         'pane-name', 'pick', 'projects/backlog-start', 'prompt-action', 'quick-tab/move',
         'quick-tab/route', 'quick-tab/start', 'rename', 'restart-tab', 'resume', 'review-grant', 'review-link',
-        'review-stop',
-        'side-shell', 'side-shell/end', 'split', 'start', 'stop-task', 'subagent-stop',
+        'review-stalled', 'review-stop',
+        'side-shell', 'side-shell/end', 'sleep', 'split', 'start', 'stop-task', 'subagent-stop',
         'suggest-groups', 'suggest-name', 'tab-brief', 'task-models', 'tmux-sessions', 'type', 'unqueue',
         'task-tree/answer', 'task-tree/close', 'task-tree/done', 'task-tree/move',
         # These access live browsers, host services, login flows, or external workers.
-        'accounts/refresh', 'accounts/switch', 'antigravity-provider', 'browser/ack', 'browser/agents', 'browser/agents/setup',
+        'accounts/add-token', 'accounts/refresh', 'accounts/switch', 'antigravity-provider', 'browser/ack', 'browser/agents',
+        'browser/agents/setup',
         'browser/ask/dismiss', 'browser/close', 'browser/device', 'browser/extension/pair',
         'browser/extension/revoke', 'browser/history', 'browser/input', 'browser/navigate',
         'browser/new', 'browser/show', 'browser/signed/allow', 'browser/signed/deny',
         'browser/signed/dismiss', 'browser/signed/end', 'browser/signed/policy', 'browser/window-view',
-        'dev-preview', 'dev-preview/release', 'dev-preview/stop', 'live/offer', 'login/cancel',
+        'dev-preview', 'dev-preview/release', 'dev-preview/stop', 'host-stats/action', 'live/offer', 'login/cancel',
         'login/code', 'login/start', 'preview', 'push/level', 'push/settings', 'push/subscribe',
         'push/test', 'push/unsubscribe', 'transcribe', 'tts', 'update', 'upkeep/ops', 'upkeep/prune',
+        # Urgent calls can place a phone call and set the call PIN.
+        'urgent-calls',
+        # Watches start and stop host scripts. A recipe stubs the listing to show watches.
+        'watches',
         # These act on files, uploads, or generated assets with no fixture.
         'app-identity', 'app-identity/generate', 'app-identity/upload', 'backgrounds/delete',
         'backgrounds/generate', 'backgrounds/upload', 'file-check', 'files/copy', 'files/delete',
@@ -135,12 +179,13 @@ REFUSED = {
         # These change state outside the small set of fixture writes in ALLOWED.
         'activity', 'activity/publish', 'auto-merge', 'autonomy', 'autonomy/decisions', 'autonomy/lessons',
         'autonomy/review', 'autonomy/setup', 'browser/bookmarks/add', 'browser/bookmarks/remove',
-        'claude-advisor', 'codex-level', 'codex-provider',
+        'claude-advisor', 'codex-level', 'codex-provider', 'optimizations',
         'codex-trust', 'commit-gate', 'feedback', 'friday-notes/hold', 'friday-notes/drop',
         'friday-notes/draft', 'friday-notes/draft-edit', 'friday-notes/draft-send',
         'friday-notes/draft-close', 'friday-notes/draft-asked',
-        'groups/arrange', 'groups/create', 'groups/move',
-        'groups/remove', 'groups/rename', 'groups/reorder', 'groups/ungroup', 'history/hide', 'passkeys',
+        'friday-think/start', 'friday-think/say', 'friday-think/close', 'friday-think/asked',
+        'groups/arrange', 'groups/color', 'groups/create', 'groups/move',
+        'groups/remove', 'groups/rename', 'groups/reorder', 'groups/ungroup', 'history/hide', 'outbox/discard', 'passkeys',
         'projects/backlog-add', 'projects/budget', 'projects/instructions', 'projects/note',
         'projects/note-delete', 'projects/pin', 'projects/seen', 'projects/unpin',
         'reminders/add', 'reminders/delete', 'reminders/done', 'reminders/edit', 'reminders/reopen',
@@ -162,13 +207,22 @@ def allowed_route(method, target):
     return path != API_PREFIX + 'usage' or '1' not in parse_qs(urlsplit(target).query).get('live', [])
 
 
-def fixture_handler(base, root, pane):
+def fixture_handler(base, root, pane, outbox=False):
+    # These writes use only the fixture home and cache. No production scheduler runs here.
+    import op_log
+    import reminders
+    writes = {f'{reminders.PREFIX}/{action}' for action in (*reminders.ACTIONS, 'resolve')} | {
+        op_log.BACKLOG_ADD, op_log.DISCARD_PATH}
+
     class VerifyHandler(base):
         def parse_request(self):
             # BaseHTTPRequestHandler dispatches every method only after this returns true.
             if not super().parse_request():
                 return False
             path = self.path.partition('?')[0]
+            if outbox and ((self.command == 'GET' and path == reminders.PREFIX)
+                           or (self.command == 'POST' and path in writes)):
+                return True
             if self.command == 'GET' and path.startswith(API_PREFIX):
                 fixture = FIXTURES.get(path[len(API_PREFIX):])
                 if fixture is not None:
@@ -522,6 +576,10 @@ def seed(root, pane, pane_pid, session):
               f"Commit under review: {REVIEW_COMMIT} in /work/tether. "
               "Read the review rules first: `git -C /work/tether show origin/main:REVIEW.md`. "
               f"An approval counts only for this commit: start it with `APPROVED {REVIEW_COMMIT}` (the full hash). "
+              # B542: untracked files of the folder, after the fixed header that the card parses.
+              "Untracked files in the folder are not part of the commit and are not reviewed: notes/, 'shot 320.png'. "
+              "If the commit needs one of them, do not approve. Run the tests and builds that support your approval in "
+              "a clean checkout of the commit, or cite a CI run of this hash. "
               "This diff changes the UI (1 file(s), for example ui/src/Messages.tsx). Do not approve without before and "
               "after screenshots at 320 px and 1280 px for each changed screen: the worker's reply must name the folder "
               "that holds them. Open the screenshots and check them against the claims. "
@@ -539,6 +597,10 @@ def seed(root, pane, pane_pid, session):
                                      'timestamp': f'2026-01-05T09:{index:02d}:00.000Z',
                                      'message': {'role': role, 'content': text if role == 'user' else [{'type': 'text', 'text': text}],
                                                  **({'model': 'claude-fixture', 'stop_reason': 'end_turn'} if role == 'assistant' else {})}}) + '\n')
+            if index == 2:  # B573: the turn's end record; the chat shows "Worked for 15m 24s" on this reply
+                stream.write(json.dumps({'type': 'system', 'subtype': 'turn_duration', 'durationMs': 924000, 'isSidechain': False,
+                                         'isMeta': False, 'uuid': '00000000-0000-4000-8000-0000000000d2', 'sessionId': SESSION,
+                                         'cwd': work, 'timestamp': '2026-01-05T09:02:30.000Z'}) + '\n')
         advisor = SERVER / 'fixtures' / 'claude_2.1.327_advisor'
         for name in ('answered.jsonl', 'error.jsonl'):
             stream.write((advisor / name).read_text().rstrip('\n') + '\n')
@@ -617,7 +679,7 @@ def use_fixture_processes(pane_pid):
     procinfo.pids = lambda proc=None: list(table())
 
 
-def serve(root, dist):
+def serve(root, dist, outbox=False):
     errors = isolation_errors(root)
     if errors:
         raise SystemExit('verify_server: not isolated, so it did not start:\n  ' + '\n  '.join(errors))
@@ -640,7 +702,7 @@ def serve(root, dist):
             TCPServer.server_bind(self)
             self.server_name, self.server_port = self.server_address
 
-    with FixtureHTTPServer(('127.0.0.1', 0), fixture_handler(server.Handler, root, pane)) as http:
+    with FixtureHTTPServer(('127.0.0.1', 0), fixture_handler(server.Handler, root, pane, outbox=outbox)) as http:
         auth.token()
         print(json.dumps({'port': http.server_port, 'url': f'http://127.0.0.1:{http.server_port}/chat/', 'root': str(root),
                           'cookie': {'name': auth.COOKIE, 'value': auth.session_value()}, 'pane': pane, 'session': session,
@@ -707,6 +769,7 @@ def main():
     parser.add_argument('--dist', help='the built UI to serve at /chat/ (pnpm run build --outDir DIR)')
     parser.add_argument('--until-stdin-closes', action='store_true', help='stop when stdin closes')
     parser.add_argument('--root', type=Path, help='use a private fixture root and tmux server owned by the test watcher')
+    parser.add_argument('--outbox', action='store_true', help='serve real reminder and backlog add writes in fixture state')
     parser.add_argument('--serve', metavar='ROOT', help=argparse.SUPPRESS)
     args = parser.parse_args()
     dist = Path(args.dist or SERVER.parent / 'ui/dist')
@@ -717,7 +780,7 @@ def main():
         root = check_root(args.serve, os.environ.pop('TETHER_VERIFY_MARKER', ''))
         if os.environ.get('TMUX_CHAT_DIST') != str(dist):
             raise SystemExit('verify_server: --serve needs the launcher build path.')
-        return serve(root, dist)
+        return serve(root, dist, outbox=args.outbox)
 
     dist = check_dist(dist)
     tmux = shutil.which('tmux')
@@ -764,7 +827,7 @@ def main():
         if cancelled:
             return 0
         child = subprocess.Popen([sys.executable, '-u', str(Path(__file__).resolve()), '--serve', str(root),
-                                  '--dist', str(dist)], env={**env, 'TETHER_VERIFY_MARKER': marker}, cwd=SERVER,
+                                  '--dist', str(dist), *(['--outbox'] if args.outbox else [])], env={**env, 'TETHER_VERIFY_MARKER': marker}, cwd=SERVER,
                                  stdin=subprocess.PIPE, start_new_session=True)
         while child.poll() is None and not cancelled:
             if args.until_stdin_closes:

@@ -1,0 +1,40 @@
+> /credits
+  ⎿  Exited /credits command
+
+> /agents
+  ⎿  Exited /agents command
+
+> /artifact
+  ⎿  Exited /artifact command
+
+> /diff
+  ⎿  Exited /diff command
+
+> /tasks
+  ⎿  Exited /tasks command
+
+> /skills
+  ⎿  Exited /skills command
+
+> /open
+  ⎿  Usage: /open <file_path>
+
+> /hooks
+  ⎿  Exited /hooks command
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Permission Config Editor
+
+Select a config scope to edit:
+
+> Project
+  Shared with Antigravity
+  Global
+
+  Rules that apply only to this project (highest priority)
+
+Keyboard: ↑/↓ Navigate  enter Save  esc Close
+
+                                                                                           auto · Gemini 4 Neon · medium

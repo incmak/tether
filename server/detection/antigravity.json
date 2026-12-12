@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "comment": "Antigravity panels, model picker, and startup banner.",
+  "comment": "Antigravity panels, model picker, startup banner, and composer status.",
   "patterns": {
     "AGY_MODE_HINT": {
       "regex": "\\bmode\\b.*(?:\\(shift\\+tab to cycle\\)|\\.\\.\\.|…)\\s*$",
@@ -16,15 +16,65 @@
       ],
       "comment": "Find Antigravity panel navigation or line counts."
     },
+    "AGY_PANEL_HEADER": {
+      "regex": "(?P<help>Antigravity CLI general commands shortcuts \\(←/→ or tab to cycle\\)|general commands shortcuts)|(?P<usage>└ Models & Quota)",
+      "flags": [],
+      "comment": "Match the normalized help or usage header immediately below the composer."
+    },
+    "AGY_PANEL_FOOTER": {
+      "regex": "(?P<help>Keyboard: ↑/↓ Navigate ←/→ Switch View esc Close)|(?P<usage>↑/↓ Scroll · pgup/pgdown Page · ctrl\\+end Bottom(?: · |\\n)ctrl\\+home Top · esc Close)",
+      "flags": [],
+      "comment": "Match the help or usage key hints. The narrow usage capture drops the separator at its row break."
+    },
+    "AGY_PANEL_MODEL_STATUS": {
+      "regex": " {2,}\\S(?:.*\\S)? · [a-z]+(?: · [1-9]\\d* task\\(s\\) · /tasks)?",
+      "flags": [],
+      "comment": "Match the right-aligned model status row (model, middle dot, one effort word, optional task count) below a panel."
+    },
     "MODEL_CURRENT": {
       "regex": "\\(curr",
       "flags": [],
       "comment": "Find the current model marker even when it is clipped."
     },
+    "BANNER_START": {
+      "regex": "^\\s*(?:[▀▄█▌▐░▒▓]+\\s+)?Antigravity CLI \\d+(?:\\.\\d+)+\\s*$",
+      "flags": [],
+      "comment": "Match the whole Antigravity startup header row, with or without its logo."
+    },
     "BANNER_END": {
       "regex": "^\\s*─{3,}",
       "flags": [],
       "comment": "Find the rule that ends the Antigravity startup banner."
+    },
+    "AGY_STATUS_ROW": {
+      "regex": "^[⠁-⣿] {2}\\S",
+      "flags": [],
+      "comment": "Find the unindented Braille spinner followed by status text."
+    },
+    "AGY_STATUS_TIP": {
+      "regex": "^└ Tip: ",
+      "flags": [],
+      "comment": "Find a tip between the spinner and the composer."
+    },
+    "AGY_QUEUED_LAST": {
+      "regex": "^▸ .*\\(alt\\+m to send immediately\\)$",
+      "flags": [],
+      "comment": "Find the final queued message by its send hint."
+    },
+    "AGY_TASK_ROW": {
+      "regex": "^  ● \\[\\d{2}:\\d{2}:\\d{2}\\] \\S",
+      "flags": [],
+      "comment": "Find a timestamped background task below the composer."
+    },
+    "AGY_TASK_MORE": {
+      "regex": "^  ↓ [1-9]\\d* more$",
+      "flags": [],
+      "comment": "Find the overflow count row at the bottom of a capped background-task list."
+    },
+    "AGY_FOOTER": {
+      "regex": "^(?:\\? for shortcuts|esc to cancel|  Press up to edit queued messages)?(?: {2,}\\S.*)?$",
+      "flags": [],
+      "comment": "Find the composer footer with a hint, right-aligned model text, or both."
     }
   }
 }

@@ -614,6 +614,37 @@ class Cli(Base):
         self.assertEqual(code, 0)
         self.assertEqual(result['advisors'][0]['raw'], self.wait_reply[-4000:])
 
+    def test_antigravity_main_and_second_advisor_resolve_launch_model_without_effort(self):
+        import antigravity_models
+        import roles
+        agy_rows = [{'id': 'gemini-4-neon-high', 'label': 'Gemini 4 Neon (High)'},
+                    {'id': 'gemini-4-neon-low', 'label': 'Gemini 4 Neon (Low)'},
+                    {'id': 'gemini-4-hydrogen-medium', 'label': 'Gemini 4 Hydrogen (Medium)'}]
+        with patch.object(antigravity_models, 'state', return_value=(agy_rows, False)):
+            roles.set_role('advisor', {'agent': 'antigravity', 'signin': 'google', 'model': 'gemini-4-neon',
+                                       'effort': 'high', 'paid': False})
+            roles.set_role('second', {'agent': 'antigravity', 'signin': 'google', 'model': 'gemini-4-hydrogen',
+                                      'effort': 'medium', 'paid': False})
+            self.assertIn('Antigravity, Gemini 4 Neon, high effort',
+                          autonomy.rules({'level': 4, 'source': 'global'}))
+            code, result = self.invoke(['ask', '--critical', '--stack', 'Check Neon', 'Which path?'])
+        self.assertEqual((code, result['status'], len(result['advisors'])), (0, 'decided', 2))
+        starts = [cmd[2:] for cmd, _ in self.tab_calls() if cmd[2] == 'start']
+        self.assertEqual(len(starts), 2)
+        self.assertIn('--agent', starts[0])
+        self.assertEqual(starts[0][starts[0].index('--agent') + 1], 'antigravity')
+        self.assertEqual(starts[0][starts[0].index('--model') + 1], 'gemini-4-neon-high')
+        self.assertNotIn('--effort', starts[0])
+        self.assertEqual(starts[1][starts[1].index('--agent') + 1], 'antigravity')
+        self.assertEqual(starts[1][starts[1].index('--model') + 1], 'gemini-4-hydrogen-medium')
+        self.assertNotIn('--effort', starts[1])
+        # Second ask reuses the same advisor tabs without starting new ones.
+        self.calls.clear()
+        with patch.object(antigravity_models, 'state', return_value=(agy_rows, False)):
+            code2, _ = self.invoke(['ask', '--critical', 'Follow up?'])
+        self.assertEqual(code2, 0)
+        self.assertEqual([cmd[2] for cmd, _ in self.tab_calls()], ['send', 'send', 'wait', 'wait'])
+
 
 class Parse(unittest.TestCase):
     def test_last_label_wins_case_insensitive_and_evidence_spans_lines(self):

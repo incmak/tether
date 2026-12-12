@@ -6,11 +6,15 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
+import backlog
+import backlog_release
 import server
+import terminal_input
 import undo_store
 
 from test_helper_tabs import HELPER, OTHER, OWNER, UNCONFIRMED_HELPER, Tmux
@@ -24,6 +28,7 @@ class CloseTabTest(unittest.TestCase):
         self.on_kill = lambda _: None
         self.snapshot = self.session_snapshot = None
         directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(server.paths, 'TETHER', Path(directory) / 'tether'))
         self.review_file = Path(directory) / 'review-links.json'
         self.enterContext(patch.object(server.review_links, 'FILE', self.review_file))
 
@@ -55,7 +60,7 @@ class CloseTabTest(unittest.TestCase):
         handler.deny = Mock(return_value=False)
         handler.respond = Mock()
         with patch.object(server.subprocess, 'run', self.run_tmux), \
-                patch.object(server, 'sessions', lambda: self.listed), \
+                patch.object(server, 'current_sessions', lambda: self.listed), \
                 patch.object(server, 'forget_sessions') as forget, \
                 patch.object(server.undo, 'capture_safe', return_value=self.snapshot), \
                 patch.object(server.undo, 'capture_session_safe', return_value=self.session_snapshot), \
@@ -89,6 +94,40 @@ class CloseTabTest(unittest.TestCase):
                 self.assertEqual(reply['undo'], step['id'])
                 self.assertEqual(step['actions'][0]['kind'], kind)
                 self.assertNotIn('pending', step['actions'][0])
+
+    def test_single_tab_close_preserves_claim_until_kill_is_confirmed(self):
+        who = 'codex · tmux $1 · pane %1 · chat chat-a'
+        backlog.save(f'- [ ] Close test #B1\n  - Doing: {who}\n', backlog.read()['version'])
+        self.snapshot = {'pane': '%1', 'name': 'Audit Log', 'server': '10:20', 'options': {}, 'session_options': {},
+                         'claims': backlog_release.capture('%1', 'chat-a')}
+
+        def timeout(_):
+            raise subprocess.TimeoutExpired('kill', 5)
+
+        self.on_kill = timeout
+        with patch.object(undo_store, '_ENABLED', True), patch.object(server.undo, 'kill_outcome', return_value=None):
+            (status, reply), _ = self.close({'pane': '%1', 'thread': 'chat-a'})
+            self.assertEqual((status, reply['closed'], reply['unknown']), (503, [], ['Audit Log']))
+        self.assertIn(who, backlog.read()['text'])
+
+        self.killed.clear()
+        self.on_kill = lambda _: self.assertIn(who, backlog.read()['text'])
+        (status, _), _ = self.close({'pane': '%1', 'thread': 'chat-a'})
+        self.assertEqual(status, 200)
+        self.assertNotIn('- Doing:', backlog.read()['text'])
+
+    def test_session_close_releases_only_the_claims_of_panes_that_end(self):
+        backlog.save(''.join(f'- [ ] Tab {n} #B{n}\n  - Doing: codex · tmux $1 · pane %{n} · chat tab-{n}\n'
+                             for n in (1, 2, 3)), backlog.read()['version'])
+        tabs = [dict(pane=f'%{n}', server='10:20', claims=backlog_release.capture(f'%{n}', f'tab-{n}'))
+                for n in (1, 2, 3)]
+        self.session_snapshot = {'session_id': '$1', 'name': 'Fixture', 'tabs': tabs}
+        (status, _), _ = self.close({'session': '$1'}, '/mobile/api/tmux-sessions')
+        self.assertEqual(status, 200)
+        text = backlog.read()['text']
+        self.assertNotIn('chat tab-1', text)
+        self.assertNotIn('chat tab-2', text)
+        self.assertIn('chat tab-3', text)
 
     def test_audit_records_one_close_with_device_and_skips_failed_kill(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(server.paths, 'CONFIG', Path(folder)):
@@ -131,6 +170,60 @@ class CloseTabTest(unittest.TestCase):
         forget.assert_not_called()
         self.assertEqual(self.killed, ['%1'])
 
+    def close_if_idle(self, status, *, ask=None, browser_asks=(), body=None, escalated=()):
+        proxy = Mock()
+        proxy.state.return_value = {'asks': list(browser_asks)}
+        with patch.object(server, 'fresh_status', return_value=status) as fresh, \
+                patch.object(server.attention.STORE, 'ask', return_value=ask), \
+                patch.object(server.review_links, 'escalated', return_value=set(escalated)), \
+                patch.object(server.browser_cdp, 'PROXY', proxy):
+            result = self.close(body or {'pane': '%1', 'thread': 'chat-a', 'if_idle': True})[0]
+        return result, fresh
+
+    def test_friday_close_closes_an_idle_chat_that_needs_nothing(self):
+        (status, body), fresh = self.close_if_idle({'state': 'Idle'})
+        self.assertEqual((status, body), (200, {'closed': '%1'}))
+        self.assertEqual(self.killed, ['%1'])
+        fresh.assert_called_once()
+
+    def test_friday_close_keeps_a_chat_that_works_or_needs_the_user(self):
+        for status, ask, browser, reason in (
+                ({'state': 'Working'}, None, (), 'Audit Log is working, so it stays open.'),
+                ({'state': 'Approval'}, None, (), 'Audit Log needs you, so it stays open.'),
+                ({'state': 'Input needed'}, None, (), 'Audit Log needs you, so it stays open.'),
+                ({'state': 'Idle'}, {'id': 'a1', 'snoozed_until': 99}, (), 'Audit Log needs you, so it stays open.'),
+                ({'state': 'Idle'}, None, ({'pane': '%1', 'text': 'Sign in'},), 'Audit Log needs you, so it stays open.'),
+                ({'state': 'Stopped'}, None, (), 'Audit Log is not idle, so it stays open.'),
+                ({}, None, (), 'Audit Log is not idle, so it stays open.')):
+            with self.subTest(status=status, ask=ask, browser=browser):
+                self.killed.clear()
+                (code, body), _ = self.close_if_idle(status, ask=ask, browser_asks=browser)
+                self.assertEqual((code, body), (409, {'error': reason}))
+                self.assertEqual(self.killed, [])
+        # A review escalated to Mak waits on him, as in a group close.
+        (code, body), _ = self.close_if_idle({'state': 'Idle'}, escalated={'%1'})
+        self.assertEqual((code, body), (409, {'error': 'Audit Log needs you, so it stays open.'}))
+        self.assertEqual(self.killed, [])
+        # Another pane's browser ask or escalated review does not hold this one.
+        (code, _), _ = self.close_if_idle({'state': 'Idle'}, escalated={'%2'})
+        self.assertEqual(code, 200)
+        self.killed.clear()
+        (code, _), _ = self.close_if_idle({'state': 'Idle'}, browser_asks=({'pane': '%2'},))
+        self.assertEqual(code, 200)
+
+    def test_friday_close_needs_the_chat_it_names(self):
+        for body in ({'pane': '%1', 'if_idle': True}, {'pane': '%1', 'thread': None, 'if_idle': True},
+                     {'pane': '%1', 'thread': ' ', 'if_idle': True}, {'pane': '%1', 'thread': 'chat-a', 'if_idle': 1},
+                     {'pane': '%1', 'thread': 'chat-a', 'if_idle': 'yes'}):
+            with self.subTest(body=body):
+                (code, reply), fresh = self.close_if_idle({'state': 'Idle'}, body=body)
+                self.assertEqual((code, reply), (400, {'error': 'Name the chat to close.'}))
+                fresh.assert_not_called()
+        (code, _), fresh = self.close_if_idle({'state': 'Idle'}, body={'pane': '%1', 'thread': 'chat-old', 'if_idle': True})
+        self.assertEqual(code, 409)
+        fresh.assert_not_called()
+        self.assertEqual(self.killed, [])
+
     def test_only_successfully_closed_panes_lose_review_records(self):
         for path, payload, closed in (('/mobile/api/session', {'pane': '%1'}, {'%1'}),
                                       ('/mobile/api/tmux-sessions', {'session': '$1'}, {'%1', '%2'})):
@@ -157,14 +250,33 @@ class CloseHelperTabTest(unittest.TestCase):
         self.record = dict(owner_pane='%12', owner_thread=OWNER, helper_thread=HELPER, sent_at=1000)
         self.run = Tmux()
         self.run.options['%13'] = json.dumps(self.record)
-        self.kill = self.enterContext(patch.object(server.agent_tabs.helper_close, 'close_pane'))
+        self.kill = self.enterContext(patch.object(server.helper_close, 'close_pane'))
         self.capture = self.enterContext(patch.object(server.undo, 'capture_safe', return_value=None))
+        self.enterContext(patch.object(server.auto_resume, 'pending_for_pane', return_value=False))
+        self.enterContext(patch.object(terminal_input, 'capture', return_value='idle'))
+        self.enterContext(patch.object(terminal_input, '_captured_draft', return_value=[]))
+        self.enterContext(patch.object(server.tab_tidy, '_recent_closes', {}))
         self.enterContext(patch.object(server.audit, 'record'))
         self.enterContext(contextlib.redirect_stderr(io.StringIO()))
 
-    def close(self):
-        return server.agent_tabs.close_tab({'pane': '%13'}, self.owner, self.entries, self.run,
-                                           lambda entry: {'state': 'Idle'})
+    def run_tmux(self, args, **kwargs):
+        if args[-1] == '#{pane_id}\t#{pane_pid}\t#{pane_current_command}':
+            pane = args[4]
+            command = self.run.commands.get(pane)
+            return subprocess.CompletedProcess(args, 0 if command else 1, f'{pane}\t100\t{command or ""}\n')
+        return self.run(args, **kwargs)
+
+    def close(self, caller=None, entries=None):
+        caller = caller or self.owner
+        fresh = lambda: self.entries if entries is None else entries
+        return server.agent_tabs.close_tab(dict(action='close', session=caller['id'], pane='%13'), sessions=fresh,
+                                           fresh=fresh, run=self.run_tmux, status=lambda _: {'state': 'Idle'},
+                                           send_lock=threading.Lock(), timeline=lambda _: {}, last_turn=lambda _: '',
+                                           user_prompt_at=lambda _: 0, watching=lambda _: False, web_draft=lambda _, **__: '',
+                                           screen_write=contextlib.nullcontext)
+
+    def assert_killed(self):
+        self.kill.assert_called_once_with('%13', self.run_tmux, guard=ANY, hold=ANY, server='10:20')
 
     def test_agent_close_keeps_undo_when_the_helper_is_gone_after_a_timeout(self):
         self.capture.return_value = {'pane': '%13', 'name': 'Helper', 'server': '10:20',
@@ -201,7 +313,7 @@ class CloseHelperTabTest(unittest.TestCase):
                 self.assert_pane_untouched()
         self.helper.update(thread=HELPER, codex_binding='open', codex_unresolved=False)
         self.assertEqual(self.close(), {'closed': '%13'})
-        self.kill.assert_called_once_with('%13', self.run)
+        self.assert_killed()
 
     def test_close_refuses_a_verified_conversation_change_for_both_agents(self):
         for agent, evidence in (('claude', dict(registry='/fake/13.json')), ('codex', dict(codex_binding='title'))):
@@ -211,19 +323,19 @@ class CloseHelperTabTest(unittest.TestCase):
                     self.close()
                 self.assert_pane_untouched()
 
-    def test_close_refuses_a_helper_without_a_confirmed_conversation(self):
-        # Closing is final: an absent or shell pane (agent gone, or a discovery miss) and an unbound guess stay open.
-        cases = (('absent', None, self.record), ('shell', dict(id='%13', agent='shell'), self.record),
+    def test_close_refuses_a_missing_helper_or_one_without_a_confirmed_conversation(self):
+        cases = (('absent', None, self.record, ValueError, 'That session has ended'),
                  ('unbound guess', dict(self.helper, thread=OTHER, codex_binding='guess'),
-                  dict(self.record, helper_thread=None)),
+                  dict(self.record, helper_thread=None), RuntimeError, "cannot confirm that tab's conversation"),
                  ('both unbound', dict(self.helper, thread=OTHER, codex_binding='guess'),
-                  dict(self.record, owner_thread=None, helper_thread=None)))
-        for name, target, record in cases:
+                  dict(self.record, owner_thread=None, helper_thread=None), RuntimeError,
+                  "cannot confirm that tab's conversation"))
+        for name, target, record, error, message in cases:
             with self.subTest(name=name):
                 self.record = record
                 self.run.options['%13'] = json.dumps(record)
                 self.entries[:] = [self.owner] + ([target] if target else [])
-                with self.assertRaisesRegex(RuntimeError, 'cannot confirm that helper'):
+                with self.assertRaisesRegex(error, message):
                     self.close()
                 self.assert_pane_untouched()
 
@@ -237,21 +349,22 @@ class CloseHelperTabTest(unittest.TestCase):
         for command, table, closes in cases:
             for caller, links in ((self.owner, set()), (reviewer, {HELPER})):
                 with self.subTest(command=command, table=table, caller=caller['id']), \
-                        patch.object(server.agent_tabs.procinfo, 'table', return_value=table) as processes, \
-                        patch.object(server.agent_tabs.agents, 'claude_registries', return_value=[]), \
+                        patch.object(server.tab_tidy.procinfo, 'table', return_value=table) as processes, \
                         patch.object(server.review_links, 'linked_worker_threads', return_value=links):
                     self.kill.reset_mock()
                     self.run.commands = {'%13': command} if command else {}
-                    entries = [self.owner, dict(id='%13', agent='shell'), reviewer]
-                    call = lambda: server.agent_tabs.close_tab({'pane': '%13'}, caller, entries, self.run,
-                                                               lambda entry: {'state': 'Idle'})
-                    if closes:
-                        self.assertEqual(call(), {'closed': '%13'})
-                        self.kill.assert_called_once_with('%13', self.run)
-                        processes.assert_called_once_with(fresh=True)
+                    entries = [self.owner, dict(id='%13', agent='shell', pane_pid=100), reviewer]
+                    if caller is reviewer:
+                        with self.assertRaisesRegex(ValueError, 'That tab is not a helper of this tab'):
+                            self.close(caller, entries)
+                        self.kill.assert_not_called()
+                    elif closes:
+                        self.assertEqual(self.close(caller, entries), {'closed': '%13'})
+                        self.assert_killed()
+                        processes.assert_called_once_with(run=self.run_tmux, fresh=True, strict=True)
                     else:
-                        with self.assertRaisesRegex(RuntimeError, 'cannot confirm that helper'):
-                            call()
+                        with self.assertRaisesRegex(RuntimeError, 'cannot confirm that only an idle shell'):
+                            self.close(caller, entries)
                         self.kill.assert_not_called()
         self.assertEqual(self.run.saves(), [])
 
@@ -259,14 +372,11 @@ class CloseHelperTabTest(unittest.TestCase):
         reviewer = dict(id='%14', agent='claude', thread=OTHER, registry='/fake/14.json')
         self.entries[1] = dict(self.helper, thread=OTHER, codex_binding='guess')
         with patch.object(server.review_links, 'linked_worker_threads', return_value={None}):
-            with self.assertRaisesRegex(RuntimeError, 'cannot confirm that helper'):
-                server.agent_tabs.close_tab({'pane': '%13'}, reviewer, self.entries + [reviewer], self.run,
-                                            lambda entry: {'state': 'Idle'})
+            with self.assertRaisesRegex(ValueError, 'That tab is not a helper of this tab'):
+                self.close(reviewer, self.entries + [reviewer])
             self.assert_pane_untouched()
             self.entries[1] = self.helper
-            self.assertEqual(server.agent_tabs.close_tab({'pane': '%13'}, reviewer, self.entries + [reviewer],
-                                                         self.run, lambda entry: {'state': 'Idle'}),
-                             {'closed': '%13'})
+            self.assertEqual(self.close(reviewer, self.entries + [reviewer]), {'closed': '%13'})
 
     def test_linked_reviewer_cannot_close_a_helper_that_changed_conversations(self):
         reviewer = dict(id='%14', agent='claude', thread=OTHER, registry='/fake/14.json')
@@ -275,12 +385,10 @@ class CloseHelperTabTest(unittest.TestCase):
                     patch.object(server.review_links, 'linked_worker_threads', return_value={bound}) as links:
                 entries = [self.owner, dict(self.helper, thread=OTHER, codex_binding='title'), reviewer]
                 if closes:
-                    self.assertEqual(server.agent_tabs.close_tab({'pane': '%13'}, reviewer, entries, self.run,
-                                                                 lambda entry: {'state': 'Idle'}), {'closed': '%13'})
+                    self.assertEqual(self.close(reviewer, entries), {'closed': '%13'})
                 else:
                     with self.assertRaises(server.helper_tabs.Stale):
-                        server.agent_tabs.close_tab({'pane': '%13'}, reviewer, entries, self.run,
-                                                    lambda entry: {'state': 'Idle'})
+                        self.close(reviewer, entries)
                     self.assert_pane_untouched()
                 links.assert_called_once_with('%13', '%14', OTHER)  # one locked read decides the link and its conversation
 
@@ -288,7 +396,7 @@ class CloseHelperTabTest(unittest.TestCase):
         self.record = dict(self.record, helper_thread=None)
         self.run.options['%13'] = json.dumps(self.record)
         self.assertEqual(self.close(), {'closed': '%13'})
-        self.kill.assert_called_once_with('%13', self.run)
+        self.assert_killed()
 
 if __name__ == '__main__':
     unittest.main()

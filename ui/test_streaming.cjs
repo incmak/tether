@@ -28,7 +28,7 @@ async function main() {
   const output = { exports: {} }, windowMock = { EventSource: Stream }
   runInNewContext(ts.transpileModule(readFileSync('src/hooks.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, {
     exports: output.exports,
-    require: name => name === 'react' ? react : { errorText: error => error.message },
+    require: name => name === 'react' ? react : { errorText: error => error.message, normalizeBridge: value => value },
     document, window: windowMock, EventSource: Stream, AbortController,
     Date: { now: () => clock },
     setTimeout(fn) { timers.set(++nextTimer, fn); return nextTimer },

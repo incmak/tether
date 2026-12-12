@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import browser
 import browser_api
@@ -23,6 +23,8 @@ class FakeChrome:
         self.to_chrome_r, self.to_chrome_w = os.pipe()
         self.from_chrome_r, self.from_chrome_w = os.pipe()
         self.commands = []
+        self.layout_metrics = {}
+        self.layout_error = None
         self.targets = ['T0']  # the hidden start-up page
         self.lock = threading.Lock()
         self.handed_out = False  # the launcher gave our Connection ends to a Browser, which closes them
@@ -51,7 +53,13 @@ class FakeChrome:
                 raw, buffer = buffer.split(b'\0', 1)
                 message = json.loads(raw)
                 self.commands.append(message)
-                self.emit({'id': message['id'], 'result': self.answer(message)})
+                self.reply(message)
+
+    def reply(self, message):
+        if message['method'] == 'Page.getLayoutMetrics' and self.layout_error:
+            self.emit({'id': message['id'], 'error': {'code': -32000, 'message': self.layout_error}})
+        else:
+            self.emit({'id': message['id'], 'result': self.answer(message)})
 
     def answer(self, message):
         method, params = message['method'], message.get('params', {})
@@ -70,6 +78,8 @@ class FakeChrome:
             return {'targetInfo': {'targetId': params['targetId'], 'type': 'page', 'url': 'https://b.test/', 'title': 'Title set by script'}}
         if method == 'Page.getNavigationHistory':
             return {'currentIndex': 1, 'entries': [{'id': 10}, {'id': 11}, {'id': 12}]}
+        if method == 'Page.getLayoutMetrics':
+            return self.layout_metrics
         return {}
 
     def sent(self, method):
@@ -233,6 +243,115 @@ class LaunchTests(unittest.TestCase):
                     self.assertEqual(os.waitpid(pid, 0), (pid, 0))
                     expected.append(f'{pid}\n')
             self.assertCountEqual([path.read_text() for path in logs.iterdir()], expected)
+
+
+class ConnectionTests(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeChrome()
+        self.fake.reply = Mock()  # these tests control when Chrome sends each reply
+        self.closed = threading.Event()
+        self.on_event = Mock()
+        _, read_fd, write_fd = self.fake.launcher(None, None)
+        self.conn = browser.Connection(read_fd, write_fd, self.on_event, self.closed.set)
+
+    def tearDown(self):
+        self.fake.close()
+        self.assertTrue(self.closed.wait(2))
+        self.conn.reader.join(2)
+        self.assertFalse(self.conn.reader.is_alive())
+
+    def test_call_fails_promptly_when_its_session_detaches(self):
+        received = threading.Event()
+        finished = threading.Event()
+        self.fake.reply.side_effect = lambda _message: received.set()
+        errors = []
+
+        def run_call():
+            try:
+                self.conn.call('Page.enable', session='S-X', timeout=30)
+            except browser.BrowserError as error:
+                errors.append(str(error))
+            finally:
+                finished.set()
+
+        caller = threading.Thread(target=run_call, daemon=True)
+        self.addCleanup(caller.join, 2)
+        caller.start()
+        self.assertTrue(received.wait(2))
+        self.fake.emit({'method': 'Target.detachedFromTarget', 'params': {'sessionId': 'S-X', 'targetId': 'TX'}})
+        self.assertTrue(finished.wait(2), 'The pending call did not finish after its session detached')
+        self.assertEqual(errors, ['Session with given id not found.'])
+        self.assertEqual(self.conn.pending_sessions, {})
+
+    def test_nested_detach_fails_all_child_commands_before_event_handlers(self):
+        callbacks = Mock()
+        self.conn.register_sink('parent', callbacks.sink)
+        self.on_event.side_effect = callbacks.event
+        child = self.conn.forward({'method': 'Runtime.evaluate', 'sessionId': 'child'}, callbacks.first)
+        second = self.conn.forward({'method': 'Page.enable', 'sessionId': 'child'}, callbacks.second)
+        parent = self.conn.forward({'method': 'Runtime.evaluate', 'sessionId': 'parent'}, callbacks.parent)
+        root = self.conn.forward({'method': 'Browser.getVersion'}, callbacks.root)
+        finished = threading.Event()
+        barrier = self.conn.forward({'method': 'Browser.getVersion'}, lambda _reply: finished.set())
+
+        event = {'method': 'Target.detachedFromTarget', 'sessionId': 'parent', 'params': {'sessionId': 'child'}}
+        parent_reply = {'id': parent, 'result': {'value': 1}}
+        root_reply = {'id': root, 'result': {}}
+        for message in (event, {'id': child, 'result': {}}, {'id': second, 'result': {}},
+                        parent_reply, root_reply, {'id': barrier, 'result': {}}):
+            self.fake.emit(message)
+        self.assertTrue(finished.wait(2))
+
+        error = {'code': -32001, 'message': 'Session with given id not found.'}
+        self.assertCountEqual(callbacks.mock_calls[:2], [
+            call.first({'id': child, 'error': error}),
+            call.second({'id': second, 'error': error}),
+        ])
+        self.assertEqual(callbacks.mock_calls[2:], [
+            call.sink(event),
+            call.event(event['method'], event['params'], 'parent'),
+            call.parent(parent_reply),
+            call.root(root_reply),
+        ])
+        self.assertEqual(self.conn.pending_sessions, {})
+        self.assertEqual(self.conn.waiting, {})
+
+    def test_timeout_and_write_error_clear_pending_sessions(self):
+        with self.assertRaisesRegex(browser.BrowserError, 'The browser did not answer'):
+            self.conn.call('Page.enable', session='timeout', timeout=0)
+        self.assertEqual(self.conn.pending_sessions, {})
+        with patch('browser.os.write', side_effect=OSError):
+            with self.assertRaisesRegex(browser.BrowserError, 'The browser stopped'):
+                self.conn.forward({'method': 'Page.enable', 'sessionId': 'write-error'}, Mock())
+        self.assertEqual(self.conn.pending_sessions, {})
+        self.assertEqual(self.conn.waiting, {})
+
+    def test_write_error_after_detach_answers_the_command_once(self):
+        reply = Mock()
+
+        def detach_then_fail(_fd, _data):
+            self.conn._fail_detached('S-X')  # the reader handles the detach while this write is blocked
+            raise OSError
+
+        with patch('browser.os.write', side_effect=detach_then_fail):
+            ident = self.conn.forward({'method': 'Target.createTarget', 'sessionId': 'S-X'}, reply)
+        reply.assert_called_once_with({'id': ident, 'error': {'code': -32001, 'message': 'Session with given id not found.'}})
+        self.assertEqual(self.conn.pending_sessions, {})
+        self.assertEqual(self.conn.waiting, {})
+
+    def test_eof_fails_pending_commands_while_a_writer_holds_the_lock(self):
+        reply = Mock()
+        ident = self.conn.forward({'method': 'Page.enable', 'sessionId': 'closing'}, reply)
+        with self.conn.lock:  # a writer blocked in os.write holds this lock
+            self.fake.close()
+            self.conn.reader.join(2)
+            self.assertFalse(self.conn.reader.is_alive(), 'The reader waited on the writer lock at EOF')
+            self.assertTrue(self.conn.closed)
+            reply.assert_called_once_with({'id': ident, 'error': {'code': -32000, 'message': 'The browser stopped.'}})
+            self.assertFalse(self.closed.is_set(), 'The descriptors closed under a writer that was still in os.write')
+        self.assertTrue(self.closed.wait(2))
+        self.assertEqual(self.conn.pending_sessions, {})
+        self.assertEqual(self.conn.waiting, {})
 
 
 class FakePipeTests(unittest.TestCase):
@@ -602,6 +721,182 @@ class FakePipeTests(unittest.TestCase):
         self.assertEqual([command['params']['type'] for command in self.fake.sent('Input.dispatchMouseEvent')], ['mouseWheel'])
         self.assertFalse(self.fake.sent('Emulation.setEmitTouchEventsForMouse')[-1]['params']['enabled'])
 
+    def test_input_scales_wheel_points_once_per_batch(self):
+        self.browser.list_tabs()
+        wheel = {'type': 'wheel', 'x': 21, 'y': 42, 'dx': -9, 'dy': 120, 'modifiers': 8}
+        cases = ((2, 1, 10.5, 21), (1.5, 1, 14, 28), (1, 1, 21, 42),
+                 (1, 1.5, 14, 28), (2, 1.5, 7, 14), (2, 'bad zoom', 10.5, 21))
+        for count, (scale, zoom, x, y) in enumerate(cases, 1):
+            with self.subTest(scale=scale, zoom=zoom):
+                self.fake.layout_metrics = {'cssVisualViewport': {
+                    'scale': scale, 'zoom': zoom, 'offsetX': 24, 'offsetY': 45}}
+                self.browser.input('T1', [wheel, wheel])
+                params = {'type': 'mouseWheel', 'x': x, 'y': y, 'deltaX': -9, 'deltaY': 120, 'modifiers': 8}
+                sent = self.fake.sent('Input.dispatchMouseEvent')
+                self.assertEqual([command['params'] for command in sent[-2:]], [params, params])
+                metrics = self.fake.sent('Page.getLayoutMetrics')
+                self.assertEqual([command['sessionId'] for command in metrics], ['S-T1'] * count)
+                self.assertLess(self.fake.commands.index(metrics[-1]), self.fake.commands.index(sent[-2]))
+
+    def test_input_scales_mouse_and_touch_points(self):
+        self.browser.list_tabs()
+        self.fake.layout_metrics = {'cssVisualViewport': {'scale': 2}}
+        events = [{'type': 'down', 'x': 20, 'y': 40},
+                  {'type': 'move', 'x': 24, 'y': 44, 'buttons': 1},
+                  {'type': 'up', 'x': 24, 'y': 44}]
+        self.browser.input('T1', events)
+        mouse = [command['params'] for command in self.fake.sent('Input.dispatchMouseEvent')]
+        self.assertEqual([(p['type'], p['x'], p['y']) for p in mouse],
+                         [('mousePressed', 10, 20), ('mouseMoved', 12, 22), ('mouseReleased', 12, 22)])
+        self.browser.set_device('T1', 'pixel')
+        self.browser.input('T1', events)
+        touch = [command['params'] for command in self.fake.sent('Input.dispatchTouchEvent')]
+        self.assertEqual([(p['type'], p['touchPoints']) for p in touch],
+                         [('touchStart', [{'x': 10, 'y': 20}]), ('touchMove', [{'x': 12, 'y': 22}]), ('touchEnd', [])])
+
+    def test_input_key_and_text_only_do_not_query_layout(self):
+        self.browser.list_tabs()
+        start = len(self.fake.commands)
+        self.browser.input('T1', [{'type': 'keydown', 'key': 'Enter'}, {'type': 'text', 'text': 'hi'}])
+        methods = [command['method'] for command in self.fake.commands[start:]]
+        self.assertEqual(methods, ['Input.dispatchKeyEvent', 'Input.insertText'])
+
+    def test_input_defaults_missing_or_invalid_scale_to_one(self):
+        self.browser.list_tabs()
+        wheel = {'type': 'wheel', 'x': 10, 'y': 20, 'dx': 9, 'dy': 30}
+        cases = [{}, {'cssVisualViewport': {}}, {'cssVisualViewport': None}]
+        cases.extend({'cssVisualViewport': {'scale': scale}}
+                     for scale in (None, 0, -2, True, '2', [], float('nan'), float('inf'), 10 ** 400))
+        for index, metrics in enumerate(cases, 1):
+            with self.subTest(metrics=metrics):
+                self.fake.layout_metrics = metrics
+                self.browser.input('T1', [wheel])
+                self.assertEqual(self.fake.sent('Input.dispatchMouseEvent')[-1]['params'],
+                                 browser.input_command(wheel)[1])
+                self.assertEqual(len(self.fake.sent('Page.getLayoutMetrics')), index)
+
+    def test_input_batches_wait_for_the_same_tab_only(self):
+        self.browser.list_tabs()
+        tab = self.browser.tab('T1')
+        other = self.browser.tab(self.browser.new_tab()['id'])
+        lookup_received, resume = threading.Event(), threading.Event()
+        release_reached, other_done = threading.Event(), threading.Event()
+        errors = []
+        reply = self.fake.reply
+        lock = getattr(tab, 'input_lock', None)  # absent on the baseline that allows the release through
+
+        class ObservedLock:
+            def __enter__(self):
+                if lock.locked():
+                    release_reached.set()
+                lock.acquire()
+
+            def __exit__(self, *exc):
+                lock.release()
+
+        def reply_after_pause(message):
+            if resume.wait(5):
+                reply(message)
+
+        def pause_first_lookup(message):
+            nonlocal deferred_reply
+            if (message['method'] == 'Page.getLayoutMetrics' and message['sessionId'] == tab.session
+                    and not lookup_received.is_set()):
+                deferred_reply = threading.Thread(target=reply_after_pause, args=(message,))
+                deferred_reply.start()
+                lookup_received.set()
+            else:
+                reply(message)
+
+        def send(target, kind, finished=None):
+            try:
+                self.browser.input(target, [{'type': kind, 'x': 10, 'y': 20}])
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                if finished is not None:
+                    finished.set()
+
+        deferred_reply = None
+        press = threading.Thread(target=send, args=(tab.target, 'down'))
+        release = threading.Thread(target=send, args=(tab.target, 'up', release_reached))
+        other_press = threading.Thread(target=send, args=(other.target, 'down', other_done))
+        with patch.object(self.fake, 'reply', pause_first_lookup), \
+                patch.object(tab, 'input_lock', ObservedLock(), create=True):
+            try:
+                press.start()
+                self.assertTrue(lookup_received.wait(2), 'first tab did not ask for layout')
+                release.start()
+                self.assertTrue(release_reached.wait(2), 'release did not reach the lock or complete')
+                other_press.start()
+                self.assertTrue(other_done.wait(2), 'other tab waited for the first tab')
+                self.assertEqual([command['params']['type'] for command in self.fake.sent('Input.dispatchMouseEvent')
+                                  if command['sessionId'] == other.session], ['mousePressed'])
+            finally:
+                resume.set()
+                workers = [worker for worker in (deferred_reply, press, release, other_press)
+                           if worker is not None and worker.ident is not None]
+                for worker in workers:
+                    worker.join(5)
+                self.assertFalse([worker.name for worker in workers if worker.is_alive()])
+        self.assertEqual(errors, [])
+        self.assertEqual([command['params']['type'] for command in self.fake.sent('Input.dispatchMouseEvent')
+                          if command['sessionId'] == tab.session], ['mousePressed', 'mouseReleased'])
+
+    def test_input_layout_error_sends_only_releases_with_last_scale(self):
+        self.browser.list_tabs()
+        self.fake.layout_metrics = {'cssVisualViewport': {'scale': 2, 'zoom': 1.5}}
+        self.browser.input('T1', [{'type': 'down', 'x': 30, 'y': 60}, {'type': 'keydown', 'key': 'Enter'}])
+        start = len(self.fake.commands)
+        self.fake.layout_error = 'layout failed'
+        with self.assertRaisesRegex(browser.BrowserError, '^layout failed$'):
+            self.browser.input('T1', [{'type': 'up', 'x': 33, 'y': 63}, {'type': 'keyup', 'key': 'Enter'},
+                                      {'type': 'move', 'x': 36, 'y': 66}, {'type': 'keydown', 'key': 'Escape'}])
+        sent = self.fake.commands[start:]
+        self.assertEqual([(command['sessionId'], command['method'], command['params'].get('type')) for command in sent],
+                         [('S-T1', 'Page.getLayoutMetrics', None), ('S-T1', 'Input.dispatchMouseEvent', 'mouseReleased'),
+                          ('S-T1', 'Input.dispatchKeyEvent', 'keyUp')])
+        self.assertEqual((sent[1]['params']['x'], sent[1]['params']['y']), (11, 21))
+        self.assertEqual(sent[2]['params']['key'], 'Enter')
+
+    def test_input_layout_error_reports_original_error_and_attempts_all_releases(self):
+        self.browser.list_tabs()
+        self.fake.layout_error = 'layout failed'
+        reply = self.fake.reply
+
+        def fail_mouse_release(message):
+            if message['method'] == 'Input.dispatchMouseEvent':
+                self.fake.emit({'id': message['id'], 'error': {'code': -32000, 'message': 'release refused'}})
+            else:
+                reply(message)
+
+        with patch.object(self.fake, 'reply', fail_mouse_release):
+            with self.assertRaisesRegex(browser.BrowserError, '^layout failed$'):
+                self.browser.input('T1', [{'type': 'up', 'x': 33, 'y': 63}, {'type': 'keyup', 'key': 'Enter'}])
+        release, = self.fake.sent('Input.dispatchMouseEvent')
+        self.assertEqual((release['params']['x'], release['params']['y']), (33, 63))
+        self.assertEqual([command['params']['type'] for command in self.fake.sent('Input.dispatchKeyEvent')], ['keyUp'])
+
+    def test_input_layout_error_sends_touch_end(self):
+        self.browser.list_tabs()
+        self.browser.set_device('T1', 'pixel')
+        self.fake.layout_metrics = {'cssVisualViewport': {'scale': 0.5}}
+        self.browser.input('T1', [{'type': 'down', 'x': 10, 'y': 20}])
+        self.fake.layout_error = 'layout failed'
+        with self.assertRaisesRegex(browser.BrowserError, '^layout failed$'):
+            self.browser.input('T1', [{'type': 'up', 'x': 11, 'y': 21}])
+        self.assertEqual([(command['sessionId'], command['params']) for command in self.fake.sent('Input.dispatchTouchEvent')],
+                         [('S-T1', {'type': 'touchStart', 'touchPoints': [{'x': 20, 'y': 40}], 'modifiers': 0}),
+                          ('S-T1', {'type': 'touchEnd', 'touchPoints': [], 'modifiers': 0})])
+
+    def test_input_layout_error_skips_non_releases(self):
+        self.browser.list_tabs()
+        self.fake.layout_error = 'layout failed'
+        with self.assertRaisesRegex(browser.BrowserError, '^layout failed$'):
+            self.browser.input('T1', [{'type': 'text', 'text': 'hi'}, {'type': 'down', 'x': 10, 'y': 20},
+                                      {'type': 'wheel', 'x': 10, 'y': 20, 'dx': 0, 'dy': 30}])
+        self.assertFalse([command for command in self.fake.commands if command['method'].startswith('Input.')])
+
     def test_device_preset_mobile(self):
         self.browser.list_tabs()
         row = self.browser.set_device('T1', 'pixel')
@@ -796,6 +1091,122 @@ class RouteTests(unittest.TestCase):
                      'Set TETHER_REAL_BROWSER_TEST=1 to run the real Chromium test')
 @unittest.skipUnless(browser.find_chrome(), 'Chromium is not installed')
 class RealChromiumSmokeTest(unittest.TestCase):
+    def test_panned_pinch_zoom_wheel_hits_displayed_target(self):
+        html = '''<style>
+        body { margin: 0; width: 2000px; height: 2000px }
+        div { position: absolute; top: 20px; height: 340px }
+        #one { left: 72px; width: 56px; background: green }
+        #two { left: 128px; width: 180px; background: blue }
+        </style><div id="one"></div><div id="two"></div>'''
+
+        def wait_for(read, ready):
+            deadline = time.monotonic() + 3
+            while True:
+                value = read()
+                if ready(value):
+                    return value
+                if time.monotonic() >= deadline:
+                    self.fail(f'Browser condition did not hold. Last value: {value!r}')
+
+        with tempfile.TemporaryDirectory() as folder:
+            real = browser.Browser(profile=Path(folder) / 'profile')
+            try:
+                for scale in (2, 1.5):
+                    with self.subTest(scale=scale):
+                        target = real.new_tab()['id']
+                        session = real.tab(target).session
+
+                        def call(method, params=None):
+                            return real.conn.call(method, params, session, timeout=5)
+
+                        def evaluate(expression):
+                            result = call('Runtime.evaluate', {'expression': expression, 'returnByValue': True})
+                            return result['result'].get('value')
+
+                        def viewport():
+                            return call('Page.getLayoutMetrics')['cssVisualViewport']
+
+                        frame = call('Page.getFrameTree')['frameTree']['frame']['id']
+                        call('Page.setDocumentContent', {'frameId': frame, 'html': html})
+                        call('Emulation.setPageScaleFactor', {'pageScaleFactor': scale})
+                        wait_for(viewport, lambda v: v['scale'] == scale)
+                        call('Input.dispatchMouseEvent',
+                             {'type': 'mouseWheel', 'x': 5, 'y': 5, 'deltaX': 48, 'deltaY': 90})
+                        metrics = wait_for(viewport, lambda v: v['offsetX'] > 0 and v['offsetY'] > 0)
+                        self.assertEqual(metrics['scale'], scale)
+                        self.assertGreater(metrics['offsetX'], 0)
+                        self.assertGreater(metrics['offsetY'], 0)
+
+                        point = evaluate('''(() => {
+                            addEventListener('wheel', event => {
+                                event.preventDefault();
+                                window.wheelHit = event.target.id || event.target.tagName;
+                            }, {once: true, passive: false});
+                            const box = document.querySelector('#one').getBoundingClientRect();
+                            const v = visualViewport;
+                            return {x: (box.x + box.width / 2 - v.offsetLeft) * v.scale,
+                                    y: (box.y + box.height / 2 - v.offsetTop) * v.scale};
+                        })()''')
+                        real.input(target, [{'type': 'wheel', **point, 'dx': 0, 'dy': 96}])
+                        self.assertEqual(wait_for(lambda: evaluate('window.wheelHit'), bool), 'one')
+            finally:
+                real.stop()
+
+    def test_pixel_without_viewport_meta_taps_displayed_target(self):
+        html = '''<!doctype html><style>
+        body { margin: 0; touch-action: manipulation }
+        div { position: absolute; top: 40px; height: 180px }
+        #one { left: 72px; width: 56px; background: green }
+        #two { left: 128px; width: 180px; background: blue }
+        </style><div id="one"></div><div id="two"></div>'''
+
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        real = browser.Browser(profile=Path(folder) / 'profile')
+        self.addCleanup(real.stop)
+        target = real.new_tab()['id']
+        real.set_device(target, 'pixel')
+        session = real.tab(target).session
+
+        def call(method, params=None):
+            return real.conn.call(method, params, session, timeout=5)
+
+        frame_id = call('Page.getFrameTree')['frameTree']['frame']['id']
+        call('Page.setDocumentContent', {'frameId': frame_id, 'html': html})
+        metrics = call('Page.getLayoutMetrics')['cssVisualViewport']
+        self.assertGreater(metrics['scale'], 0)
+        self.assertLess(metrics['scale'], 1)
+        tab = real.watch(target, 640, 480)
+        position = call('Runtime.evaluate', {'expression': '''(() => {
+            document.body.style.background = '#f7f7f7';
+            window.tapHit = new Promise(resolve => addEventListener('click',
+                event => resolve(event.target.id || event.target.tagName), {once: true}));
+            const box = document.querySelector('#one').getBoundingClientRect();
+            const v = visualViewport;
+            return {x: (box.x + box.width / 2 - v.offsetLeft) / v.width,
+                    y: (box.y + box.height / 2 - v.offsetTop) / v.height};
+        })()''', 'returnByValue': True})['result']['value']
+        # A frame painted before the emulated viewport applied can report scale 1 or the window size.
+        # Wait for the panel's real case: a frame of the Pixel viewport at the page's scale.
+        def matches(frame):
+            meta = frame[1]
+            return (meta.get('deviceWidth') == browser.PRESETS['pixel']['width']
+                    and abs((meta.get('pageScaleFactor') or 0) - metrics['scale']) < 1e-6)
+
+        deadline = time.monotonic() + 5
+        frame = real.first_frame(tab, 3)
+        while frame is None or not matches(frame):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.fail('No Pixel frame at page scale %r. Last frame: %r' % (metrics['scale'], frame and frame[1]))
+            frame = real.wait_frame(tab, frame[0] if frame else 0, remaining)
+        metadata = frame[1]
+        point = {'x': round(position['x'] * metadata['deviceWidth']),
+                 'y': round(position['y'] * metadata['deviceHeight'])}
+        real.input(target, [{'type': 'down', **point}, {'type': 'up', **point}])
+        hit = call('Runtime.evaluate', {'expression': 'window.tapHit', 'awaitPromise': True,
+                                        'returnByValue': True})['result']['value']
+        self.assertEqual(hit, 'one')
+
     def test_close_front_with_ambiguous_headless_focus(self):
         with tempfile.TemporaryDirectory() as folder:
             real = browser.Browser(profile=Path(folder) / 'profile')

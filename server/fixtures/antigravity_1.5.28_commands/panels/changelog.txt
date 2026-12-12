@@ -1,0 +1,40 @@
+   Antigravity CLI Changelog
+
+  The terminal-first surface to interact with Antigravity agents. Stay in your flow without context switching.
+
+  1.5.28
+
+  • Added top-level agy login (--no-browser, --status) and agy logout subcommands to sign in (via browser OAuth with
+  automatic paste-code fallback over SSH or headless Linux), check authentication status (exiting 0 when signed in or
+  1 otherwise), and clear saved OAuth credentials directly from the shell without opening the interactive TUI.
+  • Added OSC 9;4 terminal progress bar indicators in supported terminals when a session needs attention (override
+  with AGY_CLI_OSC94=on|off).
+  • Added an opt-in multi-select Usage Indicators setting in /config (usageIndicators in settings.json, off by
+  default) with three options: Context window ("context") to show context usage on the bottom prompt divider (such as
+  ctx 420k/1M), Model quota ("quota") to show the active model's remaining quota bar and percentage in the built-in
+  status line, and Quota reset time ("reset") to show time until the active model's quota resets on personal accounts.
+  • Added Orchestrator planner and executor model selection for Gemini Enterprise, Vertex AI pay-as-you-go, and ADC
+  sessions, dynamically resolving eligible roles from your account's enabled model catalog so Orchestrator stays
+  available when an administrator disables the default planner or executor model.
+  • Added live /swarm board and active-items swarm tray support in --remote-agent sessions, tailing the remote
+  sandbox's swarm board incrementally without waking stopped sandboxes during background polling.
+  • Added per-turn session forking in agy acp by attaching step-keyed messageId values to agent_message_chunk and
+  agent_thought_chunk updates and honoring _meta.jetbrains.air.fork (messageId) in session/fork to branch after the
+  turn containing that message (rejecting unknown or malformed IDs with JSON-RPC -32602).
+  • Removed /codesearch and its aliases /cs and /search from /help, / autocomplete, and startup tips.
+  • Improved CPU and memory usage on multi-core machines by capping the CLI process's default in-process GOMAXPROCS at
+  4 (matching agy acp) without changing the GOMAXPROCS environment variable inherited by shell commands or MCP
+  subprocesses.
+  • Improved subagent detail views to open scrolled to the bottom of the conversation and follow new steps
+  automatically until you scroll up, while keeping pending tool-approval prompts visible.
+  • Improved opening, switching, and rewinding conversations (/resume, /rewind, --conversation, and --continue) by
+  displaying the "Loading conversation" status line and suppressing the brief startup banner flash until history loads.
+  • Improved agy plugin validate to warn when plugin components, path-config entries, or relative hook and context-
+  provider scripts sit under dot-prefixed (.) or __pycache__ paths that are dropped from Marketplace bundles.
+  • Improved slash-command, workflow, and skill discovery responsiveness by running scans concurrently, coalescing
+  overlapping requests, and skipping unused plugin sub-kinds during scoped listings.
+  • Improved MCP OAuth security by binding pre-registered OAuth clients to their canonical HTTPS MCP server and
+  (1–36 of 3841 lines)
+
+  ↑/↓ Navigate · esc Cancel
+                                                                                           auto · Gemini 4 Neon · medium

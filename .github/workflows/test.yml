@@ -28,7 +28,9 @@ jobs:
       - name: Ensure tmux is installed
         run: |
           if ! command -v tmux >/dev/null; then
-            sudo apt-get update
+            # A runner image can carry a third-party source that refuses (packages.microsoft.com 403, 2026-12-11).
+            # The install below still fails if the Ubuntu index it needs is missing.
+            sudo apt-get update || echo 'apt-get update reported errors; the install below checks what it needs'
             sudo apt-get install -y --no-install-recommends tmux
           fi
       # The Python tests load ui/src TypeScript, so install the UI packages first.
@@ -61,8 +63,12 @@ jobs:
   browser:
     # Match the OS supported by the pinned Playwright browser/dependency bundle.
     runs-on: ubuntu-24.04
-    # Setup about 3 min, tests about 6 min; each browser file is killed after 5 min (run_ui_tests.cjs).
-    timeout-minutes: 16
+    # 4 shards keep each shard under 10 min (about 2-3 min setup + 5-6 min tests); each file is killed after 8 min.
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v6
@@ -98,7 +104,9 @@ jobs:
         run: |
           # The responsive chat sweep uses U+754C. Keep a real glyph on minimal images.
           if [ -z "$(fc-list ':charset=754c' family)" ]; then
-            sudo apt-get update
+            # A runner image can carry a third-party source that refuses (packages.microsoft.com 403, 2026-12-11).
+            # The install below still fails if the Ubuntu index it needs is missing.
+            sudo apt-get update || echo 'apt-get update reported errors; the install below checks what it needs'
             sudo apt-get install -y --no-install-recommends fonts-unifont
           fi
       - name: Real Chromium smoke, bridge device, and context tests
@@ -127,18 +135,19 @@ jobs:
             --path "$RUNNER_TEMP/tether-test-chrome" --format '{{path}}')
           test -x "$chrome"
           echo "TETHER_EXTENSION_CHROME=$chrome" >> "$GITHUB_ENV"
-      - name: Browser UI tests
+      - name: Browser UI tests (shard ${{ matrix.shard }}/4)
         env:
           SHOTS: ../.release-work/ci-browser
         run: |
           nproc
           cd ui
-          node run_ui_tests.cjs --browser --parallel
+          node run_ui_tests.cjs --browser --check-shards 4
+          node run_ui_tests.cjs --browser --parallel --shard ${{ matrix.shard }}/4
       - name: Upload browser test screenshots and Chrome stderr
         if: failure() || cancelled()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ui-browser-screenshots-${{ github.run_attempt }}
+          name: ui-browser-screenshots-shard-${{ matrix.shard }}-${{ github.run_attempt }}
           path: .release-work/
           if-no-files-found: ignore
           retention-days: 7

@@ -1,0 +1,40 @@
+
+
+[38;5;246m✻[39m [38;5;246mBaked for 1s · done 12:58 AM
+
+[38;5;211m[48;5;59m! [38;5;231m echo word01 word02 word03 word04 word05 word06 word07 word08 word09 word10 word11 word12 word13 word14 word15 word16[39m
+  [38;5;231mword17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 word29 word30 word31 word32 [39m
+  [38;5;231mword33 word34 word35 word36 word37 word38 word39 word40 done[39m
+[38;5;246m[49m  ⎿  [39mword01 word02 word03 word04 word05 word06 word07 word08 word09 word10 word11 word12 word13 word14 word15 word1
+     6 word17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 word29 word30 word31 wor
+     d32 word33 word34 word35 word36 word37 word38 word39 word40 done
+
+[38;5;231m●[39m ok
+
+  Needs you: no
+
+[38;5;246m✻[39m [38;5;246mCogitated for 0s · done 1:01 AM[39m
+
+[38;5;211m[48;5;59m! [38;5;231m sleep 8; echo slept[39m
+[38;5;246m[49m  ⎿  [39mslept
+
+[38;5;231m●[39m ok
+
+  Needs you: no
+
+[38;5;246m✻[39m [38;5;246mSautéed for 8s · done 1:01 AM[39m
+
+[38;5;246m[48;5;237m❯ [38;5;231mRun the Bash command [38;5;153msleep 20[38;5;231m now, then reply ok.[39m
+[38;5;246m[49m  ⎿  [1m11[0m[38;5;246m skills available[39m
+
+[38;5;246m [39m Sleeping for 20 seconds[38;5;246m · 5s
+  ⎿  $ sleep 20 (5s)[39m
+     [38;5;246m(ctrl+b twice to run in background)[39m
+
+[38;5;174m✶[39m [38;5;174mOrchestrating… [38;5;246m(6s · ↓[39m [38;5;246m82 tokens)[39m
+
+[38;5;211m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[38;5;246m! [39m echo hi
+[38;5;211m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;246mSonnet 5.5 | ctx 35% (69k/1000k) | 7d 93% | tether[39m
+  [38;5;211m! for shell mode[39m

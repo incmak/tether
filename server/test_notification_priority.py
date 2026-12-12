@@ -57,6 +57,8 @@ class ClassifierTests(unittest.TestCase):
                 ('done', 'Done.\nNeeds you: yes', 'urgent', 'Done.'),
                 ('done', 'Done?\n**Needs you: no**.\n\n', 'important', 'Done?'),
                 ('done', 'Done.\n**Needs you:** `YES`.', 'urgent', 'Done.'),
+                ('done', 'Done.\n_Needs you: yes_', 'urgent', 'Done.'),
+                ('done', 'Done.\nNeeds you: _yes_', 'urgent', 'Done.'),
                 ('done', 'Done.\n`Needs you: no`', 'important', 'Done.'),
                 ('done', 'Done.\n**Needs you: yes.', 'urgent', 'Done.'),
                 ('done', 'Which file?', 'important', 'Which file?'),
@@ -159,6 +161,28 @@ class ClassifierTests(unittest.TestCase):
             with self.subTest(last=last):
                 self.assertEqual(turn_source('codex', codex_earlier + [last], latest_turn=True), expected)
 
+    def test_watch_continuations_use_codex_and_antigravity_turn_boundaries(self):
+        def event(kind, **payload):
+            return dict(type='event_msg', payload=dict(type=kind, **payload))
+
+        watch = 'Watch event.'
+        agy_user = lambda text: dict(type='USER_INPUT', content=f'<USER_REQUEST>{text}</USER_REQUEST>')
+        for agent, started, boundary, wake, reply in (
+                ('codex', [event('task_started', turn_id='work'), codex('user', 'Fix it.'),
+                           codex('assistant', 'Working.', phase='commentary')],
+                 [event('task_complete', turn_id='work'), event('task_started', turn_id='watch'),
+                  event('user_message', message=watch)], codex('user', watch),
+                 codex('assistant', 'Done.', phase='final_answer')),
+                ('antigravity', [agy_user('Fix it.'), dict(type='PLANNER_RESPONSE', tool_calls=[{}])],
+                 [dict(type='PLANNER_RESPONSE', content='Done.')], agy_user(watch),
+                 dict(type='AGENT_RESPONSE', content='Done.'))):
+            with self.subTest(agent=agent):
+                identify = lambda _row, text: 'watch' if text == watch else None
+                for middle, expected in (([], 'user'), (boundary, 'watch')):
+                    rows = [*started, *middle, wake]
+                    self.assertEqual(turn_source(agent, rows, identify=identify, include_open=True), expected)
+                    self.assertEqual(turn_source(agent, [*rows, reply], identify=identify), expected)
+
     def test_other_agents_default_to_user(self):
         for agent, records in [('codex', [{'type': 'event_msg', 'payload': {'type': 'user_message', 'message': 'Wake'}},
                                         codex('assistant', 'Reply'), {'type': 'event_msg', 'payload': {'type': 'task_complete'}}]),
@@ -172,6 +196,52 @@ class ClassifierTests(unittest.TestCase):
 
 
 class DeliveryTests(unittest.TestCase):
+    def test_claude_native_task_failure_continues_only_an_open_turn(self):
+        prompt = claude('user', 'Please do the work.')
+        tool = claude('assistant', [{'type': 'tool_use', 'name': 'Bash', 'id': 'tool'}])
+        tool['message']['stop_reason'] = 'tool_use'
+        origin = {'kind': 'task-notification', 'producer': 'session-task'}
+        error = '<task-notification><task-id>b1</task-id><status>failed</status><summary>Shell exited</summary></task-notification>'
+        for notification in (claude('user', error, origin=origin),
+                             dict(type='attachment', attachment=dict(type='queued_command', prompt=error, origin=origin))):
+            with self.subTest(shape=notification['type']):
+                self.assertEqual(classify('finished', 'claude', [prompt, tool, notification, ASSISTANT], 'Done.')[0],
+                                 'important')
+                complete = dict(type='system', subtype='turn_duration')
+                self.assertEqual(classify('finished', 'claude', [prompt, ASSISTANT, complete, notification, ASSISTANT],
+                                          'Done.')[0], 'low')
+
+    def test_wake_delivery_keeps_the_priority_of_an_open_user_turn(self):
+        with tempfile.TemporaryDirectory() as folder:
+            entry = {'id': '%7', 'agent': 'claude', 'transcript': str(Path(folder) / 'chat.jsonl')}
+            use = claude('assistant', [{'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {}}])
+            result = claude('user', [{'type': 'tool_result', 'tool_use_id': 't1', 'content': 'ok'}])
+            starter = claude('user', 'Please fix the bug.')
+            completion = {'type': 'system', 'subtype': 'turn_duration'}
+            reply = 'Fixed the bug. Should I also deploy it?'
+            for kind in (None, *injected_prompts.WAKE_KINDS):
+                for shape in ('queued_command', 'user'):
+                    for open_turn in (True, False):
+                        with self.subTest(kind=kind, shape=shape, open_turn=open_turn):
+                            records = [starter, use, result] if open_turn else [starter, ASSISTANT, completion]
+                            path = Path(entry['transcript'])
+                            path.write_text(''.join(json.dumps(record) + '\n' for record in records))
+                            if kind is not None:
+                                with injected_prompts.track_send(entry, 'Wake message.', kind) as wire:
+                                    prompt = (claude('user', wire) if shape == 'user' else
+                                              {'type': 'attachment', 'attachment': {'type': shape, 'prompt': wire}})
+                                    prompt.update(uuid=str(uuid4()), timestamp='2026-12-07T00:00:01Z')
+                                    with path.open('a') as stream:
+                                        stream.write(json.dumps(prompt) + '\n')
+                            with path.open('a') as stream:
+                                stream.write(json.dumps(claude('assistant', reply)) + '\n')
+                            rows = server.notification_records(entry, with_offset=True)
+                            self.assertEqual(turn_source('claude', rows, entry=entry), 'user' if open_turn or kind is None else kind)
+                            expected = 'low' if not open_turn and kind == injected_prompts.TASK_STOP else 'important'
+                            self.assertEqual(classify('finished', 'claude', rows, reply, entry=entry)[0], expected)
+                            expected = 'low' if not open_turn and kind is not None else 'important'
+                            self.assertEqual(classify('finished', 'claude', rows, 'Fixed the bug.', entry=entry)[0], expected)
+
     def test_finished_notification_with_unreadable_prompt_source_is_low_not_dropped(self):
         for agent, native in (('claude', claude), ('codex', codex)):
             for failure in ('receipt', 'plain receipt', 'transcript'):
@@ -221,7 +291,7 @@ class DeliveryTests(unittest.TestCase):
                             self.assertEqual(payload['priority'], priority)
                             self.assertEqual(payload['silent'], mode == 'silent')
                             self.assertEqual(urgent, priority == 'urgent')
-                            self.assertNotIn('Needs you', payload['body'])
+                            self.assertEqual(payload['body'], 'Needs you: Done.' if urgent else 'Done.')
 
     def test_defaults_drop_background_but_keep_approval(self):
         send = Mock()
@@ -301,11 +371,54 @@ class DeliveryTests(unittest.TestCase):
             transcript = Path(folder) / 'chat.jsonl'
             transcript.write_text('\n'.join(json.dumps(record) for record in [BACKGROUND, ASSISTANT]) + '\n')
             entry = {'id': '%7', 'agent': 'claude', 'transcript': str(transcript)}
-            original = server.notification_records
-            with patch.object(server, 'notification_records', wraps=original) as read:
+            original = server._transcript_tail_records
+            with patch.object(server, '_transcript_tail_records', wraps=original) as read:
                 reply, records = server.notification_context(entry)
-            read.assert_called_once_with(entry, with_offset=True, require_read=True)
+            read.assert_called_once_with(entry, server.NOTIFICATION_TAIL_BYTES,
+                                         whole=True, with_offset=True, require_read=True)
             self.assertEqual(classify('done', 'claude', records, reply), ('low', 'Done.'))
+
+    def test_long_context_recovers_prompt_provenance_for_all_agents(self):
+        codex_goal = codex('user', 'Continue', internal_chat_message_metadata_passthrough={
+            'content_item_kinds': ['goal.internal_context'],
+            'content_item_metadata': [{'provenance': {'type': 'harness'}}],
+        })
+        agy_prompt = {'type': 'USER_INPUT', 'step_index': 1}
+        for agent, background, user, output, assistant in (
+                ('claude', BACKGROUND, claude('user', 'Fix it'),
+                 claude('user', [{'type': 'tool_result', 'content': 'x' * (1100 * 1024)}]), ASSISTANT),
+                ('codex', codex_goal, codex('user', 'Fix it'),
+                 {'type': 'response_item', 'payload': {'type': 'function_call_output', 'output': 'x' * (1100 * 1024)}},
+                 codex('assistant', 'Done.', phase='final_answer')),
+                ('antigravity', dict(agy_prompt, content='<USER_REQUEST>Background\n\n[Tether id 0123456789abcdef]</USER_REQUEST>'),
+                 dict(agy_prompt, content='<USER_REQUEST>Fix it</USER_REQUEST>'),
+                 {'type': 'TOOL_OUTPUT', 'step_index': 2, 'content': 'x' * (1100 * 1024)},
+                 {'type': 'AGENT_RESPONSE', 'step_index': 3, 'content': 'Done.'}),
+        ):
+            for prompt, expected in ((background, 'low'), (user, 'important')):
+                with self.subTest(agent=agent, priority=expected), tempfile.TemporaryDirectory() as folder:
+                    transcript = Path(folder) / 'chat.jsonl'
+                    transcript.write_text(''.join(json.dumps(record) + '\n' for record in (prompt, output, assistant)))
+                    entry = {'id': '%7', 'agent': agent, 'transcript': str(transcript)}
+                    with patch.object(injected_prompts, 'bound_receipt', return_value=None) as receipt:
+                        reply, records = server.notification_context(entry)
+                        receipt.assert_not_called()
+                        self.assertEqual(classify('done', agent, records, reply, entry=entry), (expected, 'Done.'))
+                        self.assertEqual(records[:1], [dict(prompt, _offset=0) if agent == 'codex' else prompt])
+
+    def test_long_context_stops_at_32_mib_when_prompt_is_outside_the_tail(self):
+        with tempfile.TemporaryDirectory() as folder:
+            transcript = Path(folder) / 'chat.jsonl'
+            with transcript.open('wb') as stream:
+                stream.write((json.dumps(BACKGROUND) + '\n').encode())
+                stream.seek(33 * 1024 * 1024)
+                stream.write(('\n' + json.dumps(ASSISTANT) + '\n').encode())
+            entry = {'id': '%7', 'agent': 'claude', 'transcript': str(transcript)}
+            with patch.object(server, '_transcript_tail_records', wraps=server._transcript_tail_records) as read:
+                reply, records = server.notification_context(entry)
+            self.assertEqual([call.args[1] for call in read.call_args_list],
+                             [256 * 1024, 1024 ** 2, 4 * 1024 ** 2, 16 * 1024 ** 2, 32 * 1024 ** 2])
+            self.assertEqual(classify('done', 'claude', records, reply), ('important', 'Done.'))
 
     def test_persistence_and_migration(self):
         with tempfile.TemporaryDirectory() as folder:

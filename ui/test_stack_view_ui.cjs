@@ -3,7 +3,7 @@
 const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, shotsDir, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, shotsDir, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const SHOTS = shotsDir('stack-view')
@@ -25,7 +25,7 @@ const fixture = {
   chat: { messages: [], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
-  prefs: { prefs: {}, version: 1 }, 'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
+  'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
   update: { current: '0.0.0', latest: '0.0.0', available: false }, host: { name: 'Test server', office: false },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, stream: {}, 'codex-runs': { pane: '%1', running: 0, runs: [] },
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
@@ -61,11 +61,13 @@ async function main() {
     page.on('pageerror', error => pageErrors.push(error.stack))
     if (process.env.DEBUG) page.on('console', message => { if (message.type() === 'error') console.log('console:', message.text().slice(0, 600)) })
     await page.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await page.route('**/*', async route => {
       const url = new URL(route.request().url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
+        if (endpoint === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
         if (['groups/close', 'groups/remove'].includes(endpoint) || (endpoint === 'session' && route.request().method() === 'DELETE')) {
           stackWrites.push({ endpoint, ...route.request().postDataJSON() })
           if (endpoint === 'groups/remove' || endpoint === 'groups/close' && !allowStackClose) {
@@ -95,11 +97,11 @@ async function main() {
       const off = new URL(location.href).searchParams.has('off')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'system', voiceOff: true, voiceSound: false, sideMode: 'sessions', ...off ? { headerSwipe: false } : {} }))
     })
-    const TABS = '.chat-panel .pane-tabs', SIDE = '.sidebar .session-groups'
+    const TABS = '.workspace-tabs > .pane-tabs', SIDE = '.sidebar .session-groups'
     const open = async (id, width = 1280, height = 800) => {
       await page.setViewportSize({ width, height })
       await page.goto(`${origin}/chat/?session=${encodeURIComponent(id)}`, { waitUntil: 'load' })
-      await page.locator('.chat-panel .group-switch:visible').first().waitFor()
+      await page.locator(width < 900 ? '.chat-panel .group-switch:visible' : '.workspace-tabs .stack-pill').first().waitFor()
       await page.waitForFunction(id => { const head = document.querySelector('.chat-panel'); return head && (document.querySelector(`[data-pane="${id}"][aria-selected="true"]`) || document.querySelector('.sidebar [aria-current="page"]')?.textContent?.length) }, id)
     }
     // The item lies fully inside its scroll box (1 px for rounding).
@@ -109,14 +111,11 @@ async function main() {
       const a = strip.getBoundingClientRect(), b = element.getBoundingClientRect()
       return b.left >= a.left - 1 && b.right <= a.right + 1 && b.top >= a.top - 1 && b.bottom <= a.bottom + 1 ? true : `item ${Math.round(b.left)}..${Math.round(b.right)} x ${Math.round(b.top)}..${Math.round(b.bottom)}, box ${Math.round(a.left)}..${Math.round(a.right)} x ${Math.round(a.top)}..${Math.round(a.bottom)}`
     }, [box, item])
-    const switcher = page.locator('.chat-panel .group-switch')
-    const picker = page.getByRole('dialog', { name: 'Stacks', exact: true })
-    const current = () => switcher.locator('.group-name').textContent()
+    const currentStack = page.locator('.workspace-tabs .tab-stack:has([role=tab][aria-selected=true], .stack-pill[data-shows-chat]) .group-name')
+    const current = () => currentStack.textContent()
     const switchTo = async name => {
-      await switcher.click()
-      await picker.getByRole('button', { name: new RegExp('^' + name) }).click()
-      await picker.waitFor({ state: 'hidden' })
-      await switcher.locator('.group-name').filter({ hasText: name }).waitFor()
+      await page.locator(`${SIDE} .pane-stack-head`, { hasText: name }).click()
+      await currentStack.filter({ hasText: name }).waitFor()
     }
 
     // Switch to a stack at the end and in the middle of a long picker.
@@ -129,10 +128,10 @@ async function main() {
     check('a middle stack opens its tab', await current() === 'Backlog and planning')
 
     await open('%28')
-    check('a direct open of a tab shows its stack in the switcher', await current() === 'Customer follow-ups')
+    check('a direct open of a tab shows its stack on the workspace row', await current() === 'Customer follow-ups')
     await open('%12')
     check('a direct open of the last tab of a long stack shows that tab in the tab strip', await inView(TABS, '[role="tab"][aria-selected="true"]') === true)
-    check('and its stack in the switcher', await current() === 'Ship')
+    check('and its stack on the workspace row', await current() === 'Ship')
 
     for (const [wide, id, name] of [[1500, '%28', 'Customer follow-ups'], [1280, '%12', 'Ship']]) {
       await open(id, wide)
@@ -142,7 +141,7 @@ async function main() {
         const tab = document.querySelector('.pane-tabs [aria-selected=true]')?.getBoundingClientRect()
         return innerWidth === 1000 && strip && tab && tab.left >= strip.left - 1 && tab.right <= strip.right + 1
       })
-      check(`${wide} -> 1000 px keeps the open stack and tab in view`, await current() === name && await switcher.isVisible())
+      check(`${wide} -> 1000 px keeps the open stack and tab in view`, await current() === name && await currentStack.isVisible())
     }
 
     await page.locator(TABS).evaluate(element => { element.scrollLeft = 0 })
@@ -150,15 +149,12 @@ async function main() {
     await switchTo('Ship')
     check('back in Ship, the open tab is still in view', await inView(TABS, '[role="tab"][aria-selected="true"]') === true)
 
-    // The sidebar and the picker use the same stack order.
+    // The sidebar and the workspace row use the same stack order.
     await open('%28', 1280, 700)
     const sideStacks = await page.locator(`${SIDE} .pane-stack-head .pane-child-name`).allTextContents()
-    await switcher.click()
-    await picker.waitFor()
-    const rowStacks = await picker.locator('button[data-group-drop] .group-name').allTextContents()
-    check('the sidebar lists the stacks in the picker order', JSON.stringify(sideStacks) === JSON.stringify(rowStacks), `${sideStacks} / ${rowStacks}`)
-    await page.keyboard.press('Escape')
-    await picker.waitFor({ state: 'hidden' })
+    const rowStacks = await page.locator('.workspace-tabs .stack-pill .group-name').allTextContents()
+    check('the named stacks have the same order in the sidebar and workspace row', sideStacks[0] === 'Unstacked' &&
+      rowStacks.at(-1) === 'Unstacked' && JSON.stringify(sideStacks.slice(1)) === JSON.stringify(rowStacks.slice(0, -1)), `${sideStacks} / ${rowStacks}`)
     const stack = (name, side = SIDE) => page.locator(`${side} .pane-stack`, { has: page.locator('.pane-stack-head .pane-child-name', { hasText: name }) })
     const ship = stack('Ship')
     const shipFold = ship.locator('.pane-stack-fold')
@@ -289,7 +285,7 @@ async function main() {
 
     // A stack heading opens that stack, like a stack in the header.
     await page.locator(`${SIDE} .pane-stack-head`, { hasText: 'Voice and dictation' }).click()
-    await switcher.locator('.group-name').filter({ hasText: 'Voice and dictation' }).waitFor()
+    await currentStack.filter({ hasText: 'Voice and dictation' }).waitFor()
     check('a sidebar stack heading opens its stack', await current() === 'Voice and dictation')
     // Alt+Down steps through tab rows only, never onto a heading.
     const rows = await page.evaluate(() => [...document.querySelectorAll('.sidebar .session-groups .pane-children button[data-select-pane]')].length)
@@ -307,8 +303,7 @@ async function main() {
       pane('%83', 'Task shell', { group: 'g00000002', agent: 'shell', thread: null, state: 'Unavailable', writable: false }),
     ] }
     await open('%88')
-    await switcher.click()
-    await picker.getByRole('button', { name: 'Actions for Tether bugs', exact: true }).click()
+    await page.locator('.workspace-tabs .stack-pill[data-group-drop=g00000001]').click({ button: 'right' })
     const stackDialog = page.getByRole('dialog', { name: 'Tether bugs' })
     await stackDialog.getByRole('button', { name: 'Close all tabs…' }).click()
     await stackDialog.getByRole('button', { name: 'Close 1 tab' }).click()

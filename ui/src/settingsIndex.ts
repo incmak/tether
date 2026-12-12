@@ -1,4 +1,4 @@
-import { Bell, Bot, Brain, Clock, Globe, GitMerge, History, Info, Keyboard, Mic, Palette, PanelsTopLeft, Sparkles, SquareMousePointer } from 'lucide-react'
+import { Bell, Bot, Brain, Clock, Gauge, Globe, GitMerge, History, Info, Keyboard, Mic, Palette, PanelsTopLeft, Sparkles, SquareMousePointer, Wallet } from 'lucide-react'
 
 // One row per page in the Settings nav, in nav order. A small heading names each section above its first page.
 // Ids are stable: Settings `start` and tests use them. A page's description is its subtitle and its phone index line.
@@ -6,10 +6,12 @@ export const SETTINGS_GROUPS = [
   { id: 'general', section: 'Tether', title: 'General', description: 'Time zone, default folder and restarts', icon: Globe },
   { id: 'appearance', section: 'Tether', title: 'Appearance', description: 'Theme, colors, text size, layout and app icon', icon: Palette },
   { id: 'workspace', section: 'Tether', title: 'Sidebar & chat', description: 'Session order, tab bar, replies and attention', icon: PanelsTopLeft },
-  { id: 'voice', section: 'Tether', title: 'Voice', description: 'Microphone, read aloud and the assistant', icon: Mic },
-  { id: 'notifications', section: 'Tether', title: 'Notifications', description: 'Push alerts on your devices', icon: Bell },
-  { id: 'agents', section: 'Agents', title: 'Autonomy', description: 'How far agents go alone, setup and done tasks', icon: Bot },
-  { id: 'helpers', section: 'Agents', title: 'Models & helpers', description: 'Main model, advisors, reviewers and Codex', icon: Sparkles },
+  { id: 'voice', section: 'Tether', title: 'Voice', description: 'Microphone, read aloud, the assistant and its history', icon: Mic },
+  { id: 'notifications', section: 'Tether', title: 'Notifications', description: 'Push alerts and urgent calls', icon: Bell },
+  { id: 'agents', section: 'Agents', title: 'Autonomy', description: 'How far agents go alone, setup, watches and done tasks', icon: Bot },
+  { id: 'helpers', section: 'Agents', title: 'Agents & roles', description: 'Roles, sign-ins, advisors, reviewers and implementer lane', icon: Sparkles },
+  { id: 'optimize', section: 'Agents', title: 'Optimizations', description: 'Smaller context, capped effort, fewer tools and reused tabs', icon: Gauge },
+  { id: 'spend', section: 'Agents', title: 'Spend limits', description: 'Daily limits for paid sign-ins', icon: Wallet },
   { id: 'gates', section: 'Agents', title: 'Commit & merge', description: 'The commit gate and auto-merge', icon: GitMerge },
   { id: 'upkeep', section: 'Agents', title: 'Learning & upkeep', description: 'Lessons, clean-up and the daily ops report', icon: Brain },
   { id: 'browser', section: 'Agents', title: 'Shared browser', description: 'The browser that agents use', icon: SquareMousePointer },

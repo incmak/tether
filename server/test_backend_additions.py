@@ -1,5 +1,7 @@
 """Backend routes use in-memory requests and mocked tmux, never live panes."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from functools import partial
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -7,23 +9,28 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import unittest
-from unittest.mock import patch, Mock
+from unittest.mock import DEFAULT, patch, Mock
 from urllib.parse import urlencode
 
 import history
 import chat_hidden
 import paths
+import plan_usage
 import server
 import terminal_input
 from own_time import own_time
 
 CHAT = '12345678-1234-1234-1234-123456789abc'
 OTHER = '87654321-1234-1234-1234-123456789abc'
+OWNER_READ = [paths.TMUX, 'list-panes', '-a', '-F', '#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{@tether_sleep}']
+AGY_TRUST_FIXTURES = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust'
 
 
 class BackendTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(server.sleep_state, '_resume_reservations', {}))
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         self.root = Path(self.folder.name)
@@ -39,7 +46,8 @@ class BackendTests(unittest.TestCase):
         self.addCleanup(history._previews.clear)
         self.run = self.enterContext(patch.object(server.subprocess, 'run'))
         self.run.return_value = subprocess.CompletedProcess([], 0, stdout='%13\n', stderr='')
-        self.entries = self.enterContext(patch.object(server, 'sessions', return_value=[{'id': '%12', 'thread': CHAT, 'writable': True}]))
+        self.entries = self.enterContext(patch.object(server, 'sessions', return_value=[
+            {'id': '%12', 'agent': 'claude', 'thread': CHAT, 'writable': True}]))
         self.verify = self.enterContext(patch.object(server, 'verify'))
 
     def transcript(self, records, identifier=CHAT):
@@ -77,86 +85,352 @@ class BackendTests(unittest.TestCase):
         getattr(handler, 'do_' + method)()
         return handler.respond.call_args.args if handler.respond.called else None
 
+    def mock_resume_tmux(self, *launch_results):
+        self.enterContext(patch.object(server.sleep_state, 'process_argv', return_value=('/bin/sh',)))
+        results = iter(launch_results)
+
+        def run(argv, **kwargs):
+            self.assertTrue(server.SEND_LOCK.locked())
+            if argv == OWNER_READ:
+                rows = ''.join(f"{entry['id']}\t{pid}\t0\t\n"
+                               for pid, entry in enumerate(self.entries.return_value, start=100))
+                return subprocess.CompletedProcess(argv, 0, stdout=rows, stderr='')
+            result = next(results, DEFAULT)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        self.run.side_effect = run
+
     def test_control_c_uses_existing_guards_and_tmux_key(self):
-        self.assertEqual(self.request('/mobile/api/key', {'session': '%12', 'thread': CHAT, 'key': 'C-c'})[0], 200)
+        entry = {'id': '%12', 'agent': 'claude', 'thread': CHAT, 'writable': True}
+        self.entries.return_value = [entry]
+        body = {'session': '%12', 'thread': CHAT, 'key': 'C-c', 'holdEpoch': server.ask_bridge.pending.epoch('%12')}
+        self.assertEqual(self.request('/mobile/api/key', body)[0], 200)
         self.verify.assert_called_once()
         self.assertEqual(self.run.call_args.args[0], [paths.TMUX, 'send-keys', '-t', '%12', 'C-c'])
         self.assertEqual(self.request('/mobile/api/key', {'session': '%12', 'key': 'C-c'})[0], 409)
         self.assertEqual(self.request('/mobile/api/key', {'session': '%12', 'thread': CHAT, 'key': 'C-z'})[0], 400)
 
+    def test_antigravity_trust_rejects_escape_and_control_c_without_sending_keys(self):
+        self.entries.return_value = [{'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}]
+        fixtures = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust'
+        self.run.return_value.stdout = (fixtures / 'trust_50.ansi').read_text()
+        for key in ('Escape', 'C-c'):
+            with self.subTest(key=key):
+                self.run.reset_mock()
+                body = {'session': '%12', 'thread': CHAT, 'key': key, 'escape': 'key',
+                        'holdEpoch': server.ask_bridge.pending.epoch('%12')}
+                self.assertEqual(self.request('/mobile/api/key', body), (409, {
+                    'error': 'Antigravity is asking whether to trust this folder. Answer with Yes or No in the chat; '
+                             'Esc and other keys close Antigravity here.',
+                }))
+                self.assertEqual([call.args[0][1] for call in self.run.call_args_list], ['capture-pane'])
+
+    def test_antigravity_idle_screen_allows_escape(self):
+        self.entries.return_value = [{'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}]
+        fixtures = Path(__file__).with_name('fixtures') / 'antigravity_1.5.25_trust'
+        self.run.return_value.stdout = (fixtures / 'after_yes_120.txt').read_text()
+        body = {'session': '%12', 'thread': CHAT, 'key': 'Escape', 'escape': 'key',
+                'holdEpoch': server.ask_bridge.pending.epoch('%12')}
+        self.assertEqual(self.request('/mobile/api/key', body), (200, {'accepted': True}))
+        self.assertEqual([call.args[0] for call in self.run.call_args_list], [
+            [paths.TMUX, 'capture-pane', '-e', '-p', '-t', '%12'],
+            [paths.TMUX, 'send-keys', '-t', '%12', 'Escape'],
+        ])
+
+    def test_antigravity_trust_fragments_reject_key_and_type(self):
+        self.entries.return_value = [{'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}]
+        self.enterContext(patch.object(terminal_input, 'verify', self.verify))
+        self.enterContext(patch.object(server, 'type_text', partial(terminal_input.type_text, run=self.run)))
+        rows = (AGY_TRUST_FIXTURES / 'trust_36.txt').read_text().splitlines()
+        question = rows.index('Do you trust the contents of this')
+        permission = rows.index('Antigravity CLI requires permission')
+        footer = rows.index('  ↑/↓ Navigate · enter Confirm')
+        for fragment, window in (
+            ('wrapped question', rows[question:question + 2]),
+            ('permission text', rows[permission:permission + 3]),
+            ('footer', rows[footer:footer + 1]),
+            ('folder path', rows[2:3]),
+            ('options', rows[permission + 4:footer]),
+            ('blank', rows[1:2]),
+        ):
+            self.run.return_value.stdout = '\n'.join(window)
+            for route, fields in (('key', {'key': 'Escape', 'escape': 'key'}), ('type', {'text': 'hello', 'enter': True})):
+                with self.subTest(fragment=fragment, route=route):
+                    self.run.reset_mock()
+                    result = self.request('/mobile/api/' + route, {'session': '%12', 'thread': CHAT, **fields})
+                    self.assertEqual(result, (409, {
+                        'error': 'Tether cannot read this Antigravity screen, so it did not send the key. '
+                                 'Open the terminal to check. An Antigravity update may have changed its screen.',
+                    }))
+                    self.assertEqual([call.args[0][1] for call in self.run.call_args_list], ['capture-pane'])
+
+    def test_antigravity_trust_text_cannot_prove_a_panel(self):
+        self.entries.return_value = [{'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}]
+        screen = (AGY_TRUST_FIXTURES / 'trust_50.txt').read_text()
+        before_choices = screen.split('> Yes, I trust this folder', 1)[0]
+        footer = 'Keyboard: ↑/↓ Navigate ←/→ Switch View esc Close'
+        for name, frame in (
+            ('clipped, panel text in folder path', before_choices.replace(
+                '/workspace/probe', '/workspace/general commands shortcuts')),
+            ('clipped, help footer', before_choices + footer + '\n'),
+            ('full card, help footer', screen.replace('  ↑/↓ Navigate · enter Confirm', footer)),
+        ):
+            with self.subTest(frame=name):
+                self.run.reset_mock()
+                self.run.return_value.stdout = frame
+                status, _ = self.request('/mobile/api/key', {'session': '%12', 'thread': CHAT, 'key': 'Escape', 'escape': 'key'})
+                self.assertEqual((status, [call.args[0][1] for call in self.run.call_args_list]),
+                                 (409, ['capture-pane']))
+
+    def test_antigravity_lone_close_hint_refuses_escape(self):
+        self.entries.return_value = [{'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}]
+        for frame in ('esc Close\n', 'Unrelated text\n  esc Close\n'):
+            with self.subTest(frame=frame):
+                self.run.reset_mock()
+                self.run.return_value.stdout = frame
+                status, _ = self.request('/mobile/api/key', {'session': '%12', 'thread': CHAT, 'key': 'Escape', 'escape': 'key'})
+                self.assertEqual((status, [call.args[0][1] for call in self.run.call_args_list]),
+                                 (409, ['capture-pane']))
+
+    def test_antigravity_quoted_trust_question_allows_key_and_type(self):
+        self.entries.return_value = [{'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}]
+        self.enterContext(patch.object(terminal_input, 'verify', self.verify))
+        self.enterContext(patch.object(server, 'type_text', partial(terminal_input.type_text, run=self.run)))
+        screen = (AGY_TRUST_FIXTURES / 'after_yes_120.txt').read_text()
+        self.run.return_value.stdout = screen.replace(
+            '\n>\n', '\n> Explain the prompt "Do you trust the contents of this project?"\n')
+        body = {'session': '%12', 'thread': CHAT}
+        for route, fields, keys in (
+            ('key', {'key': 'Escape', 'escape': 'key'}, [['%12', 'Escape']]),
+            ('type', {'text': 'hello', 'enter': True}, [['%12', '-l', '--', 'hello'], ['%12', 'Enter']]),
+        ):
+            with self.subTest(route=route):
+                self.run.reset_mock()
+                self.assertEqual(self.request('/mobile/api/' + route, {**body, **fields}), (200, {'accepted': True}))
+                self.assertEqual([call.args[0][3:] for call in self.run.call_args_list
+                                  if call.args[0][1] == 'send-keys'], keys)
+
+    def test_antigravity_unknown_screen_message_names_version(self):
+        entry = {'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}
+        self.entries.return_value = [entry]
+        self.enterContext(patch.object(terminal_input, 'verify', self.verify))
+        self.enterContext(patch.object(server, 'type_text', partial(terminal_input.type_text, run=self.run)))
+        version = self.enterContext(patch.object(terminal_input, '_agent_version', return_value='1.5.25'))
+        self.run.return_value.stdout = 'Unexpected terminal output\n'
+        for route, fields in (('key', {'key': 'Escape', 'escape': 'key'}), ('type', {'text': 'hello', 'enter': True})):
+            with self.subTest(route=route):
+                version.reset_mock()
+                self.run.reset_mock()
+                result = self.request('/mobile/api/' + route, {'session': '%12', 'thread': CHAT, **fields})
+                self.assertEqual(result, (409, {
+                    'error': 'Tether cannot read this Antigravity screen, so it did not send the key. '
+                             'Open the terminal to check. Antigravity 1.5.25 may have changed its screen.',
+                }))
+                version.assert_called_once_with(entry)
+                self.assertEqual([call.args[0][1] for call in self.run.call_args_list], ['capture-pane'])
+
+    def test_antigravity_type_refuses_trust_and_allows_idle(self):
+        entry = {'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}
+        self.entries.return_value = [entry]
+        self.enterContext(patch.object(terminal_input, 'verify', self.verify))
+        self.enterContext(patch.object(server, 'type_text', partial(terminal_input.type_text, run=self.run)))
+        body = {'session': '%12', 'thread': CHAT, 'text': 'hello', 'enter': True}
+        self.run.return_value.stdout = (AGY_TRUST_FIXTURES / 'trust_50.txt').read_text()
+        for enter in (True, False):
+            with self.subTest(enter=enter):
+                self.run.reset_mock()
+                code, payload = self.request('/mobile/api/type', {**body, 'enter': enter})
+                self.assertEqual(code, 409)
+                self.assertIn('Answer with Yes or No in the chat', payload['error'])
+                self.assertEqual([call.args[0][1] for call in self.run.call_args_list], ['capture-pane'])
+        self.run.reset_mock()
+        code, payload = self.request('/mobile/api/type', {**body, 'login_url': 'https://example.com/signin'})
+        self.assertEqual(code, 503)
+        self.assertIn('The sign-in prompt changed', payload['error'])
+        self.run.assert_not_called()
+
+        self.run.return_value.stdout = (AGY_TRUST_FIXTURES / 'after_yes_120.txt').read_text()
+        self.assertEqual(self.request('/mobile/api/type', body), (200, {'accepted': True}))
+        self.assertEqual([call.args[0][3:] for call in self.run.call_args_list if call.args[0][1] == 'send-keys'], [
+            ['%12', '-l', '--', 'hello'], ['%12', 'Enter'],
+        ])
+
+    def test_antigravity_trust_blocks_other_terminal_write_routes(self):
+        self.entries.return_value = [
+            {'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'owner_pid': 811, 'writable': True},
+        ]
+        self.run.return_value.stdout = (AGY_TRUST_FIXTURES / 'trust_50.txt').read_text()
+        self.enterContext(patch.object(terminal_input, 'verify', self.verify))
+        self.enterContext(patch.multiple(
+            server, live_status=partial(terminal_input.live_status, run=self.run),
+            terminal_submit=partial(terminal_input.submit, run=self.run),
+            menu_choose=partial(terminal_input.menu_choose, run=self.run),
+            picker_choose=partial(terminal_input.picker_choose, run=self.run),
+            terminal_clear_draft=partial(terminal_input.clear_draft, run=self.run),
+        ))
+        self.enterContext(patch.multiple(
+            server.model_picker, options=partial(server.model_picker.options, run=self.run),
+            apply=partial(server.model_picker.apply, run=self.run),
+        ))
+        body = {'session': '%12', 'thread': CHAT}
+        for route, fields, status, error in (
+            ('message', {'message': 'hello'}, 503, 'Respond to the pending approval'),
+            ('message', {'message': '/help'}, 503, 'Respond to the pending approval'),
+            ('menu', {'choice': 1, 'revision': 'a' * 64}, 409, 'changed'),
+            ('pick', {'row': 0, 'labels': ['Yes, I trust this folder'], 'heading': 'Trust'}, 503,
+             'The list is no longer open'),
+            ('model-options', {}, 503, 'waiting for you'),
+            ('model', {'model': '0', 'label': 'Gemini 4 Hydrogen'}, 503, 'waiting for you'),
+            ('mode', {'mode': 'plan'}, 503, 'Respond to the pending approval'),
+            ('key', {'key': 'Escape', 'escape': 'key'}, 409, 'Answer with Yes or No in the chat'),
+            ('clear-draft', {}, 503, 'Respond to the pending approval'),
+            ('unqueue', {}, 400, 'Invalid message'),
+        ):
+            with self.subTest(route=route, fields=fields):
+                self.run.reset_mock()
+                code, payload = self.request('/mobile/api/' + route, {**body, **fields})
+                self.assertEqual(code, status, payload)
+                self.assertIn(error, payload['error'])
+                self.assertTrue({'send-keys', 'paste-buffer'}.isdisjoint(
+                    call.args[0][1] for call in self.run.call_args_list))
+
     def test_stop_escape_returns_restored_text_under_send_lock(self):
-        import terminal_input as terminal
         entry = {'id': '%12', 'agent': 'claude', 'thread': CHAT, 'writable': True}
         self.entries.return_value = [entry]
-        body = {'session': '%12', 'thread': CHAT, 'key': 'Escape', 'stop': True}
+        body = {'session': '%12', 'thread': CHAT, 'key': 'Escape', 'stop': True,
+                'holdEpoch': server.ask_bridge.pending.epoch('%12')}
 
-        def stop(config):
+        def stop(config, *, require_working):
             self.assertIs(config, entry)
             self.assertTrue(server.SEND_LOCK.locked())
-            self.verify.assert_called_once_with(entry)
+            self.assertTrue(require_working)
             return {'restored': 'write about rivers'}
 
-        with patch.object(terminal, 'stop_turn', side_effect=stop) as restore:
+        with patch.object(terminal_input, 'stop_turn', side_effect=stop) as restore:
             self.assertEqual(self.request('/mobile/api/key', body),
                              (200, {'accepted': True, 'restored': 'write about rivers'}))
-            restore.assert_called_once_with(entry)
+            restore.assert_called_once_with(entry, require_working=True)
             self.run.assert_not_called()
             self.assertEqual(self.request('/mobile/api/key', {**body, 'thread': OTHER})[0], 409)
             self.assertEqual(self.request('/mobile/api/key', body, headers={'X-Codex-Mobile': ''})[0], 403)
             self.assertEqual(restore.call_count, 1)
 
     def test_stop_restoration_requires_claude_escape_and_literal_true(self):
-        import terminal_input as terminal
         entry = {'id': '%12', 'agent': 'claude', 'thread': CHAT, 'writable': True}
         self.entries.return_value = [entry]
-        with patch.object(terminal, 'stop_turn') as restore, \
-                patch.object(terminal, 'drop_double_escape', return_value=False):
-            for agent, key, flag in (('claude', 'Escape', 1), ('claude', 'Escape', False),
-                                     ('claude', 'C-c', True), ('codex', 'Escape', True),
-                                     ('antigravity', 'Escape', True)):
-                entry['agent'] = agent
-                body = {'session': '%12', 'thread': CHAT, 'key': key, 'stop': flag}
-                self.assertEqual(self.request('/mobile/api/key', body), (200, {'accepted': True}))
-                self.assertEqual(self.run.call_args.args[0][-1], key)
+        hold_epoch = server.ask_bridge.pending.epoch('%12')
+        with (patch.object(terminal_input, 'stop_turn') as restore,
+              patch.object(terminal_input, 'stop_antigravity', return_value={}) as stop_agy):
+            for agent, key, flag, status in (('claude', 'Escape', 1, 409), ('claude', 'Escape', False, 409),
+                                             ('claude', 'C-c', True, 200), ('codex', 'Escape', True, 200),
+                                             ('antigravity', 'Escape', 1, 409), ('antigravity', 'Escape', False, 409),
+                                             ('antigravity', 'Escape', None, 409), ('antigravity', 'C-c', True, 200),
+                                             ('antigravity', 'Escape', True, 200)):
+                with self.subTest(agent=agent, key=key, stop=flag):
+                    entry['agent'] = agent
+                    if agent == 'antigravity':
+                        busy = AGY_TRUST_FIXTURES.with_name('antigravity_1.5.25_busy') / 'busy_before_send.ansi'
+                        self.run.return_value.stdout = busy.read_text()
+                    body = {'session': '%12', 'thread': CHAT, 'key': key, 'stop': flag, 'holdEpoch': hold_epoch}
+                    self.run.reset_mock()
+                    code, payload = self.request('/mobile/api/key', body)
+                    self.assertEqual(code, status)
+                    if status == 409:
+                        # B911: Claude's prompt check, or an Antigravity Escape from a page older than the Stop check.
+                        self.assertIn('The terminal prompt changed' if agent == 'claude' else 'This page is out of date',
+                                      payload['error'])
+                        self.run.assert_not_called()
+                        stop_agy.assert_not_called()
+                    else:
+                        self.assertEqual(payload, {'accepted': True})
+                        if agent == 'antigravity' and key == 'Escape' and flag is True:
+                            stop_agy.assert_called_once_with(entry)
+                            self.run.assert_not_called()
+                        else:
+                            stop_agy.assert_not_called()
+                            self.assertEqual(self.run.call_args.args[0][-1], key)
             restore.assert_not_called()
 
-    def test_double_escape_guard_uses_a_fake_clock_and_keeps_response_contract(self):
-        import terminal_input as terminal
-        entry = {'id': '%esc-guard', 'agent': 'claude', 'thread': CHAT, 'writable': True}
+    def test_antigravity_stop_refusal_uses_screen_guard_under_send_lock(self):
+        entry = {'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}
         self.entries.return_value = [entry]
-        body = {'session': entry['id'], 'thread': CHAT, 'key': 'Escape'}
+        body = {'session': '%12', 'thread': CHAT, 'key': 'Escape'}
+        path = Path(__file__).parent / 'fixtures/antigravity_1.5.22_working/idle_after_escape_draft.ansi'
+        screen = terminal_input.ANSI_SGR.sub('', path.read_text())
+        guard = server.screen_write
+        guarded = False
+
+        @contextmanager
+        def screen_write(config, payload):
+            nonlocal guarded
+            with guard(config, payload):
+                guarded = True
+                try:
+                    yield
+                finally:
+                    guarded = False
+
+        def capture(config, run, *, join_wrapped=False, styled=False):
+            self.assertIs(config, entry)
+            self.assertTrue(join_wrapped or styled)  # Stop joins wrapped rows; B811's key check reads styled rows
+            self.assertTrue(server.SEND_LOCK.locked())
+            self.assertTrue(guarded)
+            return screen
+
+        with (patch.object(server, 'screen_write', screen_write),
+              patch.object(terminal_input, 'verify'),
+              patch.object(terminal_input, 'capture', side_effect=capture) as read):
+            self.assertEqual(self.request('/mobile/api/key', {**body, 'stop': True}),
+                             (409, {'error': 'Antigravity already finished this turn, so Tether did not send Escape.'}))
+            read.assert_called_once()
+            self.run.assert_not_called()
+            read.reset_mock()
+            # A page from before the Stop check sends Stop as a bare Escape (React) or with stop false (legacy).
+            for old in (body, {**body, 'stop': False}, {**body, 'escape': 'Escape'}):
+                with self.subTest(old=old):
+                    self.assertEqual(self.request('/mobile/api/key', old),
+                                     (409, {'error': server.AGY_ESCAPE_OLD_PAGE}))
+            read.assert_not_called()
+            self.run.assert_not_called()
+            self.assertEqual(self.request('/mobile/api/key', {**body, 'escape': 'key'}), (200, {'accepted': True}))
+            read.assert_called_once()  # B811: the marked Escape key checks the screen it goes to
+            self.run.assert_called_once_with([paths.TMUX, 'send-keys', '-t', '%12', 'Escape'],
+                                            check=True, capture_output=True, timeout=5)
+
+    def test_double_escape_guard_uses_a_fake_clock(self):
+        entry = {'id': '%esc-guard', 'agent': 'claude', 'thread': CHAT, 'writable': True}
         screen = ['──────────\n❯ \n──────────\n']
         clock = [100.0]
-        with patch.dict(terminal._escape_seen, clear=True), \
-                own_time(terminal, monotonic=Mock(side_effect=lambda: clock[0])), \
-                patch.object(terminal, 'capture', side_effect=lambda *args, **kwargs: screen[0]), \
-                patch('builtins.print') as log:
-            def press():
-                self.run.reset_mock()
-                self.assertEqual(self.request('/mobile/api/key', body), (200, {'accepted': True}))
-                return [call.args[0][-1] for call in self.run.call_args_list if 'send-keys' in call.args[0]]
+        with patch.dict(terminal_input._escape_seen, clear=True), \
+                own_time(terminal_input, monotonic=Mock(side_effect=lambda: clock[0])), \
+                patch.object(terminal_input, 'capture', side_effect=lambda *args, **kwargs: screen[0]):
+            def dropped():
+                return terminal_input.drop_double_escape(entry, self.run)
 
-            self.assertEqual(press(), ['Escape'])
+            self.assertFalse(dropped())
             clock[0] += .5
-            self.assertEqual(press(), [])
-            log.assert_called_once()
-            self.assertIn('Escape', log.call_args.args[0])
+            self.assertFalse(dropped())
+            terminal_input.escape_sent(entry)
+            clock[0] += .5
+            self.assertTrue(dropped())
             clock[0] += 1.0
-            self.assertEqual(press(), ['Escape'])
+            self.assertFalse(dropped())
+            terminal_input.escape_sent(entry)
             clock[0] += .2
             screen[0] = '──────────\n❯ Keep this draft\n──────────\n'
-            self.assertEqual(press(), ['Escape'])
+            self.assertFalse(dropped())
             clock[0] += .2
             screen[0] = (Path(__file__).parent / 'test_fixtures/pickers/claude_rewind_150x39.txt').read_text()
-            self.assertEqual(press(), ['Escape'])  # Esc must still cancel an open picker.
+            self.assertFalse(dropped())
             clock[0] += .2
             screen[0] = 'No input box on screen'
-            self.assertEqual(press(), ['Escape'])
+            self.assertFalse(dropped())
             clock[0] += .2
             screen[0] = '──────────\n❯ \n──────────\n'
             entry['agent'] = 'codex'
-            self.assertEqual(press(), ['Escape'])
-            log.assert_called_once()
+            self.assertFalse(dropped())
 
     def test_chat_folder_validates_and_resolves(self):
         self.assertEqual(server.chat_folder('~'), str(self.root.resolve()))
@@ -230,6 +504,7 @@ class BackendTests(unittest.TestCase):
         self.verify.assert_not_called()
 
     def test_pane_name_sets_and_clears_a_tmux_pane_option(self):
+        self.entries.return_value = [{'id': '%12', 'agent': 'shell', 'writable': False}]
         self.assertEqual(self.request('/mobile/api/pane-name', {'pane': '%12', 'name': ' build logs '}), (200, {'pane': '%12', 'name': 'build logs'}))
         command = self.run.call_args_list[0].args[0]
         self.assertEqual(command[:7], [paths.TMUX, 'set-option', '-p', '-t', '%12', '@chat_name', 'build logs'])
@@ -335,24 +610,312 @@ class BackendTests(unittest.TestCase):
             agent.assert_called_once_with(claude, 'shop')
             self.assertEqual(self.run.call_args.args[0][1:7], ['set-option', '-p', '-t', '%12', '@chat_name', 'shop'])
 
-    def test_usage_summary_reads_claude_and_codex_reports(self):
-        import agents
-        metrics = self.root / 'usage'
-        metrics.mkdir()
-        (metrics / 'a.json').write_text(json.dumps({'reported_at': 50, 'rate_limits': {
-            'five_hour': {'used_percentage': 12, 'resets_at': 200}, 'seven_day': {'used_percentage': 40, 'resets_at': 50}}}))
-        rates = self.root / 'codex_rates.json'
-        rates.write_text(json.dumps({'windows': [{'label': '168h', 'percent': 48.0, 'resets_at': 300}], 'reported_at': 'T'}))
-        with patch.object(agents, 'METRICS', metrics), patch.object(server, 'RATES_FILE', rates), \
-                patch.object(server.saved_accounts, 'switched_at', return_value=0):  # not this machine's account switches
-            report = server.usage_summary(now=100)
-        self.assertEqual(report['claude'], {'reported_at': 50, 'windows': [
-            {'label': '5h', 'percent': 12, 'resets_at': 200}, {'label': '7d', 'percent': 0, 'resets_at': None}]})
-        self.assertEqual(report['codex'], {'reported_at': 'T', 'windows': [{'label': '7d', 'percent': 48.0, 'resets_at': 300}]})
-        with patch.object(agents, 'METRICS', self.root / 'none'), patch.object(server, 'RATES_FILE', self.root / 'none.json'), \
-                patch.object(server, 'recent_rates', return_value=([], None)):
+    def test_usage_summary_displays_expired_windows_on_a_copy(self):
+        windows = [{'label': '5h', 'name': 'Current session', 'percent': 12, 'resets_at': 200,
+                    'period': 'session', 'headline': False, 'severity': 'normal'},
+                   {'label': '7d', 'name': 'Current week (all models)', 'percent': 40, 'resets_at': 50,
+                    'period': 'weekly', 'headline': True, 'severity': 'normal'}]
+        with patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', self.root / 'unused.json'):
             empty = server.usage_summary(now=100)
-        self.assertEqual((empty['claude'], empty['codex']), (None, None))
+            self.assertEqual((empty['claude'], empty['codex'], empty['gemini']), (None, None, None))
+            plan_usage.save('claude', {'reported_at': 45, 'source': 'live', 'session_limit': True, 'windows': windows})
+            report = server.usage_summary(now=100)['claude']
+            self.assertEqual(report['windows'], [windows[0], dict(windows[1], percent=0, resets_at=None)])
+            self.assertEqual(plan_usage.latest('claude')['windows'], windows)
+
+    def test_usage_summary_includes_google_gemini_quota_without_email(self):
+        agy_cache = self.root / 'antigravity'
+        agy_cache.mkdir(parents=True)
+        with patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', self.root / 'unused.json'):
+            self.assertIsNone(server.usage_summary(now=100)['gemini'])
+            # Non-Gemini buckets (3p-*) and model-specific sub-buckets do not duplicate Gemini Week/5h.
+            (agy_cache / '11111111-2222-4333-8444-555555555555.json').write_text(json.dumps({
+                'conversation_id': '11111111-2222-4333-8444-555555555555',
+                'reported_at': 95,
+                'email': 'private@example.com',
+                'quota': {
+                    'gemini-5h': {'remaining_fraction': 0.25, 'reset_time': '1970-01-01T00:05:00Z'},
+                    'gemini-weekly': {'remaining_fraction': 0.7, 'reset_time': 200},
+                    'gemini-argon-wtu-weekly': {'remaining_fraction': 0.0, 'reset_time': 250},
+                    '3p-weekly': {'remaining_fraction': 0.1, 'reset_time': 250},
+                },
+            }))
+            report = server.usage_summary(now=100)['gemini']
+            self.assertEqual(report, {
+                'windows': [
+                    {'label': '7d', 'name': 'Weekly limit', 'percent': 30.0, 'resets_at': 200,
+                     'period': 'weekly', 'headline': False, 'severity': None},
+                    {'label': '5h', 'name': '5h limit', 'percent': 75.0, 'resets_at': 300.0,
+                     'period': 'five_hour', 'headline': True, 'severity': None},
+                ],
+                'reported_at': 95,
+                'source': 'saved',
+                'session_limit': True,
+            })
+            self.assertNotIn('@', json.dumps(report))
+            # Expired Gemini windows reset to 0% on a copy.
+            after_reset = server.usage_summary(now=250)['gemini']
+            self.assertEqual(after_reset['windows'][0]['percent'], 0)
+            self.assertIsNone(after_reset['windows'][0]['resets_at'])
+            self.assertEqual(after_reset['windows'][1]['percent'], 75.0)
+
+    def test_gemini_cli_fallback_throttles_refreshes_and_keeps_email_out(self):
+        payload = {
+            'status': 'SUCCESS',
+            'email': 'private@example.com',
+            'command': {
+                'name': 'usage',
+                'data': {
+                    'groups': [
+                        {
+                            'name': 'Gemini Models',
+                            'buckets': [
+                                {'id': 'gemini-5h', 'name': 'Five Hour Limit Remaining', 'window': '5h',
+                                 'remaining_fraction': 0.86, 'reset_time': '2026-12-11T07:57:45Z'},
+                                {'id': 'gemini-weekly', 'name': 'Weekly Limit Remaining', 'window': 'weekly',
+                                 'remaining_fraction': 0.83, 'reset_time': '2026-12-17T08:08:39Z'},
+                                {'id': 'gemini-argon-wtu-weekly', 'name': 'Argon Weekly', 'window': 'weekly',
+                                 'remaining_fraction': 0.1, 'reset_time': '2026-12-17T08:08:39Z'},
+                            ],
+                        },
+                        {
+                            'name': 'Partner Models',
+                            'buckets': [
+                                {'id': '3p-weekly', 'name': 'Weekly', 'window': 'weekly',
+                                 'remaining_fraction': 0.2, 'reset_time': '2026-12-17T08:08:39Z'},
+                            ],
+                        },
+                    ],
+                },
+            },
+        }
+        calls = []
+
+        def ask():
+            calls.append(len(calls) + 1)
+            return payload
+
+        agy_cache = self.root / 'antigravity'
+        agy_cache.mkdir(parents=True)
+        with (patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', self.root / 'unused.json'),
+              patch.dict(server.antigravity._gemini_usage_cache, {}, clear=True)):
+            # Without Google sign-in token, fallback does not invoke agy.
+            res = server.antigravity.check_gemini_usage(600, now=1000, ask=ask, available=lambda: False)
+            self.assertEqual(calls, [])
+            self.assertIsNone(res['report'])
+            self.assertIsNone(res['error'])
+
+            # Fresh status report (< 10 min) satisfies passive check without calling agy.
+            server.antigravity._gemini_usage_cache.clear()
+            (agy_cache / '11111111-2222-4333-8444-555555555555.json').write_text(json.dumps({
+                'reported_at': 950,
+                'quota': {'gemini-weekly': {'remaining_fraction': 0.5, 'reset_time': 2000}},
+            }))
+            res = server.antigravity.check_gemini_usage(600, now=1000, ask=ask, available=lambda: True)
+            self.assertEqual(calls, [])
+            self.assertEqual(res['report']['source'], 'saved')
+
+            # Once status report is older than 10 min, fallback calls agy usage --json once.
+            res = server.antigravity.check_gemini_usage(600, now=1600, ask=ask, available=lambda: True)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(res['report']['source'], 'live')
+            self.assertEqual([(w['label'], w['period'], w['percent']) for w in res['report']['windows']], [
+                ('7d', 'weekly', 17.0),
+                ('5h', 'five_hour', 14.0),
+            ])
+            self.assertNotIn('@', json.dumps(res))
+
+            # Within 10 min passive window, no second call.
+            server.antigravity.check_gemini_usage(600, now=1800, ask=ask, available=lambda: True)
+            self.assertEqual(len(calls), 1)
+
+            # Manual Refresh (30 s) is throttled inside 30 s, then runs after 30 s.
+            server.antigravity.check_gemini_usage(30, now=1620, ask=ask, available=lambda: True)
+            self.assertEqual(len(calls), 1)
+            server.antigravity.check_gemini_usage(30, now=1635, ask=ask, available=lambda: True)
+            self.assertEqual(len(calls), 2)
+
+            # Errors never leak email addresses.
+            def fail_with_email():
+                raise RuntimeError('token failed for private@example.com')
+
+            err = server.antigravity.check_gemini_usage(30, now=1700, ask=fail_with_email, available=lambda: True)
+            self.assertIsNotNone(err['error'])
+            self.assertNotIn('@', err['error'])
+
+    def test_ask_gemini_usage_strips_paid_env_vars_and_uses_google_signin_only(self):
+        token = self.root / '.gemini/antigravity-cli/antigravity-oauth-token'
+        token.parent.mkdir(parents=True)
+        token.write_text(json.dumps({'id_token_email': 'user@example.com'}))
+        fake_env = {'PATH': '/usr/bin', 'HOME': str(self.root), 'GEMINI_API_KEY': 'secret',
+                    'GOOGLE_API_KEY': 'secret2', 'GOOGLE_APPLICATION_CREDENTIALS': '/tmp/sa.json',
+                    'GOOGLE_CLOUD_PROJECT': 'proj', 'AGY_CLI_CUSTOM': '1'}
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured['cmd'] = cmd
+            captured['kwargs'] = kwargs
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"groups": []}', stderr='')
+
+        with (patch.dict(os.environ, fake_env, clear=True),
+              patch.object(server.antigravity.antigravity_provider, 'agy_binary', return_value='/usr/local/bin/agy'),
+              patch.object(server.antigravity.subprocess, 'run', side_effect=fake_run)):
+            self.assertEqual(server.antigravity.ask_gemini_usage(timeout=9), {'groups': []})
+        self.assertEqual(captured['cmd'], ['/usr/local/bin/agy', 'usage', '--json'])
+        self.assertEqual(captured['kwargs']['timeout'], 9)
+        for forbidden in ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS',
+                          'GOOGLE_CLOUD_PROJECT', 'AGY_CLI_CUSTOM'):
+            self.assertNotIn(forbidden, captured['kwargs']['env'])
+
+    def test_usage_summary_passive_poll_triggers_background_refresh_for_stale_gemini(self):
+        started = threading.Event()
+        release = threading.Event()
+        workers = []
+
+        def create_worker(*args, **kwargs):
+            worker = threading.Thread(*args, **kwargs)
+            workers.append(worker)
+            return worker
+
+        def refresh(age):
+            started.set()
+            release.wait(5)
+
+        fresh = {'reported_at': 100, 'source': 'live', 'session_limit': False, 'windows': []}
+        with (patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', self.root / 'unused.json'),
+              patch.object(server, 'threading', Mock(Thread=create_worker)),
+              patch.object(server, '_usage_refresh_lock', threading.Lock()),
+              patch.object(server.claude_probe, 'usage_status', return_value=(0, None)),
+              patch.object(server.live_usage, 'usage_status', return_value=(0, None)),
+              patch.object(server.antigravity, 'gemini_usage_available', return_value=True),
+              patch.object(server.antigravity, 'gemini_usage_status', return_value=(0, None)),
+              patch.object(server, '_check_plan_usage', side_effect=refresh) as check):
+            for agent in ('claude', 'codex'):
+                plan_usage.save(agent, fresh)
+            try:
+                summary = server.usage_summary(now=200, live_age=600, wait=False)
+                self.assertIsNone(summary['gemini'])
+                self.assertTrue(started.wait(5))
+                self.assertEqual(len(workers), 1)
+                check.assert_called_once_with(600)
+            finally:
+                release.set()
+                for worker in workers:
+                    worker.join(5)
+
+    def test_ensure_status_line_adds_when_missing_and_preserves_existing(self):
+        agy_dir = self.root / '.gemini/antigravity-cli'
+        settings = agy_dir / 'settings.json'
+        script = self.root / 'server/antigravity_status.py'
+
+        # Not installed -> does nothing.
+        self.assertFalse(server.antigravity.ensure_status_line(self.root, binary=None, script=script))
+        self.assertFalse(settings.exists())
+
+        # Installed, settings.json exists with model + trustedWorkspaces and no statusLine -> adds statusLine.
+        agy_dir.mkdir(parents=True)
+        settings.write_text(json.dumps({'model': 'gemini-4-neon', 'trustedWorkspaces': ['/tmp/ws']}, indent=2) + '\n')
+        self.assertTrue(server.antigravity.ensure_status_line(self.root, binary='/usr/bin/agy', script=script))
+        updated = json.loads(settings.read_text())
+        self.assertEqual(updated['model'], 'gemini-4-neon')
+        self.assertEqual(updated['trustedWorkspaces'], ['/tmp/ws'])
+        self.assertEqual(updated['statusLine'], {
+            'type': 'command',
+            'command': f'{server.antigravity.sys.executable} {script}',
+            'enabled': True,
+            'stack_with_default': True,
+        })
+        self.assertTrue(settings.with_name('settings.json.before-tether').exists())
+
+        # Existing statusLine is never changed.
+        custom = json.dumps({'model': 'gemini-4-neon', 'statusLine': {'type': 'command', 'command': 'custom-bar'}})
+        settings.write_text(custom)
+        self.assertFalse(server.antigravity.ensure_status_line(self.root, binary='/usr/bin/agy', script=script))
+        self.assertEqual(settings.read_text(), custom)
+
+    def test_newest_codex_report_wins_and_old_labels_are_normalized(self):
+        rates = self.root / 'codex_rates.json'
+        sessions = paths.CODEX / 'sessions'
+        sessions.mkdir(parents=True)
+        rollout = sessions / 'rollout-current.jsonl'
+        older_rollout = sessions / 'rollout-rewritten.jsonl'
+
+        def record(percent, stamp):
+            primary = {'used_percent': percent, 'window_minutes': 10080, 'resets_at': 300} if percent is not None else None
+            return json.dumps({'timestamp': stamp, 'payload': {'type': 'token_count',
+                               'rate_limits': {'primary': primary, 'secondary': None}}})
+
+        rollout.write_text('\n'.join((record(50, 75), record(None, 99))))
+        older_rollout.write_text(record(65, 60))
+        os.utime(rollout, (100, 100))
+        os.utime(older_rollout, (101, 101))
+        saved = {'reported_at': '1970-01-01T00:01:10Z', 'windows': [
+            {'label': '168h', 'percent': 48, 'resets_at': 300}, {'label': '5h', 'percent': 0}]}
+        rates.write_text(json.dumps(saved))
+        weekly = {'label': '7d', 'name': 'Weekly limit', 'percent': 50, 'resets_at': 300,
+                  'period': 'weekly', 'headline': True, 'severity': None}
+        with patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', rates):
+            plan_usage.save('codex', {'windows': [dict(weekly, percent=30)], 'reported_at': 65,
+                                     'source': 'live', 'session_limit': False})
+            found = server.usage_summary(now=100)['codex']
+            self.assertEqual(found, {'windows': [weekly], 'reported_at': 75, 'source': 'saved', 'session_limit': False})
+            saved['reported_at'] = 76
+            rates.write_text(json.dumps(saved))
+            found = server.usage_summary(now=100)['codex']
+            self.assertEqual(found['windows'][0], dict(weekly, percent=48))
+            self.assertEqual(found['windows'][1]['period'], 'five_hour')
+            self.assertTrue(found['session_limit'])
+            live = {'windows': [dict(weekly, percent=92)], 'reported_at': 76, 'source': 'live', 'session_limit': False}
+            plan_usage.save('codex', live)
+            self.assertEqual(server.usage_summary(now=100)['codex'], live)
+
+    def test_usage_poll_returns_saved_reply_and_starts_only_one_background_check(self):
+        started = threading.Event()
+        release = threading.Event()
+        workers = []
+
+        def create_worker(*args, **kwargs):
+            worker = threading.Thread(*args, **kwargs)
+            workers.append(worker)
+            return worker
+
+        def refresh(age):
+            self.assertEqual(age, 600)
+            started.set()
+            release.wait(5)
+
+        cached = {'reported_at': 100, 'source': 'live', 'session_limit': False, 'windows': []}
+        with (patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', self.root / 'unused.json'),
+              patch.object(server, 'threading', Mock(Thread=create_worker)),
+              patch.object(server, '_usage_refresh_lock', threading.Lock()),
+              patch.object(server.claude_probe, 'usage_status', return_value=(0, None)),
+              patch.object(server.live_usage, 'usage_status', return_value=(0, None)),
+              patch.object(server, '_check_plan_usage', side_effect=refresh) as check):
+            for agent in ('claude', 'codex'):
+                plan_usage.save(agent, cached)
+            self.assertEqual(server.usage_summary(now=699, live_age=600, wait=False)['claude'], cached)
+            self.assertEqual(workers, [])
+            try:
+                self.assertEqual(server.usage_summary(now=700, live_age=600, wait=False)['claude'], cached)
+                self.assertTrue(started.wait(5))
+                self.assertTrue(workers[0].is_alive())
+                self.assertEqual(server.usage_summary(now=701, live_age=600, wait=False)['claude'], cached)
+                self.assertEqual(len(workers), 1)
+                check.assert_called_once_with(600)
+            finally:
+                release.set()
+                for worker in workers:
+                    worker.join(5)
+            self.assertFalse(workers[0].is_alive())
+            self.assertFalse(server._usage_refresh_lock.locked())
+
+    def test_usage_endpoint_selects_passive_poll_or_live_refresh(self):
+        with patch.object(server, 'usage_summary', return_value={}) as summary:
+            self.assertEqual(self.request('/mobile/api/usage', method='GET'), (200, {}))
+            summary.assert_called_once_with(live_age=600, wait=False)
+            summary.reset_mock()
+            self.assertEqual(self.request('/mobile/api/usage?live=1', method='GET'), (200, {}))
+            summary.assert_called_once_with(live_age=30, wait=True)
 
     def test_split_rejects_bad_input_and_reports_tmux_errors(self):
         for body in ({}, {'session': '%12'}, {'session': '%12', 'direction': 'left'}, {'session': '$1', 'direction': 'right'},
@@ -469,13 +1032,14 @@ class BackendTests(unittest.TestCase):
     def test_resume_uses_transcript_cwd_literal_text_enter_and_session_id(self):
         self.entries.return_value = []
         self.transcript([{'cwd': str(self.root)}])
-        self.run.side_effect = [subprocess.CompletedProcess([], 0, stdout='%13\n', stderr=''),
-                                subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 0),
-                                subprocess.CompletedProcess([], 0, stdout='$7\n')]
+        self.mock_resume_tmux(subprocess.CompletedProcess([], 0, stdout='%13\n', stderr=''),
+                              subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 0),
+                              subprocess.CompletedProcess([], 0, stdout='$7\n'))
         self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'name': 'past-chat'}),
                          (201, {'session': '$7', 'pane': '%13', 'name': 'past-chat'}))
         commands = [call.args[0] for call in self.run.call_args_list]
-        self.assertEqual(commands, [[paths.TMUX, 'new-session', '-d', '-s', 'past-chat', '-c', str(self.root), '-P', '-F', '#{pane_id}'],
+        self.assertEqual(commands, [OWNER_READ,
+                                    [paths.TMUX, 'new-session', '-d', '-s', 'past-chat', '-c', str(self.root), '-P', '-F', '#{pane_id}'],
                                     [paths.TMUX, 'send-keys', '-t', '%13', '-l', 'claude --resume ' + CHAT],
                                     [paths.TMUX, 'send-keys', '-t', '%13', 'Enter'],
                                     [paths.TMUX, 'display-message', '-p', '-t', '%13', '#{session_id}']])
@@ -483,9 +1047,13 @@ class BackendTests(unittest.TestCase):
 
     def test_resume_validation_fallback_duplicate_and_failures(self):
         self.entries.return_value = []
+        self.mock_resume_tmux()
         for identifier in ('../bad', '', None, 123):
             self.assertEqual(self.request('/mobile/api/resume', {'id': identifier, 'name': 'ok'})[0], 400)
+        self.run.assert_not_called()
         self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'name': 'ok'})[0], 404)
+        self.assertEqual([call.args[0] for call in self.run.call_args_list], [OWNER_READ])
+        self.run.reset_mock()
         self.transcript([{'cwd': str(self.root / 'missing')}])
         for name in ('../bad', '-bad', '', 'x' * 65, None):
             self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'name': name})[0], 400)
@@ -494,7 +1062,7 @@ class BackendTests(unittest.TestCase):
             self.run.return_value = subprocess.CompletedProcess([], 1, stdout='', stderr=error)
             self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'name': 'ok'})[0], status)
             self.assertEqual(self.run.call_args.args[0][6], str(paths.HOME))
-        self.run.side_effect = subprocess.TimeoutExpired('tmux', 5)
+        self.mock_resume_tmux(subprocess.TimeoutExpired('tmux', 5))
         self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'name': 'ok'})[0], 503)
 
     def test_codex_history_interactive_rows_titles_and_search_text(self):
@@ -808,10 +1376,10 @@ class BackendTests(unittest.TestCase):
         self.hide(kind='chat', agent='codex', id=CHAT, hidden=True)
         self.hide(kind='chat', agent='claude', id=CHAT, hidden=True)
         with patch.object(server.codex_provider, 'launch_profile', return_value=None):
-            self.run.side_effect = subprocess.CalledProcessError(1, 'tmux')
+            self.mock_resume_tmux(subprocess.CalledProcessError(1, 'tmux'))
             self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'agent': 'codex', 'name': 'past'})[0], 503)
             self.assertIn('codex:' + CHAT, chat_hidden.load()['chats'])
-            self.run.side_effect = None
+            self.mock_resume_tmux()
             self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'agent': 'codex', 'name': 'past'})[0], 201)
         self.assertNotIn('codex:' + CHAT, chat_hidden.load()['chats'])
         self.assertIn('claude:' + CHAT, chat_hidden.load()['chats'])
@@ -849,31 +1417,29 @@ class BackendTests(unittest.TestCase):
         self.entries.return_value = []
         self.codex_database([{}])
         for profile in (None, 'foundry'):
-            with self.subTest(profile=profile), patch.object(server.codex_provider, 'launch_profile', return_value=profile) as launch:
+            with self.subTest(profile=profile), patch.object(server.sleep_state, '_resume_reservations', {}), \
+                    patch.object(server.codex_provider, 'launch_profile', return_value=profile) as launch:
                 self.run.reset_mock()
-                self.run.side_effect = [subprocess.CompletedProcess([], 0, stdout='%13\n', stderr=''),
-                                        subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 0),
-                                        subprocess.CompletedProcess([], 0, stdout='$7\n')]
+                self.mock_resume_tmux(subprocess.CompletedProcess([], 0, stdout='%13\n', stderr=''),
+                                      subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 0),
+                                      subprocess.CompletedProcess([], 0, stdout='$7\n'))
                 self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'agent': 'codex', 'name': 'past-chat'}),
                                  (201, {'session': '$7', 'pane': '%13', 'name': 'past-chat'}))
                 command = 'codex' + (' -p foundry' if profile else '') + ' resume ' + CHAT
-                self.assertEqual(self.run.call_args_list[1].args[0], [paths.TMUX, 'send-keys', '-t', '%13', '-l', command])
+                self.assertEqual(self.run.call_args_list[2].args[0], [paths.TMUX, 'send-keys', '-t', '%13', '-l', command])
                 launch.assert_called_once_with()
 
     def test_resume_after_opens_next_window_names_and_launches_under_lock(self):
         self.entries.return_value = [{'id': '%12', 'thread': OTHER}]
         title = 'A chat title ' * 8
         self.codex_database([{'name': title}])
-        commands = []
         outputs = ['@7\t/old\n', 'manual\t120\t40\n', '%13\n', '', '', '', '', '$7\n']
-        def run(command, **kwargs):
-            self.assertTrue(server.SEND_LOCK.locked())
-            commands.append(command)
-            return subprocess.CompletedProcess([], 0, stdout=outputs[len(commands) - 1], stderr='')
-        self.run.side_effect = run
+        self.mock_resume_tmux(*(subprocess.CompletedProcess([], 0, stdout=output, stderr='') for output in outputs))
         with patch.object(server.codex_provider, 'launch_profile', return_value='foundry'):
             self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'agent': 'codex', 'after': '%12'}),
                              (201, {'session': '$7', 'pane': '%13', 'name': title[:60]}))
+        owner_read, *commands = [call.args[0] for call in self.run.call_args_list]
+        self.assertEqual(owner_read, OWNER_READ)
         self.assertEqual(commands[:4], [
             [paths.TMUX, 'display-message', '-p', '-t', '%12', '#{window_id}\t#{pane_current_path}\t#{@group}'],
             [paths.TMUX, 'display-message', '-p', '-t', '@7', '#{window-size}\t#{window_width}\t#{window_height}'],
@@ -889,12 +1455,14 @@ class BackendTests(unittest.TestCase):
 
     def test_resume_targets_agent_unknown_pane_and_live_conflicts(self):
         self.transcript([{'type': 'user', 'message': {'content': 'Title'}}])
+        self.mock_resume_tmux()
         for body in ({'id': CHAT}, {'id': CHAT, 'name': 'new', 'after': '%12'},
                      {'id': CHAT, 'agent': 'exec', 'name': 'new'}, {'id': CHAT, 'agent': None, 'name': 'new'}):
             self.assertEqual(self.request('/mobile/api/resume', body)[0], 400)
         for agent in ('claude', 'codex'):
             if agent == 'codex':
                 self.codex_database([{}])
+            self.entries.return_value = [{'id': '%12', 'thread': CHAT, 'agent': agent}]
             for target in ({'name': 'new'}, {'after': '%12'}):
                 self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'agent': agent, **target}),
                                  (409, {'error': 'That chat is already open.', 'pane': '%12'}))
@@ -903,7 +1471,7 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'agent': 'codex', 'name': 'new'}),
                          (409, {'error': 'That chat is already open.', 'pane': '%14'}))
         # A stale startup argument names the chat in %13, but %14 may show it now: select the pane that may show it.
-        self.entries.return_value = [{'id': '%13', 'thread': CHAT, 'codex_binding': 'resume'},
+        self.entries.return_value = [{'id': '%13', 'thread': CHAT, 'codex_binding': 'resume', 'agent': 'codex'},
                                      {'id': '%14', 'thread': 'pending-1-1', 'pending_conversation': True, 'codex_candidates': [CHAT]}]
         self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'agent': 'codex', 'name': 'new'}),
                          (409, {'error': 'That chat is already open.', 'pane': '%14'}))
@@ -912,7 +1480,7 @@ class BackendTests(unittest.TestCase):
             status, body = self.request('/mobile/api/resume', {'id': CHAT, 'after': pane})
             self.assertEqual(status, 400)
             self.assertIn('live session list', body['error'])
-        self.run.assert_not_called()
+        self.assertEqual([call.args[0] for call in self.run.call_args_list], [OWNER_READ] * 10)
 
     def test_resume_rejects_bad_command_values_before_creating_a_target(self):
         for identifier, agent, profile in ((CHAT + ';echo', 'claude', None), (None, 'codex', None),
@@ -922,10 +1490,11 @@ class BackendTests(unittest.TestCase):
                 terminal_input.resume_session('new', str(self.root), identifier, self.run, agent=agent, profile=profile)
         self.codex_database([{}])
         self.entries.return_value = [{'id': '%12', 'thread': OTHER}]
+        self.mock_resume_tmux()
         with patch.object(server.codex_provider, 'launch_profile', return_value='bad;profile'):
             for target in ({'name': 'new'}, {'after': '%12'}):
                 self.assertEqual(self.request('/mobile/api/resume', {'id': CHAT, 'agent': 'codex', **target})[0], 400)
-        self.run.assert_not_called()
+        self.assertEqual([call.args[0] for call in self.run.call_args_list], [OWNER_READ] * 2)
 
 
 if __name__ == '__main__':

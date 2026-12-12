@@ -16,6 +16,7 @@ import codex_provider
 import paths
 from terminal_input import UUID, new_window_after
 from antigravity import process_start
+from sleep_files import read_small
 
 ROOT = paths.CACHE / 'continuations'
 BRIEF_LIMIT = 10000
@@ -154,11 +155,46 @@ def save_link(target, source, destination, messages, context, native):
     file = ROOT / (identifier + '.json')
     _write(file, kept)
     link = {'id': identifier, 'pane_pid': target['pane_pid'], 'pane_start': target['pane_start'],
-            'thread': None, 'target': destination, 'source': source['agent'], 'native': native,
+            'thread': None, 'target': destination, 'source': source['agent'], 'source_thread': source.get('thread'),
+            'native': native,
             'history': str(file), 'history_dropped': max(0, len(archived) - len(kept)),
             'brief': context, 'sent': native, 'at': time.time(), 'request': None}
     _write(_link_path(target), link)
     return link
+
+
+def blocks_sleep(entry, *, check_time=lambda: None):
+    # Writers publish each link by atomic rename.
+    target = _link_path(entry)
+    remaining = 2 * 1024 * 1024
+    try:
+        with os.scandir(ROOT) as files:
+            for count, file in enumerate(files):
+                check_time()
+                if count >= 4096:
+                    raise ValueError('Too many continuation files to check.')
+                if not re.fullmatch(r'pane-\d+\.json', file.name):
+                    continue
+                data = read_small(file.path, remaining)
+                remaining -= len(data)
+                link = json.loads(data)
+                if not isinstance(link, dict):
+                    raise ValueError('Invalid continuation link.')
+                if file.name == target.name and (link.get('pane_pid'), link.get('pane_start')) == (
+                        entry.get('pane_pid'), entry.get('pane_start')) and link.get('thread') in (None, entry['thread']):
+                    return True
+                if (link.get('source'), link.get('source_thread')) == (entry['agent'], entry['thread']):
+                    return True
+                # Older links kept the source path in the generated brief instead of a thread field.
+                brief_text = link.get('brief')
+                if (link.get('source') == entry['agent'] and not link.get('source_thread')
+                        and isinstance(brief_text, str) and entry.get('transcript')
+                        and 'Previous transcript: ' + entry['transcript'] in brief_text.splitlines()):
+                    return True
+    except FileNotFoundError:
+        if ROOT.exists():
+            raise
+    return False
 
 
 def _read(entry):
@@ -247,6 +283,12 @@ def sent(entry, marker):
 
 def start(entry, body, folder, messages, context, run):
     command = launch(entry, body['target'])  # validate routing before creating a pane
+    if body['target'] == 'codex-foundry':
+        import spend_guard
+        try:
+            spend_guard.check(spend_guard.FOUNDRY)  # a paid launch; version() also calls launch() for the digest
+        except spend_guard.Paused as exc:
+            raise ValueError(str(exc)) from None
     pane = new_window_after(entry['id'], run, cwd=folder)
     identity = run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_pid}'], check=True, capture_output=True, text=True, timeout=5).stdout.strip()
     if not identity.isdigit():

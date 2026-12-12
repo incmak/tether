@@ -1,0 +1,40 @@
+   ▄▀▀    ▀▀▄     /workspace/project_vkoxyu
+  ▄▀▀      ▀▀▄
+
+> /diff
+  ⎿  Exited /diff command
+
+> /theme
+  ⎿  Exited /theme command
+
+> /effort
+  ⎿  Exited /effort command
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+└ Models & Quota
+
+  Account: user@example.com
+
+GEMINI MODELS
+  Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon
+
+  Weekly Limit Remaining
+    [█████████████████████████████████████████░░░░░░░░░] 81.94%
+    Refreshes in 6d 2h 40m
+
+  Five Hour Limit Remaining
+    [████████████████████████████████████████░░░░░░░░░░] 81.00%
+    Refreshes in 2h 29m
+
+
+  │Within each group, models share a weekly limit and a 5-hour limit. Quota is
+  │consumed proportionally to the cost of the tokens. Thus, limits will last
+  │longer with shorter tasks or using more cost-effective models. The 5-hour
+  │limit smooths out aggregate demand to fairly distribute global capacity
+  │across all users, while your weekly limit is tied directly to your individual
+  │tier.
+
+  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close
+                                                                                           auto · Gemini 4 Neon · medium

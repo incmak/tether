@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { NoteBone, SettingSkeleton, SwitchBone } from './SettingBones'
 import { agoSeconds } from './Sidebar'
 import { errorText } from './api'
@@ -9,7 +9,7 @@ import { usePolling } from './hooks'
 // Auto-merge by risk and the trust ladder (server: auto_merge.py). Observe is the default: Tether records what it
 // would merge and merges nothing. Only the user moves it to Enforce, here.
 export type AutoMergeMode = 'off' | 'observe' | 'enforce'
-type Outcome = 'would_merge' | 'wait' | 'merged' | 'failed'
+type Outcome = 'would_merge' | 'wait' | 'merged' | 'failed' | 'unknown'
 interface Check { key: string; ok: boolean; text: string }
 interface Decision {
   at: number; mode: AutoMergeMode; outcome: Outcome; repo: string | null; root: string | null; branch: string | null
@@ -24,7 +24,7 @@ export interface AutoMergeState {
   decisions: Decision[]; trust: Trust[]; rungs: number[]; rules_file: string
 }
 
-const OUTCOME: Record<Outcome, string> = { would_merge: 'Would merge', wait: 'Waits for you', merged: 'Merged', failed: 'Merge failed' }
+const OUTCOME: Record<Outcome, string> = { would_merge: 'Would merge', wait: 'Waits for you', merged: 'Merged', failed: 'Merge failed', unknown: 'Result unknown' }
 
 function trustText(area: TrustArea, rungs: number[]) {
   if (area.rung === 0) return 'Trust is at zero after a revert. You merge this area until you restore it.'
@@ -44,7 +44,7 @@ function DecisionRow({ item }: { item: Decision }) {
       <span className="auto-merge-what"><strong>{title}</strong>
         <small>{[item.repo, item.branch, item.head?.slice(0, 12), when === 'now' ? 'now' : `${when} ago`].filter(Boolean).join(' · ')}</small>
         {item.outcome === 'wait' && failed[0] && <small className="auto-merge-reason">{failed[0].text}</small>}
-        {item.outcome === 'failed' && item.error && <small className="auto-merge-reason">{item.error}</small>}
+        {(item.outcome === 'failed' || item.outcome === 'unknown') && item.error && <small className="auto-merge-reason">{item.error}</small>}
         {item.outcome === 'merged' && item.merge && <small className="auto-merge-reason">Merge commit {item.merge.slice(0, 12)} on {item.target}. Not deployed.</small>}
       </span>
     </summary>
@@ -63,18 +63,28 @@ export function AutoMergeSettings({ api }: { api: Api }) {
   const { data, error: loadError, refresh } = usePolling(fetcher, 10000)
   const [pending, setPending] = useState<AutoMergeMode | 'restore' | null>(null)
   const [asking, setAsking] = useState(false)
+  const [focusTick, setFocusTick] = useState(0)
+  const focusAfter = useRef<'mode' | 'trust' | null>(null)
   const [error, setError] = useState('')
   const modes = useRef<HTMLFieldSetElement>(null)
   const trust = useRef<HTMLHeadingElement>(null)
-  // The confirmation and the Restore button leave the page when they finish. Focus goes back to a control that stays.
-  const focusMode = () => setTimeout(() => modes.current?.querySelector<HTMLInputElement>('input:checked')?.focus(), 0)
-  const cancel = () => { setAsking(false); focusMode() }
+  // The confirmation and the Restore button leave the page when they finish. Move focus after React commits
+  // so the radio fieldset is enabled again before .focus() runs.
+  const requestFocus = (target: 'mode' | 'trust') => { focusAfter.current = target; setFocusTick(tick => tick + 1) }
+  useEffect(() => {
+    if (pending || asking || !focusAfter.current) return
+    const target = focusAfter.current
+    focusAfter.current = null
+    if (target === 'trust') trust.current?.focus()
+    else modes.current?.querySelector<HTMLInputElement>('input:checked')?.focus()
+  }, [pending, asking, focusTick])
+  const cancel = () => { setAsking(false); requestFocus('mode') }
   async function save(body: Record<string, unknown>, kind: AutoMergeMode | 'restore') {
     setPending(kind); setError(''); setAsking(false)
     // Enforce and Restore give Tether more power, so the server asks for a passkey. Off and Observe save at once.
     try { await (kind === 'enforce' || kind === 'restore' ? withApproval<AutoMergeState>(api, 'auto-merge', 'auto-merge', body) : api<AutoMergeState>('auto-merge', body)); await refresh() }
     catch (failure) { setError(errorText(failure)) }
-    finally { setPending(null); if (kind === 'restore') setTimeout(() => trust.current?.focus(), 0); else if (kind === 'enforce') focusMode() }
+    finally { setPending(null); if (kind === 'restore') requestFocus('trust'); else if (kind === 'enforce') requestFocus('mode') }
   }
   const choose = (mode: AutoMergeMode) => { if (mode === 'enforce') setAsking(true); else void save({ mode }, mode) }
   const value = pending && pending !== 'restore' ? pending : asking ? 'enforce' : data?.mode ?? 'observe'

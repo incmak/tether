@@ -1,16 +1,24 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
 import json
+from itertools import product
+import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from threading import Lock
+import threading
 import unittest
 from unittest.mock import Mock, call, patch
 
 import helper_close
+import helper_tabs
 import undo
 import undo_store
+from test_audit import fifo_watchdog
 from test_review_links import ApprovalTurnTimingFixture
 
 OWNER_THREAD = '11111111-1111-4111-8111-111111111111'
@@ -45,6 +53,106 @@ class Tmux:
         return subprocess.CompletedProcess(args, 0, '', '')
 
 
+class MatchingPaneTests(unittest.TestCase):
+    def test_matching_close_binds_the_kill_and_journals_only_on_the_checked_server(self):
+        auto_resume = helper_close.auto_resume
+        pane = '%2'
+        entry = dict(id=pane, tmux_session='$1', agent='shell', pane_pid=22)
+        for current in ('10:20', '11:21'):
+            with (self.subTest(current=current),
+                  patch.object(helper_close.groups, 'closing', return_value=nullcontext()),
+                  patch.object(auto_resume, 'forget_pane') as forget,
+                  patch.object(helper_close, 'release_reviews') as release):
+                kills = []
+
+                def run(args, **kwargs):
+                    if args[-1] == helper_close.CLOSE_FORMAT:
+                        output = '10:20\t%2\t$1\t22\n'
+                    elif args[1] == 'if-shell':
+                        self.assertEqual(args[2:], [
+                            '-F', '#{==:#{pid}:#{start_time},10:20}',
+                            f"'kill-pane' '-t' '%2' ; display-message -p {auto_resume._DONE}",
+                            'display-message -p ' + auto_resume._OTHER])
+                        if current == '10:20':
+                            kills.append(pane)
+                            output = auto_resume._DONE + '\n'
+                        else:
+                            output = auto_resume._OTHER + '\n'
+                    elif args[1:] == ['kill-pane', '-t', pane]:
+                        kills.append(pane)
+                        output = ''
+                    else:
+                        self.fail(f'Unexpected tmux command {args}')
+                    return subprocess.CompletedProcess(args, 0, output, '')
+
+                def close():
+                    helper_close.close_matching_pane(pane, run, expected=helper_close.close_identity(entry),
+                                                    bucket='idle', server='10:20', fresh=lambda: [entry],
+                                                    status=lambda _: {'state': 'Shell'})
+
+                journal = undo.CloseJournal('Closed tab', '10:20')
+                if current == '10:20':
+                    journal.kill(pane, run, close, Mock(), Mock(), checkpoint=Mock())
+                    self.assertEqual((journal.closed, kills), ([pane], [pane]))
+                    forget.assert_called_once_with(pane, run=run)
+                    release.assert_called_once_with(pane)
+                else:
+                    with self.assertRaisesRegex(helper_tabs.Stale, helper_close.CLOSE_CHANGED):
+                        journal.kill(pane, run, close, Mock(), Mock(), checkpoint=Mock())
+                    self.assertEqual((journal.closed, kills), ([], []))
+                    forget.assert_not_called()
+                    release.assert_not_called()
+                self.assertIsNone(journal.pending)
+
+    def test_lost_server_after_the_kill_keeps_the_pending_undo_entry(self):
+        auto_resume = helper_close.auto_resume
+        pane = '%2'
+        entry = dict(id=pane, tmux_session='$1', agent='shell', pane_pid=22)
+
+        def run(args, **kwargs):
+            if args[-1] == helper_close.CLOSE_FORMAT:
+                return subprocess.CompletedProcess(args, 0, '10:20\t%2\t$1\t22\n', '')
+            if args[1] == 'if-shell':
+                return subprocess.CompletedProcess(args, 1, '', 'lost server\n')  # the kill may have run
+            self.fail(f'Unexpected tmux command {args}')
+
+        def close():
+            helper_close.close_matching_pane(pane, run, expected=helper_close.close_identity(entry),
+                                            bucket='idle', server='10:20', fresh=lambda: [entry],
+                                            status=lambda _: {'state': 'Shell'})
+
+        journal = undo.CloseJournal('Closed tab', '10:20')
+        with (patch.object(helper_close.groups, 'closing', return_value=nullcontext()),
+              patch.object(auto_resume, 'forget_pane'), patch.object(helper_close, 'release_reviews'),
+              patch.object(undo, 'kill_outcome', return_value=None) as outcome):
+            with self.assertRaises(RuntimeError) as caught:
+                journal.kill(pane, run, close, Mock(), Mock(), checkpoint=Mock())
+        self.assertNotIsInstance(caught.exception, helper_tabs.Stale)
+        outcome.assert_called_once()
+        self.assertEqual((journal.pending, journal.closed), (pane, []))
+
+
+class QuietTests(unittest.TestCase):
+    def test_only_the_verified_codex_rate_nudge_counts_as_quiet_besides_idle(self):
+        # B1214: a helper on Codex's rate-limit model question is as quiet as an idle one; other prompts are not.
+        frame = (Path(__file__).with_name('fixtures') / 'codex_0.172.0_rate_nudge/nudge_120.ansi').read_text()
+        signin = (Path(__file__).with_name('fixtures') / 'codex_0.172.0_app_signin/calling-bullet.ansi').read_text()
+        changed = frame.replace('2. Keep current model', '2. Keep current mode!')
+        codex, claude = {'id': '%2', 'agent': 'codex'}, {'id': '%2', 'agent': 'claude'}
+        for entry, state, screen, expected in (
+                (codex, 'Idle', None, True), (codex, 'Shell', None, True), (codex, 'Working', frame, False),
+                (codex, 'Approval', frame, False), (codex, 'Input needed', frame, True),
+                (codex, 'Input needed', changed, False), (codex, 'Input needed', signin, False),
+                (claude, 'Input needed', frame, False)):
+            with self.subTest(agent=entry['agent'], state=state, screen=screen is frame):
+                with patch.object(helper_close.terminal_input, 'capture', return_value=screen) as capture:
+                    self.assertIs(helper_close.quiet(entry, lambda _: {'state': state}, Mock()), expected)
+                if screen is None:
+                    capture.assert_not_called()
+        with patch.object(helper_close.terminal_input, 'capture', side_effect=subprocess.TimeoutExpired('tmux', 3)):
+            self.assertFalse(helper_close.quiet(codex, lambda _: {'state': 'Input needed'}, Mock()))
+
+
 class CloserTests(unittest.TestCase):
     def setUp(self):
         self.clock = [1000.0]
@@ -52,15 +160,24 @@ class CloserTests(unittest.TestCase):
         self.rows = []
         self.states = {}
         self.viewed = set()
-        patches = [patch.object(helper_close.review_links, 'reviewed_by', side_effect=lambda: self.links),
+        self.read_review_store = helper_close.review_links._read
+        self.real_link_states = helper_close.review_links.link_states
+        patches = [patch.object(helper_close.review_links, 'link_states', side_effect=self.link_states),
                    patch.object(helper_close.review_links, '_read', side_effect=lambda: self.rows),
                    patch.object(helper_close.review_links, 'close'),
                    patch.object(helper_close.auto_resume, 'forget_pane')]
         for item in patches:
             item.start()
             self.addCleanup(item.stop)
+        self.record_soon = helper_close.audit.record_soon
+        self.audit = self.enterContext(patch.object(helper_close.audit, 'record_soon'))
         self.scope = Mock()
         self.closer = helper_close.Closer(now=lambda: self.clock[0], scope=self.scope)
+
+    def link_states(self):
+        held = {(row.get('worker'), row.get('reviewer')) for row in self.rows if row.get('held')}
+        return {worker: {reviewer: 'held' if (worker, reviewer) in held else 'linked' for reviewer in reviewers}
+                for worker, reviewers in self.links.items()}
 
     def entries(self, tmux, threads=None):
         threads = threads or {}
@@ -71,14 +188,19 @@ class CloserTests(unittest.TestCase):
         return self.closer.observe(self.entries(tmux, threads), lambda entry: {'state': self.states.get(entry['id'], 'Idle')},
                                    tmux, watching=lambda pane: pane in self.viewed, log=lambda text: None)
 
-    def test_idle_advisor_closes_after_30_minutes(self):
+    def test_idle_advisor_closes_at_three_hours(self):
         tmux = Tmux({'%1': ('', ''), '%2': ('advisor', record()), '%3': ('second-advisor', record())})
         self.assertEqual(self.sweep(tmux), [])
-        self.assertEqual(self.sweep(tmux, after=helper_close.IDLE - 31), [])
+        self.assertEqual(self.sweep(tmux, after=31 * 60), [])
+        self.assertEqual(self.sweep(tmux, after=helper_close.IDLE - 31 * 60 - 31), [])
         closed = self.sweep(tmux, after=31)
-        self.assertEqual(sorted(pane for pane, _ in closed), ['%2', '%3'])
+        self.assertEqual(closed, [(pane, 'the advisor has been idle for 3 hours') for pane in ('%2', '%3')])
         self.assertEqual(sorted(tmux.killed), ['%2', '%3'])
-        self.assertIn('idle for 30 minutes', closed[0][1])
+        self.assertEqual(self.audit.call_args_list, [
+            call('tab.close', f'Closed helper tab {pane}: the advisor has been idle for 3 hours',
+                 actor={'source': 'server'}, pane=pane, condition='idle', role=role, owner='%1')
+            for pane, role in (('%2', 'advisor'), ('%3', 'second-advisor'))
+        ])
 
     def test_helper_sweep_keeps_undo_when_the_kill_confirmation_times_out(self):
         class LostAcknowledgement(Tmux):
@@ -90,19 +212,25 @@ class CloserTests(unittest.TestCase):
                     raise subprocess.TimeoutExpired(args, 5)
                 return result
 
-        tmux = LostAcknowledgement({'%1': ('', ''), '%2': ('advisor', record())})
-        tab = {'pane': '%2', 'name': 'Advisor', 'server': '10:20', 'options': {}, 'session_options': {}}
+        tmux = LostAcknowledgement({'%2': ('reviewer', record(owner='%9'))})
+        self.links = {'%9': ['%2']}
+        self.rows = [dict(worker='%9', reviewer='%2', held=True)]
+        helper_close.review_links.close.side_effect = lambda pane: self.rows.clear()
+        tab = {'pane': '%2', 'name': 'Reviewer', 'server': '10:20', 'options': {}, 'session_options': {}}
         with tempfile.TemporaryDirectory() as folder, \
                 patch.object(undo_store, '_ENABLED', True), \
                 patch.object(undo_store, '_path', return_value=Path(folder) / 'undo.json'), \
                 patch.object(undo, 'capture_safe', return_value=tab):
             self.assertEqual(self.sweep(tmux), [])
-            result = self.sweep(tmux, after=helper_close.IDLE)
+            result = self.sweep(tmux, after=helper_close.GRACE)
             step, = undo_store.entries()
-        self.assertEqual(result, [('%2', 'the advisor has been idle for 30 minutes')])
+        self.assertEqual(result, [('%2', 'its owner tab is gone')])
         self.assertEqual(tmux.killed, ['%2'])
         self.assertEqual(step['actions'][0]['tab']['pane'], '%2')
         self.assertNotIn('pending', step['actions'][0])
+        self.audit.assert_called_once_with('tab.close', 'Closed helper tab %2: its owner tab is gone',
+                                           actor={'source': 'server'}, pane='%2', condition='owner-gone',
+                                           role='reviewer', owner='%9', workers=['%9'], link='held')
 
     def test_busy_waiting_or_viewed_tab_stays_and_its_timer_restarts(self):
         tmux = Tmux({'%1': ('', ''), '%2': ('advisor', record()), '%3': ('advisor', record()), '%4': ('advisor', record())})
@@ -138,12 +266,42 @@ class CloserTests(unittest.TestCase):
         closed = self.sweep(tmux, after=helper_close.GRACE)
         self.assertEqual(sorted(pane for pane, _ in closed), ['%2', '%3'])
         self.assertEqual(closed[0][1], 'its owner tab is gone')
+        self.assertEqual(self.audit.call_args_list, [
+            call('tab.close', f'Closed helper tab {pane}: its owner tab is gone',
+                 actor={'source': 'server'}, pane=pane, condition='owner-gone', role=role, owner='%9')
+            for pane, role in (('%2', 'helper'), ('%3', 'advisor'))
+        ])
+
+    def test_close_audit_captures_held_links_before_they_are_removed(self):
+        tmux = Tmux({'%2': ('reviewer', record(owner='%1', kind='helper', moved_by='user', home_pane='%9')),
+                     '%3': ('reviewer', record(owner='%9'))})
+        self.links = {'%9': ['%2', '%3']}
+        self.rows = [dict(worker='%9', reviewer='%2', held=True), dict(worker='%9', reviewer='%3')]
+        def remove_review(pane):
+            self.rows = [row for row in self.rows if row['reviewer'] != pane]
+
+        helper_close.review_links.close.side_effect = remove_review
+        self.sweep(tmux)
+        with patch.object(self, 'entries', return_value=[
+                {'id': '%2', 'pane_name': 'Review B621'}, {'id': '%3'}]):
+            self.sweep(tmux, after=helper_close.GRACE)
+        self.assertEqual(self.audit.call_args_list, [
+            call('tab.close', 'Closed helper tab Review B621: its owner tab is gone',
+                 actor={'source': 'server'}, pane='%2', condition='owner-gone', role='reviewer',
+                 owner='%9', workers=['%9'], link='held'),
+            call('tab.close', 'Closed helper tab %3: its owner tab is gone',
+                 actor={'source': 'server'}, pane='%3', condition='owner-gone', role='reviewer',
+                 owner='%9', workers=['%9'], link='linked'),
+        ])
 
     def test_owner_changed_conversation_closes_stale_helper(self):
         tmux = Tmux({'%1': ('', ''), '%2': ('', record(kind='helper'))})
         self.sweep(tmux, threads={'%1': OTHER_THREAD})
         self.assertEqual(self.sweep(tmux, after=helper_close.GRACE, threads={'%1': OTHER_THREAD}),
                          [('%2', 'its owner tab changed conversations')])
+        self.audit.assert_called_once_with('tab.close', 'Closed helper tab %2: its owner tab changed conversations',
+                                           actor={'source': 'server'}, pane='%2', condition='owner-moved',
+                                           role='helper', owner='%1')
 
     def test_own_tab_stays_if_its_opener_changes_conversation_or_closes(self):
         own = json.dumps(dict(json.loads(record(kind='helper')), kind='own', home_pane=None))
@@ -174,7 +332,147 @@ class CloserTests(unittest.TestCase):
         self.assertEqual(self.sweep(tmux, after=helper_close.GRACE), [])  # still linked
         self.links = {}
         self.assertEqual(self.sweep(tmux, after=helper_close.SWEEP), [])  # the grace starts when the link ends
+        self.audit.assert_not_called()
         self.assertEqual(self.sweep(tmux, after=helper_close.GRACE), [('%2', 'its review ended')])
+        self.audit.assert_called_once_with('tab.close', 'Closed helper tab %2: its review ended',
+                                           actor={'source': 'server'}, pane='%2', condition='unlinked',
+                                           role='reviewer', owner='%1', link='ended')
+
+    def test_held_reviewer_survives_long_work_and_closes_after_stop(self):
+        links = helper_close.review_links
+        tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record())})
+        with (tempfile.TemporaryDirectory() as folder,
+              patch.object(links, 'FILE', Path(folder) / 'review-links.json'),
+              patch.object(links, 'link_states', wraps=self.real_link_states),
+              patch.object(links, '_read', wraps=self.read_review_store)):
+            links.add(worker='%1', reviewer='%2', name='Fix', agent='codex', worker_thread=OWNER_THREAD,
+                      reviewer_thread=OTHER_THREAD, seen_working=True)
+            self.assertTrue(links.hold('%1', '%2'))
+            self.audit.reset_mock()
+            threads = {'%2': OTHER_THREAD}
+            self.assertEqual(self.sweep(tmux, threads=threads), [])
+            self.assertEqual(self.sweep(tmux, after=helper_close.GRACE, threads=threads), [])
+            self.assertEqual(self.sweep(tmux, after=helper_close.IDLE, threads=threads), [])
+            self.audit.assert_not_called()
+            self.assertTrue(links.remove('%1', '%2'))
+            self.audit.reset_mock()
+            self.assertEqual(self.sweep(tmux, after=helper_close.SWEEP, threads=threads), [])
+            self.assertEqual(self.sweep(tmux, after=helper_close.GRACE, threads=threads),
+                             [('%2', 'its review ended')])
+        self.assertEqual(tmux.killed, ['%2'])
+        self.audit.assert_called_once_with('tab.close', 'Closed helper tab %2: its review ended',
+                                           actor={'source': 'server'}, pane='%2', condition='unlinked',
+                                           role='reviewer', owner='%1', link='ended')
+
+    def test_review_hold_and_helper_sweep_continue_when_audit_replay_finds_a_fifo(self):
+        audit = helper_close.audit
+        links = helper_close.review_links
+        today = datetime(2026, 11, 18, tzinfo=timezone.utc)
+        yesterday = today - timedelta(days=1)
+        tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record()), '%3': ('advisor', record())})
+        threads = {'%2': OTHER_THREAD}
+        with (tempfile.TemporaryDirectory() as temporary,
+              patch.object(links, 'FILE', Path(temporary) / 'review-links.json'),
+              patch.object(links, 'link_states', wraps=self.real_link_states),
+              patch.object(links, '_read', wraps=self.read_review_store),
+              patch.object(audit, '_folder', return_value=Path(temporary) / 'audit'),
+              patch.object(audit, '_PRUNED', set()),
+              patch.object(audit, '_SPOOL_WARNED', set()),
+              patch.object(audit.time, 'time', return_value=today.timestamp()) as clock,
+              audit.acting('server')):
+            links.add(worker='%1', reviewer='%2', name='Fix', agent='codex', worker_thread=OWNER_THREAD,
+                      reviewer_thread=OTHER_THREAD, seen_working=True)
+            self.assertEqual(self.sweep(tmux, threads=threads), [])
+            clock.return_value = yesterday.timestamp()
+            queued = self.record_soon('tab.close', 'Closed yesterday')
+            self.assertIsNotNone(queued)
+            fifo = audit._folder() / f'{yesterday.date()}.jsonl'
+            os.mkfifo(fifo)
+            clock.return_value = today.timestamp()
+
+            with patch('sys.stderr'), fifo_watchdog(fifo) as watchdog:
+                held = links.hold('%1', '%2')
+                closed = self.sweep(tmux, after=helper_close.IDLE, threads=threads)
+
+            self.assertFalse(watchdog.is_set(), 'hold or sweep blocked on the FIFO during replay')
+            self.assertTrue(held)
+            self.assertEqual(links.link_states(), {'%1': {'%2': 'held'}})
+            self.assertEqual(closed, [('%3', 'the advisor has been idle for 3 hours')])
+            self.assertEqual(tmux.killed, ['%3'])
+            self.assertEqual([entry['kind'] for entry in audit._entries(audit._folder() / f'{today.date()}.jsonl')],
+                             ['review.link', 'review.hold'])
+
+    def test_review_hold_and_helper_sweep_continue_with_a_directory_at_the_audit_lock_file(self):
+        self.check_bad_lock_file('directory')
+
+    def test_review_hold_and_helper_sweep_continue_with_a_fifo_at_the_audit_lock_file(self):
+        # A child process: a regressed reader blocks for good and keeps the audit and review-link locks, which would
+        # hang every later test in this process.
+        child = subprocess.run([sys.executable, '-m', 'unittest', '-q', f'{__name__}.CloserTests.fifo_lock_file_case'],
+                               cwd=Path(__file__).resolve().parent, capture_output=True, text=True, timeout=120)
+        self.assertEqual(child.returncode, 0, child.stderr[-3000:])
+
+    def fifo_lock_file_case(self):
+        """Run only in a child process by the test above (no test_ prefix, so discovery skips it)."""
+        self.check_bad_lock_file('fifo')
+
+    def check_bad_lock_file(self, kind):
+        audit = helper_close.audit
+        links = helper_close.review_links
+        today = datetime(2026, 11, 18, tzinfo=timezone.utc)
+        yesterday = today - timedelta(days=1)
+        for kind in (kind,):
+            with self.subTest(kind=kind):
+                tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record()), '%3': ('advisor', record())})
+                self.closer = helper_close.Closer(now=lambda: self.clock[0], scope=self.scope)
+                threads = {'%2': OTHER_THREAD}
+                with (tempfile.TemporaryDirectory() as temporary,
+                      patch.object(links, 'FILE', Path(temporary) / 'review-links.json'),
+                      patch.object(links, 'link_states', wraps=self.real_link_states),
+                      patch.object(links, '_read', wraps=self.read_review_store),
+                      patch.object(audit, '_folder', return_value=Path(temporary) / 'audit'),
+                      patch.object(audit, '_PRUNED', set()),
+                      patch.object(audit, '_SPOOL_WARNED', set()),
+                      patch.object(audit, '_LEGACY_TIMED_OUT', False),
+                      patch.object(audit, 'record_soon', self.record_soon),
+                      patch.object(audit.time, 'time', return_value=today.timestamp()) as clock,
+                      audit.acting('server')):
+                    links.add(worker='%1', reviewer='%2', name='Fix', agent='codex', worker_thread=OWNER_THREAD,
+                              reviewer_thread=OTHER_THREAD, seen_working=True)
+                    self.assertEqual(self.sweep(tmux, threads=threads), [])
+                    clock.return_value = yesterday.timestamp() + 60
+                    later = audit.record('tab.start', 'Later yesterday')
+                    clock.return_value = yesterday.timestamp()
+                    queued = self.record_soon('tab.close', 'Closed yesterday')  # older than the log's last line
+                    lock = audit._folder() / '.lock'
+                    lock.unlink()
+                    os.mkfifo(lock) if kind == 'fifo' else lock.mkdir()
+                    clock.return_value = today.timestamp()
+
+                    result = {}
+
+                    def hold_then_sweep():
+                        result['held'] = links.hold('%1', '%2')
+                        result['closed'] = self.sweep(tmux, after=helper_close.IDLE, threads=threads)
+
+                    # A daemon thread: a regressed reader blocks for good (this process holds the FIFO open for
+                    # writing through the legacy lock fd), so the test must fail, not hang.
+                    with patch('sys.stderr'):
+                        worker = threading.Thread(target=hold_then_sweep, daemon=True)
+                        worker.start()
+                        worker.join(10)
+                    self.assertFalse(worker.is_alive(), 'hold or sweep blocked on the lock file')
+                    held, closed = result['held'], result['closed']
+                    self.assertTrue(held)
+                    self.assertEqual(closed, [('%3', 'the advisor has been idle for 3 hours')])
+                    self.assertEqual(tmux.killed, ['%3'])
+                    # The older record cannot get its order marker (FIFO) or no audit lock opens (directory): it
+                    # stays queued on disk and searchable, with the close of %3.
+                    yesterday_log = audit._folder() / f'{yesterday.date()}.jsonl'
+                    self.assertEqual(list(audit._entries(yesterday_log)), [later])
+                    spooled = list((audit._folder() / '.spool').glob('*.json'))
+                    self.assertEqual(len(spooled), 2)
+                    self.assertIn(queued, audit.query(limit=50)['entries'])
 
     def test_linked_reviewer_waits_for_a_working_worker(self):
         tmux = Tmux({'%1': ('', ''), '%2': ('', record())})
@@ -185,8 +483,55 @@ class CloserTests(unittest.TestCase):
         self.states.clear()
         self.assertEqual(self.sweep(tmux, after=helper_close.IDLE - 1), [])
         closed = self.sweep(tmux, after=helper_close.SWEEP)
-        self.assertEqual(closed, [('%2', 'the review has been idle for 30 minutes')])
+        self.assertEqual(closed, [('%2', 'the review has been idle for 3 hours')])
         helper_close.review_links.close.assert_called_once_with('%2')
+        # A legacy record with no kind or tmux role: the live link names it a reviewer.
+        self.audit.assert_called_once_with('tab.close', 'Closed helper tab %2: the review has been idle for 3 hours',
+                                               actor={'source': 'server'}, pane='%2', condition='idle',
+                                               role='reviewer', owner='%1', workers=['%1'], link='linked')
+
+    def test_idle_reviewer_stays_while_review_waits_on_mak(self):
+        tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record())})
+        self.links = {'%1': ['%2']}
+        self.rows = [dict(cap=True, worker='%1', worker_thread=OWNER_THREAD, escalate='notice')]
+        self.assertEqual(self.sweep(tmux), [])
+        self.assertEqual(self.sweep(tmux, after=helper_close.IDLE + 1), [])
+        self.assertEqual(tmux.killed, [])
+        self.rows.clear()
+        self.assertEqual(self.sweep(tmux, after=helper_close.SWEEP),
+                         [('%2', 'the review has been idle for 3 hours')])
+        self.assertEqual(tmux.killed, ['%2'])
+
+    def test_linked_reviewer_stays_after_31_idle_minutes(self):
+        tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record())})
+        self.links = {'%1': ['%2']}
+        self.assertEqual(self.sweep(tmux), [])
+        self.assertEqual(self.sweep(tmux, after=31 * 60), [])
+        self.assertEqual(tmux.killed, [])
+
+    def test_turning_off_keep_helpers_open_restores_the_thirty_minute_rule(self):
+        tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record()), '%3': ('advisor', record())})
+        self.links = {'%1': ['%2']}
+        with patch.object(helper_close.review_links, 'escalated', return_value={'%1'}) as escalated:
+            self.assertEqual(self.sweep(tmux), [])
+            self.assertEqual(self.sweep(tmux, after=30 * 60), [])
+            with patch.object(helper_close.optimizations, 'enabled', return_value=False) as enabled:
+                self.assertEqual(self.sweep(tmux, after=helper_close.SWEEP),
+                                 [('%2', 'the review has been idle for 30 minutes'),
+                                  ('%3', 'the advisor has been idle for 30 minutes')])
+            enabled.assert_called_once_with('keep-helpers-open')
+            self.assertEqual(escalated.call_count, 2)
+
+    def test_escalated_read_error_uses_the_plain_idle_rule(self):
+        tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record())})
+        self.links = {'%1': ['%2']}
+        self.assertEqual(self.sweep(tmux), [])
+        entries = self.entries(tmux)
+        with patch.object(helper_close.review_links, 'escalated', side_effect=OSError) as escalated:
+            self.assertEqual(self.sweep(tmux, after=helper_close.IDLE),
+                             [('%2', 'the review has been idle for 3 hours')])
+        escalated.assert_called_once_with(entries)
+        self.assertEqual(tmux.killed, ['%2'])
 
     def test_idle_reviewer_uses_the_verdict_folder(self):
         self.links = {'%1': ['%2']}
@@ -200,8 +545,32 @@ class CloserTests(unittest.TestCase):
             commit='c' * 40, dirty=False)
         self.sweep(tmux)
         self.assertEqual(self.sweep(tmux, after=helper_close.IDLE),
-                         [('%2', 'the review has been idle for 30 minutes')])
+                         [('%2', 'the review has been idle for 3 hours')])
         self.assertEqual(tmux.killed, ['%2'])
+
+    def test_idle_reviewer_stays_through_both_deferral_waits(self):
+        for wait, paused in product(('commit', 'change'), (False, True)):
+            with self.subTest(wait=wait, paused=paused):
+                self.closer = helper_close.Closer(now=lambda: self.clock[0], scope=self.scope)
+                self.scope.reset_mock()
+                baseline = dict(commit='a' * 40, dirty=False, mark='tree', folder='/work/reviewed')
+                self.scope.return_value = baseline
+                link = dict(worker='%1', reviewer='%2', worker_thread=OWNER_THREAD, approved_state=baseline,
+                            deferred=dict(baseline, wait=wait))
+                self.rows = [link, dict(cap=True, worker='%1', worker_thread=OWNER_THREAD, paused=paused)]
+                self.links = {'%1': ['%2']}
+                tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record())})
+                self.sweep(tmux)
+                closed = self.sweep(tmux, after=helper_close.IDLE)
+                self.assertEqual(closed, [])
+                self.scope.assert_not_called()
+                link.pop('deferred')
+                if paused:
+                    self.assertEqual(self.sweep(tmux, after=helper_close.SWEEP), [])
+                    self.rows.pop()  # clear the round-cap pause
+                self.assertEqual(self.sweep(tmux, after=helper_close.SWEEP),
+                                 [('%2', 'the review has been idle for 3 hours')])
+                self.assertEqual(tmux.killed, ['%2'])
 
     def test_idle_reviewer_checks_pending_work_and_live_scope(self):
         head, next_head = 'a' * 40, 'b' * 40
@@ -214,8 +583,8 @@ class CloserTests(unittest.TestCase):
             ('edit in a dirty tree', {'approved_state': dict(baseline, dirty=True, mark='before', folder=None)}, {},
              dict(clean, dirty=True, mark='after'), True, 1),
             ('same HEAD and clean', {}, {}, clean, False, 2),
-            ('paused cap with a review pending', {'awaiting': True}, {'paused': True}, None, False, 0),
-            ('waits on Mak with a review pending', {'awaiting': True}, {'escalate': 'notice'}, None, False, 0),
+            ('paused cap with a review pending', {'awaiting': True}, {'paused': True}, None, True, 0),
+            ('waits on Mak with a review pending', {'awaiting': True}, {'escalate': 'notice'}, None, True, 0),
             ('unreadable scope', {}, {}, OSError('git failed'), False, 2),
             ('unreadable mark', {}, {}, dict(clean, commit=next_head, mark=None), False, 2),
             ('review pending', {'seen_working': True}, {}, None, True, 0),
@@ -245,7 +614,7 @@ class CloserTests(unittest.TestCase):
                 self.assertEqual(self.sweep(tmux), [])
                 self.scope.assert_not_called()
                 self.assertEqual(self.sweep(tmux, after=helper_close.IDLE + 1),
-                                 [] if keep else [('%2', 'the review has been idle for 30 minutes')])
+                                 [] if keep else [('%2', 'the review has been idle for 3 hours')])
                 self.assertEqual(tmux.killed, [] if keep else ['%2'])
                 self.assertEqual(self.scope.call_args_list,
                                  # No saved folder: the worker entry resolves its folder like the review request.
@@ -281,7 +650,159 @@ class CloserTests(unittest.TestCase):
         self.clock[0] += helper_close.IDLE
         entries = self.entries(tmux)
         closed = self.closer.observe(entries, lambda entry: {'state': 'Idle'}, run, log=lambda text: None)
-        self.assertEqual(closed, [('%3', 'the advisor has been idle for 30 minutes')])
+        self.assertEqual(closed, [('%3', 'the advisor has been idle for 3 hours')])
+        self.audit.assert_called_once_with('tab.close', 'Closed helper tab %3: the advisor has been idle for 3 hours',
+                                           actor={'source': 'server'}, pane='%3', condition='idle',
+                                           role='advisor', owner='%1')
+
+    def test_failed_audit_write_keeps_the_sweep_going(self):
+        tmux = Tmux({'%1': ('', ''), '%2': ('advisor', record()), '%3': ('advisor', record())})
+        self.sweep(tmux)
+        self.audit.side_effect = RuntimeError('audit store unavailable')
+        with patch.object(helper_close.sys, 'stderr') as stderr:
+            closed = self.sweep(tmux, after=helper_close.IDLE)
+        self.assertEqual([pane for pane, _ in closed], ['%2', '%3'])
+        self.assertEqual(tmux.killed, ['%2', '%3'])
+        self.assertEqual(self.audit.call_count, 2)
+        self.assertEqual(sum('audit store unavailable' in event.args[0] for event in stderr.write.call_args_list), 2)
+
+    def test_day_log_fifo_does_not_hold_up_the_sweep(self):
+        audit = helper_close.audit
+        at = datetime(2026, 11, 18, tzinfo=timezone.utc)
+        tmux = Tmux({'%1': ('', ''), '%2': ('advisor', record()), '%3': ('advisor', record())})
+        with (tempfile.TemporaryDirectory() as temporary,
+              patch.object(audit, '_folder', return_value=Path(temporary)),
+              patch.object(audit.time, 'time', return_value=at.timestamp()),
+              patch.object(audit, 'record_soon', self.record_soon),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            day_log = Path(temporary) / f'{at.date()}.jsonl'
+            os.mkfifo(day_log)
+
+            def observe_both():
+                return self.sweep(tmux), self.sweep(tmux, after=helper_close.IDLE)
+
+            observed = pool.submit(observe_both)
+            try:
+                first, closed = observed.result(timeout=3)
+            finally:
+                if not observed.done():
+                    # Release a regressed writer so the test can report the timeout.
+                    fd = os.open(day_log, os.O_RDWR | os.O_NONBLOCK)
+                    try:
+                        observed.result(timeout=3)
+                    finally:
+                        os.close(fd)
+            self.assertEqual(first, [])
+            self.assertEqual([pane for pane, _ in closed], ['%2', '%3'])
+            self.assertEqual(tmux.killed, ['%2', '%3'])
+            self.assertEqual(len(list((Path(temporary) / '.spool').glob('*.json'))), 2)
+            day_log.unlink()
+            audit.prune()
+            self.assertCountEqual([entry['detail']['pane'] for entry in audit._entries(day_log)], ['%2', '%3'])
+            self.assertEqual(list((Path(temporary) / '.spool').iterdir()), [])
+
+    @unittest.skipIf(helper_close.audit.fcntl is None, 'requires flock')
+    def test_stalled_audit_writer_does_not_hold_up_the_sweep(self):
+        audit = helper_close.audit
+        tmux = Tmux({'%1': ('', ''), '%2': ('advisor', record()), '%3': ('advisor', record())})
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            spool = folder / '.spool'
+            with (patch.object(audit, '_folder', return_value=folder),
+                  patch.object(audit, 'record_soon', self.record_soon)):
+                with (folder / '.writer.lock').open('wb') as held:
+                    audit.fcntl.flock(held, audit.fcntl.LOCK_EX)
+                    self.assertEqual(self.sweep(tmux), [])
+                    closed = self.sweep(tmux, after=helper_close.IDLE)
+                    self.assertEqual([pane for pane, _ in closed], ['%2', '%3'])
+                    self.assertEqual(tmux.killed, ['%2', '%3'])
+                    spooled = [json.loads(path.read_bytes()) for path in sorted(spool.iterdir())]
+                    self.assertCountEqual([entry['detail']['pane'] for entry in spooled], ['%2', '%3'])
+                    self.assertEqual(list(folder.glob('*.jsonl')), [])
+                audit.prune()
+                day_entries = [entry for path in folder.glob('*.jsonl') for entry in audit._entries(path)]
+                self.assertCountEqual(day_entries, spooled)
+                self.assertEqual(list(spool.iterdir()), [])
+
+    def test_shared_reviewer_audit_records_every_worker_and_hold_state(self):
+        audit = helper_close.audit
+        self.audit.side_effect = self.record_soon
+        for held, state in ((('%1',), 'partly held'), (('%1', '%3'), 'held'), ((), 'linked')):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as temporary:
+                tmux = Tmux({'%2': ('', record(owner='%9', kind='helper')), '%1': ('', ''), '%3': ('', '')})
+                self.links = {'%3': ['%2'], '%1': ['%2']}
+                self.rows = [dict(worker=worker, reviewer='%2', held=worker in held) for worker in self.links]
+                self.closer = helper_close.Closer(now=lambda: self.clock[0], scope=self.scope)
+                self.audit.reset_mock()
+                with patch.object(audit, '_folder', return_value=Path(temporary)):
+                    self.sweep(tmux)
+                    self.assertEqual(self.sweep(tmux, after=helper_close.GRACE), [('%2', 'its owner tab is gone')])
+                    entry, = audit.query()['entries']
+                self.audit.assert_called_once()
+                detail = dict(pane='%2', condition='owner-gone', role='reviewer', owner='%9',
+                              workers=['%1', '%3'], link=state)
+                if state == 'partly held':
+                    detail['held'] = ['%1']
+                self.assertEqual(entry, {
+                    'id': entry['id'], 'at': entry['at'], 'kind': 'tab.close',
+                    'summary': 'Closed helper tab %2: its owner tab is gone',
+                    'actor': {'source': 'server'}, 'detail': detail,
+                })
+
+    def test_reviewer_close_saves_all_50_worker_panes_to_the_day_log(self):
+        audit = helper_close.audit
+        workers = [f'%{pane}' for pane in range(1000, 1050)]
+        for held, state in ((workers[::2], 'partly held'), (workers, 'held')):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as temporary:
+                folder = Path(temporary)
+                tmux = Tmux({'%2': ('reviewer', record(owner='%9')),
+                             **{pane: ('', '') for pane in reversed(workers)}})
+                self.links = {worker: ['%2'] for worker in reversed(workers)}
+                self.rows = [dict(worker=worker, reviewer='%2', held=worker in held) for worker in self.links]
+                self.closer = helper_close.Closer(now=lambda: self.clock[0], scope=self.scope)
+                with (patch.object(audit, '_folder', return_value=folder),
+                      patch.object(audit, 'record_soon', self.record_soon)):
+                    self.assertEqual(self.sweep(tmux), [])
+                    self.assertEqual(self.sweep(tmux, after=helper_close.GRACE), [('%2', 'its owner tab is gone')])
+                    audit.prune()
+                    self.assertEqual(list((folder / '.spool').iterdir()), [])
+                    entry, = audit.query()['entries']
+
+                self.assertEqual(entry['detail']['workers'], workers)
+                self.assertEqual(entry['detail']['link'], state)
+                self.assertLessEqual(len(entry['detail']), 8)
+                if state == 'partly held':
+                    self.assertEqual(entry['detail']['held'], held)
+                else:
+                    self.assertNotIn('held', entry['detail'])
+
+    def test_audit_keeps_the_link_state_from_before_an_earlier_close_in_the_sweep(self):
+        tmux = Tmux({'%3': ('', record(owner='%9', kind='helper')), '%2': ('reviewer', record(owner='%9'))})
+        self.links = {'%3': ['%2']}
+        self.rows = [dict(worker='%3', reviewer='%2', held=True)]
+
+        def drop(pane):  # closing the worker first drops its held link
+            self.rows = [row for row in self.rows if pane not in (row['worker'], row['reviewer'])]
+            self.links = {worker: [r for r in reviewers if r != pane] for worker, reviewers in self.links.items()
+                          if worker != pane}
+
+        helper_close.review_links.close.side_effect = drop
+        self.sweep(tmux)
+        closed = self.sweep(tmux, after=helper_close.GRACE)
+        self.assertEqual([pane for pane, _ in closed], ['%3', '%2'])
+        self.assertEqual(self.audit.call_args_list[1],
+                         call('tab.close', 'Closed helper tab %2: its owner tab is gone', actor={'source': 'server'},
+                              pane='%2', condition='owner-gone', role='reviewer', owner='%9', workers=['%3'], link='held'))
+
+    def test_unreadable_review_links_close_nothing(self):
+        tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record()), '%3': ('advisor', record())})
+        self.sweep(tmux)
+        self.clock[0] += helper_close.IDLE
+        with patch.object(helper_close.review_links, 'link_states', side_effect=PermissionError('review links')):
+            with self.assertRaises(PermissionError):
+                self.closer.observe(self.entries(tmux), lambda entry: {'state': 'Idle'}, tmux, log=lambda text: None)
+        self.assertEqual(tmux.killed, [])
+        self.audit.assert_not_called()
 
     def test_unreadable_status_never_closes(self):
         tmux = Tmux({'%1': ('', ''), '%2': ('advisor', record(owner='%9'))})
@@ -328,6 +849,7 @@ class CloserTests(unittest.TestCase):
         self.assertEqual(self.closer.observe(self.entries(tmux), status, tmux, log=lambda text: None, lock=lock), [])
         self.assertFalse(lock.locked())
         self.assertEqual(tmux.killed, [])
+        self.audit.assert_not_called()
 
     def test_busy_send_lock_skips_the_close(self):
         tmux = Tmux({'%1': ('', ''), '%2': ('advisor', record())})
@@ -357,7 +879,7 @@ class CloserTests(unittest.TestCase):
         self.assertEqual(tmux.killed, [])
         self.assertEqual(self.sweep(tmux, after=helper_close.SWEEP), [])  # the short request ended: the timer restarted
         self.assertEqual(self.sweep(tmux, after=helper_close.IDLE - helper_close.SWEEP),
-                         [('%2', 'the advisor has been idle for 30 minutes')])
+                         [('%2', 'the advisor has been idle for 3 hours')])
 
     def test_fresh_worker_status_under_the_lock_keeps_linked_reviewer(self):
         tmux = Tmux({'%1': ('', ''), '%2': ('reviewer', record())})
@@ -381,6 +903,7 @@ class CloserTests(unittest.TestCase):
         self.states['%2'] = 'Working'
         self.sweep(tmux)
         self.assertEqual(self.sweep(tmux, after=helper_close.GRACE), [])
+        self.audit.assert_not_called()
         self.states.clear()
         self.assertEqual(self.sweep(tmux, after=helper_close.SWEEP), [])  # 30 s since it was last seen busy
         self.assertEqual(self.sweep(tmux, after=helper_close.SWEEP), [('%2', 'its owner tab is gone')])

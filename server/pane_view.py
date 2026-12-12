@@ -9,8 +9,8 @@ A placeholder keeps its home slot, size and focus; other panes never resize. The
 Views share the private window with manual sizing; the latest resize wins, with a 100x30 floor.
 The last owner swaps the pane home.
 Locked leases and durable state repair killed views at startup, discovery or the next zoom, including old resize state."""
-from contextlib import contextmanager
-import fcntl
+from contextlib import ExitStack, contextmanager
+import file_lock
 import hashlib
 import json
 import os
@@ -49,10 +49,16 @@ def split_mouse(data):
     return keys, lines, b''
 
 
-def key_commands(pane, data):
-    """send-keys lines for typed bytes. Hex keys pass every byte as is, UTF-8 included, with no quoting."""
-    return [('send-keys -t %s -H %s\n' % (pane, ' '.join('%02x' % byte for byte in data[start:start + CHUNK]))).encode()
-            for start in range(0, len(data), CHUNK)]
+def key_commands(pane, data, now=None):
+    """send-keys lines for typed bytes. Hex keys pass every byte as is, UTF-8 included, with no quoting.
+    send-keys moves no tmux client activity, so a stamp on the pane comes first: a Codex send that sees it after its
+    paste does not press Enter on a draft the screen cannot prove (terminal_input._typed_in_pane)."""
+    if not data:
+        return []
+    stamp = 'set-option -p -t %s @tether_keys_at %.3f\n' % (pane, time.time() if now is None else now)
+    return [stamp.encode()] + [
+        ('send-keys -t %s -H %s\n' % (pane, ' '.join('%02x' % byte for byte in data[start:start + CHUNK]))).encode()
+        for start in range(0, len(data), CHUNK)]
 
 
 def frame(meta, lines, rows, back=0, history=0):
@@ -100,9 +106,8 @@ def tmux(*args):
 
 @contextmanager
 def zoom_lock(folder):
-    # Never unlink this lock: every process must lock the same inode.
-    with (folder / 'lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    # Never unlink this lock (or its writer lock): every process must lock the same inode.
+    with file_lock.exclusive(folder / 'lock'):
         yield
 
 
@@ -125,13 +130,11 @@ def zoom_owners(folder, state):
     live = []
     for owner in state['owners']:
         file = folder / owner
-        with file.open('a') as lease:
-            try:
-                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                live.append(owner)
-            else:
+        try:
+            with file_lock.exclusive(file, legacy=False, blocking=False):
                 file.unlink()
+        except BlockingIOError:
+            live.append(owner)
     return live
 
 
@@ -209,8 +212,8 @@ def zoom_enter(pane):
     folder = paths.CACHE / 'zoom' / hashlib.sha256('\n'.join(shown[:3]).encode()).hexdigest()
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     owner = uuid.uuid4().hex
-    lease = (folder / owner).open('a')
-    fcntl.flock(lease, fcntl.LOCK_EX)
+    lease = ExitStack()  # held until the view leaves; close() releases it
+    lease.enter_context(file_lock.exclusive(folder / owner, legacy=False))
     registered = False
     window = None
     try:

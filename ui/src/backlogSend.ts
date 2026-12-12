@@ -22,8 +22,13 @@ export async function sendToTab(api: Api, pane: Pane, message: string) {
 }
 
 /** Start a new tab beside a chat, in its folder, with the item as its task. */
+/** A tab start is not safe to repeat: the server starts the tab even when the browser stops waiting. Wait as long as a worktree start
+ *  (B1241: a start beside a busy tab took about 20 s; the 10 s default showed an error while the tab started, and a retry made a second tab). */
+export const TAB_START_TIMEOUT = 130000
+
 export async function startTab(api: Api, beside: Pane, message: string) {
-  const made = await api<{ pane: string; name: string }>('delegate', { session: beside.id, thread: beside.thread, agent: beside.agent, message, context: false, review: false })
+  const made = await api<{ pane: string; name: string }>('delegate', { session: beside.id, thread: beside.thread, agent: beside.agent, message, context: false, review: false },
+    undefined, undefined, TAB_START_TIMEOUT)
   return made
 }
 

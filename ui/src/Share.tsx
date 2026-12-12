@@ -1,7 +1,7 @@
 import { RetryButton } from './Retry'
 import { Bone, Loading, Skeleton } from './Skeleton'
 // Share: your own file store in Tether. Library grid by day, a preview pane, an upload queue and a "From agents" strip.
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowLeft, Bot, Check, ChevronsRight, Download, ExternalLink, File, FileText, Film, Image as ImageIcon, MessageSquarePlus, Music, Pencil, Plus, RotateCcw, Search, Trash2, TriangleAlert, Upload, X } from 'lucide-react'
 import { errorText } from './api'
 import { useNow } from './attention'
@@ -39,8 +39,15 @@ type Upload = {
   error?: string; wait?: Wait | 'checking'; sessionId?: string; candidates: ShareUpload[]; resumeOnly: boolean
 }
 type ShareOptions = { kind: ShareFilter; q: string; trash: boolean }
+type ShareRequest = { options: ShareOptions | null; reload: number }
+type ShareResults = { request: ShareRequest; files: ShareFile[]; next: string | null; error: string; last?: ShareFile }
 type SubscribeUploads = (receive: (file: ShareFile) => void) => () => void
 type Toast = { text: string; undo?: () => void }
+const NO_FILES: ShareFile[] = []
+
+// The catalog cursor sorts these two fields in descending order.
+const newerThan = (file: ShareFile, last: ShareFile) => file.created > last.created || (file.created === last.created && file.id > last.id)
+const lastFile = (files: ShareFile[]): ShareFile | undefined => files[files.length - 1]
 
 function withUploads(files: ShareFile[], uploads: ShareFile[], { kind, q, trash }: ShareOptions) {
   if (trash || !uploads.length) return files
@@ -223,10 +230,13 @@ function drops(files: ShareFile[]) {
   return out.slice(0, 2)
 }
 
-type SharePanelProps = { wide: boolean; onAddToMessage?: (paths: string[]) => void }
+type SharePanelProps = { wide: boolean; inert?: boolean; onAddToMessage?: (paths: string[]) => void }
 
 export function Share({ active, openShare, ...panel }: SharePanelProps & { active: boolean; openShare: () => void }) {
   const [uploads, setUploads] = useState<Upload[]>([])
+  const [catalogRevision, setCatalogRevision] = useState(0)
+  // A write can finish after the Share panel has closed and reopened.
+  const refresh = useCallback(() => setCatalogRevision(value => value + 1), [])
   const [sessionRevision, setSessionRevision] = useState(0)
   const [hideBar, setHideBar] = useState(false)
   const nextKey = useRef(0)
@@ -294,11 +304,13 @@ export function Share({ active, openShare, ...panel }: SharePanelProps & { activ
   }
   const close = () => { setUploads([]); started.current.clear() }
 
-  return active ? <SharePanel {...panel} uploads={uploads} sessionRevision={sessionRevision} subscribe={subscribe} enqueue={add} closeUploads={close} />
+  return active ? <SharePanel {...panel} catalogRevision={catalogRevision} refresh={refresh}
+    uploads={uploads} sessionRevision={sessionRevision} subscribe={subscribe} enqueue={add} closeUploads={close} />
     : uploads.length > 0 && !hideBar && <UploadBar uploads={uploads} open={openShare} hide={() => setHideBar(true)} />
 }
 
-function SharePanel({ wide, onAddToMessage, uploads, sessionRevision, subscribe, enqueue, closeUploads }: SharePanelProps & {
+function SharePanel({ wide, inert, onAddToMessage, catalogRevision, refresh, uploads, sessionRevision, subscribe, enqueue, closeUploads }: SharePanelProps & {
+  catalogRevision: number; refresh: () => void
   uploads: Upload[]; sessionRevision: number; subscribe: SubscribeUploads
   enqueue: (files: globalThis.File[], sessions: ShareUpload[], resumeOnly: boolean) => void
   closeUploads: () => void
@@ -307,17 +319,13 @@ function SharePanel({ wide, onAddToMessage, uploads, sessionRevision, subscribe,
   const [view, setView] = useState<View>('all')
   const [query, setQuery] = useState('')
   const [q, setQ] = useState('')
-  const [files, setFiles] = useState<ShareFile[]>([])
-  const [next, setNext] = useState<string | null>(null)
+  const [results, setResults] = useState<ShareResults | null>(null)
   const [usage, setUsage] = useState<ShareUsage | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
   const [agentFiles, setAgentFiles] = useState<ShareFile[]>([])
   const [hideAgents, setHideAgents] = useState(() => { try { return localStorage.getItem('share.hideAgents') === '1' } catch { return false } })
   const [picked, setPicked] = useState<string[]>([])
   const [selectMode, setSelectMode] = useState(false)
   const [openId, setOpenId] = useState<string | null>(null)
-  const [opened, setOpened] = useState<ShareFile | null>(null)
   const [viewing, setViewing] = useState<Media | null>(null)
   const [toast, setToast] = useState<Toast | null>(null)
   const [dragging, setDragging] = useState(false)
@@ -325,70 +333,136 @@ function SharePanel({ wide, onAddToMessage, uploads, sessionRevision, subscribe,
   const input = useRef<HTMLInputElement>(null)
   const resumeOnly = useRef(false)
   const more = useRef<HTMLDivElement>(null)
-  const loadingMore = useRef(false)
   const trash = view === 'trash'
-  const selecting = selectMode || picked.length > 0
+  const searchPending = query.trim() !== q
 
   useEffect(() => { const t = setTimeout(() => setQ(query.trim()), 250); return () => clearTimeout(t) }, [query])
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), toast.undo ? 6000 : 3000); return () => clearTimeout(t) }, [toast])
 
-  const options = useMemo(() => ({ kind: trash ? 'all' as const : view as ShareFilter, q, trash }), [view, q, trash])
-  const load = useCallback((signal?: AbortSignal) => {
+  const options = useMemo<ShareOptions | null>(() => searchPending ? null : { kind: view === 'trash' ? 'all' : view, q, trash }, [view, q, trash, searchPending])
+  const request = useMemo<ShareRequest>(() => ({ options, reload: catalogRevision }), [options, catalogRevision])
+  // Keep a view's rows and error during its refresh. Only the newest request can page or replace them.
+  const visible = options && results?.request.options === options ? results : null
+  const refreshing = visible !== null && visible.request !== request
+  const files = visible?.files ?? NO_FILES
+  const error = visible?.error ?? ''
+  const next = error || refreshing ? null : visible?.next
+  const loading = visible === null
+  const active = useRef<{ request: ShareRequest; last?: ShareFile } | null>(null)
+  const last = visible?.last
+  useLayoutEffect(() => {
+    active.current = { request, last }
+    return () => { active.current = null }
+  }, [request, last])
+  const setFiles = useCallback((update: (files: ShareFile[]) => ShareFile[]) => {
+    setResults(current => current?.request.options === options ? { ...current, files: update(current.files) } : current)
+  }, [options])
+
+  // A first page and its cursors belong to this request, including a retry of the same filter.
+  useEffect(() => {
+    const { options } = request
+    if (!options) return
+    const stop = new AbortController()
     const added: ShareFile[] = []
     const unsubscribe = subscribe(file => added.push(file))
-    return listShare(options, signal).then(data => {
-      setFiles(withUploads(data.files, added, options)); setNext(data.next); setUsage(data.usage); setError('')
-    }).catch(e => { if (!signal?.aborted) setError(errorText(e)) })
-      .finally(() => { unsubscribe(); if (!signal?.aborted) setLoading(false) })
-  }, [options, subscribe])
-  const loadAgents = useCallback((signal?: AbortSignal) => listShare({ source: 'agent', limit: 24 }, signal).then(data => setAgentFiles(data.files), () => {}), [])
-  const [previousOptions, setPreviousOptions] = useState(options)
-  if (options !== previousOptions) { setPreviousOptions(options); setLoading(true); setPicked([]) }
+    const previousLast = active.current?.last
+    const obsolete = () => stop.signal.aborted || active.current?.request !== request
+    const load = async () => {
+      let data = await listShare(options, stop.signal)
+      const loaded = [...data.files]
+      let last = lastFile(loaded)
+      // Reload through the previous visible range, even if an insertion moves a selected row to the next page.
+      while (!obsolete() && data.next && previousLast && last && newerThan(last, previousLast)) {
+        data = await listShare({ ...options, cursor: data.next }, stop.signal)
+        loaded.push(...data.files)
+        last = lastFile(loaded)
+      }
+      if (obsolete()) return
+      setResults({ request, files: withUploads(loaded, added, options), next: data.next, error: '', last })
+      setUsage(data.usage)
+    }
+    void load().catch(e => {
+      if (obsolete()) return
+      const error = errorText(e)
+      setResults(current => {
+        const previous = current?.request.options === options ? current : null
+        return { request, files: withUploads(previous?.files ?? NO_FILES, added, options), next: null, error, last: previous?.last }
+      })
+    }).finally(unsubscribe)
+    return () => { stop.abort(); unsubscribe() }
+  }, [request, subscribe])
+  useEffect(() => {
+    if (!options) return
+    return subscribe(file => setFiles(files => withUploads(files, [file], options)))
+  }, [options, setFiles, subscribe])
   useEffect(() => {
     const stop = new AbortController()
-    void load(stop.signal)
+    void listShare({ source: 'agent', limit: 24 }, stop.signal).then(data => {
+      if (!stop.signal.aborted) setAgentFiles(data.files)
+    }, () => {})
     return () => stop.abort()
-  }, [load])
-  useEffect(() => subscribe(file => setFiles(list => withUploads(list, [file], options))), [options, subscribe])
-  useEffect(() => { const stop = new AbortController(); void loadAgents(stop.signal); return () => stop.abort() }, [loadAgents])
-  const refresh = () => { void loadAgents(); return load() }
+  }, [catalogRevision])
   useEffect(() => { const stop = new AbortController(); listUploads(stop.signal).then(setSessions, () => {}); return () => stop.abort() }, [sessionRevision])
   const batchSettled = uploads.some(u => u.state === 'done') && uploads.every(u => u.state === 'done' || u.state === 'failed')
   useEffect(() => {
     if (!batchSettled) return
     const stop = new AbortController()
+    const request = active.current?.request
     // Use the catalog's totals after a batch. The loaded pages and cursor stay in place.
-    void listShare({ limit: 1 }, stop.signal).then(data => setUsage(data.usage), () => {})
+    void listShare({ limit: 1 }, stop.signal).then(data => {
+      if (!stop.signal.aborted && active.current?.request === request) setUsage(data.usage)
+    }, () => {})
     return () => stop.abort()
   }, [batchSettled])
   const update = useCallback((changed: ShareFile) => {
+    if (!options || active.current?.request.options !== options) return
     setFiles(list => list.map(f => f.id === changed.id ? changed : f))
     setAgentFiles(list => list.map(f => f.id === changed.id ? changed : f))
-  }, [])
+  }, [options, setFiles])
 
   // Load the next page when the end of the grid scrolls into view.
   useEffect(() => {
-    const target = more.current
-    if (!target || !next) return
+    const target = more.current, { options } = request
+    if (!target || !next || !options) return
+    const stop = new AbortController()
+    let started = false
     const observer = new IntersectionObserver(async entries => {
-      if (!entries[0].isIntersecting || loadingMore.current) return
-      loadingMore.current = true
+      if (!entries[0]?.isIntersecting || started || stop.signal.aborted) return
+      started = true
+      observer.disconnect()
       try {
-        const data = await listShare({ ...options, cursor: next })
-        setFiles(list => [...list, ...data.files.filter(file => !list.some(f => f.id === file.id))]); setNext(data.next)
-      } catch (e) { setError(errorText(e)) }
-      finally { loadingMore.current = false }
+        const data = await listShare({ ...options, cursor: next }, stop.signal)
+        if (stop.signal.aborted || active.current?.request !== request) return
+        setResults(current => {
+          if (current?.request !== request || current.next !== next) return current
+          const ids = new Set(current.files.map(file => file.id))
+          return { ...current, files: [...current.files, ...data.files.filter(file => !ids.has(file.id))], next: data.next, last: lastFile(data.files) ?? current.last }
+        })
+      } catch (e) {
+        if (!stop.signal.aborted && active.current?.request === request) setResults(current => current?.request === request && current.next === next
+          ? { ...current, error: errorText(e) } : current)
+      }
     }, { rootMargin: '400px' })
     observer.observe(target)
-    return () => observer.disconnect()
-  }, [next, options])
+    return () => { stop.abort(); observer.disconnect() }
+  }, [next, request])
+
+  const clearResultActions = () => { setPicked([]); setOpenId(null); setViewing(null) }
+  const changeView = (value: View) => {
+    if (value !== view) clearResultActions()
+    setView(value)
+  }
+  const changeQuery = (value: string) => {
+    if (value.trim() !== query.trim()) clearResultActions()
+    setQuery(value)
+  }
 
   // A waiting file may need one of these sessions before its checksum has been checked.
   const reserved = new Set(uploads.filter(u => u.state !== 'failed').flatMap(u => u.sessionId ? [u.sessionId] : u.candidates.map(session => session.id)))
   const unfinished = sessions.filter(session => !reserved.has(session.id))
   const add = (list: FileList | null, resume = false) => {
     if (!list?.length) return
-    if (trash) setView('all')
+    if (trash) changeView('all')
     enqueue([...list], unfinished, resume)
   }
   const chooseFile = (resume = false) => { resumeOnly.current = resume; input.current?.click() }
@@ -398,31 +472,33 @@ function SharePanel({ wide, onAddToMessage, uploads, sessionRevision, subscribe,
     for (const id of ids) void cancelUpload(id).catch(() => {})
   }
 
-  const byId = (ids: string[]) => ids.map(id => files.find(f => f.id === id)).filter((f): f is ShareFile => !!f)
+  const selected = picked.map(id => files.find(f => f.id === id)).filter((f): f is ShareFile => !!f)
+  const selecting = selectMode || selected.length > 0
   const forget = (ids: string[]) => {
+    if (!options || active.current?.request.options !== options) return
     setFiles(list => list.filter(f => !ids.includes(f.id)))
     setAgentFiles(list => list.filter(f => !ids.includes(f.id)))
     setPicked([]); setSelectMode(false)
-    if (openId && ids.includes(openId)) setOpenId(null)
+    setOpenId(current => current && ids.includes(current) ? null : current)
   }
   const remove = async (list: ShareFile[]) => {
     const ids = list.map(f => f.id)
     try {
-      await trashShare(ids); forget(ids)
-      setUsage(value => value && { ...value, used: value.used - list.reduce((s, f) => s + f.size, 0), count: value.count - list.length })
+      await trashShare(ids)
+      forget(ids)
+      refresh()
       setToast({ text: list.length === 1 ? `Moved ${list[0].name} to Trash.` : `Moved ${list.length} files to Trash.`, undo: () => { void restoreShare(ids).then(refresh, e => setToast({ text: errorText(e) })) } })
     } catch (e) { setToast({ text: errorText(e) }) }
   }
   const restore = async (list: ShareFile[]) => {
     const ids = list.map(f => f.id)
-    try { await restoreShare(ids); forget(ids); void loadAgents(); setToast({ text: list.length === 1 ? `Restored ${list[0].name}.` : `Restored ${list.length} files.` }) }
+    try { await restoreShare(ids); forget(ids); refresh(); setToast({ text: list.length === 1 ? `Restored ${list[0].name}.` : `Restored ${list.length} files.` }) }
     catch (e) { setToast({ text: errorText(e) }) }
   }
   const rename = async (file: ShareFile, name: string) => {
     try {
-      const { files: [changed] } = await renameShare(file.id, name)
-      setFiles(list => list.map(f => f.id === changed.id ? changed : f))
-      setAgentFiles(list => list.map(f => f.id === changed.id ? changed : f))
+      await renameShare(file.id, name)
+      refresh()
       return true
     } catch (e) { setToast({ text: errorText(e) }); return false }
   }
@@ -448,12 +524,15 @@ function SharePanel({ wide, onAddToMessage, uploads, sessionRevision, subscribe,
     for (const file of files) { const label = dayLabel(time(file), today, yesterday, week); map.set(label, [...(map.get(label) ?? []), file]) }
     return [...map]
   }, [files, today, yesterday, week])
-  const agentDrops = useMemo(() => drops(agentFiles), [agentFiles])
+  const activeAgents = view === 'all' && !q && !searchPending ? agentFiles : NO_FILES
+  const agentDrops = useMemo(() => drops(activeAgents), [activeAgents])
   // Keep the pane open when the file is in the agents strip but not in the loaded grid page.
-  const current = files.find(f => f.id === openId) ?? agentFiles.find(f => f.id === openId) ?? (opened?.id === openId ? opened : null)
+  const current = files.find(f => f.id === openId) ?? activeAgents.find(f => f.id === openId)
+  const viewed = viewing && (files.find(f => rawUrl(f.id) === viewing.url) ?? activeAgents.find(f => rawUrl(f.id) === viewing.url))
+  const viewerFiles = viewed && files.includes(viewed) ? files : activeAgents
   const open = (file: ShareFile) => {
     if (!wide && !trash && file.kind === 'image') { openFull(file); return }
-    setOpenId(file.id); setOpened(file)
+    setOpenId(file.id)
   }
   const toggle = (id: string) => setPicked(list => list.includes(id) ? list.filter(x => x !== id) : [...list, id])
   const progress = uploads.filter(u => u.state === 'sending' || u.state === 'waiting')
@@ -467,19 +546,19 @@ function SharePanel({ wide, onAddToMessage, uploads, sessionRevision, subscribe,
   const quota = usage ? `${size(usage.used)} of ${size(usage.quota)}` : ''
   const empty = trash ? 'Trash is empty.' : q ? `No files match “${q}”.` : view === 'all' ? 'Nothing here yet. Drop files anywhere on this screen, or press Add.' : 'No files of this kind.'
 
-  return <section className={['share', wide ? 'wide' : 'narrow', selecting && 'selecting', current && wide && 'with-pane'].filter(Boolean).join(' ')} aria-label="Share" {...drop}>
+  return <section className={['share', wide ? 'wide' : 'narrow', selecting && 'selecting', current && wide && 'with-pane'].filter(Boolean).join(' ')} aria-label="Share" inert={inert} {...drop}>
     <div className="sh-main">
       <header className="sh-head">
         <h1>Share</h1>
         {quota && <span className="sh-usage" title="Storage used">{quota}</span>}
-        <label className="text-field sh-search"><Search aria-hidden="true" /><input type="search" placeholder="Search Share" aria-label="Search Share" value={query} onChange={e => setQuery(e.target.value)} /></label>
+        <label className="text-field sh-search"><Search aria-hidden="true" /><input type="search" placeholder="Search Share" aria-label="Search Share" value={query} onChange={e => changeQuery(e.target.value)} /></label>
         <button type="button" className="ghost" aria-pressed={selectMode} onClick={() => { setSelectMode(!selectMode); setPicked([]) }}>{selectMode ? 'Done' : 'Select'}</button>
         <button type="button" className="primary" onClick={() => chooseFile()}><Plus aria-hidden="true" />Add</button>
         <input ref={input} type="file" multiple hidden onChange={e => { add(e.target.files, resumeOnly.current); resumeOnly.current = false; e.target.value = '' }} />
       </header>
-      <nav ref={wheelSideways} className="tab-bar sh-views" aria-label="Show">{VIEWS.map(v => <button key={v.id} type="button" aria-pressed={view === v.id} onClick={() => { setView(v.id); setOpenId(null) }}>{v.label}</button>)}</nav>
+      <nav ref={wheelSideways} className="tab-bar sh-views" aria-label="Show">{VIEWS.map(v => <button key={v.id} type="button" aria-pressed={view === v.id} onClick={() => changeView(v.id)}>{v.label}</button>)}</nav>
       <div className="sh-scroll">
-        {!hideAgents && view === 'all' && !q && agentDrops.length > 0 && <section className="sh-agents" aria-label="From agents">
+        {!hideAgents && agentDrops.length > 0 && <section className="sh-agents" aria-label="From agents">
           <header><h2 className="sh-day">From agents</h2>
             <button type="button" className="icon-button sm" onClick={() => { setHideAgents(true); try { localStorage.setItem('share.hideAgents', '1') } catch { /* private mode */ } }} aria-label="Hide From agents" title="Hide"><X size={15} /></button></header>
           {agentDrops.map(list => <button key={list[0].id} type="button" className="sh-agent-row" onClick={() => open(list[0])}>
@@ -509,29 +588,26 @@ function SharePanel({ wide, onAddToMessage, uploads, sessionRevision, subscribe,
         </section>)}
         {loading && !files.length && <Skeleton label="Loading files…" className="sh-skeleton"><span className="sh-day"><Bone w="5em" /></span>
           <ul className="sh-grid" aria-hidden="true">{Array.from({ length: 6 }, (_, index) => <li key={index}><Bone className="sh-tile" /></li>)}</ul></Skeleton>}
-        {error && <p className="sh-empty error" role="alert">{error} <RetryButton onRetry={refresh} /></p>}
+        {error && <p className="sh-empty error" role="alert">{error} <RetryButton onRetry={refresh} busy={refreshing} /></p>}
         {!loading && !error && !files.length && <p className="sh-empty">{empty}</p>}
         {next && <div ref={more} className="sh-more" aria-hidden="true" />}
       </div>
-      {uploads.length > 0 && !picked.length && <Uploads list={uploads} close={closeUploads} />}
+      {uploads.length > 0 && !selected.length && <Uploads list={uploads} close={closeUploads} />}
       {progress.length > 0 && <span className="sh-sr" role="status">{`Adding ${progress.length} files`}</span>}
-      {picked.length > 0 && <div className="sh-actionbar" role="toolbar" aria-label="Selected files">
+      {selected.length > 0 && <div className="sh-actionbar" role="toolbar" aria-label="Selected files">
         <button type="button" onClick={() => { setPicked([]); setSelectMode(false) }} aria-label="Clear selection"><X size={18} /></button>
-        <span>{picked.length} selected</span>
-        {trash ? <button type="button" onClick={() => void restore(byId(picked))}><RotateCcw size={17} aria-hidden="true" /><span>Restore</span></button> : <>
-          {send && <button type="button" onClick={() => { void send(byId(picked)); setPicked([]); setSelectMode(false) }}><MessageSquarePlus size={17} aria-hidden="true" /><span>Send to chat</span></button>}
-          <button type="button" onClick={() => download(byId(picked))}><Download size={17} aria-hidden="true" /><span>Download</span></button>
-          <button type="button" className="sh-danger" onClick={() => void remove(byId(picked))}><Trash2 size={17} aria-hidden="true" /><span>Delete</span></button>
+        <span>{selected.length} selected</span>
+        {trash ? <button type="button" onClick={() => void restore(selected)}><RotateCcw size={17} aria-hidden="true" /><span>Restore</span></button> : <>
+          {send && <button type="button" onClick={() => { void send(selected); setPicked([]); setSelectMode(false) }}><MessageSquarePlus size={17} aria-hidden="true" /><span>Send to chat</span></button>}
+          <button type="button" onClick={() => download(selected)}><Download size={17} aria-hidden="true" /><span>Download</span></button>
+          <button type="button" className="sh-danger" onClick={() => void remove(selected)}><Trash2 size={17} aria-hidden="true" /><span>Delete</span></button>
         </>}
       </div>}
       {toast && <p className="sh-toast" role="status">{toast.text}{toast.undo && <button type="button" className="link-button" onClick={() => { toast.undo?.(); setToast(null) }}>Undo</button>}</p>}
     </div>
     {current && <Pane key={current.id} file={current} wide={wide} trash={trash} close={() => setOpenId(null)} send={send} remove={list => void remove(list)} restore={list => void restore(list)} rename={rename} view={openFull} />}
     {dragging && <div className="sh-dropzone" aria-hidden="true"><Upload size={28} />Drop to add to Share</div>}
-    <ImageViewer image={viewing} close={() => setViewing(null)} items={(files.some(file => rawUrl(file.id) === viewing?.url) ? files : agentFiles).filter(file => file.kind === 'image').map(mediaFor)} onSelect={setViewing}
-      onDetails={viewing ? () => {
-        const file = [...files, ...agentFiles].find(item => rawUrl(item.id) === viewing.url)
-        if (file) { setOpenId(file.id); setOpened(file); setViewing(null) }
-      } : undefined} />
+    <ImageViewer image={viewed ? viewing : null} close={() => setViewing(null)} items={viewerFiles.filter(file => file.kind === 'image').map(mediaFor)} onSelect={setViewing}
+      onDetails={viewed ? () => { setOpenId(viewed.id); setViewing(null) } : undefined} />
   </section>
 }

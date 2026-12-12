@@ -12,7 +12,7 @@
 State: paths.CONFIG/prune.json
   {"version": 1, "last_run": epoch, "flagged": [key], "kept": {key: epoch}, "trash": [record]}
 """
-import fcntl
+import file_lock
 import hashlib
 import json
 import os
@@ -53,9 +53,7 @@ def _locked():
     file = path()
     file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with _LOCK:
-        fd = os.open(str(file) + '.lock', os.O_RDWR | os.O_CREAT, 0o600)
-        with os.fdopen(fd, 'a') as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX)
+        with file_lock.exclusive(file.with_name(file.name + '.lock')):
             yield
 
 

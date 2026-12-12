@@ -1,15 +1,19 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import base64
 import unittest
 from contextlib import contextmanager, redirect_stderr
 import fcntl
+import file_lock
 import io
 import json
 import multiprocessing
+import stat
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import quote
+from uuid import uuid4
 
 import push
 import server
@@ -61,6 +65,157 @@ def prune_from_friday(store, endpoint, status, start, reached):
                        json.loads(call.kwargs['data'])['tag'] == 'friday-notes' for call in sender.call_args_list)
     finally:
         reached.set()
+
+
+REAL_VAPID_IDENTITY = push._new_vapid_identity
+
+
+def fake_vapid_identity():
+    """A unique key pair, so the key tests do not need pywebpush (the isolated HOME hides its private copy)."""
+    name = uuid4().hex
+    return f'PEM {name}', f'public {name}'
+
+
+def read_vapid_public(path, result, start):
+    if not start.wait(10):
+        raise AssertionError('The parent did not start the key readers.')
+    with patch.object(push, '_new_vapid_identity', side_effect=fake_vapid_identity):
+        result.write_text(push.vapid_keys(path)[1])
+
+
+def read_vapid_public_at_lock(path, result, reached):
+    exclusive = file_lock.exclusive
+
+    def observe_lock(lock_path, *, legacy):
+        assert lock_path == path.with_name(path.name + '.lock') and legacy is False
+        reached.set()
+        return exclusive(lock_path, legacy=legacy)
+
+    with patch.object(file_lock, 'exclusive', side_effect=observe_lock), \
+            patch.object(push, '_new_vapid_identity', side_effect=fake_vapid_identity):
+        result.write_text(push.vapid_keys(path)[1])
+
+
+class VapidKeyTests(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'push_keys.json'
+        self.generate = self.enterContext(patch.object(push, '_new_vapid_identity', side_effect=fake_vapid_identity))
+
+    def start_process(self, context, target, result, event):
+        process = context.Process(target=target, args=(self.path, result, event))
+        process.start()
+        self.addCleanup(self.close_process, process)
+        return process
+
+    @staticmethod
+    def close_process(process):
+        if process.is_alive():
+            process.kill()
+        process.join(10)
+        process.close()
+
+    def test_child_reuses_key_published_while_it_waits_for_the_lock(self):
+        context = multiprocessing.get_context('spawn')
+        reached = context.Event()
+        lock_path = self.path.with_name(self.path.name + '.lock')
+        result = self.path.with_name('child-public')
+        parent_key = json.dumps({'private_pem': 'parent PEM', 'public': 'parent public'})
+        with file_lock.exclusive(lock_path, legacy=False):
+            child = self.start_process(context, read_vapid_public_at_lock, result, reached)
+            reached_lock = reached.wait(10)
+            self.path.write_text(parent_key)
+        child.join(10)
+        self.assertEqual(child.exitcode, 0)
+        self.assertEqual(result.read_text(), 'parent public')
+        self.assertTrue(reached_lock, 'The child did not reach the file lock.')
+        self.assertEqual(self.path.read_text(), parent_key)
+
+    def test_four_processes_share_one_new_private_key(self):
+        context = multiprocessing.get_context('spawn')
+        start = context.Event()
+        results = [self.path.with_name(f'child-public-{index}') for index in range(4)]
+        children = [self.start_process(context, read_vapid_public, result, start) for result in results]
+        start.set()
+        for child in children:
+            child.join(10)
+            self.assertEqual(child.exitcode, 0)
+        stored = json.loads(self.path.read_text())
+        self.assertTrue(stored['private_pem'])
+        self.assertTrue(stored['public'])
+        self.assertEqual([result.read_text() for result in results], [stored['public']] * 4)
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        self.assertEqual(list(self.path.parent.glob('*.tmp')), [])
+
+    def test_existing_key_is_read_without_locking_or_writing(self):
+        original = b'{ "private_pem": "existing PEM", "public": "existing public" }\n'
+        self.path.write_bytes(original)
+        with patch.object(file_lock, 'exclusive') as exclusive:
+            self.assertEqual(push.vapid_keys(self.path), ('existing PEM', 'existing public'))
+        exclusive.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_invalid_content_is_preserved(self):
+        for original in (b'bad JSON', b'[]', b'{}', b'{"private_pem": "", "public": "x"}',
+                         b'{"private_pem": "x", "public": 1}', b'{"private_pem": "x", "public": ""}'):
+            with self.subTest(original=original):
+                self.path.write_bytes(original)
+                with self.assertRaises(push.KeyFileError) as error:
+                    push.vapid_keys(self.path)
+                self.assertIn(str(self.path), str(error.exception))
+                self.assertIn('Tether does not replace an existing push key file', str(error.exception))
+                self.assertIsInstance(error.exception.__cause__, ValueError)
+                self.assertEqual(self.path.read_bytes(), original)
+
+    def test_read_error_preserves_existing_key_without_generating_one(self):
+        original = b'{"private_pem": "existing PEM", "public": "existing public"}'
+        self.path.write_bytes(original)
+        read_text = Path.read_text
+        denied = PermissionError('key read denied')
+
+        def read(path, *args, **kwargs):
+            if path == self.path:
+                raise denied
+            return read_text(path, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', read):
+            with self.assertRaises(push.KeyFileError) as error:
+                push.vapid_keys(self.path)
+        self.assertIs(error.exception.__cause__, denied)
+        self.generate.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_stale_temporary_files_do_not_affect_creation(self):
+        stale = [self.path.with_suffix('.tmp'), self.path.with_name('.push_keys.json.stale.tmp')]
+        original = '{"private_pem": "stale PEM", "public": "stale public"}'
+        for path in stale:
+            path.write_text(original)
+
+        pem, public = push.vapid_keys(self.path)
+        self.assertNotEqual(public, 'stale public')
+        self.assertEqual(json.loads(self.path.read_text()), {'private_pem': pem, 'public': public})
+        self.assertEqual([path.read_text() for path in stale], [original, original])
+
+    def test_link_collision_returns_the_key_on_disk(self):
+        winner = json.dumps({'private_pem': 'winner PEM', 'public': 'winner public'})
+
+        def publish_winner(_temporary, path):
+            path.write_text(winner)
+            raise FileExistsError(path)
+
+        with patch.object(push.os, 'link', side_effect=publish_winner) as link:
+            self.assertEqual(push.vapid_keys(self.path), ('winner PEM', 'winner public'))
+        link.assert_called_once()
+        self.assertEqual(self.path.read_text(), winner)
+        self.assertEqual(list(self.path.parent.glob('*.tmp')), [])
+
+    @unittest.skipUnless(push.available(), 'pywebpush is not installed')
+    def test_real_identity_round_trips(self):
+        self.generate.side_effect = REAL_VAPID_IDENTITY
+        pem, public = push.vapid_keys(self.path)
+        push.Vapid02.from_pem(pem.encode())
+        point = base64.urlsafe_b64decode(public + '=' * (-len(public) % 4))
+        self.assertEqual((len(point), point[0]), (65, 4))
+        self.assertEqual(push.vapid_keys(self.path), (pem, public))
 
 
 class PushSubscriptionTests(unittest.TestCase):
@@ -193,20 +348,31 @@ class PushTests(unittest.TestCase):
     def test_approval_push_offers_approve_and_deny_only_for_a_plain_yes_no_prompt(self):
         options = lambda *texts: [{'id': i + 1, 'text': t} for i, t in enumerate(texts)]
         command = {'id': 'abc', 'actionable': True, 'text': '╭──╮\n│ Bash command │\n│   git push -q example-user HEAD │\n│ Push the branch │',
-                   'options': options('Yes', "Yes, and don't ask again for git push", 'No, and tell Claude what to do differently (esc)')}
+                   'options': options('Yes', "Yes, and don't ask again for git push", 'No, and tell Claude what to do differently (esc)'),
+                   'answers': {'approve': 1, 'reject': 3}}
+        # The screen parser decides which rows answer "approve" and "reject" (terminal_input.approval `answers`, B967);
+        # the notification offers buttons only when both are set and Deny lands on a "No" row.
         cases = [(command, True),
                  (dict(command, actionable=False), False),
                  (dict(command, id=None), False),
+                 ({k: v for k, v in command.items() if k != 'answers'}, False),
+                 (dict(command, answers={'approve': None, 'reject': 3}), False),
+                 (dict(command, answers={'approve': 1, 'reject': None}), False),
+                 (dict(command, answers={'approve': 4, 'reject': 3}), False),
+                 (dict(command, options=options('Yes', 'Cancel', 'No'), answers={'approve': 1, 'reject': 2}), False),
+                 (dict(command, options=options('Yes', 'Exit'), answers={'approve': 1, 'reject': 2}), False),
+                 (dict(command, options=options('Yes, run command', 'Yes, and always allow in this conversation', 'No, cancel'),
+                       answers={'approve': 1, 'reject': 3}), True),
                  (dict(command, options=options('Yes, auto mode', 'Yes, manually approve edits', 'No, keep planning')), False),
                  (dict(command, options=options('Yes, I trust this folder', 'No, exit')), False),
-                 (dict(command, options=options("Yes, and don't ask again", 'No')), False),
                  (dict(command, text='Bash command\n  rm -rf build/'), False),
                  (dict(command, text='Bash command\n  git push --force origin main'), False),
                  (dict(command, text='Bash command\n  git push -qf origin main'), False),
                  (dict(command, text='Bash command\n  gcloud run deploy api'), False),
                  (dict(command, text='Bash command\n  echo ' + 'x' * 200), False)]
         for approval, offered in cases:
-            with self.subTest(options=approval['options'][0]['text'], actionable=approval['actionable'], id=approval['id']):
+            with self.subTest(options=[o['text'] for o in approval['options']], answers=approval.get('answers'),
+                              actionable=approval['actionable'], id=approval['id']):
                 send = Mock()
                 notifier = push.Notifier(send, settle=0, minimum_work=0, clock=lambda: 100)
                 notifier.observe(dict(self.entry, thread='t1'), {'state': 'Approval', 'approval': approval})
@@ -219,6 +385,20 @@ class PushTests(unittest.TestCase):
                     self.assertNotIn('approval', payload)
                     self.assertTrue(payload['body'].startswith('Needs approval: Bash command'))
 
+    def test_antigravity_approval_push_offers_approve_without_deny(self):
+        # B967 cut: an Antigravity notification offers Approve and Open; a quick Deny is not bound to the verified chooser.
+        approval = {'id': 'abc', 'actionable': True, 'text': 'Requesting permission for:\n   sleep 2',
+                    'options': [{'id': 1, 'text': 'Yes, run command'}, {'id': 2, 'text': 'No, cancel'}],
+                    'answers': {'approve': 1, 'reject': 2}}
+        for agent, deny in (('antigravity', False), ('claude', None), ('codex', None)):
+            with self.subTest(agent=agent):
+                send = Mock()
+                notifier = push.Notifier(send, settle=0, minimum_work=0, clock=lambda: 100)
+                notifier.observe(dict(self.entry, agent=agent, thread='t1'), {'state': 'Approval', 'approval': approval})
+                payload = send.call_args.args[0]
+                self.assertEqual(payload['approval'], 'abc')
+                self.assertEqual(payload.get('deny'), deny)
+
     def test_notifier_does_not_send_while_watched(self):
         self.poll(True)
         send = Mock()
@@ -230,103 +410,126 @@ class PushTests(unittest.TestCase):
         self.assertEqual(send.call_args.args[0]['session'], '%7')
 
 
-class HelperPushTests(unittest.TestCase):
+class OpenedTabPushTests(unittest.TestCase):
     def setUp(self):
         self.send = Mock()
-        self.clock = Mock(return_value=100)
-        self.status = self.enterContext(patch.object(server, 'shared_status', return_value={'state': 'Working'}))
+        self.clock = Mock(return_value=1_800_000_000)
+        self.entry = {'id': '%1', 'agent': 'antigravity', 'thread': None, 'owner_pid': 1, 'writable': True}
+        self.enterContext(patch.multiple(server, NOTIFIER=self.notifier(), TASK_SEND_AT={}, TASK_USER_AT={}))
+        self.status = self.enterContext(patch.object(server, 'shared_status'))
+        self.run = self.enterContext(patch.object(server.subprocess, 'run'))
         self.prefs = self.enterContext(patch.object(server.prefs_sync, 'load', return_value={'prefs': {}}))
-        self.folder = Path.home() / 'project'
-        self.enterContext(patch.object(server.shell_log, 'moved', return_value=None))
-        self.entries = [
-            {'id': pane, 'agent': 'claude', 'thread': 'current', 'cwd': str(self.folder),
-             'owner_pid': 1, 'writable': True}
-            for pane in ('%1', '%2', '%3')
-        ]
-        helper = {'owner_pane': '%2', 'sent_at': 0, 'kind': 'helper'}
-        own = dict(helper, kind='own')
-        listing = ''.join(f'{pane}\t{group_by}\t\t{json.dumps(record)}\t$1\t\t\t\t\n'
-                          for pane, group_by, record in (('%1', '', helper), ('%2', '', own), ('%3', 'user', helper)))
-        self.listing = SimpleNamespace(returncode=0, stdout=listing)
-        self.run = self.enterContext(patch.object(server.subprocess, 'run', return_value=self.listing))
-        self.context = Mock(return_value=('', []))
-        self.finished_low = Mock(return_value=False)
-        self.notifier = server.NOTIFIER
-        self.enterContext(patch.object(server, '_QUIET_HELPERS', set()))
-        self.enterContext(patch.multiple(self.notifier, send=self.send, clock=self.clock, seen={},
-                                         watching=lambda _: False, levels=lambda: {}, context=self.context,
-                                         finished_low=self.finished_low, delivery=lambda: dict(push.DEFAULT_DELIVERY, low='silent')))
+        self.list_panes(('%1', '', {'owner_pane': '%2', 'sent_at': 0, 'kind': 'own'}))
 
-    def finish(self, state='Idle'):
-        self.clock.return_value = 100
+    def notifier(self, **options):
+        options.setdefault('delivery', lambda: dict(push.DEFAULT_DELIVERY, low='silent'))
+        options.setdefault('settle', 0)
+        return push.Notifier(self.send, clock=self.clock, **options)
+
+    def list_panes(self, *rows):
+        self.run.return_value = SimpleNamespace(returncode=0, stdout=''.join(
+            f'{pane}\t{group_by}\t\t{json.dumps(record) if record else ""}\t$1\t\t\t\t\n'
+            for pane, group_by, record in rows))
+
+    def observe(self, state, **status):
+        self.status.return_value = dict(status, state=state)
+        return server._observe_push([self.entry])
+
+    def finish(self, duration=6, state='Idle', **status):
+        self.clock.return_value += duration
+        self.observe(state, **status)
+
+    def deliveries(self):
+        return [(payload['priority'], urgent) for payload, urgent in (call.args for call in self.send.call_args_list)]
+
+    def test_tmux_opener_controls_priority_even_if_dead_or_moved(self):
+        opened = {'owner_pane': '%9', 'sent_at': 0}
+        self.list_panes(('%1', '', dict(opened, kind='helper', owner_pane='%2')),
+                        ('%2', '', None), ('%3', '', dict(opened, kind='own')),
+                        ('%4', 'user', dict(opened, moved_by='user')),
+                        ('%5', 'user', dict(opened, kind='own', owner_pane='%5')))
+        entries = [dict(self.entry, id=pane) for pane in ('%1', '%2', '%3', '%4', '%5')]
         self.status.return_value = {'state': 'Working'}
-        server._observe_push(self.entries)
-        self.clock.return_value = 106
-        self.status.return_value = {'state': state}
-        server._observe_push(self.entries)
-        self.clock.return_value = 110
-        server._observe_push(self.entries)
-        return {payload['session']: (payload['priority'], urgent) for payload, urgent in
-                (call.args for call in self.send.call_args_list)}
+        server._observe_push(entries)
+        self.clock.return_value += 6
+        self.status.return_value = {'state': 'Idle'}
+        server._observe_push(entries)
+        self.assertEqual({payload['session']: payload['priority'] for payload, _ in
+                          (call.args for call in self.send.call_args_list)},
+                         {'%1': 'low', '%2': 'important', '%3': 'low', '%4': 'low', '%5': 'important'})
+        self.assertEqual(self.run.call_count, 2)
+        self.assertIn('#{@tether_helper}', self.run.call_args.args[0][-1])
+        self.prefs.assert_not_called()
 
-    def test_only_hidden_helpers_skip_important_completion(self):
-        self.assertEqual(self.finish(), {'%2': ('important', False), '%3': ('important', False)})
-        self.assertEqual(self.run.call_count, 3)  # one listing read per pass for all three panes
-        self.assertEqual(self.prefs.call_count, 3)
+    def test_opened_tab_obeys_low_delivery_off(self):
+        server.NOTIFIER = self.notifier(delivery=lambda: push.DEFAULT_DELIVERY)
+        self.observe('Working')
+        self.finish()
+        self.send.assert_not_called()
 
-    def test_hidden_helper_skips_low_completion_even_with_low_delivery_enabled(self):
-        self.finished_low.return_value = True
-        self.assertEqual(self.finish(), {'%2': ('low', False), '%3': ('low', False)})
-
-    def test_hidden_helper_sends_urgent_notifications(self):
-        self.entries = self.entries[:1]
-        cases = [
-            ('Idle', 'Please choose a branch.\n\nNeeds you: yes', 'Finished: Please choose a branch.'),
-            ('Approval', '', 'Needs approval'),
-            ('Input needed', '', 'Needs your input'),
-        ]
-        for state, reply, body in cases:
-            with self.subTest(state=state):
-                self.notifier.seen.clear()
+    def test_mak_send_to_an_opened_tab_does_not_raise_its_finish(self):
+        # Only the tab's opener decides; Mak gets these finishes with Low delivery on.
+        for steer in (False, True):
+            with self.subTest(steer=steer):
                 self.send.reset_mock()
-                self.context.return_value = (reply, [])
-                self.assertEqual(self.finish(state), {'%1': ('urgent', True)})
-                self.send.assert_called_once()
-                self.assertEqual(self.send.call_args.args[0]['body'], body)
+                server.task_user_delivery(self.entry)
+                self.observe('Working')
+                if steer:
+                    server.task_user_delivery(self.entry)
+                self.finish()
+                self.assertEqual(self.deliveries(), [('low', False)])
 
-    def test_preferences_use_the_listing_conversation_and_display_folder(self):
-        self.entries = self.entries[:1]
-        cases = [
-            ({'hideHelpers': False}, 'current', True),
-            ({'hideHelpers': 'false'}, 'current', False),
-            ({'shownHelpers': {'%1': {'dir': '~/project', 'thread': 'current'}}}, 'current', True),
-            ({'shownHelpers': {'%1': {'dir': '~/project', 'thread': 'other'}}}, 'current', False),
-            ({'shownHelpers': {'%1': {'dir': '~/other', 'thread': 'current'}}}, 'current', False),
-            ({'shownHelpers': {'%1': {'dir': '~/project', 'thread': None}}}, 'current', True),
-            ({'shownHelpers': {'%1': {'dir': '~/project', 'thread': 'other'}}}, None, True),
-            ({'shownHelpers': {'%1': {'dir': '~/project'}}}, None, False),
-            ({'shownHelpers': {'%1': {'dir': '~/project', 'thread': 3}}}, None, False),
-            ({'shownHelpers': {'%1': ['~/project', None]}}, None, False),
-        ]
-        for prefs, thread, should_send in cases:
-            with self.subTest(prefs=prefs, thread=thread):
-                self.notifier.seen.clear()
-                self.send.reset_mock()
-                self.entries[0]['thread'] = thread
-                self.prefs.return_value = {'prefs': prefs}
-                self.assertEqual(self.finish(), {'%1': ('important', False)} if should_send else {})
+    def test_opened_tab_keeps_urgent_notifications(self):
+        server.NOTIFIER = self.notifier(reply=lambda _: 'Work continues.\nNext: Choose a branch.\nNeeds you: yes')
+        for state in ('Approval', 'Input needed', 'Idle'):
+            self.observe('Working')
+            self.finish(state=state)
+        self.assertEqual(self.deliveries(), [('urgent', True)] * 3)
+        self.assertEqual(self.send.call_args.args[0]['body'], 'Needs you: Choose a branch.')
 
-    def test_visibility_read_failure_clears_previous_quiet_helpers(self):
-        self.entries = self.entries[:1]
-        for read, value in ((self.run, self.listing), (self.prefs, {'prefs': {}})):
-            with self.subTest(read='listing' if read is self.run else 'preferences'):
-                self.notifier.seen.clear()
-                self.send.reset_mock()
-                read.side_effect = [value, value, RuntimeError('unavailable')]
-                with patch('server.sys.stderr', new_callable=io.StringIO) as stderr:
-                    self.assertEqual(self.finish(), {'%1': ('important', False)})
-                self.assertEqual(stderr.getvalue(), "helper notification visibility failed: RuntimeError('unavailable')\n")
-                read.side_effect = None
+    def test_test_tabs_skip_finished_approval_and_input_pushes(self):
+        helper = {'owner_pane': '%2', 'sent_at': 0, 'kind': 'helper'}
+        outcomes = (
+            ('Idle', {}),
+            ('Approval', {'approval': {'id': 'permission', 'text': 'Allow access to the folder?'}}),
+            ('Input needed', {'attention': {'id': 'question', 'text': 'Which branch?'}}),
+        )
+        for agent in ('antigravity', 'claude'):
+            for state, status in outcomes:
+                with self.subTest(agent=agent, state=state):
+                    self.entry['agent'] = agent
+                    self.send.reset_mock()
+                    server.NOTIFIER = self.notifier(reply=lambda _: 'Choose a branch.\nNeeds you: yes')
+                    self.list_panes(('%1', '', dict(helper, test={'agent': agent})))
+                    self.observe('Working')
+                    self.finish(state=state, **status)
+                    self.send.assert_not_called()
+                    sampled, tests = self.observe(state, **status)
+                    self.assertEqual(tests, {'%1'})
+                    # B895: the test tab's status is still sampled for review-link recovery; only pushes skip it.
+                    self.assertEqual(sampled['%1']['state'], state)
+                    self.send.assert_not_called()
+
+                    self.list_panes(('%1', '', helper))
+                    self.observe('Working')
+                    self.finish(state=state, **status)
+                    self.assertEqual(self.deliveries(), [('urgent', True)])
+
+                    self.send.reset_mock()
+                    self.list_panes(('%1', '', dict(helper, test={'agent': agent})))
+                    with patch.object(server.optimizations, 'enabled', return_value=False):
+                        self.observe('Working')
+                        self.finish(state=state, **status)
+                    self.assertEqual(self.deliveries(), [('urgent', True)])
+
+    def test_tmux_read_failure_clears_previous_opened_tabs(self):
+        self.observe('Working')
+        self.finish()
+        self.observe('Working')
+        self.run.return_value = SimpleNamespace(returncode=1, stdout='')
+        with redirect_stderr(io.StringIO()):
+            self.finish()
+        self.assertEqual(self.deliveries(), [('low', False), ('important', False)])
 
 
 class ReplyPreviewTests(unittest.TestCase):
@@ -355,7 +558,16 @@ class ReplyPreviewTests(unittest.TestCase):
         self.assertEqual(push.reply_summary('| Window | Now |\n| :--- | ---: |\n| one | done |'), 'Window · Now one · done')
 
     def test_done_body_uses_reply(self):
-        self.assertEqual(self.notify('Idle', Mock(return_value='**All done.**')), 'Finished: All done.')
+        self.assertEqual(self.notify('Idle', Mock(return_value='**Work continues.**\nNeeds you: no')), 'Work continues.')
+
+    def test_done_body_uses_urgent_text_then_next_then_the_last_line(self):
+        for reply, expected in (
+                ('Work continues.\nNext: Choose a branch.', 'Needs you: Choose a branch.'),
+                ('Work continues.\nNext: Choose a branch.\n**Urgent:** Restore access now.', 'Urgent: Restore access now.'),
+                ('Work continues.\nChoose a branch.', 'Needs you: Choose a branch.'),
+                ('', 'Needs you')):
+            with self.subTest(reply=reply):
+                self.assertEqual(self.notify('Idle', Mock(return_value=reply + '\nNeeds you: yes')), expected)
 
     def test_input_prefers_question_then_attention_text_then_reply(self):
         reply = Mock(return_value='Which **file**?')
@@ -483,11 +695,11 @@ class MuteTests(unittest.TestCase):
 class TitleTests(unittest.TestCase):
     def test_title_uses_the_pane_name(self):
         title = push.notification_title
-        self.assertEqual(title({'label': 'web:0.1', 'tmux_session': '$0', 'pane_name': 'api'}), 'web · api')
-        self.assertEqual(title({'label': 'web:0.1', 'tmux_session': '$0', 'agent_name': 'fix login'}), 'web · fix login')
+        self.assertEqual(title({'label': 'web:0.1', 'tmux_session': '$0', 'pane_name': 'api'}), 'api · web')
+        self.assertEqual(title({'label': 'web:0.1', 'tmux_session': '$0', 'agent_name': 'fix login'}), 'fix login · web')
         self.assertEqual(title({'label': 'explorer-tether', 'tmux_session': '$0', 'agent_name': 'explorer-tether'}), 'explorer-tether')
         self.assertEqual(title({'label': 'web:0.0', 'tmux_session': '$0'}), 'web')
-        self.assertEqual(title({'label': 'edgarization-31-oct', 'tmux_session': '$3', 'pane_name': 'review'}), 'edgarization-31-oct · review')
+        self.assertEqual(title({'label': 'edgarization-31-oct', 'tmux_session': '$3', 'pane_name': 'review'}), 'review · edgarization-31-oct')
         self.assertEqual(title({'label': 'Agent task'}), 'Agent task')
         self.assertEqual(title({}), 'Agent')
 

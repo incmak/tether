@@ -43,6 +43,9 @@ def wrapped(command):
     return ('/usr/bin/zsh', '-c', f'source snap.sh || true && eval {task_process.quoted(command)} < /dev/null && pwd -P')
 
 
+MONITOR_STDIO = ('/dev/null', 'socket:[1001]', 'socket:[1002]')
+
+
 class FindTests(unittest.TestCase):
     def setUp(self):
         self.procs = FakeProcs()
@@ -53,15 +56,15 @@ class FindTests(unittest.TestCase):
         Path(self.output).write_text('')
 
     def test_shell_is_named_by_its_output_file_even_with_a_same_command_twin(self):
-        self.procs.add(200, args=wrapped('sleep 1600'), fds=[self.output])
-        self.procs.add(201, args=wrapped('sleep 1600'), fds=['/other.output'])
-        self.procs.add(202, parent=999, fds=[self.output])  # not a child of the owner
-        self.procs.add(203, group=100, fds=[self.output])  # not a group leader
+        self.procs.add(200, args=wrapped('sleep 1600'), fds=['/dev/null', self.output])
+        self.procs.add(201, args=wrapped('sleep 1600'), fds=['/dev/null', '/other.output'])
+        self.procs.add(202, parent=999, fds=['/dev/null', self.output])  # not a child of the owner
+        self.procs.add(203, group=100, fds=['/dev/null', self.output])  # not a group leader
         self.assertEqual(task_process.find(100, {'kind': 'shell', 'command': 'sleep 1600'}, self.output, 1000), (200, '1000.0'))
 
     def test_two_processes_on_one_output_are_not_exact(self):
-        self.procs.add(200, fds=[self.output])
-        self.procs.add(201, fds=[self.output])
+        self.procs.add(200, fds=['/dev/null', self.output])
+        self.procs.add(201, fds=['/dev/null', self.output])
         self.assertIsNone(task_process.find(100, {'kind': 'shell', 'command': 'x'}, self.output, 1000))
 
     def test_shell_without_its_output_file_is_never_matched_by_command(self):
@@ -69,22 +72,31 @@ class FindTests(unittest.TestCase):
         self.assertIsNone(task_process.find(100, {'kind': 'shell', 'command': 'sleep 1600'}, self.output, 1000))
 
     def test_other_user_process_is_ignored(self):
-        self.procs.add(200, fds=[self.output], uid=os.getuid() + 1)
+        self.procs.add(200, fds=['/dev/null', self.output], uid=os.getuid() + 1)
         self.assertIsNone(task_process.find(100, {'kind': 'shell', 'command': 'x'}, self.output, 1000))
 
     def test_monitor_matches_quoted_command_and_start_window(self):
         command = "tail -f log | grep 'it''s'"
-        self.procs.add(300, args=wrapped(command), start=995)
-        task = {'kind': 'monitor', 'command': command}
+        self.procs.add(300, args=wrapped(command), start=1001, fds=MONITOR_STDIO)
+        task = {'kind': 'monitor', 'command': command, 'reported': 1002}
         self.assertEqual(task_process.find(100, task, None, 1000).pid, 300)
         self.assertIsNone(task_process.find(100, task, None, 1000 + task_process.START_BEFORE + 10))
-        self.assertIsNone(task_process.find(100, task, None, 995 - task_process.START_AFTER - 1))
-        self.assertIsNone(task_process.find(100, {'kind': 'monitor', 'command': 'tail -f log'}, None, 1000))
+        self.assertIsNone(task_process.find(100, task, None, 1001.1))
+        self.assertIsNone(task_process.find(100, task | {'reported': 1000.9}, None, 1000))
+        self.assertIsNone(task_process.find(100, task | {'command': 'tail -f log'}, None, 1000))
+
+    def test_monitor_never_uses_a_same_command_bash_spool_as_fallback(self):
+        self.procs.add(300, args=wrapped('sleep 600'), start=1001, fds=('/dev/null', self.output, self.output))
+        task = {'kind': 'monitor', 'command': 'sleep 600', 'reported': 1002}
+        self.assertIsNone(task_process.find(100, task, None, 1000))
+        self.procs.add(301, args=wrapped('sleep 600'), start=1001, fds=MONITOR_STDIO)
+        self.assertEqual(task_process.find(100, task, None, 1000).pid, 301)
 
     def test_two_matching_monitors_are_not_exact(self):
-        self.procs.add(300, args=wrapped('watch it'), start=999)
-        self.procs.add(301, args=wrapped('watch it'), start=999.5)
-        self.assertIsNone(task_process.find(100, {'kind': 'monitor', 'command': 'watch it'}, None, 1000))
+        self.procs.add(300, args=wrapped('watch it'), start=1000.1, fds=MONITOR_STDIO)
+        self.procs.add(301, args=wrapped('watch it'), start=1000.2, fds=MONITOR_STDIO)
+        task = {'kind': 'monitor', 'command': 'watch it', 'reported': 1001}
+        self.assertIsNone(task_process.find(100, task, None, 1000))
 
     def test_pid_reused_by_another_parent_before_the_tick_read_is_refused(self):
         # children() saw pid 300 under the owner; it was then reused by another session's monitor.
@@ -112,6 +124,20 @@ class FindTests(unittest.TestCase):
         self.assertFalse(task_process.running(100, task, 1000, pids=[300, 301, 302, 303]))
         self.assertFalse(task_process.running(100, {'command': ''}, 1000))
         self.assertFalse(task_process.running(100, task, None))
+
+    def test_holds_any_child_with_the_output_open_and_refuses_unreadable_fds(self):
+        self.procs.add(300, parent=999, fds=['/dev/null', self.output])  # Another process tree.
+        self.procs.add(301, fds=['/dev/null', '/other.output'])
+        self.assertIs(task_process.holds(100, self.output), False)
+        self.procs.add(302, group=100, fds=['/dev/null', self.output])  # Any child counts, not only a group leader.
+        self.assertIs(task_process.holds(100, self.output), True)
+        self.assertIs(task_process.holds(100, self.output, pids=[300, 301]), False)
+        with patch.object(task_process.procinfo, 'fd_targets', side_effect=ProcessLookupError):
+            self.assertIs(task_process.holds(100, self.output), False)
+        with patch.object(task_process.procinfo, 'fd_targets', side_effect=PermissionError):
+            self.assertIsNone(task_process.holds(100, self.output))
+        with patch.object(task_process.procinfo, 'pids', side_effect=PermissionError):
+            self.assertIsNone(task_process.holds(100, self.output))
 
     def test_quoting_matches_posix_single_quotes(self):
         self.assertEqual(task_process.quoted("a'b"), "'a'\\''b'")
@@ -176,7 +202,7 @@ class StopTests(unittest.TestCase):
     def test_find_refuses_a_pid_reused_during_its_checks(self):
         with tempfile.TemporaryDirectory() as folder:
             output = str(Path(folder) / 'b1.output')
-            self.procs.add(200, fds=[output], start=1000)
+            self.procs.add(200, fds=['/dev/null', output], start=1000)
             real = task_process._writes_to
 
             def reused(pid, path):

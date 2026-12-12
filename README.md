@@ -67,7 +67,7 @@ See the [Claude Code marketplace docs](https://code.claude.com/docs/en/plugin-ma
 The setup skills install the latest stable release by default. To prepare a release without a checkout:
 
 ```sh
-curl -fL https://raw.githubusercontent.com/incmak/tether/v0.1.16/integrations/claude/tether/skills/setup/bootstrap.py -o tether-bootstrap.py
+curl -fL https://raw.githubusercontent.com/incmak/tether/v0.2.0/integrations/claude/tether/skills/setup/bootstrap.py -o tether-bootstrap.py
 python3 tether-bootstrap.py
 python3 ~/.local/share/tether/current/install.py --plan --json --no-build-ui
 python3 ~/.local/share/tether/current/install.py --apply --json --no-build-ui
@@ -130,10 +130,26 @@ Do not expose it directly to the internet.
 Use a private network such as Tailscale, or an HTTPS reverse proxy with its own sign-in.
 For proxy authentication, set `MOBILE_TMUX_AUTH=proxy` and retain the loopback bind.
 See the [nginx proxy example](server/deploy/examples/nginx-auth-proxy.conf).
+Add the proxy's host name to `MOBILE_TMUX_ALLOWED_HOSTS`, for example `MOBILE_TMUX_ALLOWED_HOSTS=tether.example.com`.
+
+Tether answers only a request whose `Host` header it knows. This stops DNS rebinding: a web page cannot point its own
+name at `127.0.0.1` and reach Tether. Tether knows `localhost`, any IP address, this machine's Tailscale name, the
+`MOBILE_TMUX_HOST` name and the names in `MOBILE_TMUX_ALLOWED_HOSTS`. It refuses other names with 403.
+Tether reads its Tailscale name from `tailscale status`. On macOS it also tries `/usr/local/bin/tailscale` and the
+App Store app's bundled CLI. If Tether cannot run the CLI, add the Serve name to `MOBILE_TMUX_ALLOWED_HOSTS`.
 
 For a trusted LAN, `MOBILE_TMUX_HOST=0.0.0.0` allows token access over the network.
 Plain HTTP sends the token and chat without encryption. Push notifications and home-screen installation need HTTPS.
 On a phone or tablet, open `/chat/` and use “Add to Home Screen” where the browser supports it.
+
+### Tailscale Serve sign-in
+
+In token mode, Tether accepts an allowed Tailscale login on loopback only after it verifies the client socket UID.
+On Linux, Tether trusts UID 0 and its own UID, and you can add UIDs with `MOBILE_TMUX_TAILSCALE_UIDS` as a comma-separated list.
+Requests that start on this machine need the token. Serve sets `X-Forwarded-For` to this machine's Tailscale IP for those requests.
+A proxy, tunnel or port forward that runs as root, as Tether's UID or as a listed UID gets the same trust if it passes client headers to loopback.
+Examples include ngrok, cloudflared and an `ssh -L` forward. Set `MOBILE_TMUX_TAILSCALE=0` in that setup.
+On macOS, Tether can verify only its own UID, so use the token once if you use the Standalone Tailscale app.
 
 ## Signing in and security
 
@@ -269,6 +285,11 @@ also accept a clean merge of remote `main` into that commit; a tag push and auto
 pushes pass. Any lookup error refuses. Add `--uninstall` to remove the block.
 All agents run as one OS user, so `git push --no-verify` still bypasses the gate: it guards against mistakes and races.
 
+The leak check blocks pushes with secrets, private text, or an unexpected author or committer email.
+Install it from the main checkout with `python3 server/leak_gate.py install-hook`.
+Set `tether.pushEmail` in local Git config to the one allowed email address.
+Add one `tether.leakPattern` value for each private regular expression.
+
 The gate compares possible cleanup results for `#` and any single configured comment character. If the results
 disagree, the gate lets the commit through and records `unknown` with reason `cleanup`. It also records `unknown`
 when the result is `would_block` but any raw message line is a valid stamp or starts with `fixup! `, `squash! `
@@ -321,9 +342,10 @@ Observe until you approve Enforce again. At the push, the server will need to ho
 must come after the grant and be at most 24 hours old. Tether will check the worker branch, its head commit, the
 clean worktree and the current approval again before the push.
 
-Tether reads the push URL from the repository's local config. It uses a private bare scratch repository for Git
-object commands. Trial merges use empty-tree Git attributes. Network commands still use your global credential
-helpers. Enforce will skip the worker repository's pre-push hook because agents can write to its folder.
+Tether reads the push URL from the repository's local config. Enforce pushes only to a network remote. A private
+bare scratch repository holds its own copies of the Git objects. Trial merges use empty-tree Git attributes.
+Network commands use your global credential helpers. Enforce skips the worker repository's pre-push hook because
+agents can write to its folder.
 
 `docs/auto-merge.json` names the areas. Tether reads it from the main branch, never from the worker branch:
 
@@ -347,6 +369,19 @@ These checks guard against mistakes such as a stale approval, a change outside t
 Agents on this OS account can still use your Git credentials to push directly to `main`. To require auto-merge for
 updates to `main`, give it a separate identity and block direct pushes on the Git host.
 
+## Worktree release report
+
+Tether reports which linked Git worktrees could be released and why it holds the others.
+It finds repositories through tmux panes, saved tabs, project folders and any extra roots you configure.
+It checks process use, Git status and history, protected files and delivery to the target branch.
+For GitHub repositories it can also check merged pull requests with `gh`.
+
+The report runs every six hours and deletes nothing. Find `report.md` and `report.json`
+in `~/.cache/mobile-tmux/worktree-release/` by default. To scan now, run
+`python3 server/worktree_release_cli.py report`. Use `--out DIR` to save elsewhere outside a repository.
+Optional settings, including extra roots and per-repository targets, go in
+`~/.config/mobile-tmux/worktree-release.json`.
+
 ## Usage reports
 
 Claude Code and Antigravity supply usage through status-line hooks.
@@ -367,9 +402,19 @@ For Claude Code, a standalone recorder in `~/.claude/settings.json` looks like t
 ```
 
 Antigravity uses `~/.gemini/antigravity-cli/settings.json`, `server/antigravity_status.py`, and `"enabled": true` in that block.
-Without the Antigravity status hook, Tether cannot show Working or Stop for Antigravity tabs.
+Without the hook, Tether reads Working from the status row that Antigravity draws above its input box.
+On a screen it does not recognize, Tether does not show Working.
 Restart the agent after a hook change. Codex needs no hook.
 Without hooks, chat still works, but some usage reports are unavailable.
+
+### Claude prompt bridge
+
+Use `--ask-bridge` to answer Claude Code questions, tool permissions, and plan approvals from Tether.
+The prompt also stays open in the terminal. The first answer wins.
+The hook can wait for up to 12 hours. If Tether is unavailable or the wait ends, use the terminal or the screen-based card.
+The bridge checks that the Claude user settings have Tether’s completion hooks and that the session sent an event within the last 15 minutes.
+Use `--hooks` to install those hooks if they are missing. The installer keeps the bridge entry with `--ask-bridge` even if the saved `hooks` option is off.
+The old `--ask-bridge-wait` flag is accepted and ignored.
 
 ## Configuration
 
@@ -383,7 +428,7 @@ Saved choices live in `~/.config/tether/install.json`. Runs without options reus
 Each switch accepts a `--no-` form. `--build-ui` forces a build; the default builds missing or stale `ui/dist`.
 Voice uses `~/.local/share/tether/whisper-venv`; push and images share that environment or use `~/.local/share/tether/server-venv`.
 `--images` installs Pillow there, to make small WebP copies of backdrop photos. Without it, Tether uses ffmpeg when it is installed, or keeps the original file.
-Uninstall removes only Tether's Claude live state hooks. It keeps status lines, user hooks, tokens, dependencies, and data.
+Uninstall removes Tether's Claude live state and prompt bridge hooks. It keeps status lines, user hooks, tokens, dependencies, and data.
 The installer prints the optional `loginctl enable-linger $USER` command for services that must survive logout.
 It does not run this command; admin permission may be needed.
 
@@ -395,6 +440,7 @@ For advanced service settings, add `Environment=NAME=value` to a systemd user ov
 | `MOBILE_TMUX_HOST` | `127.0.0.1` | Listen address. |
 | `MOBILE_TMUX_PORT` | `7683` | Listen port. |
 | `MOBILE_TMUX_AUTH` | `token` | `token` or `proxy`. |
+| `MOBILE_TMUX_ALLOWED_HOSTS` | None | Comma-separated host names that Tether answers, besides `localhost`, IP addresses and the Tailscale name. Add your proxy's or LAN name here. |
 | `MOBILE_TMUX_TRUST_FORWARDED` | Off | Set to `1` only behind a local proxy that replaces `X-Forwarded-For`. Rate limits then use the forwarded client address. |
 | `MOBILE_TMUX_TTYD_PORT` | `7682` | Optional interactive terminal port. |
 | `MOBILE_TMUX_DEV_PREVIEW_PORTS` | `7700-7709` | Ports that forward dev servers for previews. `off` turns previews off. |
@@ -459,9 +505,44 @@ With `gemini`, the user's speech text and chat state go to Google.
 The browser reaches the worker's WebRTC ports directly through host candidates, such as the host's Tailscale IP.
 UDP must be open between the browser and the host. The HTTP proxy carries signaling, while WebRTC carries audio and RTVI messages.
 
+## Urgent calls
+
+When an agent marks an ask urgent and nobody opens the tab within 3 minutes, Tether can call your phone through BriskBot.
+Calls need three parts: a BriskBot posting token with the `call` permission, the call speech worker, and the Friday venv and models (see [Live mode workers](#live-mode-workers)).
+
+Set it up in the app:
+
+1. Open Plan usage, then Urgent calls.
+2. Under Connect BriskBot, enter the BriskBot address (an `https://` origin with no path) and the posting token. Approve with your passkey.
+   Tether saves both in `calls/briskbot.json` (mode 0600, in a 0700 folder) in its config folder. It never shows the token again, and Files never shows that folder.
+3. Under Start the speech worker, press Start. Tether writes `~/.config/systemd/user/tether-call.service` and starts it with `systemctl --user`. The speech models load in up to 3 minutes.
+4. Press Test call. Answer, then press 1.
+
+Calls start within 15 seconds of the last step. Tether does not need a restart.
+Choose when Tether may call, and set the call PIN, in Settings › Notifications › Urgent calls.
+
+The user service does not get the voice CPU priority. To give it that priority, run [`server/deploy/tether-call.service`](server/deploy/tether-call.service) as a system unit in `voice.slice` instead, the same way as the Friday worker above.
+Tether then shows "As a system service" and does not start a second copy. A second copy fails with "address already in use" on port 7688.
+
+Without systemd user services (macOS, Termux), start `server/call_worker.py` with the Friday venv's Python yourself. `TETHER_CALL_WORKER_PORT` changes its port on both sides.
+
+Servers set up before the in-app step can keep `BRISKBOT_URL` and `BRISKBOT_POST_TOKEN_FILE` in the Tether service environment.
+Tether uses them when its own `calls/briskbot.json` does not exist. Plan usage then shows "by the server's service settings".
+
+After a deploy that touches calls, run this on the Tether host:
+
+```bash
+python3 scripts/check_calls.py
+```
+
+It prints each step and exits 0 only when BriskBot is connected (`available`) and the speech worker answers (`ready`).
+
 ## Host resources
 
 Enable `--resources` in the installer, or set `TETHER_RESOURCES=1` for manual startup.
+When the Tether user can run `incus`, opening a guest in Resources runs one read-only `incus exec` in that guest, as root, to show each process's owner and folder.
+On Linux with cgroup v2, also set `TETHER_RESOURCE_ACTIONS=1` to stop processes, change guest memory limits, and reclaim file cache from groups near their limits. The UI asks for confirmation before each action. Guest actions require the Tether user to belong to `incus-admin`.
+
 Settings → System shows host CPU, memory, disk, and cgroup v2 groups. It refreshes every five seconds while visible.
 CPU starts with the second sample; group CPU shows cores used and the share of its limit or host cores.
 Missing cgroup files do not stop the host summary.

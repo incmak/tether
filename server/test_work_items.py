@@ -13,6 +13,7 @@ import agent_item_cli
 import backlog
 import paths
 import work_api
+from terminal_input import DeliveryUncertain, DraftUnverified
 import work_fix
 import work_items
 from projects import ProjectError
@@ -358,6 +359,21 @@ class Api(unittest.TestCase):
         self.assertIn('Mak answered T-001 on the work board: Build', self.sends[0][1])
         self.assertEqual(payload['item']['stage'], 'ready')
         self.assertEqual(payload['item']['history'][-1]['text'], 'Sent to tab %5')
+
+    def test_answer_records_whether_a_failed_delivery_was_unconfirmed(self):
+        for error, label in ((DeliveryUncertain(), 'Delivery unconfirmed'), (DraftUnverified(), 'Not sent')):
+            with self.subTest(error=error), mock.patch.object(self, 'sends') as sends:
+                sends.append.side_effect = error
+                status, payload = self.answer(choice='Hold')
+                self.assertEqual(status, 200)
+                self.assertIs(payload['sent'], False)
+                self.assertEqual(payload['why'], str(error))
+                self.assertEqual(payload['item']['history'][-1]['text'], f'{label}: {error}')
+                if isinstance(error, DeliveryUncertain):
+                    self.assertIs(payload['uncertain'], True)
+                else:
+                    self.assertNotIn('uncertain', payload)
+            self.asked = work_items.ask('T-001', 'Fix it?', ['Build', 'Hold'], pane='%5', chat='chat-1')
 
     def test_answer_follows_the_asking_chat_after_a_restart(self):
         self.started = 2000

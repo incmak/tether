@@ -3,8 +3,9 @@ import { shortFolder } from './paneState'
 import { keyLabel } from './keys'
 import { history, loadHistory, remember } from './history'
 import { chatTitle } from './Sidebar'
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { placeAttachLayer } from './attachLayer'
+import { isAndroidBrowser } from './androidBrowser'
 import { useComposerMorph } from './composerMorph'
 import { ArrowUp, Blocks, Camera, ChevronRight, CornerDownLeft, FolderOpen, Smartphone, ImagePlus, Mic, Paperclip, Plus, Square, X, AtSign, Slash } from 'lucide-react'
 import { errorText } from './api'
@@ -67,7 +68,7 @@ interface ComposerProps { desktopCompact?: boolean; onTerminalEscape?: () => voi
 // With no accept list, Chrome on Android opens the system app chooser (Camera, Camcorder, Media picker).
 // showOpenFilePicker (Chrome 132+ on Android) opens the Files app directly, with every file type.
 // Older Android Chrome falls back to a list of document types, which also skips the chooser.
-const ANDROID = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent)
+const ANDROID = typeof navigator !== 'undefined' && isAndroidBrowser(navigator)
 const FILES_ACCEPT = ANDROID ? 'application/*,text/*' : undefined
 type OpenPicker = (options: { multiple: boolean }) => Promise<{ getFile(): Promise<File> }[]>
 const openPicker = () => ANDROID ? (window as unknown as { showOpenFilePicker?: OpenPicker }).showOpenFilePicker : undefined
@@ -75,6 +76,12 @@ const openPicker = () => ANDROID ? (window as unknown as { showOpenFilePicker?: 
 function attachmentItems(menu: HTMLElement) {
   return [...menu.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)')]
     .filter(item => item.getClientRects().length > 0)
+}
+
+function hasChatSelection(box: HTMLElement | null) {
+  const selection = window.getSelection()
+  if (!selection || selection.isCollapsed || !selection.toString()) return false
+  return !box?.contains(selection.anchorNode)
 }
 
 function sizeMessageInput(input: HTMLTextAreaElement) {
@@ -148,11 +155,19 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
   const photos = useRef<HTMLInputElement>(null)
   const textarea = useRef<HTMLTextAreaElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
+  const movedAttach = useRef<HTMLButtonElement | null>(null)  // the + button that the last move removed
   useEffect(() => {
     if (!menu) return
-    const dismiss = (event: MouseEvent) => { if (!menuRef.current?.contains(event.target as Node)) setMenu(false) }
+    // The click that opened the menu can end on this composer's old +, which the move took out of the page (attachFirst).
+    // Focus that lands outside the menu and its + closes it too (APG menu button), for example a typed letter that App sends
+    // to the message box, also after a shortcut such as Alt+1 left focus on the page (B745).
+    const dismiss = (event: Event) => {
+      const target = event.target as Node
+      if (!menuRef.current?.contains(target) && !movedAttach.current?.contains(target)) setMenu(false)
+    }
     document.addEventListener('click', dismiss)
-    return () => document.removeEventListener('click', dismiss)
+    document.addEventListener('focusin', dismiss)
+    return () => { document.removeEventListener('click', dismiss); document.removeEventListener('focusin', dismiss) }
   }, [menu])
   // The sheet sits in the top layer, above every chat overlay on every layout (attachLayer.ts).
   const layer = useRef<HTMLDivElement>(null)
@@ -233,10 +248,98 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
   const form = useRef<HTMLFormElement>(null)
   const dictation = useDictation({ text: draft, setText: text => { if (lifetime.current?.signal.aborted === false) setDraft(text) }, chime, handsFree,
     onHandsFreeDone: () => form.current?.requestSubmit(), onFinished: () => textarea.current?.focus() })
-  const { listening, transcribing, seconds, error: speechError, setError: setSpeechError, canRecord, toggle: toggleMic } = dictation
+  const { listening, transcribing, source, seconds, error: speechError, setError: setSpeechError, canRecord, toggle: toggleMic } = dictation
   // A phone shows an idle, empty box as one pill row (+, the text field, the mic), as the Claude app does.
   // A tap opens the full box with the model and mode pills. Focus that moves into a sheet the box opened keeps it open.
   const [focused, setFocused] = useState(false)
+  // While a press is in flight outside the composer (or chat text is selected), hold the expanded height
+  // until release so collapsing on mousedown does not jump a Copy button, drag-select, or double-click.
+  const outsidePress = useRef({ pointer: false, mouse: false, inMessages: false, pointerType: '' })
+  const pendingCollapse = useRef(false)
+  const collapseTimer = useRef<number | null>(null)
+  useEffect(() => {
+    if (!focused) return
+    const clearTimer = () => {
+      if (collapseTimer.current !== null) { window.clearTimeout(collapseTimer.current); collapseTimer.current = null }
+    }
+    const tryCollapse = () => {
+      clearTimer()
+      const press = outsidePress.current
+      if (!pendingCollapse.current || press.pointer || press.mouse) return
+      if (form.current?.contains(document.activeElement)) { pendingCollapse.current = false; return }
+      if (hasChatSelection(form.current)) return
+      pendingCollapse.current = false
+      press.pointerType = ''
+      setFocused(false)
+    }
+    const scheduleCollapse = (delay: number) => {
+      clearTimer()
+      if (!pendingCollapse.current) return
+      collapseTimer.current = window.setTimeout(tryCollapse, delay)
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      clearTimer()
+      if (form.current?.contains(event.target as Node)) {
+        outsidePress.current = { pointer: false, mouse: false, inMessages: false, pointerType: '' }
+        pendingCollapse.current = false
+        return
+      }
+      const target = event.target instanceof Element ? event.target : null
+      outsidePress.current = {
+        pointer: true,
+        mouse: outsidePress.current.mouse,
+        inMessages: !!target?.closest('.messages, .status-content') && !target.closest('a, button, summary'),
+        pointerType: event.pointerType,
+      }
+    }
+    const onMouseDown = (event: MouseEvent) => {
+      clearTimer()
+      if (form.current?.contains(event.target as Node)) {
+        outsidePress.current.mouse = false
+        pendingCollapse.current = false
+        return
+      }
+      const target = event.target instanceof Element ? event.target : null
+      outsidePress.current.mouse = true
+      outsidePress.current.inMessages = !!target?.closest('.messages, .status-content') && !target.closest('a, button, summary')
+      if (!outsidePress.current.pointerType) outsidePress.current.pointerType = 'mouse'
+    }
+    const onRelease = (kind: 'pointer' | 'mouse') => {
+      const press = outsidePress.current
+      if (kind === 'pointer') press.pointer = false
+      else press.mouse = false
+      if (press.pointer || press.mouse || !pendingCollapse.current) return
+      scheduleCollapse(press.pointerType === 'mouse' && press.inMessages ? 300 : 0)
+    }
+    const onPointerUp = () => onRelease('pointer')
+    const onMouseUp = () => onRelease('mouse')
+    const onWindowBlur = () => {
+      outsidePress.current = { pointer: false, mouse: false, inMessages: false, pointerType: '' }
+      tryCollapse()
+    }
+    const onSelectionChange = () => {
+      if (collapseTimer.current === null) tryCollapse()
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('pointerup', onPointerUp, true)
+    window.addEventListener('pointercancel', onPointerUp, true)
+    document.addEventListener('mousedown', onMouseDown, true)
+    window.addEventListener('mouseup', onMouseUp, true)
+    window.addEventListener('blur', onWindowBlur)
+    document.addEventListener('selectionchange', onSelectionChange)
+    return () => {
+      clearTimer()
+      outsidePress.current = { pointer: false, mouse: false, inMessages: false, pointerType: '' }
+      pendingCollapse.current = false
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('pointerup', onPointerUp, true)
+      window.removeEventListener('pointercancel', onPointerUp, true)
+      document.removeEventListener('mousedown', onMouseDown, true)
+      window.removeEventListener('mouseup', onMouseUp, true)
+      window.removeEventListener('blur', onWindowBlur)
+      document.removeEventListener('selectionchange', onSelectionChange)
+    }
+  }, [focused])
   // A removed element fires no blur. Check focus after the sheet closes and collapse the idle box if focus left it.
   useEffect(() => {
     if (menu) return
@@ -244,6 +347,28 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
     return () => cancelAnimationFrame(frame)
   }, [menu])
   const compact = !focused && !menu && !draft && !files.length && !pastes.length && !listening && !transcribing && !uploading && pane.agent !== 'shell'
+  // The one-row tablet and desktop box (CompactChat.css, 640 px and wider) shows + left of the text field.
+  // There + also comes first in the form, so Tab and Shift+Tab follow what is on screen (WCAG 2.4.3).
+  // The CSS sets --attach-leads where that row applies; the phone pill and every two-row box keep + after the field.
+  const [attachLeads, setAttachLeads] = useState(false)
+  useLayoutEffect(() => {
+    const box = form.current, area = box?.parentElement
+    if (!box || !area || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(() => setAttachLeads(getComputedStyle(box).getPropertyValue('--attach-leads').trim() === '1'))
+    observer.observe(area)
+    return () => observer.disconnect()
+  }, [])
+  const attachFirst = canAttach && compact && attachLeads
+  // Moving + re-creates its button. React detaches the old button's ref before it removes the button,
+  // so keyboard focus that was on it moves to the new one.
+  const refocusAttach = useRef(false)
+  const holdAttach = useCallback((button: HTMLButtonElement) => {
+    attachButton.current = button
+    if (refocusAttach.current) button.focus({ preventScroll: true })
+    refocusAttach.current = false
+    return () => { refocusAttach.current = document.activeElement === button; movedAttach.current = button; attachButton.current = null }
+  }, [])
+  useLayoutEffect(() => { refocusAttach.current = false })
   useComposerMorph(form, !desktopCompact && compact)
   // Upload files in order and return how many worked. onSaved runs after each good upload.
   // A second batch (another drop during an upload) waits for the first, so Send stays off until all files are in.
@@ -451,41 +576,8 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
       box.setSelectionRange(at, at)
     }
   }
-  return <div className="composer-area">{!disabled && recoverable.length > 0 && <details className="draft-recovery">
-    <summary>Recover drafts</summary>
-    <ul>{recoverable.map(([key, saved], index) => {
-      const id = `${hintId}-draft-${index}`
-      const preview = saved.text.trim()
-      return <li key={key}>
-        <span id={id} dir="auto">{preview.length > 120 ? `${preview.slice(0, 120)}…` : preview || 'Whitespace draft'}</span>
-        <button type="button" aria-describedby={id} onClick={() => { onRecover(key); textarea.current?.focus() }}>Restore draft</button>
-      </li>
-    })}</ul>
-  </details>}{pane.agent === 'shell' && <div ref={wheelSideways} className="shell-key-strip" role="group" aria-label="Terminal keys" onMouseDown={keepFocus}>
-    {([['Escape', 'esc', 'Send Escape to terminal'], ['Tab', 'tab', 'Insert tab'], ['C-c', 'ctrl+c', 'Stop command'], ['ArrowUp', '↑', 'Previous command'], ['ArrowDown', '↓', 'Next command'], ['ArrowLeft', '←', 'Move cursor left'], ['ArrowRight', '→', 'Move cursor right']] as const).map(([key, label, title]) => <button key={key} type="button" title={title} aria-label={title} disabled={disabled || sending || listening || transcribing} onClick={() => terminalKey(key)}>{label}</button>)}
-  </div>}<Suggestions ref={suggest} api={api} pane={pane} draft={draft} setDraft={setDraft} focus={() => textarea.current?.focus()} run={text => { setDraft(text); void submit(undefined, text, true) }} sendAnyway={() => void submit(undefined, undefined, true)} /><form className={`composer${shellMode ? ' shell-mode' : ''}${compact ? ' compact' : ''}`} ref={form} onSubmit={submit} onMouseDown={keepFocus}
-    onFocus={event => {
-      // Keep an idle desktop control in place between pointer down and click.
-      if (!desktopCompact || event.target.matches('.composer-input > textarea')) setFocused(true)
-    }} onBlur={event => { const next = event.relatedTarget as HTMLElement | null; if (!next || (!event.currentTarget.contains(next) && !next.closest('dialog'))) setFocused(false) }}>
-    {files.length + pastes.length > 0 && <ul className="attachments" aria-label="Attached files and pasted text">{files.map((file, index) => <li key={file.path} className="chip">{file.url ? <button type="button" className="chip-view" aria-label={`View ${file.name}`} onClick={() => setViewing({ name: file.name, url: file.url! })}><img src={file.url} alt="" /><span>{file.name}</span></button> : <><Paperclip size={13} /><span>{file.name}</span></>}<button type="button" aria-label={`Remove ${file.name}`} onClick={() => setFiles(current => current.filter((_, at) => at !== index))}><X size={14} /></button></li>)}{pastes.map(paste => <PasteChip key={paste.id} paste={paste} open={openPaste === paste.id} onToggle={() => setOpenPaste(openPaste === paste.id ? null : paste.id)} onEdit={() => { setDraft(inlinePaste(draft, paste)); setPastes(current => current.filter(item => item.id !== paste.id)); setOpenPaste(null); textarea.current?.focus() }} onRemove={() => { setPastes(current => current.filter(item => item.id !== paste.id)); textarea.current?.focus() }} />)}</ul>}
-    <ImageViewer image={viewing} close={() => setViewing(null)} items={files.flatMap(file => file.url ? [{ name: file.name, url: file.url }] : [])} onSelect={setViewing} />
-    <div className="composer-input">{pane.agent === 'shell' && <span className="terminal-sigil" aria-hidden="true">$</span>}{shellMode && <span className="shell-prompt" title={pane.dir ? `Runs in ${pane.dir}` : undefined}><span className="shell-folder">{shortFolder(pane.dir)}</span><span aria-hidden="true">$</span></span>}
-    <textarea className={terminalInput ? 'shell-input' : undefined} onKeyDown={event => {
-      if (browse.current && walk(event)) event.preventDefault()
-      else if (suggest.current?.key(event)) event.preventDefault()
-      else if (walk(event)) event.preventDefault()
-      else if (shellMode && event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setDraft(draft.slice(1)) }
-      else if (shellMode && event.key === 'Backspace' && !draft.slice(1).trim() && event.currentTarget.selectionEnd <= 1) { event.preventDefault(); setDraft(draft.slice(1)) }
-      else if (sendsOnEnter(event)) { event.preventDefault(); event.currentTarget.form?.requestSubmit() } }} onPaste={event => { if (canAttach && event.clipboardData.files.length) { event.preventDefault(); void attach(event.clipboardData.files); return }
-      const raw = event.clipboardData.getData('text/plain'), pasted = terminalText(raw), box = event.currentTarget
-      if (canAttach && !box.readOnly && longPaste(pasted)) { event.preventDefault(); setPastes(current => [...current, pasteOf(pasted, !draft.slice(0, box.selectionStart).trim())]) }
-      else if (!box.readOnly && pasted !== raw) { event.preventDefault(); const start = box.selectionStart, end = box.selectionEnd; setDraft(draft.slice(0, start) + pasted + draft.slice(end)); requestAnimationFrame(() => { box.setSelectionRange(start + pasted.length, start + pasted.length) }) } }} ref={textarea} aria-label={pane.agent === 'shell' ? 'Run a command' : shellMode ? 'Shell command' : `Message ${chatTitle(pane)}`} aria-describedby={shellMode ? hintId : undefined} spellCheck={!terminalInput} autoCapitalize={terminalInput ? 'none' : undefined} autoCorrect={terminalInput ? 'off' : undefined} placeholder={hint ?? (pane.agent === 'shell' ? 'Run a command' : `Message ${chatTitle(pane)}`)} rows={1} value={draft} readOnly={listening || transcribing || sending} disabled={disabled} onChange={event => setDraft(event.target.value)} /></div>
-    <div className="composer-controls"><div>{canAttach && <div className="attach-container" ref={menuRef}>
-      <input ref={picker} type="file" multiple accept={FILES_ACCEPT} hidden onChange={event => { const chosen = Array.from(event.target.files ?? []); event.target.value = ''; void attach(chosen) }} />
-      <input ref={photos} type="file" multiple accept="image/*,video/*" hidden onChange={event => { const chosen = Array.from(event.target.files ?? []); event.target.value = ''; void attach(chosen) }} />
-      <input ref={camera} type="file" accept="image/*" capture="environment" hidden onChange={event => { const chosen = Array.from(event.target.files ?? []); event.target.value = ''; void attach(chosen) }} />
-      <button ref={attachButton} type="button" className="icon-button attach" aria-label="Add photos and files" aria-haspopup="menu" aria-expanded={!!menu} aria-controls={menu ? menuId : undefined} disabled={disabled || sending || !!uploading}
+  const attachTools = canAttach && <div className="attach-container" ref={menuRef}>
+      <button ref={holdAttach} type="button" className="icon-button attach" aria-label="Add photos and files" aria-haspopup="menu" aria-expanded={!!menu} aria-controls={menu ? menuId : undefined} disabled={disabled || sending || !!uploading}
         onClick={() => { if (menu) closeMenu(); else setMenu('first') }}
         onKeyDown={event => {
           if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')) return
@@ -510,7 +602,56 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
           <button role="menuitem" type="button" tabIndex={-1} onClick={() => { closeMenu(); onTools() }}><span className="attach-well"><Blocks size={18} /></span><span className="attach-label">Plugins & MCP</span><ChevronRight className="attach-chevron" size={18} /></button>
         </div>}
       </div></div>}
-    </div>}{!uploading && !listening && !transcribing && options}<span className="composer-status" aria-live="polite">{uploading || (listening ? `Recording ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : transcribing ? 'Converting…' : pane.agent === 'shell' ? 'Terminal input' : shellMode ? 'Shell mode' : '')}</span>{!draft && !files.length && !pastes.length && pane.agent !== 'shell' && !listening && !transcribing && !uploading && <span className="composer-keys" aria-hidden="true"><span><kbd>↵</kbd> send</span><span><kbd>⇧↵</kbd> new line</span><span><kbd>/</kbd> commands</span><span><kbd>!</kbd> shell</span></span>}</div><div>
+    </div>
+  return <div className="composer-area">{!disabled && recoverable.length > 0 && <details className="draft-recovery">
+    <summary>Recover drafts</summary>
+    <ul>{recoverable.map(([key, saved], index) => {
+      const id = `${hintId}-draft-${index}`
+      const preview = saved.text.trim()
+      return <li key={key}>
+        <span id={id} dir="auto">{preview.length > 120 ? `${preview.slice(0, 120)}…` : preview || 'Whitespace draft'}</span>
+        <button type="button" aria-describedby={id} onClick={() => { onRecover(key); textarea.current?.focus() }}>Restore draft</button>
+      </li>
+    })}</ul>
+  </details>}{pane.agent === 'shell' && <div ref={wheelSideways} className="shell-key-strip" role="group" aria-label="Terminal keys" onMouseDown={keepFocus}>
+    {([['Escape', 'esc', 'Send Escape to terminal'], ['Tab', 'tab', 'Insert tab'], ['C-c', 'ctrl+c', 'Stop command'], ['ArrowUp', '↑', 'Previous command'], ['ArrowDown', '↓', 'Next command'], ['ArrowLeft', '←', 'Move cursor left'], ['ArrowRight', '→', 'Move cursor right']] as const).map(([key, label, title]) => <button key={key} type="button" title={title} aria-label={title} disabled={disabled || sending || listening || transcribing} onClick={() => terminalKey(key)}>{label}</button>)}
+  </div>}<Suggestions ref={suggest} api={api} pane={pane} draft={draft} setDraft={setDraft} focus={() => textarea.current?.focus()} run={text => { setDraft(text); void submit(undefined, text, true) }} sendAnyway={() => void submit(undefined, undefined, true)} /><form className={`composer${shellMode ? ' shell-mode' : ''}${compact ? ' compact' : ''}`} ref={form} onSubmit={submit} onMouseDown={keepFocus}
+    onFocus={event => {
+      if (collapseTimer.current !== null) { window.clearTimeout(collapseTimer.current); collapseTimer.current = null }
+      pendingCollapse.current = false
+      // Keep an idle desktop control in place between pointer down and click.
+      // A leading + keeps the one row too, so the next Tab goes on to the text field beside it. So do the
+      // Waiting pill and the mic button, which the phone's one row also shows: moving the mic on focus
+      // shifts it under the tap before click fires (listening expands the box itself).
+      if (event.target.matches('.composer-input > textarea') || (!desktopCompact && !(attachFirst && event.target as Element === attachButton.current) && !event.target.closest('.wait-pill, button.mic'))) setFocused(true)
+    }} onBlur={event => {
+      const next = event.relatedTarget as HTMLElement | null
+      if (next && (event.currentTarget.contains(next) || next.closest('dialog') || next.hasAttribute('data-clipboard'))) return
+      if (outsidePress.current.pointer || outsidePress.current.mouse || hasChatSelection(form.current)) {
+        pendingCollapse.current = true
+        return
+      }
+      setFocused(false)
+    }}>
+    {files.length + pastes.length > 0 && <ul className="attachments" aria-label="Attached files and pasted text">{files.map((file, index) => <li key={file.path} className="chip">{file.url ? <button type="button" className="chip-view" aria-label={`View ${file.name}`} onClick={() => setViewing({ name: file.name, url: file.url! })}><img src={file.url} alt="" /><span>{file.name}</span></button> : <><Paperclip size={13} /><span>{file.name}</span></>}<button type="button" aria-label={`Remove ${file.name}`} onClick={() => setFiles(current => current.filter((_, at) => at !== index))}><X size={14} /></button></li>)}{pastes.map(paste => <PasteChip key={paste.id} paste={paste} open={openPaste === paste.id} onToggle={() => setOpenPaste(openPaste === paste.id ? null : paste.id)} onEdit={() => { setDraft(inlinePaste(draft, paste)); setPastes(current => current.filter(item => item.id !== paste.id)); setOpenPaste(null); textarea.current?.focus() }} onRemove={() => { setPastes(current => current.filter(item => item.id !== paste.id)); textarea.current?.focus() }} />)}</ul>}
+    <ImageViewer image={viewing} close={() => setViewing(null)} items={files.flatMap(file => file.url ? [{ name: file.name, url: file.url }] : [])} onSelect={setViewing} />
+    {canAttach && <>
+      <input ref={picker} type="file" multiple accept={FILES_ACCEPT} hidden onChange={event => { const chosen = Array.from(event.target.files ?? []); event.target.value = ''; void attach(chosen) }} />
+      <input ref={photos} type="file" multiple accept="image/*,video/*" hidden onChange={event => { const chosen = Array.from(event.target.files ?? []); event.target.value = ''; void attach(chosen) }} />
+      <input ref={camera} type="file" accept="image/*" capture="environment" hidden onChange={event => { const chosen = Array.from(event.target.files ?? []); event.target.value = ''; void attach(chosen) }} />
+    </>}{attachFirst && attachTools}
+    <div className="composer-input">{pane.agent === 'shell' && <span className="terminal-sigil" aria-hidden="true">$</span>}{shellMode && <span className="shell-prompt" title={pane.dir ? `Runs in ${pane.dir}` : undefined}><span className="shell-folder">{shortFolder(pane.dir)}</span><span aria-hidden="true">$</span></span>}
+    <textarea className={terminalInput ? 'shell-input' : undefined} onKeyDown={event => {
+      if (browse.current && walk(event)) event.preventDefault()
+      else if (suggest.current?.key(event)) event.preventDefault()
+      else if (walk(event)) event.preventDefault()
+      else if (shellMode && event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setDraft(draft.slice(1)) }
+      else if (shellMode && event.key === 'Backspace' && !draft.slice(1).trim() && event.currentTarget.selectionEnd <= 1) { event.preventDefault(); setDraft(draft.slice(1)) }
+      else if (sendsOnEnter(event)) { event.preventDefault(); event.currentTarget.form?.requestSubmit() } }} onPaste={event => { if (canAttach && event.clipboardData.files.length) { event.preventDefault(); void attach(event.clipboardData.files); return }
+      const raw = event.clipboardData.getData('text/plain'), pasted = terminalText(raw), box = event.currentTarget
+      if (canAttach && !box.readOnly && longPaste(pasted)) { event.preventDefault(); setPastes(current => [...current, pasteOf(pasted, !draft.slice(0, box.selectionStart).trim())]) }
+      else if (!box.readOnly && pasted !== raw) { event.preventDefault(); const start = box.selectionStart, end = box.selectionEnd; setDraft(draft.slice(0, start) + pasted + draft.slice(end)); requestAnimationFrame(() => { box.setSelectionRange(start + pasted.length, start + pasted.length) }) } }} ref={textarea} aria-label={pane.agent === 'shell' ? 'Run a command' : shellMode ? 'Shell command' : `Message ${chatTitle(pane)}`} aria-describedby={shellMode ? hintId : undefined} spellCheck={!terminalInput} autoCapitalize={terminalInput ? 'none' : undefined} autoCorrect={terminalInput ? 'off' : undefined} placeholder={hint ?? (pane.agent === 'shell' ? 'Run a command' : `Message ${chatTitle(pane)}`)} rows={1} value={draft} readOnly={listening || transcribing || sending} disabled={disabled} onChange={event => setDraft(event.target.value)} /></div>
+    <div className="composer-controls"><div>{!attachFirst && attachTools}{!uploading && !listening && !transcribing && options}<span className="composer-status" aria-live="polite">{uploading || (listening ? `${source === 'server' ? 'Server voice' : 'Browser voice'} · ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}` : transcribing ? 'Converting (server)…' : pane.agent === 'shell' ? 'Terminal input' : shellMode ? 'Shell mode' : '')}</span>{!draft && !files.length && !pastes.length && pane.agent !== 'shell' && !listening && !transcribing && !uploading && <span className="composer-keys" aria-hidden="true"><span><kbd>↵</kbd> send</span><span><kbd>⇧↵</kbd> new line</span><span><kbd>/</kbd> commands</span><span><kbd>!</kbd> shell</span></span>}</div><div>
       {micOk && canRecord && (transcribing
         ? <button type="button" className="icon-button mic active" aria-label="Stop converting and keep the live text" onClick={() => dictation.cancelConverting()}><X size={19} /></button>
         : <button type="button" className={`icon-button mic ${listening ? 'active' : ''}`} aria-label={listening ? 'Stop recording' : 'Start voice input'} aria-pressed={listening} aria-keyshortcuts="Alt+V" title={`${listening ? 'Stop recording' : 'Voice input'} (${keyLabel('⌥V')})`} disabled={disabled || sending} onClick={() => void toggleMic()}>{listening ? <Square size={18} /> : <Mic size={20} />}</button>)}

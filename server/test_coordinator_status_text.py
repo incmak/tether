@@ -3,6 +3,7 @@ import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import json
 from pathlib import Path
 import re
+import shlex
 import threading
 import unittest
 from unittest.mock import Mock, patch
@@ -53,7 +54,7 @@ class CoordinatorStatusTextTests(unittest.TestCase):
                 self.assertEqual(text, case['text'])
                 self.assert_status_grammar(text)
 
-    def test_status_sender_appends_one_delivery_id_after_the_pinned_writer_text(self):
+    def test_status_sender_appends_one_delivery_id_to_the_pinned_writer_text_pointer(self):
         case = json.loads((FIXTURES / 'tether_status_written.json').read_text(encoding='utf-8'))['cases'][0]
         receiver = {'id': '%2', 'agent': 'claude', 'writable': True, 'coordinator': 'all',
                     'tmux_session': '$0', 'transcript': '/srv/project/coordinator.jsonl'}
@@ -69,7 +70,15 @@ class CoordinatorStatusTextTests(unittest.TestCase):
                 '%2', queue, [event], lock=threading.Lock(), fresh=lambda: [receiver, source],
                 fresh_status=lambda _: {'state': 'Idle'}, latest_outcome=lambda _: event, submit_locked=submit,
             ), ([event], []))
-        submit.assert_called_once_with(case['text'] + '\n\n[Tether id 0123456789abcdef]', receiver)
+        wire = submit.call_args.args[0]
+        submit.assert_called_once_with(wire, receiver, exact=True)
+        pointer = injected_prompts.strip_delivery_id(wire)
+        self.assertEqual(wire, pointer + '\n\n[Tether id 0123456789abcdef]')
+        self.assertEqual(wire.count('[Tether id '), 1)
+        prefix = '[Tether status] A coordinator update. Read the full text in '
+        self.assertTrue(pointer.startswith(prefix))
+        path, = shlex.split(pointer.removeprefix(prefix))
+        self.assertEqual(Path(path).read_text(encoding='utf-8'), case['text'])
 
     def test_recorded_prompts_match_line_grammar(self):
         prompts = json.loads((FIXTURES / 'tether_status.json').read_text(encoding='utf-8'))['prompts']

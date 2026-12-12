@@ -115,5 +115,40 @@
 /* A "more" row is a button that scrolls the dialog's list. */
 .dlg-list li.dlg-more { padding: 0; }
 .dlg-list .dlg-more button { min-height: var(--control-lg); align-items: center; padding: 6px 12px; color: var(--accent-ink); font-size: 13px; }
+.cc-term { display: inline-flex; align-items: center; gap: 6px; }
+.cc-term > svg { flex: none; color: var(--muted); }
+.dlg-list .dlg-more button.cc-term { width: 100%; }
+.dlg-list .dlg-more button.cc-term kbd:first-of-type { margin-left: auto; }
 /* The action a second click on the marked row runs. */
 .dlg-row-go { margin-left: auto; align-self: center; flex-shrink: 0; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+/* Codex's agent command center card: filter tabs, the task list and, when the card is wide, the details beside it. */
+.cc-card { container-type: inline-size; }
+.cc-count { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+.cc-filters button[aria-current="true"] .cc-count { color: var(--text); }
+.cc-filters button { display: inline-flex; align-items: center; gap: 4px; }
+.cc-filters button kbd { margin-left: 4px; font-weight: 400; }
+.cc-list button > kbd { flex: none; margin-left: auto; align-self: center; }
+.cc-list button > kbd + kbd { margin-left: 4px; }
+.dlg-list .dlg-more button[aria-busy="true"] { color: var(--muted); }
+/* Help open: the same chips as plain text. Codex ignores the filter keys there. */
+.cc-static { margin: 0; }
+.cc-static > span { flex: none; display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 0 10px; color: var(--muted); font-size: 12.5px; }
+.cc-static > span.current { color: var(--text); font-weight: 600; }
+.cc-group { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.cc-link { min-height: 28px; padding: 0 4px; border: 0; background: none; color: var(--accent-ink); font-size: 12.5px; text-decoration: underline; text-underline-offset: 2px; }
+.cc-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: var(--radius-sm); }
+@media (pointer: coarse) { .cc-link { min-height: var(--control); } }
+.cc-body { display: grid; gap: 8px 12px; margin: 0 16px; }
+.cc-body > .dlg-list, .cc-body .dlg-facts, .cc-body .dlg-heading { margin: 0; }
+.cc-list { position: relative; }
+.cc-details { display: grid; gap: 6px; align-content: start; min-width: 0; }
+.cc-section { overflow-wrap: anywhere; }
+.cc-empty { font-weight: 400; }
+.dlg-mark.run { color: var(--accent-ink); }
+@container (min-width: 640px) {
+  .cc-body:not(.solo) { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+  .cc-details { max-height: 38vh; overflow-y: auto; overscroll-behavior: contain; }
+}
+.cc-details dd { white-space: pre-line; }
+.cc-details .dlg-facts div { grid-template-columns: 1fr; gap: 1px; }
+.cc-details .dlg-facts dt { font-size: 12px; }

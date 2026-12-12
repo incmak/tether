@@ -1,0 +1,32 @@
+[1m[34m  third step" (failed), 4) "Very long in-progress step title that exceeds fifty columns to check wrapping or[0m
+[1m[34m  truncation" (in_progress), 5) "Pending final step" (pending). Then run `sleep 12` synchronously via run_command[0m
+[1m[34m  (WaitMsBeforeAsync=10000), then reply "done".[0m
+
+[37m○[39m [37mThought for 6.9s[39m [37m(Request outlines updating a tracking state with five distinct statuses, followed by executing a...)[39m
+[32m●[39m [1m[33mRan[0m [37m(sleep 12)[39m [37m(ctrl+o to expand)[39m
+
+[37m▸ Thought for 9s, 168 tokens[39m
+
+  Waiting for [94msleep 12[39m to finish.
+
+  done
+
+[90m────────────────────────────────────────────────────────────
+[1m[34m> queued while steps show[0m
+
+  Received your queued message ("queued while steps show"). Let me know if you need anything else.
+
+[90m────────────────────────────────────────────────────────────
+[1m[34m> Run `cd /tmp && echo b1310_very_long_background_command_label_check_1234567890 && sleep 180` using run_command with[0m
+[1m[34m  WaitMsBeforeAsync=500 so it runs in the background, then reply "bg_long".[0m
+
+[33m○[39m [1m[33mRunning[0m [37m(cd /tmp && echo b1310_very_long_background_command_label_check_1234567890 && sleep 180)[39m [37m(ctrl+o to expand)[39m
+
+  bg_long
+
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[94m>[39m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [33m●[39m [15:14:33] [94mcd /tmp && echo b1310_very_long_background_command_label_check_1234567890 && sleep 180[39m [33mrunning[39m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts[39m                                                         [33mauto[2m[39m · Gemini 4 Neon · high · 1 task(s) · /tasks

@@ -3,6 +3,7 @@ const http = require('node:http')
 const fs = require('node:fs/promises')
 const path = require('node:path')
 const { getBrowser, prefsStore } = require('./browser_test_helper.cjs')
+const { desktopLinux, tabletDesktopSite, assertBrowserIdentity } = require('./android_browser_test_helper.cjs')
 
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const ENTRY = path.join(DIST, 'index.html')
@@ -36,7 +37,8 @@ async function main() {
   try {
     await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
     const origin = `http://localhost:${server.address().port}`
-    browser = await getBrowser()
+    // The tablet case overrides navigator.platform. The shared browser keeps the reduced value and denies context CDP sessions.
+    browser = await getBrowser({ local: true })
     const context = browser.contexts()[0]
     if (!context || context.pages().length >= 3) throw new Error('Shared browser has no context or already has three tabs')
     page = await context.newPage()
@@ -70,8 +72,15 @@ async function main() {
     await page.addInitScript(() => {
       if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('off'))
       localStorage.clear()
+      // Each load starts empty; IndexedDB would keep the draft that an earlier case typed.
+      indexedDB.deleteDatabase('tether-prefs')
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'system', voiceOff: true, voiceSound: false }))
+      window.filesPickerCalls = []
+      window.showOpenFilePicker = async options => {
+        window.filesPickerCalls.push(options)
+        return []
+      }
     })
 
     const form = page.locator('form.composer')
@@ -114,7 +123,10 @@ async function main() {
       check(`${width}px Up Arrow from the trigger opens at the last action`, await hasFocus(items.last()))
       await key('Shift+Tab')
       await menu.waitFor({ state: 'detached' })
-      check(`${width}px Shift+Tab closes the menu and continues to the message box`, await hasFocus(form.locator('textarea')))
+      // The desktop one-row box shows + before the message box, so Shift+Tab goes on to what comes before the composer.
+      if (width === 1280) check(`${width}px Shift+Tab closes the menu and continues before the leading +`,
+        await page.evaluate(() => !document.querySelector('form.composer').contains(document.activeElement) && document.activeElement !== document.body))
+      else check(`${width}px Shift+Tab closes the menu and continues to the message box`, await hasFocus(form.locator('textarea')))
       await key('Tab')
       await key('Space')
       await menu.waitFor()
@@ -123,20 +135,67 @@ async function main() {
       await menu.waitFor({ state: 'detached' })
       check(`${width}px Tab closes the menu and continues past the trigger`, !(await hasFocus(add)) &&
         await page.evaluate(() => document.activeElement !== document.body))
+      // B745: focus that leaves the open menu closes it. Each case starts on a fresh page, so one failure cannot hide the next.
+      const box = form.locator('textarea')
+      const focusCase = async (name, keys, want) => {
+        try {
+          await openAttachments()
+          const before = await box.inputValue()
+          for (const name of keys) await key(name)
+          await menu.waitFor({ state: 'detached', timeout: 2000 }).catch(() => {})
+          const state = await page.evaluate(() => ({ tag: document.activeElement?.tagName, label: document.activeElement?.getAttribute('aria-label') || document.activeElement?.getAttribute('placeholder') }))
+          const ok = await menu.count() === 0 && await want(state, before)
+          check(`${width}px ${name}`, ok, JSON.stringify({ open: await menu.count(), before, draft: await box.inputValue(), ...state }))
+        } catch (error) { check(`${width}px ${name}`, false, error.message.split('\n')[0]) }
+      }
+      const typedX = async (state, before) => state.tag === 'TEXTAREA' && await box.inputValue() === before + 'x'
+      // A printable key goes to the message box (App type-to-focus); the menu must not stay behind it.
+      await focusCase('a printable key closes the menu and types into the message box', ['x'], typedX)
+      // Alt+1 blurs the menu item and leaves focus on the page; the next letter still moves focus to the message box.
+      await focusCase('Alt+1 then a printable key closes the menu', ['Alt+1', 'x'], typedX)
+      if (width === 1280) {
+        // A shortcut that moves focus elsewhere: Ctrl+K opens Search.
+        await focusCase('Ctrl+K closes the menu when it moves focus to Search', ['Control+k'], async state => state.tag === 'INPUT')
+        // A mouse press where + shows closes the menu (the backdrop takes it) and the next press opens it again.
+        try {
+          await openAttachments()
+          const spot = await add.boundingBox()
+          await page.mouse.click(spot.x + spot.width / 2, spot.y + spot.height / 2)
+          await menu.waitFor({ state: 'detached', timeout: 2000 }).catch(() => {})
+          await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))
+          const closed = await menu.count() === 0
+          await add.click()
+          const reopened = await menu.waitFor({ timeout: 2000 }).then(() => true, () => false)
+          check(`${width}px a press on + closes the open menu and the next press opens it`, closed && reopened, JSON.stringify({ closed, reopened }))
+        } catch (error) { check(`${width}px a press on + closes the open menu and the next press opens it`, false, error.message.split('\n')[0]) }
+      }
     }
 
     // Check the activation separately so it also runs on builds with broken arrow navigation.
-    await openAttachments()
-    await form.locator('input[type=file]').first().evaluate(input => {
-      input.addEventListener('click', event => {
-        event.preventDefault()
-        input.dataset.activated = 'true'
-      }, { once: true })
-    })
-    await menu.getByRole('menuitem', { name: 'Files', exact: true }).press('Enter')
-    await form.locator('input[data-activated=true]').waitFor({ state: 'attached' })
-    await menu.waitFor({ state: 'detached' })
-    check('keyboard activation of Files returns focus to the attachment button', await hasFocus(add))
+    const cdp = await context.newCDPSession(page)
+    for (const [name, width, identity, android] of [
+      ['desktop', 1280, desktopLinux, false],
+      ['desktop-site tablet', 320, tabletDesktopSite, true],
+    ]) {
+      await page.setViewportSize({ width, height: 860 })
+      await cdp.send('Emulation.setUserAgentOverride', identity)
+      await openAttachments()
+      await assertBrowserIdentity(page, identity)
+      await form.locator('input[type=file]').first().evaluate(input => {
+        input.addEventListener('click', event => {
+          event.preventDefault()
+          input.dataset.activated = 'true'
+        }, { once: true })
+      })
+      await menu.getByRole('menuitem', { name: 'Files', exact: true }).press('Enter')
+      await menu.waitFor({ state: 'detached' })
+      const calls = await page.evaluate(() => window.filesPickerCalls)
+      const inputActivated = await form.locator('input[data-activated=true]').count() === 1
+      check(`${name} Files uses ${android ? 'showOpenFilePicker' : 'the file input'}`,
+        calls.length === (android ? 1 : 0) && (!android || calls[0].multiple === true) && inputActivated === !android,
+        JSON.stringify({ calls, inputActivated }))
+      check(`${name} keyboard activation of Files returns focus to the attachment button`, await hasFocus(add))
+    }
     check('the fixture made no rating requests or terminal writes', unexpected.length === 0, unexpected.join(', '))
     check('no page errors', pageErrors.length === 0, pageErrors.join(', '))
   } catch (error) {

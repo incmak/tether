@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict')
 const fs = require('node:fs/promises')
 const path = require('node:path')
-const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, prefsStore, prefsSettled, emptyApiFixtures } = require('./browser_test_helper.cjs')
 
 const dist = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const origin = 'http://127.0.0.1:5378'
@@ -15,6 +15,7 @@ const panes = ['Alpha', 'Beta'].map((name, index) => ({
 const [alpha, beta] = panes
 const alreadySeen = { [alpha.id]: 110, [beta.id]: 110 }
 const selectedChat = `.chat-panel[data-pane="${alpha.id}"]`
+const betaChat = `.chat-panel[data-pane="${beta.id}"]`
 const livePath = '/terminal/live/'
 const tallImagePath = '/fixture/b505-tall.svg'
 const terminalTitle = 'Fixture terminal'
@@ -38,11 +39,12 @@ const tallImageReply = messages.map(message => message.id === 'message-25' ? {
 
 async function layoutAt(page, width, touch = false) {
   const wide = !touch && width >= 900
+  const tablet = touch && width >= 744
   await page.waitForFunction(({ query, wide }) => matchMedia(query).matches === wide, { query: workspaceQuery, wide })
   const workspace = page.locator('.app-shell .workspace')
-  if (wide) await workspace.waitFor({ state: 'visible' })
+  if (wide || tablet) await workspace.waitFor({ state: 'visible' })
   else await workspace.waitFor({ state: 'detached' })
-  if (touch) await page.locator(width >= 1024 ? '.tablet-shell' : '.phone-tabs').waitFor()
+  if (touch) await page.locator(tablet ? '.tablet-shell' : '.phone-tabs').waitFor()
 }
 
 async function cross(page, width, touch = false) {
@@ -50,12 +52,12 @@ async function cross(page, width, touch = false) {
   await layoutAt(page, width, touch)
 }
 
-async function fixture(browser, run, { deskPanes = [alpha], startWidth = 1280, glass = false, transcript = [], seen = alreadySeen, recentStrip = false, touch = false } = {}) {
+async function fixture(browser, run, { deskPanes = [alpha], panels, startWidth = 1280, glass = false, transcript = [], seen = alreadySeen, recentStrip = false, touch = false } = {}) {
   const context = await browser.newContext({ viewport: { width: startWidth, height: touch ? 820 : 800 }, hasTouch: touch, serviceWorkers: 'block' })
   try {
     const page = await context.newPage()
     page.setDefaultTimeout(8000)
-    const desk = { count: deskPanes.length, panes: deskPanes.map(pane => pane.id), focus: deskPanes.indexOf(alpha) }
+    const desk = { count: deskPanes.length, panes: deskPanes.map(pane => pane.id), focus: deskPanes.indexOf(alpha), ...(panels && { panels }) }
     const prefs = {
       selected: alpha.id, voiceOff: true, voiceSound: false, uiUsage: false, attention: false, agentBubble: false, seen,
       layout: { desktop: { sidebar: false, inbox: false }, active: session, desks: { [session]: desk } },
@@ -190,17 +192,17 @@ async function fixture(browser, run, { deskPanes = [alpha], startWidth = 1280, g
   }
 }
 
-async function terminalReady(page) {
-  await page.locator(`${selectedChat} iframe[title="Live terminal"]`).waitFor()
+async function terminalReady(page, selector = selectedChat) {
+  await page.locator(`${selector} iframe[title="Live terminal"]`).waitFor()
   await page.waitForFunction(({ selector, title }) => {
     const frame = document.querySelector(`${selector} iframe[title="Live terminal"]`)
     return frame?.contentDocument?.title === title
-  }, { selector: selectedChat, title: terminalTitle })
+  }, { selector, title: terminalTitle })
 }
 
-async function markTerminal(page, chat) {
+async function markTerminal(page, chat, selector) {
   await chat.getByRole('button', { name: 'Open terminal', exact: true }).click()
-  await terminalReady(page)
+  await terminalReady(page, selector)
   return chat.evaluate(panel => {
     panel.__b505 = 1
     const frame = panel.querySelector('iframe[title="Live terminal"]')
@@ -212,10 +214,14 @@ async function markTerminal(page, chat) {
 async function terminalCross(page, chat, width, touch = false) {
   await cross(page, width, touch)
   await terminalReady(page)
+  return terminalMarkers(chat)
+}
+
+function terminalMarkers(chat) {
   return chat.evaluate(panel => ({
     width: innerWidth,
     chat: panel.__b505 === 1,
-    frame: panel.querySelector('iframe[title="Live terminal"]').contentWindow.__b505 === 1,
+    frame: panel.querySelector('iframe[title="Live terminal"]')?.contentWindow.__b505 === 1,
   }))
 }
 
@@ -690,15 +696,16 @@ async function splitDesk(browser) {
     const { page, chat, frameLoads, prefsWrites, desk } = controls
     const selectedSlot = '.workspace .slot.focused[data-slot="1"]'
     await page.locator(`${selectedSlot} ${selectedChat}`).waitFor()
-    assert.deepEqual(await page.locator('.slot .chat-panel').evaluateAll(panels => panels.map(panel => panel.dataset.pane)), [beta.id, alpha.id])
-    const saved = () => page.evaluate(session => {
-      const prefs = JSON.parse(localStorage.getItem('tmux-chat.prefs.v1'))
-      return { desk: prefs.layout.desks[session], pending: Object.keys(JSON.parse(localStorage.getItem('tmux-chat.prefs.pending') ?? '{}')) }
-    }, session)
+    assert.deepEqual(await visibleChats(page), [beta.id, alpha.id])
+    const saved = async () => {
+      const { prefs, pending } = await prefsSettled(page)
+      return { desk: prefs.layout.desks[session], pending: Object.keys(pending) }
+    }
     const arg = await markTerminal(page, chat)
     const writesBefore = prefsWrites.length
     const narrow = await terminalCross(page, chat, 800)
-    const shown = await page.locator('.chat-panel').evaluateAll(panels => panels.map(panel => panel.dataset.pane))
+    const shown = await visibleChats(page)
+    await assertSlotHidden(page.locator(betaChat))
     const bare = await bareLayout(chat)
     const wide = await terminalCross(page, chat, 1280)
     assertTerminal(frameLoads, arg, [narrow, wide])
@@ -720,6 +727,195 @@ async function splitDesk(browser) {
   }, { deskPanes: [beta, alpha], transcript: messages })
 }
 
+function visibleChats(page) {
+  return page.locator('.chat-panel').evaluateAll(panels =>
+    panels.filter(panel => panel.getClientRects().length > 0).map(panel => panel.dataset.pane))
+}
+
+async function assertSlotHidden(chat) {
+  await chat.waitFor({ state: 'attached' })
+  assert.equal(await chat.evaluate(panel => getComputedStyle(panel.parentElement).display), 'none')
+}
+
+async function focusAlpha(page) {
+  // Opening Beta's terminal or working in its composer focuses slot 0.
+  await page.keyboard.press('Alt+2')
+  await page.locator(`.slot.focused[data-slot="1"] > ${selectedChat}`).waitFor()
+}
+
+async function heldSlot(browser) {
+  await fixture(browser, async ({ page, frameLoads }) => {
+    const chat = page.locator(betaChat)
+    const arg = await markTerminal(page, chat, betaChat)
+    await focusAlpha(page)
+    await cross(page, 800)
+    await assertSlotHidden(chat)
+    assert.deepEqual(await visibleChats(page), [alpha.id])
+    const narrow = await terminalMarkers(chat)
+    await cross(page, 1280)
+    await terminalReady(page, betaChat)
+    assertTerminal(frameLoads, arg, [narrow, await terminalMarkers(chat)])
+
+    // Chat and terminal are alternate views. Repeat the crossing with the composer and message list mounted.
+    await chat.getByRole('button', { name: 'Back to chat', exact: true }).click()
+    await chat.locator('.chat-page .chat-scroll > .messages').getByText(/^Message 40\./).waitFor({ state: 'attached' })
+    const input = chat.locator('form.composer textarea')
+    const scroll = chat.locator('.chat-page .chat-scroll')
+    const draft = 'Keep Beta’s draft while this slot is hidden.'
+    await input.fill(draft)
+    await input.evaluate(element => { element.__b693 = 1 })
+    const top = await scroll.evaluate(element => {
+      const max = element.scrollHeight - element.clientHeight
+      if (max <= 0) throw new Error('Beta’s fixture conversation must scroll')
+      element.scrollTop = max / 2
+      return element.scrollTop
+    })
+    await focusAlpha(page)
+    await cross(page, 800)
+    await assertSlotHidden(chat)
+    assert.deepEqual(await visibleChats(page), [alpha.id])
+    await cross(page, 1280)
+    await chat.waitFor()
+    assert.equal(await chat.evaluate(element => element.__b505), 1, 'Beta’s panel survives both crossings')
+    assert.equal(await input.evaluate(element => element.__b693), 1, 'Beta’s composer node survives')
+    assert.equal(await input.inputValue(), draft)
+    const restored = await scroll.evaluate(element => element.scrollTop)
+    assert.ok(Math.abs(restored - top) <= 2, `Beta’s scrollTop changed from ${top} to ${restored}`)
+    console.log('  Beta’s frame loaded once. Its panel, composer, draft and middle scroll position survived.')
+  }, { deskPanes: [beta, alpha], transcript: messages })
+}
+
+async function heldSlotTyping(browser) {
+  await fixture(browser, async ({ page, chat }) => {
+    const input = chat.locator('form.composer textarea')
+    for (const width of [800, 320]) {
+      await cross(page, width)
+      await assertSlotHidden(page.locator(betaChat))
+      const first = await page.locator('form.composer textarea').first().evaluate(element => element.closest('.chat-panel').dataset.pane)
+      assert.equal(first, beta.id, 'The hidden composer comes first in the DOM')
+      await page.evaluate(() => document.activeElement.blur())
+      await page.keyboard.press('a')
+      assert.ok(await input.evaluate(element => element === document.activeElement), `Typing at ${width}px focuses Alpha’s composer`)
+    }
+    console.log('  At 800px and 320px, a printable key focused Alpha’s composer with Beta first in the DOM.')
+  }, { deskPanes: [beta, alpha] })
+}
+
+async function heldPanelColumn(browser) {
+  await fixture(browser, async ({ page }) => {
+    const column = page.locator('aside.panel-column')
+    const chat = column.locator(betaChat)
+    await chat.waitFor()
+    await chat.evaluate(element => { element.__b693 = 1 })
+    await cross(page, 800)
+    await chat.waitFor({ state: 'attached' })
+    assert.equal(await column.evaluate(aside => getComputedStyle(aside).display), 'none')
+    await cross(page, 1280)
+    await chat.waitFor()
+    assert.equal(await chat.evaluate(element => element.__b693), 1, 'The side chat node survives')
+    console.log('  The side chat stayed mounted while the column computed display: none at 800px.')
+  }, { panels: { cols: [{ items: [{ id: 'side-1', kind: 'chat', pane: beta.id }] }] } })
+}
+
+async function neverWide(browser) {
+  await fixture(browser, async ({ page }) => {
+    assert.equal(await page.locator('.chat-panel').count(), 1)
+    assert.equal(await page.locator(betaChat).count(), 0)
+    assert.equal(await page.locator('.panel-column').count(), 0)
+    console.log('  A page opened at 800px mounted only Alpha’s chat.')
+  }, { deskPanes: [beta, alpha], startWidth: 800,
+    panels: { cols: [{ items: [{ id: 'side-1', kind: 'chat', pane: beta.id }] }] } })
+}
+
+async function zoomedSlot(browser) {
+  await fixture(browser, async ({ page }) => {
+    const chat = page.locator(betaChat)
+    await chat.waitFor()
+    await chat.evaluate(element => { element.__b693 = 1 })
+    await page.keyboard.press('Alt+z')
+    await page.locator('.workspace .slots.single').waitFor()
+    await assertSlotHidden(chat)
+    assert.deepEqual(await visibleChats(page), [alpha.id])
+    await page.keyboard.press('Alt+z')
+    await page.locator('.workspace .slots.multi').waitFor()
+    await chat.waitFor()
+    assert.equal(await chat.evaluate(element => element.__b693), 1, 'Beta’s panel survives zoom and unzoom')
+    console.log('  Zoom hid Beta’s slot, and unzoom restored the same node.')
+  }, { deskPanes: [beta, alpha] })
+}
+
+async function heldSlotSeen(browser) {
+  const finished = beta.finished
+  try {
+    await fixture(browser, async ({ page }) => {
+      const seenBeta = () => page.evaluate(id => JSON.parse(localStorage.getItem('tmux-chat.prefs.v1')).seen?.[id] ?? 0, beta.id)
+      // Two session polls that carry the new turn: the app has read it at least once before the check.
+      const twoPolls = async value => {
+        for (let poll = 0; poll < 2; poll++) {
+          await page.waitForResponse(async response => new URL(response.url()).pathname === '/mobile/api/sessions'
+            && (await response.json().catch(() => null))?.sessions?.some(pane => pane.id === beta.id && pane.finished === value), { timeout: 12000 })
+        }
+      }
+      // seen stores the time (in seconds) a chat showed. The turn finishes after every earlier stamp.
+      const finishWhileHeld = async (label, show) => {
+        const value = Math.ceil(Date.now() / 1000) + 1
+        beta.finished = value
+        await twoPolls(value)
+        assert.ok(await seenBeta() < value, `${label}: a turn that finished in the held slot is not seen yet`)
+        await show()
+        await page.waitForFunction(({ id, value }) => (JSON.parse(localStorage.getItem('tmux-chat.prefs.v1')).seen?.[id] ?? 0) >= value, { id: beta.id, value })
+      }
+      await cross(page, 800)
+      await assertSlotHidden(page.locator(betaChat))
+      await finishWhileHeld('At 800px', () => cross(page, 1280))
+      await page.keyboard.press('Alt+z')
+      await page.locator('.workspace .slots.single').waitFor()
+      await assertSlotHidden(page.locator(betaChat))
+      await finishWhileHeld('Zoomed', async () => {
+        await page.keyboard.press('Alt+z')
+        await page.locator('.workspace .slots.multi').waitFor()
+      })
+      console.log('  A turn that finished in the held slot stayed unseen until 800 → 1280 and until unzoom showed it.')
+    }, { deskPanes: [beta, alpha] })
+  } finally {
+    beta.finished = finished
+  }
+}
+
+async function heldSlotNotWatched(browser) {
+  await fixture(browser, async ({ page }) => {
+    const betaRequests = []
+    page.on('request', request => {
+      const url = new URL(request.url())
+      if (url.searchParams.get('session') !== beta.id) return
+      if (url.pathname === '/mobile/api/chat') betaRequests.push(url.searchParams.get('watch') === '1' ? 'watch' : 'poll')
+      if (url.pathname === '/mobile/api/stream') betaRequests.push('stream')
+    })
+    const alphaPoll = () => page.waitForRequest(request => {
+      const url = new URL(request.url())
+      return url.pathname === '/mobile/api/chat' && url.searchParams.get('session') === alpha.id
+    })
+    const betaRequest = kind => page.waitForRequest(request => {
+      const url = new URL(request.url())
+      return url.pathname === '/mobile/api/chat' && url.searchParams.get('session') === beta.id
+        && (url.searchParams.get('watch') === '1') === (kind === 'watch')
+    })
+    // The server counts watch=1 and an open stream as watching; push.py then sends no notification for that chat.
+    const unwatched = betaRequest('poll')
+    await cross(page, 800)
+    await assertSlotHidden(page.locator(betaChat))
+    await unwatched
+    const from = betaRequests.length
+    // Alpha polls every 1.5 s: three of its polls without a Beta watch or stream.
+    for (let poll = 0; poll < 3; poll++) await alphaPoll()
+    assert.deepEqual(betaRequests.slice(from).filter(kind => kind !== 'poll'), [], 'The held chat neither watches nor streams')
+    const watched = betaRequest('watch')
+    await cross(page, 1280)
+    await watched
+    console.log('  At 800px the held chat polled without watch=1 or a stream; at 1280px it watched again.')
+  }, { deskPanes: [beta, alpha] })
+}
+
 async function windowControls(browser) {
   await fixture(browser, async ({ page }) => {
     const assertNarrowOverlay = async () => {
@@ -736,7 +932,15 @@ async function windowControls(browser) {
     await page.locator('.app-shell[data-surface="glass"]').waitFor()
     await assertNarrowOverlay()
     await cross(page, 1280)
-    await page.locator('.workspace[data-wco*="r"]').waitFor()
+    const top = page.locator('.desktop-top-tabs[data-wco*="r"]')
+    await top.waitFor()
+    assert.equal(await top.evaluate(el => getComputedStyle(el).getPropertyValue('--wco-r')), '138px')
+    const shellGeometry = await page.locator('.workspace').evaluate(el => ({
+      chatTop: el.getBoundingClientRect().top,
+      controlsBottom: navigator.windowControlsOverlay.getTitlebarAreaRect().bottom,
+    }))
+    assert.ok(shellGeometry.chatTop >= shellGeometry.controlsBottom, JSON.stringify(shellGeometry))
+    assert.equal(await page.locator('.workspace[data-wco]').count(), 0, 'The desktop workspace starts below the controls')
     assert.equal(await page.locator(`${selectedChat}[data-wco]`).count(), 0, 'The chat loses its narrow overlay insets')
     assert.equal(await page.locator(':is(.pane-host, .pane-host-body, .pane-host-slots, .pane-host-slot)[data-wco]').count(), 0)
     await cross(page, 800)
@@ -753,12 +957,13 @@ async function windowControls(browser) {
 }
 
 async function compactCrossing(browser, { recentStrip, touch = false }) {
-  const [startWidth, narrow] = touch ? [1180, 1000] : [1366, 800]
+  // TABLET_NARROW stays in the tablet shell down to 744 px on coarse pointers, so touch crosses below 744 px.
+  const [startWidth, narrow] = touch ? [1180, 700] : [1366, 800]
   await fixture(browser, async controls => {
     const { page, chat, frameLoads } = controls
     const input = chat.locator('.composer textarea')
     const row = page.locator('.recent-tabs-row')
-    const showsStrip = recentStrip && !touch
+    const showsStrip = recentStrip
     assert.equal(await row.count(), Number(showsStrip), `Unexpected strip count at ${startWidth}px (${touch ? 'touch' : 'mouse'})`)
     const draft = 'Keep this compact-shell draft.'
     await input.fill(draft)
@@ -786,6 +991,13 @@ async function main() {
     ['Single pane terminal', singlePane],
     ['Chat draft, focus, caret and scroll', chatState],
     ['Selected terminal in slot index 1 of a split desk', splitDesk],
+    ['Held slot terminal, composer and scroll', heldSlot],
+    ['Typing with a held composer first in the DOM', heldSlotTyping],
+    ['Held side chat panel', heldPanelColumn],
+    ['Narrow start mounts no held slots or panel column', neverWide],
+    ['Zoom holds the other slot', zoomedSlot],
+    ['A held slot marks no turn seen until it shows', heldSlotSeen],
+    ['A held chat does not count as watched', heldSlotNotWatched],
     ['Reading position in two long replies', longReply],
     ['Reading position in a tall image', tallImage],
     ['Window Controls Overlay through the bare wrappers', windowControls],

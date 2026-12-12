@@ -9,12 +9,33 @@ def notice(identifier, time, text):
     return {'id': str(identifier), 'role': 'assistant', 'kind': 'notice', 'text': text, 'time': time}
 
 
+def mark_worked(messages, duration, turn_start, *, turn_error=False):
+    """Mark the reply that ends this turn, using the same row rules as Chat.tsx."""
+    if type(duration) is not int or duration < 0:
+        return
+    for at in range(len(messages) - 1, -1, -1):
+        message = messages[at]
+        # The chat ID starts with the transcript record index, even after history trims.
+        head = str(message.get('id', '')).split('.', 1)[0]
+        if not head.isdigit() or int(head) < turn_start or 'worked_ms' in message:
+            break
+        kind = message.get('kind')
+        if kind in ('notice', 'terminal', 'advisor'):
+            continue
+        if message['role'] == 'assistant' and not kind:
+            messages[at] = dict(message, worked_ms=duration)
+            if turn_error:
+                messages[at]['turn_error'] = True
+        break
+
+
 def merge(messages):
     """Drop a notice that repeats the one right before it."""
     merged = []
     for message in messages:
         previous = merged[-1] if merged else None
-        if message.get('kind') == 'notice' and previous and previous.get('kind') == 'notice' and previous['text'] == message['text']:
+        if (message.get('kind') == 'notice' and previous and previous.get('kind') == 'notice'
+                and previous.get('title') == message.get('title') and previous['text'] == message['text']):
             continue
         merged.append(message)
     return merged

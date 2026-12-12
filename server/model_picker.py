@@ -5,10 +5,16 @@ Codex a numbered model list followed by a numbered reasoning-level list; Antigra
 slider. This module opens the picker, reads it, moves the selection with arrow keys (checking the screen after every key),
 and always closes it again. Nothing is chosen unless apply() is asked to confirm.
 """
+import json
+import os
 import re
 import subprocess
 import time
 from collections import Counter
+from datetime import datetime
+
+import choice_state
+import codex_efforts
 import detection_rules
 import paths
 
@@ -24,6 +30,10 @@ class PickerError(RuntimeError):
     """The picker could not be read or driven; the message is safe to show the user."""
 
 
+class ModelSetUnsettled(PickerError):
+    """Claude confirmed the model change, but the pane still shows its picker or dialog. No key may follow (B919)."""
+
+
 NARROW_MODELS = 'The pane is too narrow to read the model names. Widen it, then try again.'
 
 
@@ -34,8 +44,12 @@ def capture(entry, run=subprocess.run, history=80):
     return result.stdout
 
 
-def visible(entry, run=subprocess.run):
-    return run([TMUX, 'capture-pane', '-p', '-t', entry['id']], capture_output=True, text=True, timeout=5).stdout
+def visible(entry, run=subprocess.run, *, strict=False):
+    """The pane text. strict: a failed capture raises, so an empty read never counts as a closed picker (B919)."""
+    result = run([TMUX, 'capture-pane', '-p', '-t', entry['id']], capture_output=True, text=True, timeout=5)
+    if strict and getattr(result, 'returncode', 0) != 0:
+        raise PickerError('Could not read the terminal. Check the terminal view.')
+    return result.stdout
 
 
 def press(entry, *keys, run=subprocess.run):
@@ -45,6 +59,7 @@ def press(entry, *keys, run=subprocess.run):
 LEVEL_IN_NAME = detection_rules.pattern('common', 'MODEL_LEVEL_IN_NAME')
 CLAUDE_HINT = 'enter to set as default · s to use this session only · '
 CLAUDE_SAVE_HINT = 's to use this session only · enter to save · '
+CLAUDE_NAVIGATE_HINT = '↑/↓ to navigate · '
 CLAUDE_EXPAND_HINT = 'enter to expand · '
 RULE_LINE = detection_rules.pattern('common', 'RULE_LINE')
 CLAUDE_DIALOG_RULE = detection_rules.pattern('claude', 'DIALOG_RULE')
@@ -57,13 +72,24 @@ CODEX_EFFORT_HEADER = 'Select Reasoning Level for '
 CODEX_ADVANCED_HEADER = 'Advanced Reasoning'
 CODEX_ADVANCED_WARNING = '⚠ Consumes usage limits faster'
 CODEX_MORE = 'More reasoning…'
-CODEX_BASIC_EFFORTS = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh')
-CODEX_ADVANCED_EFFORTS = ('max', 'ultra')
 
 
-def picker_tail(text):
-    tail = [line for line in text.splitlines() if line.strip()][-14:]
-    return ' '.join(' '.join(tail).lower().split())
+CLAUDE_FOOTERS = tuple(prefix + hint + 'esc to cancel' for prefix in ('', CLAUDE_NAVIGATE_HINT)
+                       for hint in (CLAUDE_HINT, CLAUDE_SAVE_HINT, CLAUDE_EXPAND_HINT))
+
+
+def claude_footer(lines):
+    """Claude's picker footer: the last block of lines, after a blank line, that is exactly one known key hint (a narrow
+    pane wraps it). 2.1.337 adds "↑/↓ to navigate · " in front at 80 columns and more. None for anything else: text
+    after the footer, an unknown hint, or a cut one. Each key the picker sends depends on this check (B919)."""
+    end = len(lines)
+    while end and not lines[end - 1].strip():
+        end -= 1
+    start = end
+    while start and lines[start - 1].strip():
+        start -= 1
+    footer = ' '.join(' '.join(lines[start:end]).lower().split())
+    return (start, footer) if start and footer in CLAUDE_FOOTERS else None
 
 
 def picker_open(agent, text):
@@ -73,16 +99,16 @@ def picker_open(agent, text):
     if agent == 'antigravity':
         return antigravity_open(text)
     if agent == 'claude':
-        before, _, after = picker_tail(text).rpartition('esc to cancel')
-        if any(mark in after for mark in ('❯', '⎿', '●')):
+        found = claude_footer(text.splitlines())
+        if found is None:
             return False
-        if before.endswith(CLAUDE_HINT):
-            return True
-        if before.endswith((CLAUDE_SAVE_HINT, CLAUDE_EXPAND_HINT)):
+        if found[1].endswith(CLAUDE_HINT + 'esc to cancel'):
+            return claude_window_valid(text)
+        if found[1].endswith((CLAUDE_SAVE_HINT + 'esc to cancel', CLAUDE_EXPAND_HINT + 'esc to cancel')):
             # These hints need the model heading in the same panel.
             for line in reversed(text.splitlines()):
                 if line.strip() == 'Select model':
-                    return True
+                    return claude_window_valid(text)
                 if line.strip() and (RULE_LINE.match(line) or CLAUDE_DIALOG_RULE.match(line)):
                     break
                 if line.lstrip().startswith('❯') and not (NUMBERED.match(line) or more_row(line)):
@@ -115,7 +141,8 @@ def more_row(line):
 CLAUDE_MORE_ID = 'more-models'
 
 
-def numbered_rows(lines):
+def ordered_rows(lines):
+    """The numbered rows in screen order, each as drawn: no merge, no sort."""
     rows = []
     for line in lines:
         match = NUMBERED.match(line)
@@ -126,6 +153,11 @@ def numbered_rows(lines):
         current = '✔' in label or '(current)' in label
         label = re.sub(r'\s*(✔|\(current\))', '', label).strip()
         rows.append({'id': match['number'], 'label': label, 'current': current, 'selected': match['mark'] in ('❯', '›', '>')})
+    return rows
+
+
+def numbered_rows(lines):
+    rows = ordered_rows(lines)
     # A picker taller than the pane leaves older frames in the scrollback: the newest sighting of each row is the truth.
     latest = {}
     for row in rows:
@@ -160,7 +192,7 @@ def parse_claude(text, on_screen=None):
 
 
 def codex_effort_rows(lines):
-    rows = numbered_rows(lines)
+    rows = ordered_rows(lines)
     for row in rows:
         row['label'] = re.sub(r'\s*\(default\)', '', row['label']).strip()
     return rows
@@ -199,12 +231,43 @@ AGY_PLAN_EXCLUSION = ' Not included with your current plan.'
 AGY_CURRENT_CONTEXT = re.compile(r'(?<= )\(current · [1-9][0-9]*(?:K(?P<end>\))?)?$')
 
 
+def _agy_screen_detail(entry):
+    if entry.get('agent') != 'antigravity':
+        return ''
+    from terminal_input import agy_screen_changed
+    return agy_screen_changed(entry)
+
+
+def _antigravity_picker_status_valid(status, rows):
+    from terminal_input import AGY_KNOWN_EFFORTS, AGY_KNOWN_MODES, AGY_TASKS_STATUS, _antigravity_known_status
+
+    if _antigravity_known_status(status):
+        return True
+    tasks = AGY_TASKS_STATUS.fullmatch(status)
+    base = tasks[1] if tasks else status
+    # Captured pickers can also show the picker's own "(current)" model (e.g. Gemini 4 Argon in agy_models.txt).
+    current_models = []
+    for line in rows:
+        if line.startswith('  Effort '):
+            break
+        body = line[2:].strip()
+        if current := MODEL_CURRENT.search(body):
+            label = body[:current.start()].rstrip()
+            if label and not re.search(r'\([^()]*$', label) and not label.endswith(('…', '...')):
+                current_models.append(label)
+    return any(base == f'{mode}{model} · {effort}'
+               for mode in AGY_KNOWN_MODES
+               for model in current_models
+               for effort in AGY_KNOWN_EFFORTS)
+
+
 def antigravity_picker_frame(text):
     """Identify the visible picker for Escape even when the cursor or rows cannot be read."""
     lines = [line.rstrip() for line in text.splitlines() if line.strip()]
     # The right-aligned mode/model status can follow the key hint.
+    status = None
     if lines and lines[-1].startswith('   ') and ' · ' in lines[-1]:
-        lines.pop()
+        status = lines.pop().strip()
     heading = next((index for index in reversed(range(len(lines))) if lines[index] == 'Switch Model'), None)
     if heading is None or heading + 1 == len(lines) or not lines[heading + 1].startswith('  Search:'):
         return None
@@ -224,7 +287,7 @@ def antigravity_picker_frame(text):
     # The unindented rule above the title spans the pane when the composer is visible.
     rule = lines[heading - 1] if heading else ''
     width = len(rule) if re.fullmatch(r'─{3,}', rule) else None
-    return rows, width, shown_keys
+    return rows, width, shown_keys, status
 
 
 def antigravity_panel(text):
@@ -232,7 +295,7 @@ def antigravity_panel(text):
     frame = antigravity_picker_frame(text)
     if frame is None:
         return None
-    rows, width, shown_keys = frame
+    rows, width, shown_keys, status = frame
     lock_note = None
     if rows and AGY_LOCK_NOTE.fullmatch(rows[-1]) and not AGY_CURRENT_CONTEXT.search(rows[-1]):
         if not AGY_LOCKED_HINT.startswith(shown_keys) or any(line.startswith('  Effort ') for line in rows[:-1]):
@@ -243,6 +306,8 @@ def antigravity_panel(text):
     if sum(line.startswith('> ') for line in rows) != 1 or any(
             RULE_LINE.match(line) or (' · ' in line and not (line.count(' · ') == 1 and AGY_CURRENT_CONTEXT.search(line)))
             for line in rows):
+        return None
+    if status is not None and not _antigravity_picker_status_valid(status, rows):
         return None
     return rows, width, lock_note
 
@@ -310,23 +375,19 @@ def header_position(text, header):
 
 def parse(entry, text, on_screen=None):
     if entry['agent'] == 'codex':
+        # Only the live frame counts: Codex draws its whole window there, and scrollback rows are older frames that
+        # can disagree with it (review r1 #1).
         panel = codex_panel(text if on_screen is None else on_screen)
-        if panel:
-            kind, rows, _ = panel
-        else:
-            # A visible slice of the model rows can omit the heading. Read it from the capture.
-            if on_screen is None or codex_kind(text) != 'models':
-                return None
-            kind, rows = 'models', numbered_rows(on_screen.splitlines())
-        if kind == 'models' and on_screen is not None:
-            history = numbered_rows(region(text, CODEX_MODEL_HEADER))
-            by_id = {row['id']: dict(row, selected=False) for row in history}
-            by_id.update((row['id'], row) for row in rows)
-            rows = sorted(by_id.values(), key=lambda row: int(row['id']))
+        if not panel:
+            return None
+        kind, rows, extra = panel
+        signature = codex_signature(panel)
         if kind == 'effort':
             # More reasoning holds the cursor but opens a menu instead of applying an effort.
-            return {'kind': kind, 'rows': [row for row in rows if row['label'] != CODEX_MORE], 'cursor_rows': rows}
-        return {'kind': kind, 'rows': rows, 'effort': None}
+            return {'kind': kind, 'rows': [row for row in rows if row['label'] != CODEX_MORE], 'cursor_rows': rows,
+                    'model': extra, 'signature': signature}
+        return {'kind': kind, 'rows': rows, 'effort': None, 'marks': extra if kind == 'models' else None,
+                'signature': signature}
     if entry['agent'] == 'claude':
         return parse_claude(text, on_screen)
     return PARSERS[entry['agent']](on_screen if on_screen is not None else text)
@@ -334,39 +395,47 @@ def parse(entry, text, on_screen=None):
 
 # ---- driving -----------------------------------------------------------------------------------------------------
 
-def screen_reads(entry, run, sleep, timeout):
+def screen_reads(entry, run, sleep, timeout, *, strict=False):
     """Read immediately, then poll within the time budget, even with a no-op sleep in tests."""
     deadline = time.monotonic() + timeout
     polls = round(timeout / POLL_INTERVAL)
     for index in range(polls + 1):
-        yield visible(entry, run)
+        yield picker_screen(entry, run, strict=strict)
         remaining = deadline - time.monotonic()
         if index == polls or remaining <= 0:
             return
         sleep(min(POLL_INTERVAL, remaining))
 
 
-def wait_screen(entry, matches, run, sleep, timeout, *, stable=False):
+def wait_screen(entry, matches, run, sleep, timeout, *, stable=False, strict=False):
     previous = None
-    for text in screen_reads(entry, run, sleep, timeout):
+    for text in screen_reads(entry, run, sleep, timeout, strict=strict):
         if (not stable or text == previous) and matches(text):
             return text
         previous = text
     return None
 
 
-def redraw(entry, key, run, sleep, read, expected, *, unchanged_ok=False):
-    """Verify the current value, then wait for two reads of a changed value."""
-    before = visible(entry, run)
+def redraw(entry, key, run, sleep, read, expected, *, unchanged_ok=False, signature=None, allowed=None):
+    """Verify the current value, then wait for two reads of a changed value.
+
+    Codex: signature is the whole panel the caller planned this key on, checked on the read just before the key.
+    allowed(panel) names the panels this key may lead to; any other verified panel stops the wait (review r1 #3)."""
+    before = picker_screen(entry, run)
     agent = entry['agent']
     if not picker_open(agent, before):
-        raise PickerError('The model picker disappeared. Check the terminal view.')
-    if read(before) != expected:
+        note = codex_version_note(entry) if agent == 'codex' else _agy_screen_detail(entry)
+        raise PickerError('The model picker disappeared or could not be verified. Check the terminal view.' + note)
+    if read(before) != expected or signature is not None and codex_signature(codex_panel(before)) != signature:
         raise PickerError('The model picker selection changed or could not be read. Check the terminal view.')
     press(entry, key, run=run)
     previous, unchanged = None, True
     for text in screen_reads(entry, run, sleep, REDRAW_TIMEOUT):
-        value = read(text) if picker_open(agent, text) else None
+        is_open = picker_open(agent, text)
+        if allowed is not None and is_open and not allowed(codex_panel(text)):
+            raise PickerError('The model picker showed a different step than expected. Check the terminal view.'
+                              + codex_version_note(entry))
+        value = read(text) if is_open else None
         if value != expected:
             unchanged = False
             if value is not None and value == previous:
@@ -374,20 +443,19 @@ def redraw(entry, key, run, sleep, read, expected, *, unchanged_ok=False):
         previous = value
     if unchanged_ok and unchanged:
         return text
-    detail = ''
-    if agent == 'antigravity' and not antigravity_open(text):
-        from terminal_input import AGY_SCREEN_CHANGED
-        detail = AGY_SCREEN_CHANGED
+    detail = _agy_screen_detail(entry) if agent == 'antigravity' and not antigravity_open(text) else ''
     raise PickerError('The model picker did not finish redrawing. Check the terminal view.' + detail)
 
 
 def snapshot(entry, run, on_screen=None):
-    """Read the list from scrollback and the selected row from a live frame."""
+    """Read the list from scrollback and the selected row from a live frame. Codex: the live frame alone."""
     if on_screen is None:
-        on_screen = visible(entry, run)
-    if picker_open(entry['agent'], on_screen):
-        return parse(entry, capture(entry, run), on_screen)
-    return None
+        on_screen = picker_screen(entry, run)
+    if not picker_open(entry['agent'], on_screen):
+        return None
+    if entry['agent'] == 'codex':
+        return parse(entry, on_screen)
+    return parse(entry, capture(entry, run), on_screen)
 
 
 def selected_index(rows):
@@ -418,12 +486,20 @@ def codex_panel(text):
     else:
         return None
 
-    row_lines = []
+    row_lines, marks = [], set()
     while lines:
         line = lines[-1]
         if NUMBERED.match(line):
+            if '↑' in marks:  # Codex draws ↑ above the first row only.
+                return None
             row_lines.append(line)
-        elif line.strip() not in ('', '↑', '↓'):
+        elif line.strip() in ('↑', '↓'):
+            # Codex shows at most 8 rows. ↓ sits below the last row, ↑ above the first (picker_style.rs).
+            mark = line.strip()
+            if mark in marks or (mark == '↓') != (not row_lines):
+                return None
+            marks.add(mark)
+        elif line.strip():
             # Wrapped descriptions stay indented. A rule starts a different panel.
             if not line.startswith('     ') or RULE_LINE.match(line):
                 break
@@ -436,21 +512,75 @@ def codex_panel(text):
             break
         heading = ' '.join((line.strip() + ' ' + heading).split())
         if heading == CODEX_MODEL_HEADER:
-            return ('models', numbered_rows(reversed(row_lines)), None) if hint == CODEX_SELECT_HINT else None
+            rows = ordered_rows(reversed(row_lines))
+            if hint != CODEX_SELECT_HINT or not codex_window_valid('models', rows, marks):
+                return None
+            return 'models', rows, frozenset(marks)
         if heading in (CODEX_ADVANCED_HEADER, f'{CODEX_ADVANCED_HEADER} {CODEX_ADVANCED_WARNING}'):
+            # Rows are read by position, not by name: a level Codex adds later must not hide the panel (B1337).
             rows = codex_effort_rows(reversed(row_lines))
-            if hint in CODEX_ADVANCED_HINTS and all(codex_effort_id(row['label']) in CODEX_ADVANCED_EFFORTS for row in rows):
-                return 'advanced', rows, None
-            return None
+            ok = hint in CODEX_ADVANCED_HINTS and codex_window_valid('advanced', rows, marks)
+            return ('advanced', rows, None) if ok else None
         if heading.startswith(CODEX_EFFORT_HEADER):
             rows = codex_effort_rows(reversed(row_lines))
-            row = selected_row(rows)
-            if row is None or any(item['label'] != CODEX_MORE and codex_effort_id(item['label']) not in CODEX_BASIC_EFFORTS
-                                  for item in rows):
+            if not codex_window_valid('effort', rows, marks):
                 return None
-            expected_hint = CODEX_SELECT_HINT if row['label'] == CODEX_MORE else CODEX_EFFORT_HINT
+            expected_hint = CODEX_SELECT_HINT if selected_row(rows)['label'] == CODEX_MORE else CODEX_EFFORT_HINT
             return ('effort', rows, heading.removeprefix(CODEX_EFFORT_HEADER)) if hint == expected_hint else None
     return None
+
+
+CODEX_MAX_ROWS = choice_state.CODEX_MAX_ROWS
+
+
+def codex_window_valid(kind, rows, marks):
+    """The rows as Codex draws them, top to bottom (review r1 #1): numbers that count up by one with no gap or
+    repeat, exactly one cursor row, and scroll marks that fit the numbers. Codex shows at most 8 rows and draws ↑
+    exactly when rows are hidden above (selection_popup_common.rs); a pane too short for 8 rows shows fewer, with ↓.
+    Only the model list is long enough to scroll; the effort panels start at 1 and have no marks."""
+    if not rows or not all(row['id'].isdigit() for row in rows):
+        return False
+    return choice_state.codex_window_ok([int(row['id']) for row in rows], sum(row['selected'] for row in rows),
+                                        sum(bool(row['current']) for row in rows), marks, scrolls=kind == 'models')
+
+
+def codex_signature(panel):
+    """Everything a key on this panel depends on: the panel, the model it names, every row as drawn (number, label,
+    current, cursor) and the scroll marks. A key is sent only while the live panel still has this signature."""
+    if not panel:
+        return None
+    kind, rows, extra = panel
+    return (kind, extra, tuple((row['id'], row['label'], row['current'], row['selected']) for row in rows))
+
+
+def codex_version_note(entry):
+    version = entry.get('agent_version')
+    return f' Codex {version} may have changed the model picker.' if version else ' A newer Codex may have changed the model picker.'
+
+
+def codex_measured(lines, width):
+    """True when tmux measured the pane width in the same command as this capture and no line is wider."""
+    return width is not None and not any(choice_state.terminal_columns(line) > width for line in lines)
+
+
+def picker_screen(entry, run=subprocess.run, *, strict=False):
+    """The visible pane for a picker key. Codex: one plain capture with the pane width that tmux measured in the same
+    command (review r1 #2). A capture without that width, or with a line wider than it, reads as no picker, so no key
+    rests on it. Other agents: the plain capture, as before."""
+    if entry['agent'] != 'codex':
+        return visible(entry, run, strict=strict)
+    from terminal_input import capture, split_pane_width
+    try:
+        text, width = split_pane_width(capture(entry, run, draft_width=True))
+    except (subprocess.SubprocessError, OSError):
+        return ''
+    if not codex_measured(text.splitlines(), width):
+        return ''
+    panel = codex_panel(text)
+    if panel and panel[0] == 'models' and not choice_state.codex_window_complete(
+            [int(row['id']) for row in panel[1]], panel[2], entry.get('codex_model_total')):
+        return ''  # a list that hides models with no ↓, or shows more than Codex lists (review r2 #3)
+    return text
 
 
 def live_rows(agent, text, kind='models'):
@@ -474,7 +604,7 @@ def move_to(entry, target_id, run=subprocess.run, sleep=time.sleep, screen=None)
         screen = snapshot(entry, run)
     for _ in range(MAX_STEPS):
         if not screen:
-            raise PickerError('The picker disappeared. Try again.')
+            raise PickerError('The picker disappeared. Try again.' + _agy_screen_detail(entry))
         rows = screen.get('cursor_rows', screen['rows'])
         here = selected_index(rows)
         ids = [row['id'] for row in rows]
@@ -493,7 +623,14 @@ def move_to(entry, target_id, run=subprocess.run, sleep=time.sleep, screen=None)
         kind = screen['kind']
         def read(text):
             return live_row_id(entry['agent'], text, kind)
-        after = snapshot(entry, run, redraw(entry, direction, run, sleep, read, rows[here]['id']))
+        signature = screen.get('signature')
+        allowed = None
+        if signature is not None:
+            def allowed(panel, kind=kind, extra=signature[1] if kind == 'effort' else None):
+                # Up and Down stay on this panel; on an effort panel, also on this model's.
+                return panel[0] == kind and (kind != 'effort' or panel[2] == extra)
+        frame = redraw(entry, direction, run, sleep, read, rows[here]['id'], signature=signature, allowed=allowed)
+        after = snapshot(entry, run, frame)
         if not after or after['kind'] != screen['kind']:
             raise PickerError('The model picker changed while moving the selection.')
         screen = after
@@ -589,8 +726,10 @@ def close(entry, run=subprocess.run, sleep=time.sleep):
             return antigravity_picker_frame(text) is not None
         return picker_open(agent, text)
 
-    screen = visible(entry, run)
+    screen = picker_screen(entry, run)
     if agent == 'codex':
+        # Each Escape rests on the measured read just before it. A panel that does not verify gets no key, and the
+        # error that stopped the caller stays the one the user sees.
         parents = {'advanced': 'effort', 'effort': 'models'}
         kind = codex_kind(screen)
         while kind in parents:
@@ -610,8 +749,9 @@ def close(entry, run=subprocess.run, sleep=time.sleep):
 
 
 def open_picker(entry, run=subprocess.run, sleep=time.sleep):
-    from terminal_input import (AGY_SCREEN_CHANGED, PROMPT_MARKERS, antigravity_input_box,
-                                codex_composer_ready, codex_input_box, empty_prompt, live_status, verify)
+    from terminal_input import (PROMPT_MARKERS, DraftError, _captured_draft, antigravity_command_screen_ready,
+                                codex_frame_state, codex_input_box, codex_verified_capture, draft_present, empty_prompt,
+                                live_status, verify)
     verify(entry, run)
     close(entry, run, sleep)  # a picker left open by an earlier attempt would look like an unsent draft
     state = live_status(entry, run)['state']
@@ -620,25 +760,39 @@ def open_picker(entry, run=subprocess.run, sleep=time.sleep):
     empty_prompt(entry, run)
     agent = entry['agent']
     markers = PROMPT_MARKERS[agent]
-    if agent == 'codex' and not codex_composer_ready(visible(entry, run)):
-        raise PickerError('Could not verify the Codex input box. Check the terminal view.')
+    if agent == 'codex':
+        # The capture that authorizes /model also decides that the composer is empty (B1323 review r3 #3).
+        # Each write rests on a capture with its measured pane width, framed or not (review r2 #5).
+        styled, lines, start, width = codex_verified_capture(entry, run)
+        if start is None or not codex_measured(lines, width):
+            raise PickerError('Could not verify the Codex input box. Check the terminal view.')
+        if draft_present(_captured_draft(entry, run, styled, read_only=False, verified_box=True, pane_width=width)):
+            raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
 
-    def command_ready(text):
+    def command_ready(text, width=None):
         lines = text.splitlines()
         if agent == 'antigravity':
-            box = antigravity_input_box(lines)
-            if box is None:
-                return False
-            start, end = box
-            return end == start + 1 and lines[start].rstrip() == '> /model' and not picker_open(agent, text)
+            return (not picker_open(agent, text)
+                    and antigravity_command_screen_ready(lines, '/model', allow_narrow_legend=True))
         start = next((index for index in range(len(lines) - 1, -1, -1) if lines[index].startswith(markers)), None)
         if start is None or lines[start][1:].strip() != '/model' or picker_open(agent, text):
             return False
-        return agent != 'codex' or codex_input_box(lines, start, start + 1, slash_menu=True)
+        if agent != 'codex':
+            return True
+        # In a frame, the closing rule must follow /model: any row between them is more draft (B1323 review r3 #3).
+        frame = codex_frame_state(lines, start, width)
+        return (frame is not None and (not frame or frame[1] == start + 1)
+                and codex_input_box(lines, start, start + 1, slash_menu=True, width=width))
+
+    def codex_command_measured():
+        # Enter rests on one fresh capture with its own measured pane width, framed or not (B1323, review r2 #5).
+        _, lines, _, width = codex_verified_capture(entry, run)
+        return codex_measured(lines, width) and command_ready('\n'.join(lines), width)
 
     press(entry, '-l', '/model', run=run)
-    detail = AGY_SCREEN_CHANGED if agent == 'antigravity' else ''
-    if wait_screen(entry, command_ready, run, sleep, REDRAW_TIMEOUT, stable=True) is None:
+    detail = _agy_screen_detail(entry)
+    if (wait_screen(entry, command_ready, run, sleep, REDRAW_TIMEOUT, stable=True) is None
+            or agent == 'codex' and not codex_command_measured()):
         raise PickerError('Could not verify /model in the input box. Check the terminal view.' + detail)
     press(entry, 'Enter', run=run)  # exactly one Enter: a second would choose an item
     if wait_screen(entry, lambda text: picker_open(agent, text), run, sleep, COMMAND_TIMEOUT, stable=True) is not None:
@@ -653,29 +807,53 @@ MORE = detection_rules.pattern('claude', 'MODEL_MORE', groups=1)
 MORE_ABOVE = detection_rules.pattern('claude', 'MODEL_MORE_ABOVE', groups=1)
 MORE_BELOW = detection_rules.pattern('claude', 'MODEL_MORE_BELOW', groups=1)
 CLAUDE_LIST_CHANGED = 'The Claude model list or selection changed unexpectedly. Check the terminal view.'
-CHECKED_CLAUDE_PICKER = '2.1.332'
+CHECKED_CLAUDE_PICKER = '2.1.337'
 
 
-def claude_picker_error(entry, message=CLAUDE_LIST_CHANGED):
+def claude_picker_error(entry, message=CLAUDE_LIST_CHANGED, *, checked=CHECKED_CLAUDE_PICKER):
     from terminal_input import _agent_version
 
     version = _agent_version(entry)
     if version:
         return PickerError(f'{message} Claude Code {version} may have changed the model picker.')
     return PickerError(f'{message} A newer Claude Code version may have changed the model picker. '
-                       f'Tether checked version {CHECKED_CLAUDE_PICKER}.')
+                       f'Tether checked version {checked}.')
+
+
+class WindowChanged(ValueError):
+    """The visible window of the Claude model list does not match the known layout."""
+
+
+def claude_window_valid(text):
+    """Every key the picker sends needs a window that claude_view() can read: a clipped scroll hint, a gap or a
+    misplaced row means no open picker. Other claude_view() refusals, such as cut model names, still let close()
+    cancel the picker (B919 review 2)."""
+    try:
+        claude_window_counts(region(text, 'Select model') or text.splitlines())
+    except WindowChanged:
+        return False
+    return True
 
 
 def claude_window(entry, lines):
+    try:
+        return claude_window_counts(lines)
+    except WindowChanged:
+        raise claude_picker_error(entry) from None
+
+
+def claude_window_counts(lines):
     """Read row counts from one window. The last row can be a model or More models."""
     layout = []
-    for line in lines:
+    for index, line in enumerate(lines):
         if match := MORE_ABOVE.fullmatch(line):
             layout.append(('above', int(match[1])))
         elif match := MORE_BELOW.fullmatch(line):
             layout.append(('below', int(match[1])))
         elif line.lstrip().startswith(('↑', '↓')):
-            raise claude_picker_error(entry)  # a clipped or unknown scroll hint must not fall back to the legacy reading
+            if (found := claude_footer(lines)) and found[0] == index and found[1].startswith(CLAUDE_NAVIGATE_HINT):
+                break  # the footer ends the list
+            raise WindowChanged  # a clipped or unknown scroll hint must not fall back to the legacy reading
         elif match := NUMBERED.match(line):
             layout.append(('row', int(match['number'])))
         elif more_row(line):
@@ -684,7 +862,7 @@ def claude_window(entry, lines):
         return None
 
     if any(kind in ('above', 'below') and count < 1 for kind, count in layout):
-        raise claude_picker_error(entry)
+        raise WindowChanged
     up = layout.pop(0)[1] if layout[0][0] == 'above' else 0
     down = layout.pop()[1] if layout and layout[-1][0] == 'below' else 0
     total = up + len(layout) + down
@@ -693,7 +871,7 @@ def claude_window(entry, lines):
     # Check the first position, then reject gaps, duplicate rows and misplaced hints.
     if (not layout or numbered != [('row', pos) for pos in range(up + 1, up + len(numbered) + 1)]
             or (more_shown and (down or total < 2))):
-        raise claude_picker_error(entry)
+        raise WindowChanged
     model_count = total - int(more_shown) if down == 0 else None
     return total, model_count
 
@@ -823,8 +1001,12 @@ def normalized_label(label):
 
 
 def codex_effort_id(label):
-    level = normalized_label(label)
-    return 'xhigh' if level == 'extra high' else level
+    return codex_efforts.wire(label)
+
+
+def known_efforts(rows):
+    """The levels Tether can set. A level that a newer Codex added is left out, never guessed (B1337)."""
+    return [codex_effort_id(row['label']) for row in rows if codex_efforts.known(row['label'])]
 
 
 def check_current_model(row, active):
@@ -856,30 +1038,69 @@ def claude_apply(entry, model, effort, run, sleep, *, label=None, active=False):
     return {'moved': True, 'id': row['id'], 'selected': row['label'], 'effort': level}
 
 
+def codex_model_list(entry, run, sleep, screen):
+    """Every model in the Codex list, and the screen after the walk (B1329).
+
+    Codex shows at most 8 rows (MAX_POPUP_ROWS) and marks hidden rows with ↑ and ↓. The cursor walks up past the first
+    row and down past the last until no mark is left; each press is checked by move_to. Rows from every window are
+    merged by number, and the list must be numbered 1 to N with at most one current model.
+    """
+    seen = {}
+
+    def look(screen):
+        if not screen or screen['kind'] != 'models' or screen.get('marks') is None:
+            raise PickerError('Could not read the model list. Use the terminal view.')
+        ids = [int(row['id']) for row in screen['rows'] if row['id'].isdigit()]
+        # ↑ shows exactly when rows are hidden above. Nothing on screen counts the rows hidden below.
+        if not ids or ids != list(range(ids[0], ids[0] + len(ids))) or ('↑' in screen['marks']) != (ids[0] > 1):
+            raise PickerError('The model list is not numbered in order. Use the terminal view.')
+        for row in screen['rows']:
+            if seen.setdefault(row['id'], row)['label'] != row['label']:
+                raise PickerError('The model list changed while Tether read it. Try again.')
+        return ids
+
+    ids = look(screen)
+    for mark, step in (('↑', -1), ('↓', 1)):
+        while mark in screen['marks']:
+            edge = min(ids) if step < 0 else max(ids)
+            screen = move_to(entry, str(edge + step), run, sleep, screen)
+            ids = look(screen)
+    numbers = sorted(int(key) for key in seen)
+    rows = [seen[str(number)] for number in numbers]
+    if numbers != list(range(1, len(numbers) + 1)) or sum(row['current'] for row in rows) > 1:
+        raise PickerError('Could not read the whole model list. Use the terminal view.')
+    return rows, screen
+
+
 def options(entry, run=subprocess.run, sleep=time.sleep):
     """Open the picker, read the models and effort levels, close it again without choosing anything."""
+    if entry['agent'] == 'codex':
+        entry = {**entry, 'codex_model_total': codex_model_total(entry)}
     open_picker(entry, run, sleep)
     try:
         if entry['agent'] == 'claude':
             return claude_options(entry, run, sleep)
         screen = snapshot(entry, run)
         if not screen or screen['kind'] != 'models' or not screen['rows']:
-            raise PickerError('Could not read the model list. Use the terminal view.')
-        models = [{'id': row['id'], 'label': row['label'], 'current': row['current']} for row in screen['rows']]
+            raise PickerError('Could not read the model list. Use the terminal view.' + _agy_screen_detail(entry))
+        rows = screen['rows']
+        if entry['agent'] == 'codex':
+            rows, screen = codex_model_list(entry, run, sleep, screen)
+        models = [{'id': row['id'], 'label': row['label'], 'current': row['current']} for row in rows]
         if entry['agent'] == 'antigravity':
             for model in models:
                 model['effort'] = not LEVEL_IN_NAME.search(model['label'])  # "GPT-OSS 120B (Medium)" has no effort slider
         efforts, current_effort = [], None
         if entry['agent'] == 'codex':
-            current = next((row for row in screen['rows'] if row['current']), None)
+            current = next((row for row in rows if row['current']), None)
             if current:
                 model_label, second = codex_effort_step(entry, current['id'], run, sleep, screen,
                                                        label=current['label'], active=True)
-                efforts = [codex_effort_id(row['label']) for row in second['rows']]
+                efforts = known_efforts(second['rows'])
                 current_effort = next((codex_effort_id(row['label']) for row in second['rows'] if row['current']), None)
                 if more := next((row for row in second['cursor_rows'] if row['label'] == CODEX_MORE), None):
                     advanced = codex_advanced_step(entry, second, more, model_label, run, sleep)
-                    efforts += [codex_effort_id(row['label']) for row in advanced['rows']]
+                    efforts += known_efforts(advanced['rows'])
                     if more['current']:
                         current_effort = next((codex_effort_id(row['label']) for row in advanced['rows'] if row['current']), None)
         else:
@@ -911,34 +1132,83 @@ def codex_effort_step(entry, model, run, sleep, screen, *, label=None, active=Fa
             check_model(row, label, active)
         return kind, row['id'], row['label']
 
-    frame = redraw(entry, 'Enter', run, sleep, read, ('models', model, model_label))
+    def allowed(panel):
+        # Enter on a model row leads only to the reasoning levels of that model.
+        return panel[0] == 'models' or panel[0] == 'effort' and panel[2] == model_label
+
+    frame = redraw(entry, 'Enter', run, sleep, read, ('models', model, model_label), signature=landed['signature'],
+                   allowed=allowed)
     second = snapshot(entry, run, frame)
     if not second or second['kind'] != 'effort':
         raise PickerError('The reasoning-level step did not appear.')
-    if codex_effort_model(frame) != model_label:
+    if second['model'] != model_label:
         raise PickerError('The selected model changed before the reasoning-level step. Choose again.')
     return model_label, second
 
 
 def codex_advanced_step(entry, screen, more, model_label, run, sleep):
-    move_to(entry, more['id'], run, sleep, screen)
+    """Advanced Reasoning names no model. It is bound to model_label by the path to it: the effort panel of that model,
+    checked whole before Enter, then only that panel or Advanced Reasoning after it (review r1 #3). The receipt
+    names the model again after s."""
+    landed = move_to(entry, more['id'], run, sleep, screen)
 
     def read(text):
         panel = codex_panel(text)
         if not panel:
             return None
-        kind, rows, model = panel
+        kind, rows, _ = panel
         row = selected_row(rows)
-        if row is None or (kind == 'effort' and model != model_label):
-            return None
         return kind, row['id'], row['label']
 
+    def allowed(panel):
+        return panel[0] == 'advanced' or panel[0] == 'effort' and panel[2] == model_label
+
     # Only More reasoning has the select hint on the effort screen.
-    frame = redraw(entry, 'Enter', run, sleep, read, ('effort', more['id'], CODEX_MORE))
+    frame = redraw(entry, 'Enter', run, sleep, read, ('effort', more['id'], CODEX_MORE),
+                   signature=landed['signature'], allowed=allowed)
     advanced = snapshot(entry, run, frame)
     if not advanced or advanced['kind'] != 'advanced':
         raise PickerError('The Advanced Reasoning step did not appear.')
     return advanced
+
+
+def codex_advanced_refusal(entry, effort=None, label=None, *, keep=False):
+    """Max and Ultra sit on the Advanced Reasoning step, which names no model, so Tether cannot check which model
+    gets them (review r2 #1). The refusal names the typed command that Codex 0.177.3 accepts
+    (/model <slug> --reasoning=<level>, tui/src/chatwidget/model_command.rs) until B1345 makes Tether use it. The slug
+    comes from the installed Codex's catalog by the model's exact name; with no match the command keeps a placeholder."""
+    import codex_level
+    level = codex_effort_id(effort) if effort else None
+    slug = next((model['slug'] for model in codex_level.models() if label and model['name'] == label), None)
+    command = f'/model {slug or "<model>"} --reasoning={level or "<max or ultra>"}'
+    what = codex_efforts.LABELS[level] if level else 'Max or Ultra'
+    version = entry.get('agent_version')
+    known = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)', version or '')
+    # Codex before 0.177.3 may not take the typed form: there the user picks the level in /model.
+    typed = known and tuple(map(int, known.groups())) >= (0, 177, 3)
+    start = (f'This change keeps {what} reasoning, and Tether cannot set it yet' if keep
+             else f'Tether cannot set {what} reasoning yet')
+    where = f'in Codex {version}' if version else 'in this Codex version'
+    how = (f'in the terminal view, type {command}, or run /model and choose it there' if typed
+           else 'in the terminal view, run /model and choose it there')
+    choose = 'Choose a level up to Extra high, or set it yourself' if keep else 'To set it yourself'
+    return PickerError(f'{start}: {where}, the Advanced Reasoning step does not name the model, so Tether cannot '
+                       f'check which model gets it (B1345). {choose}: {how}.')
+
+
+def codex_model_total(entry):
+    """How many models /model lists, from the installed Codex's own catalog, not from the screen (review r2 #3).
+    None when the catalog may not be the tab's: a profile tab reads another CODEX_HOME, and a tab of another Codex
+    version may list other models (B1350)."""
+    import codex_level
+    import codex_models
+    version = entry.get('agent_version')
+    if entry.get('codex_profile') or not version or version != codex_models.installed_version():
+        return None
+    models = codex_level.models()
+    if not models:
+        raise PickerError('Tether could not read the Codex model list. Try again.')
+    return len(models)
 
 
 def codex_apply(entry, model, effort, run, sleep, *, label=None, active=False):
@@ -949,8 +1219,10 @@ def codex_apply(entry, model, effort, run, sleep, *, label=None, active=False):
     level = codex_effort_id(effort) if effort else None
     landed = second
     more = next((row for row in second['cursor_rows'] if row['label'] == CODEX_MORE), None)
-    if more and (level in CODEX_ADVANCED_EFFORTS or (not effort and more['selected'])):
-        landed = codex_advanced_step(entry, second, more, model_label, run, sleep)
+    if not effort and more and more['selected']:
+        # Codex opens the panel on the current level. On More reasoning, that level is Max or Ultra, which only the
+        # Advanced Reasoning step can confirm (review r2 #1).
+        raise codex_advanced_refusal(entry, label=model_label, keep=True)
     if effort:
         wanted = next((row for row in landed['rows'] if codex_effort_id(row['label']) == level), None)
         if not wanted:
@@ -961,7 +1233,8 @@ def codex_apply(entry, model, effort, run, sleep, *, label=None, active=False):
         raise PickerError('Could not see which effort is selected.')
     if effort and codex_effort_id(row['label']) != level:
         raise PickerError('The effort changed before confirmation. Choose again.')
-    return {'moved': True, 'id': row['id'], 'selected': row['label'], 'model_label': model_label, 'kind': landed['kind']}
+    return {'moved': True, 'id': row['id'], 'selected': row['label'], 'model_label': model_label, 'kind': landed['kind'],
+            'signature': landed['signature']}
 
 
 def check_antigravity_plan(screen, row):
@@ -996,11 +1269,16 @@ CONFIRMATION = detection_rules.pattern('common', 'MODEL_CONFIRMATION')
 CONFIRMED_MODEL = re.compile(r'(?:set model to|model (?:set|changed) to|changed model to|kept model as)\s+(\S.*)', re.I)
 FAILED_CONFIRMATION = re.compile(r'^(?:could not|failed|error)\b', re.I)
 CLAUDE_RECEIPT_SCOPE = re.compile(r' (?:for this session only|and saved as your default(?: for new sessions)?)$')
+CLAUDE_SWITCH_BODY = re.compile(
+    r'Your next response will be slower and use more tokens '
+    r'This conversation is cached for the current model\. Switching to (\S.*?) means the full history gets re-read\.'
+)
+CLAUDE_SWITCH_NOTE = 'Claude re-reads the whole conversation on the next reply.'
 CODEX_RECEIPT_SCOPE = re.compile(r' (?:for this session only|and saved as your default)$')
 RECEIPT_LEVELS = '|'.join(ORDER)
 RECEIPT_EFFORT = {
     'claude': re.compile(r' with (extra high|[a-z]+) effort$'),
-    'codex': re.compile(r' (' + RECEIPT_LEVELS + r'|ultra)$'),
+    'codex': re.compile(r' (' + codex_efforts.PATTERN + r')$'),
     'antigravity': re.compile(r' \((' + RECEIPT_LEVELS + r')\)$'),
 }
 
@@ -1044,7 +1322,7 @@ def confirmation_matches(agent, message, expected, *, effort=None):
         label = CODEX_RECEIPT_SCOPE.sub('', label)
     if label == expected:
         # A Codex Advanced Reasoning choice needs an effort in the receipt.
-        return agent != 'codex' or wanted not in CODEX_ADVANCED_EFFORTS
+        return agent != 'codex' or wanted not in codex_efforts.ADVANCED
     suffix = RECEIPT_EFFORT[agent].search(label)
     if suffix:
         label = label[:suffix.start()]
@@ -1075,12 +1353,88 @@ def recent(text, count=16):
     return text
 
 
+def claude_switch_model(screen):
+    menu = choice_state.claude_confirm_menu(screen)
+    if not menu or menu['title'] != 'Switch model?' or not (body := CLAUDE_SWITCH_BODY.fullmatch(menu['body'])):
+        return None
+    model = body[1]
+    if [(row['text'], row['selected']) for row in menu['options']] == [(f'Yes, switch to {model}', True),
+                                                                       ('No, go back', False)]:
+        return model
+    return None
+
+
+def switch_matches(switch_model, model_label):
+    """Whether Claude's "Switch model?" dialog names the row Mak picked. Claude names the Default row's model with
+    "(default)" ("Switch to Opus 5.5 (default)", 2.1.336), as its receipt does (see confirmation_matches)."""
+    named, picked = normalized_label(switch_model), normalized_label(model_label)
+    return named == picked or (picked == 'default (recommended)' and named.endswith(' (default)'))
+
+
+CLAUDE_COMMAND_OUTPUT = re.compile(r'<local-command-stdout>((?:(?!</?local-command-stdout>).)*)</local-command-stdout>', re.S)
+
+
+def claude_transcript_mark(entry):
+    """Where the Claude transcript ends now, and when. Take it just before the key that confirms the switch. Claude
+    appends each /model result there as a record of its own (checked on 2.1.336), so a new record is the receipt. The
+    screen cannot tell: when the picker closes, Claude redraws old receipts from under it before the new one (B891)."""
+    path = entry.get('transcript')
+    if not path:
+        return None
+    try:
+        # Claude stamps records in whole milliseconds, so round down: a record from after the key is never earlier.
+        return {'path': path, 'offset': os.path.getsize(path), 'at': int(time.time() * 1000) / 1000}
+    except OSError:
+        return None
+
+
+def claude_receipt_output(record):
+    """The /model output of a receipt record, in one of the two shapes Claude 2.1.336 writes, or None:
+    a user record whose content is exactly one command output ("Set model to ..."), or a system local_command record
+    of the model command ("Kept model as ...")."""
+    if record.get('type') == 'user' and 'subtype' not in record:
+        message = record.get('message')
+        content = message.get('content') if isinstance(message, dict) and message.get('role') == 'user' else None
+    elif record.get('type') == 'system' and record.get('subtype') == 'local_command':
+        command = record.get('commandRun')
+        content = record.get('content') if isinstance(command, dict) and command.get('command') == 'model' else None
+    else:
+        return None
+    match = CLAUDE_COMMAND_OUTPUT.fullmatch(content) if isinstance(content, str) else None
+    return ' '.join(match[1].replace('`', '').split()) if match else None
+
+
+def claude_transcript_receipt(mark):
+    """The first /model receipt that Claude wrote to the transcript after the mark, or None."""
+    try:
+        with open(mark['path'], 'rb') as stream:
+            stream.seek(mark['offset'])
+            data = stream.read()
+    except OSError:
+        return None
+    for raw in data.split(b'\n')[:-1]:  # the last piece is still being written
+        try:
+            record = json.loads(raw)
+            at = datetime.fromisoformat(record['timestamp'].replace('Z', '+00:00')).timestamp()
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue
+        if at < mark['at']:
+            continue  # written late, from before the key: such as the "Kept model" of the last picker close
+        line = claude_receipt_output(record)
+        if line and CONFIRMED_MODEL.fullmatch(line):
+            return line
+    return None
+
+
 def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
     agent = entry['agent']
-    before = visible(entry, run)
+    before = picker_screen(entry, run)
     if not picker_open(agent, before):
-        raise PickerError('The model picker disappeared. Check the terminal view.')
+        note = codex_version_note(entry) if agent == 'codex' else _agy_screen_detail(entry)
+        raise PickerError('The model picker disappeared or could not be verified. Check the terminal view.' + note)
     kind = expected.get('kind', 'effort') if agent == 'codex' else 'models'
+    if agent == 'codex' and (kind == 'advanced' or codex_kind(before) == 'advanced'):
+        raise codex_advanced_refusal(entry, label=expected.get('model_label'))
     antigravity = parse_antigravity(before) if agent == 'antigravity' else None
     row = selected_row(antigravity['rows'] if antigravity else live_rows(agent, before, kind))
     if not row or (row['id'], row['label']) != (expected['id'], expected['selected']):
@@ -1090,7 +1444,14 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
     model_label = expected.get('model_label', expected['selected'])
     if kind == 'effort' and (row['label'] == CODEX_MORE or codex_effort_model(before) != model_label):
         raise PickerError('The selected model changed before confirmation. Choose again.')
-    if kind == 'advanced' and not effort:
+    # The whole visible panel (rows, numbers, labels, marks, cursor) must be the one the last key landed on.
+    if agent == 'codex' and codex_signature(codex_panel(before)) != expected['signature']:
+        raise PickerError('The picker selection changed before confirmation. Choose again.')
+    if agent == 'codex':
+        # s sets the level under the cursor, so that level is the one to confirm, whatever was asked (review r1 #4, #7).
+        if not codex_efforts.known(row['label']):
+            raise PickerError(f'Tether does not know the "{row["label"]}" effort. Choose it in the terminal view.'
+                              + codex_version_note(entry))
         effort = codex_effort_id(row['label'])
     if agent != 'codex':
         check_current_model(row, active)
@@ -1103,29 +1464,89 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
         counts = Counter(confirmation_lines(text))
         return next((line for line in reversed(lines) if counts[line] > previous[line]), None)
 
+    def settled(text):
+        menu = choice_state.claude_confirm_menu(text)
+        return not picker_open('claude', text) and (menu is None or menu['title'] != 'Switch model?')
+
+    mark = claude_transcript_mark(entry) if agent == 'claude' else None
     # Claude and Codex use s for this session only, like the page promises.
     press(entry, 'Enter' if agent == 'antigravity' else 's', run=run)
+    result = {'applied': True}
     for screen in screen_reads(entry, run, sleep, COMMAND_TIMEOUT):
-        if message := confirmation(screen):
+        if agent == 'claude' and 'note' not in result and (switch_model := claude_switch_model(screen)):
+            if not switch_matches(switch_model, model_label):
+                # Esc cancels the dialog and returns to the picker (checked live on 2.1.336). Wait for the picker, so
+                # apply()'s close() sees it and closes it; a lone Escape can take a moment to redraw.
+                press(entry, 'Escape', run=run)
+                back = wait_screen(entry, lambda text: picker_open(agent, text) and not claude_switch_model(text),
+                                   run, sleep, REDRAW_TIMEOUT)
+                if back is None:
+                    raise PickerError(f'Claude asked to switch to {switch_model}, not {model_label}. Tether cancelled '
+                                      'it, but the dialog may still be open. Check the terminal view.')
+                raise PickerError(f'Claude asked to switch to {switch_model}, not {model_label}. Nothing changed.')
+            # Receipts already visible in the dialog are history. Require a new receipt after Enter.
+            previous |= Counter(confirmation_lines(screen))
+            mark = claude_transcript_mark(entry) if mark else None  # Enter confirms the switch: the window starts here
+            press(entry, 'Enter', run=run)
+            result['note'] = CLAUDE_SWITCH_NOTE
+            continue
+        message = claude_transcript_receipt(mark) if mark else None
+        if message is None and (message := confirmation(screen)) and mark and CONFIRMED_MODEL.fullmatch(message):
+            message = None  # with a transcript, a receipt on the screen can be an old one that Claude redrew
+        if message:
             if not CONFIRMED_MODEL.fullmatch(message):
                 raise PickerError(f'The terminal said: {message}')
             if not confirmation_matches(agent, message, model_label, effort=effort):
                 if confirmation_matches(agent, message, model_label):
                     raise PickerError('The terminal confirmed a different effort. Check the terminal view.')
                 raise PickerError('The terminal confirmed a different model. Check the terminal view.')
-            return message
-    raise PickerError('Could not confirm the model change. Check the terminal view.')
+            # Claude can write the receipt before it clears the dialog or picker from the pane.
+            if agent == 'claude':
+                try:
+                    screen = wait_screen(entry, settled, run, sleep, COMMAND_TIMEOUT, stable=True, strict=True)
+                except PickerError:  # a failed capture shows nothing, so it never counts as a settled screen
+                    screen = None
+                if screen is None:
+                    raise ModelSetUnsettled(f'Claude confirmed: {message}. Its model dialog did not close. '
+                                            'Check the terminal view.')
+            if agent == 'codex':
+                result['confirmed_effort'] = effort
+            return {**result, 'message': message}
+    message = 'Could not confirm the model change. Check the terminal view.'
+    if agent == 'claude':
+        raise claude_picker_error(entry, message)
+    raise PickerError(message)
 
 
 def apply(entry, model, effort=None, confirm=True, run=subprocess.run, sleep=time.sleep, *, label=None, active=False):
     """Choose a model (and effort) in the picker. With confirm=False the selection is moved and read, then cancelled."""
     if (label is not None and not isinstance(label, str)) or not isinstance(active, bool):
         raise ValueError('Choose a model first.')
+    if entry['agent'] == 'codex' and effort and not codex_efforts.known(effort):
+        version = entry.get('agent_version') or 'this version'
+        raise PickerError(f'Tether does not know the "{effort}" effort. Codex {version} may have added it. '
+                          'Choose it in the terminal view.')
+    if entry['agent'] == 'codex' and effort and codex_effort_id(effort) in codex_efforts.ADVANCED:
+        raise codex_advanced_refusal(entry, effort, label)
+    if entry['agent'] == 'codex':
+        # The count of models comes from the installed Codex's own catalog, once, before the first key (review r2 #3).
+        entry = {**entry, 'codex_model_total': codex_model_total(entry)}
     open_picker(entry, run, sleep)
+    confirmed = False
     try:
         result = APPLY[entry['agent']](entry, model, effort, run, sleep, label=label, active=active)
         if not confirm:
-            return {key: value for key, value in result.items() if key not in ('id', 'model_label', 'kind')}
-        return {'applied': True, 'message': confirm_choice(entry, result, effort, run, sleep, active=active)}
+            return {key: value for key, value in result.items() if key not in ('id', 'model_label', 'kind', 'signature')}
+        result = confirm_choice(entry, result, effort, run, sleep, active=active)
+        confirmed = True
+    except ModelSetUnsettled:
+        confirmed = True
+        raise
     finally:
-        close(entry, run, sleep)
+        # After Claude confirms the change, an Escape read from a stale picker frame would land on the input box.
+        if not (confirmed and entry['agent'] == 'claude'):
+            close(entry, run, sleep)
+    result.pop('confirmed_effort', None)
+    return result
+
+

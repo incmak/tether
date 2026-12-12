@@ -8,21 +8,34 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
+import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 
 from activity import merge as merge_activity, notice as notice_item, action as activity_action, group_actions
+import antigravity_accounts
 from antigravity_catalog import object_value
-from antigravity_provider import BILLING, GEMINI_KEY
+import antigravity_provider
+from antigravity_provider import CREDENTIAL_BILLING, VERTEX
 import paths
+import plan_usage
 import procinfo
 
 ROOT = paths.ANTIGRAVITY
-CACHE = paths.CACHE / 'antigravity'
+_DEFAULT_CACHE = paths.CACHE / 'antigravity'
+CACHE = _DEFAULT_CACHE
 NOTICES_LOCK = threading.Lock()
 BUSY_STATES = ('thinking', 'working', 'tool_use', 'running')
+
+
+def _cache_dir():
+    return CACHE if CACHE != _DEFAULT_CACHE else paths.CACHE / 'antigravity'
 
 
 def current_report(entry, *, metrics=None):
@@ -39,6 +52,25 @@ def current_report(entry, *, metrics=None):
         return {}
 
 
+def _normalize_mode(value):
+    if not isinstance(value, str):
+        return None
+    mode = value.strip().lower().replace('_', '-')
+    if mode in ('', 'default'):
+        return 'default'
+    return mode if mode in ('auto', 'accept-edits', 'plan') else None
+
+
+def active_mode(entry, *, metrics=None):
+    """The live execution mode reported by Antigravity (cycle_mode), falling back to the explicit launch mode."""
+    report = current_report(entry, metrics=metrics)
+    if 'cycle_mode' in report:
+        reported = _normalize_mode(report.get('cycle_mode'))
+        if reported is not None:
+            return reported
+    return entry.get('agy_mode')
+
+
 def saved_notices(thread):
     try:
         return json.loads((CACHE / 'notices' / (thread + '.json')).read_text())
@@ -46,8 +78,7 @@ def saved_notices(thread):
         return []
 
 
-def capture_notices(entry, screen):
-    """Capture native quota warnings omitted from the exported transcript."""
+def _screen_notices(screen):
     found = []
     lines = screen.splitlines()
     for index, line in enumerate(lines):
@@ -62,11 +93,20 @@ def capture_notices(entry, screen):
         error = re.search(r'Error ID:\s*([\w-]+(?:\n[\da-fA-F-]+)*)', text)
         identity = error[1].replace('\n', '') if error else hashlib.sha256(re.sub(r'Resets.*', '', text, flags=re.S).encode()).hexdigest()
         step = re.search(r'-(\d+)$', identity) if error else None
-        found.append({'id': 'notice:' + identity, 'role': 'assistant', 'kind': 'notice',
-                      'text': text, 'time': datetime.now(timezone.utc).isoformat(),
-                      'step_index': int(step[1]) if step else None})
+        found.append(('notice:' + identity, text, int(step[1]) if step else None))
+    return found
+
+
+def capture_notices(entry, screen, *, parse_screen=None):
+    """Capture native quota warnings omitted from the exported transcript."""
+    if entry.get('agy_credential') == VERTEX:
+        return  # These warnings describe the consumer quota.
+    found = parse_screen(_screen_notices, screen) if parse_screen else _screen_notices(screen)
     if not found:
         return
+    found = [{'id': identifier, 'role': 'assistant', 'kind': 'notice',
+              'text': text, 'time': datetime.now(timezone.utc).isoformat(), 'step_index': step}
+             for identifier, text, step in found]
     with NOTICES_LOCK:
         notices = {notice['id']: notice for notice in saved_notices(entry['thread'])}
         changed = False
@@ -104,6 +144,14 @@ def owner_pid(pids):
     return pids[0]
 
 
+def _presence_root(path):
+    root = path.parent.parent
+    if (path.is_absolute() and path.suffix == '.lock' and path.parent.name == 'presence'
+            and root.name == 'antigravity-cli' and root.parent.name == '.gemini'):
+        return root
+    return None
+
+
 def locked_elsewhere(pids):
     """Conversations that another running agy already holds: a fresh agy in the same folder must not borrow them."""
     mine, held = {int(pid) for pid in pids}, set()
@@ -115,7 +163,7 @@ def locked_elsewhere(pids):
             if procinfo.comm(pid, proc) not in ('agy', 'exe'):
                 continue
             for target in procinfo.resolved_fds(pid, proc):
-                if target.parent == ROOT / 'presence' and target.suffix == '.lock':
+                if _presence_root(target) is not None:
                     held.add(target.stem)
         except OSError:
             continue
@@ -126,19 +174,21 @@ def pending_thread(pid, started):
     return f'pending-{pid}-{started}'
 
 
-def live_entry(pids, cwd=None):
+def live_entry(pids, cwd=None, root=None):
+    scoped = root is not None
+    root = Path(root) if root else ROOT
     for pid in pids:
         try:
-            paths = list(procinfo.resolved_fds(pid, Path(procinfo.ROOT)))
-            conversations = {path.stem for path in paths if path.parent == ROOT / 'presence' and path.suffix == '.lock'}
+            conversations = {(path.stem, found) for path in procinfo.resolved_fds(pid, Path(procinfo.ROOT))
+                             if (found := _presence_root(path)) is not None}
             if len(conversations) != 1:
                 continue
-            conversation = conversations.pop()
+            conversation, found = conversations.pop()
             if not re.fullmatch(r'[a-zA-Z0-9-]+', conversation):
                 continue
-            transcript = ROOT / 'brain' / conversation / '.system_generated/logs/transcript.jsonl'
+            transcript = found / 'brain' / conversation / '.system_generated/logs/transcript.jsonl'
             started = process_start(pid)
-            return {'thread': conversation, 'transcript': str(transcript), 'owner_pid': pid,
+            return {'thread': conversation, 'transcript': str(transcript), 'owner_pid': pid, 'agy_root': str(found),
                     'writable': True, 'process_start': started, 'pending_thread': pending_thread(pid, started)}
         except OSError:
             continue
@@ -158,23 +208,28 @@ def live_entry(pids, cwd=None):
                 if path.stat().st_mtime < began:  # a report is written right after its reported_at, so an older file cannot qualify
                     continue
                 data = json.loads(path.read_text())
-                if data.get('cwd') == cwd and data.get('conversation_id') and data.get('reported_at', 0) >= began:
-                    candidates.append(data)
-            except (OSError, ValueError):
+                conversation = data.get('conversation_id') if isinstance(data, dict) else None
+                if (isinstance(conversation, str) and re.fullmatch(r'[a-zA-Z0-9-]+', conversation)
+                        and data.get('cwd') == cwd and data.get('reported_at', 0) >= began):
+                    transcript = root / 'brain' / conversation / '.system_generated/logs/transcript.jsonl'
+                    reported = data.get('transcript_path') or ''
+                    if scoped and not Path(reported).is_relative_to(root.parent):
+                        reported = ''  # A global report cannot bind a pane in a different HOME.
+                        if not transcript.is_file():
+                            continue
+                    # agy can report a legacy path under .gemini/antigravity. Prefer the current native export.
+                    candidates.append((data.get('reported_at', 0), conversation,
+                                       str(transcript) if transcript.is_file() or not reported else reported))
+            except (OSError, TypeError, ValueError):
                 continue
         if candidates:  # the /proc walk is only worth doing when there is something to borrow
             taken = locked_elsewhere(pids)
-            candidates = [data for data in candidates if data['conversation_id'] not in taken]
+            candidates = [candidate for candidate in candidates if candidate[1] not in taken]
         if candidates:
-            latest = max(candidates, key=lambda c: c.get('reported_at', 0))
-            conversation = latest['conversation_id']
-            # agy has reported transcript paths under an older folder (~/.gemini/antigravity); use the one that exists
-            transcript = next((str(path) for path in (ROOT / 'brain' / conversation / '.system_generated/logs/transcript.jsonl',
-                                                      Path(latest.get('transcript_path') or '/nonexistent')) if path.is_file()),
-                              latest.get('transcript_path') or str(ROOT / 'brain' / conversation / '.system_generated/logs/transcript.jsonl'))
+            _, conversation, transcript = max(candidates, key=lambda candidate: candidate[0])
             try:
                 started = process_start(owner)
-                return {'thread': conversation, 'transcript': str(transcript), 'owner_pid': owner,
+                return {'thread': conversation, 'transcript': transcript, 'owner_pid': owner, 'agy_root': str(root),
                         'writable': True, 'process_start': started}
             except OSError:
                 pass
@@ -182,7 +237,8 @@ def live_entry(pids, cwd=None):
         try:
             started = process_start(owner)
             pending = pending_thread(owner, started)
-            return {'thread': pending, 'transcript': str(ROOT / 'brain' / pending / '.system_generated/logs/transcript.jsonl'),
+            return {'thread': pending, 'transcript': str(root / 'brain' / pending / '.system_generated/logs/transcript.jsonl'),
+                    'agy_root': str(root),
                     'owner_pid': owner, 'process_start': started, 'writable': True, 'pending_conversation': True}
         except OSError:
             pass
@@ -268,14 +324,264 @@ def account_quota():
             return path.stat().st_mtime
         except OSError:
             return 0
-    for path in sorted(CACHE.glob('*-*-*-*-*.json'), key=modified, reverse=True):  # newest report first: the first with a quota wins
+    for path in sorted(_cache_dir().glob('*-*-*-*-*.json'), key=modified, reverse=True):  # newest report first: the first with a quota wins
         try:
             data = json.loads(path.read_text())
         except (OSError, ValueError, RecursionError):
             continue
         if quota := object_value(object_value(data).get('quota')):
-            return {'quota': quota}
+            reported = finite_number(data.get('reported_at'))
+            if reported is None:
+                mtime = modified(path)
+                reported = mtime if mtime > 0 else None
+            return {'quota': quota, 'reported_at': reported}
     return {}
+
+
+_GEMINI_PERIODS = {
+    'weekly': ('7d', 'Weekly limit', 'weekly', 0),
+    'week': ('7d', 'Weekly limit', 'weekly', 0),
+    '7d': ('7d', 'Weekly limit', 'weekly', 0),
+    '5h': ('5h', '5h limit', 'five_hour', 1),
+    'five-hour': ('5h', '5h limit', 'five_hour', 1),
+    'five_hour': ('5h', '5h limit', 'five_hour', 1),
+}
+GEMINI_USAGE_TIMEOUT = 15  # seconds for `agy usage --json`
+_GEMINI_STRIP_ENV = ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GEMINI_BASE_URL',
+                     'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT')
+_gemini_usage_cache = {}  # {'at', 'report', 'error'}
+_gemini_usage_lock = threading.Lock()
+
+
+def _gemini_window(meta, fraction, reset_time):
+    if fraction is None or not (0 <= fraction <= 1):
+        return None
+    label, display, period, order = meta
+    return order, {
+        'label': label,
+        'name': display,
+        'percent': round((1 - fraction) * 100, 2),
+        'resets_at': plan_usage.epoch(reset_time),
+        'period': period,
+        'headline': False,
+        'severity': None,
+    }
+
+
+def _build_gemini_report(by_period, reported_at, source):
+    if not by_period:
+        return None
+    windows = [window for _, window in sorted(by_period.values(), key=lambda item: item[0])]
+    return {
+        'windows': plan_usage.headline(windows),
+        'reported_at': finite_number(reported_at),
+        'source': source,
+        'session_limit': any(window['period'] == 'five_hour' for window in windows),
+    }
+
+
+def _gemini_status_report():
+    """Consumer Google sign-in Gemini quota from cached statusLine reports, or None."""
+    report = account_quota()
+    quotas = object_value(report.get('quota'))
+    if not quotas:
+        return None
+    by_period = {}
+    for name, quota in quotas.items():
+        if not isinstance(name, str) or not isinstance(quota, dict):
+            continue
+        low = name.lower()
+        if not low.startswith('gemini-'):
+            continue
+        meta = _GEMINI_PERIODS.get(low[len('gemini-'):])
+        if meta is None or meta[2] in by_period:
+            continue
+        built = _gemini_window(meta, finite_number(quota.get('remaining_fraction')), quota.get('reset_time'))
+        if built is not None:
+            by_period[meta[2]] = built
+    return _build_gemini_report(by_period, report.get('reported_at'), 'saved')
+
+
+def _gemini_bucket_meta(bucket, group_name=''):
+    bucket_id = bucket.get('id')
+    if isinstance(bucket_id, str) and bucket_id.strip():
+        low = bucket_id.strip().lower()
+        return _GEMINI_PERIODS.get(low[len('gemini-'):]) if low.startswith('gemini-') else None
+    if 'gemini' not in (group_name or '').lower():
+        return None
+    window = bucket.get('window')
+    if isinstance(window, str):
+        meta = _GEMINI_PERIODS.get(window.strip().lower())
+        if meta is not None:
+            return meta
+    name = bucket.get('name')
+    if isinstance(name, str):
+        low = name.lower()
+        if 'week' in low:
+            return _GEMINI_PERIODS['weekly']
+        if any(token in low for token in ('5h', 'five hour', 'five-hour', 'five_hour')):
+            return _GEMINI_PERIODS['5h']
+    return None
+
+
+def gemini_cli_report(payload, reported_at):
+    """Parse `agy usage --json` into the same plan usage report shape as Claude/Codex."""
+    if not isinstance(payload, dict):
+        return None
+    command = payload.get('command')
+    data = command.get('data') if isinstance(command, dict) and isinstance(command.get('data'), dict) else payload
+    groups = data.get('groups') if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        return None
+    by_period = {}
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        group_name = group.get('name') if isinstance(group.get('name'), str) else ''
+        buckets = group.get('buckets')
+        if not isinstance(buckets, list):
+            continue
+        for bucket in buckets:
+            if not isinstance(bucket, dict):
+                continue
+            meta = _gemini_bucket_meta(bucket, group_name)
+            if meta is None or meta[2] in by_period:
+                continue
+            built = _gemini_window(meta, finite_number(bucket.get('remaining_fraction')), bucket.get('reset_time'))
+            if built is not None:
+                by_period[meta[2]] = built
+    return _build_gemini_report(by_period, reported_at, 'live')
+
+
+def gemini_usage_available():
+    """True when `agy` is installed and signed in with a Google consumer account."""
+    return bool(antigravity_provider.agy_binary() and antigravity_accounts.token_email())
+
+
+def ask_gemini_usage(timeout=GEMINI_USAGE_TIMEOUT):
+    """Run `agy usage --json` with Google sign-in only (no API key or Vertex env, never logging email)."""
+    binary = antigravity_provider.agy_binary()
+    if not binary:
+        raise FileNotFoundError('Antigravity is not installed on this computer.')
+    if not antigravity_accounts.token_email():
+        return None
+    env = {key: value for key, value in os.environ.items()
+           if key not in _GEMINI_STRIP_ENV and not key.startswith('AGY_')}
+    cwd = str(paths.HOME) if paths.HOME.is_dir() else None
+    result = subprocess.run(
+        [binary, 'usage', '--json'],
+        capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL, env=env, cwd=cwd,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f'Antigravity usage exited with status {result.returncode}.')
+    try:
+        parsed = json.loads(result.stdout)
+    except ValueError as exc:
+        raise ValueError('Antigravity returned invalid usage JSON.') from exc
+    if not isinstance(parsed, dict):
+        raise ValueError('Antigravity returned invalid usage JSON.')
+    return parsed
+
+
+def gemini_usage_report():
+    """Newest Google sign-in Gemini quota from status reports or `agy usage --json`, or None."""
+    status = _gemini_status_report()
+    live = plan_usage.latest('gemini')
+    candidates = [report for report in (status, live) if report is not None]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda report: report.get('reported_at') or 0)
+
+
+def check_gemini_usage(max_age, now=None, ask=ask_gemini_usage, available=None):
+    """Fallback live Gemini quota via `agy usage --json`, at most once per max_age seconds."""
+    with _gemini_usage_lock:
+        started_at = time.time() if now is None else now
+        checked_at = _gemini_usage_cache.get('at')
+        if checked_at is not None and started_at - checked_at < max_age:
+            return dict(_gemini_usage_cache)
+        report = gemini_usage_report()
+        if report is not None and report.get('reported_at') is not None and started_at - report['reported_at'] < max_age:
+            return {'at': report['reported_at'], 'report': report, 'error': None}
+        can_check = gemini_usage_available() if available is None else bool(available())
+        entry = {'report': report, 'error': None}
+        if can_check:
+            try:
+                reply = ask()
+                received_at = time.time() if now is None else now
+                if reply is not None:
+                    parsed = gemini_cli_report(reply, received_at)
+                    if parsed is not None:
+                        plan_usage.save('gemini', parsed)
+                        entry['report'] = parsed
+            except FileNotFoundError:
+                entry['error'] = None
+            except (TimeoutError, subprocess.TimeoutExpired):
+                entry['error'] = 'Antigravity did not answer in time.'
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                # Never surface raw CLI output or account identifiers.
+                entry['error'] = 'The live Gemini usage check failed.' if '@' in str(exc) else (str(exc) or exc.__class__.__name__)[:200]
+        entry['at'] = time.time() if now is None else now
+        _gemini_usage_cache.update(entry)
+        return dict(_gemini_usage_cache)
+
+
+def gemini_usage_status():
+    """Last fallback check time and error without waiting for a running check."""
+    entry = dict(_gemini_usage_cache)
+    return entry.get('at', 0), entry.get('error')
+
+
+_UNSET = object()
+
+
+def ensure_status_line(home=None, *, binary=_UNSET, script=None):
+    """When agy is installed and settings.json has no statusLine, add Tether's statusLine (install.py 'add' case).
+
+    Never changes an existing statusLine or overwrites invalid JSON. Returns True only when it adds statusLine.
+    """
+    if not (antigravity_provider.agy_binary() if binary is _UNSET else binary):
+        return False
+    directory = (Path(home) if home is not None else paths.HOME) / '.gemini/antigravity-cli'
+    settings = directory / 'settings.json'
+    existed = settings.exists()
+    try:
+        data = json.loads(settings.read_text(encoding='utf-8')) if existed else {}
+    except (OSError, ValueError, RecursionError):
+        return False
+    if not isinstance(data, dict) or 'statusLine' in data:
+        return False
+    # Keep the path as loaded (not resolved): a release install runs from the stable `current` link, as install.py
+    # writes it, so the status line survives an update that replaces releases/<version>/.
+    script_path = Path(script) if script is not None else Path(os.path.abspath(__file__)).with_name('antigravity_status.py')
+    data['statusLine'] = {
+        'type': 'command',
+        'command': shlex.join([sys.executable, str(script_path)]),
+        'enabled': True,
+        'stack_with_default': True,
+    }
+    temporary = None
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        if existed:
+            backup = settings.with_name(settings.name + '.before-tether')
+            if not backup.exists():
+                shutil.copy2(settings, backup)
+        mode = stat.S_IMODE(settings.stat().st_mode) if existed else 0o600
+        fd, temporary = tempfile.mkstemp(prefix='.settings.json.', dir=directory)
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            stream.write(json.dumps(data, indent=2) + '\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, settings)
+        temporary = None
+        return True
+    except OSError:
+        return False
+    finally:
+        if temporary is not None:
+            Path(temporary).unlink(missing_ok=True)
 
 
 USER_REQUEST = re.compile(r'\A<USER_REQUEST>(.*)</USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>.*)?\s*\Z', re.DOTALL)
@@ -339,14 +645,14 @@ def _field(blob, number, wire):
 
 
 @contextmanager
-def full_user_inputs(thread):
+def full_user_inputs(thread, root=None):
     """Open the conversation DB only for cut exports. Keep one read-only connection per scan."""
     with ExitStack() as stack:
         @cache
         def connection():
             if not isinstance(thread, str) or not re.fullmatch(r'[a-zA-Z0-9-]+', thread):
                 return None
-            uri = (ROOT / 'conversations' / (thread + '.db')).as_uri()
+            uri = ((Path(root) if root else ROOT) / 'conversations' / (thread + '.db')).as_uri()
             try:
                 return stack.enter_context(closing(sqlite3.connect(uri + '?mode=ro', uri=True, timeout=.05)))
             except sqlite3.Error:
@@ -407,7 +713,7 @@ def native_input_key(record, read_full):
         return None
 
 
-def delivery_log(path, previous=None, *, after=None, since=None, key=None, thread=None):
+def delivery_log(path, previous=None, *, after=None, since=None, key=None, thread=None, root=None):
     """Read a stable export. A numbered step keeps its identity even when agy rewrites it."""
     from history import records
 
@@ -416,7 +722,7 @@ def delivery_log(path, previous=None, *, after=None, since=None, key=None, threa
 
     try:
         with (os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as log,
-              full_user_inputs(thread) as read_full):
+              full_user_inputs(thread, root=root) as read_full):
             info = os.fstat(log.fileno())
             if not stat.S_ISREG(info.st_mode):
                 return None, None, False
@@ -481,7 +787,7 @@ def transcript_message(record, index, clean):
 
 def snapshot(entry, clean, read_records, normalize_usage):
     steps = {}
-    with full_user_inputs(entry['thread']) as read_full:
+    with full_user_inputs(entry['thread'], root=entry.get('agy_root')) as read_full:
         for index, record in read_records(entry['transcript']):
             if not isinstance(record, dict):
                 continue
@@ -527,9 +833,10 @@ def snapshot(entry, clean, read_records, normalize_usage):
     metrics = object_value(metrics)
     busy = current_report(entry, metrics=metrics).get('agent_state') in BUSY_STATES
     usage = snapshot_usage(entry, metrics, normalize_usage)
+    mode = active_mode(entry, metrics=metrics)
     return {'messages': group_actions(merge_activity([message for _, message in timeline])), 'busy': busy, 'usage': usage,
             'thread': entry['thread'], 'agent': 'antigravity', 'session': entry['id'], 'writable': entry['writable'],
-            'pending_thread': entry.get('pending_thread'), 'messaging_note': ''}
+            'pending_thread': entry.get('pending_thread'), **({'mode': mode} if mode else {}), 'messaging_note': ''}
 
 
 def finite_number(value):
@@ -547,8 +854,8 @@ def context_percent(value):
 
 
 def snapshot_usage(entry, metrics, normalize_usage):
-    key_mode = entry.get('agy_credential') == GEMINI_KEY
-    quotas = {} if key_mode else object_value(metrics.get('quota')) or object_value(account_quota().get('quota'))
+    billing = CREDENTIAL_BILLING.get(entry.get('agy_credential'))
+    quotas = {} if billing else object_value(metrics.get('quota')) or object_value(account_quota().get('quota'))
     context = object_value(metrics.get('context_window'))
     windows = []
     model = object_value(metrics.get('model'))
@@ -570,8 +877,8 @@ def snapshot_usage(entry, metrics, normalize_usage):
                                   'tokens': finite_number(context.get('total_input_tokens')),
                                   'limit': finite_number(context.get('context_window_size'))},
                                  windows, finite_number(metrics.get('reported_at'))), model=next(iter(names), ''))
-    if key_mode:
-        usage['billing'] = BILLING
+    if billing:
+        usage['billing'] = billing
     return usage
 
 

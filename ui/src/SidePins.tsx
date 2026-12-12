@@ -7,6 +7,8 @@ import type { Session } from './Sidebar'
 import { Elapsed } from './Notices'
 import { useDockedBubble } from './dockedBubble'
 import { QuickReply } from './QuickReply'
+import { paneRowProps } from './slotDrop'
+import type { PaneSource } from './slotDrop'
 import './SidePins.css'
 
 type PinnedChat = { pin: SidePin; pane: Pane; session: Session }
@@ -23,10 +25,12 @@ interface Props {
   onNote: (pane: string, note: string) => void
   onMove: (pane: string, to: string) => void
   onUpdate: () => void
+  /** B1212: drag a pinned chat into a window slot, or open its tab menu. */
+  source?: PaneSource
 }
 
-function PinnedRow({ pin, pane, session, seen, selected, onOpen, api, expanded, focus, onToggle, onSuccess }: PinnedChat & Pick<Props, 'seen' | 'selected' | 'onOpen' | 'api'> & {
-  expanded: boolean; focus: boolean; onToggle: () => void; onSuccess: (answered: boolean) => void
+function PinnedRow({ pin, pane, session, seen, selected, onOpen, api, expanded, focus, onToggle, onSuccess, rowProps }: PinnedChat & Pick<Props, 'seen' | 'selected' | 'onOpen' | 'api'> & {
+  expanded: boolean; focus: boolean; onToggle: () => void; onSuccess: (answered: boolean) => void; rowProps?: (id: string) => object
 }) {
   const needs = needsYou(pane.state)
   const ago = pane.finished ? agoSeconds(pane.finished) : ''
@@ -35,7 +39,7 @@ function PinnedRow({ pin, pane, session, seen, selected, onOpen, api, expanded, 
   const writable = pane.agent !== 'shell' && pane.writable !== false
   return <li className={`side-pin-row ${pane.id === selected ? 'selected' : ''} ${expanded && writable ? 'expanded' : ''}`}>
     <div className="side-pin-row-head">
-    <button type="button" className="side-pin-open" aria-current={pane.id === selected ? 'page' : undefined} onClick={() => onOpen(pane)}>
+    <button type="button" className="side-pin-open" aria-current={pane.id === selected ? 'page' : undefined} onClick={() => onOpen(pane)} {...rowProps?.(pane.id)}>
       {dot(status([pane], seen, selected))}
       <span className="side-pin-text">
         <span className="side-pin-line"><strong>{paneTitle(pane)}</strong><small className="side-pin-time">{pane.state === 'Working' && pane.since
@@ -57,7 +61,7 @@ function PinnedRow({ pin, pane, session, seen, selected, onOpen, api, expanded, 
   </li>
 }
 
-export function SidePins({ api, pins, sessions, seen, selected, onOpen, onPin, onUnpin, onNote, onMove, onUpdate, chip = false }: Props) {
+export function SidePins({ api, pins, sessions, seen, selected, onOpen, onPin, onUnpin, onNote, onMove, onUpdate, source, chip = false }: Props) {
   const [view, setView] = useState<'list' | 'picker' | 'edit'>('list')
   const [reply, setReply] = useState<{ pane: string; focus: boolean } | null>(null)
   const [announcement, setAnnouncement] = useState('')
@@ -175,7 +179,7 @@ export function SidePins({ api, pins, sessions, seen, selected, onOpen, onPin, o
             setReply(current => current?.pane === chat.pane.id ? null : current)
             onUpdate()
             setAnnouncement(`${answered ? 'Answered' : 'Sent to'} ${paneTitle(chat.pane)}`)
-          }} onOpen={pane => { onOpen(pane); close(false) }} />)}
+          }} onOpen={pane => { onOpen(pane); close(false) }} rowProps={id => paneRowProps(id, source, () => pop.current, () => close(false), () => button.current)} />)}
         {view === 'picker' && !matching.length && <li className="side-pin-empty">No other chats match.</li>}
       </ul>
       {view === 'list' && <footer className="agent-pop-foot side-pin-foot">

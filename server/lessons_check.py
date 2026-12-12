@@ -100,7 +100,10 @@ def start():
             raise ValueError(BUSY)
         main = advisor.read()['main']
         if main['agent'] == 'none':
-            raise ValueError('Turn on the advisor in Settings › Models & helpers first.')
+            raise ValueError('Turn on the advisor in Settings › Agents & roles first.')
+        if main['agent'] == 'antigravity':
+            raise ValueError('Lesson checks with Antigravity need a safe headless mode; not yet available. '
+                             'Choose Claude Code or Codex as the advisor in Settings › Agents & roles to check lessons.')
         rows = [row for group in lessons.review()['groups'] for row in group['lessons']]
         if not rows:
             raise ValueError('There are no lessons to check.')
@@ -151,6 +154,9 @@ def _first_object(text):
 
 
 def _agent(main, prompt):
+    if main['agent'] == 'antigravity':
+        raise ValueError('Lesson checks with Antigravity need a safe headless mode; not yet available. '
+                         'Choose Claude Code or Codex as the advisor in Settings › Agents & roles to check lessons.')
     binary = shutil.which(main['agent'])
     if not binary:
         raise ValueError('Install Claude or Codex to use the advisor.')

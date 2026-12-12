@@ -104,7 +104,7 @@ export function SessionDetails({ api, pane, session, stack, footer, mode, model,
   async function saveName() {
     setBusy('name'); setError(''); setStatus('')
     try {
-      const saved = await api<{ note?: string }>('pane-name', { pane: pane.id, name: draft.trim() })
+      const saved = await api<{ note?: string }>('pane-name', { pane: pane.id, name: draft.trim(), thread, holdEpoch: pane.holdEpoch })
       setEditing(''); onRenamed()
       if (saved.note) setError(`Saved in Tether. ${saved.note}`); else setStatus(draft.trim() ? 'Name saved.' : 'Name cleared.')
     } catch (failure) { setError(errorText(failure)) } finally { setBusy('') }
@@ -119,7 +119,7 @@ export function SessionDetails({ api, pane, session, stack, footer, mode, model,
   const statusParts = (footer.status ?? '').split('|').map(part => part.trim()).filter(Boolean)
   const usageLabel = pane.agent === 'claude' ? 'Plan usage' : 'Usage and credits'
   const disclosure = foundry ? 'Tether does not write descriptions for Foundry tabs.'
-    : !enabled ? (brief?.error || 'AI descriptions are off: Settings › Models & helpers › Main AI model is Local only.')
+    : !enabled ? (brief?.error || 'AI descriptions are off: Settings › Agents & roles › Background jobs is Local only.')
     : `Once per chat, Tether sends the first two prompts and replies, shortened, to ${BRIEF_MODEL[pane.agent] ?? 'a small model'} to write the name and description.`
 
   return <dialog {...modal} className="sheet session-details" aria-label={`Session details: ${title}`} aria-describedby={description ? 'sd-description' : undefined}>
@@ -187,7 +187,7 @@ export function SessionDetails({ api, pane, session, stack, footer, mode, model,
             {footer.tier && <span className="sd-muted"> · {footer.tier}</span>}
           </Row>}
           {!model && footer.effort && <Row label="Effort">{footer.effort}</Row>}
-          {pane.agent === 'claude' && (footer.mode || footer.observed) && <Row label="Mode">{mode}</Row>}
+          {(pane.agent === 'claude' && (footer.mode || footer.observed) || pane.agent === 'antigravity' && !!mode) && <Row label="Mode">{mode}</Row>}
           {context && <Row label="Context used"><span className={Number(context) >= 80 ? 'sd-warn' : ''}>{context}%</span></Row>}
           {onUsage && <Row label={usageLabel} icon={<Gauge size={16} />} onClick={onUsage}>See limits and resets</Row>}
           {pane.agent === 'claude' && statusParts.length > 1 && <Row label="Status line">{statusParts.join(' · ')}</Row>}

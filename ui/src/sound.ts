@@ -31,4 +31,6 @@ export async function playChime(): Promise<void> {
     tone.stop(start + offset + 0.13)
   }
   await new Promise(resolve => window.setTimeout(resolve, 260))
+  // Release playback audio focus before the mic opens; an active AudioContext on Android can interfere with mic capture.
+  void audio.suspend?.().catch(() => undefined)
 }

@@ -8,9 +8,9 @@ the mutex before taking the pane lock. Readers and the sort CLI can start
 later in the order, but they must never take an earlier lock while holding
 a later one. Delivery calls the send implementation with SEND_LOCK held.
 """
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-import fcntl
+import file_lock
 import hashlib
 import json
 import re
@@ -20,6 +20,8 @@ import threading
 import time
 import unicodedata
 
+from antigravity_provider import GEMINI_KEY, VERTEX
+import optimizations
 import paths
 from agents import BOUND
 from terminal_input import UUID
@@ -42,21 +44,15 @@ _record_depth = 0
 def record_lock():
     """Serialize helper record transactions across threads and processes."""
     global _record_depth
-    with _RECORD_THREADS:
-        handle = None
+    with _RECORD_THREADS, ExitStack() as stack:
+        if _record_depth == 0:
+            paths.TETHER.mkdir(mode=0o700, parents=True, exist_ok=True)
+            stack.enter_context(file_lock.exclusive(paths.TETHER / 'helper-record.lock'))
+        _record_depth += 1
         try:
-            if _record_depth == 0:
-                paths.TETHER.mkdir(mode=0o700, parents=True, exist_ok=True)
-                handle = (paths.TETHER / 'helper-record.lock').open('a')
-                fcntl.flock(handle, fcntl.LOCK_EX)
-            _record_depth += 1
-            try:
-                yield
-            finally:
-                _record_depth -= 1
+            yield
         finally:
-            if handle is not None:
-                handle.close()
+            _record_depth -= 1
 
 
 class Stale(RuntimeError):
@@ -73,6 +69,10 @@ COORDINATOR_IN_TASK = 'This tab is the coordinator. Release the coordinator role
 def placed(record):
     """True when the record puts its tab inside another tab's task."""
     return bool(record and record.get('kind') == 'helper')
+
+
+def is_test(record):
+    return record is not None and isinstance(record.get('test'), dict)
 
 
 def _coordinator_mark(pane, run):
@@ -183,7 +183,27 @@ def _record(raw):
     name = record.get('opener_name')
     if not isinstance(name, str) or not 1 <= len(name) <= 40:
         record.pop('opener_name', None)
+    reported = record.get('reported_at')
+    if not isinstance(reported, (int, float)) or isinstance(reported, bool):
+        record.pop('reported_at', None)
     return record
+
+
+def mark_reported(pane, owner_pane, owner_thread, run, now=time.time):
+    """Record that this tab's latest reply reached the tab that started it (B1244: "Waiting on" drops the tab).
+
+    Display only: a refused or failed write leaves the tab listed and never fails the delivery."""
+    try:
+        with record_lock():
+            exists, record = load(pane, run)
+            if (not exists or record is None or record['owner_pane'] != owner_pane
+                    or record.get('owner_thread') not in (None, owner_thread)):
+                return False
+            write_record(pane, record, dict(record, reported_at=now()), run)
+            return True
+    except (Stale, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        print(f'helper report mark failed for {pane}: {exc!r}', file=sys.stderr)
+        return False
 
 
 def placement_owner(record):
@@ -245,6 +265,13 @@ def read_panes(run):
     return panes
 
 
+def test_panes(options):
+    """Test panes excluded from person-facing notifications for this monitor pass."""
+    if not optimizations.enabled('quiet-test-tabs'):
+        return set()
+    return {pane for pane, option in options.items() if is_test(option.record)}
+
+
 def listing_fields(run, entries, *, options=None):
     """Read the helper fields for each listing row in one tmux call."""
     import task_tree
@@ -268,6 +295,8 @@ def listing_fields(run, entries, *, options=None):
         kind = record.get('kind')
         if live:
             row['parent'] = opener_pane
+            if 'reported_at' in record:
+                row['reported'] = record['reported_at']  # its latest reply reached the opener (B1244)
             if kind is None:
                 row['owner'] = opener_pane
         if kind == 'helper':
@@ -292,6 +321,17 @@ def check(caller_pane, caller, helper, record, run, *, pane=None):
     # A discovery miss has no helper entry; retain the requested pane for owner binding.
     if record is None or record['owner_pane'] != caller_pane:
         raise ValueError('That tab is not a helper of this tab.')
+    test = record.get('test')
+    if (isinstance(test, dict) and test.get('agent') == 'antigravity' and helper is not None
+            and helper.get('agent') == 'antigravity'):
+        wanted = test.get('signin')
+        actual = helper.get('agy_credential')
+        if wanted == VERTEX and actual != VERTEX:
+            raise Stale('That test tab is no longer running on Vertex AI. Start a new test tab.')
+        if wanted == 'google' and actual is not None:
+            raise Stale('That test tab is no longer running on Google sign-in. Start a new test tab.')
+        if wanted == GEMINI_KEY and actual != GEMINI_KEY:
+            raise Stale('That test tab is no longer running on the Gemini API key. Start a new test tab.')
     pane = helper['id'] if helper is not None else pane
     bindings = {}
     for side, entry, subject, stale in (
@@ -329,10 +369,11 @@ def digest(text):
 
 def _helper(entries, pane):
     return next((entry for entry in entries
-                 if entry['id'] == pane and entry.get('agent') in ('claude', 'codex')), None)
+                 if entry['id'] == pane and entry.get('agent') in AGENTS), None)
 
 
-def send_message(body, caller, entries, run, status, send, last_reply, lock, before_send=None):
+def send_message(body, caller, entries, run, status, send, last_reply, lock, before_send=None, *, answered=False):
+    """answered: refuse unless the helper is Idle and has replied since the last send (a reused test tab, B1149)."""
     pane = _pane(body)
     message = body.get('message')
     if not isinstance(message, str) or not 1 <= len(message.strip()) <= 20000:
@@ -343,6 +384,7 @@ def send_message(body, caller, entries, run, status, send, last_reply, lock, bef
         exists, record = load(pane, run)
         if not exists:
             raise ValueError('That session has ended. Select another tab.')
+        original = dict(record) if record is not None else None
         helper = _helper(entries, pane)
         check(caller['id'], caller, helper, record, run, pane=pane)
         if helper is None:
@@ -358,17 +400,21 @@ def send_message(body, caller, entries, run, status, send, last_reply, lock, bef
             raise RuntimeError('Messaging is unavailable for that helper.')
         if state in ('Approval', 'Input needed'):
             raise RuntimeError('That helper waits on a prompt. Use wait to read it, then ask the user to answer it.')
+        if answered and (state != 'Idle' or digest(last_reply(helper)) == record.get('before')):
+            raise RuntimeError('That test tab is busy with another task. Wait for it, then start again.')
         previous = dict(record)
         record = dict(record, sent_at=time.time(), before=digest(last_reply(helper)))
         write_record(pane, previous, record, run)
+        restore = original  # A refused send also undoes any conversation bindings made by check().
         try:
             # Inside the lock and before delivery, so the helper's turn cannot finish before this runs.
             if before_send is not None:
                 before_send(helper)
+            restore = previous  # Once delivery starts, keep the verified bindings even if it fails.
             delivery = send(helper, message, state)
         except BaseException:
             try:
-                write_record(pane, record, previous, run)
+                write_record(pane, record, restore, run)
             except Exception:
                 pass
             raise
@@ -443,6 +489,7 @@ def poll(body, caller, entries, run, status, last_reply, timeline, now=time.time
     turn_seen = (isinstance(seen.get('finished'), (int, float)) and seen['finished'] >= record['sent_at']
                  or bool(reply.strip()) and digest(reply) != record.get('before'))
     if turn_seen:
+        mark_reported(pane, caller['id'], verified_thread(caller), run, now)
         return {'status': 'finished', 'pane': pane, 'reply': reply[:MAX_REPLY],
                 'truncated': len(reply) > MAX_REPLY}
     if current - record['sent_at'] >= NO_TURN_GRACE:

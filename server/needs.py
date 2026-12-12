@@ -13,6 +13,40 @@ FRAME = re.compile(r'^[\s│┃╭╮╰╯┌┐└┘─━═╌╍┄┅|]+|
 GENERIC = detection_rules.pattern('common', 'GENERIC')
 
 
+class AutoBlockHold:
+    """Hold notifications while Claude can dismiss a permission prompt on its own.
+
+    The deadline is set once, at the first frame that shows the countdown: time left plus MARGIN. It stays for the same
+    prompt token even when a later frame has no countdown, such as one frame that does not parse, or the ask-bridge card
+    that stays pending for a moment after Claude denied the call and cleared the screen (B1125 review 1). So nothing holds
+    longer than that deadline, and a missed frame does not ping at once.
+    """
+
+    MARGIN = 10
+
+    def __init__(self):
+        self._panes = {}
+
+    def holding(self, pane, token, status, now):
+        if token is None or status.get('state') not in ('Approval', 'Input needed'):
+            self.forget(pane)
+            return False
+        previous, deadline = self._panes.get(pane, (None, None))
+        if previous == token:
+            return now < deadline
+        notice = status.get('autoBlock')
+        left = notice.get('left') if isinstance(notice, dict) else None
+        if type(left) is not int or left < 0:
+            self.forget(pane)
+            return False
+        deadline = now + left + self.MARGIN
+        self._panes[pane] = (token, deadline)
+        return now < deadline
+
+    def forget(self, pane):
+        self._panes.pop(pane, None)
+
+
 def _lines(text):
     out = []
     for line in (text or '').splitlines():
@@ -44,6 +78,9 @@ def summary(status):
             return {'kind': 'plan', 'text': _clip(heading or next(iter(lines), 'Review the plan'))}
         return {'kind': 'approval', 'text': _clip(' · '.join(lines[:2]) or 'Waiting for your permission')}
     if state == 'Input needed' and attention:
+        if attention.get('trust'):
+            # The Codex folder trust card: a clipped line could hide the folder, so the inbox only points to the card.
+            return {'kind': 'question', 'text': 'Codex asks to trust a folder. Open the tab to check which one.'}
         if plan_menu(attention):
             return {'kind': 'plan', 'text': _clip(attention.get('question') or 'Review the plan')}
         question = (attention.get('question') or '').strip()

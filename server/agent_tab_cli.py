@@ -32,12 +32,22 @@ def arguments(argv):
     parser = Parser(description=__doc__)
     actions = parser.add_subparsers(dest='action', required=True)
     start = actions.add_parser('start')
-    start.add_argument('--agent', choices=('claude', 'codex'))
+    start.add_argument('--agent', choices=('claude', 'codex', 'antigravity'))
+    start.add_argument('--signin', choices=('plan', 'foundry', 'google', 'gemini-key', 'vertex'),
+                       help='the sign-in for this tab; default: the one chosen in Plan usage (Google sign-in for '
+                            "Antigravity). vertex requires --test. A paid sign-in needs Mak's paid switch for the "
+                            'role in Settings')
     start.add_argument('--model')
     start.add_argument('--effort')
     review = start.add_mutually_exclusive_group()
     review.add_argument('--review-it', action='store_true')
     review.add_argument('--reviews-me', action='store_true')
+    start.add_argument('--tier', choices=('critical', 'normal', 'light'),
+                       help='reviewer tier from Settings (only with --reviews-me)')
+    start.add_argument('--test', action='store_true',
+                       help="a throwaway tab to test a fix on a real agent: reuse this tab's idle test tab of the "
+                            'same agent, or start one. Antigravity test tabs use Google sign-in by default; add '
+                            '--signin vertex for Vertex AI')
     start.add_argument('--context', action='store_true')
     start.add_argument('--name')
     start.add_argument('--role', choices=('advisor', 'second-advisor'), help='name the tab after this tab and mark it with the role icon')
@@ -45,16 +55,23 @@ def arguments(argv):
     start.add_argument('--worktree', metavar='BRANCH')
     start.add_argument('--owner', metavar='self|%N',
                        help='The placement owner defaults to this tab. Use self for a separate task in Unstacked. '
-                            'Use %%N for a Claude or Codex tab in this tmux session.')
+                            'Use %%N for a Claude, Codex or Antigravity tab in this tmux session.')
     start.add_argument('--stack', '--group', dest='group', metavar='NAME',
                        help='1 to 3 words that name the new tab. A helper opens in its owner’s stack. '
                             'Use Unstacked or Main for no stack. --group is the old name.')
     start.add_argument('task', nargs='?', default='')
-    stop = actions.add_parser('stop')
-    stop.add_argument('--worker', required=True)
-    stop.add_argument('--reviewer')
+    stop_text = ('End a review. Tether then closes the reviewer tab soon after it goes quiet and nobody views '
+                 'it. To pause a review and keep the reviewer, use hold.')
+    for action, help_text, about in (('stop', 'end a review and close the reviewer tab; to pause, use hold', stop_text),
+                                     ('hold', 'pause new review requests and keep the link', None),
+                                     ('resume', 'restart review requests on a held link', None)):
+        command = actions.add_parser(action, help=help_text, description=about)
+        command.add_argument('--worker', required=True)
+        command.add_argument('--reviewer')
     escalate = actions.add_parser('escalate', help='hand a helper tab’s paused review to Mak')
     escalate.add_argument('--pane', required=True, help='pane of the helper tab with a review waiting on you')
+    name = actions.add_parser('name', help='the exact tab name to write in a reply so Tether links it')
+    name.add_argument('--pane', required=True)
     link = actions.add_parser('link')
     link.add_argument('--worker', required=True)
     link.add_argument('--reviewer', required=True)
@@ -62,10 +79,12 @@ def arguments(argv):
     send = actions.add_parser('send')
     send.add_argument('--pane', required=True)
     send.add_argument('text')
-    close = actions.add_parser('close')
+    close = actions.add_parser('close', help='close a finished, crashed, or verified first-run helper')
     which = close.add_mutually_exclusive_group(required=True)
     which.add_argument('--pane')
     which.add_argument('--self', action='store_true', help='close this tab after its reply ends; only when the user asks')
+    dismiss = actions.add_parser('dismiss', help="choose Back in a helper's Codex app sign-in dialog")
+    dismiss.add_argument('--pane', required=True)
     done = actions.add_parser('done')
     done.add_argument('--self', required=True, action='store_true', help='mark this tab Done when its task is finished and verified')
     wait = actions.add_parser('wait')
@@ -74,20 +93,32 @@ def arguments(argv):
     args = parser.parse_args(argv)
     body = {'action': args.action}
     if args.action == 'start':
+        if args.test:
+            for flag, used in (('reviews-me', args.reviews_me), ('review-it', args.review_it),
+                               ('role', args.role is not None), ('worktree', args.worktree is not None),
+                               ('context', args.context),
+                               ('owner', args.owner is not None and args.owner != os.environ.get('TMUX_PANE'))):
+                if used:
+                    parser.error(f'--test cannot be used with --{flag}.')
+            body['test'] = True
+        elif args.signin == 'vertex' and args.agent in (None, 'antigravity'):
+            parser.error('Vertex AI is only for test tabs: add --test --signin vertex.')
+        if args.tier is not None and not args.reviews_me:
+            parser.error('--tier requires --reviews-me.')
         message = sys.stdin.read() if args.task == '-' else args.task
         if not args.reviews_me and not message.strip():
             parser.error('a task is required unless --reviews-me is set')
         body.update(message=message, context=args.context,
                     review='new' if args.reviews_me else 'source' if args.review_it else False)
-        for key in ('agent', 'model', 'effort', 'name', 'role', 'cwd', 'worktree', 'owner', 'group'):
+        for key in ('agent', 'signin', 'model', 'effort', 'name', 'role', 'tier', 'cwd', 'worktree', 'owner', 'group'):
             value = getattr(args, key)
             if value is not None:
                 body[key] = os.path.abspath(value) if key == 'cwd' else value
-    elif args.action in ('stop', 'link'):
+    elif args.action in ('stop', 'hold', 'resume', 'link'):
         body['worker'] = args.worker
         if args.reviewer is not None:
             body['reviewer'] = args.reviewer
-    elif args.action == 'escalate':
+    elif args.action in ('escalate', 'dismiss', 'name'):
         body['pane'] = args.pane
     elif args.action == 'send':
         message = sys.stdin.read() if args.text == '-' else args.text
@@ -150,9 +181,15 @@ def main(argv=None):
         seconds = body.pop('timeout') if waiting else None
         opener, request = connection(body)
         if not waiting:
-            timeout = WORKTREE_TIMEOUT if 'worktree' in body else 60 if body['action'] == 'send' else 30
+            timeout = WORKTREE_TIMEOUT if 'worktree' in body else 60 if body['action'] == 'send' or body.get('test') else 30
             with opener.open(request, timeout=timeout) as response:
                 result = json.loads(response.read(262144))
+            if body['action'] == 'name':
+                if result['name'] is None:
+                    print(f"No linkable name for {body['pane']}: {result['reason']}. Describe the tab in words instead.")
+                    return ERROR
+                print(result['name'])
+                return FINISHED
             print(json.dumps(result))
             for dep in (result.get('worktree') or {}).get('deps', []):
                 # A linked install prints only its hint; its detail holds the tool's own output lines.

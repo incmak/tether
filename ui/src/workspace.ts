@@ -120,6 +120,22 @@ export function swapSlots(visible: string[], from: number, to: number): string[]
 export type Side = 'left' | 'right' | 'top' | 'bottom'
 export type Shape = { panes: string[]; count: DesktopLayout['count']; stack: boolean }
 
+/** How close to an edge (as a share of the slot) a drop must be to land beside the slot instead of in it. */
+export const DROP_EDGE = 0.28
+
+/**
+ * Where pane `id` lands when it is dropped at (x, y), a share of slot `index` from its top left corner:
+ * beside the slot when the point is near an edge that splitSlot allows, else in the slot. The nearest allowed edge wins.
+ * Pass '\u0000' when the dragged pane is not known until the drop (a native drag hides its data until then).
+ */
+export function edgeDrop(visible: string[], stack: boolean, zoomed: boolean, index: number, x: number, y: number, id = '\u0000'): Side | 'replace' {
+  if (zoomed) return 'replace'
+  const edges = ([['left', x], ['right', 1 - x], ['top', y], ['bottom', 1 - y]] as [Side, number][])
+    .filter(([side, gap]) => gap < DROP_EDGE && splitSlot(visible, stack, index, side, id))
+    .sort((a, b) => a[1] - b[1])
+  return edges[0]?.[0] ?? 'replace'
+}
+
 /** The slots as rows on screen: columns are one row, "2 stacked" is two rows of one, the grid is two rows of two. */
 function toRows(visible: string[], stack: boolean): string[][] {
   if (visible.length === 4) return [visible.slice(0, 2), visible.slice(2)]

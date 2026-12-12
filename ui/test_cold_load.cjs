@@ -40,20 +40,38 @@ sys.addaudithook(guard)
 import server
 with open(sys.argv[1]) as source:
     fixtures = json.load(source)
+server.prefs_sync.FILE.write_text(json.dumps(fixtures.pop('prefs')))
 class Handler(server.Handler):
     keep_sessions = True
     def log_message(self, *args): pass
+    def respond_prefs(self, saved):
+        saved['zone'] = saved['prefs'].get('timeZone', 'UTC')
+        saved['prefs'].setdefault('task_auto_close', False)
+        self.respond(200, saved)
     def do_GET(self):
         path = self.path.split('?', 1)[0]
         if path.startswith('/chat/'):
             self.serve_chat_ui(path)
+        elif path == '/mobile/api/prefs':
+            self.respond_prefs(server.prefs_sync.load())
         elif path.startswith('/mobile/api/'):
             endpoint = path[len('/mobile/api/'):]
             self.respond(204, b'') if endpoint == 'stream' else self.respond(200, fixtures.get(endpoint, {}))
         else:
             self.respond(404, {})
-    def do_POST(self): self.respond(200, {'ok': True})
-    do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_POST
+    def acknowledge(self):
+        self.rfile.read(int(self.headers.get('Content-Length', '0')))
+        self.respond(200, {'ok': True})
+    def do_POST(self):
+        if self.path != '/mobile/api/prefs':
+            return self.acknowledge()
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
+            saved = server.prefs_sync.save(body.get('changes') if isinstance(body, dict) else None)
+        except ValueError as exc:
+            return self.respond(400, {'error': str(exc)})
+        self.respond_prefs(saved)
+    do_PUT = do_PATCH = do_DELETE = do_OPTIONS = acknowledge
 http = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
 print(http.server_port, flush=True)
 http.serve_forever()
@@ -63,21 +81,57 @@ http.serve_forever()
 async function throttle(target) {
   const sockets = new Set(), timers = new Set(), half = 75, bytesPerMs = 9e6 / 8 / 1000
   let linkFree = 0
-  const later = (at, fn) => { const timer = setTimeout(() => { timers.delete(timer); fn() }, Math.max(0, at - performance.now())); timers.add(timer) }
-  const proxy = net.createServer(client => {
-    const up = net.connect(target, '127.0.0.1'), handshake = performance.now() + 150
+  const pipe = dst => {
+    const queue = []
+    let timer, lastAt = 0, finished = false
+    const clear = () => {
+      queue.length = 0
+      clearTimeout(timer)
+      timers.delete(timer)
+      timer = undefined
+    }
+    const arm = () => {
+      if (timer !== undefined || !queue.length) return
+      timer = setTimeout(() => {
+        timers.delete(timer)
+        timer = undefined
+        if (dst.destroyed) return clear()
+        while (queue.length && queue[0].at <= performance.now()) {
+          const { data, fin } = queue.shift()
+          if (fin) dst.end()
+          else dst.write(data)
+        }
+        arm()
+      }, Math.max(0, queue[0].at - performance.now()))
+      timers.add(timer)
+    }
+    dst.on('close', clear)
+    return entry => {
+      if (dst.destroyed) return clear()
+      if (finished) return
+      entry.at = lastAt = Math.max(entry.at, lastAt)
+      finished = entry.fin === true
+      queue.push(entry)
+      arm()
+    }
+  }
+  const proxy = net.createServer({ allowHalfOpen: true }, client => {
+    const up = net.connect({ port: target, host: '127.0.0.1', allowHalfOpen: true }), handshake = performance.now() + 150
+    const upload = pipe(up), download = pipe(client)
     let uploaded = handshake, downloaded = 0
     for (const socket of [client, up]) { sockets.add(socket); socket.on('close', () => sockets.delete(socket)) }
     const end = () => { client.destroy(); up.destroy() }
-    client.on('data', data => { uploaded = Math.max(performance.now(), handshake) + half; later(uploaded, () => { if (!up.destroyed) up.write(data) }) })
+    const endDownload = () => download({ at: downloaded + 1, fin: true })
+    client.on('data', data => { uploaded = Math.max(performance.now(), handshake) + half; upload({ at: uploaded, data }) })
     up.on('data', data => {
       linkFree = Math.max(linkFree, performance.now()) + data.length / bytesPerMs
       downloaded = linkFree + half
-      later(downloaded, () => { if (!client.destroyed) client.write(data) })
+      download({ at: downloaded, data })
     })
-    up.on('end', () => later(downloaded + 1, () => client.end()))
-    client.on('end', () => later(uploaded + 1, () => up.end()))
-    up.on('error', end); client.on('error', end)
+    up.on('end', endDownload)
+    client.on('end', () => upload({ at: uploaded + 1, fin: true }))
+    up.on('error', () => { endDownload(); up.destroy() })
+    client.on('error', end)
   })
   await new Promise((resolve, reject) => { proxy.once('error', reject); proxy.listen(0, '127.0.0.1', resolve) })
   return { port: proxy.address().port, close: async () => {
@@ -115,6 +169,10 @@ async function run(browser, port, viewport, entry) {
     const page = await context.newPage(), tasks = []
     let bytes = 0, gzip = false
     page.on('pageerror', error => errors.push(error.stack))
+    page.on('requestfailed', request => {
+      const { errorText } = request.failure()
+      if (errorText !== 'net::ERR_ABORTED') errors.push(`Transport failure: ${new URL(request.url()).pathname} ${errorText}`)
+    })
     page.on('response', response => {
       if (new URL(response.url()).pathname.startsWith('/chat/assets/')) tasks.push((async () => {
         if (!response.ok()) throw new Error(`Asset HTTP ${response.status()}: ${response.url()}`)

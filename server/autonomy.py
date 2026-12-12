@@ -57,10 +57,14 @@ RULES = (
     'until the work is done and verified. Ask only when you need new authority or a decision that only the user can make.',
     'Work alone until the task is done and verified. Decide normal questions and list each decision in the final reply. '
     'When the evidence supports an in-scope, reversible option, use it and continue. This includes routine taste and '
-    'placement choices. Split large work with your own subagents and start reviewers with agent_tab_cli.py. When the task '
+    'placement choices. Split large work with your own subagents and start reviewers with '
+    f'`{paths.agent_cli("agent_tab_cli.py")} start`, run as its own command. When the task '
     'is done, hand the next open backlog item of this project to a new tab (see Backlog): skip items marked doing, items in the Inbox, and items '
-    'that need a product, business or safety decision from the user. Take the oldest item that is left. If none is left, '
-    'stop. Ask only when you are blocked: the task cannot continue without the user, or a critical bug needs a decision.',
+    'that need a product, business or safety decision from the user. Take the items the user marked as priority '
+    'first. If none is open and under 5 other agent tabs are working in this tmux session, take the open item '
+    'you judge most valuable, not just the oldest; else start no new backlog tab. '
+    f'`{paths.agent_cli("agent_backlog_cli.py")} next` checks this. If none is left, stop. '
+    'Ask only when you are blocked: the task cannot continue without the user, or a critical bug needs a decision.',
 )
 EVIDENCE = ('Never guess. Before you decide or ask, check the evidence in this order: the request and this '
             'conversation; the project notes and saved answers; the code, tests and git history; the primary docs and '
@@ -88,8 +92,11 @@ PRODUCT = ('Own the product decisions in this task. Decide what the product and 
            'from 320 px wide, tests for changed behavior, loading, empty and error states, and the project '
            'conventions. Do not leave shortcuts, placeholders or TODOs in place of the work. Put larger follow-up '
            'work in the backlog.')
+# B1269 (Mak 2026-12-09): name the messages that need an ask; a vague rule made models hold back on routine work.
 SAFETY = ('At every level, ask before you delete data, force-push, run a destructive migration, spend money, make a '
-          'public release, or send a message to another person.')
+          'public release, or send a message as the user to a person: an email, a chat message (Teams, Slack), or a '
+          'post or comment (Jira, GitHub, Confluence). Messages to Tether tabs or agent sessions, and backlog notes, '
+          'do not count.')
 VERIFIED = ('End each commit message you write with a "Verified:" line that says how you checked the work, for example '
             '"Verified: tests(server 412 ok, ui 91/93) screenshots(24) review(codex APPROVED)". When you did not check '
             'it, write "Verified: none (reason)". Each deploy record you write (such as a DEPLOYED.md line) ends with '
@@ -140,13 +147,19 @@ def read_global():
     return int(text) if re.fullmatch(r'[0-5]', text) else 2
 
 
-def read_project(pid):
+def read_project(pid, *, strict=False):
     """{'override': bool, 'level': int}, or None when the project has no usable file."""
     try:
         data = json.loads(project_path(pid).read_text(encoding='utf-8', errors='replace'))
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError, LevelError):
+        if strict:
+            raise
         return None
     if not isinstance(data, dict) or not _valid(data.get('level')) or not isinstance(data.get('override'), bool):
+        if strict:
+            raise ValueError('Could not verify the project autonomy override.')
         return None
     return {'override': data['override'], 'level': data['level']}
 
@@ -174,16 +187,28 @@ def set_project(pid, override, level):
     _write(project_path(pid), json.dumps({'override': override, 'level': level}) + '\n')
 
 
-def resolve(pid=None):
+def resolve(pid=None, *, strict=False):
     """An enabled project override beats the global level, including a lower level."""
     base = read_global()
-    project = read_project(pid) if pid else None
+    project = read_project(pid, strict=strict) if pid else None
     if project and project['override']:
         return {'level': project['level'], 'source': 'project', 'global': base, 'project': project}
     return {'level': base, 'source': 'global', 'global': base, 'project': project}
 
 
 def advisor_label(choice):
+    if choice['agent'] == 'antigravity':
+        import agent_catalog
+        import antigravity_models
+        grouped = agent_catalog.group_agy(antigravity_models.models())
+        if choice['model'] == 'latest':
+            label = (grouped[0]['name'] if grouped else 'default model') + ' (latest)'
+        elif choice['model'] == 'auto':
+            label = 'default model'
+        else:
+            names = {row['id']: row['name'] for row in grouped}
+            label = names.get(choice['model']) or antigravity_models.label_for(choice['model']) or choice['model']
+        return f'Antigravity, {label}, {choice["effort"]} effort'
     provider = (model_catalog.claude() if choice['agent'] == 'claude' else model_catalog.codex())
     if choice['model'] == 'latest':
         latest = provider['latest']
@@ -327,15 +352,16 @@ def reviewers_path():
     return paths.CONFIG / 'reviewers.json'
 
 
-def _valid_reviewers(reviewers):
+def _valid_reviewers(reviewers, *, check_catalog=True, signins=None):
     if not isinstance(reviewers, dict) or set(reviewers) != set(TIERS):
         return False
     available = None
-    for tier in reviewers.values():
+    signins = signins or {}
+    for tier_name, tier in reviewers.items():
         if not isinstance(tier, dict) or set(tier) != set(TIER_DEFAULT):
             return False
         agent, model, effort = tier['agent'], tier['model'], tier['effort']
-        if (agent not in ('auto', 'claude', 'codex', 'none') or not isinstance(effort, str)
+        if (agent not in ('auto', 'claude', 'codex', 'antigravity', 'none') or not isinstance(effort, str)
                 or not isinstance(model, str) or not (model == 'auto' or SLUG.fullmatch(model))):
             return False
         if agent != 'codex' and effort not in ('auto', *EFFORTS):
@@ -344,6 +370,10 @@ def _valid_reviewers(reviewers):
             return False
         if agent == 'auto' and model != 'auto':
             return False
+        if agent == 'antigravity':
+            if not advisor.valid_choice('antigravity', model, effort,
+                                        signin=signins.get(tier_name), check_catalog=check_catalog):
+                return False
         if agent == 'claude' and any(row['slug'] == model and (row.get('available') is False or row.get('access') == 'checking')
                                      for row in model_catalog.claude()['models']):
             return False
@@ -368,15 +398,15 @@ def read_reviewers():
         reviewers = json.loads(reviewers_path().read_text(encoding='utf-8', errors='replace'))
     except (OSError, ValueError):
         return {tier: dict(TIER_DEFAULT) for tier in TIERS}
-    return reviewers if _valid_reviewers(reviewers) else {tier: dict(TIER_DEFAULT) for tier in TIERS}
+    return reviewers if _valid_reviewers(reviewers, check_catalog=False) else {tier: dict(TIER_DEFAULT) for tier in TIERS}
 
 
-def set_reviewers(reviewers):
+def set_reviewers(reviewers, *, signins=None):
     if isinstance(reviewers, dict):
         for choice in reviewers.values():
             if isinstance(choice, dict):
                 advisor.require_available(choice.get('agent'), choice.get('model'))
-    if not _valid_reviewers(reviewers):
+    if not _valid_reviewers(reviewers, check_catalog=True, signins=signins):
         raise LevelError(400, 'Choose a reviewer, a model and an effort for each tier.')
     _write(reviewers_path(), json.dumps(reviewers) + '\n')
 
@@ -387,8 +417,14 @@ REVIEWER_CHOICES = (
     'change of more than about 300 lines. Start a reviewer tab from the other agent (Claude reviews Codex work, '
     'Codex reviews Claude work) with the strongest model and high effort.',
     'Normal: features and bug fixes. Start a reviewer tab from the other agent with its default model and '
-    'medium effort.',
+    'high effort.',
     'Light: docs, copy, styles and small fixes. Do not start a reviewer tab. Review the change yourself.',
+)
+REVIEWER_LIMITS = (
+    'Effort: medium for feature work with a clear scope and for side jobs, high for bug fixes and all reviews, xhigh '
+    'or max when a review or task requires it (say why). Fable only when the user asks or for a critical '
+    'review; Sonnet only for side jobs. Rounds: one for a normal fix, at most 3 for a risky fix (terminal keys, login, '
+    'security, deploy); later findings to the backlog.'
 )
 
 
@@ -410,8 +446,9 @@ def reviewer_rules(reviewers):
     lines = [
         REVIEWER_HEADING,
         *(f'- {choice}' for choice in REVIEWER_CHOICES),
-        f'Start a reviewer with `python3 {HERE / "agent_tab_cli.py"} start --reviews-me --agent AGENT '
-        '[--model MODEL] [--effort EFFORT]`.',
+        REVIEWER_LIMITS,
+        f'Start a reviewer with `{paths.agent_cli("agent_tab_cli.py")} start --reviews-me --tier TIER` '
+        'or `--reviews-me --agent AGENT [--model MODEL] [--effort EFFORT]`. Run it as its own command, not after `cd`, `&&` or `;`.',
     ]
     for name in TIERS:
         tier = reviewers[name]
@@ -422,17 +459,42 @@ def reviewer_rules(reviewers):
         elif tier['agent'] == 'auto':
             lines.append(f'The user set the {name.title()} reviewer effort: {tier["effort"]}.')
         else:
-            parts = ['Claude' if tier['agent'] == 'claude' else 'Codex']
-            model = advisor.resolve(tier['agent'], tier['model'])
-            if model and model != 'auto':
-                parts.append(f'model {model}')
-            if tier['effort'] != 'auto':
-                parts.append(f'effort {tier["effort"]}')
+            agent_name = {'claude': 'Claude', 'codex': 'Codex', 'antigravity': 'Antigravity'}[tier['agent']]
+            parts = [agent_name]
+            if tier['agent'] == 'antigravity':
+                launch_model, launch_effort = advisor.launch_choice('antigravity', tier['model'], tier['effort'])
+                if launch_model:
+                    parts.append(f'model {launch_model}')
+                elif launch_effort:
+                    parts.append(f'effort {launch_effort}')
+            else:
+                model = advisor.resolve(tier['agent'], tier['model'])
+                if model and model != 'auto':
+                    parts.append(f'model {model}')
+                if tier['effort'] != 'auto':
+                    parts.append(f'effort {tier["effort"]}')
             lines.append(f'The user set the {name.title()} reviewer: {", ".join(parts)}. This overrides the default.')
     return '\n'.join(lines)
 
 
 # ---- the hook ----
+
+REVIEW_DONE = ('A reviewer tab checks your work. Tether asks it when your turn ends with a new commit and no '
+               'uncommitted changes, unless your reply ends with "Needs you: yes". Commit before you end the turn. '
+               'To answer review findings without a code change, reply with your reasons: Tether sends that reply to '
+               'the reviewer.')
+
+
+def review_line(pane):
+    """B1267: a worker with a linked reviewer learns when Tether asks that reviewer. A read error leaves it out."""
+    if not re.fullmatch(r'%[0-9]+', pane):
+        return []
+    try:
+        import review_links  # noqa: PLC0415 - autonomy loads before review_links in the server
+        return [REVIEW_DONE] if pane in review_links.reviewed_by() else []
+    except Exception:  # noqa: BLE001 - a hook must never stop a prompt
+        return []
+
 
 def hook_output(data, env=os.environ, tmux=codex_level._tmux, agent='claude'):
     """The hook's stdout for one UserPromptSubmit input, as a JSON string."""
@@ -479,7 +541,7 @@ def hook_output(data, env=os.environ, tmux=codex_level._tmux, agent='claude'):
     head = prompt_context.once(data, 'autonomy', standing)
     # The lessons are chosen for this prompt. A conversation gets each lesson once, like the standing rules.
     matched = lesson_lines(data, pid, prompt, names, helper, full=head == standing)
-    text = '\n'.join([head, *extra, *matched])
+    text = '\n'.join([head, *extra, *review_line(pane), *matched])
     return json.dumps({'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit', 'additionalContext': text}})
 
 
@@ -651,17 +713,17 @@ def _choice_value(choice):
     return f'{choice["agent"]} · {choice["model"]} · {choice["effort"]}'
 
 
-def _save_advisor(settings):
+def _save_advisor(settings, *, signins=None):
     previous = advisor.read()
-    advisor.write(settings)
+    advisor.write(settings, signins=signins)
     old, new = (' / '.join(f'{role}: {_choice_value(value[role])}' for role in ('main', 'second'))
                 for value in (previous, settings))
     audit.record('setting.advisor', 'Advisor settings changed', old=old, new=new)
 
 
-def _save_reviewers(settings):
+def _save_reviewers(settings, *, signins=None):
     previous = read_reviewers()
-    set_reviewers(settings)
+    set_reviewers(settings, signins=signins)
     tiers = [tier for tier in TIERS if previous[tier] != settings[tier]]
     if tiers:
         old, new = (' / '.join(f'{tier}: {_choice_value(value[tier])}' for tier in tiers)
@@ -747,7 +809,9 @@ def post(handler):
         pid = body.get('project')
         change = None
         if body.get('catalog') == 'recheck':
+            import antigravity_models
             model_catalog.recheck()
+            antigravity_models.recheck('all')
         else:
             with _SETTINGS_LOCK:
                 if 'advisor' in body:

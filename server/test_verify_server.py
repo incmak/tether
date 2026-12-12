@@ -239,7 +239,9 @@ BLOCKED_REQUESTS = [
     ('GET', '/mobile/api/usage?%6cive=1', {}),
     ('POST', '/mobile/api/start', {}),
     ('POST', '/mobile/api/login/start', {}),
+    ('POST', '/mobile/api/accounts/add-token', {}),
     ('POST', '/mobile/api/reminders/add', {}),
+    ('POST', '/mobile/api/outbox/discard', {}),
     ('GET', '/mobile/api/friday-notes?topic=Spec', {}),
     ('POST', '/mobile/api/friday-notes/hold', {}),
     ('POST', '/mobile/api/friday-notes/drop', {}),
@@ -250,6 +252,7 @@ BLOCKED_REQUESTS = [
 
 UI_SRC = HERE.parent / 'ui/src'
 CALL = re.compile(
+    # Web Locks (navigator.locks.request) and Screen Wake Lock (wakeLock.request) calls are not HTTP requests.
     r'\b(?<!function )(?:(?P<lock_receiver>locks|wakeLock)\s*(?:\?\.|\.)\s*)?'
     r'(?P<helper>api|baseApi|request|requestIfChanged|withApproval|usePoll|'
     r'fetch|reach|EventSource|openLive|xhr\.open|usePolling|write|act)\b\s*(?:<(?:[^\n]*?|[^()]*?)>\s*)?\('
@@ -276,7 +279,7 @@ COMPUTED_ROUTES = {
         'projects/note', 'projects/note-delete', 'projects/pin', 'projects/unpin',
         'projects/instructions', 'projects/seen', 'projects/budget'),
     ('attention.ts', 'POST', 'api', '`attention/${action}`'): ('attention/handled', 'attention/snooze', 'attention/opened'),
-    ('reminders.ts', 'POST', 'api', '`${PATH}/${action}`'): (
+    ('outbox.ts', 'POST', 'request', 'entry.path'): (
         'reminders/add', 'reminders/edit', 'reminders/done', 'reminders/reopen', 'reminders/snooze',
         'reminders/delete', 'reminders/restore'),
     # These variables or functions supply the path and possibly its query.
@@ -284,10 +287,13 @@ COMPUTED_ROUTES = {
     ('ActivityLog.tsx', 'GET', 'api', 'queryOf(filters, next)'): ('audit',),
     ('ActivityLog.tsx', 'GET', 'api', 'queryOf(filters, zone, next)'): ('audit',),
     ('Autonomy.tsx', 'GET', 'api', 'path'): ('autonomy',),
-    ('Chat.tsx', 'GET', 'usePolling', 'streamPath'): ('stream',),
+    ('Chat.tsx', 'GET', 'usePolling', 'onScreen ? streamPath : undefined'): ('stream',),  # B693: only a chat in view streams
     ('ClaudeAdvisor.tsx', 'GET', 'api', 'path'): ('claude-advisor',),
     ('CodexLevel.tsx', 'GET', 'api', 'path'): ('codex-level',),
     ('CommitGate.tsx', 'GET', 'api', 'path'): ('commit-gate',),
+    ('CommandHistory.tsx', 'GET', 'api', 'path()'): ('command-history',),
+    ('CommandHistory.tsx', 'GET', 'api', 'path(cursor)'): ('command-history',),
+    ('CommandHistory.tsx', 'GET', 'api', 'path(next)'): ('command-history',),
     ('Factory.tsx', 'GET', 'usePoll', "agent.pane.agent === 'shell' ? null : `footer?session=${id}`"): ('footer',),
     ('Project.tsx', 'GET', 'api',
      'groupId ? `groups/context?session=${encodeURIComponent(session.id)}&group=${encodeURIComponent(groupId)}`'
@@ -320,6 +326,9 @@ COMPUTED_ROUTES = {
     # These paths use named constants, including Share's API base and encoded IDs.
     ('Backlog.tsx', 'GET', 'api', 'PATH'): ('projects/backlog',),
     ('Backlog.tsx', 'POST', 'api', 'PATH'): ('projects/backlog',),
+    ('CallsSetup.tsx', 'GET', 'api', 'PATH'): ('urgent-calls',),
+    ('CallsSetup.tsx', 'POST', 'api', 'PATH'): ('urgent-calls',),
+    ('CallsSetup.tsx', 'POST', 'withApproval', 'PATH'): ('urgent-calls',),
     ('CommandMenu.tsx', 'GET', 'api', 'BACKLOG_PATH'): ('projects/backlog',),
     ('Factory.tsx', 'GET', 'usePoll', 'BACKLOG_PATH'): ('projects/backlog',),
     ('HeldNotes.tsx', 'POST', 'api', '`${PATH}/drop`'): ('friday-notes/drop',),
@@ -340,7 +349,16 @@ COMPUTED_ROUTES = {
     ('fridayNotes.ts', 'POST', 'api', '`${PATH}/draft-close`'): ('friday-notes/draft-close',),
     ('fridayNotes.ts', 'POST', 'api', '`${PATH}/draft-asked`'): ('friday-notes/draft-asked',),
     ('fridayReminders.ts', 'GET', 'api', 'PATH'): ('reminders',),
+    ('savedLayouts.ts', 'GET', 'api', 'SAVED_PATH'): ('saved-layouts',),
+    ('savedLayouts.ts', 'POST', 'api', '`${SAVED_PATH}/${action}`'): (
+        'saved-layouts/save', 'saved-layouts/rename', 'saved-layouts/update', 'saved-layouts/delete',
+        'saved-layouts/restore', 'saved-layouts/opened'),
     ('fridayReminders.ts', 'POST', 'api', '`${PATH}/add`'): ('reminders/add',),
+    ('fridayThink.ts', 'GET', 'api', 'PATH'): ('friday-think',),
+    ('fridayThink.ts', 'POST', 'api', '`${PATH}/start`'): ('friday-think/start',),
+    ('fridayThink.ts', 'POST', 'api', '`${PATH}/say`'): ('friday-think/say',),
+    ('fridayThink.ts', 'POST', 'api', '`${PATH}/close`'): ('friday-think/close',),
+    ('fridayThink.ts', 'POST', 'api', '`${PATH}/asked`'): ('friday-think/asked',),
     ('quickBacklog.ts', 'GET', 'api', 'BACKLOG_PATH'): ('projects/backlog',),
     ('quickBacklog.ts', 'POST', 'api', 'BACKLOG_PATH'): ('projects/backlog',),
     ('reminders.ts', 'GET', 'api', 'PATH'): ('reminders',),
@@ -362,6 +380,7 @@ COMPUTED_ROUTES = {
     ('Factory.tsx', 'GET', 'api', 'path'): (),
     ('QuickReply.tsx', 'POST', 'api', 'path'): (),
     ('api.ts', 'GET', 'reach', '`/mobile/api/${path}`'): (),
+    ('outbox.ts', 'POST', 'api', 'path'): (),
     ('api.ts', 'GET', 'fetch', 'input'): (),
     ('approval.ts', 'POST', 'api', 'path'): (),
     ('hooks.ts', 'GET', 'EventSource', "`/mobile/api/${typeof streamPath === 'function' ? streamPath(shown.current) : streamPath}`"): (),
@@ -377,10 +396,12 @@ COMPUTED_ROUTES = {
 # Track repeated shapes so copying a computed call also needs an explicit decision.
 REPEATED_COMPUTED = {
     ('Backlog.tsx', 'POST', 'api', 'PATH'): 3,
+    ('CallsSetup.tsx', 'GET', 'api', 'PATH'): 2,
     ('Live.tsx', 'GET', 'api', 'BACKLOG_PATH'): 2,
     ('api.ts', 'GET', 'reach', '`/mobile/api/${path}`'): 2,
     ('approval.ts', 'POST', 'api', 'path'): 2,
     ('fridayNotes.ts', 'GET', 'api', 'PATH'): 3,
+    ('fridayThink.ts', 'GET', 'api', 'PATH'): 4,
     ('quickBacklog.ts', 'GET', 'api', 'BACKLOG_PATH'): 3,
 }
 
@@ -586,7 +607,7 @@ http.request(computedPath, body)
             def send(method, path, headers):
                 request = object.__new__(handler)
                 request.client_address = ('127.0.0.1', 1)
-                wire = f'{method} {path} HTTP/1.1\r\nHost: fixture\r\n'
+                wire = f'{method} {path} HTTP/1.1\r\nHost: localhost\r\n'
                 wire += ''.join(f'{key}: {value}\r\n' for key, value in headers.items()) + '\r\n'
                 request.rfile, request.wfile = BytesIO(wire.encode()), BytesIO()
                 request.handle_one_request()
@@ -628,12 +649,13 @@ with patch.object(server.Handler, 'do_GET', side_effect=AssertionError('real rou
         ('codex-runs?session=%259', {'pane': '%17', 'running': 0, 'runs': []}),
         ('host', {'name': 'Fixture', 'resources': False, 'terminal': False, 'office': False}),
         ('reminders', {'reminders': [], 'deleted': [], 'now': 1234}),
+        ('friday-think', verify_server.thinking_fixture('%17')),
     ):
         assert not verify_server.allowed_route('GET', '/mobile/api/' + path)
         for cookie, expected_status in (('', 401), (server.auth.session_value(), 200)):
             request = object.__new__(handler)
             request.client_address = ('127.0.0.1', 1)
-            wire = (f'GET /mobile/api/{path} HTTP/1.1\r\nHost: fixture\r\n'
+            wire = (f'GET /mobile/api/{path} HTTP/1.1\r\nHost: localhost\r\n'
                     f'Cookie: {server.auth.COOKIE}={cookie}\r\n\r\n')
             request.rfile, request.wfile = BytesIO(wire.encode()), BytesIO()
             request.handle_one_request()
@@ -717,7 +739,7 @@ class InMemoryServer(ThreadingHTTPServer):
     def serve_forever(self):
         request = object.__new__(self.handler)
         request.client_address = ('127.0.0.1', 1)
-        wire = ('GET /mobile/api/sessions HTTP/1.1\r\nHost: fixture\r\n'
+        wire = ('GET /mobile/api/sessions HTTP/1.1\r\nHost: localhost\r\n'
                 f'Cookie: {auth.COOKIE}={auth.session_value()}\r\n\r\n')
         request.rfile, request.wfile = BytesIO(wire.encode()), BytesIO()
         request.handle_one_request()

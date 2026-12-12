@@ -11,20 +11,29 @@ import multiprocessing
 import os
 from pathlib import Path
 from queue import Queue
+import shlex
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import agent_coordinator_cli as cli
 import audit
 import caller_pane
+import claude_hooks
 import coordinator
 import helper_tabs
 import history
 import injected_prompts
+from own_time import own_time
 import paths
+import pane_transition
+import review_links
+import terminal_input as terminal
+
+REVIEWER_SEND_ERROR = 'That tab is a reviewer. Only Tether sends it review requests, so it can count each round.'
 
 
 class Tmux:
@@ -121,7 +130,12 @@ class World:
         self.sent.append((entry['id'], message))
         return 'submitted'
 
-    def submit_locked(self, message, entry):
+    def submit_locked(self, message, entry, *, exact=False):
+        text = injected_prompts.strip_delivery_id(message)
+        prefix = f'{coordinator.MARK} A coordinator update. Read the full text in '
+        if text.startswith(prefix):
+            path, = shlex.split(text.removeprefix(prefix))
+            message = Path(path).read_text()
         self.send(entry, message)
 
     def act(self, caller_pane, *, entries=None, **body):
@@ -148,6 +162,8 @@ class World:
 
 class Commands(unittest.TestCase):
     def setUp(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(review_links, 'FILE', Path(temporary) / 'review-links.json'))
         self.world = World()
 
     def test_claim_marks_the_tab_and_lists_only_its_session(self):
@@ -223,6 +239,45 @@ class Commands(unittest.TestCase):
                 self.world.act('%1', action='send', pane=pane, message='x')
         with self.assertRaisesRegex(ValueError, 'control characters'):
             self.world.act('%1', action='send', pane='%2', message='a\x1bb')
+
+    def test_send_refuses_linked_reviewer_and_delivers_to_normal_tab(self):
+        review_links.add(worker='%3', reviewer='%2', reviewer_thread='0f8fad5b-d9cb-469f-a165-70867728950e',
+                         name='Review the work', agent='codex')
+        self.world.act('%1', action='claim')
+        for thread in ('0f8fad5b-d9cb-469f-a165-70867728950e', None):
+            with self.subTest(thread=thread):
+                self.world.entries[1]['thread'] = thread
+                with self.assertRaises(ValueError) as error:
+                    self.world.act('%1', action='send', pane='%2', message='Review this.')
+                self.assertEqual(str(error.exception), REVIEWER_SEND_ERROR)
+        self.assertTrue(self.world.act('%1', action='send', pane='%3', message='Fix this.')['sent'])
+        self.assertEqual(self.world.sent, [('%3', 'Fix this.')])
+
+    def test_send_delivers_to_a_tab_that_reviews_its_own_helper(self):
+        self.world.entries[2]['record'] = json.dumps(dict(owner_pane='%2', sent_at=1000))
+        review_links.add(worker='%3', reviewer='%2', reviewer_thread=None, name='Review the work', agent='codex')
+        self.world.act('%1', action='claim')
+
+        self.assertTrue(self.world.act('%1', action='send', pane='%2', message='Follow up')['sent'])
+        self.assertEqual(self.world.sent, [('%2', 'Follow up')])
+
+    def test_send_refuses_a_reviewer_when_worker_ownership_is_unreadable(self):
+        self.world.entries[2]['record'] = OSError  # The tmux read times out.
+        review_links.add(worker='%3', reviewer='%2', reviewer_thread=None, name='Review the work', agent='codex')
+        self.world.act('%1', action='claim')
+
+        with self.assertRaises(ValueError) as error:
+            self.world.act('%1', action='send', pane='%2', message='Review this.')
+        self.assertEqual(str(error.exception), REVIEWER_SEND_ERROR)
+        self.assertEqual(self.world.sent, [])
+
+    def test_send_checks_reviewer_role_on_the_fresh_target(self):
+        self.world.act('%1', action='claim')
+        entries = self.world.fresh()
+        self.world.entries[1]['helper'] = 'reviewer'
+        with self.assertRaisesRegex(ValueError, 'That tab is a reviewer'):
+            self.world.act('%1', entries=entries, action='send', pane='%2', message='Review this.')
+        self.assertEqual(self.world.sent, [])
 
     def test_send_refuses_a_tab_that_waits_on_a_prompt(self):
         self.world.act('%1', action='claim')
@@ -734,7 +789,8 @@ class TurnOutcome(unittest.TestCase):
 class OutcomeCache(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch.object(history, '_states', {}))
+        self.enterContext(patch.object(history, '_states', type(history._states)()))
+        self.enterContext(patch.object(history, '_last_thrash_warning', None))
 
     def fixture(self, agent):
         path = Path(__file__).parent / 'fixtures' / 'coordinator_failed' / f'{agent}.jsonl'
@@ -867,6 +923,20 @@ class Feed(unittest.TestCase):
         self.wait_for_send()
         self.assertEqual(len(self.world.sent), 1)
 
+    def test_a_sent_finished_report_stamps_its_tab_and_a_prompt_does_not(self):
+        stamps = []   # B1244: the tab stops "Waiting on" once its finished turn reached the coordinator
+        self.world.deliver = partial(self.world.deliver, reported=lambda *args: stamps.append(args))
+        self.world.states['%3'] = {'state': 'Approval', 'approval': {'id': 'a1', 'text': 'Bash command\nls'}}
+        self.world.tick()
+        self.world.tick(coordinator.SETTLE)
+        self.wait_for_send()
+        self.assertEqual(len(self.world.sent), 1)
+        self.assertEqual(stamps, [])
+        self.world.run_turn('%2')
+        self.wait_for_send()
+        self.assertEqual(len(self.world.sent), 2)
+        self.assertEqual([stamp[:2] for stamp in stamps], [('%2', '%1')])
+
     def test_a_codex_tab_and_a_claude_tab_join_in_one_message(self):
         self.world.replies['%3'] = 'Which branch?\n\nNeeds you: yes'
         self.world.run_turn('%2')
@@ -932,13 +1002,50 @@ class Feed(unittest.TestCase):
 
     def test_a_failed_send_keeps_the_update_and_tries_again_later(self):
         self.world.run_turn('%2')
+        queue = self.world.feed.queues['%1']
+        events = queue['events'].copy()
         self.world.fail = RuntimeError('The input box holds a draft.')
         self.wait_for_send()
+        self.assertEqual(queue['events'], events)
+        self.assertIsNotNone(queue['retry_at'])
         self.world.fail = None
         self.world.tick()
         self.assertEqual(self.world.sent, [])   # not before the retry time
         self.world.tick(coordinator.RETRY)
         self.assertEqual(len(self.world.sent), 1)
+
+    def test_guarded_send_failure_keeps_the_updates_without_retry(self):
+        for failure in (terminal.DraftUnverified(), terminal.DeliveryUncertain()):
+            with self.subTest(failure=failure):
+                world = World()
+                world.act('%1', action='claim')
+                world.tick()
+                world.run_turn('%2')
+                queue = world.feed.queues['%1']
+                events = queue['events'].copy()
+                with patch.object(world, 'deliver', wraps=world.deliver) as deliver, \
+                        contextlib.redirect_stderr(io.StringIO()) as log:
+                    world.fail = failure
+                    world.tick(coordinator.JOIN)
+                    world.fail = None
+                    world.replies['%2'] = 'Second turn from tab 2.'
+                    world.run_turn('%2')
+                    world.run_turn('%3')
+                    world.tick(coordinator.RETRY)
+                    world.tick(coordinator.RETRY)
+                deliver.assert_called_once()
+                self.assertEqual(world.sent, [])
+                self.assertEqual(queue['events'][:1], events)
+                self.assertEqual([event['pane'] for event in queue['events']], ['%2', '%2', '%3'])
+                self.assertEqual(queue['events'][1]['text'], 'Second turn from tab 2.')
+                self.assertEqual(queue['delivery_error'], str(failure))
+                self.assertIsNone(queue['retry_at'])
+                self.assertIn(str(failure), log.getvalue())
+                self.assertFalse(world.lock.locked())
+                with patch.object(coordinator, 'FEED', world.feed):
+                    self.assertEqual(world.act('%1', action='tabs')['delivery_error'], str(failure))
+                    world.entries[0]['transcript'] = 'new-chat.jsonl'
+                    self.assertNotIn('delivery_error', world.act('%1', action='tabs'))
 
     def test_a_tab_that_works_again_or_answered_prompt_is_not_reported(self):
         self.world.run_turn('%2')
@@ -949,6 +1056,93 @@ class Feed(unittest.TestCase):
         self.world.states['%3'] = 'Working'
         self.wait_for_send()
         self.assertEqual(self.world.sent, [])
+
+    def test_a_paused_queue_keeps_only_the_newest_twenty_updates(self):
+        world = self.world
+        world.run_turn('%2')
+        world.fail = terminal.DeliveryUncertain()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.wait_for_send()
+        for i in range(10, 32):
+            pane = f'%{i}'
+            world.entries.append(tab(pane))
+            world.run_turn(pane)
+        self.assertEqual([event['pane'] for event in world.feed.queues['%1']['events']],
+                         [f'%{i}' for i in range(12, 32)])
+        self.assertEqual(world.sent, [])
+
+    def test_turning_events_back_on_resumes_delivery_with_queued_updates(self):
+        for failure in (terminal.DraftUnverified(), terminal.DeliveryUncertain()):
+            with self.subTest(failure=failure):
+                world = World()
+                world.act('%1', action='claim')
+                world.run_turn('%2')
+                world.fail = failure
+                with contextlib.redirect_stderr(io.StringIO()):
+                    world.tick(coordinator.JOIN)
+                world.run_turn('%3')
+                world.fail = None
+                with patch.object(coordinator, 'FEED', world.feed):
+                    world.act('%1', action='events', events='off')
+                    world.tick(coordinator.JOIN)
+                    self.assertEqual(world.sent, [])
+                    self.assertEqual([e['pane'] for e in world.feed.queues['%1']['events']], ['%2', '%3'])
+                    world.act('%1', action='events', events='all')
+                    self.assertEqual(world.act('%1', action='tabs')['delivery_error'], str(failure))
+                    world.tick(coordinator.JOIN)
+                    self.assertNotIn('delivery_error', world.act('%1', action='tabs'))
+                self.assertEqual(len(world.sent), 1)
+                self.assertIn('`tab 2` (%2)', world.sent[0][1])
+                self.assertIn('`tab 3` (%3)', world.sent[0][1])
+
+    def test_resume_during_append_preserves_the_latest_update_from_each_tab(self):
+        for pane, expected in (
+                ('%3', ['- `tab 2` (%2) finished: First reply.', '- `tab 3` (%3) finished: Latest reply.']),
+                ('%2', ['- `tab 2` (%2) finished: Latest reply.'])):
+            with self.subTest(pane=pane):
+                world = World()
+                world.act('%1', action='claim')
+                world.replies['%2'] = 'First reply.'
+                world.run_turn('%2')
+                world.fail = terminal.DeliveryUncertain()
+                with contextlib.redirect_stderr(io.StringIO()):
+                    world.tick(coordinator.JOIN)
+                world.fail = None
+
+                class ResumeOnAppend(list):
+                    def append(self, event):
+                        world.act('%1', action='events', events='all')
+                        super().append(event)
+
+                queue = world.feed.queues['%1']
+                queue['events'] = ResumeOnAppend(queue['events'])
+                world.replies[pane] = 'Latest reply.'
+                with patch.object(coordinator, 'FEED', world.feed):
+                    world.run_turn(pane)
+                    world.tick(coordinator.JOIN)
+                [(_, report)] = world.sent
+                self.assertEqual(report.splitlines()[1:], expected)
+
+    def test_resume_coalesces_four_distinct_completions_from_one_tab_like_normal_delivery(self):
+        world = self.world
+        replies = ['First turn.', 'Second turn.', 'Third turn.', 'Fourth turn.']
+        world.replies['%2'] = replies[0]
+        world.run_turn('%2')
+        world.fail = terminal.DeliveryUncertain()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.wait_for_send()
+        for reply in replies[1:]:
+            world.replies['%2'] = reply
+            world.run_turn('%2')
+        self.assertEqual([event['text'] for event in world.feed.queues['%1']['events']], replies)
+
+        world.fail = None
+        with patch.object(coordinator, 'FEED', world.feed):
+            world.act('%1', action='events', events='all')
+        self.wait_for_send()
+
+        [(_, report)] = world.sent
+        self.assertEqual(report.splitlines()[1:], ['- `tab 2` (%2) finished: Fourth turn.'])
 
     def test_release_stops_the_feed(self):
         self.world.act('%1', action='release')
@@ -1106,10 +1300,18 @@ class Feed(unittest.TestCase):
                 self.assertIn('tab 2', world.sent[0][1])
 
     def test_release_drops_an_existing_queue_immediately(self):
-        self.world.run_turn('%2')
-        self.world.act('%1', action='release')
-        self.world.tick(0)
-        self.assertEqual((self.world.sent, self.world.feed.queues), ([], {}))
+        for paused in (False, True):
+            with self.subTest(paused=paused):
+                world = World()
+                world.act('%1', action='claim')
+                world.run_turn('%2')
+                if paused:
+                    world.fail = terminal.DeliveryUncertain()
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        world.tick(coordinator.JOIN)
+                world.act('%1', action='release')
+                world.tick(0)
+                self.assertEqual((world.sent, world.feed.queues), ([], {}))
 
     def test_a_new_chat_after_a_shell_gap_drops_the_previous_chats_queue(self):
         self.world.entries[0]['transcript'] = 'first.jsonl'
@@ -1420,6 +1622,17 @@ class Feed(unittest.TestCase):
         self.assertNotIn('rm -r build', self.world.sent[0][1])
         self.assertIn('Which branch?', self.world.sent[0][1])
 
+    def test_delivery_keeps_a_queued_approval_when_only_the_instance_changes(self):
+        approval = {'id': 'a1', 'text_id': 'text1', 'text': 'Bash command\nls'}
+        self.world.states['%2'] = {'state': 'Approval', 'approval': approval}
+        self.world.tick()
+        self.world.tick(coordinator.SETTLE)
+        self.assertEqual(len(self.world.feed.queues['%1']['events']), 1)
+        approval['id'] = 'a2'
+        self.world.tick(coordinator.JOIN)
+        self.assertEqual(len(self.world.sent), 1)
+        self.assertIn('approval: Bash command · ls', self.world.sent[0][1])
+
     def approval(self, pane, command):
         """A Codex or fallback approval: it has no id, so only its content tells two prompts apart."""
         self.world.states[pane] = {'state': 'Approval', 'approval': {'id': None, 'text': 'Bash command\n' + command}}
@@ -1521,6 +1734,158 @@ class Feed(unittest.TestCase):
         self.assertEqual(len(self.world.sent), 1)
 
 
+class PromptReplay(unittest.TestCase):
+    fixtures = Path(__file__).with_name('fixtures')
+    codex = fixtures / 'codex_0.172.0_app_signin'
+
+    def setUp(self):
+        self.enterContext(patch.object(terminal, '_attention_seen', {}))
+        self.enterContext(patch.object(terminal, 'capture_quota_notices'))
+        self.enterContext(patch.object(terminal, 'transcript_busy', return_value=True))
+        self.enterContext(patch.object(claude_hooks, 'codex_live', return_value=None))
+        self.enterContext(patch.object(terminal, 'claude_registry', return_value={'status': 'busy'}))
+        self.enterContext(own_time(terminal, monotonic=lambda: self.world.now))
+        self.start_feed()
+
+    def start_feed(self):
+        terminal._attention_seen.clear()
+        self.world = World()
+        self.world.act('%1', action='claim')
+        self.world.tick()
+
+    def poll(self, pane, frame, seconds=2):
+        entry = next(entry for entry in self.world.entries if entry['id'] == pane)
+
+        def capture(argv, **kwargs):
+            self.assertEqual(argv, [paths.TMUX, 'capture-pane', '-e', '-p', '-t', pane])
+            return SimpleNamespace(stdout=frame)
+
+        self.world.now += seconds
+        info = terminal.live_status(entry, capture)
+        self.world.states[pane] = info
+        self.world.tick(0)
+        return info
+
+    def replay(self, pane, frames, seconds, samples_per_frame=1, interval=2):
+        for index in range(seconds // interval):
+            self.poll(pane, frames[index // samples_per_frame % len(frames)], interval)
+
+    def test_codex_sign_in_reports_once_across_ten_minutes_of_redraws(self):
+        frames = [(self.codex / f'calling-{glyph}.ansi').read_text() for glyph in ('bullet', 'circle')]
+        # Fast polls see each flip. Polls that miss repaints can read the same glyph for several seconds.
+        for interval, samples_per_frame in ((3, 1), (2, 12)):
+            with self.subTest(interval=interval, samples_per_frame=samples_per_frame):
+                self.start_feed()
+                self.replay('%3', frames, 600, samples_per_frame, interval)
+                self.assertEqual(len(self.world.sent), 1)
+                _, report = self.world.sent[0]
+                self.assertIn('waits on the user: question: Sign in to this app in your browser', report)
+                next_prompt = frames[0].replace('GitHub', 'Example App')
+                self.replay('%3', [next_prompt], 50)
+                self.assertEqual(len(self.world.sent), 2)
+
+    def test_claude_question_keeps_its_alert_across_resize_and_transcript_recovery(self):
+        source = self.fixtures / 'claude_2.1.329_ask'
+        frames = [(source / f'q2-{width}.ansi').read_text() for width in (120, 22)]
+        with patch.object(terminal, '_open_claude_ask', return_value=None) as lookup:
+            self.replay('%2', frames, 180, samples_per_frame=12)
+            self.assertEqual(len(self.world.sent), 1)
+            self.assertIn('question: Which color do you pick?', self.world.sent[0][1])
+            old_id = coordinator.prompt_identity(self.world.states['%2'])
+            lookup.return_value = {
+                'id': 'color-ask', 'questions': [{
+                    'header': 'Color', 'question': 'Which color do you pick?', 'multi': False,
+                    'options': [{'label': 'Red', 'description': 'Warm color'},
+                                {'label': 'Blue', 'description': 'Cool color'}],
+                }],
+            }
+            self.replay('%2', frames, 60, samples_per_frame=12)
+            self.assertTrue(self.world.states['%2']['attention']['menu_verified'])
+            self.assertEqual(coordinator.prompt_identity(self.world.states['%2']), old_id)
+            self.assertEqual(len(self.world.sent), 1)
+
+    def test_same_prompt_reports_again_after_settled_work(self):
+        frame = (self.codex / 'calling-bullet.ansi').read_text()
+        working = (self.fixtures / 'codex_0.170.0_working/working_tool.ansi').read_text()
+        self.replay('%3', [frame], 50)
+        self.assertEqual(len(self.world.sent), 1)
+        prompt = self.world.states['%3']['attention']
+        self.assertIs(prompt['menu_verified'], False)
+        self.assertNotIn('options', prompt)
+        # An incomplete repaint has no verified prompt identity. The open rollout still says Working.
+        partial = '\n'.join(frame.splitlines()[:-4])
+        info = self.poll('%3', partial)
+        self.assertEqual(info['state'], 'Working')
+        self.assertIsNone(coordinator.prompt_identity(info))
+        self.replay('%3', [frame], 50)
+        self.assertEqual(len(self.world.sent), 1)
+        self.assertEqual(self.poll('%3', working)['state'], 'Working')
+        self.assertEqual(self.poll('%3', working, coordinator.SETTLE + 1)['state'], 'Working')
+        self.replay('%3', [frame], 50)
+        self.assertEqual(len(self.world.sent), 2)
+        for _, report in self.world.sent:
+            self.assertIn('waits on the user: question: Sign in to this app in your browser', report)
+
+    def test_restart_seeds_the_open_prompt_without_an_alert(self):
+        frame = (self.codex / 'calling-bullet.ansi').read_text()
+        self.replay('%3', [frame], 50)
+        self.assertEqual(len(self.world.sent), 1)
+        self.world.feed = coordinator.Feed(clock=lambda: self.world.now)
+        terminal._attention_seen.clear()
+        self.replay('%3', [frame], 50)
+        self.assertEqual(len(self.world.sent), 1)
+
+    def test_same_prompt_reports_again_after_settled_idle_and_short_work(self):
+        frame = (self.codex / 'calling-bullet.ansi').read_text()
+        source = self.fixtures / 'codex_0.170.0_working'
+        working = (source / 'working_tool.ansi').read_text()
+        for name in ('idle_reply_quotes_status', 'idle_interrupted'):
+            with self.subTest(frame=name):
+                self.start_feed()
+                self.replay('%3', [working], 10)
+                self.replay('%3', [frame], 50)
+                self.assertEqual(len(self.world.sent), 1)
+                self.world.replies['%3'] = 'Sign-in stopped.'
+                self.world.turns['%3'] = 2
+                with patch.object(terminal, 'transcript_busy', return_value=False):
+                    self.replay('%3', [(source / f'{name}.ansi').read_text()], 60)
+                self.assertEqual(len(self.world.sent), 2)
+                self.assertIn('finished: Sign-in stopped.', self.world.sent[-1][1])
+                self.assertEqual(self.poll('%3', working)['state'], 'Working')
+                self.replay('%3', [frame], 50)
+                self.assertEqual(len(self.world.sent), 3)
+                self.assertIn('waits on the user: question: Sign in to this app in your browser', self.world.sent[-1][1])
+
+    def test_a_queued_prompt_survives_one_non_waiting_read(self):
+        frame = (self.codex / 'calling-bullet.ansi').read_text()
+        source = self.fixtures / 'codex_0.170.0_working'
+        for state, other in (('Working', 'working_tool'), ('Idle', 'idle_interrupted')):
+            with self.subTest(state=state):
+                self.start_feed()
+                self.replay('%3', [frame], 10)
+                self.assertEqual(self.world.sent, [])
+                with patch.object(terminal, 'transcript_busy', return_value=state == 'Working'):
+                    info = self.poll('%3', (source / f'{other}.ansi').read_text(), coordinator.JOIN)
+                self.assertEqual(info['state'], state)
+                self.assertEqual(self.world.sent, [])
+                self.poll('%3', frame)
+                self.assertEqual(len(self.world.sent), 1)
+
+    def test_settled_idle_retires_a_queued_prompt_before_the_same_text_reopens(self):
+        frame = (self.codex / 'calling-bullet.ansi').read_text()
+        idle = (self.fixtures / 'codex_0.170.0_working/idle_interrupted.ansi').read_text()
+        self.world.states['%1'] = 'Working'
+        self.replay('%3', [frame], 10)
+        self.assertEqual([event['kind'] for event in self.world.feed.queues['%1']['events']], ['needs'])
+        with patch.object(terminal, 'transcript_busy', return_value=False):
+            self.replay('%3', [idle], 30)
+        self.world.states['%1'] = 'Idle'
+        self.poll('%3', frame)
+        self.assertEqual(self.world.sent, [])
+        self.replay('%3', [frame], 50)
+        self.assertEqual(len(self.world.sent), 1)
+
+
 class ServerSend(unittest.TestCase):
     """Coordinator sends use the server lock and keep terminal drafts in place."""
     entry = tab('%1', coordinator='all')
@@ -1555,6 +1920,39 @@ class ServerSend(unittest.TestCase):
         submit.assert_called_once()
         self.stash.assert_not_called()
         self.assertFalse(self.server.SEND_LOCK.locked())
+
+    def test_claude_feed_sends_private_pointer_and_keeps_the_receipt(self):
+        clock = Mock()
+        clock.monotonic.return_value = 0
+        run = Mock()
+        wire = []
+        expected = coordinator.message([{'pane': '%2', 'kind': 'needs', 'text': 'update', 'name': 'tab 2'}], 'all')
+
+        def read(*_, **_options):
+            operation = run.call_args.args[0][1]
+            if operation == 'paste-buffer':
+                wire.append(run.call_args_list[0].kwargs['input'].decode())
+                return wire[-1].splitlines()
+            return []
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(paths, 'CACHE', Path(folder)), \
+                patch.object(injected_prompts, 'ROOT', Path(folder) / 'receipts'), \
+                patch.dict(self.entry, agent_version='2.1.336', transcript=str(Path(folder) / 'status.jsonl')), \
+                self.fresh('Idle'), patch.object(self.terminal, 'verify'), \
+                patch.object(self.terminal, 'prompt_draft', side_effect=read), \
+                patch.object(self.server, 'terminal_submit', partial(self.terminal.submit, run=run)), \
+                own_time(self.terminal, sleep=clock.sleep, monotonic=clock.monotonic):
+            self.assertIsNotNone(self.deliver())
+            text = injected_prompts.strip_delivery_id(wire[0])
+            self.assertTrue(injected_prompts.has_delivery_id(wire[0]))
+            self.assertIn('coordinator update', text)
+            self.assertIn('Read', text)
+            self.assertEqual(len(wire[0].splitlines()), 3)
+            files = [path for path in Path(folder).rglob('*') if path.is_file() and path.read_text() == expected]
+            self.assertEqual(len(files), 1)
+            self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
+            self.assertIn(str(files[0]), text)
+        self.assertEqual([call.args[0][-1] for call in run.call_args_list if call.args[0][1] == 'send-keys'], ['Enter'])
 
     def test_receipt_save_failure_refuses_coordinator_status(self):
         for agent in ('claude', 'codex'):
@@ -1648,6 +2046,8 @@ def post_coordinator_send(result, moved):
     target = tab('%2', transcript='target.jsonl')
     fresh = [caller, dict(target, tmux_session='$1') if moved else target]
     with result, HTTPServer(('127.0.0.1', 0), server.Handler) as httpd, \
+            tempfile.TemporaryDirectory() as temporary, \
+            patch.object(review_links, 'FILE', Path(temporary) / 'review-links.json'), \
             patch.object(server.auth, 'token', return_value='test-token'), \
             patch.object(caller_pane, 'verify'), \
             patch.object(server, 'sessions', return_value=[caller, target]), \
@@ -1713,6 +2113,8 @@ class HookRouteTests(unittest.TestCase):
     def setUp(self):
         import server
 
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(review_links, 'FILE', Path(temporary) / 'review-links.json'))
         self.server = server
         self.world = World()
         self.world.entries[0]['coordinator'] = 'all'
@@ -1742,7 +2144,7 @@ class HookRouteTests(unittest.TestCase):
                        (server.subprocess, 'run'), (server.worktrees, 'from_body'),
                        (server.audit, 'acting'), (server.audit, 'record'), (server.undo_store, 'step')]
             mocks = [stack.enter_context(patch.object(module, name)) for module, name in effects]
-            for action in ('claim', 'release', 'events', 'tabs', 'reply', 'send'):
+            for action in ('claim', 'release', 'events', 'tabs', 'reply', 'send', 'close', 'dismiss'):
                 for claimed in ('%1', '%3'):
                     for error, status, message in (
                             (caller_pane.Mismatch, 403, caller_pane.MISMATCH_MESSAGE.format(claimed=claimed)),
@@ -1764,7 +2166,7 @@ class HookRouteTests(unittest.TestCase):
         self.verify.assert_not_called()
 
     def test_verified_caller_can_list_its_session_tabs(self):
-        with patch.object(self.server, 'sessions', self.world.fresh), \
+        with patch.object(self.server, 'current_sessions', self.world.fresh), \
                 patch.object(self.server, 'shared_status', self.world.status), \
                 patch.object(self.server, 'last_reply', self.world.last_reply), \
                 patch.object(self.server, 'timeline', return_value={}):
@@ -1772,15 +2174,64 @@ class HookRouteTests(unittest.TestCase):
         self.assertEqual(status, 200, body)
         self.assertEqual({entry['pane'] for entry in body['tabs']}, {'%2', '%3'})
 
+    def test_tidy_routes_audit_transition_refusals_under_the_send_lock(self):
+        server = self.server
+        lease = pane_transition.claim('%2', pane_transition.WAKING, 10)
+        self.addCleanup(lease.release)
+
+        def fresh():
+            self.assertTrue(server.SEND_LOCK.locked())
+            return self.world.fresh()
+
+        with patch.object(server, 'fresh_sessions', fresh), \
+                patch.object(helper_tabs, 'load', return_value=(True, None)), patch.object(audit, 'record') as record:
+            for action in ('close', 'dismiss'):
+                with self.subTest(action=action):
+                    self.assertEqual(self.request(action), (409, {'error': pane_transition.WAKING}))
+                    self.assertEqual(record.call_args.args[0], 'tab.tidy')
+                    self.assertEqual(record.call_args.kwargs['action'], action)
+                    self.assertEqual(record.call_args.kwargs['outcome'], 'refused')
+                    self.assertEqual(record.call_args.kwargs['authority'], 'coordinator')
+                    self.assertFalse(server.SEND_LOCK.locked())
+            self.assertEqual(record.call_count, 2)
+
+    def test_tidy_routes_pass_current_turn_proof_lookups(self):
+        for action, reply in (('close', {'closed': '%2'}), ('dismiss', {'accepted': True})):
+            with self.subTest(action=action), patch.object(self.server.tab_tidy, 'act', return_value=reply) as act:
+                self.assertEqual(self.request(action), (200, reply))
+                self.assertIs(act.call_args.kwargs['user_prompt_at'], self.server.task_user_prompt_at)
+                self.assertIs(act.call_args.kwargs['last_turn'], self.server.last_turn)
+
+    def test_coordinator_dismisses_the_verified_dialog_through_the_hook(self):
+        server = self.server
+        self.world.entries[1].update(agent='codex', agent_version='0.172.0')
+        frame = (Path(__file__).parent / 'fixtures/codex_0.172.0_app_signin/calling-circle.ansi').read_text()
+
+        def choose(target, choice, **details):
+            self.assertTrue(server.SEND_LOCK.locked())
+            self.assertEqual((target['id'], choice, details['label']), ('%2', 2, 'Back'))
+            menu = terminal.verified_numbered_menu(target, frame, dialog='app-signin')
+            self.assertEqual(details['revision'], terminal.menu_digest(menu))
+
+        with patch.object(server, 'fresh_sessions', self.world.fresh), \
+                patch.object(server.auto_resume, 'server_id', return_value=('up', '17:30')), \
+                patch.object(helper_tabs, 'load', return_value=(True, None)), \
+                patch.object(audit, 'record'), \
+                patch.object(terminal, 'capture', return_value=frame), \
+                patch.object(terminal, 'menu_choose', side_effect=choose) as menu_choose:
+            self.assertEqual(self.request('dismiss'), (200, {'accepted': True}))
+        menu_choose.assert_called_once()
+        self.assertFalse(server.SEND_LOCK.locked())
+
     def test_send_records_the_verified_actor(self):
-        def send(entry, message, state, *, held):
+        def send(entry, message, state, *, held, resume_check=None):  # B577: a resume command checks Sleep first.
             audit.record('test.send', 'Sent a coordinator message', pane=entry['id'])
             return self.world.send(entry, message, state)
 
         with tempfile.TemporaryDirectory() as config, patch.object(audit.paths, 'CONFIG', Path(config)), \
                 patch.dict(audit.KINDS, {'test.send': 'tabs'}), \
                 patch.object(audit, '_tab_name', return_value=(None, None)), \
-                patch.object(self.server, 'sessions', self.world.fresh), \
+                patch.object(self.server, 'current_sessions', self.world.fresh), \
                 patch.object(self.server, 'fresh_sessions', self.world.fresh), \
                 patch.object(self.server, 'shared_status', self.world.status), \
                 patch.object(self.server, 'fresh_status', self.world.fresh_status), \
@@ -1856,6 +2307,14 @@ class BrowserRoleRoute(unittest.TestCase):
 
 
 class Cli(unittest.TestCase):
+    def test_tidy_commands_only_take_a_pane(self):
+        for action in ('close', 'dismiss'):
+            with self.subTest(action=action):
+                self.assertEqual(cli.arguments([action, '--pane', '%2']), {'action': action, 'pane': '%2'})
+                for args in ([], ['--pane', '%2', '2'], ['--pane', '%2', '--choice', '2']):
+                    with self.assertRaises(ValueError):
+                        cli.arguments([action, *args])
+
     def test_arguments(self):
         self.assertEqual(cli.arguments(['claim']), {'action': 'claim'})
         self.assertEqual(cli.arguments(['claim', '--events', 'needs', '--take']),

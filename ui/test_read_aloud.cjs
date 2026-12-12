@@ -1,7 +1,7 @@
 // Read aloud uses the real chat UI and Web Audio, with fixture-only API routes.
 const http = require('node:http'), fs = require('node:fs/promises'), path = require('node:path')
 const assert = require('node:assert/strict')
-const { getBrowser, emptyApiFixtures } = require('./browser_test_helper.cjs')
+const { getBrowser, emptyApiFixtures, prefsStore } = require('./browser_test_helper.cjs')
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
 const sentences = [
@@ -14,11 +14,13 @@ const reply = sentences.join(' ')
 const fixture = {
   'autonomy/review': emptyApiFixtures['autonomy/review'],
   catalog: { commands: [], plugins: [], mcp: [], note: '' },
+  'friday-notes': emptyApiFixtures['friday-notes'],
+  'friday-think': emptyApiFixtures['friday-think'],
   reminders: emptyApiFixtures.reminders,
+  'saved-layouts': emptyApiFixtures['saved-layouts'],
   undo: emptyApiFixtures.undo,
   sessions: { sessions: [{ id: '%1', tmux_session: '$1', label: 'project:0.1', pane_name: 'Read aloud', agent: 'claude', dir: '/srv/project', state: 'Idle', writable: true, thread: 't1', approval: null, ask: null }], default_thread: 't1' },
   chat: { messages: [{ id: 'u1', role: 'user', text: 'Check the statements', time: new Date().toISOString() }, { id: 'a1', role: 'assistant', text: reply, time: new Date().toISOString() }], busy: false, thread: 't1', agent: 'claude', writable: true, session: '%1', earlier: 0, limit: 100, state: 'Idle', approval: null },
-  prefs: { prefs: {}, version: 1 },
   footer: { observed: true, model: 'Opus 5.5', mode: 'default', notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
@@ -74,11 +76,13 @@ function silenceWav() {
   try {
     page.setDefaultTimeout(5000)
     await context.routeWebSocket('**/*', socket => socket.close())
+    const prefs = prefsStore()
     await context.route('**/*', async route => {
       const url = new URL(route.request().url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.startsWith('/mobile/api/')) {
         const ep = url.pathname.slice(12)
+        if (ep === 'prefs') return route.fulfill({ json: route.request().method() === 'GET' ? prefs.get() : prefs.post(route.request().postDataJSON()) })
         if (ep === 'tts') {
           const request = route.request()
           requests.push({ text: request.postDataJSON().text, method: request.method(), headers: request.headers() })
@@ -109,16 +113,16 @@ function silenceWav() {
       return route.abort()
     })
     await context.addInitScript(() => {
-      const params = new URLSearchParams(location.search)
-      const autoRead = params.has('auto-read')
-      localStorage.clear()
-      localStorage.setItem('tmux-chat.prefs.synced', '1')
-      localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'system', voiceOff: !autoRead, voiceSound: false, readAloud: autoRead, handsFree: autoRead && !params.has('no-hands-free') }))
-      window.__voice = { events: [], utterances: [], primes: 0, unlocked: false, micOpens: [] }
+      window.__voice = { events: [], utterances: [], primes: 0, unlocked: false, micOpens: [], order: [] }
       const { events, utterances } = window.__voice
       const voice = window.__voice
       const now = () => performance.timeOrigin + performance.now()
       addEventListener('focus', () => { voice.focuses = (voice.focuses ?? 0) + 1 })
+      // Other tabs may save their own prefs. Count only a clear or a change of the voice prefs that this test seeds.
+      const seeded = text => { try { const { voiceOff, voiceSound, readAloud, handsFree } = JSON.parse(text ?? '{}'); return JSON.stringify([voiceOff, voiceSound, readAloud, handsFree]) } catch { return text } }
+      addEventListener('storage', event => {
+        if (event.key === null || (event.key === 'tmux-chat.prefs.v1' && seeded(event.oldValue) !== seeded(event.newValue))) voice.prefWrites = (voice.prefWrites ?? 0) + 1
+      })
       const Channel = BroadcastChannel
       window.BroadcastChannel = class extends Channel {
         set onmessage(listener) {
@@ -134,12 +138,28 @@ function silenceWav() {
       navigator.locks.request = (name, options, callback) => {
         if (name === 'tether-read-aloud-play' && options.mode === 'exclusive') { voice.playWaitAt = now(); voice.playWaitPerf = performance.now() }
         if (name === 'tether-read-aloud-play' && options.mode === 'exclusive' && voice.rejectPlay) return Promise.reject(new DOMException('Fixture rejects the play lock', 'NotSupportedError'))
+        if (name === 'tether-read-aloud-play' && options.mode === 'shared') {
+          const inner = callback
+          callback = lock => {
+            const result = inner(lock)
+            Promise.resolve(result).finally(() => voice.order.push('released'))
+            return result
+          }
+        }
+        if (name === 'tether-read-aloud-play' && options.mode === 'exclusive') {
+          const inner = callback
+          callback = lock => {
+            voice.order.push('granted')
+            return inner(lock)
+          }
+        }
         return request(name, options, callback)
       }
       const query = navigator.locks.query.bind(navigator.locks)
       let mic
       navigator.mediaDevices.getUserMedia = async () => {
         const at = now()
+        voice.order.push('mic')
         const { held } = await query()
         voice.micOpens.push({
           at,
@@ -157,11 +177,17 @@ function silenceWav() {
         }
         return fetch(input, init)
       }
+      const createBufferSource = BaseAudioContext.prototype.createBufferSource
+      BaseAudioContext.prototype.createBufferSource = function () {
+        const node = createBufferSource.call(this)
+        node.addEventListener('ended', () => voice.order.push('ended'), { once: true })
+        return node
+      }
       const start = AudioBufferSourceNode.prototype.start
       AudioBufferSourceNode.prototype.start = function (...args) {
         events.push('start')
         if (window.__voice.loopClip) this.loop = true
-        this.addEventListener('ended', () => { events.push('end'); voice.endedAt = now() }, { once: true })
+        this.addEventListener('ended', () => events.push('end'), { once: true })
         return start.apply(this, args)
       }
       Object.defineProperty(window, 'speechSynthesis', { value: {
@@ -184,6 +210,14 @@ function silenceWav() {
         },
       } })
       window.SpeechSynthesisUtterance = class { constructor(text) { this.text = text } }
+    })
+    await page.addInitScript(() => {
+      const params = new URLSearchParams(location.search)
+      const autoRead = params.has('auto-read')
+      localStorage.clear()
+      indexedDB.deleteDatabase('tether-prefs')
+      localStorage.setItem('tmux-chat.prefs.synced', '1')
+      localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'system', voiceOff: !autoRead, voiceSound: false, readAloud: autoRead, handsFree: autoRead && !params.has('no-hands-free') }))
     })
 
     const actions = page.locator('.chat-page .assistant-message .message-actions').last()
@@ -329,6 +363,7 @@ function silenceWav() {
     const openLive = async tab => {
       await tab.getByRole('button', { name: /^More/ }).click()
       await tab.getByRole('menuitem', { name: /Friday/ }).click()
+      await tab.getByRole('button', { name: 'Call Friday' }).click()
       await tab.getByRole('dialog', { name: 'Friday Live mode' }).waitFor()
     }
     const closeLive = async tab => {
@@ -337,11 +372,11 @@ function silenceWav() {
       await live.waitFor({ state: 'detached' })
     }
     const waitForMic = (tab, count) => tab.waitForFunction(count => window.__voice.micOpens.length === count, count, { timeout: 5000 })
+    await page.setViewportSize({ width: 1280, height: 844 })
+    await load('The chat is open.', true, false)
     holder = await context.newPage()
     holder.setDefaultTimeout(5000)
     await holder.goto(`${origin}/chat/?session=%251&auto-read&no-hands-free`)
-    await page.setViewportSize({ width: 1280, height: 844 })
-    await load('The chat is open.', true, false)
     await page.bringToFront()
     requests.length = 0
     failureAt = -1
@@ -372,15 +407,25 @@ function silenceWav() {
     await page.bringToFront()
     await page.waitForFunction(() => window.__voice.events.includes('end'))
     await waitForMic(holder, 1)
+    const holderOrder = await holder.evaluate(() => window.__voice.order)
     const [firstMic] = await holder.evaluate(() => window.__voice.micOpens)
+    const holderPrefWrites = await page.evaluate(() => window.__voice.prefWrites ?? 0)
     await checkHeldButton()
     const remoteBaseline = await voice()
     check('Live waits for a playing tab to stop when the hold message is delayed', () => {
       assert.equal(firstMic.held, true)
       assert.equal(firstMic.reading, false)
-      assert.ok(remoteBaseline.endedAt <= firstMic.at)
+      // Web Locks grants the holder's exclusive lock after the page releases its shared lock.
+      // The page's end and release and the holder's grant and mic order the clip end before the mic without comparing clocks.
+      const { order } = remoteBaseline
+      const ended = order.indexOf('ended')
+      assert.ok(ended >= 0 && order.indexOf('released', ended) > ended)
+      assert.ok(!order.slice(0, ended).includes('released'))
+      const granted = holderOrder.indexOf('granted')
+      assert.ok(granted >= 0 && granted < holderOrder.indexOf('mic'))
     })
     check('another tab stops the current clip and disables the button on desktop', () => {
+      assert.equal(holderPrefWrites, 0)
       assert.deepEqual(requests.map(request => request.text), [beforeHold])
       assert.deepEqual(remoteBaseline.micOpens, [])
     })
@@ -458,9 +503,8 @@ function silenceWav() {
     await page.setViewportSize({ width: 320, height: 844 })
     await load('The phone chat is open.', true)
     requests.length = 0
-    const briefing = page.waitForRequest(request => request.url().endsWith('/mobile/api/live/brief'))
     await openLive(page)
-    await briefing
+    await waitForMic(page, 1)
     await checkHeldButton()
     const localBaseline = await voice()
     const localSkipped = 'This reply arrives while this tab has the Live microphone.'
@@ -495,10 +539,16 @@ function silenceWav() {
     await starter.clock.install()
     await starter.goto(`${origin}/chat/?session=%251&auto-read&no-hands-free`)
     await starter.getByText('The phone reads the next reply after Live mode ends.').first().waitFor()
+    const starterPrefWrites = await page.evaluate(() => window.__voice.prefWrites ?? 0)
+    // Open the Friday page first so lazy-loading it does not race with the paused clock below.
+    await starter.getByRole('button', { name: /^More/ }).click()
+    await starter.getByRole('menuitem', { name: /Friday/ }).click()
+    const callFriday = starter.getByRole('button', { name: 'Call Friday' })
+    await callFriday.waitFor()
     // Stop the page clock before Live starts. The target is 60 s ahead, so the real time that passes before the call
     // cannot reach it. Then move the clock in 100 ms steps until the hold waits for the play lock.
     await starter.clock.pauseAt(await starter.evaluate(() => Date.now() + 60000))
-    const opened = openLive(starter)
+    const opened = callFriday.click().then(() => starter.getByRole('dialog', { name: 'Friday Live mode' }).waitFor())
     for (let step = 0; step < 100 && !(await starter.evaluate(() => !!window.__voice.playWaitPerf)); step++) await starter.clock.runFor(100)
     await opened
     const live = starter.getByRole('dialog', { name: 'Friday Live mode' })
@@ -528,6 +578,7 @@ function silenceWav() {
     await starter.clock.runFor(60000)
     const later = await stoppedState()
     check('a reader that never stops: Live gives up at the deadline, keeps the mic closed, releases its hold and says what to do', () => {
+      assert.equal(starterPrefWrites, 0)
       assert.deepEqual(waiting, { micOpens: 0, alert: false, playWaits: 1 })
       assert.deepEqual(gaveUp, {
         text: 'Another Tether tab is still playing audio. Stop it there, then press Start again.',

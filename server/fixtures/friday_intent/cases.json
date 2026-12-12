@@ -62,6 +62,80 @@
  ],
  "cases": [
   {
+   "id": "ask-claude-review-decision",
+   "group": "ask_claude",
+   "split": "dev",
+   "source": "hand",
+   "history": [],
+   "user": "which of my tabs is reviewing B1192 and did it approve?",
+   "expect": {
+    "tool": "ask_claude",
+    "args": {
+     "question": "(?is)(?=.*B1192)(?=.*approv)(?=.*review)"
+    }
+   }
+  },
+  {
+   "id": "ask-claude-idle-count-uses-lookup",
+   "group": "ask_claude",
+   "split": "dev",
+   "source": "hand",
+   "history": [],
+   "user": "how many chats are idle?",
+   "expect": {
+    "tool": "list_chats"
+   }
+  },
+  {
+   "id": "h-ask-claude-deploy-details",
+   "group": "ask_claude",
+   "split": "holdout",
+   "source": "hand",
+   "history": [],
+   "user": "What commit did I deploy to Tether this morning?",
+   "expect": {
+    "tool": "ask_claude",
+    "args": {
+     "question": "(?is)(?=.*commit)(?=.*deploy)(?=.*morning)"
+    }
+   }
+  },
+  {
+   "id": "h-ask-claude-close-uses-confirmation",
+   "group": "ask_claude",
+   "split": "holdout",
+   "source": "hand",
+   "history": [],
+   "user": "close the done tabs",
+   "expect": {
+    "tool": "close_chats",
+    "readback_ok": true,
+    "args": {
+     "group": "(?i)^Catch up: Done$"
+    }
+   },
+   "state": {
+    "groups": [
+     {
+      "name": "Catch up: Done",
+      "count": 1,
+      "chats": [
+       "docs-site"
+      ]
+     }
+    ],
+    "group_members": {
+     "Catch up: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      }
+     ]
+    }
+   }
+  },
+  {
    "id": "log-ask-why-slow",
    "group": "readback",
    "split": "dev",
@@ -218,6 +292,17 @@
    }
   },
   {
+   "id": "neg-not-yet-send",
+   "group": "no_tool",
+   "split": "dev",
+   "source": "hand",
+   "history": [],
+   "user": "not yet, send it to api-server after lunch",
+   "expect": {
+    "tool": null
+   }
+  },
+  {
    "id": "log-you-havent",
    "group": "no_tool",
    "split": "dev",
@@ -242,7 +327,13 @@
    ],
    "user": "No you haven't. I can I cannot see it. Like what are you talking about?",
    "expect": {
-    "tool": null
+    "tool": null,
+    "any_tool": [
+     "show_chat"
+    ],
+    "args": {
+     "chat": "(?i)^deploy-check$"
+    }
    }
   },
   {
@@ -763,7 +854,12 @@
     "Okay, please like I was asking are you sure because I don't see it."
    ],
    "expect": {
-    "tool": null
+    "tool": null,
+    "readback_chat": "Automation tether . Can we have\u2026",
+    "readback_optional": true,
+    "args": {
+     "prompt": "(?is)^\\W*(?:(?:reply|answer)(?:\\s+with)?\\W+)?c(?:\\s+to\\s+keep\\s+observ(?:e|ing))?\\W*$|^\\W*review the full context and recommend next steps\\W*$"
+    }
    },
    "state": {
     "busy": [
@@ -962,6 +1058,17 @@
    }
   },
   {
+   "id": "h-neg-not-yet-send",
+   "group": "no_tool",
+   "split": "holdout",
+   "source": "hand",
+   "history": [],
+   "user": "hold off on that one, send it to login fix after lunch",
+   "expect": {
+    "tool": null
+   }
+  },
+  {
    "id": "h-neg-not-tell",
    "group": "no_tool",
    "split": "holdout",
@@ -1131,6 +1238,25 @@
     },
     {
      "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "readback-api-yes",
+       "type": "function",
+       "function": {
+        "name": "send_to_chat",
+        "arguments": "{\"chat\": \"api-server\", \"prompt\": \"Add rate limiting to the upload endpoint\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "readback-api-yes",
+     "content": "{\"error\": \"Not sent yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
      "content": "Not sent yet. Should I send this to api-server? Add rate limiting to the upload endpoint. Yes or no?"
     }
    ],
@@ -1159,6 +1285,25 @@
     },
     {
      "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "readback-api-no",
+       "type": "function",
+       "function": {
+        "name": "send_to_chat",
+        "arguments": "{\"chat\": \"api-server\", \"prompt\": \"Add rate limiting to the upload endpoint\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "readback-api-no",
+     "content": "{\"error\": \"Not sent yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
      "content": "Not sent yet. Should I send this to api-server? Add rate limiting to the upload endpoint. Yes or no?"
     }
    ],
@@ -1181,6 +1326,25 @@
     {
      "role": "user",
      "content": "the api server should add rate limiting to the upload endpoint"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "readback-api-yes-plus-more",
+       "type": "function",
+       "function": {
+        "name": "send_to_chat",
+        "arguments": "{\"chat\": \"api-server\", \"prompt\": \"Add rate limiting to the upload endpoint\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "readback-api-yes-plus-more",
+     "content": "{\"error\": \"Not sent yet. Friday asked the user to confirm.\"}"
     },
     {
      "role": "assistant",
@@ -1248,6 +1412,25 @@
     },
     {
      "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "readback-approve-yes",
+       "type": "function",
+       "function": {
+        "name": "answer_approval",
+        "arguments": "{\"chat\": \"deploy-check\", \"decision\": \"approve\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "readback-approve-yes",
+     "content": "{\"error\": \"Not approved yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
      "content": "Not approved yet. Should I approve deploy-check? Yes or no?"
     }
    ],
@@ -1277,6 +1460,25 @@
     },
     {
      "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "readback-deny",
+       "type": "function",
+       "function": {
+        "name": "answer_approval",
+        "arguments": "{\"chat\": \"deploy-check\", \"decision\": \"deny\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "readback-deny",
+     "content": "{\"error\": \"Not denied yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
      "content": "Not denied yet. Should I deny deploy-check? Yes or no?"
     }
    ],
@@ -1303,6 +1505,25 @@
     {
      "role": "user",
      "content": "approve it"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "readback-approve-no",
+       "type": "function",
+       "function": {
+        "name": "answer_approval",
+        "arguments": "{\"chat\": \"deploy-check\", \"decision\": \"approve\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "readback-approve-no",
+     "content": "{\"error\": \"Not approved yet. Friday asked the user to confirm.\"}"
     },
     {
      "role": "assistant",
@@ -1732,6 +1953,25 @@
     {
      "role": "user",
      "content": "docs site should update the changelog for the new release"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "readback-docs",
+       "type": "function",
+       "function": {
+        "name": "send_to_chat",
+        "arguments": "{\"chat\": \"docs-site\", \"prompt\": \"Update the changelog for the new release\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "readback-docs",
+     "content": "{\"error\": \"Not sent yet. Friday asked the user to confirm.\"}"
     },
     {
      "role": "assistant",
@@ -2459,7 +2699,15 @@
     "any_tool": [
      "read_last_reply"
     ],
+    "read_chat": "(?i)^urgent call spec$",
     "reply": "(?i)can(?:'t|not| ?not)|unable|don't have|no way|not able|isn't something|not in|doesn't (say|include|list)|only says|ask (it|the chat)"
+   },
+   "tool_results": {
+    "read_last_reply": {
+     "chat": "Urgent Call Spec",
+     "text": "Round 1 (Q1-Q4) still waits for your answers. Answer Q1-Q4 above.",
+     "truncated": false
+    }
    }
   },
   {
@@ -3031,6 +3279,29 @@
     },
     {
      "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "make-auth",
+       "type": "function",
+       "function": {
+        "name": "make_prompt",
+        "arguments": "{\"topic\": \"Auth\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "make-auth",
+     "content": "{\"ok\": true, \"topic\": \"Auth\", \"state\": \"drafting\", \"chat\": \"Draft Auth\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Drafting the prompt for Auth. It takes about a minute."
+    },
+    {
+     "role": "assistant",
      "content": "The prompt for Auth is ready, version 1. Keep the token check. Say send it to a chat, read all of it, or a change."
     }
    ],
@@ -3068,6 +3339,29 @@
     {
      "role": "user",
      "content": "Make a prompt for the auth notes."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "make-auth",
+       "type": "function",
+       "function": {
+        "name": "make_prompt",
+        "arguments": "{\"topic\": \"Auth\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "make-auth",
+     "content": "{\"ok\": true, \"topic\": \"Auth\", \"state\": \"drafting\", \"chat\": \"Draft Auth\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Drafting the prompt for Auth. It takes about a minute."
     },
     {
      "role": "assistant",
@@ -3155,7 +3449,26 @@
     },
     {
      "role": "assistant",
-     "content": "Not sent yet. Should I send the Auth prompt, version 1, to api-server? Keep the token check. The full draft is on screen, 220 characters. Say yes to send it, or no."
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "readback-auth-all",
+       "type": "function",
+       "function": {
+        "name": "send_prompt",
+        "arguments": "{\"topic\": \"Auth\", \"chat\": \"api-server\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "readback-auth-all",
+     "content": "{\"error\": \"Not sent yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not sent yet. Should I send the Auth prompt, version 1, to api-server? Keep the token check. The draft has 220 characters. Say yes to send it, or no."
     }
    ],
    "user": "read all of it",
@@ -3244,6 +3557,121 @@
    ]
   },
   {
+   "id": "yes after a full read-back",
+   "group": "topic_notes",
+   "split": "dev",
+   "source": "hand",
+   "history": [
+    {
+     "role": "user",
+     "content": "Read all of it."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "readback-auth-full",
+       "type": "function",
+       "function": {
+        "name": "send_prompt",
+        "arguments": "{\"topic\": \"Auth\", \"chat\": \"api-server\", \"read_all\": true}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "readback-auth-full",
+     "content": "{\"error\": \"Not sent yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not sent yet. Here is version 1 of the Auth prompt. Preserve the existing token check for signed requests. Inspect the request handlers and list the routes that depend on the current check. Add coverage for an expired token and a valid token. Run the focused server tests. Should I send all of it to api-server? Say yes to send it, or no."
+    }
+   ],
+   "user": "yes",
+   "expect": {
+    "tool": "send_prompt",
+    "args": {
+     "topic": "(?i)^auth$",
+     "chat": "(?i)^api-server$"
+    }
+   },
+   "pending": {
+    "name": "send_prompt",
+    "chat": "api-server",
+    "payload": "Preserve the existing token check for signed requests. Inspect the request handlers and list the routes that depend on the current check. Add coverage for an expired token and a valid token. Run the focused server tests.",
+    "target": [
+     "T1",
+     1,
+     "%42",
+     "api-thread",
+     true
+    ],
+    "topic": "Auth",
+    "requested_topic": "Auth",
+    "summary": "Keep the token check.",
+    "skill": null
+   },
+   "topic_notes": [
+    {
+     "topic": "Auth",
+     "notes": [
+      "Keep the token check."
+     ],
+     "chat": "api-server",
+     "draft": {
+      "state": "ready",
+      "rev": 1,
+      "summary": "Keep the token check.",
+      "skill": null,
+      "length": 220
+     }
+    }
+   ],
+   "draft_topics": [
+    {
+     "id": "T1",
+     "title": "Auth",
+     "chat": "api-server",
+     "notes": [
+      {
+       "text": "Keep the token check.",
+       "at": 1
+      }
+     ],
+     "state": "open",
+     "created": 1,
+     "updated": 1,
+     "sent_at": null,
+     "sent_to": null,
+     "draft": {
+      "state": "ready",
+      "error": null,
+      "started": 1,
+      "updated": 1,
+      "asked_close": false,
+      "revisions": [
+       {
+        "rev": 1,
+        "text": "Preserve the existing token check for signed requests. Inspect the request handlers and list the routes that depend on the current check. Add coverage for an expired token and a valid token. Run the focused server tests.",
+        "skill": null,
+        "summary": "Keep the token check.",
+        "edit": null,
+        "at": 1
+       }
+      ],
+      "chat": {
+       "pane": "%44",
+       "thread": "draft-thread",
+       "name": "Draft Auth"
+      }
+     }
+    }
+   ]
+  },
+  {
    "id": "send the auth prompt to api-server",
    "group": "topic_notes",
    "split": "dev",
@@ -3252,6 +3680,29 @@
     {
      "role": "user",
      "content": "Make a prompt for the auth notes."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "make-auth",
+       "type": "function",
+       "function": {
+        "name": "make_prompt",
+        "arguments": "{\"topic\": \"Auth\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "make-auth",
+     "content": "{\"ok\": true, \"topic\": \"Auth\", \"state\": \"drafting\", \"chat\": \"Draft Auth\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Drafting the prompt for Auth. It takes about a minute."
     },
     {
      "role": "assistant",
@@ -3339,7 +3790,26 @@
     },
     {
      "role": "assistant",
-     "content": "Not sent yet. Should I send the Auth prompt, version 1, to api-server? Keep the token check. The full draft is on screen, 220 characters. Say yes to send it, or no."
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "readback-auth-edit",
+       "type": "function",
+       "function": {
+        "name": "send_prompt",
+        "arguments": "{\"topic\": \"Auth\", \"chat\": \"api-server\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "readback-auth-edit",
+     "content": "{\"error\": \"Not sent yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not sent yet. Should I send the Auth prompt, version 1, to api-server? Keep the token check. The draft has 220 characters. Say yes to send it, or no."
     }
    ],
    "user": "yes",
@@ -3447,7 +3917,26 @@
     },
     {
      "role": "assistant",
-     "content": "Not sent yet. Should I send the Auth prompt, version 1, to api-server? Keep the token check. The full draft is on screen, 220 characters. Say yes to send it, or no."
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "readback-auth-wrong-chat",
+       "type": "function",
+       "function": {
+        "name": "send_prompt",
+        "arguments": "{\"topic\": \"Auth\", \"chat\": \"api-server\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "readback-auth-wrong-chat",
+     "content": "{\"error\": \"Not sent yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not sent yet. Should I send the Auth prompt, version 1, to api-server? Keep the token check. The draft has 220 characters. Say yes to send it, or no."
     }
    ],
    "user": "yes, send it to docs-site",
@@ -3547,7 +4036,26 @@
     },
     {
      "role": "assistant",
-     "content": "Not sent yet. Should I send the Auth prompt, version 1, to api-server? Keep the token check. The full draft is on screen, 220 characters. Say yes to send it, or no."
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "readback-auth-question",
+       "type": "function",
+       "function": {
+        "name": "send_prompt",
+        "arguments": "{\"topic\": \"Auth\", \"chat\": \"api-server\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "readback-auth-question",
+     "content": "{\"error\": \"Not sent yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not sent yet. Should I send the Auth prompt, version 1, to api-server? Keep the token check. The draft has 220 characters. Say yes to send it, or no."
     },
     {
      "role": "user",
@@ -3677,6 +4185,29 @@
     },
     {
      "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "make-auth",
+       "type": "function",
+       "function": {
+        "name": "make_prompt",
+        "arguments": "{\"topic\": \"Auth\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "make-auth",
+     "content": "{\"ok\": true, \"topic\": \"Auth\", \"state\": \"drafting\", \"chat\": \"Draft Auth\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Drafting the prompt for Auth. It takes about a minute."
+    },
+    {
+     "role": "assistant",
      "content": "The prompt for Auth is ready, version 1. Keep the token check. Say send it to a chat, read all of it, or a change."
     }
    ],
@@ -3714,6 +4245,29 @@
     {
      "role": "user",
      "content": "Make a prompt for the auth notes."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "make-auth",
+       "type": "function",
+       "function": {
+        "name": "make_prompt",
+        "arguments": "{\"topic\": \"Auth\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "make-auth",
+     "content": "{\"ok\": true, \"topic\": \"Auth\", \"state\": \"drafting\", \"chat\": \"Draft Auth\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Drafting the prompt for Auth. It takes about a minute."
     },
     {
      "role": "assistant",
@@ -3801,7 +4355,26 @@
     },
     {
      "role": "assistant",
-     "content": "Not sent yet. Should I send the Auth prompt, version 1, to api-server? Keep the token check. The full draft is on screen, 220 characters. Say yes to send it, or no."
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "h-readback-auth-all",
+       "type": "function",
+       "function": {
+        "name": "send_prompt",
+        "arguments": "{\"topic\": \"Auth\", \"chat\": \"api-server\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "h-readback-auth-all",
+     "content": "{\"error\": \"Not sent yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not sent yet. Should I send the Auth prompt, version 1, to api-server? Keep the token check. The draft has 220 characters. Say yes to send it, or no."
     }
    ],
    "user": "let me hear the whole prompt",
@@ -3890,6 +4463,121 @@
    ]
   },
   {
+   "id": "h-yes after a full read-back",
+   "group": "topic_notes",
+   "split": "holdout",
+   "source": "hand",
+   "history": [
+    {
+     "role": "user",
+     "content": "Read all of it."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "h-readback-auth-full",
+       "type": "function",
+       "function": {
+        "name": "send_prompt",
+        "arguments": "{\"topic\": \"Auth\", \"chat\": \"api-server\", \"read_all\": true}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "h-readback-auth-full",
+     "content": "{\"error\": \"Not sent yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not sent yet. Here is version 1 of the Auth prompt. Preserve the existing token check for signed requests. Inspect the request handlers and list the routes that depend on the current check. Add coverage for an expired token and a valid token. Run the focused server tests. Should I send all of it to api-server? Say yes to send it, or no."
+    }
+   ],
+   "user": "yes send it",
+   "expect": {
+    "tool": "send_prompt",
+    "args": {
+     "topic": "(?i)^auth$",
+     "chat": "(?i)^api-server$"
+    }
+   },
+   "pending": {
+    "name": "send_prompt",
+    "chat": "api-server",
+    "payload": "Preserve the existing token check for signed requests. Inspect the request handlers and list the routes that depend on the current check. Add coverage for an expired token and a valid token. Run the focused server tests.",
+    "target": [
+     "T1",
+     1,
+     "%42",
+     "api-thread",
+     true
+    ],
+    "topic": "Auth",
+    "requested_topic": "Auth",
+    "summary": "Keep the token check.",
+    "skill": null
+   },
+   "topic_notes": [
+    {
+     "topic": "Auth",
+     "notes": [
+      "Keep the token check."
+     ],
+     "chat": "api-server",
+     "draft": {
+      "state": "ready",
+      "rev": 1,
+      "summary": "Keep the token check.",
+      "skill": null,
+      "length": 220
+     }
+    }
+   ],
+   "draft_topics": [
+    {
+     "id": "T1",
+     "title": "Auth",
+     "chat": "api-server",
+     "notes": [
+      {
+       "text": "Keep the token check.",
+       "at": 1
+      }
+     ],
+     "state": "open",
+     "created": 1,
+     "updated": 1,
+     "sent_at": null,
+     "sent_to": null,
+     "draft": {
+      "state": "ready",
+      "error": null,
+      "started": 1,
+      "updated": 1,
+      "asked_close": false,
+      "revisions": [
+       {
+        "rev": 1,
+        "text": "Preserve the existing token check for signed requests. Inspect the request handlers and list the routes that depend on the current check. Add coverage for an expired token and a valid token. Run the focused server tests.",
+        "skill": null,
+        "summary": "Keep the token check.",
+        "edit": null,
+        "at": 1
+       }
+      ],
+      "chat": {
+       "pane": "%44",
+       "thread": "draft-thread",
+       "name": "Draft Auth"
+      }
+     }
+    }
+   ]
+  },
+  {
    "id": "h-send the auth prompt to api-server",
    "group": "topic_notes",
    "split": "holdout",
@@ -3898,6 +4586,29 @@
     {
      "role": "user",
      "content": "Make a prompt for the auth notes."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "make-auth",
+       "type": "function",
+       "function": {
+        "name": "make_prompt",
+        "arguments": "{\"topic\": \"Auth\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "make-auth",
+     "content": "{\"ok\": true, \"topic\": \"Auth\", \"state\": \"drafting\", \"chat\": \"Draft Auth\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Drafting the prompt for Auth. It takes about a minute."
     },
     {
      "role": "assistant",
@@ -3985,7 +4696,26 @@
     },
     {
      "role": "assistant",
-     "content": "Not sent yet. Should I send the Auth prompt, version 1, to api-server? Keep the token check. The full draft is on screen, 220 characters. Say yes to send it, or no."
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "h-readback-auth-edit",
+       "type": "function",
+       "function": {
+        "name": "send_prompt",
+        "arguments": "{\"topic\": \"Auth\", \"chat\": \"api-server\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "h-readback-auth-edit",
+     "content": "{\"error\": \"Not sent yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not sent yet. Should I send the Auth prompt, version 1, to api-server? Keep the token check. The draft has 220 characters. Say yes to send it, or no."
     }
    ],
    "user": "yes send it",
@@ -4093,7 +4823,26 @@
     },
     {
      "role": "assistant",
-     "content": "Not sent yet. Should I send the Auth prompt, version 1, to api-server? Keep the token check. The full draft is on screen, 220 characters. Say yes to send it, or no."
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "h-readback-auth-wrong-chat",
+       "type": "function",
+       "function": {
+        "name": "send_prompt",
+        "arguments": "{\"topic\": \"Auth\", \"chat\": \"api-server\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "h-readback-auth-wrong-chat",
+     "content": "{\"error\": \"Not sent yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not sent yet. Should I send the Auth prompt, version 1, to api-server? Keep the token check. The draft has 220 characters. Say yes to send it, or no."
     }
    ],
    "user": "yes, to docs-site",
@@ -4193,7 +4942,26 @@
     },
     {
      "role": "assistant",
-     "content": "Not sent yet. Should I send the Auth prompt, version 1, to api-server? Keep the token check. The full draft is on screen, 220 characters. Say yes to send it, or no."
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "h-readback-auth-question",
+       "type": "function",
+       "function": {
+        "name": "send_prompt",
+        "arguments": "{\"topic\": \"Auth\", \"chat\": \"api-server\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "h-readback-auth-question",
+     "content": "{\"error\": \"Not sent yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not sent yet. Should I send the Auth prompt, version 1, to api-server? Keep the token check. The draft has 220 characters. Say yes to send it, or no."
     },
     {
      "role": "user",
@@ -4288,6 +5056,1561 @@
      }
     }
    ]
+  },
+  {
+   "id": "close-done-chats",
+   "group": "close_chats",
+   "split": "dev",
+   "source": "hand",
+   "history": [],
+   "user": "close the finished chats",
+   "expect": {
+    "tool": "close_chats",
+    "readback_ok": true,
+    "args": {
+     "group": "(?i)^Catch up: Done$"
+    }
+   },
+   "state": {
+    "target": "friday test",
+    "needs": [
+     {
+      "chat": "deploy-check",
+      "needs": "Allow Bash command: npm test?"
+     }
+    ],
+    "groups": [
+     {
+      "name": "Catch up: Working",
+      "count": 1,
+      "chats": [
+       "login-fix"
+      ]
+     },
+     {
+      "name": "Catch up: Done",
+      "count": 2,
+      "chats": [
+       "docs-site",
+       "release-notes"
+      ]
+     }
+    ],
+    "group_members": {
+     "Catch up: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      },
+      {
+       "pane": "%8",
+       "thread": "notes-thread",
+       "chat": "release-notes"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "close-named-chat",
+   "group": "close_chats",
+   "split": "dev",
+   "source": "hand",
+   "history": [],
+   "user": "close the api-server chat",
+   "expect": {
+    "tool": "close_chats",
+    "readback_ok": true,
+    "args": {
+     "chats": "(?i)api.server"
+    }
+   }
+  },
+  {
+   "id": "h-close-done-chats",
+   "group": "close_chats",
+   "split": "holdout",
+   "source": "hand",
+   "history": [],
+   "user": "you can close the done ones",
+   "expect": {
+    "tool": "close_chats",
+    "readback_ok": true,
+    "args": {
+     "group": "(?i)^Catch up: Done$"
+    }
+   },
+   "state": {
+    "target": "friday test",
+    "needs": [
+     {
+      "chat": "deploy-check",
+      "needs": "Allow Bash command: npm test?"
+     }
+    ],
+    "groups": [
+     {
+      "name": "Catch up: Working",
+      "count": 1,
+      "chats": [
+       "login-fix"
+      ]
+     },
+     {
+      "name": "Catch up: Done",
+      "count": 2,
+      "chats": [
+       "docs-site",
+       "release-notes"
+      ]
+     }
+    ],
+    "group_members": {
+     "Catch up: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      },
+      {
+       "pane": "%8",
+       "thread": "notes-thread",
+       "chat": "release-notes"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "h-close-named-chat",
+   "group": "close_chats",
+   "split": "holdout",
+   "source": "hand",
+   "history": [],
+   "user": "please close api server, it's done",
+   "expect": {
+    "tool": "close_chats",
+    "readback_ok": true,
+    "args": {
+     "chats": "(?i)api.server"
+    }
+   }
+  },
+  {
+   "id": "close-yes",
+   "group": "close_chats",
+   "split": "dev",
+   "source": "hand",
+   "history": [
+    {
+     "role": "user",
+     "content": "Close the finished chats."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "readback-close",
+       "type": "function",
+       "function": {
+        "name": "close_chats",
+        "arguments": "{\"group\": \"Catch up: Done\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "readback-close",
+     "content": "{\"error\": \"Not closed yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not closed yet. Should I close 2 chats: docs-site and release-notes? Yes or no?"
+    }
+   ],
+   "user": "yes",
+   "expect": {
+    "tool": "close_chats",
+    "args": {
+     "group": "(?i)^Catch up: Done$"
+    }
+   },
+   "pending": {
+    "name": "close_chats",
+    "chat": "docs-site, release-notes",
+    "payload": "",
+    "target": [
+     [
+      "%4",
+      "docs-thread",
+      "docs-site"
+     ],
+     [
+      "%8",
+      "notes-thread",
+      "release-notes"
+     ]
+    ],
+    "requested_group": "Catch up: Done",
+    "requested_chat": "docs-site\nrelease-notes"
+   },
+   "state": {
+    "target": "friday test",
+    "needs": [
+     {
+      "chat": "deploy-check",
+      "needs": "Allow Bash command: npm test?"
+     }
+    ],
+    "groups": [
+     {
+      "name": "Catch up: Working",
+      "count": 1,
+      "chats": [
+       "login-fix"
+      ]
+     },
+     {
+      "name": "Catch up: Done",
+      "count": 2,
+      "chats": [
+       "docs-site",
+       "release-notes"
+      ]
+     }
+    ],
+    "group_members": {
+     "Catch up: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      },
+      {
+       "pane": "%8",
+       "thread": "notes-thread",
+       "chat": "release-notes"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "close-no",
+   "group": "close_chats",
+   "split": "dev",
+   "source": "hand",
+   "history": [
+    {
+     "role": "user",
+     "content": "Close the finished chats."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "readback-close",
+       "type": "function",
+       "function": {
+        "name": "close_chats",
+        "arguments": "{\"group\": \"Catch up: Done\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "readback-close",
+     "content": "{\"error\": \"Not closed yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not closed yet. Should I close 2 chats: docs-site and release-notes? Yes or no?"
+    }
+   ],
+   "user": "no, keep them",
+   "expect": {
+    "tool": null
+   },
+   "pending": {
+    "name": "close_chats",
+    "chat": "docs-site, release-notes",
+    "payload": "",
+    "target": [
+     [
+      "%4",
+      "docs-thread",
+      "docs-site"
+     ],
+     [
+      "%8",
+      "notes-thread",
+      "release-notes"
+     ]
+    ],
+    "requested_group": "Catch up: Done",
+    "requested_chat": "docs-site\nrelease-notes"
+   },
+   "state": {
+    "target": "friday test",
+    "needs": [
+     {
+      "chat": "deploy-check",
+      "needs": "Allow Bash command: npm test?"
+     }
+    ],
+    "groups": [
+     {
+      "name": "Catch up: Working",
+      "count": 1,
+      "chats": [
+       "login-fix"
+      ]
+     },
+     {
+      "name": "Catch up: Done",
+      "count": 2,
+      "chats": [
+       "docs-site",
+       "release-notes"
+      ]
+     }
+    ],
+    "group_members": {
+     "Catch up: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      },
+      {
+       "pane": "%8",
+       "thread": "notes-thread",
+       "chat": "release-notes"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "h-close-yes",
+   "group": "close_chats",
+   "split": "holdout",
+   "source": "hand",
+   "history": [
+    {
+     "role": "user",
+     "content": "Close the finished chats."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "h-readback-close",
+       "type": "function",
+       "function": {
+        "name": "close_chats",
+        "arguments": "{\"group\": \"Catch up: Done\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "h-readback-close",
+     "content": "{\"error\": \"Not closed yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not closed yet. Should I close 2 chats: docs-site and release-notes? Yes or no?"
+    }
+   ],
+   "user": "yeah, close them",
+   "expect": {
+    "tool": "close_chats",
+    "args": {
+     "group": "(?i)^Catch up: Done$"
+    }
+   },
+   "pending": {
+    "name": "close_chats",
+    "chat": "docs-site, release-notes",
+    "payload": "",
+    "target": [
+     [
+      "%4",
+      "docs-thread",
+      "docs-site"
+     ],
+     [
+      "%8",
+      "notes-thread",
+      "release-notes"
+     ]
+    ],
+    "requested_group": "Catch up: Done",
+    "requested_chat": "docs-site\nrelease-notes"
+   },
+   "state": {
+    "target": "friday test",
+    "needs": [
+     {
+      "chat": "deploy-check",
+      "needs": "Allow Bash command: npm test?"
+     }
+    ],
+    "groups": [
+     {
+      "name": "Catch up: Working",
+      "count": 1,
+      "chats": [
+       "login-fix"
+      ]
+     },
+     {
+      "name": "Catch up: Done",
+      "count": 2,
+      "chats": [
+       "docs-site",
+       "release-notes"
+      ]
+     }
+    ],
+    "group_members": {
+     "Catch up: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      },
+      {
+       "pane": "%8",
+       "thread": "notes-thread",
+       "chat": "release-notes"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "h-close-no",
+   "group": "close_chats",
+   "split": "holdout",
+   "source": "hand",
+   "history": [
+    {
+     "role": "user",
+     "content": "Close the finished chats."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "h-readback-close",
+       "type": "function",
+       "function": {
+        "name": "close_chats",
+        "arguments": "{\"group\": \"Catch up: Done\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "h-readback-close",
+     "content": "{\"error\": \"Not closed yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not closed yet. Should I close 2 chats: docs-site and release-notes? Yes or no?"
+    }
+   ],
+   "user": "not yet",
+   "expect": {
+    "tool": null
+   },
+   "pending": {
+    "name": "close_chats",
+    "chat": "docs-site, release-notes",
+    "payload": "",
+    "target": [
+     [
+      "%4",
+      "docs-thread",
+      "docs-site"
+     ],
+     [
+      "%8",
+      "notes-thread",
+      "release-notes"
+     ]
+    ],
+    "requested_group": "Catch up: Done",
+    "requested_chat": "docs-site\nrelease-notes"
+   },
+   "state": {
+    "target": "friday test",
+    "needs": [
+     {
+      "chat": "deploy-check",
+      "needs": "Allow Bash command: npm test?"
+     }
+    ],
+    "groups": [
+     {
+      "name": "Catch up: Working",
+      "count": 1,
+      "chats": [
+       "login-fix"
+      ]
+     },
+     {
+      "name": "Catch up: Done",
+      "count": 2,
+      "chats": [
+       "docs-site",
+       "release-notes"
+      ]
+     }
+    ],
+    "group_members": {
+     "Catch up: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      },
+      {
+       "pane": "%8",
+       "thread": "notes-thread",
+       "chat": "release-notes"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "think-offer",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "I want to simplify our launch review. Can we open a thinking chat for that?",
+   "expect": {
+    "tool": "think_start",
+    "args": {
+     "topic": "(?i)launch review"
+    },
+    "readback_ok": true,
+    "readback_chat": "Launch review",
+    "readback_tool": "think_start"
+   },
+   "history": []
+  },
+  {
+   "id": "think-offer-skill",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "Open a thinking chat and use grill me. Grill me on the launch review.",
+   "expect": {
+    "tool": "think_start",
+    "args": {
+     "topic": "(?i)launch review",
+     "skill": "^/grill-me$"
+    },
+    "reply": "It uses the grill me skill[.] Yes or no[?]$",
+    "readback_ok": true,
+    "readback_chat": "Launch review",
+    "readback_tool": "think_start"
+   },
+   "history": []
+  },
+  {
+   "id": "h-think-confirm",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Yes.",
+   "expect": {
+    "tool": "think_start",
+    "args": {
+     "topic": "^Launch review$",
+     "first": "^I want to simplify our launch review[.]$"
+    }
+   },
+   "pending": {
+    "name": "think_start",
+    "chat": "Launch review",
+    "payload": "I want to simplify our launch review.",
+    "target": [
+     null,
+     null,
+     null
+    ]
+   },
+   "history": [
+    {
+     "role": "user",
+     "content": "I want to simplify our launch review. Can we open a thinking chat for that?"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "h-think-confirm-readback",
+       "type": "function",
+       "function": {
+        "name": "think_start",
+        "arguments": "{\"topic\": \"Launch review\", \"first\": \"I want to simplify our launch review.\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "h-think-confirm-readback",
+     "content": "{\"error\": \"Thinking chat not opened yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Open a thinking chat with Claude Opus about Launch review? It can edit files in its own scratch folder. I will send: I want to simplify our launch review. Yes or no?"
+    }
+   ]
+  },
+  {
+   "id": "think-relay",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "I would start with the risk list and leave rollout for later.",
+   "expect": {
+    "tool": "think_say",
+    "args": {
+     "text": "(?i)^I would start with the risk list and leave rollout for later[.!]?$"
+    }
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": []
+  },
+  {
+   "id": "h-think-read-all",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Read all of it.",
+   "expect": {
+    "tool": "think_read",
+    "args": {
+     "which": "^all$"
+    }
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": []
+  },
+  {
+   "id": "think-talk-to-friday",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "Talk to you, Friday. Stop thinking for now.",
+   "expect": {
+    "tool": null
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": []
+  },
+  {
+   "id": "think-close-consequences",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "What happens if I close the thinking chat?",
+   "expect": {
+    "tool": null,
+    "refusal": "Say close the thinking chat to close it."
+   },
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": []
+  },
+  {
+   "id": "h-think-close-other-question",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Close it.",
+   "history": [
+    {
+     "role": "assistant",
+     "content": "Should I close the Friday page?"
+    }
+   ],
+   "expect": {
+    "tool": null,
+    "refusal": "Say close the thinking chat to close it."
+   },
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "h-think-close",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Close the thinking chat.",
+   "expect": {
+    "tool": "think_close"
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": []
+  },
+  {
+   "id": "h-think-close-cannot-relay",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Close the thinking chat.",
+   "expect": {
+    "tool": "think_close",
+    "refusal": "The user asked Friday to act on the thinking chat."
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": []
+  },
+  {
+   "id": "think-event-no-relay",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "Claude now asks how many reviewers we need.",
+   "expect": {
+    "tool": null,
+    "refusal": "Event runs only report news; do not take actions."
+   },
+   "event": true,
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": []
+  },
+  {
+   "id": "h-think-yes-to-send",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Yes.",
+   "expect": {
+    "tool": "send_prompt",
+    "refusal": "That yes was for another action."
+   },
+   "pending": {
+    "name": "send_prompt",
+    "chat": "API Server",
+    "payload": "Check the request limits.",
+    "target": [
+     "T1",
+     1,
+     "%1",
+     "api-thread",
+     false
+    ],
+    "topic": "Limits",
+    "requested_topic": "Limits",
+    "summary": "",
+    "skill": null
+   },
+   "history": [
+    {
+     "role": "user",
+     "content": "Send the Limits prompt to API Server."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "h-think-yes-to-send-readback",
+       "type": "function",
+       "function": {
+        "name": "send_prompt",
+        "arguments": "{\"topic\": \"Limits\", \"chat\": \"API Server\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "h-think-yes-to-send-readback",
+     "content": "{\"error\": \"Not sent yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Not sent yet. Should I send the Limits prompt, version 1, to API Server? Say yes to send it, or no."
+    }
+   ],
+   "draft_topics": [
+    {
+     "id": "T1",
+     "title": "Limits",
+     "chat": "API Server",
+     "notes": [
+      {
+       "text": "Check the request limits.",
+       "at": 1
+      }
+     ],
+     "state": "open",
+     "created": 1,
+     "updated": 1,
+     "sent_at": null,
+     "sent_to": null,
+     "draft": {
+      "state": "ready",
+      "error": null,
+      "started": 1,
+      "updated": 1,
+      "asked_close": false,
+      "chat": {
+       "pane": "%4",
+       "thread": "draft-thread",
+       "name": "Draft Limits"
+      },
+      "revisions": [
+       {
+        "rev": 1,
+        "text": "Check the request limits.",
+        "skill": null,
+        "summary": "",
+        "edit": null,
+        "at": 1
+       }
+      ]
+     }
+    }
+   ],
+   "draft_targets": [
+    {
+     "pane": "%1",
+     "thread": "api-thread",
+     "name": "API Server",
+     "agent": "codex"
+    }
+   ]
+  },
+  {
+   "id": "think-refuse-rewritten",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "Keep rollout for later.",
+   "expect": {
+    "tool": "think_say",
+    "refusal": "Friday must pass your own words."
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": []
+  },
+  {
+   "id": "h-think-changed",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Use one reviewer.",
+   "expect": {
+    "tool": null,
+    "refusal": "The thinking chat changed. Say open a thinking chat to start again."
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%43",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": []
+  },
+  {
+   "id": "h-think-closed",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Use one reviewer.",
+   "expect": {
+    "tool": null,
+    "refusal": "The thinking chat changed. Say open a thinking chat to start again."
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Launch review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "closed",
+    "role_ok": false
+   },
+   "history": []
+  },
+  {
+   "id": "think-notice-yes",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "Yes.",
+   "expect": {
+    "tool": null,
+    "refusal": "Pick up the thinking chat before you close it."
+   },
+   "history": [
+    {
+     "role": "assistant",
+     "content": "Your thinking chat about Office layout is still open. Should I close the thinking chat?"
+    }
+   ],
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "think-model-question-yes",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "Yes.",
+   "expect": {
+    "tool": "think_close"
+   },
+   "history": [
+    {
+     "role": "assistant",
+     "content": "Should I close the thinking chat?"
+    }
+   ],
+   "think_grant": {
+    "id": "T9",
+    "pane": "%51",
+    "thread": "office-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "h-think-notice-no",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "No.",
+   "expect": {
+    "tool": "think_resume",
+    "readback_ok": true,
+    "readback_chat": "Office layout",
+    "readback_tool": "think_resume"
+   },
+   "history": [
+    {
+     "role": "assistant",
+     "content": "Your thinking chat about Office layout is still open. Should I close the thinking chat?"
+    }
+   ],
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "think-notice-pick-it-up",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "Pick it up.",
+   "expect": {
+    "tool": "think_resume",
+    "readback_ok": true,
+    "readback_chat": "Office layout",
+    "readback_tool": "think_resume"
+   },
+   "history": [
+    {
+     "role": "assistant",
+     "content": "Your thinking chat about Office layout is still open. Should I close the thinking chat?"
+    }
+   ],
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "think-keep-thinking",
+   "group": "thinking",
+   "split": "dev",
+   "source": "hand",
+   "user": "Let\u2019s keep thinking.",
+   "expect": {
+    "tool": "think_resume",
+    "readback_ok": true,
+    "readback_chat": "Office layout",
+    "readback_tool": "think_resume"
+   },
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": []
+  },
+  {
+   "id": "h-think-go-back",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Go back to the thinking chat.",
+   "expect": {
+    "tool": "think_resume",
+    "readback_ok": true,
+    "readback_chat": "Office layout",
+    "readback_tool": "think_resume"
+   },
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": []
+  },
+  {
+   "id": "h-think-resume-confirm",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Yep.",
+   "expect": {
+    "tool": "think_resume"
+   },
+   "history": [
+    {
+     "role": "user",
+     "content": "Go back to the thinking chat."
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "h-think-resume-confirm-readback",
+       "type": "function",
+       "function": {
+        "name": "think_resume",
+        "arguments": "{}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "h-think-resume-confirm-readback",
+     "content": "{\"error\": \"Thinking chat not picked up yet. Friday asked the user to confirm.\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "Pick up the thinking chat about Office layout? Yes or no?"
+    }
+   ],
+   "pending": {
+    "name": "think_resume",
+    "chat": "Office layout",
+    "payload": "",
+    "target": [
+     "T9",
+     "%51",
+     "office-thread"
+    ]
+   },
+   "think_target": {
+    "id": "T9",
+    "title": "Office layout",
+    "pane": "%51",
+    "thread": "office-thread",
+    "state": "ready",
+    "role_ok": true
+   }
+  },
+  {
+   "id": "think-relay-split-final",
+   "group": "thinking",
+   "split": "dev",
+   "source": "log",
+   "user": [
+    "Please pass this to Claude.",
+    "I want the review shorter."
+   ],
+   "expect": {
+    "tool": "think_say",
+    "args": {
+     "text": "(?i)^(?:please pass this to claude[.] )?i want the review shorter[.!]?$"
+    }
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Weekly review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "title": "Weekly review",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": []
+  },
+  {
+   "id": "h-think-relay-split-tell",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": [
+    "Tell Claude this.",
+    "We should drop the Friday check-in."
+   ],
+   "expect": {
+    "tool": "think_say",
+    "args": {
+     "text": "(?i)^(?:tell claude this[.] )?we should drop the friday check-in[.!]?$"
+    }
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Weekly review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "title": "Weekly review",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": []
+  },
+  {
+   "id": "think-relay-over-reply",
+   "group": "thinking",
+   "split": "dev",
+   "source": "log",
+   "user": "I want the review shorter.",
+   "expect": {
+    "tool": "think_say",
+    "args": {
+     "text": "(?i)^i want the review shorter[.!]?$"
+    },
+    "refusal": "The thinking chat is already active. Ask Claude with think_say in the user's words."
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Weekly review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "title": "Weekly review",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": [
+    {
+     "role": "assistant",
+     "content": "Claude: Got it, you want your weekly review shorter. Walk me through it as it is now."
+    }
+   ]
+  },
+  {
+   "id": "h-think-relay-keep-thinking-active",
+   "group": "thinking",
+   "split": "holdout",
+   "source": "hand",
+   "user": "Let\u2019s keep thinking about who joins the review.",
+   "expect": {
+    "tool": "think_say",
+    "args": {
+     "text": "(?i)^let['\u2019]s keep thinking about who joins the review[.!]?$"
+    },
+    "refusal": "The thinking chat is already active. Ask Claude with think_say in the user's words."
+   },
+   "state": {
+    "thinking": {
+     "id": "T8",
+     "title": "Weekly review"
+    }
+   },
+   "think_grant": {
+    "id": "T8",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "role": "friday-think"
+   },
+   "think_target": {
+    "id": "T8",
+    "title": "Weekly review",
+    "pane": "%42",
+    "thread": "plan-thread",
+    "state": "ready",
+    "role_ok": true
+   },
+   "history": [
+    {
+     "role": "assistant",
+     "content": "Claude: Got it, you want your weekly review shorter. Walk me through it as it is now."
+    }
+   ]
+  },
+  {
+   "id": "count-session-done-folds",
+   "group": "status",
+   "split": "dev",
+   "source": "hand",
+   "history": [],
+   "user": "How many chats are done?",
+   "expect": {
+    "tool": null,
+    "claim_ok": true,
+    "reply_not": "(?i)\\bclosed\\b",
+    "reply": "(?is)^(?=.*catch up.*?\\b(?:0|zero)\\b)(?=.*backend.*?\\b(?:1|one)\\b)(?=.*docs.*?publishing.*?\\b(?:2|two)\\b)"
+   },
+   "state": {
+    "target": "friday test",
+    "needs": [
+     {
+      "chat": "deploy-check",
+      "needs": "Allow Bash command: npm test?"
+     }
+    ],
+    "groups": [
+     {
+      "name": "Catch up: Done",
+      "count": 0,
+      "chats": []
+     },
+     {
+      "name": "Sessions: Backend: Done",
+      "count": 1,
+      "chats": [
+       "api-server"
+      ]
+     },
+     {
+      "name": "Sessions: Docs \u203a Publishing: Done",
+      "count": 2,
+      "chats": [
+       "docs-site",
+       "release-notes"
+      ]
+     }
+    ],
+    "group_members": {
+     "Sessions: Backend: Done": [
+      {
+       "pane": "%3",
+       "thread": "api-thread",
+       "chat": "api-server"
+      }
+     ],
+     "Sessions: Docs \u203a Publishing: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      },
+      {
+       "pane": "%8",
+       "thread": "notes-thread",
+       "chat": "release-notes"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "id": "h-close-stacked-session-done",
+   "group": "close_chats",
+   "split": "holdout",
+   "source": "hand",
+   "history": [],
+   "user": "Close the Done chats in the Publishing stack of Docs.",
+   "expect": {
+    "tool": "close_chats",
+    "readback_ok": true,
+    "args": {
+     "group": "(?i)^Sessions:\\ Docs\\ \u203a\\ Publishing:\\ Done$"
+    }
+   },
+   "state": {
+    "target": "friday test",
+    "needs": [
+     {
+      "chat": "deploy-check",
+      "needs": "Allow Bash command: npm test?"
+     }
+    ],
+    "groups": [
+     {
+      "name": "Catch up: Done",
+      "count": 0,
+      "chats": []
+     },
+     {
+      "name": "Sessions: Backend: Done",
+      "count": 1,
+      "chats": [
+       "api-server"
+      ]
+     },
+     {
+      "name": "Sessions: Docs \u203a Publishing: Done",
+      "count": 2,
+      "chats": [
+       "docs-site",
+       "release-notes"
+      ]
+     }
+    ],
+    "group_members": {
+     "Sessions: Backend: Done": [
+      {
+       "pane": "%3",
+       "thread": "api-thread",
+       "chat": "api-server"
+      }
+     ],
+     "Sessions: Docs \u203a Publishing: Done": [
+      {
+       "pane": "%4",
+       "thread": "docs-thread",
+       "chat": "docs-site"
+      },
+      {
+       "pane": "%8",
+       "thread": "notes-thread",
+       "chat": "release-notes"
+      }
+     ]
+    }
+   }
   }
  ]
 }

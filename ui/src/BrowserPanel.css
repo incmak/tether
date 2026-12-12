@@ -69,6 +69,16 @@
 .browser-bar { position: relative; flex: none; }
 .browser-bar .browser-menu-anchor { position: static; }
 .browser-bar .browser-menu.end { right: 6px; }
+/* Match the dock's width when it fits. Allow room beside a dock that is too narrow for the labels. */
+.browser-panel .browser-display-menu:popover-open {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  min-width: min(220px, calc(100vw - 16px));
+  max-width: min(max(220px, calc(100cqw - 12px)), calc(100vw - 16px));
+  color: inherit;
+  overscroll-behavior: contain;
+}
 .browser-panel .browser-menu.browser-bookmarks { width: min(320px, calc(100cqw - 12px)); }
 .browser-bookmarks button[aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
 .browser-bookmarks-note { margin: 0; padding: 6px 10px; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }

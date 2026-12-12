@@ -1,9 +1,13 @@
 """Platform process information and the raw readers used by injectable process scans."""
+from collections import defaultdict
+from contextlib import contextmanager
 import ctypes
 import errno
 import ipaddress
 import os
 from pathlib import Path
+import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -134,19 +138,23 @@ def _darwin_lsof(pid):
     return _parse_lsof(result.stdout)
 
 
-def _parse_socket_owner(text, local_port, remote_port, addresses=None):
+def _parse_socket_owner(text, local_port, remote_port, addresses=None, *, unique=False):
     names = {'127.0.0.1:%d->127.0.0.1:%d' % (local_port, remote_port),
              '[::1]:%d->[::1]:%d' % (local_port, remote_port)}
     if addresses is not None:
         local, remote = (f'[{host}]' if ':' in host else host for host in addresses)
         names = {f'{local}:{local_port}->{remote}:{remote_port}'}
-    pid = None
+    pid = found = None
     for line in text.splitlines():
         if line.startswith('p'):
             pid = int(line[1:]) if line[1:].isdigit() else None
         elif line.startswith('n') and line[1:] in names:
-            return pid
-    return None
+            if not unique or pid is None:
+                return pid
+            if found is not None:
+                return None
+            found = pid
+    return found
 
 
 def read_text(path):
@@ -186,6 +194,47 @@ def stat_fields(pid, proc=Path('/proc')):
     return (proc / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
 
 
+def _linux_stats(proc, pids_to_read, *, check_time=lambda: None):
+    for pid in pids_to_read:
+        check_time()
+        try:
+            yield pid, stat_fields(pid, proc)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+
+
+def pane_processes(root, scope, *, check_time):
+    """Snapshot the scope, descendants and session members of a Linux pane.
+
+    A controlling tty belongs to one session, so the pane session holds every process with the pane tty.
+    tty_nr alone is not enough: a container's devpts can reuse the same major and minor numbers.
+    """
+    proc = Path(ROOT)
+    rows, children = {}, defaultdict(list)
+    check_time()
+    session = int(stat_fields(root, proc)[3])
+    for pid, fields in _linux_stats(proc, set(pids(proc)) | scope | {root}, check_time=check_time):
+        rows[pid] = (int(fields[1]), int(fields[3]), fields[19])
+        children[int(fields[1])].append(pid)
+    descendants, pending = set(), [root]
+    while pending:
+        check_time()
+        pid = pending.pop()
+        if pid not in descendants:
+            descendants.add(pid)
+            pending.extend(children[pid])
+    return ({pid: (parent, start) for pid, (parent, member_session, start) in rows.items()
+             if pid in scope or pid in descendants or member_session == session}, descendants)
+
+
+def has_child(pid):
+    """Read the process tree, skipping PIDs that vanish during the scan."""
+    if DARWIN:
+        return any(row['ppid'] == pid for row in _darwin_snapshot(fresh=True).values())
+    proc = Path(ROOT)
+    return any(int(fields[1]) == pid for _, fields in _linux_stats(proc, pids(proc)))
+
+
 def stat_exists(pid, proc=Path('/proc')):
     if DARWIN:
         try:
@@ -206,6 +255,16 @@ def start_ticks(pid, proc=Path('/proc')):
         sec, usec = _parse_timeval(_darwin_sysctl([1, 14, 1, pid]))
         return '%d.%06d' % (sec, usec)
     return stat_fields(pid, proc)[19]
+
+
+def rss_bytes(pid, run=subprocess.run):
+    if DARWIN:
+        result = run(['ps', '-p', str(pid), '-o', 'rss='], capture_output=True, text=True, timeout=1)
+        if result.returncode == 1 and not result.stdout.strip():
+            raise ProcessLookupError(errno.ESRCH, 'No such process', pid)
+        result.check_returncode()
+        return int(result.stdout) * 1024
+    return int(stat_fields(pid)[21]) * os.sysconf('SC_PAGE_SIZE')
 
 
 def uptime(proc=Path('/proc')):
@@ -241,6 +300,10 @@ def argv(pid, proc=Path('/proc')):
     return (proc / str(pid) / 'cmdline').read_bytes().split(b'\0')
 
 
+def exe(pid, proc=Path('/proc')):
+    return read_link(proc / str(pid) / 'exe')
+
+
 def environ(pid, proc=Path('/proc')):
     if DARWIN:
         return _darwin_procargs(pid)[2] or None
@@ -259,16 +322,45 @@ def fd_names(pid, proc=Path('/proc')):
     return [entry.name for entry in (proc / str(pid) / 'fd').iterdir()]
 
 
-def fd_targets(pid, proc=Path('/proc')):
+def fd_targets(pid, proc=Path('/proc'), *, strict=False):
     if DARWIN:
         return [(name, target) for name, target in _darwin_lsof(pid).items() if name.isdigit()]
     targets = []
-    for name in fd_names(pid, proc):
-        try:
-            targets.append((name, fd_target(pid, name, proc)))
-        except OSError:
-            continue
+    folder = os.path.join(proc, str(pid), 'fd')
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            try:
+                targets.append((entry.name, os.readlink(entry.path)))
+            except FileNotFoundError:
+                continue  # The descriptor closed after the listing.
+            except OSError:
+                if strict:
+                    raise
     return targets
+
+
+def fd_flags(pid, fd, proc=Path('/proc')):
+    """Return the Linux descriptor's open flags."""
+    if DARWIN:
+        raise OSError(errno.ENOTSUP, 'Descriptor flags are unavailable on macOS')
+    for line in (proc / str(pid) / 'fdinfo' / str(fd)).read_text().splitlines():
+        key, _, value = line.partition(':')
+        if key == 'flags':
+            mode = value.strip()
+            if mode and all(digit in '01234567' for digit in mode):
+                return int(mode, 8)
+            raise ValueError('Invalid descriptor flags')
+    raise ValueError('Missing descriptor flags')
+
+
+@contextmanager
+def open_fd_file(pid, fd, proc=Path('/proc')):
+    """Open a held regular file from the start, even if its old path has been replaced."""
+    path = proc / str(pid) / 'fd' / str(fd)
+    with open(path, 'rb', opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError('File descriptor does not refer to a regular file')
+        yield stream
 
 
 def resolved_fds(pid, proc=Path('/proc')):
@@ -292,6 +384,66 @@ def fd_target(pid, fd, proc=Path('/proc'), *, readlink=None):
     return (os.readlink if readlink is None else readlink)(proc / str(pid) / 'fd' / str(fd))
 
 
+_NETLINK_SOCK_DIAG = 4
+_SOCK_DIAG_BY_FAMILY = 20
+_NETLINK_HEADER = struct.Struct('=IHHII')
+
+
+def _unix_peer_records(data):
+    """Decode one SOCK_DIAG dump datagram as (peers, done)."""
+    peers, offset = {}, 0
+    while offset < len(data):
+        if len(data) - offset < _NETLINK_HEADER.size:
+            raise OSError('Truncated sock_diag header.')
+        length, kind, flags, sequence, _ = _NETLINK_HEADER.unpack_from(data, offset)
+        end, body = offset + length, offset + _NETLINK_HEADER.size
+        if end < body or end > len(data) or flags & 0x10 or sequence != 1:
+            raise OSError('Invalid or interrupted sock_diag dump.')
+        if kind == 3:  # NLMSG_DONE
+            if end != body and (end - body < 4 or struct.unpack_from('=i', data, body)[0]):
+                raise OSError('sock_diag dump failed.')
+            return peers, True
+        if kind != _SOCK_DIAG_BY_FAMILY or end - body < 16 or data[body] != socket.AF_UNIX:
+            raise OSError('Unexpected sock_diag response.')
+        inode = struct.unpack_from('=I', data, body + 4)[0]
+        attr = body + 16
+        while attr < end:
+            if end - attr < 4:
+                raise OSError('Truncated sock_diag attribute.')
+            size, kind = struct.unpack_from('=HH', data, attr)
+            if size < 4 or attr + size > end:
+                raise OSError('Invalid sock_diag attribute.')
+            if kind == 2:  # UNIX_DIAG_PEER
+                if size != 8:
+                    raise OSError('Invalid sock_diag peer.')
+                peers[inode] = struct.unpack_from('=I', data, attr + 4)[0]
+            attr += (size + 3) & ~3
+        offset += (length + 3) & ~3
+    return peers, False
+
+
+def unix_socket_peers():
+    """Map Unix socket inodes to peer inodes with Linux NETLINK_SOCK_DIAG."""
+    # UDIAG_SHOW_PEER, with both words of the no-cookie sentinel.
+    request = struct.pack('=BBHIIIII', socket.AF_UNIX, 0, 0, 0xffffffff, 0, 4, 0xffffffff, 0xffffffff)
+    header = _NETLINK_HEADER.pack(_NETLINK_HEADER.size + len(request), _SOCK_DIAG_BY_FAMILY, 0x301, 1, 0)
+    deadline = time.monotonic() + 1
+    peers = {}
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, _NETLINK_SOCK_DIAG) as diag:
+        diag.settimeout(1)
+        diag.sendto(header + request, (0, 0))
+        while (remaining := deadline - time.monotonic()) > 0:
+            diag.settimeout(remaining)
+            data, _, flags, address = diag.recvmsg(1 << 16)
+            if not data or flags & socket.MSG_TRUNC or address[0] != 0:
+                raise OSError('Invalid sock_diag datagram.')
+            batch, done = _unix_peer_records(data)
+            peers.update(batch)
+            if done:
+                return peers
+    raise TimeoutError('sock_diag timed out.')
+
+
 def cwd(pid, proc=Path('/proc'), *, readlink=None):
     if DARWIN:
         files = _darwin_lsof(pid)
@@ -299,6 +451,63 @@ def cwd(pid, proc=Path('/proc'), *, readlink=None):
             raise OSError(errno.ENOENT, 'No process working directory', pid)
         return files['cwd']
     return (os.readlink if readlink is None else readlink)(proc / str(pid) / 'cwd')
+
+
+def proc_address(text):
+    """Decode a /proc TCP address. The kernel prints each 32-bit word in host byte order."""
+    raw = bytes.fromhex(text)
+    if len(raw) not in (4, 16):
+        raise ValueError(text)
+    if sys.byteorder == 'little':
+        raw = b''.join(raw[index:index + 4][::-1] for index in range(0, len(raw), 4))
+    return ipaddress.ip_address(raw)
+
+
+def unmapped_ip(address):
+    """Return the IPv4 address carried by an IPv4-mapped IPv6 address, if any."""
+    return getattr(address, 'ipv4_mapped', None) or address
+
+
+def tcp_peer_uid(client, server, *, read=read_text):
+    """Return the UID of the unique established client socket for these two TCP endpoints."""
+    try:
+        client_host, client_port = client[:2]
+        server_host, server_port = server[:2]
+        if DARWIN:
+            uid = os.getuid()
+            pid = socket_owner(client_port, server_port, uid, addresses=(client_host, server_host), unique=True)
+            return uid if pid is not None else None
+        if not sys.platform.startswith('linux'):
+            return None
+        client_ip, server_ip = (unmapped_ip(ipaddress.ip_address(host)) for host in (client_host, server_host))
+        client_suffix, server_suffix = f':{client_port:04X}', f':{server_port:04X}'
+        found = None
+        for table in ('tcp', 'tcp6'):
+            try:
+                lines = read(f'{ROOT}/net/{table}').splitlines()[1:]
+            except FileNotFoundError:
+                if table == 'tcp6':
+                    continue
+                raise
+            for line in lines:
+                fields = line.split()
+                if (len(fields) < 4 or fields[3] != '01'
+                        or not fields[1].endswith(client_suffix) or not fields[2].endswith(server_suffix)):
+                    continue
+                try:
+                    local = unmapped_ip(proc_address(fields[1].rpartition(':')[0]))
+                    remote = unmapped_ip(proc_address(fields[2].rpartition(':')[0]))
+                except ValueError:
+                    continue
+                if (local, remote) != (client_ip, server_ip):
+                    continue
+                # A row for this very socket must be complete, even if another row has a valid UID.
+                if found is not None or len(fields) < 10 or not fields[7].isascii() or not fields[7].isdecimal():
+                    return None
+                found = int(fields[7])
+        return found
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 def _tcp_addresses(addresses, table):
@@ -386,19 +595,19 @@ def foreground_differs(pid, proc=Path('/proc')):
     return fields[2] != fields[5]
 
 
-def socket_owner(local_port, remote_port, uid, *, timeout=1, addresses=None):
+def socket_owner(local_port, remote_port, uid, *, timeout=1, addresses=None, unique=False):
     if DARWIN:
         result = subprocess.run(['lsof', '-nP', '-a', '-u', str(uid), '-iTCP:%d' % local_port,
                                  '-sTCP:ESTABLISHED', '-F', 'pn'],
                                 capture_output=True, text=True, timeout=timeout)
         if addresses is not None and result.returncode:
             return None
-        return _parse_socket_owner(result.stdout, local_port, remote_port, addresses)
+        return _parse_socket_owner(result.stdout, local_port, remote_port, addresses, unique=unique)
     inode = tcp_socket_inode(local_port, remote_port, uid)
     return pid_with_socket(inode, uid) if inode is not None else None
 
 
-def table(run=subprocess.run, fresh=False):
+def table(run=subprocess.run, fresh=False, *, strict=False):
     """All processes as {pid: (ppid, name)}. On macOS the ps snapshot is shared for a second; fresh=True reads it
     again (Linux always reads ps)."""
     if DARWIN:
@@ -409,7 +618,8 @@ def table(run=subprocess.run, fresh=False):
                 name = os.path.basename(os.fsdecode(args[0])) if args else ''
                 result[pid] = (row['ppid'], name or comm(pid))
             except OSError:
-                continue
+                if strict:
+                    result[pid] = (row['ppid'], '')
         return result
     command = ['ps', '-eo', 'pid=,ppid=,comm=']
     ps = run(command, capture_output=True, text=True, timeout=5)

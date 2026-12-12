@@ -12,10 +12,11 @@ import detection_rules
 import terminal_input as terminal
 import terminal_replies
 
-# Literal source text copied from the original Python definitions and calls.
+# Literal patterns from the original Python definitions and deliberate shipped updates.
 # module, (rules file, JSON name), public attribute, original text, original flags
 ORIGINALS = [
-    ('terminal_input', ('claude', 'SPINNER'), 'CLAUDE_SPINNER', (r"^[✻✶✽✢·*]\s+[A-Z][\w']*…"), 0),
+    ('terminal_input', ('claude', 'SPINNER'), 'CLAUDE_SPINNER',
+     r"^[✻✶✽✢·*]\s+[^\W\d_](?:[^\W\d_]|[-'’ ])*…(?:\s*\((?:\d+(?:h|m|s)\b|[↑↓]\s*\d)|\s*$)", 0),
     ('terminal_input', ('common', 'APPROVAL_QUESTION'), 'APPROVAL_QUESTION', (r'^(?:Claude has written up a plan.*Would you like to proceed|Ready to code\?|Quick safety check|'
     r'Run this command\?|Would you like to \w+|Do you want to (?:proceed|allow|approve|make this edit|create)|'
     r'Do you trust|Trust this (?:folder|directory|project)|Allow access to|Allow this|'
@@ -33,10 +34,23 @@ ORIGINALS = [
     ('terminal_input', ('common', 'PICKER_MORE'), 'PICKER_MORE', (r'^\s*([↑↓])\s+(\d+)\s+more\s*$'), 0),
     ('terminal_input', ('common', 'PICKER_HINT'), 'PICKER_HINT', (r'^Enter to .+[·•].*\bEsc to \S'), re.I),
     ('terminal_input', ('claude', 'SETTINGS_TABS'), 'SETTINGS_TABS', (r'^\s*Settings\s+Status\b'), 0),
+    ('terminal_input', ('claude', 'AUTO_BLOCK_NOTICE'), 'AUTO_BLOCK_NOTICE',
+     r'^⚠ Claude Code will automatically block this request in (\d+):([0-5]\d), to avoid holding up an unattended session$', 0),
     ('terminal_input', ('claude', 'INPUT_NAMED_RULE'), 'CLAUDE_NAMED_RULE', (r'^─* \S(?:.*\S)? ─$'), 0),
     ('terminal_input', ('claude', 'PANEL_CLOSE'), 'PANEL_CLOSE', (r'Esc to (?:cancel|close|exit|go back)|esc (?:Close|to close)'), re.I),
     ('terminal_input', ('antigravity', 'AGY_MODE_HINT'), 'AGY_MODE_HINT', (r'\bmode\b.*(?:\(shift\+tab to cycle\)|\.\.\.|…)\s*$'), re.I),
     ('terminal_input', ('antigravity', 'AGY_PANEL'), 'AGY_PANEL', (r'esc Close|↑/↓ Scroll|\(\d+–\d+ of \d+ lines\)|general\s+commands\s+shortcuts'), re.I),
+    ('terminal_input', ('antigravity', 'AGY_PANEL_HEADER'), 'AGY_PANEL_HEADER',
+     r'(?P<help>Antigravity CLI general commands shortcuts \(←/→ or tab to cycle\)|general commands shortcuts)|(?P<usage>└ Models & Quota)', 0),
+    ('terminal_input', ('antigravity', 'AGY_PANEL_FOOTER'), 'AGY_PANEL_FOOTER',
+     r'(?P<help>Keyboard: ↑/↓ Navigate ←/→ Switch View esc Close)|(?P<usage>↑/↓ Scroll · pgup/pgdown Page · ctrl\+end Bottom(?: · |\n)ctrl\+home Top · esc Close)', 0),
+    ('terminal_input', ('antigravity', 'AGY_PANEL_MODEL_STATUS'), 'AGY_PANEL_MODEL_STATUS', r' {2,}\S(?:.*\S)? · [a-z]+(?: · [1-9]\d* task\(s\) · /tasks)?', 0),
+    ('terminal_input', ('antigravity', 'AGY_STATUS_ROW'), 'AGY_STATUS_ROW', r'^[⠁-⣿] {2}\S', 0),
+    ('terminal_input', ('antigravity', 'AGY_STATUS_TIP'), 'AGY_STATUS_TIP', r'^└ Tip: ', 0),
+    ('terminal_input', ('antigravity', 'AGY_QUEUED_LAST'), 'AGY_QUEUED_LAST', r'^▸ .*\(alt\+m to send immediately\)$', 0),
+    ('terminal_input', ('antigravity', 'AGY_TASK_ROW'), 'AGY_TASK_ROW', r'^  ● \[\d{2}:\d{2}:\d{2}\] \S', 0),
+    ('terminal_input', ('antigravity', 'AGY_TASK_MORE'), 'AGY_TASK_MORE', r'^  ↓ [1-9]\d* more$', 0),
+    ('terminal_input', ('antigravity', 'AGY_FOOTER'), 'AGY_FOOTER', r'^(?:\? for shortcuts|esc to cancel|  Press up to edit queued messages)?(?: {2,}\S.*)?$', 0),
     ('terminal_input', ('common', 'PICKER_HINT_START'), 'PICKER_HINT_START', (r'^\s*Enter\b'), re.I),
     ('terminal_input', ('common', 'MENU_HINT_START'), 'MENU_HINT_START', (r'^\s*enter\b'), re.I),
     ('terminal_input', ('common', 'PARTIAL_PICKER_HINT'), 'PARTIAL_PICKER_HINT', (r'\bEnter\s+to\b'), re.I),
@@ -50,7 +64,7 @@ ORIGINALS = [
     ('model_picker', ('claude', 'MODEL_MORE_BELOW'), 'MORE_BELOW', (r'^\s*↓\s+(\d+)\s+more\s*$'), 0),
     ('model_picker', ('claude', 'MODEL_EFFORT'), 'MODEL_EFFORT', (r'(?P<level>extra\s+high|[A-Za-z]+)\s+effort(?:\s+\(default\))?\s+←/→'), re.I),
     ('model_picker', ('antigravity', 'MODEL_CURRENT'), 'MODEL_CURRENT', (r'\(curr'), 0),
-    ('permissions_dialog', ('claude', 'PERMISSIONS_TAB_ROW'), 'TAB_ROW', (r'^\s*Permissions\s{2,}(Recently blocked|Allow)\b'), 0),
+    ('permissions_dialog', ('claude', 'PERMISSIONS_TAB_ROW'), 'TAB_ROW', (r'^\s*Permissions\s{2,}(\S)'), 0),
     ('permissions_dialog', ('claude', 'PERMISSIONS_HINT'), 'HINT', (r'\bEsc\b.*(?:cancel|close|appl(?:y|ies))|←/→.*(?:switch|tabs?)'), re.I),
     ('terminal_replies', ('codex', 'REPLIES_SPINNER'), 'SPINNER', (r'\besc to interrupt\b'), re.I),
     ('terminal_replies', ('codex', 'REPLIES_PICKER'), 'PICKER', (r'enter (?:to )?(?:select|confirm|continue)|esc (?:back|to cancel|to go back)|↑/?↓|to navigate|press enter'), re.I),
@@ -59,8 +73,18 @@ ORIGINALS = [
     ('terminal_replies', ('claude', 'BANNER_START'), 'CLAUDE_BANNER_START', (r'Claude Code v\d'), 0),
     ('terminal_replies', ('claude', 'BANNER_END'), 'CLAUDE_BANNER_END', (r'^\s*(?:─{3,}|[❯>!]|⏺|●)'), 0),
     ('terminal_replies', ('codex', 'REPLIES_CONTEXT'), 'CONTEXT_LINE', (r'.*·\s*Context\b'), 0),
+    ('terminal_replies', ('antigravity', 'BANNER_START'), 'AGY_BANNER_START',
+     r'^\s*(?:[▀▄█▌▐░▒▓]+\s+)?Antigravity CLI \d+(?:\.\d+)+\s*$', 0),
     ('terminal_replies', ('antigravity', 'BANNER_END'), 'AGY_BANNER_END', (r'^\s*─{3,}'), 0),
     ('prompt_actions', ('codex', 'REPORT_RULE'), 'RULE', (r'^\s*[─━═-]{3,}\s*$'), 0),
+    ('codex_command_center', ('codex', 'CENTER_TITLE'), 'TITLE_ROW', (r'  Agent command center  Group: (Project|Directory|Status|Model)  g'), 0),
+    ('codex_command_center', ('codex', 'CENTER_FILTER'), 'FILTER', (r'(All|Needs you|Working|Ready|Inactive) ([0-9]+)'), 0),
+    ('codex_command_center', ('codex', 'CENTER_HEADER'), 'HEADER', (r'  ([ ↑↓])   Tasks(?: +(Status) +(Updated))?(?: +(│)( Task details)?)?'), 0),
+    ('codex_command_center', ('codex', 'CENTER_FOOTER'), 'FOOTER', (r'  \? help  (esc back  )?↑/↓ move  enter open  n new'), 0),
+    ('codex_command_center', ('codex', 'CENTER_SECTION'), 'SECTION', (r'  (\S(?:.*?\S)?)  ([0-9]+)(?: of ([0-9]+))?'), 0),
+    ('codex_command_center', ('codex', 'CENTER_TASK'), 'TASK', (r'  ([ ›]) ([○●]) (\S.*)'), 0),
+    ('codex_command_center', ('codex', 'CENTER_TASK_COLUMNS'), 'TASK_COLUMNS', (r'(Needs you|Working|Ready|Inactive) {2,}(\S(?:.*\S)?)'), 0),
+    ('codex_command_center', ('codex', 'CENTER_LOCK'), 'LOCK', (r'  🔒  (This conversation is open in another app)(?: {2,}r to retry)?'), 0),
     ('side_question', ('claude', 'SIDE_RULE'), 'RULE', (r'^(?:▔{20,}.*|.*\s▔)\s*$'), 0),
     ('side_question', ('claude', 'SIDE_QUESTION'), 'QUESTION', (r'^\s*/btw\s+(\S.*)$'), 0),
     ('side_question', ('claude', 'SIDE_FOOTER'), 'FOOTER', (r'(?:^|· )Esc to close$'), 0),
@@ -461,16 +485,26 @@ class InputGuardTests(unittest.TestCase):
             available.assert_not_called()
 
     def test_good_rules_keep_live_capture_and_status_for_all_agents(self):
-        screen = 'Do you want to proceed?\n❯ 1. Yes\n  2. No'
+        screen = 'Command: echo hello\nDo you want to proceed?\n❯ 1. Yes\n  2. No'
         expected = terminal.approval(screen)
         for agent in ('claude', 'codex', 'antigravity'):
             with self.subTest(agent=agent), patch.object(detection_rules, 'available', return_value=True):
                 run = Mock(return_value=Mock(stdout=screen))
                 with patch('ask_bridge.overlay', side_effect=lambda entry, status: status), \
                         patch.object(terminal, 'capture_notices'), patch.object(terminal, 'capture_quota_notices'):
-                    result = terminal.live_status(self.entry(agent), run)
+                    entry = self.entry(agent)
+                    result = terminal.live_status(entry, run)
                 self.assertEqual(result['state'], 'Approval')
-                self.assertEqual(result['approval']['id'], expected['id'])
+                self.assertRegex(result['approval']['id'], r'^[0-9a-f]{64}$')
+                self.assertNotEqual(result['approval']['id'], expected['id'])
+                card = dict(result['approval'])
+                if agent == 'claude':
+                    self.assertEqual(card['id'], terminal.bound_approval(entry, screen)['id'])
+                    self.assertRegex(card.pop('screenPrompt'), r'^[0-9a-f]{64}$')
+                    self.assertEqual(card.pop('screenKeys'), ['Up', 'Down', 'Enter'])
+                card['id'] = card.pop('text_id')
+                self.assertEqual(card,
+                                 {key: value for key, value in expected.items() if not key.startswith('_')})
                 run.assert_called_once()
                 self.assertIn('capture-pane', run.call_args.args[0])
 
@@ -482,8 +516,10 @@ class InputGuardTests(unittest.TestCase):
                         patch.object(terminal, 'verify_codex'):  # its own binding check: test_codex_mapping
                     run = Mock(return_value=Mock(stdout=f'42\t{command}\t0'))
                     terminal.verify(self.entry(agent), run)
-                    run.assert_called_once()
-                    self.assertIn('display-message', run.call_args.args[0])
+                    calls = [call.args[0] for call in run.call_args_list]
+                    self.assertIn('display-message', calls[0])
+                    # A Codex write also reads the screen once: a folder trust card refuses it (B1170 r3).
+                    self.assertEqual([('capture-pane' in call) for call in calls[1:]], [True] if agent == 'codex' else [])
                     run.return_value.stdout = f'42\t{command}\t1'
                     with self.assertRaisesRegex(RuntimeError, 'Return to the agent prompt'):
                         terminal.verify(self.entry(agent), run)
