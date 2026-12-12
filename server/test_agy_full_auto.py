@@ -8,6 +8,7 @@ import delegate
 import terminal_input
 
 FLAGS = ' --dangerously-skip-permissions --sandbox'
+SURVEY = " --settings '{\"showFeedbackSurvey\":false}'"
 AUTO = {'available': True, 'mode': 'auto', 'reason': None}
 NO_SANDBOX = {'available': False, 'mode': 'default', 'reason': 'AppArmor restricts unprivileged user namespaces'}
 
@@ -15,7 +16,7 @@ NO_SANDBOX = {'available': False, 'mode': 'default', 'reason': 'AppArmor restric
 class CommandTests(unittest.TestCase):
     def test_full_auto_adds_the_flags_only_with_a_confirmed_sandbox(self):
         with mock.patch.object(antigravity_provider, 'sandbox_status', return_value=AUTO):
-            self.assertTrue(terminal_input.antigravity_command(None, full_auto=True).endswith(' --mode auto' + FLAGS))
+            self.assertTrue(terminal_input.antigravity_command(None, full_auto=True).endswith(' --mode auto' + SURVEY + FLAGS))
             self.assertNotIn('--dangerously', terminal_input.antigravity_command(None))
         with mock.patch.object(antigravity_provider, 'sandbox_status', return_value=NO_SANDBOX):
             command = terminal_input.antigravity_command(None, full_auto=True)
@@ -25,7 +26,7 @@ class CommandTests(unittest.TestCase):
     def test_full_auto_rechecks_a_failed_sandbox_check_before_falling_back(self):
         with mock.patch.object(antigravity_provider, 'sandbox_status', side_effect=[NO_SANDBOX, AUTO]), \
                 mock.patch.object(terminal_input.time, 'sleep'):
-            self.assertTrue(terminal_input.antigravity_command(None, full_auto=True).endswith(' --mode auto' + FLAGS))
+            self.assertTrue(terminal_input.antigravity_command(None, full_auto=True).endswith(' --mode auto' + SURVEY + FLAGS))
         with mock.patch.object(antigravity_provider, 'sandbox_status', return_value=NO_SANDBOX) as status, \
                 mock.patch.object(terminal_input.time, 'sleep'):
             self.assertNotIn('--dangerously', terminal_input.antigravity_command(None, full_auto=True))
@@ -42,7 +43,9 @@ class CommandTests(unittest.TestCase):
     def test_gemini_key_route_keeps_the_flags_after_the_mode(self):
         with mock.patch('spend_guard.gemini_ledger', return_value='/tmp/ledger'):
             command = terminal_input.antigravity_command(antigravity_provider.GEMINI_KEY, mode='auto', full_auto=True)
+        # agy_gemini.sh puts the survey setting in its own --settings, so the command adds no second one.
         self.assertTrue(command.endswith(' --mode auto' + FLAGS))
+        self.assertNotIn('--settings', command)
 
 
 class LaunchTests(unittest.TestCase):
@@ -52,8 +55,8 @@ class LaunchTests(unittest.TestCase):
             return delegate.launch_command({'id': '%1'}, 'antigravity', '/tmp/task', 'Task', agent_started=agent_started)
 
     def test_agent_started_tab_uses_full_auto_by_default(self):
-        self.assertIn('--mode auto' + FLAGS, self.launch(agent_started=True, setting=None))
-        self.assertIn('--mode auto' + FLAGS, self.launch(agent_started=True, setting=True))
+        self.assertIn('--mode auto' + SURVEY + FLAGS, self.launch(agent_started=True, setting=None))
+        self.assertIn('--mode auto' + SURVEY + FLAGS, self.launch(agent_started=True, setting=True))
 
     def test_setting_off_keeps_auto_mode(self):
         command = self.launch(agent_started=True, setting=False)

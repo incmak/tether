@@ -6235,6 +6235,10 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
         submit(entry, feedback.strip(), run=run)
 
 
+# The rows of tmux history that shell_prompt reads when the line at the cursor starts above the screen.
+SHELL_LINE_HISTORY_ROWS = 200
+
+
 def shell_prompt(entry, run=subprocess.run):
     if entry.get('agent') != 'shell':
         raise RuntimeError('An agent is already running in this pane.')
@@ -6245,19 +6249,33 @@ def shell_prompt(entry, run=subprocess.run):
     if procinfo.comm(entry['pane_pid'], proc) not in ('bash', 'zsh', 'fish') or fields[2] != fields[5]:
         raise RuntimeError('Wait for the foreground program to finish before starting an agent.')
     state = run([paths.TMUX, 'display-message', '-p', '-t', entry['id'],
-                 '#{pane_pid}\t#{pane_current_command}\t#{pane_in_mode}\t#{cursor_y}\t#{cursor_x}\t#{pane_width}'],
+                 '#{pane_pid}\t#{pane_current_command}\t#{pane_in_mode}\t#{cursor_y}\t#{cursor_x}\t#{pane_width}\t#{history_size}'],
                 check=True, capture_output=True, text=True, timeout=5).stdout.strip().split('\t')
-    if len(state) != 6 or state[0] != str(entry['pane_pid']) or state[1] not in ('bash', 'zsh', 'fish') or state[2] != '0':
+    if len(state) != 7 or state[0] != str(entry['pane_pid']) or state[1] not in ('bash', 'zsh', 'fish') or state[2] != '0':
         raise RuntimeError('This pane is not at an idle shell prompt.')
-    lines = run([paths.TMUX, 'capture-pane', '-p', '-N', '-t', entry['id']],
-                check=True, capture_output=True, text=True, timeout=5).stdout.splitlines()
-    row, column, width = int(state[3]), int(state[4]), int(state[5])
-    if row >= len(lines):
-        # A prompt that fills the last row puts the cursor on a new, empty row that capture-pane drops.
-        lines += [''] * (row + 1 - len(lines))
-    start = row
-    while start > 0 and len(lines[start - 1]) == width:
-        start -= 1
+    row, column, width, history = int(state[3]), int(state[4]), int(state[5]), int(state[6])
+
+    def capture(above):
+        # above: rows of tmux history to read above the screen; the read then ends at the cursor row.
+        window = ['-S', str(-above), '-E', str(row)] if above else []
+        lines = run([paths.TMUX, 'capture-pane', '-p', '-N', *window, '-t', entry['id']],
+                    check=True, capture_output=True, text=True, timeout=5).stdout.splitlines()
+        if above + row >= len(lines):
+            # A prompt that fills the last row puts the cursor on a new, empty row that capture-pane drops.
+            lines += [''] * (above + row + 1 - len(lines))
+        start = above + row
+        while start > 0 and len(lines[start - 1]) == width:
+            start -= 1
+        return lines, start
+
+    lines, start = capture(0)
+    if start == 0 and history:
+        # B1362 review: in a short pane a long command pushes the start of its line into history.
+        above = min(history, SHELL_LINE_HISTORY_ROWS)
+        lines, start = capture(above)
+        if start == 0 and history > above:
+            raise RuntimeError('The shell line at the cursor is too long to read. Clear it before you try again.')
+        row += above
     prefix = ''.join(lines[start:row])  # Keep spaces at wrap boundaries until the logical line is complete.
     if lines[row][column:].strip():
         return (prefix + lines[row]).rstrip()  # text after the cursor: a draft, which the caller refuses
@@ -6276,6 +6294,16 @@ def idle_shell_prompt(entry, run=subprocess.run):
 # sandbox, and only when Tether confirmed the sandbox loads (mode auto, B1285). Tabs a person starts keep Auto mode.
 AGY_FULL_AUTO_FLAGS = ' --dangerously-skip-permissions --sandbox'
 
+# B1362: agy asks "How's the CLI experience so far? [1] Good [2] Fine [3] Bad [0] Skip" under the chat, and the tab then
+# waits on it. Tether tabs turn the survey off for the session only (agy --settings is never saved). agy refuses an
+# unknown --settings key; this one is in agy since 1.1.11 at the latest (its changelog). agy_gemini.sh sets it too.
+AGY_TAB_SETTINGS = {'showFeedbackSurvey': False}
+
+
+def agy_settings_arg(**settings):
+    """One ` --settings JSON` argument with the session settings of every Tether agy tab, plus settings."""
+    return f' --settings {shlex.quote(json.dumps({**settings, **AGY_TAB_SETTINGS}, separators=(",", ":")))}'
+
 
 def _sandbox_mode(credential, full_auto, checks=3, pause=.5):
     """The sandbox mode for a launch. Full auto re-checks a failed sandbox check before it falls back to Default:
@@ -6293,7 +6321,8 @@ def _sandbox_mode(credential, full_auto, checks=3, pause=.5):
     return status['mode']
 
 
-def antigravity_command(credential, *, mode=None, full_auto=False):
+def antigravity_command(credential, *, mode=None, full_auto=False, settings=True):
+    """settings=False: the caller adds its own --settings (start_agent with a user --settings), so add none."""
     if mode is None:
         mode = _sandbox_mode(credential, full_auto)
     if mode not in ('auto', 'default', 'preserve'):
@@ -6313,10 +6342,10 @@ def antigravity_command(credential, *, mode=None, full_auto=False):
     else:
         raise ValueError('Choose a supported Antigravity credential.')
     if mode == 'auto':
-        return f'{command} --mode auto{AGY_FULL_AUTO_FLAGS if full_auto else ""}'
+        return f'{command} --mode auto{agy_settings_arg()}{AGY_FULL_AUTO_FLAGS if full_auto else ""}'
     if mode == 'default':
-        return f'{command} --settings {shlex.quote(json.dumps({"agentMode": ""}, separators=(",", ":")))}'
-    return command
+        return command + agy_settings_arg(agentMode='')
+    return command + agy_settings_arg() if settings else command
 
 
 def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(), credential=None):
@@ -6329,9 +6358,11 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
             raise ValueError('Choose a supported Codex provider.')
         command += ' -p ' + profile
     if agent == 'antigravity':
-        has_mode = any(arg in ('--mode', '--settings') or arg.startswith(('--mode=', '--settings='))
-                       for arg in arguments)
-        command = antigravity_command(credential, mode='preserve' if has_mode else None)
+        # The user's --mode or --settings wins over Tether's mode. A user --settings can be a file, so Tether adds no
+        # second one; with a user --mode only, the tab still gets the survey setting (B1362).
+        has_settings = any(arg == '--settings' or arg.startswith('--settings=') for arg in arguments)
+        has_mode = has_settings or any(arg == '--mode' or arg.startswith('--mode=') for arg in arguments)
+        command = antigravity_command(credential, mode='preserve' if has_mode else None, settings=not has_settings)
     elif credential is not None:
         raise ValueError('Choose a supported Antigravity credential.')
     if arguments:

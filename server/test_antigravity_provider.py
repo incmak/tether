@@ -229,7 +229,8 @@ class AntigravityProviderTest(unittest.TestCase):
         cases = (([b'--settings', marker], 'gemini-key'), ([b'--settings=' + marker], 'gemini-key'),
                  ([b'--settings', b'{"modelProvider":"google"}'], None), ([b'--settings'], None),
                  ([b'--settings=', marker], None), ([b'--settings', b'[]'], None),
-                 ([b'--settings', b'{'], None), ([b'--', b'--settings', marker], None))
+                 ([b'--settings', b'{'], None), ([b'--', b'--settings', marker], None),
+                 ([b'--settings', b'{"modelProvider":"gemini","showFeedbackSurvey":false}'], 'gemini-key'))
         with (patch.object(provider.procinfo, 'argv') as argv,
               patch.object(provider.procinfo, 'uid', side_effect=PermissionError),
               patch.object(provider.procinfo, 'environ') as environ):
@@ -385,7 +386,7 @@ class AntigravityProviderTest(unittest.TestCase):
         launcher = self.folder / "script folder/it's agy.py"
         with patch.object(provider, 'VERTEX_LAUNCHER', launcher):
             command = terminal_input.antigravity_command(provider.VERTEX)
-        self.assertEqual(shlex.split(command), ['python3', '-I', str(launcher), '--settings', '{"agentMode":""}'])
+        self.assertEqual(shlex.split(command), ['python3', '-I', str(launcher), '--settings', '{"agentMode":"","showFeedbackSurvey":false}'])
 
     def test_vertex_snapshot_has_billing_without_consumer_quota_or_banner(self):
         entry = {'id': '%1', 'agent': 'antigravity', 'thread': 'thread-1', 'process_start': '42',
@@ -485,7 +486,7 @@ sys.stdin.readline()
                 if not line:
                     self.fail(process.communicate(timeout=5)[1])
                 port, arguments = json.loads(line)
-                self.assertEqual(arguments, ['--settings', '{"modelProvider":"gemini"}', '--example', 'two words'])
+                self.assertEqual(arguments, ['--settings', '{"modelProvider":"gemini","showFeedbackSurvey":false}', '--example', 'two words'])
                 address = ('127.0.0.1', port)
                 with socket.create_connection(address, timeout=5) as client:
                     stdout, stderr = process.communicate(input='\n', timeout=5)

@@ -75,7 +75,7 @@ class NeonStartAndPaidGateTests(RolesBase):
             pane, _ = delegate.start(self.caller, request, str(self.folder), run=run)
         self.assertEqual(pane, '%21')
         typed = run.call_args_list[-2].args[0][-1]
-        self.assertEqual(typed, 'agy --mode auto --model gemini-4-neon-high -i "$(cat /tmp/p.md)"')
+        self.assertEqual(typed, 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\' --model gemini-4-neon-high -i "$(cat /tmp/p.md)"')
 
     def test_plan_usage_gemini_key_route_applies_key_and_spend_guard(self):
         self.key.write_text(FAKE_KEY)
@@ -130,7 +130,7 @@ class NeonStartAndPaidGateTests(RolesBase):
             self.assertIs(delegate.validate(test_default, [self.caller]), self.caller)
             run = Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
             delegate.start(self.caller, test_default, str(self.folder), run=run)
-        self.assertEqual(run.call_args_list[-2].args[0][-1], 'agy --mode auto -i "$(cat /tmp/p.md)"')
+        self.assertEqual(run.call_args_list[-2].args[0][-1], 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\' -i "$(cat /tmp/p.md)"')
 
         # Stored Test-role choice of Antigravity on Vertex moves to Google sign-in unless --signin vertex is explicit.
         roles.set_role('test', choice('antigravity', provider.VERTEX, paid=False))
@@ -200,7 +200,7 @@ class NeonStartAndPaidGateTests(RolesBase):
             self.assertIsNone(delegate._launch_credential('antigravity', self.caller, model_rev))
             run = Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
             delegate.start(self.caller, model_rev, str(self.folder), run=run)
-        self.assertEqual(run.call_args_list[-2].args[0][-1], 'agy --mode auto --dangerously-skip-permissions --sandbox --model google-only-model -i "$(cat /tmp/rev.md)"')
+        self.assertEqual(run.call_args_list[-2].args[0][-1], 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\' --dangerously-skip-permissions --sandbox --model google-only-model -i "$(cat /tmp/rev.md)"')
         self.assertEqual([c.args for c in models.call_args_list], [(None,), (None,)])
         # Ordinary (non-reviewer) task still uses Plan-usage Gemini API key + spend guard.
         task_req = agent_tabs._start_request({'session': self.caller['id'], 'agent': 'antigravity',
@@ -431,6 +431,10 @@ class SandboxDetectionAndModeTests(unittest.TestCase):
             ([b'agy', b'--settings={"modelProvider":"gemini","agentMode":""}'], 'default'),
             ([b'agy', b'--settings', b'{"modelProvider":"gemini"}', b'--mode', b'auto'], 'auto'),
             ([b'agy', b'--settings', b'{"agentMode":""}', b'--mode', b'auto'], 'auto'),
+            # B1362: the launch settings Tether writes now.
+            ([b'agy', b'--settings', b'{"agentMode":"","showFeedbackSurvey":false}'], 'default'),
+            ([b'agy', b'--mode', b'auto', b'--settings', b'{"showFeedbackSurvey":false}'], 'auto'),
+            ([b'agy', b'--settings', b'{"showFeedbackSurvey":false}'], None),
         )
         with patch.object(provider.procinfo, 'argv') as argv:
             for args, expected in cases:
@@ -441,22 +445,30 @@ class SandboxDetectionAndModeTests(unittest.TestCase):
 
     def test_antigravity_command_and_start_agent_respect_sandbox_and_existing_mode(self):
         with patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}):
-            self.assertEqual(terminal_input.antigravity_command(None), 'agy --mode auto')
-            self.assertTrue(terminal_input.antigravity_command(provider.VERTEX).endswith(' --mode auto'))
+            self.assertEqual(terminal_input.antigravity_command(None), 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\'')
+            self.assertTrue(terminal_input.antigravity_command(provider.VERTEX).endswith(' --mode auto --settings \'{"showFeedbackSurvey":false}\''))
             entry = {'id': '%1', 'agent': 'shell'}
             run = Mock()
-            with patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', '$ agy --mode auto']):
+            with patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', '$ agy --mode auto --settings \'{"showFeedbackSurvey":false}\'']):
                 terminal_input.start_agent(entry, 'antigravity', run=run)
-            self.assertEqual(run.call_args_list[0].kwargs['input'], b'agy --mode auto')
-            # Explicit --mode in arguments is not duplicated.
+            self.assertEqual(run.call_args_list[0].kwargs['input'], b'agy --mode auto --settings \'{"showFeedbackSurvey":false}\'')
+            # Explicit --mode in arguments is not duplicated; the tab still gets the survey setting (B1362).
             run.reset_mock()
-            with patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', '$ agy --mode plan']):
+            typed = 'agy --settings \'{"showFeedbackSurvey":false}\' --mode plan'
+            with patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', '$ ' + typed]):
                 terminal_input.start_agent(entry, 'antigravity', run=run, arguments=('--mode', 'plan'))
-            self.assertEqual(run.call_args_list[0].kwargs['input'], b'agy --mode plan')
+            self.assertEqual(run.call_args_list[0].kwargs['input'], typed.encode())
+            # A user --settings (JSON or a file) is the only --settings: Tether adds no second one.
+            for arguments in (('--settings', '{"agentMode":"plan"}'), ('--settings=/tmp/agy.json',)):
+                run.reset_mock()
+                typed = shlex.join(('agy', *arguments))
+                with patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', '$ ' + typed]):
+                    terminal_input.start_agent(entry, 'antigravity', run=run, arguments=arguments)
+                self.assertEqual(run.call_args_list[0].kwargs['input'], typed.encode())
         with patch.object(provider, 'sandbox_status', return_value={'available': False, 'mode': 'default', 'reason': 'no'}):
-            self.assertEqual(terminal_input.antigravity_command(None), 'agy --settings \'{"agentMode":""}\'')
+            self.assertEqual(terminal_input.antigravity_command(None), 'agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\'')
             self.assertTrue(terminal_input.antigravity_command(provider.VERTEX).endswith(
-                ' --settings \'{"agentMode":""}\''))
+                ' --settings \'{"agentMode":"","showFeedbackSurvey":false}\''))
             self.assertTrue(terminal_input.antigravity_command(provider.GEMINI_KEY).startswith(
                 'TETHER_AGY_DEFAULT_MODE=1 '))
 
@@ -488,7 +500,7 @@ class SandboxDetectionAndModeTests(unittest.TestCase):
                 if proc.poll() is None:
                     proc.kill()
         result = json.loads(stdout.strip())
-        self.assertEqual(result['argv'], ['--settings', '{"modelProvider":"gemini","agentMode":""}', '--effort', 'high'])
+        self.assertEqual(result['argv'], ['--settings', '{"modelProvider":"gemini","agentMode":"","showFeedbackSurvey":false}', '--effort', 'high'])
         self.assertIsNone(result['env'])
 
     def test_snapshot_footer_and_session_row_report_live_cycle_mode_over_launch_argv(self):
@@ -633,7 +645,7 @@ class AntigravityReviewLoopTests(unittest.TestCase):
             run = Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
             delegate.start(source, {'agent': 'antigravity', 'review': 'new', 'message': ''}, str(self.folder), run=run)
             typed = run.call_args_list[-2].args[0][-1]
-            self.assertEqual(typed, 'agy --mode auto --dangerously-skip-permissions --sandbox --effort high -i "$(cat /tmp/rev.md)"')
+            self.assertEqual(typed, 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\' --dangerously-skip-permissions --sandbox --effort high -i "$(cat /tmp/rev.md)"')
             # When model is specified, --effort is NOT added (mutually exclusive on agy).
             review_links.remove('%12', '%30')
             run.reset_mock()
@@ -641,7 +653,7 @@ class AntigravityReviewLoopTests(unittest.TestCase):
                 delegate.start(source, {'agent': 'antigravity', 'review': 'new', 'model': 'gemini-4-neon-high',
                                         'message': ''}, str(self.folder), run=run)
             typed = run.call_args_list[-2].args[0][-1]
-            self.assertEqual(typed, 'agy --mode auto --dangerously-skip-permissions --sandbox --model gemini-4-neon-high -i "$(cat /tmp/rev.md)"')
+            self.assertEqual(typed, 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\' --dangerously-skip-permissions --sandbox --model gemini-4-neon-high -i "$(cat /tmp/rev.md)"')
 
     def test_end_to_end_review_loop_with_antigravity_worker_and_antigravity_reviewer(self):
         worker_log = self.folder / 'worker.jsonl'

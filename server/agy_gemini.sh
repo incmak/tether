@@ -43,9 +43,10 @@ case "$token" in
 esac
 [ "${#token}" -eq 43 ] || bad_handoff
 
-settings='{"modelProvider":"gemini"}'
+# B1362: no feedback survey in Tether tabs (terminal_input.AGY_TAB_SETTINGS).
+settings='{"modelProvider":"gemini","showFeedbackSurvey":false}'
 if [ "${TETHER_AGY_DEFAULT_MODE-}" = "1" ]; then
-    settings='{"modelProvider":"gemini","agentMode":""}'
+    settings='{"modelProvider":"gemini","agentMode":"","showFeedbackSurvey":false}'
 fi
 unset TETHER_AGY_DEFAULT_MODE
 GEMINI_API_KEY=$token GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:$port

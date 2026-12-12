@@ -7,6 +7,7 @@ from functools import partial
 import json
 """Checks for session creation, shell input, and pre-conversation trust dialogs."""
 import os
+import shlex
 import subprocess
 import tempfile
 import time
@@ -515,7 +516,7 @@ class SessionControlTests(unittest.TestCase):
         with patch.object(terminal.antigravity_provider, 'sandbox_status',
                           return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}):
             for agent, cmd in (('codex', 'codex'), ('claude', 'claude'),
-                               ('antigravity', 'agy --settings \'{"agentMode":""}\'')):
+                               ('antigravity', 'agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\'')):
                 calls = []
                 def run(argv, **kwargs):
                     if 'load-buffer' in argv:
@@ -540,7 +541,7 @@ class SessionControlTests(unittest.TestCase):
         with patch.object(terminal.antigravity_provider, 'sandbox_status',
                           return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}), \
              patch.object(terminal, 'shell_prompt', side_effect=['user@host:~$', 'user@host:~$', 'user@host:~$',
-                                                                 'user@host:~$  agy --settings \'{"agentMode":""}\'  ']), \
+                                                                 'user@host:~$  agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\'  ']), \
              own_time(terminal, sleep=Mock()):
             terminal.start_agent(entry, 'antigravity', run=run)
 
@@ -651,22 +652,30 @@ class ShellPromptTests(unittest.TestCase):
         self.enterContext(own_time(terminal, monotonic=Mock(side_effect=[0, 0, 10])))
 
     def pane(self, width, screen, row, column, pasted=None):
-        state = [screen, row, column]
+        # A screen or pasted state may add a 4th item: the rows that scrolled above the screen into history.
+        state = [screen, row, column, '']
         calls = []
 
         def run(argv, **kwargs):
             calls.append((argv, kwargs))
             output = ''
+            history = state[3].split('\n') if state[3] else []
             if 'display-message' in argv:
                 output = argv[-1]
                 for field, value in {'pane_pid': 123, 'pane_current_command': 'zsh', 'pane_in_mode': 0,
-                                     'cursor_y': state[1], 'cursor_x': state[2], 'pane_width': width}.items():
+                                     'cursor_y': state[1], 'cursor_x': state[2], 'pane_width': width,
+                                     'history_size': len(history)}.items():
                     output = output.replace('#{' + field + '}', str(value))
             elif 'capture-pane' in argv:
                 lines = state[0].split('\n')
+                if '-S' in argv:  # tmux: -S -N starts N rows above the screen (clamped to history), -E ends at a screen row
+                    first = len(history) + int(argv[argv.index('-S') + 1])
+                    lines = (history + lines)[max(first, 0):len(history) + int(argv[argv.index('-E') + 1]) + 1]
+                    while lines and not lines[-1]:
+                        lines.pop()  # capture-pane drops empty rows at the end
                 output = '\n'.join(lines if '-N' in argv else [line.rstrip() for line in lines]) + '\n'
             elif 'paste-buffer' in argv and pasted is not None:
-                state[:] = pasted
+                state[:] = [*pasted, ''][:4] if len(pasted) == 3 else pasted
             return subprocess.CompletedProcess(argv, 0, stdout=output)
 
         return run, calls
@@ -675,7 +684,7 @@ class ShellPromptTests(unittest.TestCase):
         prompt = 'user@host:~/apps/project % '
         with patch.object(terminal.antigravity_provider, 'sandbox_status',
                           return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}):
-            commands = {'codex': 'codex', 'claude': 'claude', 'antigravity': 'agy --settings \'{"agentMode":""}\''}
+            commands = {'codex': 'codex', 'claude': 'claude', 'antigravity': 'agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\''}
             for agent, command in commands.items():
                 with self.subTest(agent=agent):
                     # The first command character fills the prompt row; the rest wraps below it.
@@ -686,6 +695,48 @@ class ShellPromptTests(unittest.TestCase):
                         terminal.start_agent(self.entry, agent, run=run)
                     self.assertEqual([argv[-1] for argv, _ in calls if 'send-keys' in argv], ['Enter'])
                     self.assertEqual([kwargs['input'] for argv, kwargs in calls if 'load-buffer' in argv], [command.encode()])
+
+    def test_start_agent_confirms_launch_whose_start_scrolled_above_a_short_pane(self):
+        # B1362 review: a long launch command in a short, narrow pane pushes its first rows into tmux history.
+        # The logical line at the cursor starts there, so the read must include those rows (28x3 and 40x2 failed).
+        prompt = 'user@host:~/apps/project % '
+        with patch.object(terminal.antigravity_provider, 'sandbox_status',
+                          return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}):
+            for width, height in ((28, 3), (40, 2), (20, 2)):
+                for agent, arguments in (('antigravity', ()), ('claude', ('--append-system-prompt', 'x' * 60))):
+                    with self.subTest(width=width, height=height, agent=agent):
+                        command = (terminal.antigravity_command(None, mode='default') if agent == 'antigravity'
+                                   else 'claude ' + shlex.join(arguments))
+                        rows = lambda text: [text[i:i + width] for i in range(0, len(text), width)]
+                        full = rows(prompt + command)
+                        self.assertGreater(len(full), height)  # the start of the line is above the screen
+                        before = rows(prompt)
+                        pasted = ('\n'.join(full[-height:]), height - 1, len(full[-1]), '\n'.join(full[:-height]))
+                        run, calls = self.pane(width, '\n'.join(before), len(before) - 1, len(before[-1]), pasted)
+                        with own_time(terminal, monotonic=Mock(side_effect=[0, 0, 10])):
+                            terminal.start_agent(self.entry, agent, run=run, arguments=arguments)
+                        self.assertEqual([argv[-1] for argv, _ in calls if 'send-keys' in argv], ['Enter'])
+                        self.assertEqual([kwargs['input'] for argv, kwargs in calls if 'load-buffer' in argv],
+                                         [command.encode()])
+
+    def test_shell_prompt_joins_history_rows_only_while_they_fill_the_width(self):
+        # A history row joins the line at the cursor only when it fills the width; "old out" ends the walk.
+        for history, expected in (('old out\nuser@hosta', 'user@hostacdefghij$ claude'),
+                                  ('', 'cdefghij$ claude'),
+                                  ('user@hos', 'cdefghij$ claude')):
+            with self.subTest(history=history):
+                run, _ = self.pane(10, 'x', 0, 0, ('cdefghij$ \nclaude', 1, 6, history))
+                run(['paste-buffer'])
+                self.assertEqual(terminal.shell_prompt(self.entry, run), expected)
+
+    def test_shell_prompt_refuses_a_line_that_starts_above_the_history_it_reads(self):
+        full = ['x' * 10] * 3
+        run, _ = self.pane(10, 'x', 0, 0, ('\n'.join(full + ['$ claude']), 3, 8, '\n'.join(full)))
+        run(['paste-buffer'])
+        with patch.object(terminal, 'SHELL_LINE_HISTORY_ROWS', 2), self.assertRaisesRegex(RuntimeError, 'too long to read'):
+            terminal.shell_prompt(self.entry, run)
+        with patch.object(terminal, 'SHELL_LINE_HISTORY_ROWS', 3):
+            self.assertEqual(terminal.shell_prompt(self.entry, run), 'x' * 60 + '$ claude')
 
     def test_start_agent_confirms_a_prompt_wider_than_the_pane(self):
         run, calls = self.pane(8, 'user@hos\nt:~/apps\n/project\n % ', 3, 3,

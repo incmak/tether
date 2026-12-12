@@ -327,7 +327,7 @@ class FirstTaskTests(unittest.TestCase):
             delegate.launch_in('%40', task, run=run)
         self.assertEqual(run.call_args_list[-2].args[0][1:],
                          ['send-keys', '-t', '%40', '-l',
-                          'agy --settings \'{"agentMode":""}\' --effort medium -i "$(cat /prompt.md)"'])
+                          'agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\' --effort medium -i "$(cat /prompt.md)"'])
 
     def test_launch_in_names_tab_writes_prompt_and_types_command(self):
         temporary = tempfile.TemporaryDirectory()
@@ -396,7 +396,7 @@ class TaskModelsTests(unittest.TestCase):
             refresh.assert_not_called()
         self.assertEqual(run.call_args_list[-2].args[0][1:],
                          ['send-keys', '-t', '%13', '-l',
-                          f'agy --settings \'{{"agentMode":""}}\' --model {model} -i "$(cat /prompt.md)"'])
+                          f'agy --settings \'{{"agentMode":"","showFeedbackSurvey":false}}\' --model {model} -i "$(cat /prompt.md)"'])
         # The sign-in changes after validate: the Gemini key has no list, so neither launch path may send the model.
         provider = delegate.antigravity_provider
         provider._write(provider.KEY_FILE, b'fake-gemini-key-aaaaaaaaaaaa')
@@ -836,16 +836,16 @@ class LaunchTests(unittest.TestCase):
         model, effort = 'gemini model', 'max; $(ignored)'
         options = f' --model {shlex.quote(model)} --effort {shlex.quote(effort)}'
         with patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}):
-            self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task'), 'agy --mode auto' + suffix)
+            self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task'), 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\'' + suffix)
             self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task', model=model, effort=effort),
-                             'agy --mode auto' + options + suffix)
+                             'agy --mode auto --settings \'{"showFeedbackSurvey":false}\'' + options + suffix)
             with patch.object(provider, 'KEY_FILE', key):
                 self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task', model=model,
                                                          effort=effort, credential=provider.GEMINI_KEY),
                                  f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} --mode auto' + options + suffix)
         with patch.object(provider, 'sandbox_status', return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}):
             self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task'),
-                             'agy --settings \'{"agentMode":""}\'' + suffix)
+                             'agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\'' + suffix)
             with patch.object(provider, 'KEY_FILE', key):
                 self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task', model=model,
                                                          effort=effort, credential=provider.GEMINI_KEY),
@@ -868,7 +868,7 @@ class LaunchTests(unittest.TestCase):
         script = Path(delegate.__file__).with_name('agy_gemini.sh')
         key = Path('/key folder/key')
         for credential, auto_base, default_base in (
-                (None, 'agy --mode auto', 'agy --settings \'{"agentMode":""}\''),
+                (None, 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\'', 'agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\''),
                 (provider.GEMINI_KEY,
                  f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} --mode auto',
                  f'TETHER_AGY_DEFAULT_MODE=1 {gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))}')):

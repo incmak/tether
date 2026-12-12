@@ -364,7 +364,7 @@ class CallerTests(DarwinFixtures):
         import terminal_input
         self.ps.return_value = PS.replace('21717 21716 21717 21765', '21717 21716 21717 21717')
         entry = {'agent': 'shell', 'id': '%12', 'pane_pid': 21717, 'pane_start': '1700000000.123456'}
-        run = Mock(side_effect=[SimpleNamespace(stdout='21717\tzsh\t0\t0\t2\t80\n'),
+        run = Mock(side_effect=[SimpleNamespace(stdout='21717\tzsh\t0\t0\t2\t80\t0\n'),
                                 SimpleNamespace(stdout='$ \n')])
         self.assertEqual(terminal_input.shell_prompt(entry, run), '$')
 
