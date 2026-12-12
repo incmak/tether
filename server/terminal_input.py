@@ -1868,10 +1868,14 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
         if writing:
             try:
                 verify(entry, run, trust_card=True)
-            except CodexTitleUnread as refusal:
+            except (CodexTitleUnread, CodexUnresolved) as refusal:
                 # Codex sets its title only when a session starts. The folder trust card comes before that, so a
                 # pane with no session may answer it, and only it, with every other check of the pane still in force.
-                verify(entry, run, untitled=True, trust_card=True)
+                # Another client's thread of another folder then does not make the pane unresolved (B1374).
+                try:
+                    verify(entry, run, untitled=True, trust_card=True)
+                except (CodexTitleUnread, CodexUnresolved):
+                    raise refusal from None  # the pane's own refusal, as for any other screen
                 untitled = refusal
         if codex:
             frames = []
@@ -3528,10 +3532,17 @@ class CodexTitleUnread(RuntimeError):
                          'show "thread-name" and "project-name", or "thread-id".')
 
 
+class CodexUnresolved(RuntimeError):
+    def __init__(self):
+        super().__init__('Tether cannot tell which Codex conversation this tab shows. '
+                         'Give it a unique name with /rename in Codex, then reload its tab.')
+
+
 def verify_codex(entry, run, *, untitled=False):
     """An open rollout binds the process directly. Daemon clients need discovery's live title check. untitled: the
-    caller shows a screen that Codex draws before any session; a pane with no session yet then needs no title."""
-    from agents import codex_database, codex_recheck, open_rollout
+    caller shows a screen that Codex draws before any session; a pane with no session yet then needs no title, and
+    threads only of folders it does not name are other clients' (agents.foreign_candidates_only)."""
+    from agents import codex_database, codex_recheck, foreign_candidates_only, open_rollout
 
     def held_rollout():
         db = codex_database()
@@ -3552,16 +3563,16 @@ def verify_codex(entry, run, *, untitled=False):
         if held and not entry.get('pending_conversation') and held[0] == entry['thread']:
             return
         raise RuntimeError('Tether could not check the Codex conversation. Try again.') from None
-    if fresh and fresh.get('codex_binding') != 'open' and not fresh.get('codex_title_read') and not (
-            untitled and fresh.get('pending_conversation') and entry.get('pending_conversation')
-            and fresh['thread'] == entry['thread'] and not fresh.get('codex_unresolved')):
+    pre_session = bool(untitled and fresh and fresh.get('pending_conversation') and entry.get('pending_conversation')
+                       and fresh['thread'] == entry['thread']
+                       and (not fresh.get('codex_unresolved') or foreign_candidates_only(fresh, run)))
+    if fresh and fresh.get('codex_binding') != 'open' and not fresh.get('codex_title_read') and not pre_session:
         # The title is the only word from a daemon client itself; startup arguments and folder guesses go stale.
         raise CodexTitleUnread()
     if not fresh or fresh['thread'] != entry['thread'] or bool(fresh.get('pending_conversation')) != bool(entry.get('pending_conversation')):
         raise ConversationChanged('The Codex conversation changed. Reload its tab.')
-    if fresh.get('codex_unresolved'):
-        raise RuntimeError('Tether cannot tell which Codex conversation this tab shows. '
-                           'Give it a unique name with /rename in Codex, then reload its tab.')
+    if fresh.get('codex_unresolved') and not pre_session:
+        raise CodexUnresolved()
     if not fresh.get('pending_conversation') and fresh.get('codex_binding') not in ('open', 'title'):
         # A startup argument or a folder/time guess is good enough to show a chat, never to type into one: the pane
         # may show another conversation of the same folder. Codex names a thread after its first reply.

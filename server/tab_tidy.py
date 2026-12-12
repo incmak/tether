@@ -177,7 +177,10 @@ def close_case(target, info, screen, record, run, *, server, role, timeline, las
         raise RuntimeError('Someone views that tab now. Try again later.')
     if info['state'] == 'Working':
         raise RuntimeError('That tab is working. Close it after its work is done.')
-    if target.get('codex_unresolved') or target.get('codex_candidates'):
+    if (target.get('codex_unresolved') or target.get('codex_candidates')) and not (
+            # The first-run command center comes before any session: another client's thread of another folder,
+            # loaded in the shared daemon, is not this pane's conversation (B1374).
+            screen == 'codex-command-center' and agents.foreign_candidates_only(target, run)):
         raise RuntimeError('That tab already has a conversation.')
     if target['agent'] == 'shell':
         # Moving a regular tab can create a placement record with the tab itself as opener.

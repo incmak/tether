@@ -1,6 +1,7 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+import io
 import json
 import os
 from pathlib import Path
@@ -211,6 +212,7 @@ class CodexDaemonBindingTests(unittest.TestCase):
                                (procinfo, {'uid': lambda pid: os.geteuid()}),
                                (agents, {'started_ms': lambda ticks: int(ticks)}),
                                (agents, {'codex_title_items': lambda: self.items}),
+                               (agents, {'tmux_titles': lambda: {'buildhost', 'ip-10-0-0-5'}}),  # this host's names
                                (agents, {'codex_database': lambda: SimpleNamespace(execute=self.db.execute, close=lambda: None)})):
             patcher = patch.multiple(target, **kwargs)
             patcher.start()
@@ -227,7 +229,10 @@ class CodexDaemonBindingTests(unittest.TestCase):
                 return SimpleNamespace(returncode=1, stdout='')
             return SimpleNamespace(returncode=0, stdout=''.join(f'{pane}\t{title}\n' for pane, title in self.titles.items()))
         if 'display-message' in command:
-            return SimpleNamespace(returncode=0, stdout=self.titles.get(command[command.index('-t') + 1], '') + '\n')
+            pane = command[command.index('-t') + 1]
+            if pane not in self.titles:  # tmux gave no title
+                return SimpleNamespace(returncode=1, stdout='')
+            return SimpleNamespace(returncode=0, stdout=self.titles[pane] + '\n')
         return SimpleNamespace(returncode=0, stdout='')
 
     def send_check(self, entry, starts, processes=None, untitled=False):
@@ -240,6 +245,23 @@ class CodexDaemonBindingTests(unittest.TestCase):
         with patch.object(procinfo, 'table', lambda run=None: table), \
                 patch.object(agents, 'process_start', lambda pid: next(str(s) for p, s in starts.values() if p == pid)):
             terminal_input.verify_codex(entry, self.run_tmux, untitled=untitled)
+
+    def resume(self, entries, thread):
+        """POST /mobile/api/resume of `thread` (History > Resume) while discovery shows `entries`."""
+        import server
+        owners = ''.join(f"{entry['id']}\t{pid}\t0\t\n" for pid, entry in enumerate(entries, start=100))
+        run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=owners, stderr=''))
+        handler = object.__new__(server.Handler)
+        payload = json.dumps({'id': thread, 'agent': 'codex', 'name': 'past-chat'}).encode()
+        handler.path, handler.command, handler.rfile = '/mobile/api/resume', 'POST', io.BytesIO(payload)
+        handler.headers = {'Host': 'phone.test', 'Origin': 'http://phone.test', 'X-Codex-Mobile': '1',
+                           'Content-Length': str(len(payload))}
+        handler.respond, handler.deny = Mock(), Mock(return_value=False)
+        with patch.object(server.sleep_state, '_resume_reservations', {}), patch.object(server.subprocess, 'run', run), \
+                patch.object(server, 'sessions', return_value=entries), \
+                patch.object(server.sleep_state, 'process_argv', return_value=('/bin/sh',)):
+            handler.do_POST()
+        return handler.respond.call_args.args
 
     def bind(self, *panes, processes=None):
         entries = [{'id': pane, 'agent': 'codex', 'owner_pid': pid, 'process_start': str(start), 'cwd': '/srv/u/Documents'}
@@ -708,6 +730,91 @@ class CodexDaemonBindingTests(unittest.TestCase):
                 self.send_check(entry, {'%11': (11, 800_000)}, processes=self.daemon(GAMMA))
                 # the trust card is drawn before any session: the send check must not ask for a thread title (B1374)
                 self.send_check(entry, {'%11': (11, 800_000)}, processes=self.daemon(GAMMA), untitled=True)
+
+    def test_a_trust_card_pane_may_skip_only_another_folders_loaded_threads(self):
+        # B1374: on the 0.177.3 trust card Codex has set no title: tmux shows the host name, or nothing. Binding keeps
+        # every loaded thread as a candidate, as before. Only the check of a screen Codex draws before any session (the
+        # trust card, the first-run command center) skips threads of folders the pane does not name.
+        for title, source, created, argv, folder in (
+                ('buildhost', 'vscode', 760_000, None, '/srv/u/spike'), ('', 'cli', 810_000, None, '/srv/u/spike'),
+                ('ip-10-0-0-5', 'cli', 50_000, [b'codex', b'-C', b'/srv/u/third'], '/srv/u/spike'),
+                ('buildhost', 'vscode', 760_000, None, '/srv/u/buildhost')):
+            with self.subTest(title=title, source=source, folder=folder):
+                self.foreign(folder, created, source=source)
+                self.db.execute("UPDATE threads SET cwd='/srv/u/spike2', name=NULL WHERE id=?", (LONE,))
+                self.titles = {'%11': title}
+                if argv:
+                    self.argv[11] = argv
+                entry = self.bind(('%11', 11, 800_000), processes=self.daemon(GAMMA, LONE))['%11']
+                # the host-named folder's project matches the title: GAMMA alone, as on main
+                self.assertEqual((entry['pending_conversation'], entry['codex_unresolved']), (True, True))
+                self.assertEqual(sorted(entry['codex_candidates']), [GAMMA] if folder.endswith('buildhost') else sorted([GAMMA, LONE]))
+                self.send_check(entry, {'%11': (11, 800_000)}, processes=self.daemon(GAMMA, LONE), untitled=True)
+                # only the trust card may skip the title, or a project title that names a thread of another folder
+                refusal = terminal_input.CodexUnresolved if folder.endswith('buildhost') else terminal_input.CodexTitleUnread
+                with self.assertRaises(refusal):
+                    self.send_check(entry, {'%11': (11, 800_000)}, processes=self.daemon(GAMMA, LONE))
+
+    def test_a_trust_card_pane_keeps_a_loaded_thread_of_its_own_folders(self):
+        # Codex may not have set the title of a session it began in the pane's folder yet
+        for folder, argv, footer in (('/srv/u/Documents', None, None), ('/srv/u/third', [b'codex', b'-C', b'/srv/u/third'], None),
+                                     ('/srv/u/moved', None, '/srv/u/moved')):
+            with self.subTest(folder=folder), patch.object(agents, 'footer_cwd', lambda run, pane: footer):
+                self.foreign(folder, 50_000)
+                self.argv[11] = argv or [b'codex']
+                self.titles = {'%11': 'buildhost'}
+                entry = self.bind(('%11', 11, 800_000), processes=self.daemon(GAMMA))['%11']
+                self.assertEqual((entry['pending_conversation'], entry['codex_candidates'], entry['codex_unresolved']),
+                                 (True, [GAMMA], True))
+                with self.assertRaises(terminal_input.CodexTitleUnread):
+                    self.send_check(entry, {'%11': (11, 800_000)}, processes=self.daemon(GAMMA), untitled=True)
+
+    def test_a_trust_card_pane_keeps_every_loaded_thread_when_its_title_may_name_one(self):
+        # tmux gave no title, Codex cut it at 240 characters, or a custom layout Tether cannot read: the pane may show a
+        # thread of any folder that it opened with /resume
+        self.foreign('/srv/u/spike', 50_000)
+        accents = 'e\u0301' * 20
+        for title, items, folder in ((None, None, None), ('x' * agents.TITLE_MAX, None, None),
+                                     ('gpt-6 | spike', ['model', 'project-name'], None), ('buildhost', ['model'], None),
+                                     ('Fix it | spike', None, None),
+                                     ('Work | /', None, '/'), ('Work | ' + accents, None, '/srv/' + accents)):
+            with self.subTest(title=title and title[:10], items=items):
+                if folder:
+                    self.foreign(folder, 50_000)
+                self.titles = {} if title is None else {'%11': title}
+                self.items = items
+                entry = self.bind(('%11', 11, 800_000), processes=self.daemon(GAMMA))['%11']
+                self.assertEqual((entry['pending_conversation'], entry['codex_candidates'], entry['codex_unresolved']),
+                                 (True, [GAMMA], True))
+                with self.assertRaises(terminal_input.CodexTitleUnread):
+                    self.send_check(entry, {'%11': (11, 800_000)}, processes=self.daemon(GAMMA), untitled=True)
+
+    def test_a_pane_with_no_folder_skips_threads_only_by_its_footer(self):
+        # tmux gives no path and Codex no -C: with no folder at all no thread is another folder's; the footer names one
+        self.foreign('/srv/u/spike', 50_000)
+        self.titles = {'%11': 'buildhost'}
+        for footer, skipped in ((None, False), ('/srv/u/moved', True), ('/srv/u/spike', False)):
+            with self.subTest(footer=footer), patch.object(agents, 'footer_cwd', lambda run, pane: footer):
+                entries = [{'id': '%11', 'agent': 'codex', 'owner_pid': 11, 'process_start': '800000', 'cwd': ''}]
+                agents.bind_codex(self.db, entries, self.run_tmux, self.daemon(GAMMA))
+                self.assertEqual((entries[0]['pending_conversation'], entries[0]['codex_candidates']), (True, [GAMMA]))
+                self.assertEqual(agents.foreign_candidates_only(entries[0], self.run_tmux), skipped)
+
+    def test_a_session_whose_title_reads_as_tmuxs_own_keeps_the_send_and_resume_checks(self):
+        # Review r2: (1) the pane resumed an unnamed thread of a folder named like the host, so Codex's title is the host
+        # name; (2) Codex's Terminal Title setup cleared the title before it saved a layout. Both panes show a session:
+        # binding keeps the thread as a candidate, a send asks for the title, and History > Resume selects the pane.
+        for title, folder, refusal in (('buildhost', '/srv/u/buildhost', terminal_input.CodexUnresolved),
+                                       ('', '/srv/u/spike', terminal_input.CodexTitleUnread)):
+            with self.subTest(title=title):
+                self.foreign(folder, 50_000)
+                self.titles = {'%11': title}
+                entry = self.bind(('%11', 11, 800_000), processes=self.daemon(GAMMA))['%11']
+                self.assertEqual((entry['pending_conversation'], entry['codex_candidates'], entry['codex_unresolved']),
+                                 (True, [GAMMA], True))
+                with self.assertRaises(refusal):
+                    self.send_check(entry, {'%11': (11, 800_000)}, processes=self.daemon(GAMMA))
+                self.assertEqual(self.resume([entry], GAMMA), (409, {'error': 'That chat is already open.', 'pane': '%11'}))
 
     def test_without_a_daemon_a_new_pane_never_takes_a_conversation_of_another_folder(self):
         self.foreign('/srv/u/elsewhere', 810_000, source='cli')

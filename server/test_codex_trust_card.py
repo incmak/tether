@@ -201,6 +201,37 @@ class UntitledPaneTests(unittest.TestCase):
                                  run=lambda command, **kwargs: keys.append(command[command.index('send-keys') + 3:]))
         self.assertEqual(keys, [['Escape']])
 
+    def test_the_trust_card_answers_back_while_another_clients_thread_is_loaded(self):
+        # B1374: discovery lists a thread of another folder that the shared daemon holds, so the pane reads as unresolved
+        def unresolved_verify(entry, run=None, *, untitled=False, **kwargs):
+            if not untitled:
+                raise terminal.CodexUnresolved()
+        screen = (FIXTURES / 'codex_0.170.0_menus' / 'effort-120.ansi').read_text()
+        menu = terminal.verified_numbered_menu(ENTRY, screen)
+        for name, shown, choice, label, revision, refusal in (
+                ('trust card', frame('trust-120'), 2, 'Back to Agent Command Center',
+                 terminal.menu_digest(terminal.verified_numbered_menu(ENTRY, frame('trust-120'))), None),
+                ('other menu', screen, 2, menu['options'][1]['text'], terminal.menu_digest(menu), terminal.CodexUnresolved)):
+            keys = []
+            with self.subTest(name), patch.object(terminal, 'capture', return_value=shown), \
+                    patch.object(terminal, 'verify', side_effect=unresolved_verify):
+                send = lambda command, **kwargs: keys.append(command[command.index('send-keys') + 3:])
+                if refusal:
+                    with self.assertRaises(refusal):
+                        terminal.menu_choose(ENTRY, choice, label=label, revision=revision, run=send)
+                else:
+                    terminal.menu_choose(ENTRY, choice, label=label, revision=revision, run=send)
+            self.assertEqual(keys, [] if refusal else [['Escape']])
+
+        def own_folder_verify(entry, run=None, *, untitled=False, **kwargs):
+            raise terminal.CodexTitleUnread() if untitled else terminal.CodexUnresolved()
+        keys = []
+        with patch.object(terminal, 'capture', return_value=frame('trust-120')), \
+                patch.object(terminal, 'verify', side_effect=own_folder_verify), self.assertRaises(terminal.CodexUnresolved):
+            terminal.menu_choose(ENTRY, 2, label='Back to Agent Command Center', run=lambda command, **kwargs: keys.append(command),
+                                 revision=terminal.menu_digest(terminal.verified_numbered_menu(ENTRY, frame('trust-120'))))
+        self.assertEqual(keys, [])  # a thread of the pane's own folder: the pane's own refusal, no key
+
     def test_any_other_menu_still_needs_the_title(self):
         screen = (FIXTURES / 'codex_0.170.0_menus' / 'effort-120.ansi').read_text()
         menu = terminal.verified_numbered_menu(ENTRY, screen)
@@ -238,6 +269,23 @@ class UntitledPaneTests(unittest.TestCase):
         for name, (entry, now) in refusals.items():
             with self.subTest(name), self.assertRaises(RuntimeError):
                 self.verify_codex(entry, now, untitled=True)
+
+    def test_a_pane_with_no_session_skips_only_threads_of_other_folders(self):
+        # B1374: binding keeps every thread the pane may show; the pre-session screen check alone skips other folders'
+        import agents
+        fresh = dict(self.PENDING, codex_title_read=False, codex_unresolved=True, codex_candidates=['019abc'])
+        for foreign in (True, False):
+            with self.subTest(foreign=foreign), patch.object(agents, 'foreign_candidates_only', return_value=foreign):
+                with self.assertRaises(terminal.CodexTitleUnread):  # a send never skips them
+                    self.verify_codex(self.PENDING, fresh)
+                with self.assertRaises(terminal.CodexUnresolved):
+                    self.verify_codex(self.PENDING, dict(fresh, codex_title_read=True))
+                if foreign:
+                    self.verify_codex(self.PENDING, fresh, untitled=True)
+                    self.verify_codex(self.PENDING, dict(fresh, codex_title_read=True), untitled=True)
+                else:
+                    with self.assertRaises(terminal.CodexTitleUnread):
+                        self.verify_codex(self.PENDING, fresh, untitled=True)
 
 
 

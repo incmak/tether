@@ -536,6 +536,28 @@ class TidyTests(unittest.TestCase):
         self.close.assert_not_called()
         self.on_kill.assert_not_called()
 
+    def test_close_of_the_first_run_command_center_skips_only_another_folders_threads(self):
+        # B1374: the shared daemon holds a VS Code thread of another folder. The center without "esc back" comes before
+        # any session, so that thread is not this pane's: the check in agents.foreign_candidates_only decides.
+        for foreign in (False, True):
+            with self.subTest(foreign=foreign), patch.object(tab_tidy.agents, 'foreign_candidates_only',
+                                                             return_value=foreign) as check:
+                self.first_run('codex')
+                self.target.update(codex_unresolved=True, codex_candidates=[TARGET_THREAD])
+                if foreign:
+                    self.assertEqual(self.act(), {'closed': '%2'})
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'That tab already has a conversation.'):
+                        self.act()
+                    self.close.assert_not_called()
+                self.assertEqual(check.call_args.args[0]['id'], '%2')
+        # a center with "esc back" has a conversation behind it: no check skips it
+        with patch.object(tab_tidy.agents, 'foreign_candidates_only', return_value=True) as check:
+            self.capture.return_value = center(CENTERS_WITH_BACK[0])
+            with self.assertRaisesRegex(RuntimeError, 'That tab already has a conversation.'):
+                self.act()
+            check.assert_not_called()
+
     def rate_nudge(self):
         self.target.update(agent='codex', agent_version='0.172.0', codex_binding='open')
         self.status.return_value = {'state': 'Input needed'}

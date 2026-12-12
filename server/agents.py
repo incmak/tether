@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import html
 import re
+import socket
 import sqlite3
 import threading
 import time
@@ -231,6 +232,18 @@ def pane_title(run, pane):
     except Exception:
         return None
     return None if getattr(result, 'returncode', 0) else (result.stdout or '').rstrip('\n')
+
+
+def tmux_titles():
+    """The titles tmux gives a new pane before its program sets one: #{host} and #{host_short}."""
+    host = socket.gethostname()
+    return {host, host.split('.')[0]}
+
+
+def untitled(title):
+    """Whether Codex has set no title on the pane yet: tmux shows its own, or nothing. Only the default layouts prove it:
+    a session's title there always shows its project. A custom tui.terminal_title may show nothing Codex-like."""
+    return title is not None and (title in tmux_titles() or title == '') and title_layout()[0] == 'name'
 
 
 def has_names(connection):
@@ -766,6 +779,30 @@ def codex_recheck(entry, run):
         connection.close()
     fresh = next((e for e in entries if e['id'] == entry['id']), None)
     return fresh if fresh and (fresh['owner_pid'], fresh['process_start']) == (entry['owner_pid'], entry['process_start']) else None
+
+
+def foreign_candidates_only(entry, run):
+    """Whether every thread a pending, unresolved Codex pane may show belongs to a folder the pane does not name (its
+    path, launch -C folder, footer). Only for a screen Codex draws before any session (the folder trust card, the
+    first-run command center): such a pane has opened no thread, so a thread of another folder is another client's
+    (VS Code, the Codex app, a daemon TUI) (B1374). Binding, sends and Resume keep every candidate: a pane with a
+    session may show a thread of any folder (/resume), with a title Tether cannot read."""
+    candidates = entry.get('codex_candidates') or ()
+    if not (entry.get('pending_conversation') and entry.get('codex_unresolved') and candidates):
+        return False
+    if not untitled(pane_title(run, entry['id'])):
+        return False  # Codex has set a title: the pane has a session
+    cwd = entry.get('cwd') or ''
+    folders = {folder for folder in (cwd, launch_folder(entry['owner_pid'], cwd), footer_cwd(run, entry['id'])) if folder}
+    if not folders:
+        return False
+    connection = codex_database()
+    try:
+        rows = dict(connection.execute('SELECT id,cwd FROM threads WHERE id IN (%s)' % ','.join('?' * len(candidates)),
+                                       tuple(candidates)))
+    finally:
+        connection.close()
+    return all(thread in rows and rows[thread] not in folders for thread in candidates)
 
 
 def discover(config, run, *, repair_zoom=True, pane_id=None):
