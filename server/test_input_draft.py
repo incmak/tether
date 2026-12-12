@@ -181,14 +181,19 @@ class InputDraftReaderTests(unittest.TestCase):
                         lines[index] = ('> ' if index == start else '') + ' ' * (len(plain[index]) - 2 * (index == start))
                 pane = Replay('antigravity', '\n'.join(lines), int(name.rsplit('w', 1)[1]))
                 rows = terminal.prompt_draft(pane.entry, pane.run)
-                self.assertTrue(any(rows))
+                # The count rows are not text, but the input still holds a draft: Send refuses and the card shows.
+                self.assertFalse(any(rows))
+                self.assertTrue(terminal.draft_present(rows))
                 self.assertFalse(rows.complete)
-                self.assertFalse(pane.draft()['complete'])
+                card = pane.draft()
+                self.assertFalse(card['complete'])
+                self.assertEqual(len(card['rows']), 20)
+                self.assertFalse(any(card['rows']))
 
     def test_antigravity_count_row_lookalikes_stay_text(self):
         screen = frame(AGY_CAPPED, 'cap_top_w50')
         cases = {
-            # Typed in the default colour: text, but Tether cannot tell, so the draft is incomplete.
+            # Typed in the default colour in a full composer: text, but agy may hide rows, so the draft is incomplete.
             'default colour': (screen.replace('\x1b[90m↑ 9 more lines\x1b[39m', '↑ 9 more lines'), False),
             # The singular form agy does not draw today is still never read as complete.
             'singular': (screen.replace('↑ 9 more lines', '↑ 1 more line '), False),
@@ -198,11 +203,17 @@ class InputDraftReaderTests(unittest.TestCase):
                 draft = Replay('antigravity', changed, 50).draft()
                 self.assertEqual(draft['complete'], complete)
                 self.assertTrue(draft['rows'][0].startswith('↑'))
-        # Inside the draft, an arrow row is plain text: agy draws count rows only first and last.
-        short = frame(AGY_CAPPED, 'short_w50').replace('mike12 november13 oscar14 papa15 alpha16', '↑ 4 more lines'.ljust(40))
-        draft = Replay('antigravity', short, 50).draft()
-        self.assertTrue(draft['complete'])
-        self.assertIn('↑ 4 more lines', draft['rows'])
+        # In a composer that is not full, agy hides nothing: arrow rows anywhere are typed text.
+        short = frame(AGY_CAPPED, 'short_w50')
+        for label, old, new in (
+                ('middle', 'mike12 november13 oscar14 papa15 alpha16', '↑ 4 more lines'.ljust(40)),
+                ('last', 'golf38 hotel39', '↓ 4 more lines'),
+                ('first', 'alpha0 bravo1 charlie2 delta3 echo4 foxtrot5', '↑ 4 more lines'.ljust(44))):
+            with self.subTest(label):
+                self.assertIn(old, short)
+                draft = Replay('antigravity', short.replace(old, new), 50).draft()
+                self.assertTrue(draft['complete'])
+                self.assertIn(new.rstrip(), draft['rows'])
 
 
 class InputDraftRouteTests(unittest.TestCase):

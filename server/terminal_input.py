@@ -4263,9 +4263,9 @@ def input_draft(entry, run=subprocess.run, *, strict=False):
         if strict:
             raise InputDraftUnreadable(entry) from exc
         return None
-    if not any(rows):
-        return None
     agent = entry['agent']
+    if not any(rows) and not (agent == 'antigravity' and getattr(rows, 'blank_rows', False)):
+        return None
     complete = _input_draft_complete(agent, rows)
     token = hashlib.sha1(json.dumps([agent, rows, complete]).encode()).hexdigest()[:20]
     first = next((row.lstrip() for row in rows if row.strip()), '')
@@ -4505,31 +4505,35 @@ def _prompt_draft_rows(entry, styled, lines, start, end, *, read_only=False, she
 
 
 AGY_COUNT_ROW = re.compile(r'([↑↓]) \d+ more lines?')
+AGY_COMPOSER_ROWS = 20
 
 
 def _antigravity_count_rows(styled, lines, start, draft):
-    """B1040: agy 1.5.30 shows at most 20 composer rows. For a longer draft it draws '↑ N more lines' in place of the
-    first row and '↓ N more lines' in place of the last, both in SGR 90 (fixtures/antigravity_1.5.30_capped/).
-    Drop the count rows the styles prove and mark the rows incomplete. A row that only looks like one stays text,
-    but the draft is still incomplete: Tether cannot tell typed text from a count row agy drew another way."""
+    """B1040: agy 1.5.30 shows at most 20 text rows in its composer. For a longer draft it adds '↑ N more lines' above
+    them and '↓ N more lines' below, both in SGR 90 (fixtures/antigravity_1.5.30_capped/). Drop the count rows the
+    styles prove and mark the rows incomplete. A row that only looks like one stays text. It marks the draft
+    incomplete only in a full composer, where agy may have drawn a count row another way."""
     if len(draft) < 2:
         return draft
     styled_rows = styled.splitlines()
-    rows, complete = list(draft), True
+    candidates = []
     for index, arrow, lead in ((len(draft) - 1, '↓', '  '), (0, '↑', '> ')):
         match = AGY_COUNT_ROW.fullmatch(draft[index])
-        if not match or match[1] != arrow:
-            continue
-        complete = False
-        row = start + index
-        drawn = styled_rows[row] if row < len(styled_rows) else ''
-        if (lines[row].rstrip() == lead + match[0]
-                and re.search('\x1b\\[90m' + re.escape(match[0]) + '\x1b\\[39m *$', drawn)):
-            del rows[index]
-    if complete:
+        if match and match[1] == arrow:
+            row = start + index
+            drawn = styled_rows[row] if row < len(styled_rows) else ''
+            candidates.append((index, lines[row].rstrip() == lead + match[0]
+                               and re.search('\x1b\\[90m' + re.escape(match[0]) + '\x1b\\[39m *$', drawn)))
+    verified = [index for index, styled_match in candidates if styled_match]
+    if not verified and len(draft) - len(candidates) < AGY_COMPOSER_ROWS:
+        return draft  # typed text in a composer that is not full
+    if not candidates:
         return draft
-    # Blank visible rows: keep the count rows, so a capped box never reads as empty.
-    return _DraftRows(rows if any(rows) else draft, complete=False, height=len(lines))
+    rows = _DraftRows([row for index, row in enumerate(draft) if index not in verified], complete=False,
+                      height=len(lines))
+    # Only count rows and blank rows: the hidden rows hold the text, so the input is not empty.
+    rows.blank_rows = not any(rows)
+    return rows
 
 
 CLAUDE_DRAFT_WHITESPACE = re.compile(r'[ \t\n]*')
