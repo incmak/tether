@@ -272,45 +272,87 @@ def owned_transcript(entry):
 PENDING_TAIL_LIMIT = 16 << 20
 
 
-def pending_command(transcript):
-    """The command agy waits to run, or None: the CommandLine of the one run_command call in the transcript's last
-    record, a PLANNER_RESPONSE. agy writes that record before it asks "Run this command?" and the step that runs it
-    after the answer (live, 1.5.30). The value is a JSON string (B1391); anything else is None."""
+def read_last_record(transcript):
+    """One read of the transcript's last record (B1360 r3 #1): {'anchor': str, 'record': dict or None}, or None when
+    the file cannot be read whole. The file must not change while Tether reads it (fstat before and after). The anchor
+    names that record: the file, the offset where the record starts and the hash of its bytes. agy writes each call
+    as a new record at a new offset with its own step_index (live, 1.5.30), so the next call of the same tool gets
+    another anchor. The record is None while agy still writes it."""
     if not transcript:
         return None
     try:
         with open(transcript, 'rb') as file:
-            end = file.seek(0, os.SEEK_END)
+            before = os.fstat(file.fileno())
+            end = before.st_size
             tail, at = b'', end
             # Read back until the last record starts, up to the limit.
             while at > 0 and b'\n' not in tail.rstrip(b'\n') and end - at < PENDING_TAIL_LIMIT:
                 at = max(0, at - (1 << 20))
                 file.seek(at)
                 tail = file.read(end - at)
+            after = os.fstat(file.fileno())
     except OSError:
         return None
-    lines = tail.rstrip(b'\n').rsplit(b'\n', 1)
+    if (len(tail) != end - at
+            or (before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns)):
+        return None  # agy wrote while Tether read: the next read decides
+    body = tail.rstrip(b'\n')
+    lines = body.rsplit(b'\n', 1)
     if at > 0 and len(lines) < 2:
         return None  # the last record is longer than the limit
+    last = lines[-1]
     try:
-        record = json.loads(lines[-1])
+        record = json.loads(last)
     except ValueError:
-        return None  # agy is still writing it
+        record = None  # agy is still writing it
+    return {'anchor': f'{before.st_dev}:{before.st_ino}:{at + len(body) - len(last)}:{hashlib.sha256(last).hexdigest()}',
+            'record': record if isinstance(record, dict) else None}
+
+
+def pending_snapshot(entry):
+    """The last record of the transcript this agy process owns now (owned_transcript), read once (read_last_record),
+    or None. The Approve or Allow proof and the card's id both come from this one snapshot (B1360 r3 #1)."""
+    transcript = owned_transcript(entry)
+    return read_last_record(transcript) if transcript else None
+
+
+def _pending_call(snapshot, name):
+    """The args of the one `name` call in the snapshot's last record, a PLANNER_RESPONSE, or None. agy writes that
+    record before it asks its question and the step that runs the call after the answer (live, 1.5.30)."""
+    record = (snapshot or {}).get('record')
     if not isinstance(record, dict) or record.get('type') != 'PLANNER_RESPONSE':
         return None
     calls = record.get('tool_calls')
     if not isinstance(calls, list) or len(calls) != 1:
         return None
     call = calls[0]
-    args = call.get('args') if isinstance(call, dict) and call.get('name') == 'run_command' else None
-    raw = args.get('CommandLine') if isinstance(args, dict) else None
+    args = call.get('args') if isinstance(call, dict) and call.get('name') == name else None
+    return args if isinstance(args, dict) else None
+
+
+def _json_string(raw):
+    """A transcript arg that agy writes as a JSON string, decoded; anything else is None."""
     if not isinstance(raw, str) or not raw.startswith('"'):
         return None
     try:
-        command = json.loads(raw, strict=False)
+        value = json.loads(raw, strict=False)
     except ValueError:
         return None
-    return command if isinstance(command, str) else None
+    return value if isinstance(value, str) else None
+
+
+def pending_command(snapshot):
+    """The command agy waits to run, or None: the CommandLine of the one run_command call in the snapshot's last
+    record (pending_snapshot). The value is a JSON string (B1391); anything else is None."""
+    return _json_string((_pending_call(snapshot, 'run_command') or {}).get('CommandLine'))
+
+
+def pending_mcp_call(snapshot):
+    """The (server, tool) of the MCP tool agy waits to call, or None: ServerName and ToolName of the one call_mcp_tool
+    call in the snapshot's last record (B1360 r1 #1). Both are JSON strings (live, 1.5.30); anything else is None."""
+    args = _pending_call(snapshot, 'call_mcp_tool') or {}
+    server, tool = _json_string(args.get('ServerName')), _json_string(args.get('ToolName'))
+    return (server, tool) if server and tool else None
 
 
 def _agy_tool_parts(call):

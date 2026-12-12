@@ -134,8 +134,14 @@ switcher.addEventListener('click', () => setPanel(tabs.hidden));
 tabs.addEventListener('click', event => { if (event.target.closest('[role="tab"]')) setPanel(false); });
 document.addEventListener('click', event => { if (!tabs.hidden && !event.target.closest('#tabs, #switcher')) setPanel(false); });
 document.addEventListener('keydown', event => { if (event.key === 'Escape' && !tabs.hidden) { setPanel(false); switcher.focus(); } });
+// The answers a card allows, as the server sent them: a change rebuilds the radios (B1360 r3 #5).
+const approvalAnswers = value => JSON.stringify((value?.options || []).map(option => [option.id, option.text]));
 function updateApproval(value, newEpoch = false) {
-  const changed = newEpoch || (pendingApproval?.text_id ?? pendingApproval?.id) !== (value?.text_id ?? value?.id);
+  // A new question clears the choice. So do new allowed answers (Allow drops out when its proof goes), and a new
+  // instance of agy's Run this command? or MCP chooser (showWhole): its choice must not carry into the next call.
+  const changed = newEpoch || (pendingApproval?.text_id ?? pendingApproval?.id) !== (value?.text_id ?? value?.id)
+    || approvalAnswers(pendingApproval) !== approvalAnswers(value)
+    || (!!value?.showWhole && pendingApproval?.id !== value?.id);
   pendingApproval = value;
   const panel = document.querySelector('#approval');
   panel.hidden = !value;

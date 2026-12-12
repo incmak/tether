@@ -278,9 +278,10 @@ class BackendTests(unittest.TestCase):
         for route, fields, status, error in (
             ('message', {'message': 'hello'}, 503, 'Respond to the pending approval'),
             ('message', {'message': '/help'}, 503, 'Respond to the pending approval'),
-            ('menu', {'choice': 1, 'revision': 'a' * 64}, 409, 'changed'),
-            ('pick', {'row': 0, 'labels': ['Yes, I trust this folder'], 'heading': 'Trust'}, 503,
-             'The list is no longer open'),
+            # B1360 r3 #3: menu and picker keys never reach an agy pane; the trust question names its own answer.
+            ('menu', {'choice': 1, 'revision': 'a' * 64}, 409, 'Answer with Yes or No in the chat'),
+            ('pick', {'row': 0, 'labels': ['Yes, I trust this folder'], 'heading': 'Trust'}, 409,
+             'Answer with Yes or No in the chat'),
             ('model-options', {}, 503, 'waiting for you'),
             ('model', {'model': '0', 'label': 'Gemini 4 Hydrogen'}, 503, 'waiting for you'),
             ('mode', {'mode': 'plan'}, 503, 'Respond to the pending approval'),

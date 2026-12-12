@@ -4,6 +4,7 @@
 const { strict: assert } = require('node:assert')
 const fs = require('node:fs/promises')
 const path = require('node:path')
+const { execFileSync } = require('node:child_process')
 const { getBrowser } = require('./browser_test_helper.cjs')
 
 const server = path.resolve(__dirname, '../server')
@@ -204,6 +205,49 @@ async function main() {
     assert.equal(await no.isChecked(), false, 'different approval text clears the choice')
     assert.equal(await submit.isDisabled(), true)
     console.log('Legacy approval card: same text keeps the selection and posts the new instance; different text clears the selection.')
+
+    // B1360 r1 #4: agy draws the same MCP chooser for each call of a tool. Cards from the server code: a choice made on
+    // the first call stays through the next poll of that call, and the next call starts with no choice.
+    const [first, again, second] = JSON.parse(execFileSync('python3', ['-c',
+      'import test_agy_mcp_approval as t; t.print_two_call_cards()'], { cwd: server, encoding: 'utf8' }))
+    assert.equal(first.text, second.text, 'the two calls draw the same card text')
+    await update(first)
+    const deny = page.locator('#approval').getByRole('radio', { name: /^4\. / })
+    await deny.check()
+    await update(again)
+    assert.equal(await deny.isChecked(), true, 'the next poll of the same call keeps the choice')
+    await update(second)
+    assert.equal(await deny.isChecked(), false, 'the next call of the same tool starts with no choice')
+    assert.equal(await submit.isDisabled(), true)
+    console.log('Legacy MCP card: the next call of the same tool clears the choice; the next poll of one call keeps it.')
+
+    // B1360 r3 #5: the server cuts the allowed answers from [1, 4] to [4] when Allow loses its proof. The radios follow
+    // the server and the choice clears, even with the same ids (a page that kept Allow could post it).
+    const allow = page.locator('#approval').getByRole('radio', { name: /^1\. / })
+    const radioIds = async () => page.locator('#approval input[type="radio"]').evaluateAll(radios => radios.map(radio => radio.value))
+    const both = { ...first, id: 'mcp-same', text_id: 'mcp-same-text', showWhole: true }
+    await update(both)
+    assert.deepEqual(await radioIds(), ['1', '4'])
+    await allow.check()
+    await update({ ...both, options: both.options.filter(option => option.id === 4), answers: { approve: null, reject: 4 } })
+    assert.deepEqual(await radioIds(), ['4'], 'the radios are the allowed answers')
+    assert.equal(await page.locator('#approval input[type="radio"]:checked').count(), 0, 'no choice is kept')
+    assert.equal(await submit.isDisabled(), true)
+    const [proved, lost] = JSON.parse(execFileSync('python3', ['-c',
+      'import test_agy_mcp_approval as t; t.print_lost_proof_cards()'], { cwd: server, encoding: 'utf8' }))
+    await update(proved)
+    assert.deepEqual(await radioIds(), ['1', '4'])
+    await allow.check()
+    await update(lost)
+    assert.deepEqual(await radioIds(), ['4'], 'the server card without the proof has Deny only')
+    assert.equal(await page.locator('#approval input[type="radio"]:checked').count(), 0)
+    assert.equal(await submit.isDisabled(), true)
+    // A new instance of an agy chooser (showWhole) clears the choice even when its text_id stays the same.
+    await update(both)
+    await allow.check()
+    await update({ ...both, id: 'mcp-same-2' })
+    assert.equal(await allow.isChecked(), false, 'a new instance of the agy chooser starts with no choice')
+    console.log('Legacy MCP card: [1, 4] then [4] rebuilds the radios and clears the choice; a new agy instance clears it too.')
     assert.deepEqual(errors, [])
     console.log('Legacy card: revision-bound menu, screen-bound Down, disabled Enter, 409 text, and free Ctrl+C at 320 px and 1280 px. Sign-in, Stop and Codex retain their request contracts.')
   } finally { await browser.close() }

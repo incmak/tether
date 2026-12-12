@@ -154,7 +154,7 @@ async function exercise(browser, code, width) {
     const ticket = await ticketFor('agy-run')
     const box = page.locator('.live-approval')
     assert.equal(await box.locator('.live-whole').textContent(), command, 'the whole command, every row')
-    assert.match((await answer(ticket)).error, /Read the whole command on the card/, 'Friday cannot approve it')
+    assert.match((await answer(ticket)).error, /Read the whole request on the card/, 'Friday cannot approve it')
     assert.equal(writes.length, 2)
     await tapped(box.locator('.live-approve'))
     assert.equal(writes.length, 3)
@@ -167,7 +167,7 @@ async function exercise(browser, code, width) {
     assert.equal(await box.locator('.live-approve').count(), 0, 'a No-only card has no Approve button')
     assert.equal(await box.locator('.live-deny').count(), 1)
     assert.equal(await box.locator('small').textContent(), 'Say deny, or tap.', 'the hint names only the Deny button')
-    assert.match((await answer(noTicket)).error, /Read the whole command|has no Approve/, 'Approve never answers the No row')
+    assert.match((await answer(noTicket)).error, /Read the whole request|has no Approve/, 'Approve never answers the No row')
     assert.equal(writes.length, 3)
     assert.deepEqual(await answer(noTicket, 'deny'), { ok: true, chat: 'Docs', decision: 'deny' })
     assert.deepEqual(writes[3], { session: pane.id, thread: 'agy-thread', approval: 'agy-no', choice: '2' })
@@ -219,11 +219,37 @@ async function exercise(browser, code, width) {
     // A short window hides the hint beside buttons (Live.css container query), but a card with no button keeps it: it is
     // the only direction the card gives.
     const shortWindow = height => page.evaluate(value => { document.querySelector('.live').style.height = value }, height)
+    // Live sets the window height inline; put it back after, or the window collapses for the checks that follow.
+    const height = await page.evaluate(() => document.querySelector('.live').style.height)
     await shortWindow('420px')
     assert.equal(await box.locator('small').evaluate(node => getComputedStyle(node).display === 'none'), false,
       'a card with no button shows its hint in a short window')
-    await shortWindow('')
+    await shortWindow(height)
     console.log(`Live: Approve and Deny only on server-named Yes and No rows of an actionable card, every agent, at ${width}px`)
+
+    // B1360: agy's "Allow calling this tool?" card. The server offers rows 1 and 4 only; Deny answers row 4, Approve is
+    // a tap on the card, and Friday cannot approve it.
+    const mcpText = 'MCP tool: tetherprobe/noop\n\nAllow calling this tool?'
+    await update({ ...agy, thread: 'agy-mcp-thread', approval: { id: 'agy-mcp', text_id: 'agy-mcp-text', text: mcpText,
+      actionable: true, showWhole: true, options: [{ id: '1', text: 'Yes, allow tool call' }, { id: '4', text: 'No, deny tool call' }],
+      answers: { approve: 1, reject: 4 } } })
+    const mcpTicket = await ticketFor('agy-mcp')
+    assert.equal(await box.locator('.live-whole').textContent(), mcpText)
+    assert.deepEqual(await buttons(), [1, 1], 'Deny and Approve on a verified MCP card')
+    const mcpBefore = writes.length
+    assert.match((await answer(mcpTicket)).error, /Read the whole request on the card/, 'Friday cannot allow an MCP call')
+    assert.equal(writes.length, mcpBefore)
+    assert.deepEqual(await answer(mcpTicket, 'deny'), { ok: true, chat: 'Docs', decision: 'deny' })
+    assert.deepEqual(writes[mcpBefore], { session: pane.id, thread: 'agy-mcp-thread', approval: 'agy-mcp', choice: '4' },
+      'Deny answers row 4, never a standing-permission row')
+    // The next tool call asks again with a new id: Approve is a tap on row 1.
+    await update({ ...agy, thread: 'agy-mcp-thread', approval: { id: 'agy-mcp-2', text_id: 'agy-mcp-text-2', text: mcpText,
+      actionable: true, showWhole: true, options: [{ id: '1', text: 'Yes, allow tool call' }, { id: '4', text: 'No, deny tool call' }],
+      answers: { approve: 1, reject: 4 } } })
+    await ticketFor('agy-mcp-2')
+    await tapped(box.locator('.live-approve'))
+    assert.deepEqual(writes[mcpBefore + 1], { session: pane.id, thread: 'agy-mcp-thread', approval: 'agy-mcp-2', choice: '1' })
+    console.log(`Live: the agy MCP card: Friday cannot allow, Deny is row 4, Approve is a tap on row 1, at ${width}px`)
   } finally {
     await context.close()
   }

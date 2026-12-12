@@ -86,7 +86,7 @@ const answerRow = (approval: Approval, id: number | null | undefined, label: Reg
 const yesOption = (approval: Approval) => answerRow(approval, approval.answers?.approve, /^yes\b/i)
 const noOption = (approval: Approval) => answerRow(approval, approval.answers?.reject, /^no\b/i)
 // Voice and Friday cannot show the whole request: Approve for a card that must be read whole is a tap on the card.
-const NEEDS_THE_CARD = 'Read the whole command on the card, then tap Approve.'
+const NEEDS_THE_CARD = 'Read the whole request on the card, then tap Approve.'
 // eslint-disable-next-line react-refresh/only-export-components -- The approval selector is exported for unit tests.
 export function approvalTarget(agents: Pane[], chat: string): Pane | { error: string } {
   const waiting = agents.filter(approvalOf)
@@ -1089,7 +1089,7 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
   // The hint names only the buttons the card shows: a card with no button says to answer in the tab.
   const approvalYes = approval && yesOption(approval), approvalNo = approval && noOption(approval)
   const approvalHint = !approval ? '' : !approvalYes && !approvalNo ? 'Answer it in the tab.'
-    : approval.showWhole && approvalYes ? 'Read the whole command, then tap.'
+    : approval.showWhole && approvalYes ? 'Read the whole request, then tap.'
     : approvalYes && approvalNo ? 'Say approve or deny, or tap.' : approvalNo ? 'Say deny, or tap.' : 'Say approve, or tap.'
   function tapApproval(yes: boolean) {
     if (!approval || !approvalPane) return

@@ -641,8 +641,9 @@ AGY_DIFF_FOOTERS = tuple((f'  ↑/↓ Navigate{amend} · f full diff{review}', b
 # request: the path with the whole diff, or "Read: PATH". `footers` holds each known footer row with whether it names
 # "tab Amend": a diff chooser does exactly while its No row is selected (None: the chooser has no such rule). Its
 # footer may gain one known row (`extra`). agy 1.5.30 has no file-delete tool: a delete is a "Run this command?"
-# request. The 2-row command chooser is AGY_SHORT_COMMAND. Other agy questions (a URL, an MCP tool call) were not
-# captured: they stay read-only.
+# request. The 2-row command chooser is AGY_SHORT_COMMAND. The MCP tool chooser is AGY_MCP_QUESTION (B1360). Other agy
+# questions (a URL) were not captured: they stay read-only.
+AGY_MCP_QUESTION = 'Allow calling this tool?'
 AGY_CHOOSERS = {
     AGY_COMMAND_QUESTION: {
         'title': None, 'head': None,
@@ -665,7 +666,30 @@ AGY_CHOOSERS = {
         'title': 'File access', 'head': re.compile(r'Read: (?P<path>\S.*)'),
         'rows': (re.compile(r'Yes, allow access'), re.compile(r'No, deny access')),
         'footers': (('  ↑/↓ Navigate', None),), 'extra': None},
+    # B1360 (fixtures/antigravity_1.5.30_mcp): agy asks before each MCP tool call. The request is the "SERVER/TOOL"
+    # row, which rows 2, 3, 5 and 6 repeat in quotes (_agy_chooser checks that they name it). At 50 columns those rows
+    # wrap at the left edge. The screen shows no arguments. "tab Amend" shows on every row; "ctrl+r Review" while agy
+    # has an artifact to review. Tether answers row 1 and row 4 only: the others change agy's standing permissions.
+    AGY_MCP_QUESTION: {
+        'title': 'MCP', 'head': re.compile(r"(?P<path>[^\s/']+/[^\s']+)"), 'mcp': True,
+        'rows': (re.compile(r'Yes, allow tool call'),
+                 re.compile(r"Yes, and always allow tool '([^'\n]+)' in this conversation"),
+                 re.compile(r"Yes, and always allow tool '([^'\n]+)' \(Persist to settings\.json\)"),
+                 re.compile(r'No, deny tool call'),
+                 re.compile(r"No, and always deny tool '([^'\n]+)' in this conversation"),
+                 re.compile(r"No, and always deny tool '([^'\n]+)' \(Persist to settings\.json\)")),
+        'footers': tuple((f'  ↑/↓ Navigate · tab Amend{review}', None) for review in ('', ' · ctrl+r Review')),
+        'extra': None},
 }
+AGY_MCP_KEYS = ('Answer Antigravity\'s "Allow calling this tool?" with Allow or Deny on its card: Tether checks the '
+                'chooser before each key. A key sent from here could choose a row that changes Antigravity\'s standing '
+                'permissions. To always allow or always deny the tool, open the terminal.')
+AGY_MCP_ROWS = ('This row changes Antigravity\'s standing permissions for the tool, so Tether does not send it. '
+                'Tether answers this call only: Allow or Deny. To choose this row, open the terminal.')
+# B1360 r3 #4: without the transcript the card cannot name the call, so Deny says that it answers any call on screen.
+# Kept short: at 320 px a longer text pushes Deny under the composer.
+AGY_MCP_UNCONFIRMED = ('Tether cannot confirm this tool call in Antigravity\'s transcript, so it offers only Deny: '
+                       'it answers whichever call is on screen when it arrives. To allow, open the terminal.')
 # The 2-row "Run this command?" chooser (B1391, fixtures/antigravity_1.5.30_approval/command_short_*): agy asks it to
 # run a command outside the sandbox after the sandboxed run failed, and in accept-edits mode. Its request is
 # "Requesting permission for:", then the command (first row indented 3 spaces, wrapped rows at the left edge), under
@@ -699,22 +723,91 @@ def agy_short_note(entry):
     return f' Tether knows this question from Antigravity CLI {AGY_SHORT_VERSION}.{other}'
 
 
+def _agy_question_rows(lines, at):
+    """The rows of a chooser under its question at `at`, and whether agy's "esc to cancel" row follows. Rows numbered
+    "1." count up to that row, as before. Rows numbered another way ("1)") or not at all count as the lines of the
+    first block that start with agy's 2-column cursor gutter ("> " or "  ") and text. Lines at the left edge are
+    wrapped parts of the row above, so they never count (B1360 r1 #5)."""
+    numbered = gutter = 0
+    block = True
+    for line in lines[at + 1:]:
+        if line.startswith('esc to cancel'):
+            return numbered or gutter, True
+        if not line.strip():
+            block = block and not gutter
+            continue
+        numbered += bool(re.match(r'\s*[>❯›]?\s*\d+\.\s', line))
+        gutter += bool(block and re.match(r'(?:[>❯›] |  )(?! )\S', line))
+    return numbered or gutter, False
+
+
+def agy_mcp_question_screen(lines):
+    """True when the screen shows agy's "Allow calling this tool?" question at any indent, at least one row under it,
+    numbered or not, and agy's "esc to cancel" row further down: the MCP chooser, known or not (B1360). No raw key
+    answers it, and its refusals name agy 1.5.30."""
+    lines = [line.rstrip() for line in lines]
+    for at, line in enumerate(lines):
+        if line.strip() == AGY_MCP_QUESTION:
+            rows, cancel = _agy_question_rows(lines, at)
+            if rows and cancel:
+                return True
+    return False
+
+
 def agy_run_question_screen(lines):
-    """True when the screen ends with agy's "Run this command?" question at any indent, then fewer numbered rows than
-    the 4-row chooser of agy 1.5.29 (rows the parser may not know, such as "Decline"), then agy's "esc to cancel" row.
-    Its refusals name agy 1.5.30, and no raw key answers it (B1391 r2 #4). Wrapped or extra lines between the rows do
-    not count as rows, so a changed 4-row chooser keeps the 1.5.29 note."""
+    """True when the screen ends with agy's "Run this command?" question at any indent, then fewer rows than the 4-row
+    chooser of agy 1.5.29 (rows the parser may not know, such as "Decline", numbered or not), then agy's "esc to
+    cancel" row. Its refusals name agy 1.5.30, and no raw key answers it (B1391 r2 #4, B1360 r1 #5). Wrapped lines at
+    the left edge do not count as rows, so a changed 4-row chooser keeps the 1.5.29 note."""
     lines = [line.rstrip() for line in lines]
     for at in range(len(lines) - 1, -1, -1):
-        if lines[at].strip() != AGY_COMMAND_QUESTION:
-            continue
-        rows = 0
-        for line in lines[at + 1:]:
-            if line.startswith('esc to cancel'):
-                return 0 < rows < 4
-            rows += bool(re.match(r'^\s*[>❯›]?\s*\d+\.\s', line))
-        return False
+        if lines[at].strip() == AGY_COMMAND_QUESTION:
+            rows, cancel = _agy_question_rows(lines, at)
+            return cancel and 0 < rows < 4
     return False
+
+
+def refuse_agy_question_keys(entry, screen):
+    """No key that is not an answer to the bound approval reaches agy's "Allow calling this tool?" or its 2-row "Run
+    this command?" chooser, known or not: a raw key or a picker move carries no approval id, so it could answer a
+    later call or choose a row that changes agy's standing permissions (B1360 r1 #2, B1391 r1 #3). Returns the
+    approval card read from the screen."""
+    card = approval(screen, agent='antigravity')
+    lines = screen.splitlines()
+    if card and card['_agy_mcp'] or agy_mcp_question_screen(lines):
+        raise AntigravityMcpKeyRefused(entry)
+    if card and card['_agy_run_question'] or agy_run_question_screen(lines):
+        raise AntigravityCommandKeyRefused(entry)
+    return card
+
+
+AGY_LIST_KEYS = ('Tether knows no Antigravity list that these keys answer, so it sent none. Open the terminal to '
+                 'answer it.')
+# Words of agy's MCP chooser and its 2-row command chooser, also when the question wraps or scrolls off the pane
+# (B1360 r3 #3): the refusal then names agy 1.5.30, as on the chooser itself.
+AGY_MCP_WORDS = re.compile(r'allow calling|calling this tool|allow tool call|deny tool call|always (?:allow|deny) tool',
+                           re.IGNORECASE)
+AGY_RUN_WORDS = re.compile(r'run this command|yes, run command|no, cancel', re.IGNORECASE)
+
+
+def refuse_agy_list_keys(entry, run):
+    """B1360 r3 #3: a menu or picker key (menu_choose, picker_choose) never reaches an Antigravity pane. Tether reads
+    no agy list for those routes: agy's panels take their own keys (antigravity_panel, require_antigravity_key_screen),
+    and its choosers answer only through the bound approval (respond_approval). Every agy numbered list in the
+    fixtures is a chooser, so a list these routes could read on agy is a chooser in a form Tether does not know, such
+    as a question that wraps or scrolled off the pane. This refuses before any key and names the agy version."""
+    screen = prompt_actions.plain(capture(entry, run, styled=True))
+    if (approval(screen, agent='antigravity') or {}).get('_trust'):
+        raise AntigravityTrustRequired()  # the folder-trust question has its own card, as on the raw key route
+    refuse_agy_question_keys(entry, screen)
+    words = ' '.join(screen.split())
+    if AGY_MCP_WORDS.search(words):
+        raise AntigravityMcpKeyRefused(entry)
+    if AGY_RUN_WORDS.search(words):
+        raise AntigravityCommandKeyRefused(entry)
+    raise AntigravityListKeyRefused(entry)
+
+
 # File questions only Antigravity asks. They start a question only on an Antigravity pane: a Claude or Codex file name
 # with these words, even one wrapped onto its own row, is part of that agent's own question (B1359 review r2 #3).
 # Other agents give no card for agy's file choosers, as before B1359 (review r1 #1).
@@ -741,8 +834,8 @@ def _agy_footer(spec, row, width):
     unknown row. The row is a known footer, or one that the pane cut at its right edge (live: the command footer at 50
     columns). A cut row counts only when every footer it can be names "tab Amend" the same way."""
     whole = {amend for text, amend in spec['footers'] if row == text}
-    if whole:
-        return whole
+    if whole or spec.get('mcp'):
+        return whole  # the MCP chooser takes its whole footer only: a cut one can hide a hint (B1360 r1 #3)
     cut = {amend for text, amend in spec['footers'] if text.startswith(row)}
     if len(cut) != 1 or width is None or _terminal_columns(row) != width or len(row) < len('  ↑/↓ Navigate'):
         return set()
@@ -799,23 +892,63 @@ def _agy_command_request(lines, start):
             'reason': ' '.join(said) or None, 'begin': top + 1, 'from': top - 1 if titled else top}
 
 
+def agy_bind_call(pending, snapshot):
+    """B1360 r3 #1 and #4: the id of agy's 2-row command chooser or its MCP chooser names the transcript record agy
+    waits on (read_last_record's anchor), from the same read as the Approve or Allow proof. The next call draws the
+    same screen but writes a new record, so a card or a Deny for the first call refuses on the second. When the
+    transcript cannot be read (a pending conversation, another conversation's lock, agy writing), the id names the
+    screen only: Deny and No stay allowed there, as the safe answer, and the card says so (AGY_MCP_UNCONFIRMED)."""
+    if snapshot is None:
+        return pending
+    return dict(pending, id=hashlib.sha256(f"{pending['id']}\0{snapshot['anchor']}".encode()).hexdigest())
+
+
 def agy_confirm_command(entry, pending):
     """B1391: AGY_SHORT_COMMAND gets its Approve target here, never from the screen alone. The card must show the whole
     command (_agy_command_request `whole`), and the command must be the one run_command call agy waits on
     (antigravity.pending_command) in the transcript of the conversation this agy process holds the lock of now
     (antigravity.owned_transcript, r1 #2), with no character the card cannot show. Otherwise the card offers No only.
-    A caller that sends a key reads the screen again after this check (respond_approval, r1 #1)."""
+    A caller that sends a key reads the screen again after this check (respond_approval, r1 #1).
+    The proof and the card's id come from one read of the transcript (agy_bind_call, B1360 r3 #1)."""
+    if (pending or {}).get('_agy_mcp'):
+        return agy_confirm_mcp(entry, pending)
     short = (pending or {}).get('_agy_short')
-    if not short or not short['whole'] or not pending['actionable']:
+    if not short or not pending['actionable']:
         return pending
-    transcript = antigravity.owned_transcript(entry)
-    command = antigravity.pending_command(transcript) if transcript else None
+    snapshot = antigravity.pending_snapshot(entry)
+    pending = agy_bind_call(pending, snapshot)
+    command = antigravity.pending_command(snapshot) if short['whole'] else None
     if command is None or command != short['command'] or any(unicodedata.category(c) in ('Cc', 'Cf') for c in command):
         return pending
     return dict(pending, _once=0, answers=dict(pending['answers'], approve=pending['_numbers'][0]))
 
 
-def _agy_chooser(spec, frame, lines, start, question_end, choices, options, selected):
+def _unshown(text):
+    """True when the text holds a character a card cannot show as it is: a control, format (bidi overrides and
+    isolates, zero-width characters), surrogate, private-use or unassigned character (B1360 r1 #6)."""
+    return any(unicodedata.category(c)[0] == 'C' for c in text)
+
+
+def agy_confirm_mcp(entry, pending):
+    """B1360 r1 #1: the MCP chooser gets its Allow target here, as AGY_SHORT_COMMAND gets Approve: never from the
+    screen alone. The tool on the card must be the one call_mcp_tool call agy waits on (antigravity.pending_mcp_call)
+    in the transcript of the conversation this agy process holds the lock of now (antigravity.owned_transcript). The
+    card's name has no character it cannot show (_agy_mcp_rows), so the exact match holds the transcript's names to
+    that too. A pending conversation, another conversation's transcript or none: Deny only.
+    A caller that sends a key reads the screen and this proof again right before it (respond_approval).
+    The proof and the card's id come from one read of the transcript (agy_bind_call, B1360 r3 #1)."""
+    tool = pending.get('_agy_mcp_tool')
+    if not tool or not pending['actionable'] or not pending['_agy_chooser']:
+        return pending
+    snapshot = antigravity.pending_snapshot(entry)
+    pending = agy_bind_call(pending, snapshot)
+    call = antigravity.pending_mcp_call(snapshot)
+    if not call or '/' in call[0] or f'{call[0]}/{call[1]}' != tool:
+        return pending
+    return dict(pending, _once=0, answers=dict(pending['answers'], approve=pending['_numbers'][0]))
+
+
+def _agy_chooser(spec, frame, lines, start, question_end, choices, options, selected, last):
     """An Antigravity chooser exactly as captured: the one-line question, then its rows in their order, each starting
     "> N. " or "  N. ". The command chooser's rows 2 and 3 may wrap; other rows take one line. A file chooser also needs
     its frame and request (_agy_request). A blank line, the footer, the optional known row, the "esc to cancel" row with
@@ -830,11 +963,13 @@ def _agy_chooser(spec, frame, lines, start, question_end, choices, options, sele
         return False
     if not all(re.match(rf'(?:> |  ){number}\. \S', lines[choice[0]]) for number, choice in enumerate(choices, 1)):
         return False
+    if spec.get('mcp') and not _agy_mcp_rows(spec, frame, lines, start, choices, matches, last):
+        return False
     width = _agy_pane_width(lines, start)
     if (spec['title'] and not spec.get('short')
             and not (frame and _agy_request(spec, [line.rstrip() for line in lines[frame + 1:start]], width))):
         return False
-    tail = [line.rstrip() for line in lines[choices[-1][0] + 1:]]
+    tail = [line.rstrip() for line in lines[last if spec.get('mcp') else choices[-1][0] + 1:]]
     if spec['extra'] and len(tail) > 2 and spec['extra'].fullmatch(tail[2]):
         del tail[2]
     if len(tail) < 3 or tail[0] or any(tail[3:]):
@@ -846,6 +981,30 @@ def _agy_chooser(spec, frame, lines, start, question_end, choices, options, sele
     # pane's right edge, as in every capture. Other right-aligned text refuses (B1359 review r1 #2, r2 #1 and #2).
     end = tail[2]
     return end == AGY_BUSY_HINT or _antigravity_menu_footer(end) and _terminal_columns(end) == width
+
+
+def _agy_mcp_rows(spec, frame, lines, start, choices, matches, last):
+    """The MCP chooser's own rules (B1360): the question at the left edge; the request row names the tool with only
+    characters a card can show (r1 #6); rows 2, 3, 5 and 6 name that tool. No row is wider than the pane. A row may wrap
+    only as agy wraps it (live, 50 columns): each wrapped line starts at the left edge, and its first word would not
+    fit on the line above (r1 #3). Any other split refuses: a split in the middle of a word joins with a space, so the
+    row or the name does not match."""
+    width = _agy_pane_width(lines, start)
+    if lines[start].rstrip() != AGY_MCP_QUESTION or not frame or width is None:
+        return False
+    head = spec['head'].fullmatch(lines[frame + 2].rstrip())
+    if not head or _unshown(head['path']):
+        return False
+    ends = [choice[0] for choice in choices[1:]] + [last]
+    for choice, end in zip(choices, ends):
+        if _terminal_columns(lines[choice[0]].rstrip()) > width:
+            return False
+        for at in range(choice[0] + 1, end):
+            part = lines[at].rstrip()
+            if (not re.match(r'\S', part) or _terminal_columns(part) > width
+                    or _terminal_columns(lines[at - 1].rstrip()) + 1 + _terminal_columns(part.split()[0]) <= width):
+                return False
+    return all(match[1] == head['path'] for match in matches if match.groups())
 
 
 def approval(screen, claude=False, *, show_unknown=False, agent=None):
@@ -863,7 +1022,8 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
                 break
             paragraph.append(re.sub(r'^\s*[│┃╭╰┌└]\s*', '', row))
         question = joined_lines(paragraph)
-        if APPROVAL_QUESTION.search(question) or agent == 'antigravity' and AGY_FILE_QUESTION.match(question):
+        if APPROVAL_QUESTION.search(question) or agent == 'antigravity' and (AGY_FILE_QUESTION.match(question)
+                                                                             or question == AGY_MCP_QUESTION):
             questions.append((i, question, i + len(paragraph)))
     if not questions:
         return None
@@ -905,6 +1065,9 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     # 1.5.30 family: its refusals name agy 1.5.30, and it takes no raw key (B1391 r1 #3, #7). A changed 4-row chooser
     # (one with an extra row) keeps the 1.5.29 note.
     run_question = agent == 'antigravity' and not claude and agy_question == AGY_COMMAND_QUESTION and len(choices) < 4
+    # agy's "Allow calling this tool?", known or not (B1360): Tether answers Allow once and Deny only, on the chooser
+    # exactly as captured; it takes no raw key, and its refusals name agy 1.5.30.
+    mcp_question = agent == 'antigravity' and not claude and agy_question == AGY_MCP_QUESTION
     frame = _agy_frame(lines, start, agy['title']) if agy and agy['title'] else None
     if frame:
         begin = frame + 1  # agy keeps a long diff's frame and path on top, more than 15 rows up (B1359)
@@ -975,7 +1138,8 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     # action. A cut "Yes, and don't ask again" must never become an implicit Yes.
     # Antigravity's one-time rows count only in their own chooser, matched row for row (B967 review 3, B1359).
     agy_chooser = (agy_question if agy and not gap and (short or agy is not AGY_SHORT_COMMAND)
-                   and _agy_chooser(agy, frame, lines, start, question_end, choices, options, selected) else None)
+                   and _agy_chooser(agy, frame, lines, start, question_end, choices, options, selected, last)
+                   else None)
     agy_command = agy_chooser == AGY_COMMAND_QUESTION
     # Only the folder-trust prompt's own shape skips the request anchor (B679): every row unnumbered and a fixed
     # trust option. The question names files the agent chose, so its words alone never decide this.
@@ -985,16 +1149,24 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     # (require_antigravity_key_screen).
     if agent == 'antigravity' and not agy_chooser and not trust_card:
         complete = False  # a chooser Tether has not seen stays read-only: Open the terminal (B1359)
-    # The 2-row command chooser gets its one-time row from agy_confirm_command only (B1391).
-    once = one_time_index((option['text'] for option in options),
-                          agy_once=options[0]['text'] if agy_chooser and agy is not AGY_SHORT_COMMAND else None)
+    # The 2-row command chooser and the MCP chooser get their one-time row from agy_confirm_command only (B1391,
+    # B1360 r1 #1): the screen alone does not prove which call row 1 answers.
+    once = None if mcp_question else one_time_index(
+        (option['text'] for option in options),
+        agy_once=options[0]['text'] if agy_chooser and agy is not AGY_SHORT_COMMAND else None)
+    mcp_tool = agy['head'].fullmatch(lines[frame + 2].rstrip())['path'] if mcp_question and agy_chooser else None
+    if mcp_tool:
+        text = f"MCP tool: {mcp_tool}\n\n{AGY_MCP_QUESTION}"
+    # The rows a 1.5.30 chooser's id binds: from the title (or the rule of a short pane) to the status row, without
+    # the cursor mark.
+    bound_from = short['from'] if short else frame - 1 if mcp_question and agy_chooser else None
     short_rows = None
-    if short:
+    if bound_from is not None:
         rows = [line.rstrip() for line in lines]
         while rows and not rows[-1]:
             rows.pop()
         marks = {choice[0] for choice in choices}
-        short_rows = tuple('  ' + row[2:] if at in marks else row for at, row in enumerate(rows) if at >= short['from'])
+        short_rows = tuple('  ' + row[2:] if at in marks else row for at, row in enumerate(rows) if at >= bound_from)
     # Trailing spaces depend on the capture: `capture-pane -e` keeps one at a style boundary, `-p` drops it (B679).
     full_text = '\n'.join(line.rstrip() for line in lines[begin:last]).strip()
     canonical = re.sub(r'(?m)^\s*[>❯›]?\s*(\d+)\.\s+', r'\1. ', full_text)
@@ -1004,10 +1176,10 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     # The time changes each second, so it stays out of the id: otherwise every tap would find a "changed" approval.
     canonical = COUNTDOWN.sub(r'\1-', canonical)
     if short_rows is not None:
-        # agy's 2-row command chooser: the id binds every row from the title to the status row with its mode (the
-        # question, the rows, the footer), all but the cursor. A mode change after the card was shown refuses
-        # (B1391 r2 #2).
-        canonical = 'agy-run-question\n' + '\n'.join(short_rows)
+        # agy's 2-row command chooser and its MCP chooser: the id binds every row from the title to the status row with
+        # its mode (the question, the rows, the footer), all but the cursor. A mode change after the card was shown
+        # refuses (B1391 r2 #2, B1360).
+        canonical = ('agy-run-question\n' if short else 'agy-mcp\n') + '\n'.join(short_rows)
     return {'id': hashlib.sha256(canonical.encode()).hexdigest(), 'text': text,
             **({'_footer': ' '.join(footer), '_plan': plan} if claude else {}),
             'actionable': complete and sum(c[1] for c in choices) == 1 and numbers == list(range(1, len(numbers) + 1)),
@@ -1016,12 +1188,15 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
             '_selected': selected, '_once': once,
             '_reject': reject, '_agy_command': agy_command, '_agy_chooser': agy_chooser,
             # A file chooser's request is the path and its diff rows: the card keeps them as rows.
-            '_agy_file': bool(agy and agy['title'] and agy is not AGY_SHORT_COMMAND),
+            '_agy_file': bool(agy and agy['title'] and agy is not AGY_SHORT_COMMAND and not agy.get('mcp')),
             '_agy_short': {'command': short['command'], 'whole': short['whole'], 'rows': short_rows} if short else None,
             '_agy_run_question': run_question,
+            '_agy_mcp': mcp_question, '_agy_mcp_tool': mcp_tool,
+            # The line of each row's cursor mark, for the redraw rule in respond_approval (B1360 r3 #2).
+            '_agy_rows_at': tuple(choice[0] for choice in choices) if agy_chooser else None,
             # The page shows this card's text whole wherever it offers Yes, and offers no quick Approve where it cannot
-            # (a notification, the Inbox, a call, Live voice) (B1391 r1 #5).
-            **({'showWhole': True} if run_question else {}),
+            # (a notification, the Inbox, a call, Live voice) (B1391 r1 #5, B1360).
+            **({'showWhole': True} if run_question or mcp_question else {}),
             # The option numbers that "approve" and "reject" answer with. A notification offers Approve and Deny only
             # when both are set (push.quick_approval), so a button never asks for a row the server cannot find.
             'answers': {'approve': None if once is None else numbers[once],
@@ -1484,6 +1659,37 @@ class AntigravityCommandKeyRefused(ScreenPromptChanged):
         RuntimeError.__init__(self, AGY_COMMAND_KEYS + agy_short_note(entry))
 
 
+class AntigravityMcpKeyRefused(ScreenPromptChanged):
+    def __init__(self, entry):
+        RuntimeError.__init__(self, AGY_MCP_KEYS + agy_short_note(entry))
+
+
+class AntigravityListKeyRefused(ScreenPromptChanged):
+    def __init__(self, entry):
+        RuntimeError.__init__(self, AGY_LIST_KEYS + agy_screen_changed(entry))
+
+
+class AgyQuestionMoved(RuntimeError):
+    """agy's "Run this command?" or "Allow calling this tool?" screen changed between Tether's checks and the capture
+    after them, and the change is only the cursor mark moving between the chooser's rows (agy_cursor_moved). Before a
+    key this refuses; in the wait after a key it means "read again"."""
+
+
+AGY_QUESTION_CHANGED = ('The Antigravity question changed while Tether answered it. Tether sent no key after the change. '
+                        'Review it in the terminal.')
+
+
+def agy_cursor_moved(base, screen, rows):
+    """B1360 r3 #2: True when the screen is the base screen, or the base screen with the cursor mark moved between the
+    chooser rows that start on the given lines: every other cell is equal, and each changed line swaps "> " and "  "
+    at the left edge only. Any other change returns False, even one that agy later reverts."""
+    old, new = base.splitlines(), screen.splitlines()
+    if len(old) != len(new):
+        return False
+    return all(a == b or at in rows and a[2:] == b[2:] and {a[:2], b[:2]} == {'> ', '  '}
+               for at, (a, b) in enumerate(zip(old, new)))
+
+
 class AntigravityPanelKeyRefused(ScreenPromptChanged):
     def __init__(self):
         RuntimeError.__init__(self, 'This Antigravity panel does not offer that key. Open the terminal to use it.')
@@ -1494,10 +1700,8 @@ def require_antigravity_key_screen(entry, key, run=subprocess.run):
     card = approval(screen, agent='antigravity')  # a file chooser Tether has not seen is not actionable (B1359)
     if card and card.get('_trust'):
         raise AntigravityTrustRequired()
-    if card and card['_agy_run_question'] or agy_run_question_screen(screen.splitlines()):
-        # B1391 r1 #3: a raw key carries no approval id, so it could answer a command that replaced the one on the
-        # card. Only respond_approval answers this chooser, bound to the card and checked again before each key.
-        raise AntigravityCommandKeyRefused(entry)
+    # Only respond_approval answers these choosers, bound to the card and checked again before each key.
+    refuse_agy_question_keys(entry, screen)
     rows = [row.rstrip() for row in screen.splitlines()]
     if panel := antigravity_panel(rows):
         if key not in panel['keys']:
@@ -2092,6 +2296,8 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
     so it can never confirm Trust. Trust refuses before any key: it stays in the terminal."""
     if dialog is not None and ((choice, label) != DIALOGS.get(dialog) or answer is not None or not revision):
         raise ValueError('Tether can dismiss that dialog only with its safe option.')
+    if entry['agent'] == 'antigravity':
+        refuse_agy_list_keys(entry, run)  # B1360 r3 #3: before any key
 
     def confirm_cursor(index, typed=None):
         if not look(typed, writing=True)[0][index]['selected']:
@@ -2392,6 +2598,8 @@ def picker_choose(entry, row, labels, then='Enter', run=subprocess.run, sleep=ti
     a slow redraw must not queue a second press that lands past the row."""
     if then not in ('Enter', 'Up', 'Down', 'Space'):
         raise ValueError('Invalid key.')
+    if entry['agent'] == 'antigravity':
+        refuse_agy_list_keys(entry, run)  # B1360 r3 #3: before any key
     submit = then == 'Enter' and row is None
     if then == 'Enter' and submit != (revision is not None):
         raise MenuChanged(menu_refusal(entry))
@@ -3035,7 +3243,7 @@ def _screen_tasks(screen):
 def live_status(entry, run=subprocess.run, *, on_screen=None, read_only=False):
     styled_screen = None
     text_id = None
-    trust = False
+    trust = mcp = False
     try:
         if not entry.get('owner_pid') or not entry.get('writable'):
             status = {'state': 'Unavailable', 'approval': None}
@@ -3066,6 +3274,8 @@ def live_status(entry, run=subprocess.run, *, on_screen=None, read_only=False):
         text_id = (status.get('approval') or {}).get('id')
         if text_id and styled_screen is not None and entry['agent'] != 'claude':
             trust = bool((parse_screen(approval, screen) or {}).get('_trust'))
+            mcp = (entry['agent'] == 'antigravity'
+                   and bool((parse_screen(antigravity_approval, screen) or {}).get('_agy_mcp')))
     finally:
         if entry.get('agent') == 'claude':
             if not text_id:
@@ -3079,7 +3289,9 @@ def live_status(entry, run=subprocess.run, *, on_screen=None, read_only=False):
         status['approval'] = deepcopy(status['approval'])
     if text_id and entry['agent'] != 'claude':
         status['approval']['id'] = identifier
-        status['approval']['text_id'] = text_id
+        # agy draws the same MCP chooser for each call of a tool. The UIs, notifications and spoken alerts treat
+        # text_id as one question, so each call gets its own: a choice must not carry into the next (B1360 r1 #4).
+        status['approval']['text_id'] = prompt_actions.digest([text_id, identifier]) if mcp else text_id
         if entry['agent'] == 'antigravity' and trust:
             status['approval']['screenKeys'] = []
     if status.get('attention'):
@@ -3612,16 +3824,24 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
             prompt_actions.ledger.forget(entry['id'])
         if entry['agent'] == 'antigravity':
             pending = agy_confirm_command(entry, pending)
-        if entry['agent'] == 'antigravity' and not pending['_agy_file'] and not pending['_agy_short']:
+        if (entry['agent'] == 'antigravity' and not pending['_agy_file'] and not pending['_agy_short']
+                and not pending.get('_agy_mcp')):
             pending = dict(pending, text=parse_screen(reflow_prompt, pending['text']))
         card = {k: v for k, v in pending.items() if not k.startswith('_')}
-        if entry['agent'] == 'antigravity' and (not card['actionable'] or pending['_agy_run_question']):
+        if entry['agent'] == 'antigravity' and (not card['actionable'] or pending['_agy_run_question']
+                                                or pending.get('_agy_mcp')):
             # The server refuses every key on this card (require_antigravity_key_screen), so the page offers the
             # terminal, not key buttons (B1359 review r1 #5, B1391 r1 #3).
             card['screenKeys'] = []
         if entry['agent'] == 'antigravity' and card['actionable'] and pending['_agy_short'] and pending['_once'] is None:
             # No only (B1391): the card offers the No row and the terminal; the server refuses row 1.
             card['options'] = [option for option in card['options'] if option['id'] != pending['_numbers'][0]]
+        if entry['agent'] == 'antigravity' and card['actionable'] and pending.get('_agy_mcp'):
+            # Allow once and Deny only (B1360): the other rows change agy's standing permissions; the server refuses them.
+            card['options'] = [option for at, option in enumerate(card['options'])
+                               if at in (pending['_once'], pending['_reject'])]
+            if pending['_once'] is None:
+                card['text'] += '\n\n' + AGY_MCP_UNCONFIRMED
         return {'state': 'Approval', 'approval': card}
     center = None
     center_unread = None
@@ -6561,28 +6781,40 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
         pending = None
         try:
             screen = capture(entry, run)
+            if base and not agy_cursor_moved(base['screen'], screen, base['rows']):
+                raise RuntimeError(AGY_QUESTION_CHANGED + agy_short_note(entry))
             # A Codex trust card is never a generic approval: Yes would grant folder trust (B1170 review r2).
             pending = None if trust_screen(entry, screen) else approval(screen, agent=entry['agent'])
-            if entry['agent'] == 'antigravity' and (pending and pending['_agy_run_question']
-                                                    or agy_run_question_screen(screen.splitlines())):
-                asked['run_question'] = True
-            if pending and pending['_agy_run_question']:
+            if entry['agent'] == 'antigravity' and (pending and (pending['_agy_run_question'] or pending.get('_agy_mcp'))
+                                                    or agy_run_question_screen(screen.splitlines())
+                                                    or agy_mcp_question_screen(screen.splitlines())):
+                asked['agy_1530'] = True
+            if pending and (pending['_agy_run_question'] or pending.get('_agy_mcp')):
                 pending = agy_confirm_command(entry, pending)
         finally:
             instance = approval_identity.observe(entry, pending['id'] if pending else None,
                                                  anchored=not (pending or {}).get('_trust'))
-        if pending and pending['_agy_run_question'] and capture(entry, run) != screen:
+        if pending and (pending['_agy_run_question'] or pending.get('_agy_mcp')):
             # B1391 r1 #1, r2 #1: the process, lock, transcript and identity reads above take time, and the cursor or
             # the command can change meanwhile. So this capture comes after all of them, and the caller sends its key
             # right after it: the screen must be exactly the one those reads checked.
-            raise RuntimeError('The Antigravity question changed while Tether checked it. Review it again.'
-                               + agy_short_note(entry))
+            again = capture(entry, run)
+            if base and not agy_cursor_moved(base['screen'], again, base['rows']):
+                raise RuntimeError(AGY_QUESTION_CHANGED + agy_short_note(entry))
+            if again != screen:
+                raise AgyQuestionMoved('The Antigravity question changed while Tether checked it. Review it again.'
+                                       + agy_short_note(entry))
+        seen['screen'] = screen
         return screen, dict(pending, id=instance) if pending else None
 
-    asked = {'run_question': False}  # B1391 r1 #7: a refusal on agy's "Run this command?" names agy 1.5.30
+    # B1391 r1 #7, B1360: a refusal on agy's "Run this command?" or "Allow calling this tool?" names agy 1.5.30.
+    asked = {'agy_1530': False}
+    # B1360 r3 #2: once the first look verifies one of those choosers, every later capture must be that screen, with
+    # the cursor mark only on a row between the start row and the target row (agy_cursor_moved).
+    base, seen = {}, {}
 
     def agy_note():
-        return agy_short_note(entry) if asked['run_question'] else agy_screen_changed(entry)
+        return agy_short_note(entry) if asked['agy_1530'] else agy_screen_changed(entry)
 
     def look(error, *, selected=None, key=None, same_as=None):
         _, current = capture_approval()
@@ -6592,11 +6824,12 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
                 # checks the first read passed and answer with the same rows (B967 review 4).
                 or same_as is not None and (not current['actionable'] or any(
                     current.get(field) != same_as.get(field)
-                    for field in ('_once', '_reject', '_agy_command', '_agy_chooser', '_agy_short')))
+                    for field in ('_once', '_reject', '_agy_command', '_agy_chooser', '_agy_short', '_agy_mcp',
+                                  '_agy_mcp_tool')))
                 or claude and key is not None and key not in current['_keys']):
             if claude:
                 raise ScreenPromptChanged(entry)
-            if entry['agent'] == 'antigravity' and (not current or asked['run_question']):
+            if entry['agent'] == 'antigravity' and (not current or asked['agy_1530']):
                 # No chooser Tether knows: it was answered, or a renamed row hides it (B967).
                 raise RuntimeError(error + agy_note())
             raise RuntimeError(error)
@@ -6638,6 +6871,10 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
     if pending.get('_agy_short') and (target is None or target not in (pending['_once'], pending['_reject'])):
         # No only: row 1 runs a command the card does not show whole
         raise RuntimeError(AGY_COMMAND_NOT_WHOLE + agy_note())
+    if pending.get('_agy_mcp') and pending['_once'] is None and (target == 0 or target is None and action == 'approve'):
+        raise RuntimeError(AGY_MCP_UNCONFIRMED + agy_note())  # row 1 waits for the transcript proof (r1 #1)
+    if pending.get('_agy_mcp') and (target is None or target not in (pending['_once'], pending['_reject'])):
+        raise RuntimeError(AGY_MCP_ROWS + agy_note())
     if target is None:
         if claude:
             raise ScreenPromptChanged(entry)
@@ -6654,6 +6891,9 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
             raise ValueError('Enter feedback without terminal control characters (up to 10000 characters).')
     delta = target - pending['_selected']
     expected = pending['_selected']
+    if pending.get('_agy_run_question') or pending.get('_agy_mcp'):
+        path = range(min(expected, target), max(expected, target) + 1)
+        base.update(screen=seen['screen'], rows={pending['_agy_rows_at'][at] for at in path})
     for _ in range(abs(delta)):
         # The cursor must still be where the card read it: from another row the arrows reach another answer
         # (Antigravity: B1391 r1 #1).
@@ -6661,12 +6901,18 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
         expected += 1 if delta > 0 else -1
         deadline = time.monotonic() + .5
         while True:
-            current = look('The approval changed. Review it again.')
-            if current['_selected'] == expected:
+            try:
+                current = look('The approval changed. Review it again.')
+            except AgyQuestionMoved:
+                # agy redraws the cursor a moment after the key (live, 1.5.30). Only a move of the cursor mark between
+                # the path's rows gets here (agy_cursor_moved); any other change refuses (B1360 r3 #2). No key
+                # follows this read: the next press() reads one still screen again before its key (B1360 r2).
+                current = None
+            if current and current['_selected'] == expected:
                 break
             if time.monotonic() >= deadline:
                 raise RuntimeError('Could not confirm the approval selection. Check Termius.'
-                                   + (agy_note() if asked['run_question'] else ''))
+                                   + (agy_note() if asked['agy_1530'] else ''))
             time.sleep(.03)
     press('Enter', selected=target)
     if on_answer is not None:

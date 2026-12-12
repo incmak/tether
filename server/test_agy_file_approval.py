@@ -307,15 +307,20 @@ class ChooserHarness(unittest.TestCase):
                       'agent': 'antigravity', 'thread': 'thread-antigravity', 'agent_version': '1.5.30'}
         self.keys = []
         self.changes = {}
+        self.late = 0  # captures after each Down that still show the frame before it: agy redraws late (live, B1360)
+        self.stale = 0
 
     def run_tmux(self, command, **_):
         if command[1] == 'capture-pane':
-            text = self.frames[min(self.keys.count('Down'), len(self.frames) - 1)]
+            downs = self.keys.count('Down') - bool(self.stale)
+            self.stale = max(self.stale - 1, 0)
+            text = self.frames[min(downs, len(self.frames) - 1)]
             captures = self.captures = getattr(self, 'captures', 0) + 1
             change = self.changes.get(captures)
             return SimpleNamespace(stdout=change(text) if change else text)
         self.assertEqual(command[1], 'send-keys')
         self.keys.append(command[-1])
+        self.stale = self.late if command[-1] == 'Down' else 0
 
     def show(self, name, text=None):
         text = text or screen(name)

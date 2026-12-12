@@ -228,6 +228,18 @@ class ShortCommandTests(ChooserHarness):
                 terminal.respond_approval(self.entry, shown['id'], choice=2, run=self.run_tmux)
                 self.assertEqual(self.keys, ['Down', 'Enter'])
 
+    def test_a_late_redraw_after_down_waits_for_the_cursor(self):
+        # Live (B1360, agy 1.5.30): agy redraws the cursor a moment after Down; the wait reads until it arrives.
+        for late in (1, 3):
+            with self.subTest(late=late):
+                name, command = next(iter(WHOLE.items()))
+                self.waits_on(command)
+                shown = self.show(name)
+                self.late = late
+                terminal.respond_approval(self.entry, shown['id'], choice=2, run=self.run_tmux)
+                self.assertEqual(self.keys, ['Down', 'Enter'])
+                self.late = 0
+
     def test_a_wrapped_command_offers_only_no(self):
         # B1391 r1 #6: the simplest safe rule. The transcript confirms the command, but the rows do not prove it.
         for name, command in WRAPPED.items():
@@ -385,7 +397,7 @@ class ShortCommandTests(ChooserHarness):
             with self.subTest(change=label):
                 shown = self.show('command_short_reason_120')
                 self.captures, self.changes = 0, {KEY_RECHECK: change}
-                self.assertRegex(self.refused(shown, 'changed while Tether checked it', action='approve'), VERSION)
+                self.assertRegex(self.refused(shown, 'changed while Tether', action='approve'), VERSION)
                 self.changes = {}
 
     def test_arrows_start_where_the_card_read_the_cursor(self):
@@ -407,7 +419,7 @@ class ShortCommandTests(ChooserHarness):
             messages.append(str(caught.exception))
         shown = self.show('command_short_reason_120')
         self.captures, self.changes = 0, {KEY_RECHECK: after_down}
-        messages.append(self.refused(shown, 'changed while Tether checked it', action='approve'))
+        messages.append(self.refused(shown, 'changed while Tether', action='approve'))
         shown = self.show('command_short_reason_120')
         self.captures, self.changes = 0, {KEY_LOOK: accept_edits, KEY_RECHECK: accept_edits}
         messages.append(self.refused(shown, choice=2))
@@ -468,10 +480,12 @@ class ShortCommandTests(ChooserHarness):
 
     def answer_tracked(self, name, answer, *, wrong_row=None, at_call=None):
         """Answer the card for screen name and return the read counts, the events and the refusal (None: answered)."""
+        # The card's id, as live_status reads it: bound to the transcript record (B1360 r3 #1).
+        shown = terminal.agy_confirm_command(self.entry, terminal.approval(screen(name), agent='antigravity'))
         with ExitStack() as stack:
             calls = self.track(stack, name, wrong_row, at_call)
             self.keys.clear()
-            identity = approval_identity.observe(self.entry, terminal.approval(screen(name), agent='antigravity')['id'])
+            identity = approval_identity.observe(self.entry, shown['id'])
             self.events.clear()
             try:
                 terminal.respond_approval(self.entry, identity, run=self.run_tmux, **answer)
@@ -627,22 +641,104 @@ class ShortCommandTests(ChooserHarness):
         terminal.respond_approval(self.entry, shown['id'], action='approve', run=self.run_tmux)
         self.assertEqual(self.keys, ['Enter'])
 
+    def test_a_change_that_reverts_sends_no_more_keys(self):
+        # Review r2 #2 for B1391's Down, Enter: a one-capture change that the next capture undoes refuses at each
+        # capture, at 50 and 120 columns.
+        changes = {'footer': lambda text: text.replace('esc to cancel', 'esc to CANCEL', 1),
+                   'command': lambda text: text.replace('curl --version', 'curl --verbose', 1).replace(
+                       "'echo hello'", "'echo bye  '", 1)}
+        for name in ('command_short_reason_120', 'command_short_50'):
+            self.waits_on(ONE_ROW[name])
+            self.assertIn('esc to cancel', screen(name))
+            shown = self.show(name)
+            self.captures = 0
+            terminal.respond_approval(self.entry, shown['id'], choice=2, run=self.run_tmux)
+            self.assertEqual(self.keys, ['Down', 'Enter'])
+            total = self.captures
+            for at in range(1, total + 1):
+                for label, change in changes.items():
+                    with self.subTest(name=name, capture=at, change=label):
+                        shown = self.show(name)
+                        self.captures, self.changes = 0, {at: change}
+                        with self.assertRaisesRegex(RuntimeError, VERSION):
+                            terminal.respond_approval(self.entry, shown['id'], choice=2, run=self.run_tmux)
+                        self.assertNotIn('Enter', self.keys)
+                        self.changes = {}
+
+    def test_a_call_written_while_the_card_is_read_gets_no_answer(self):
+        # Review r2 #1 and #4 for B1391: agy writes the next call of the same command between Tether's transcript read
+        # and approval_identity's stat. Approve and No of that card refuse.
+        real = antigravity.read_last_record
+
+        def read(path):
+            snapshot = real(path)
+            with open(self.transcript, 'a') as log:
+                log.write(json.dumps({'type': 'GENERIC', 'content': 'hello'}) + '\n' + json.dumps(record(HELLO)) + '\n')
+            return snapshot
+        for answer in ({'choice': 2}, {'action': 'approve'}):
+            with self.subTest(answer=answer):
+                self.waits_on(HELLO)
+                with patch.object(antigravity, 'read_last_record', read):
+                    old = self.show('command_short_reason_120')
+                self.refused(old, **answer)
+
+    def test_an_old_no_does_not_answer_the_next_call(self):
+        # Review r2 #4: with the transcript readable, No binds to the run_command record; the next call of the same
+        # command draws the same screen but has another record.
+        for answer in ({'choice': 2}, {'action': 'approve'}):
+            with self.subTest(answer=answer):
+                self.waits_on(HELLO)
+                old = self.show('command_short_reason_120')
+                with open(self.transcript, 'a') as log:
+                    log.write(json.dumps({'type': 'GENERIC', 'content': 'hello'}) + '\n' + json.dumps(record(HELLO)) + '\n')
+                self.refused(old, **answer)
+                new = self.show('command_short_reason_120')
+                self.assertNotEqual(new['id'], old['id'])
+
 
 class PendingCommandTests(ChooserHarness):
     def test_reads_the_last_record_only(self):
         path = self.cache / 'transcript.jsonl'
         path.write_text(json.dumps(record(HELLO)) + '\n')
-        self.assertEqual(antigravity.pending_command(str(path)), HELLO)
+        self.assertEqual(antigravity.pending_command(antigravity.read_last_record(path)), HELLO)
         path.write_text(json.dumps(record(HELLO)) + '\n' + json.dumps({'type': 'USER_INPUT'}) + '\n')
-        self.assertIsNone(antigravity.pending_command(str(path)))
+        self.assertIsNone(antigravity.pending_command(antigravity.read_last_record(path)))
         self.assertIsNone(antigravity.pending_command(None))
-        self.assertIsNone(antigravity.pending_command(str(self.cache / 'missing.jsonl')))
+        self.assertIsNone(antigravity.read_last_record(self.cache / 'missing.jsonl'))
+
+    def test_the_same_record_at_a_new_offset_has_another_anchor(self):
+        # Review r2 #1: two calls with the same arguments can write the same bytes; the offset tells them apart.
+        path = self.cache / 'transcript.jsonl'
+        path.write_text(json.dumps(record(HELLO)) + '\n')
+        first = antigravity.read_last_record(path)
+        with open(path, 'a') as log:
+            log.write(json.dumps(record(HELLO)) + '\n')
+        second = antigravity.read_last_record(path)
+        self.assertEqual(first['record'], second['record'])
+        self.assertNotEqual(first['anchor'], second['anchor'])
+
+    def test_a_write_during_the_read_gives_no_snapshot(self):
+        # Review r2 #1: agy appends while Tether reads; the size after the read differs, so no proof and no id.
+        path = self.cache / 'transcript.jsonl'
+        path.write_text(json.dumps(record(HELLO)) + '\n')
+        real, seen = os.fstat, []
+
+        def fstat(fd):
+            stat = real(fd)
+            seen.append(stat)
+            if len(seen) == 1:
+                return stat
+            return SimpleNamespace(st_dev=stat.st_dev, st_ino=stat.st_ino, st_size=stat.st_size + 1,
+                                   st_mtime_ns=stat.st_mtime_ns)
+        with patch.object(antigravity.os, 'fstat', fstat):
+            self.assertIsNone(antigravity.read_last_record(path))
+        self.assertIsNotNone(antigravity.read_last_record(path))
 
     def test_a_long_record_is_read_whole(self):
         path = self.cache / 'transcript.jsonl'
         command = 'echo ' + 'y' * (3 << 20)
         path.write_text(json.dumps({'type': 'USER_INPUT'}) + '\n' + json.dumps(record(command)) + '\n')
-        self.assertEqual(antigravity.pending_command(str(path)), command)
+        self.assertEqual(antigravity.pending_command(antigravity.read_last_record(path)), command)
 
 
 if __name__ == '__main__':

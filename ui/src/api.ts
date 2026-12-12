@@ -341,7 +341,7 @@ export interface ScreenBinding { screenPrompt?: string; screenKeys?: string[] }
 export const screenKeysFor = (agent: Agent, card?: ScreenBinding | null) =>
   agent === 'claude' ? (card?.screenPrompt && card.screenKeys || []) : card?.screenKeys
 /** showWhole: offer Yes only where the whole text is on screen, never from a one-line summary or by voice
- *  (Antigravity's "Run this command?", B1391). */
+ *  (Antigravity's "Run this command?", B1391, and "Allow calling this tool?", B1360). */
 export interface Approval extends ScreenBinding {
   id: string | null; text_id?: string; text: string; actionable: boolean; options?: Choice[]
   showWhole?: boolean
