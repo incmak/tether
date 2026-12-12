@@ -1,4 +1,4 @@
-"""Composer row text for Codex CLI 0.170.0 and 0.172.0 and their pinned Rust crates."""
+"""Composer row text for Codex CLI 0.170.0, 0.172.0 and 0.177.3 and their pinned Rust crates (same wrap code, B1358)."""
 
 from bisect import bisect_right
 from itertools import chain

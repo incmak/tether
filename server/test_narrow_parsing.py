@@ -32,6 +32,8 @@ class Screen:
                 output += ('' if output.endswith('\n') else '\n') + f'tether-width={self.width}\n'
         elif argv[1] == 'display-message':
             output = f'{self.width}\t{self.height}\t80\t40\ttest\tpane\tmanual\n'
+        elif argv[1] in ('show-options', 'list-clients'):  # the Codex check that nobody typed: nobody did
+            output = ''
         else:
             raise AssertionError(f'Unexpected write: {argv}')
         return subprocess.CompletedProcess(argv, 0, output, '')
@@ -528,7 +530,7 @@ class CapturedScreenTests(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 0, '', '')
 
                 with patch.object(terminal, 'verify'), patch.object(terminal, 'leave_scrollback'), own_time(terminal, sleep=Mock()):
-                    entry = {'id': '%test', 'agent': agent}
+                    entry = {'id': '%9', 'agent': agent}
                     if narrow_agy:
                         # No capture shows an agy footer this narrow, so Tether refuses before Enter.
                         with self.assertRaises(terminal.DraftError):

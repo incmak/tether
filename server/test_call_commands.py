@@ -468,6 +468,8 @@ class AskPasteCases:
                       mock.patch.object(server.helper_tabs, 'verified_thread', return_value='thread-a'),
                       mock.patch.object(server, 'terminal_submit', partial(terminal.submit, run=self.run)),
                       mock.patch.object(terminal, 'verify'),
+                      # These tests are about the ask, not the typing guard (test_codex_0177_draft covers it).
+                      mock.patch.object(terminal, '_typed_in_pane', return_value=False),
                       mock.patch.object(terminal, 'empty_prompt'),
                       mock.patch.object(terminal, 'capture', return_value=''),
                       mock.patch.object(terminal, 'prompt_draft', side_effect=self.read_draft),

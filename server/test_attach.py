@@ -19,8 +19,11 @@ class AttachTarget(unittest.TestCase):
 
 class PaneView(unittest.TestCase):
     def test_typed_bytes_go_to_the_pane_as_hex_keys(self):
-        self.assertEqual(pane_view.key_commands('%7', b'h\xc3\xa9\x1b[A\r'), [b'send-keys -t %7 -H 68 c3 a9 1b 5b 41 0d\n'])
-        self.assertEqual(len(pane_view.key_commands('%7', b'x' * 600)), 3)
+        # The stamp goes first: Codex sends refuse Enter after it (terminal_input._typed_in_pane, B1358 review r1).
+        self.assertEqual(pane_view.key_commands('%7', b'h\xc3\xa9\x1b[A\r', now=5000.25),
+                         [b'set-option -p -t %7 @tether_keys_at 5000.250\n', b'send-keys -t %7 -H 68 c3 a9 1b 5b 41 0d\n'])
+        self.assertEqual(len(pane_view.key_commands('%7', b'x' * 600)), 4)
+        self.assertEqual(pane_view.key_commands('%7', b''), [])
 
     def test_a_tall_pane_shows_its_bottom_rows_and_the_cursor(self):
         lines = ['row %d' % n for n in range(6)]

@@ -3574,9 +3574,12 @@ class DraftError(RuntimeError):
 
 
 class DraftUnverified(RuntimeError):
-    def __init__(self, *, too_long=False):
+    def __init__(self, *, too_long=False, typed=False):
         super().__init__('This message is too long for Tether to verify in the tab. Send a shorter message.'
                          if too_long else
+                         'Someone typed in this terminal while Tether pasted the message, so it did not press Enter. '
+                         'Review the draft in the tab and press Enter to send.'
+                         if typed else
                          'Tether pasted the message but could not verify the full draft, so it did not press Enter. '
                          'Review it in the tab and press Enter to send.')
 
@@ -4152,9 +4155,13 @@ _CODEX_STYLED_HINT = re.compile(r'\x1b\[(?:\d+;)*1(?:;\d+)*m(?:\?|←|tab|f2)\x1
 _CODEX_STYLED_PROMPT = re.compile(r'^\x1b\[1m(?:\x1b\[[0-9;]*m)*›\x1b\[0m ')
 _CODEX_HIDDEN_ROWS = re.compile(r'\x1b\[(?:\d+;)*2(?:;\d+)*m([↑↓])(?:\x1b\[[0-9;]*m)?\s*$')
 
-# Both versions use the same textarea and wrapping code, pinned crates, and Unicode 17 tables.
-# Codex 0.174.0 changed width.rs and textarea.rs.
-CODEX_EXACT_WRAP_VERSIONS = frozenset({'0.170.0', '0.172.0'})
+# These versions use the same textarea and wrapping code, pinned crates, and Unicode 17 tables.
+# 0.177.3 (B1358): textarea/wrapping.rs and tui/src/wrapping.rs have the same blobs as 0.172.0, the same
+# Cargo.lock versions of ratatui, textwrap and the unicode crates, and Rust 1.99.1. Its textarea.rs edits do not touch
+# wrapping or row drawing, and width.rs only adds physical_row_count for history rows. The textarea is still
+# pane width - 3, less textarea_right_reserve for an ambient pet: then no row matches and the send refuses.
+# Each other version refuses a wrapped draft until its source is checked (B1181).
+CODEX_EXACT_WRAP_VERSIONS = frozenset({'0.170.0', '0.172.0', '0.177.3'})
 
 
 def _codex_draft_end(lines, styled, start, *, read_only=False, width=None):
@@ -5398,6 +5405,43 @@ def _pending_draft(draft, message):
     return False
 
 
+TYPED_STAMP = '@tether_keys_at'  # pane option: when the pane view last typed in the pane, in epoch seconds
+
+
+def _typed_in_pane(entry, run, since):
+    """Whether a person may have typed in the pane in whole second `since` or later. Codex only, before each Enter.
+
+    A screen cannot prove whitespace: a newline typed where the wrap falls, or a tab typed for a space, draws the same
+    rows as the message (Codex review r1 of B1358). So Enter also needs proof that nobody typed while Tether pasted.
+    tmux moves #{client_activity} (whole seconds) on each key or mouse event of an attached client, such as Termius or
+    the whole-window terminal view. The pane view types with send-keys, which moves no client activity, so it stamps
+    TYPED_STAMP on the pane first. A tie counts as typed. A failed lookup or an unexpected answer raises DraftUnverified.
+    Not seen: send-keys from programs outside Tether. Tether's own writers wait for SEND_LOCK."""
+    pane = entry['id']
+    try:
+        if not re.fullmatch(r'%\d+', pane):
+            raise ValueError(pane)
+        stamp = run([paths.TMUX, 'show-options', '-pqv', '-t', pane, TYPED_STAMP],
+                    check=True, capture_output=True, text=True, timeout=5).stdout.strip()
+        # The client's current window holds this pane: a key from it may have reached the pane.
+        clients = run([paths.TMUX, 'list-clients', '-F',
+                       '#{client_activity}\t#{client_control_mode}\t#{P:#{?#{==:#{pane_id},%s},1,}}' % pane],
+                      check=True, capture_output=True, text=True, timeout=5).stdout.splitlines()
+        if stamp and not re.fullmatch(r'\d+(?:\.\d*)?', stamp):
+            raise ValueError(stamp)
+        if stamp and float(stamp) >= since:
+            return True
+        for line in clients:
+            shown = re.fullmatch(r'(\d+)\t([01])\t(1?)', line)
+            if not shown:
+                raise ValueError(line)
+            if shown[3] and shown[2] == '0' and int(shown[1]) >= since:
+                return True
+        return False
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise DraftUnverified() from exc
+
+
 def _paste_too_long(agent, version, message, parts):
     if agent == 'claude' and version == '2.1.336':
         # The initial paste collapses at four lines or more than 800 UTF-16 code units.
@@ -5923,7 +5967,9 @@ def _confirm_transcript(entry, message, anchor, *, allow_queue=False):
 
 def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expected_restore=None, idle_only=False):
     """Send a verified draft and record positive delivery evidence in proof when requested."""
-    if any(ord(c) < 32 and c not in '\n\t' or ord(c) == 127 for c in message):
+    # Codex removes every control character but newline and tab from a paste (sanitize_user_text), and a terminal
+    # draws none, so no draft check could show that one is gone (Codex review r1 of B1358): refuse C1 as well as C0.
+    if any(unicodedata.category(c) == 'Cc' and c not in '\n\t' for c in message):
         raise RuntimeError('The message contains terminal control characters.')
     agent = entry['agent']
     from injected_prompts import anchor as transcript_anchor, has_delivery_id
@@ -5962,6 +6008,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             proof['delivered'] = True
         return delivery
 
+    typed_since = int(time.time())  # whole seconds, like #{client_activity}: a key in this second counts as typed
     try:
         for index, part in enumerate(parts):
             buffer_pending = True
@@ -6031,6 +6078,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                                   and _long_draft(agent, current, message))
                     if not full_draft and not long_draft:
                         raise DraftUnverified()
+                    if agent == 'codex' and _typed_in_pane(entry, run, typed_since):
+                        raise DraftUnverified(typed=True)
                     anchor = None
                     if long_draft or same_stash or tracked_claude:
                         try:

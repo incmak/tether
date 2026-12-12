@@ -49,10 +49,16 @@ def split_mouse(data):
     return keys, lines, b''
 
 
-def key_commands(pane, data):
-    """send-keys lines for typed bytes. Hex keys pass every byte as is, UTF-8 included, with no quoting."""
-    return [('send-keys -t %s -H %s\n' % (pane, ' '.join('%02x' % byte for byte in data[start:start + CHUNK]))).encode()
-            for start in range(0, len(data), CHUNK)]
+def key_commands(pane, data, now=None):
+    """send-keys lines for typed bytes. Hex keys pass every byte as is, UTF-8 included, with no quoting.
+    send-keys moves no tmux client activity, so a stamp on the pane comes first: a Codex send that sees it after its
+    paste does not press Enter on a draft the screen cannot prove (terminal_input._typed_in_pane)."""
+    if not data:
+        return []
+    stamp = 'set-option -p -t %s @tether_keys_at %.3f\n' % (pane, time.time() if now is None else now)
+    return [stamp.encode()] + [
+        ('send-keys -t %s -H %s\n' % (pane, ' '.join('%02x' % byte for byte in data[start:start + CHUNK]))).encode()
+        for start in range(0, len(data), CHUNK)]
 
 
 def frame(meta, lines, rows, back=0, history=0):

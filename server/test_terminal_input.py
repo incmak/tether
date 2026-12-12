@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, Mock, call, patch
@@ -240,6 +241,7 @@ class CodexImageSubmitTests(unittest.TestCase):
             events.append(command[1])
             if command[1] == 'send-keys':
                 self.visible = []
+            return SimpleNamespace(stdout='')
 
         def read(*_, **__):
             events.append('read')
@@ -248,7 +250,8 @@ class CodexImageSubmitTests(unittest.TestCase):
         with patch.object(terminal, 'prompt_draft', side_effect=read):
             terminal.submit(self.entry, ' '.join([*self.images, 'What is the progress?']), run, hold=hold)
 
-        self.assertEqual(events[-5:], ['hold', 'read', 'send-keys', 'release', 'read'])
+        # The check that nobody typed during the send runs inside the hold, after the last read, just before Enter.
+        self.assertEqual(events[-7:], ['hold', 'read', 'show-options', 'list-clients', 'send-keys', 'release', 'read'])
         self.assertEqual(events[:4], ['load-buffer', 'hold', 'paste-buffer', 'release'])
         self.assertEqual(events.count('paste-buffer'), 4)
 
@@ -1434,6 +1437,35 @@ class SubmitTimingTests(unittest.TestCase):
                 for width, expected in vector['rows'].items():
                     with self.subTest(vector=index, category=vector['class'], width=width):
                         self.assertEqual(codex_wrap.rows(vector['text'], int(width)), expected)
+
+    def test_codex_refuses_enter_after_a_key_during_the_send_on_every_version(self):
+        # B1358 r1: a newline typed at the wrap point draws the same rows, so no draft check can see it. Each Codex
+        # version, listed for the exact wrap or not, refuses Enter after a key on the pane's window during the send.
+        # An unlisted version sends no wrapped draft at all, so it sends one row (a trailing space draws nothing).
+        for version in ('0.170.0', '0.172.0', '0.177.4', None):
+            for typed in (True, False):
+                with self.subTest(version=version, typed=typed):
+                    listed = version in terminal.CODEX_EXACT_WRAP_VERSIONS
+                    message = 'a foo-barbaz' if listed else self.message
+                    self.reset_pane('codex', 'a foo-\n  barbaz' if listed else None)
+                    self.entry['agent_version'] = version
+                    activity = int(time.time()) + 1 if typed else int(time.time()) - 5
+
+                    def run(command, **kwargs):
+                        result = self.run_tmux(command, **kwargs)
+                        if command[1] == 'capture-pane':
+                            result.stdout += 'tether-width=13\n'
+                        elif command[1] == 'list-clients':
+                            result.stdout = f'{activity}\t0\t1\n'
+                        return result
+
+                    if typed:
+                        with self.assertRaisesRegex(terminal.DraftUnverified, 'Someone typed'):
+                            terminal.submit(self.entry, message, run)
+                        self.assertEqual(self.enters, [])
+                    else:
+                        terminal.submit(self.entry, message, run)
+                        self.assertEqual(self.enters, [0])
 
     def test_codex_compares_complete_drawn_rows_before_enter(self):
         for message, width, shown in (
