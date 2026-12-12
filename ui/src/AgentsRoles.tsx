@@ -172,7 +172,8 @@ export function AgentsRoles({
   const [openAgent, setOpenAgent] = useState<string | null>(null)
   const [rechecking, setRechecking] = useState(false)
   const [pageError, setPageError] = useState('')
-  const { offer, toast } = useLevelUndo()
+  // undoBusy: a level Undo is on its way. The lane row waits, like the other level controls, so no new level crosses it.
+  const { offer, busy: undoBusy, toast } = useLevelUndo()
 
   async function recheckAccess() {
     setRechecking(true)
@@ -320,7 +321,7 @@ export function AgentsRoles({
                       type="button"
                       id={`role-row-${role.id}`}
                       className="helper-row"
-                      disabled={disabled}
+                      disabled={disabled || (!!role.levels && undoBusy)}
                       aria-haspopup="dialog"
                       onClick={() => setOpenRole(role.id)}
                     >
