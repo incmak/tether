@@ -6,13 +6,22 @@ installed Codex: on 2026-12-12 a 0.170.0 tab removed gpt-6.3-astra from the list
 
 rows() returns the catalog of the Codex that Tether launches (`codex` on PATH):
   1. models_cache.json, when its client_version equals the installed version. No subprocess.
-  2. Else the installed binary's `codex debug models`. Tether keeps the last good answer in paths.CACHE, keyed by the
-     Codex home and the version, and runs it again after TTL seconds (RETRY seconds after a failure).
+  2. Else the last good answer of the installed binary's `codex debug models`. Tether keeps it in paths.CACHE, keyed
+     by the Codex home and the version.
   3. Else (no Codex, unknown version, or no good answer yet) models_cache.json as it is.
+
+Only the server process runs Codex (serve() makes it the owner). It owns the threads that run `codex --version` and
+`codex debug models`, one run per binary or catalog at a time, and it reaps them. It runs them again after VERSION_TTL
+and TTL seconds, RETRY seconds after a failure. A stale answer for the same version is returned at once while the
+refresh runs; a caller waits at most `wait` seconds in total only when no answer exists yet.
+Other processes (the prompt hooks, the agent CLIs) never start Codex: they read the stored answers and the cache.
 Tether never writes models_cache.json or config.toml. `codex debug models` can refresh models_cache.json itself.
 TETHER_CODEX_BIN names the Codex executable; the unit test environment points it at a missing file.
 """
+import contextlib
+import copy
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -23,19 +32,35 @@ import tempfile
 import threading
 import time
 
+import file_lock
 import paths
 
 STATE = 'codex-models.json'
+LOCK = '.codex-models.writer.lock'
 VERSION_TTL = 10 * 60
 TTL = 60 * 60
 RETRY = 5 * 60
 VERSION_TIMEOUT = 5
 RUN_TIMEOUT = 20
-WAIT = 5  # a caller waits this long for a refresh, then gets the fallback list
+WAIT = 5  # a caller waits at most this long in total for answers it has never had, then gets the fallback list
 VERSION = re.compile(r'\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b')
-KEEP = ('slug', 'display_name', 'visibility', 'priority', 'additional_speed_tiers')
+OWNER = False  # set by serve(): only the long-lived server process starts Codex
 _LOCK = threading.Lock()
-_RUNNING = {}  # key -> threading.Event, one refresh per Codex home and version in this process
+_RUNNING = {}  # job name -> threading.Event, one run per binary or catalog in this process
+_STATE_LOCK = threading.Lock()
+_MEMORY = None  # the state when the last save failed (an unwritable CACHE); None when the file is current
+
+
+def serve():
+    """Make this process the owner and warm the catalog of the default Codex home without waiting."""
+    global OWNER
+    OWNER = True
+    threading.Thread(target=rows, kwargs={'wait': VERSION_TIMEOUT + RUN_TIMEOUT + 5}, name='codex-models-warm',
+                     daemon=True).start()
+
+
+def _now():
+    return time.time()
 
 
 def home(codex_home=None):
@@ -49,7 +74,8 @@ def executable():
 
 def _run(command, timeout, env=None):
     """stdout of command, or None. A timeout kills the process group: `codex` is a Node launcher, and a native child
-    that outlives it keeps the pipe open."""
+    that outlives it keeps the pipe open. After the kill Tether closes its end of the pipe and reaps the direct child
+    only, so a descendant that left the group and holds the pipe cannot keep the caller waiting."""
     try:
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                    stderr=subprocess.DEVNULL, env=env, start_new_session=True)
@@ -62,35 +88,93 @@ def _run(command, timeout, env=None):
             os.killpg(process.pid, signal.SIGKILL)
         except OSError:
             pass
-        process.communicate()
+        process.stdout.close()
+        process.wait()
         return None
     return out.decode('utf-8', 'replace') if process.returncode == 0 else None
 
 
-def _read_state():
+def _time(value):
+    """A stored timestamp as a float, or None for anything else (a bool, a string, an int too large for a float)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _fresh(checked, ttl):
+    checked = _time(checked)
+    return checked is not None and 0 <= _now() - checked < ttl
+
+
+def _load():
+    if _MEMORY is not None:
+        return copy.deepcopy(_MEMORY)
     try:
         value = json.loads((paths.CACHE / STATE).read_text(encoding='utf-8'))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
     return value if isinstance(value, dict) else {}
 
 
-def _write_state(update):
-    """Merge update into the state file. A lost race between two processes costs one more run, not a wrong list."""
-    try:
-        state = _read_state()
-        state.update(update)
-        paths.CACHE.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd, temp = tempfile.mkstemp(prefix='.codex-models.', dir=paths.CACHE)
+def _update(change):
+    """Run change(state) and save the state, under a lock across threads and processes. When the save fails, this
+    process keeps the new state in memory, so an unwritable CACHE costs no extra runs."""
+    global _MEMORY
+    with _STATE_LOCK, contextlib.ExitStack() as stack:
         try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-                json.dump(state, stream)
-                stream.write('\n')
-            os.replace(temp, paths.CACHE / STATE)
+            paths.CACHE.mkdir(parents=True, exist_ok=True, mode=0o700)
+            stack.enter_context(file_lock.exclusive(paths.CACHE / LOCK, legacy=False))
+            locked = True
+        except OSError:
+            locked = False
+        state = _load()
+        change(state)
+        try:
+            if not locked:
+                raise OSError('no lock')
+            fd, temp = tempfile.mkstemp(prefix='.codex-models.', dir=paths.CACHE)
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                    json.dump(state, stream)
+                    stream.write('\n')
+                os.replace(temp, paths.CACHE / STATE)
+            finally:
+                Path(temp).unlink(missing_ok=True)
+            _MEMORY = None
+        except OSError:
+            _MEMORY = state
+
+
+def _once(name, target, *args):
+    """Start target(*args) in a thread unless a run of the same name is under way. Returns the Event of the run."""
+    with _LOCK:
+        done = _RUNNING.get(name)
+        if done is not None:
+            return done
+        done = _RUNNING[name] = threading.Event()
+
+    def run():
+        try:
+            target(*args)
         finally:
-            Path(temp).unlink(missing_ok=True)
-    except OSError:
-        pass
+            with _LOCK:
+                _RUNNING.pop(name, None)
+            done.set()
+    try:
+        threading.Thread(target=run, name='codex-models', daemon=True).start()
+    except RuntimeError:  # no thread left: a later caller tries again
+        with _LOCK:
+            _RUNNING.pop(name, None)
+        done.set()
+    return done
+
+
+def _remaining(deadline):
+    return max(0.0, deadline - time.monotonic())
 
 
 def _binary_key(binary):
@@ -103,40 +187,57 @@ def _binary_key(binary):
             target.st_size]
 
 
-def installed_version(now=None):
-    """The version of the Codex on PATH, or None. Read again when the binary changes or after VERSION_TTL."""
-    now = time.time() if now is None else now
+def _known(key):
+    """The stored version record of this binary, or None."""
+    known = _load().get('binary')
+    if (not isinstance(known, dict) or known.get('key') != key or _time(known.get('checked')) is None
+            or not (known.get('version') is None or isinstance(known.get('version'), str))):
+        return None
+    return known
+
+
+def _probe(binary, key):
+    match = VERSION.search(_run([binary, '--version'], VERSION_TIMEOUT) or '')
+
+    def change(state):
+        old = state.get('binary')
+        old = old.get('version') if isinstance(old, dict) and old.get('key') == key else None
+        # A failed probe of an unchanged binary keeps the version it had and waits RETRY before the next probe.
+        state['binary'] = {'key': key, 'version': match[1] if match else (old if isinstance(old, str) else None),
+                           'checked': _now(), 'ok': bool(match)}
+    _update(change)
+
+
+def installed_version(deadline=None):
+    """The version of the Codex on PATH, or None. The owner reads it again when the binary changes, after VERSION_TTL,
+    or RETRY seconds after a failed read; a known version of the same binary is returned while that runs."""
+    deadline = time.monotonic() + WAIT if deadline is None else deadline
     binary = executable()
     key = binary and _binary_key(binary)
     if not key:
         return None
-    known = _read_state().get('binary')
-    if (isinstance(known, dict) and known.get('key') == key and isinstance(known.get('version'), str)
-            and isinstance(known.get('checked'), (int, float)) and 0 <= now - known['checked'] < VERSION_TTL):
-        return known['version']
-    match = VERSION.search(_run([binary, '--version'], VERSION_TIMEOUT) or '')
-    if not match:
+    known = _known(key)
+    if OWNER and not (known and _fresh(known['checked'], VERSION_TTL if known.get('ok', True) else RETRY)):
+        done = _once(f'version\n{key}', _probe, binary, key)
+        if not (known and known.get('version')):
+            done.wait(_remaining(deadline))
+            known = _known(key)
+    return known.get('version') if known else None
+
+
+def _clean(row):
+    """The fields that callers read, each of its expected type, or None for a row without a str slug."""
+    if not isinstance(row, dict) or not isinstance(row.get('slug'), str):
         return None
-    _write_state({'binary': {'key': key, 'version': match[1], 'checked': now}})
-    return match[1]
-
-
-def _cache(codex_home):
-    """(rows, client_version) from models_cache.json. Both shapes Codex has written: {"models": [...]} and [...]."""
-    try:
-        data = json.loads((codex_home / 'models_cache.json').read_text(encoding='utf-8', errors='replace'))
-    except (OSError, ValueError, RecursionError):
-        return [], None
-    if isinstance(data, list):
-        return data, None
-    if not isinstance(data, dict):
-        return [], None
-    rows = data.get('models')
-    return (rows if isinstance(rows, list) else []), data.get('client_version')
-
-
-def _slim(row):
-    out = {key: row[key] for key in KEEP if key in row}
+    out = {'slug': row['slug']}
+    for name in ('display_name', 'visibility'):
+        if isinstance(row.get(name), str):
+            out[name] = row[name]
+    if _time(row.get('priority')) is not None:
+        out['priority'] = row['priority']
+    tiers = row.get('additional_speed_tiers')
+    if isinstance(tiers, list):
+        out['additional_speed_tiers'] = [tier for tier in tiers if isinstance(tier, str)]
     levels = row.get('supported_reasoning_levels')
     if isinstance(levels, list):
         out['supported_reasoning_levels'] = [{'effort': level['effort']} for level in levels
@@ -144,71 +245,82 @@ def _slim(row):
     return out
 
 
+def _catalog(rows):
+    """A list of clean rows, or None when rows is not a catalog. An empty list is a catalog; a non-empty list with no
+    usable row is not (a format Tether cannot read)."""
+    if not isinstance(rows, list):
+        return None
+    clean = [row for row in map(_clean, rows) if row is not None]
+    return clean if clean or not rows else None
+
+
+def _cache(codex_home):
+    """(rows or None, client_version) from models_cache.json. Both shapes Codex has written: {"models": [...]}
+    and [...]. None: no file, or no catalog in it."""
+    try:
+        data = json.loads((codex_home / 'models_cache.json').read_text(encoding='utf-8', errors='replace'))
+    except (OSError, ValueError, RecursionError):
+        return None, None
+    if isinstance(data, list):
+        return _catalog(data), None
+    if not isinstance(data, dict):
+        return None, None
+    return _catalog(data.get('models')), data.get('client_version')
+
+
 def _parse(output):
     try:
         data = json.loads(output or '')
     except (ValueError, RecursionError):
         return None
-    rows = data.get('models') if isinstance(data, dict) else None
-    if not isinstance(rows, list):
-        return None
-    rows = [_slim(row) for row in rows if isinstance(row, dict) and isinstance(row.get('slug'), str)]
-    return rows or None
-
-
-def _store(key, codex_home, entry):
-    catalogs = _read_state().get('catalogs')
-    catalogs = {name: value for name, value in (catalogs if isinstance(catalogs, dict) else {}).items()
-                if not name.startswith(str(codex_home) + '\n')}  # keep one version per Codex home
-    catalogs[key] = entry
-    _write_state({'catalogs': catalogs})
-
-
-def _refresh(key, binary, codex_home, now, done):
-    try:
-        old = _entry(key) or {}
-        # Mark the attempt first: a short-lived hook process that exits before the run ends then costs one wait per
-        # RETRY, not one per prompt.
-        _store(key, codex_home, {'checked': now, 'ok': False, 'models': old.get('models')})
-        rows = _parse(_run([binary, 'debug', 'models'], RUN_TIMEOUT, env=dict(os.environ, CODEX_HOME=str(codex_home))))
-        _store(key, codex_home, {'checked': now, 'ok': rows is not None,
-                                 'models': rows if rows is not None else old.get('models')})
-    finally:
-        with _LOCK:
-            _RUNNING.pop(key, None)
-        done.set()
-
-
-def rows(codex_home=None, *, wait=WAIT, now=None):
-    """The raw model rows of the installed Codex, in Codex's order. Callers filter hidden models themselves."""
-    now = time.time() if now is None else now
-    codex_home = home(codex_home)
-    cached, client = _cache(codex_home)
-    version = installed_version(now)
-    if version is None or client == version:
-        return cached
-    key = f'{codex_home}\n{version}'
-    binary = executable()
-    with _LOCK:
-        done = _RUNNING.get(key)  # a run of this process is under way: wait for it, not for its attempt mark
-        if done is None:
-            entry = _entry(key)
-            if entry and 0 <= now - entry.get('checked', 0) < (TTL if entry.get('ok') else RETRY):
-                return entry.get('models') or cached
-            if binary:
-                done = _RUNNING[key] = threading.Event()
-                threading.Thread(target=_refresh, args=(key, binary, codex_home, now, done), daemon=True,
-                                 name='codex-models').start()
-    if done is not None:
-        done.wait(wait)
-    return (_entry(key) or {}).get('models') or cached
+    return _catalog(data.get('models')) if isinstance(data, dict) else None
 
 
 def _entry(key):
-    catalogs = _read_state().get('catalogs')
+    """The stored answer for key: {'checked': float, 'ok': bool, 'models': list or None}, or None."""
+    catalogs = _load().get('catalogs')
     entry = catalogs.get(key) if isinstance(catalogs, dict) else None
-    if not isinstance(entry, dict) or not isinstance(entry.get('checked', 0), (int, float)):
+    if not isinstance(entry, dict) or _time(entry.get('checked')) is None:
         return None
-    if entry.get('models') is not None and not isinstance(entry['models'], list):
-        entry['models'] = None
-    return entry
+    return {'checked': entry['checked'], 'ok': entry.get('ok') is True, 'models': _catalog(entry.get('models'))}
+
+
+def _refresh(key, binary, codex_home):
+    models = _parse(_run([binary, 'debug', 'models'], RUN_TIMEOUT, env=dict(os.environ, CODEX_HOME=str(codex_home))))
+
+    def change(state):
+        catalogs = state.get('catalogs')
+        catalogs = catalogs if isinstance(catalogs, dict) else {}
+        old = catalogs.get(key)
+        old = _catalog(old.get('models')) if isinstance(old, dict) else None
+        catalogs = {name: value for name, value in catalogs.items()
+                    if not name.startswith(str(codex_home) + '\n')}  # keep one version per Codex home
+        # The completion time: a slow failure waits the full RETRY.
+        catalogs[key] = {'checked': _now(), 'ok': models is not None, 'models': models if models is not None else old}
+        state['catalogs'] = catalogs
+    _update(change)
+
+
+def rows(codex_home=None, *, wait=WAIT):
+    """The model rows of the installed Codex, in Codex's order, each with the fields callers read. Callers filter
+    hidden models themselves."""
+    deadline = time.monotonic() + wait
+    codex_home = home(codex_home)
+    cached, client = _cache(codex_home)
+    fallback = cached if cached is not None else []
+    version = installed_version(deadline)
+    if version is None:
+        return fallback
+    if client == version and cached is not None:
+        return cached
+    key = f'{codex_home}\n{version}'
+    entry = _entry(key)
+    models = entry['models'] if entry else None
+    binary = executable()
+    if OWNER and binary and not (entry and _fresh(entry['checked'], TTL if entry['ok'] else RETRY)):
+        done = _once(key, _refresh, key, binary, codex_home)
+        if models is None:
+            done.wait(_remaining(deadline))
+            entry = _entry(key)
+            models = entry['models'] if entry else None
+    return models if models is not None else fallback

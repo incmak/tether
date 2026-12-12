@@ -57,6 +57,7 @@ import canary_fix
 import claude_probe
 import claude_canary
 import codex_canary
+import codex_models
 import claude_hooks
 import ask_bridge
 import footer
@@ -6339,6 +6340,7 @@ if __name__ == '__main__':
     threading.Thread(target=friday_proxy.check_stores, name='friday-stores', daemon=True).start()
     antigravity.ensure_status_line()
     antigravity_models.warm()
+    codex_models.serve()  # this process runs `codex debug models`; hooks and CLIs only read its answers (B1322)
     roles.configure(usage=usage_summary, notify=roles_alert)
     REMINDERS.start()  # its own thread: a failing session scan never delays a reminder
     watch_runner = watches.Runner(watches.Store(), entries=current_sessions, fresh=fresh_sessions,
