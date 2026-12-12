@@ -1,4 +1,12 @@
 # origin/main 348987a7f0b616a5eac8678ea4c707df283b0b46 (B679: approval ids masked) (B811: Antigravity trust cards expose screenKeys) (B1329: Codex model lists verify as menus; numbered rows whose detail wraps keep row 1) (B1170: the Codex folder trust card verifies as a menu) (B1170 r3: the trust card carries its folder claims and offers Back only)
+antigravity_1.5.30_capped/cap_both_w120.ansi 06ae487a49a8340fc2e2e53384d5baa102341959149d43560d15fcc79e518ff2
+antigravity_1.5.30_capped/cap_both_w50.ansi 941c83e8dc700c6656a7fd32bd552a1c8c8ff1aebc13eb40270a987bb4c5e71e
+antigravity_1.5.30_capped/cap_bottom_w120.ansi ac651a90e5fae2f78788f986534d80c2c9aaf0b44d85506d682a86b073482373
+antigravity_1.5.30_capped/cap_bottom_w50.ansi fa3b67ddde72027376ed50d5e95ac6e911802b66761f92f5f3770368e1d03a68
+antigravity_1.5.30_capped/cap_top_w120.ansi 4208e04fd0e2ec810244d03bea47a84fb5b62bc7fc180a4d9750b8c25ae4bba2
+antigravity_1.5.30_capped/cap_top_w50.ansi c1e0b0f92e1eae361654b10051a00a22f48f42985f66b0a896e79681d74f775e
+antigravity_1.5.30_capped/short_w120.ansi 1aa75d9beb4942445639da77aad4b5daaa7be641fdb091f83b87b3d312e2348d
+antigravity_1.5.30_capped/short_w50.ansi 6b69f7371bcc00b650198fcde2ed9700a337c63d938bc2d18c351fb911eb8620
 claude_2.1.325_heads_up/offer_press_enter.txt c420005d89dde25f91446cdf41fbb9f2adc639b1db6d7252159a0d406481a57a
 claude_2.1.325_tasks/agent_detail.txt d7f6af1c79e36173567656f83a12e0be73296a56e81f6a07aeed4fda0a4e7f48
 claude_2.1.325_tasks/list.txt 37806efb0fb4b791790883dd48d0d3f66f085db813b1f004177d7024bb8f5fee

@@ -20,6 +20,7 @@ CLAUDE_DRAFT = 'claude_2.1.336_wrapped_draft'
 CLAUDE_KEYS = 'claude_2.1.337_screen_keys'
 AGY_STOP = 'antigravity_1.5.25_stop'
 AGY_LEGACY = 'antigravity_1.5.22_working'
+AGY_CAPPED = 'antigravity_1.5.30_capped'
 IDLE = {'state': 'Idle', 'approval': None}
 
 
@@ -144,8 +145,48 @@ class InputDraftReaderTests(unittest.TestCase):
                 draft = Replay('codex', base.replace('START  double   triple\n\n    indent END',
                                                     '\n  ' + prefix), 80).draft()
                 self.assertTrue(draft['command'])
-        capped = frame(AGY_STOP, 'idle_draft_w50').replace('towns. Write it all in your reply.', '↑ 4 more lines')
-        self.assertFalse(Replay('antigravity', capped).draft()['complete'])
+
+    def test_antigravity_count_rows_are_not_draft_text(self):
+        # B1040: agy 1.5.30 draws '↑ N more lines' first and '↓ N more lines' last in SGR 90 when it hides rows.
+        cases = {'short': (None, None, True), 'cap_top': ('↑', None, False), 'cap_bottom': (None, '↓', False),
+                 'cap_both': ('↑', '↓', False)}
+        for width in (120, 50):
+            for name, (top, bottom, complete) in cases.items():
+                with self.subTest(name=name, width=width):
+                    screen = frame(AGY_CAPPED, f'{name}_w{width}')
+                    pane = Replay('antigravity', screen, width)
+                    draft = pane.draft()
+                    self.assertEqual(draft['complete'], complete)
+                    self.assertFalse(any(terminal.AGY_COUNT_ROW.fullmatch(row) for row in draft['rows']))
+                    plain = terminal.ANSI_SGR.sub('', screen).splitlines()
+                    start = next(i for i in reversed(range(len(plain))) if plain[i].startswith('> '))
+                    shown = [row.strip() for row in plain[start:start + len(draft['rows']) + 2]]
+                    # The rows the card shows are the drawn rows between the count rows, in order.
+                    self.assertEqual(draft['rows'][0], shown[1 if top else 0].removeprefix('> '))
+                    self.assertIn(draft['rows'][-1], shown)
+                    self.assertTrue(draft['rows'][0].startswith('alpha0') or top)
+                    rows = terminal.prompt_draft(pane.entry, pane.run, read_only=True)
+                    self.assertEqual(list(rows), draft['rows'])
+                    self.assertTrue(any(rows))  # A capped box never reads as empty.
+
+    def test_antigravity_count_row_lookalikes_stay_text(self):
+        screen = frame(AGY_CAPPED, 'cap_top_w50')
+        cases = {
+            # Typed in the default colour: text, but Tether cannot tell, so the draft is incomplete.
+            'default colour': (screen.replace('\x1b[90m↑ 9 more lines\x1b[39m', '↑ 9 more lines'), False),
+            # The singular form agy does not draw today is still never read as complete.
+            'singular': (screen.replace('↑ 9 more lines', '↑ 1 more line '), False),
+        }
+        for label, (changed, complete) in cases.items():
+            with self.subTest(label):
+                draft = Replay('antigravity', changed, 50).draft()
+                self.assertEqual(draft['complete'], complete)
+                self.assertTrue(draft['rows'][0].startswith('↑'))
+        # Inside the draft, an arrow row is plain text: agy draws count rows only first and last.
+        short = frame(AGY_CAPPED, 'short_w50').replace('mike12 november13 oscar14 papa15 alpha16', '↑ 4 more lines'.ljust(40))
+        draft = Replay('antigravity', short, 50).draft()
+        self.assertTrue(draft['complete'])
+        self.assertIn('↑ 4 more lines', draft['rows'])
 
 
 class InputDraftRouteTests(unittest.TestCase):

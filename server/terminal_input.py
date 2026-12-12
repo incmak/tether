@@ -4207,7 +4207,6 @@ class UnverifiedBox(RuntimeError):
 
 
 EXACT_DRAFT_PLACEHOLDER = re.compile(r'\[(?:Pasted text #\d+(?: [^\]\n]*)?|Pasted Content [^\]\n]+|Image #\d+)\]')
-AGY_DRAFT_MORE = re.compile(r'↑ \d+ more lines')
 
 
 def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=False, raw_codex=False,
@@ -4237,8 +4236,7 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
 def _input_draft_complete(agent, rows):
     return (getattr(rows, 'complete', True)
             and not any(EXACT_DRAFT_PLACEHOLDER.search(row) for row in rows)
-            and not _collapsed_draft(rows)
-            and not (agent == 'antigravity' and any(AGY_DRAFT_MORE.fullmatch(row.strip()) for row in rows)))
+            and not _collapsed_draft(rows))
 
 
 class InputDraftUnreadable(ScreenPromptChanged):
@@ -4487,6 +4485,7 @@ def _prompt_draft_rows(entry, styled, lines, start, end, *, read_only=False, she
             width = len(rule) if re.fullmatch(r'─{3,}', rule) else None
             if _antigravity_placeholder_text(styled, lines[start][0], start=start, end=end, width=width) is not None:
                 return []
+            draft = _antigravity_count_rows(styled, lines, start, draft)
         elif placeholder_text(styled, lines[start][0], start=start, end=end) is not None:
             return []
     if read_only and agent != 'claude':
@@ -4503,6 +4502,31 @@ def _prompt_draft_rows(entry, styled, lines, start, end, *, read_only=False, she
                                       or (agent == 'claude' and draft == ['Press up to edit queued messages'])):
         return []
     return draft
+
+
+AGY_COUNT_ROW = re.compile(r'([↑↓]) \d+ more lines?')
+
+
+def _antigravity_count_rows(styled, lines, start, draft):
+    """B1040: agy 1.5.30 shows at most 20 composer rows. For a longer draft it draws '↑ N more lines' in place of the
+    first row and '↓ N more lines' in place of the last, both in SGR 90 (fixtures/antigravity_1.5.30_capped/).
+    Drop the count rows the styles prove and mark the rows incomplete. A row that only looks like one stays text,
+    but the draft is still incomplete: Tether cannot tell typed text from a count row agy drew another way."""
+    if len(draft) < 2:
+        return draft
+    styled_rows = styled.splitlines()
+    rows, complete = list(draft), True
+    for index, arrow, lead in ((len(draft) - 1, '↓', '  '), (0, '↑', '> ')):
+        match = AGY_COUNT_ROW.fullmatch(draft[index])
+        if not match or match[1] != arrow:
+            continue
+        complete = False
+        row = start + index
+        drawn = styled_rows[row] if row < len(styled_rows) else ''
+        if (lines[row].rstrip() == lead + match[0]
+                and re.search('\x1b\\[90m' + re.escape(match[0]) + '\x1b\\[39m *$', drawn)):
+            del rows[index]
+    return draft if complete else _DraftRows(rows, complete=False, height=len(lines))
 
 
 CLAUDE_DRAFT_WHITESPACE = re.compile(r'[ \t\n]*')
