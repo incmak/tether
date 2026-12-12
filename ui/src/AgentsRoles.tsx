@@ -15,6 +15,8 @@ import { NoteBone, RowBones, SettingSkeleton } from './SettingBones'
 import { Bone, Spinner } from './Skeleton'
 import {
   autoModelFor,
+  checkAgentCatalog,
+  checkRolesState,
   effortLabel,
   extraLabel,
   formatReset,
@@ -157,8 +159,8 @@ export function AgentsRoles({
   onOpenSpend: () => void
   onOpenUsage?: () => void
 }) {
-  const fetchCatalog = useCallback((signal: AbortSignal) => api<AgentCatalogState>('agent-catalog', undefined, signal), [api])
-  const fetchRoles = useCallback((signal: AbortSignal) => api<RolesApiState>('roles', undefined, signal), [api])
+  const fetchCatalog = useCallback((signal: AbortSignal) => api<AgentCatalogState>('agent-catalog', undefined, signal).then(checkAgentCatalog), [api])
+  const fetchRoles = useCallback((signal: AbortSignal) => api<RolesApiState>('roles', undefined, signal).then(checkRolesState), [api])
   const fetchCodexLevel = useCallback((signal: AbortSignal) => api<CodexLevelState>('codex-level', undefined, signal), [api])
   const fetchClaudeAdvisor = useCallback((signal: AbortSignal) => api<ClaudeAdvisorState>('claude-advisor', undefined, signal), [api])
 

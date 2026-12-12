@@ -156,8 +156,10 @@ const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok' : 'FAIL'} ${
       if (how === 'Escape') { await page.locator('.attach-menu button:visible').first().focus(); await page.keyboard.press('Escape') } else await page.locator('.attach-head button').click()
       await page.waitForTimeout(150)
       check(`${how} returns focus to +`, await page.evaluate(() => document.activeElement?.classList.contains('attach')))
-      await page.locator('.chat-scroll').first().click({ position: { x: 20, y: 150 } }); await page.waitForTimeout(150)
-      check(`after ${how}, a tap outside collapses the empty box`, await form.evaluate(el => el.classList.contains('compact')))
+      await page.locator('.chat-scroll').first().click({ position: { x: 20, y: 150 } })
+      // A mouse press on message text holds the box open for the 300 ms double-click window (Composer.tsx), so wait
+      // for the collapse instead of a fixed time.
+      check(`after ${how}, a tap outside collapses the empty box`, await page.waitForFunction(() => document.querySelector('form.composer')?.classList.contains('compact'), null, { timeout: 2000 }).then(() => true, () => false))
     }
     // A tap on the backdrop closes the sheet and collapses the box at once.
     await page.locator('button.attach').click(); await page.locator('.attach-menu').waitFor()
