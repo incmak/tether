@@ -353,7 +353,7 @@ def restore(token, now=None):
         pid = record.get('project')
         if record['kind'] == 'lesson':
             try:
-                lessons.restore(pid, record['lesson'])  # False: it is there already, so only the record goes
+                lessons.restore(pid, record['lesson'])  # False: this lesson is there already, so only the record goes
             except ValueError as exc:
                 raise PruneError(409, str(exc)) from None
         else:

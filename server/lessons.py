@@ -1,5 +1,6 @@
 """Bounded feedback hints with atomic writes and cross-process project locks."""
 from contextlib import contextmanager, ExitStack
+import copy
 import file_lock
 import json
 import math
@@ -22,6 +23,13 @@ DAYS_PERIOD = 14
 DAYS_STALE = 30
 DAY = 86400
 PANE = re.compile(r'%[0-9]+')
+
+# B1394: soft limits and a hard ceiling per list. Over the soft limit an add still lands, nothing is removed, and
+# Tether asks the person to review. The ceiling bounds the file and the per-prompt match. Measured 2026-12-13 on one
+# project with a 2,000-word prompt: 200 rows are 113 KB, for_prompt takes 40 ms and review() 85 ms; 500 rows are
+# 282 KB, 107 ms and 513 ms (review() compares lessons in pairs and runs with each settings load).
+PROJECT_SOFT, GLOBAL_SOFT = 60, 30
+PROJECT_MAX, GLOBAL_MAX = 200, 100
 
 _LOCK = threading.RLock()
 DENY = re.compile(
@@ -101,7 +109,11 @@ def _read(file):
         return []
     if not isinstance(value, dict) or value.get('version') != 1 or not isinstance(value.get('lessons'), list):
         raise ValueError('The lesson file is invalid.')
-    rows = value['lessons']
+    return _check(value['lessons'])
+
+
+def _check(rows):
+    """Check each row as the store accepts it, fill the defaults in place and return the rows. Raises ValueError."""
     for row in rows:
         if (not isinstance(row, dict) or not isinstance(row.get('id'), str)
                 or not re.fullmatch(r'[0-9a-f]{8}', row['id'])
@@ -178,14 +190,19 @@ def global_entries():
     return _ranked(_read(global_path()))
 
 
-def _room(rows, limit):
+def limits():
+    """The soft limits that Tether shows: over one, it asks the person to review the list."""
+    return {'project': PROJECT_SOFT, 'global': GLOBAL_SOFT}
+
+
+def _room(rows, glob, after=''):
+    """Refuse a new row at the list's ceiling. It never removes a lesson (B1394)."""
+    limit = GLOBAL_MAX if glob else PROJECT_MAX
     if len(rows) < limit:
         return
-    candidates = [row for row in rows if row['source'] != 'user']
-    if not candidates:
-        where = 'This project has 60 lessons' if limit == 60 else 'The global list has 30 lessons'
-        raise ValueError(where + '. Remove one in Tether first.')
-    rows.remove(max(candidates, key=_rank))
+    where = (f'The list for all projects has {limit} lessons' if glob else f'This project has {limit} lessons')
+    place = 'Tether › Settings › Learning & upkeep' if glob else 'Tether › Project › Lessons'
+    raise ValueError(f'{where}, the most it can keep. Remove the ones you no longer need in {place}{after}.')
 
 
 def _words(text):
@@ -196,7 +213,7 @@ def _audit_lesson(kind, verb, pid, row):
     audit.record(kind, f'{verb} lesson: {audit.clip(row["text"], 120)}', project=projects.audit_name(pid))
 
 
-def add(pid, text, kind, source, agent, force_new=False, quote='', tab='', pane='', evict=True):
+def add(pid, text, kind, source, agent, force_new=False, quote='', tab='', pane=''):
     file, text = path(pid), clean(text)
     quote, tab = _text(quote, 160), _text(tab, 60)
     if not _pane(pane, empty=True):
@@ -210,9 +227,7 @@ def add(pid, text, kind, source, agent, force_new=False, quote='', tab='', pane=
                    and len(words & _words(row['text'])) / max(1, len(words | _words(row['text']))) >= 0.5]
         if similar and not force_new:
             return {'status': 'similar', 'candidates': _ranked(similar[:3])}
-        if not evict and len(rows) >= 60:  # the caller never trades another lesson for this one
-            raise ValueError('This project has 60 lessons. Remove one in Tether first.')
-        _room(rows, 60)
+        _room(rows, False)
         identifier = secrets.token_hex(4)
         while any(row['id'] == identifier for row in rows):
             identifier = secrets.token_hex(4)
@@ -230,7 +245,7 @@ def _change(file, identifier, change, fallback=None, after_save=None):
     with _locked(*files):
         for target in files:
             rows = _read(target)
-            row = next((row for row in rows if row['id'] == identifier), None)
+            row = _one(rows, identifier)  # two rows with the ID: change neither, so that no lesson is lost
             if row is not None:
                 change(row)
                 _save(target, rows)
@@ -307,6 +322,21 @@ def find(pid, identifier):
     return next((dict(row) for row in rows if row['id'] == identifier), None)
 
 
+def _one(rows, identifier):
+    """The one row with this ID, or None. Two rows with one ID refuse: a write that removes by ID would drop both
+    and keep only one copy."""
+    found = [row for row in rows if row['id'] == identifier]
+    if len(found) > 1:
+        raise ValueError(f'{len(found)} lessons have the ID {identifier}. Tether changes none of them, so that no '
+                         'lesson is lost. Tether cannot repair this list yet.')
+    return found[0] if found else None
+
+
+# The same lesson, not a new lesson that has its ID: these fields match. Reinforce and review change only the others.
+# After an edit, an undo retry refuses, and the lesson and the undo record both stay.
+LIFELONG = ('id', 'text', 'created', 'kind', 'source', 'agent', 'quote', 'tab', 'first_pane')
+
+
 def take(pid, identifier, before=None):
     """Remove one lesson (pid None: the global list) and return it, or None when it is gone. before(row) runs under
     the lesson file's lock, on the row as it is at that moment, just before the write: it may raise to refuse (the
@@ -314,7 +344,7 @@ def take(pid, identifier, before=None):
     file = global_path() if pid is None else path(pid)
     with _locked(file):
         rows = _read(file)
-        row = next((row for row in rows if row['id'] == identifier), None)
+        row = _one(rows, identifier)
         if row is None:
             return None
         if before is not None:
@@ -326,18 +356,28 @@ def take(pid, identifier, before=None):
 
 def restore(pid, row):
     """Put back a lesson that prune.py removed (pid None: the global list). It never pushes another lesson out:
-    a full list refuses. Returns False when a lesson with this ID is there already."""
-    file, limit = (global_path(), 30) if pid is None else (path(pid), 60)
+    a list at its ceiling refuses. Returns False when this lesson is there already (an undo that wrote the lesson
+    but not its record). Raises ValueError, and writes nothing, when the row is not one the store accepts or when a
+    different lesson has its ID: the caller keeps its copy."""
+    file = global_path() if pid is None else path(pid)
+    try:  # before any write: a row the store refuses, or JSON cannot hold, must not reach it
+        new = _check([copy.deepcopy(row)])[0]
+        if not all(_timestamp(new[key]) for key in ('created', 'last_hit')):
+            raise ValueError('The saved lesson has a time that is not a finite number.')
+    except ValueError:
+        raise ValueError('The saved copy of this lesson is damaged, so undo stops. The lesson list is unchanged, '
+                         'and the removed lesson stays in the undo list.') from None
     with _locked(file):
         rows = _read(file)
-        if any(entry['id'] == row.get('id') for entry in rows):
+        same = [entry for entry in rows if entry['id'] == new['id']]
+        if any(all(entry.get(key) == new.get(key) for key in LIFELONG) for entry in same):
             return False
-        if len(rows) >= limit:
-            where = 'The global list has 30 lessons' if pid is None else 'This project has 60 lessons'
-            raise ValueError(where + '. Remove one first, then undo again.')
-        _save(file, rows + [dict(row)])
-        _read(file)  # a row that the store does not accept must not stay
-        _audit_lesson('lesson.add', 'Restored', pid, row)
+        if same:
+            raise ValueError('Another lesson now has the ID of the removed lesson. Undo stops so that no lesson '
+                             'is lost; the removed lesson stays in the undo list.')
+        _room(rows, pid is None, ', then undo again')
+        _save(file, rows + [new])
+        _audit_lesson('lesson.add', 'Restored', pid, new)
         return True
 
 
@@ -345,17 +385,17 @@ def promote(pid, identifier):
     file, target = path(pid), global_path()
     with _locked(file, target):
         rows, global_rows = _read(file), _read(target)
-        row = next((row for row in rows if row['id'] == identifier), None)
+        row = _one(rows, identifier)
         if row is None:
             return None
         if row['status'] != 'confirmed' or disputed(row):
             raise ValueError('Only a confirmed lesson can be used in all projects.')
-        # A retry after a failed project write must not duplicate or evict a global lesson.
+        # A retry after a failed project write must not duplicate a global lesson.
         existing = next((entry for entry in global_rows if entry['id'] == identifier), None)
         if existing is not None and existing != row:
             raise ValueError('A global lesson has the same ID.')
         if existing is None:
-            _room(global_rows, 30)
+            _room(global_rows, True)
             _save(target, global_rows + [row])
         _save(file, [entry for entry in rows if entry['id'] != identifier])
         return dict(row)

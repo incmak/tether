@@ -74,6 +74,20 @@ class Cli(unittest.TestCase):
         with patch.object(cli.sys, 'stdin', io.StringIO('When widths shrink, wrap labels.')):
             self.assertEqual(self.invoke(['add', '--keep', '-'])[1]['lesson']['agent'], '')
 
+    def test_add_to_a_full_project_keeps_every_lesson(self):
+        # B1394: 60 lessons from the person's feedback refused every add; now the add lands and nothing goes.
+        for index in range(60):
+            lessons.add(PID, f'When case {index} occurs, inspect the exact output.', 'avoid', 'user', 'claude', True)
+        before = {row['id'] for row in lessons.entries(PID)}
+        code, result = self.invoke(['add', '--avoid', 'When naming checks, use clear names.'])
+        self.assertEqual((code, result['status']), (0, 'added'))
+        self.assertEqual({row['id'] for row in lessons.entries(PID)}, before | {result['lesson']['id']})
+        with patch.object(lessons, 'PROJECT_MAX', 61):
+            code, result = self.invoke(['add', '--avoid', 'When a deploy starts, read the deploy log first.'])
+        self.assertEqual(code, 2)
+        self.assertIn('Tether › Project › Lessons', result['error'])
+        self.assertEqual(len(lessons.entries(PID)), 61)
+
     def test_helper_off_no_project_and_bad_pane(self):
         self.values['#{@tether_helper}'] = '{}'
         self.assertEqual(self.invoke(['list'])[0], 2)

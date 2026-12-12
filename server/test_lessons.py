@@ -134,21 +134,205 @@ class Lessons(unittest.TestCase):
         for operation in (lessons.remove, lessons.reinforce, lessons.propose_global, lessons.promote):
             self.assertFalse(operation(PID, row['id']))
 
-    def test_cap_eviction_rank_and_all_user_refusal(self):
-        for index in range(60):
-            self.add(f'When case {index} occurs, inspect the exact output.', source='agent', force_new=True)
-        worst = lessons.entries(PID)[-1]['id']
-        self.add('When naming checks, use clear names.', source='reviewer', kind='keep', force_new=True)
-        self.assertEqual(len(lessons.entries(PID)), 60)
-        self.assertNotIn(worst, [row['id'] for row in lessons.entries(PID)])
-        self.assertEqual(lessons.entries(PID)[0]['source'], 'reviewer')
-        for row in lessons.entries(PID):
-            lessons.remove(PID, row['id'])
+    def ids(self, pid=PID):
+        return {row['id'] for row in (lessons.global_entries() if pid is None else lessons.entries(pid))}
+
+    def test_a_full_project_accepts_a_lesson_and_keeps_every_lesson(self):
+        # B1394: 60 lessons from the person's feedback (the real store) and 60 from agents: no add pushes one out.
+        for source in ('user', 'agent'):
+            for row in lessons.entries(PID):
+                lessons.remove(PID, row['id'])
+            for index in range(60):
+                self.add(f'When case {index} occurs, inspect the exact output.', source=source, force_new=True)
+            before = self.ids()
+            added = self.add('When naming checks, use clear names.', source='reviewer', kind='keep', force_new=True)
+            self.assertEqual(added['status'], 'added')
+            self.assertEqual(self.ids(), before | {added['lesson']['id']}, source)
+            self.add('When a deploy starts, read the deploy log first.', force_new=True)
+            self.assertEqual(len(lessons.entries(PID)), 62)
+            self.assertTrue(before < self.ids())
+
+    def test_the_project_ceiling_refuses_and_names_tether_lessons(self):
+        with patch.object(lessons, 'PROJECT_MAX', 63):
+            for index in range(63):
+                self.add(f'When case {index} occurs, inspect the exact output.', source='agent', force_new=True)
+            before = lessons.path(PID).read_bytes()
+            with self.assertRaisesRegex(ValueError, r'^This project has 63 lessons, the most it can keep\. '
+                                                    r'Remove the ones you no longer need in Tether › Project › Lessons\.$'):
+                self.add('When naming checks, use clear names.', force_new=True)
+            self.assertEqual(lessons.path(PID).read_bytes(), before)
+
+    def test_promotion_past_the_global_soft_limit_keeps_every_lesson(self):
+        for index in range(30):
+            row = self.add(f'When global case {index} occurs, check it.', source=('user', 'agent')[index % 2],
+                           force_new=True)['lesson']
+            lessons.keep(PID, row['id'])
+            lessons.promote(PID, row['id'])
+        before = self.ids(None)
+        self.assertEqual(len(before), 30)
+        row = self.add('When another case occurs, check it.', source='agent', force_new=True)['lesson']
+        lessons.keep(PID, row['id'])
+        self.assertEqual(lessons.promote(PID, row['id'])['id'], row['id'])
+        self.assertEqual(self.ids(None), before | {row['id']})
+        self.assertEqual(lessons.entries(PID), [])
+
+    def test_the_global_ceiling_refuses_and_keeps_the_project_lesson(self):
+        with patch.object(lessons, 'GLOBAL_MAX', 31):
+            for index in range(31):
+                row = self.add(f'When global case {index} occurs, check it.', source='agent', force_new=True)['lesson']
+                lessons.keep(PID, row['id'])
+                lessons.promote(PID, row['id'])
+            row = self.add('When another case occurs, check it.', force_new=True)['lesson']
+            lessons.keep(PID, row['id'])
+            before = lessons.global_path().read_bytes()
+            with self.assertRaisesRegex(ValueError, r'^The list for all projects has 31 lessons, the most it can keep\. '
+                                                    r'Remove the ones you no longer need in Tether › Settings › Learning & upkeep\.$'):
+                lessons.promote(PID, row['id'])
+            self.assertEqual(lessons.global_path().read_bytes(), before)
+            self.assertEqual(self.ids(), {row['id']})
+
+    def test_restore_passes_the_soft_limit_and_stops_at_the_ceiling(self):
         for index in range(60):
             self.add(f'When case {index} occurs, inspect the exact output.', force_new=True)
-        with self.assertRaisesRegex(ValueError, 'This project has 60 lessons. Remove one in Tether first.'):
-            self.add('When naming checks, use clear names.', force_new=True)
-        self.assertEqual(len(lessons.entries(PID)), 60)
+        gone = lessons.take(PID, lessons.entries(PID)[0]['id'])
+        self.add('When naming checks, use clear names.', force_new=True)
+        self.assertTrue(lessons.restore(PID, gone))
+        self.assertEqual(len(lessons.entries(PID)), 61)
+        gone = lessons.take(PID, gone['id'])
+        with patch.object(lessons, 'PROJECT_MAX', 60):
+            with self.assertRaisesRegex(ValueError, r'^This project has 60 lessons, the most it can keep\. Remove the ones '
+                                                    r'you no longer need in Tether › Project › Lessons, then undo again\.$'):
+                lessons.restore(PID, gone)
+        self.assertNotIn(gone['id'], self.ids())
+        with patch.object(lessons, 'GLOBAL_MAX', 0):
+            with self.assertRaisesRegex(ValueError, r'Tether › Settings › Learning & upkeep, then undo again\.$'):
+                lessons.restore(None, gone)
+        self.assertEqual(lessons.global_entries(), [])
+
+    def test_limits_go_to_the_settings(self):
+        self.assertEqual(lessons.limits(), {'project': 60, 'global': 30})
+        self.assertLess(lessons.PROJECT_SOFT, lessons.PROJECT_MAX)
+        self.assertLess(lessons.GLOBAL_SOFT, lessons.GLOBAL_MAX)
+
+    def fill(self, pid, count, start=0):
+        """Write count valid lessons straight to the store, faster than count adds."""
+        rows = [dict(id=f'{index:08x}', text=f'When case {index} occurs, inspect the exact output.', kind='avoid',
+                     source='user', agent='codex', hits=2, created=1.0, last_hit=1.0, proposed_global=False,
+                     status='confirmed', quote='', tab='', first_pane='', disputes=[], reviewed_at=None)
+                for index in range(start, start + count)]
+        lessons._save(lessons.global_path() if pid is None else lessons.path(pid), rows)
+
+    def test_the_real_ceilings_are_200_and_100(self):
+        self.fill(PID, 199)
+        self.add('When naming checks, use clear names.', force_new=True)  # the 200th fits
+        with self.assertRaisesRegex(ValueError, r'^This project has 200 lessons, the most it can keep\.'):
+            self.add('When a deploy starts, read the deploy log first.', force_new=True)
+        self.assertEqual(len(lessons.entries(PID)), 200)
+        self.fill(None, 99, start=1000)
+        self.assertEqual(lessons.promote(PID, '00000000')['id'], '00000000')  # the 100th fits
+        row = lessons.entries(PID)[0]
+        before = (lessons.path(PID).read_bytes(), lessons.global_path().read_bytes())
+        with self.assertRaisesRegex(ValueError, r'^The list for all projects has 100 lessons, the most it can keep\.'):
+            lessons.promote(PID, row['id'])
+        with self.assertRaisesRegex(ValueError, r'^The list for all projects has 100 lessons'):
+            lessons.restore(None, dict(row, id='feedf00d'))
+        self.assertEqual((lessons.path(PID).read_bytes(), lessons.global_path().read_bytes()), before)
+
+    def test_undo_refuses_when_another_lesson_has_the_id(self):
+        # Review r1 finding 1: a new lesson with the removed lesson's ID must not make undo drop the saved copy.
+        for pid, count in ((PID, 200), (None, 100)):
+            file = lessons.global_path() if pid is None else lessons.path(pid)
+            self.fill(pid, count)
+            gone = lessons.take(pid, '00000000')
+            data = json.loads(file.read_text())
+            data['lessons'][0]['id'] = gone['id']  # a different lesson now has the ID
+            file.write_text(json.dumps(data))
+            before = file.read_bytes()
+            with self.assertRaisesRegex(ValueError, r'^Another lesson now has the ID of the removed lesson\. '
+                                                    r'Undo stops so that no lesson is lost'):
+                lessons.restore(pid, gone)
+            self.assertEqual(file.read_bytes(), before, pid)
+
+    def test_undo_of_a_lesson_that_is_back_already_writes_nothing(self):
+        # An undo that wrote the lesson but failed to save its record: the next undo finds the same lesson.
+        row = self.add()['lesson']
+        gone = lessons.take(PID, row['id'])
+        self.assertTrue(lessons.restore(PID, gone))
+        lessons.reinforce(PID, row['id'])
+        lessons.keep(PID, row['id'])
+        before = lessons.path(PID).read_bytes()
+        self.assertFalse(lessons.restore(PID, gone))
+        self.assertEqual(lessons.path(PID).read_bytes(), before)
+        lessons.edit(PID, row['id'], 'When checks fail, read every error first.')  # now it may be another lesson
+        with self.assertRaisesRegex(ValueError, 'Another lesson now has the ID'):
+            lessons.restore(PID, gone)
+        self.assertEqual(len(lessons.entries(PID)), 1)
+
+    def test_undo_checks_the_row_before_it_writes(self):
+        # Review r1 finding 2: a bad saved row must not make the store unreadable.
+        for pid, count in ((PID, 60), (None, 30)):
+            file = lessons.global_path() if pid is None else lessons.path(pid)
+            self.fill(pid, count)
+            good = dict(lessons.take(pid, '00000000'), id='feedf00d')
+            before = file.read_bytes()
+            for bad in (dict(good, hits=0), dict(good, kind='other'), dict(good, text='When short'),
+                        dict(good, id='XYZ'), {key: value for key, value in good.items() if key != 'created'}, 'row',
+                        dict(good, created=float('inf')), dict(good, last_hit=float('inf')),
+                        dict(good, created=float('-inf')), dict(good, last_hit=float('nan'))):  # review r2: JSON has no Infinity
+                with self.subTest(pid=pid, bad=bad), self.assertRaisesRegex(ValueError, r'^The saved copy of this lesson is damaged'):
+                    lessons.restore(pid, bad)
+                self.assertEqual(file.read_bytes(), before)
+            self.assertEqual(len(lessons.global_entries() if pid is None else lessons.entries(pid)), count - 1)
+            self.assertEqual(good['hits'], 2, 'the caller keeps its own copy')
+
+    def test_promotion_and_removal_refuse_an_id_that_two_lessons_share(self):
+        # Review r1 finding 3: a write that removes by ID would drop both rows and keep one.
+        first = self.add()['lesson']
+        second = self.add('When a deploy starts, read the deploy log first.', force_new=True)['lesson']
+        for row in (first, second):
+            lessons.keep(PID, row['id'])
+        file = lessons.path(PID)
+        data = json.loads(file.read_text())
+        data['lessons'][1]['id'] = first['id']
+        file.write_text(json.dumps(data))
+        before = file.read_bytes()
+        for action in (lambda: lessons.promote(PID, first['id']), lambda: lessons.remove(PID, first['id']),
+                       lambda: lessons.take(PID, first['id'], Mock())):
+            with self.assertRaisesRegex(ValueError, rf'^2 lessons have the ID {first["id"]}\. Tether changes none of '
+                                                    r'them, so that no lesson is lost\. Tether cannot repair this list yet\.$'):
+                action()
+            self.assertEqual(file.read_bytes(), before)
+            self.assertFalse(lessons.global_path().exists())
+
+    def test_edit_keep_and_agent_writes_refuse_an_id_that_two_lessons_share(self):
+        # Review r2 finding 2: an edit of the second lesson used to overwrite the text of the first.
+        first = self.add()['lesson']
+        second = self.add('When a deploy starts, read the deploy log first.', force_new=True)['lesson']
+        file = lessons.path(PID)
+        data = json.loads(file.read_text())
+        data['lessons'][1]['id'] = first['id']
+        file.write_text(json.dumps(data))
+        before = file.read_bytes()
+        for name, action in (('edit', lambda: lessons.edit(PID, first['id'], 'When a deploy fails, read the deploy log.')),
+                             ('keep', lambda: lessons.keep(PID, first['id'])),
+                             ('reinforce', lambda: lessons.reinforce(PID, first['id'])),
+                             ('dispute', lambda: lessons.dispute(PID, first['id'], '%12', 'It is wrong.')),
+                             ('propose', lambda: lessons.propose_global(PID, first['id']))):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, rf'^2 lessons have the ID {first["id"]}\. '):
+                action()
+            self.assertEqual(file.read_bytes(), before)
+        self.assertEqual(sorted(row['text'] for row in lessons.entries(PID)), sorted([first['text'], second['text']]))
+        self.assertFalse(lessons.global_path().exists())
+
+    def test_prompt_size_cap_stops_eight_long_matches(self):
+        for index in range(10):
+            self.add('When case ' + str(index) + ' appears, ' + 'x' * 170, force_new=True)
+        rows = lessons.for_prompt(PID, 'Inspect each case that appears.')['rows']
+        self.assertEqual(len(rows), 10)
+        self.assertGreater(sum(len(row['text']) for row in rows[:8]), 1200)
+        selected = lessons.fit(rows)
+        self.assertEqual(len(selected), 1200 // len(rows[0]['text']))
+        self.assertLessEqual(sum(len(row['text']) for row in selected), 1200)
 
     def test_source_kind_hits_last_hit_order(self):
         for source in ('agent', 'reviewer', 'user'):
@@ -183,25 +367,6 @@ class Lessons(unittest.TestCase):
         found = lessons.for_prompt(PID, 'Errors occur.')
         self.assertEqual((len(found['rows']), len(lessons.fit(found['rows'])), len(found['usable'])), (12, 8, 12))
         self.assertEqual(lessons.for_prompt(PID)['rows'], [], 'no prompt, no lesson')
-
-    def test_global_cap_refuses_user_and_evicts_agent(self):
-        for index in range(30):
-            row = self.add(f'When global case {index} occurs, check it.', force_new=True)['lesson']
-            lessons.keep(PID, row['id'])
-            lessons.promote(PID, row['id'])
-        row = self.add('When another case occurs, check it.', force_new=True)['lesson']
-        lessons.keep(PID, row['id'])
-        with self.assertRaisesRegex(ValueError, '30 lessons'):
-            lessons.promote(PID, row['id'])
-        self.assertEqual(len(lessons.entries(PID)), 1)
-        lessons.remove_global(lessons.global_entries()[0]['id'])
-        agent = self.add(source='agent', force_new=True)['lesson']
-        lessons.keep(PID, agent['id'])
-        lessons.promote(PID, agent['id'])
-        lessons.keep(PID, row['id'])
-        lessons.promote(PID, row['id'])
-        self.assertEqual(len(lessons.global_entries()), 30)
-        self.assertNotIn(agent['id'], [r['id'] for r in lessons.global_entries()])
 
     def test_atomic_failure_and_private_files(self):
         self.add()

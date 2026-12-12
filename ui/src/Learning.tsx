@@ -33,6 +33,22 @@ function meta(lesson: Lesson, where?: string) {
   return parts.join(' · ')
 }
 
+/** Over a soft limit (B1394) a list still takes new lessons; this line asks the person to prune it. The status
+ *  region stays mounted, so a screen reader hears each change (WCAG 2.2 SC 4.1.3). A removed line is not announced
+ *  (aria-relevant defaults to additions and text), so a list that comes back to its limit adds a hidden line that says so. */
+function LessonLimit({ count, limit }: { count: number; limit?: number }) {
+  const over = !!limit && count > limit
+  const [wasOver, setWasOver] = useState(over)
+  const [back, setBack] = useState(false)
+  if (over !== wasOver) { setWasOver(over); setBack(!over) }
+  return (
+    <div role="status" className="lesson-limit">
+      {over ? <p className="provider-warning">{count} lessons, more than the {limit} Tether suggests. Review them and remove the ones you no longer need.</p>
+        : back ? <p className="visually-hidden">{count} lessons, within the {limit} Tether suggests.</p> : null}
+    </div>
+  )
+}
+
 /** Settings › Learning & upkeep: the switch and the lessons for all projects. */
 export function LearningSettings({ api }: { api: Api }) {
   const { data, error, refresh } = useAutonomy(api)
@@ -61,6 +77,7 @@ export function LearningSettings({ api }: { api: Api }) {
         <button type="button" className={learning.review?.due ? 'primary' : 'secondary'} onClick={() => setReview(true)}><ListChecks size={15} aria-hidden="true" />Review</button></div>
       {review && <LessonsReview api={api} onClose={() => setReview(false)} onChange={() => void refresh()} />}
       <h4 className="helper-group-title" id="lessons-global">Lessons for all projects</h4>
+      <LessonLimit count={learning.global.length} limit={learning.limits?.global} />
       {learning.global.length ? <ul className="lesson-list" aria-labelledby="lessons-global">{learning.global.map(lesson => <li key={lesson.id} className="lesson">
         <LessonText lesson={lesson} now={now} />
         <div className="lesson-actions"><button type="button" className="icon-button" aria-label={`Remove the lesson: ${lesson.text}`} disabled={!!busy} onClick={() => void send(lesson.id, { remove_global: lesson.id })}><Trash2 size={16} aria-hidden="true" /></button></div>
@@ -104,6 +121,7 @@ export function ProjectLessons({ api, project, learning, onChange }: { api: Api;
   }
   return <section className="settings-group" aria-labelledby="project-lessons"><h3 id="project-lessons">Lessons</h3>
     <p className="setting-note">{learning.enabled ? 'Agents saved these from your feedback in this project. They get the most important ones with each prompt.' : 'Learning is off in Settings › Learning & upkeep, so agents do not get these lessons now.'}</p>
+    <LessonLimit count={lessons.length} limit={learning.limits?.project} />
     {error && <p className="error" role="alert">{error}</p>}
     {lessons.length ? <ul className="lesson-list">{lessons.map(lesson => <li key={lesson.id} className="lesson">
       {editing?.id === lesson.id ? <form className="lesson-edit" onSubmit={event => { event.preventDefault(); void send(lesson.id, { project, edit: lesson.id, text: editing.text }) }}>

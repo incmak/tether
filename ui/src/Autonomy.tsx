@@ -31,7 +31,7 @@ export interface Lesson {
   disputes?: { pane: string; reason: string; at: number }[]; disputed?: boolean
 }
 export interface ReviewSummary { due: boolean; reason: 'disputed' | 'new' | 'time' | null; new: number; disputed: number; total: number }
-export interface Learning { enabled: boolean; global: Lesson[]; lessons?: Lesson[]; path?: string; review?: ReviewSummary | null }
+export interface Learning { enabled: boolean; global: Lesson[]; lessons?: Lesson[]; path?: string; review?: ReviewSummary | null; limits?: { project: number; global: number } }
 export interface ProviderCatalog {
   latest: { launch: string; slug: string; name: string } | null
   models: CatalogModel[]

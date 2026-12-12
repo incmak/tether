@@ -577,7 +577,7 @@ def state(pid=None):
             'latest': {agent: value['latest']['name'] if value['latest'] else None
                        for agent, value in catalog.items()},
             'models': {'claude': [{'slug': slug, 'name': name} for slug, name in delegate.CLAUDE_MODELS], 'codex': models}, 'efforts': list(EFFORTS)}
-    result['learning'] = {'enabled': lessons.enabled(), 'global': lessons.global_entries()}
+    result['learning'] = {'enabled': lessons.enabled(), 'global': lessons.global_entries(), 'limits': lessons.limits()}
     try:
         review = lessons.review()
         result['learning']['review'] = {key: review[key] for key in ('due', 'reason', 'new', 'disputed', 'total')}

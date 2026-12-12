@@ -545,16 +545,22 @@ class CandidateTests(Case):
         lesson_candidates.accept(PID, row['id'])
         self.assertEqual((lesson_candidates.entries(PID), lessons.entries(PID), len(lessons.global_entries())), ([], [], 1))
 
-    def test_add_at_the_lesson_limit_refuses_and_pushes_no_lesson_out(self):
+    def test_add_past_the_soft_limit_keeps_every_lesson_and_the_ceiling_refuses(self):
         for index, word in enumerate(self.WORDS[:20] * 3):
-            lessons.add(PID, f'When {word} {word}{index} happens, read {word}z{index}.', 'keep', 'agent', 'claude', True)
-        before = [row['id'] for row in lessons.entries(PID)]
+            lessons.add(PID, f'When {word} {word}{index} happens, read {word}z{index}.', 'keep',
+                        ('user', 'agent')[index % 2], 'claude', True)
+        before = {row['id'] for row in lessons.entries(PID)}
         self.assertEqual(len(before), 60)
         row = lesson_candidates.propose(PID, self.TEXT, 'avoid', 'claude')['candidate']
-        with self.assertRaisesRegex(ValueError, 'This project has 60 lessons'):
-            lesson_candidates.accept(PID, row['id'])
-        self.assertEqual([row['id'] for row in lessons.entries(PID)], before)
-        self.assertEqual(len(lesson_candidates.entries(PID)), 1)
+        lesson = lesson_candidates.accept(PID, row['id'])
+        self.assertEqual({row['id'] for row in lessons.entries(PID)}, before | {lesson['id']})
+        self.assertEqual(lesson_candidates.entries(PID), [])
+        row = lesson_candidates.propose(PID, 'When a deploy starts, read the deploy log first.', 'avoid', 'claude')['candidate']
+        with mock.patch.object(lessons, 'PROJECT_MAX', 61):
+            with self.assertRaisesRegex(ValueError, 'This project has 61 lessons, the most it can keep'):
+                lesson_candidates.accept(PID, row['id'])
+        self.assertEqual(len(lessons.entries(PID)), 61)
+        self.assertEqual(len(lesson_candidates.entries(PID)), 1)  # the candidate stays
 
     def test_dismiss_adds_nothing(self):
         row = lesson_candidates.propose(PID, self.TEXT, 'avoid', 'claude')['candidate']

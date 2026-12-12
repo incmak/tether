@@ -426,14 +426,59 @@ class ActionTests(Case):
             prune.remove('lesson', PID, self.lesson_id, mark, self.now)
         self.assertEqual(prune.state(self.now)['removed'], [])
 
-    def test_undo_refuses_a_full_list_and_keeps_the_record(self):
+    def test_undo_passes_the_soft_limit_and_refuses_at_the_ceiling(self):
         token = self.remove('lesson', PID, self.lesson_id)
         for index in range(60):
             lessons.add(PID, f'When case {index} occurs, inspect the exact output.', 'avoid', 'user', 'claude', True)
-        with self.assertRaisesRegex(prune.PruneError, 'This project has 60 lessons'):
-            prune.restore(token, self.now)
+        with mock.patch.object(lessons, 'PROJECT_MAX', 60):
+            with self.assertRaisesRegex(prune.PruneError, 'This project has 60 lessons, the most it can keep'):
+                prune.restore(token, self.now)
         self.assertEqual(len(lessons.entries(PID)), 60)
-        self.assertEqual(len(prune.state(self.now)['removed']), 1)
+        self.assertEqual(len(prune.state(self.now)['removed']), 1)  # the record stays for a later undo
+        prune.restore(token, self.now)
+        self.assertEqual(len(lessons.entries(PID)), 61)
+        self.assertIn(self.lesson_id, [row['id'] for row in lessons.entries(PID)])
+        self.assertEqual(prune.state(self.now)['removed'], [])
+
+    def test_undo_keeps_the_record_when_another_lesson_has_the_id(self):
+        for pid, key in ((PID, self.lesson_id), (None, self.global_id)):
+            token = self.remove('lesson', pid, key)
+            file = lessons.global_path() if pid is None else lessons.path(pid)
+            row = lessons.add(OTHER, 'When a deploy starts, read the deploy log first.', 'avoid', 'user', 'claude',
+                              True)['lesson']
+            data = json.loads(file.read_text()) if file.exists() else {'version': 1, 'lessons': []}
+            data['lessons'].append(dict(row, id=key))  # a new lesson reuses the removed lesson's ID
+            file.write_text(json.dumps(data))
+            before = file.read_bytes()
+            with self.assertRaisesRegex(prune.PruneError, 'Another lesson now has the ID') as caught:
+                prune.restore(token, self.now)
+            self.assertEqual(caught.exception.status, 409)
+            self.assertEqual(file.read_bytes(), before)
+            self.assertEqual([item['token'] for item in prune.state(self.now)['removed']], [token])  # the copy stays
+            self.assertEqual(json.loads(prune.path().read_text())['trash'][0]['lesson']['id'], key)
+            data['lessons'] = [item for item in data['lessons'] if item['id'] != key]
+            file.write_text(json.dumps(data))
+            prune.restore(token, self.now)  # the person removes the new lesson; undo then works
+            self.assertIn(key, [item['id'] for item in (lessons.global_entries() if pid is None else lessons.entries(pid))])
+            self.assertEqual(prune.state(self.now)['removed'], [])
+
+    def test_undo_keeps_the_record_and_the_store_when_the_saved_row_is_bad(self):
+        token = self.remove('lesson', PID, self.lesson_id)
+        for index in range(60):
+            lessons.add(PID, f'When case {index} occurs, inspect the exact output.', 'avoid', 'user', 'claude', True)
+        good = prune.path().read_text()
+        for key, value in (('hits', '0'), ('created', '1e309'), ('last_hit', '1e309')):  # 1e309 reads as Infinity
+            data = json.loads(good)
+            data['trash'][0]['lesson'][key] = 'BAD'
+            prune.path().write_text(json.dumps(data).replace('"BAD"', value))
+            before = lessons.path(PID).read_bytes()
+            with self.subTest(key=key), self.assertRaises(prune.PruneError) as caught:
+                prune.restore(token, self.now)
+            self.assertEqual(caught.exception.status, 409)
+            self.assertIn('stays in the undo list', str(caught.exception))
+            self.assertEqual(lessons.path(PID).read_bytes(), before)
+            self.assertEqual(len(lessons.entries(PID)), 60)  # the store still reads
+            self.assertEqual([item['token'] for item in prune.state(self.now)['removed']], [token])
 
     def test_a_bad_state_file_is_never_overwritten(self):
         prune.path().write_text('{"version": 2}')

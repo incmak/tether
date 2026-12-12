@@ -920,9 +920,10 @@ class Learning(Base):
 
     def test_api_learning_keys_and_all_user_actions(self):
         review = {'due': False, 'reason': None, 'new': 0, 'disputed': 0, 'total': 0}
-        self.assertEqual(autonomy.state()['learning'], {'enabled': True, 'global': [], 'review': review})
-        self.assertEqual(autonomy.state(PID)['learning'],
-                         {'enabled': True, 'global': [], 'review': review, 'lessons': [], 'path': str(lessons.path(PID))})
+        limits = {'project': 60, 'global': 30}
+        self.assertEqual(autonomy.state()['learning'], {'enabled': True, 'global': [], 'review': review, 'limits': limits})
+        self.assertEqual(autonomy.state(PID)['learning'], {'enabled': True, 'global': [], 'review': review, 'limits': limits,
+                                                          'lessons': [], 'path': str(lessons.path(PID))})
         row = self.add()
         route = autonomy.PATH + '/lessons'
         self.assertTrue(autonomy.handles(route))
