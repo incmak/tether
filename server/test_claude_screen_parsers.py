@@ -293,6 +293,34 @@ class ClaudeOtherScreenKeysTests(unittest.TestCase):
                 changed = plain.replace(enter, 'Enter to inspect')
                 self.assertNotIn('Enter', terminal.screen_key_prompt(ENTRY, changed)[1].get('screenKeys', []))
 
+    def test_picker_footer_must_end_the_screen(self):
+        # B1319 review: a row below the footer means the picker is history. In every capture the footer is the last row.
+        for name in ('claude_rewind_150x39.txt', 'claude_2.1.325_external_imports_140x40.txt',
+                     'claude_2.1.325_external_imports_60x40.txt'):
+            plain = (FIXTURES.parent / 'test_fixtures' / 'pickers' / name).read_text().rstrip()
+            lower = plain.replace('Enter to', 'enter to').replace('Esc to', 'esc to')
+            for case, screen in (('captured', plain), ('lowercase', lower)):
+                with self.subTest(name=name, case=case):
+                    self.assertIn('Enter', terminal.screen_key_prompt(ENTRY, screen + '\n\n')[1]['screenKeys'])
+                    for row in ('  a newer plain row', 'a newer row at the margin'):
+                        later = screen + '\n' + row
+                        self.assertIsNone(terminal.cursor_picker(later))
+                        self.assertNotIn('Enter', terminal.screen_key_prompt(ENTRY, later)[1].get('screenKeys', []))
+
+    def test_2346_model_picker_keys_read_the_lowercase_footer(self):
+        # B1319: 2.1.341 and later write "enter to save · esc to cancel" in lower case.
+        for name in ('picker-120.ansi', 'back-60.ansi'):
+            with self.subTest(name=name):
+                styled = frame(name, 'claude_2.1.346_model_switch')
+                kind, binding = terminal.screen_key_prompt(ENTRY, styled)
+                self.assertEqual(kind, 'picker')
+                self.assertEqual(set(binding['screenKeys']), {'Up', 'Down', 'Enter', 'Escape', 'Left', 'Right'})
+                # Only case may differ: a changed or partial hint still gives no key.
+                for hint, key in (('enter to', 'Enter'), ('esc to', 'Escape')):
+                    changed = styled.replace(hint, hint.replace(' to', 'x to'))
+                    self.assertNotEqual(changed, styled)
+                    self.assertNotIn(key, terminal.screen_key_prompt(ENTRY, changed)[1].get('screenKeys', []))
+
     def test_337_side_question_and_non_actionable_frames(self):
         kind, binding = terminal.screen_key_prompt(ENTRY, frame('side-done.ansi'))
         self.assertEqual((kind, binding['screenKeys']), ('side', ['Escape', 'f']))

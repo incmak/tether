@@ -894,8 +894,10 @@ PICKER_HINT_START = detection_rules.pattern('common', 'PICKER_HINT_START')
 PANEL_ROWS = 30  # how far above its list a picker panel's own rule may be
 
 
-def cursor_picker(screen):
-    """Read an unnumbered cursor picker, bounded by its header and Enter/Esc footer."""
+def cursor_picker(screen, *, rows_below=False):
+    """Read an unnumbered cursor picker, bounded by its header and Enter/Esc footer. Its footer ends the screen: in every
+    capture nothing follows it, so a row below means the picker is history and its keys are not live (B1319 review).
+    rows_below=True keeps the older, looser read for guards that only stay away from a picker that may be open."""
     lines = ANSI_SGR.sub('', screen).rstrip().splitlines()
     # A narrow pane can wrap the footer. Stop as soon as both key instructions appear.
     hint = None
@@ -914,6 +916,8 @@ def cursor_picker(screen):
     index, end, hint_text = hint
     # An old picker in chat history must not hide the current input box or reply.
     if any(re.match(r'^\s*[❯›]', line) or CHAT_LINE.match(line) for line in lines[end:]):
+        return None
+    if not rows_below and any(line.strip() for line in lines[end:]):
         return None
     cursor = next((i for i in range(index - 1, -1, -1) if PICKER_CURSOR.match(lines[i])), None)
     if cursor is None or NUMBERED_ITEM.match(lines[cursor]):
@@ -1512,12 +1516,14 @@ def permissions_keys(dialog):
 
 
 def picker_keys(picker):
-    hints = set(re.split(r' [·•] ', picker['hint']))
+    # Claude 2.1.341 and later write the key names in lower case ("enter to save · esc to cancel", B1319). Only that
+    # case may differ: each hint must still match whole.
+    hints = {hint.casefold() for hint in re.split(r' [·•] ', picker['hint'])}
     keys = []
-    if hints.intersection({'Enter to continue', 'Enter to confirm', 'Enter to expand',
-                           'Enter to save', 'Enter to set as default'}):
+    if hints.intersection({'enter to continue', 'enter to confirm', 'enter to expand',
+                           'enter to save', 'enter to set as default'}):
         keys.append('Enter')
-    if 'Esc to cancel' in hints:
+    if 'esc to cancel' in hints:
         keys.append('Escape')
     if len(picker['items']) > 1 or picker['more_above'] or picker['more_below']:
         keys.extend(('Up', 'Down'))
@@ -4272,7 +4278,7 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
         raise _unverified_restart_prompt(entry, action='use the draft')
     if approval(screen) or (known_box and agent == 'antigravity' and antigravity_approval(screen)):
         raise RuntimeError('Respond to the pending approval before sending a message.')
-    if agent == 'claude' and (picker := cursor_picker(screen)):
+    if agent == 'claude' and (picker := cursor_picker(screen, rows_below=True)):
         title = picker['title']
         raise _PickerOpen(f'Claude has the {title} picker open. Choose an item or press Esc in the card.', title=title)
     markers = PROMPT_MARKERS[agent]
@@ -4793,7 +4799,7 @@ def close_info_panel(entry, run=subprocess.run):
     panel = PANEL_CLOSE.search(footer) or any(SETTINGS_TABS.match(line) for line in lines)
     partial_picker = PARTIAL_PICKER_HINT.search(footer) and any(PICKER_CURSOR.match(line) for line in lines[-30:])
     # A numbered cursor row anywhere on screen may be an open menu (see close_agy_panel): never press Esc into it.
-    if (approval(screen) or cursor_picker(screen) or partial_picker or not panel
+    if (approval(screen) or cursor_picker(screen, rows_below=True) or partial_picker or not panel
             or any(CURSOR_ITEM.match(line) for line in lines)):
         return False
     run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'], check=True, capture_output=True, timeout=5)

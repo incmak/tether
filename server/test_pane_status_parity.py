@@ -74,6 +74,9 @@ def fingerprints():
                                                    # B1204's Claude 2.1.339 full-row wrap captures: test_wrapped_draft
                                                    # checks them.
                                                    'claude_2.1.339_full_row_wrap',
+                                                   # B1319's Claude 2.1.346 lowercase "Switch model?" footer:
+                                                   # test_native_ask and test_session_controls check them.
+                                                   'claude_2.1.346_model_switch',
                                                    # B577's Sleep captures: test_sleep_tabs checks them. origin/main
                                                    # f7a6ebf2 and B577 parse them to the same digests.
                                                    'claude_2.1.332_idle', 'claude_2.1.337_idle', 'idle_tabs',

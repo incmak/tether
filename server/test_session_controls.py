@@ -3723,6 +3723,37 @@ class ModelPickerTests(unittest.TestCase):
                 })
                 self.assertEqual(keys, ['Right', 's', 'Enter'] if effort else ['s', 'Enter'])
 
+    def test_claude_v2346_confirms_the_switch_dialog_with_a_lowercase_footer(self):
+        # B1319, canary model-120 on 2.1.341 to 2.1.346: Claude wrote the dialog footer as "enter to confirm · esc to
+        # cancel". Tether did not see the dialog, so it never pressed Enter and refused the change.
+        import model_picker
+        folder = Path(__file__).with_name('fixtures') / 'claude_2.1.346_model_switch'
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.346'}
+        for width in (120, 60):
+            with self.subTest(width=width), patch.object(model_picker, 'open_picker'):
+                picker, _, receipt = self.switch_frames(120)
+                live = terminal.ANSI_SGR.sub('', (folder / f'switch-{width}.ansi').read_text())
+                # The live switch went to Sonnet 5.5; the replayed picker selects Fable 5.2, a name of the same length.
+                dialog = live.replace('Sonnet 5.5', 'Fable 5.2')
+                self.assertIn('  enter to confirm · esc to cancel', dialog)
+                run, keys = self.replay_picker(picker, dialog, receipt)
+                self.assertEqual(model_picker.apply(entry, '3', run=run, sleep=lambda _: None), {
+                    'applied': True,
+                    'message': 'Set model to Fable 5.2 for this session only',
+                    'note': 'Claude re-reads the whole conversation on the next reply.',
+                })
+                self.assertEqual(keys, ['s', 'Enter'])
+
+    def test_claude_v2346_transcript_receipts_keep_the_2336_shapes(self):
+        # B1319, live on 2.1.346: "Set model" is still a user record and "Kept model" a system local_command record.
+        import model_picker
+        folder = Path(__file__).with_name('fixtures') / 'claude_2.1.346_model_switch'
+        records = [json.loads(line) for line in (folder / 'transcript-receipts.jsonl').read_text().splitlines()]
+        self.assertEqual([model_picker.claude_receipt_output(record) for record in records],
+                         ['Set model to Opus 5.5 (default) for this session only', 'Kept model as Opus 5.5 (default)'])
+        self.assertTrue(model_picker.confirmation_matches(
+            'claude', model_picker.claude_receipt_output(records[0]), 'Default (recommended)'))
+
     def replay_slow_escape(self, picker, dialog, stale_reads):
         """Frames by key count, except that the dialog stays drawn for `stale_reads` reads after the first Escape."""
         keys, reads = [], []

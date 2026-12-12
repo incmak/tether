@@ -37,6 +37,25 @@ class ClaudeConfirmMenuTests(unittest.TestCase):
                 self.assertIsNone(terminal.verified_numbered_menu(self.ENTRY, unknown))
         self.assertEqual(revisions[0], revisions[1])
 
+    def test_v2346_model_switch_card_reads_the_lowercase_footer(self):
+        # B1319: 2.1.341 and later write the footer keys in lower case. Only the case of the key names may differ.
+        folder = Path(__file__).with_name('fixtures') / 'claude_2.1.346_model_switch'
+        for width in (120, 60):
+            with self.subTest(width=width), patch.object(terminal, '_attention_seen', {}):
+                frame = (folder / f'switch-{width}.ansi').read_text()
+                screen = terminal.ANSI_SGR.sub('', frame)
+                attention = terminal.attention(self.ENTRY, screen, False, styled_screen=frame)
+                self.assertEqual(attention['reason'], 'menu')
+                self.assertTrue(attention['menu_verified'])
+                self.assertEqual([option['text'] for option in attention['options']],
+                                 ['Yes, switch to Sonnet 5.5', 'No, go back'])
+                menu = choice_state.claude_confirm_menu(frame)
+                self.assertEqual((menu['title'], [option['selected'] for option in menu['options']]),
+                                 ('Switch model?', [True, False]))
+                for unknown in ('esc to exit', 'enter to confirm · esc to cancel · tab to amend', 'enter to confirm'):
+                    self.assertIsNone(choice_state.claude_confirm_menu(
+                        frame.replace('enter to confirm · esc to cancel', unknown)), unknown)
+
     def test_another_numbered_confirm_dialog_can_be_answered(self):
         frame = ('▔' * 47 + '\n  Use this theme?\n  It applies to this session.\n\n'
                  '  ❯ 1. Use it\n    2. Go back\n\n  Enter to confirm · Esc to cancel\n')

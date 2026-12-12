@@ -24,6 +24,8 @@ KEY_START = re.compile(r'^\s*(?:Enter|Space|Esc|Tab|left/right|Keyboard:|ctrl\+[
 HINT_END = re.compile(r'\besc(?:ape)?(?:\s+to)?\s+(?:cancel|back|close|interrupt|clear)\s*$', re.I)
 ACCEPT = re.compile(r'\benter(?:\s+to)?\s+(?:select|confirm|continue|save|submit answer|edit|open|default)\b', re.I)
 CHAT = re.compile(r'^\s*(?:[●⏺✻✶✳✢✽]\s|⎿|[>❯›]\s*$)')
+# 2.1.341 and later write the key names in lower case ("enter to confirm · esc to cancel", B1319). Only that case
+# may differ: the rest of the row must match exactly.
 CLAUDE_CONFIRM_FOOTER = '  Enter to confirm · Esc to cancel'
 CLAUDE_CONFIRM_ROW = re.compile(r'(  ❯ |    )([1-9][0-9]*)\. (\S.*)')
 
@@ -430,13 +432,13 @@ def _preview_ask_options(rows, item_row):
 
 def claude_confirm_menu(frame):
     """Claude's numbered confirm dialog, bounded by its top rule and exact footer."""
-    if CLAUDE_CONFIRM_FOOTER not in SGR.sub('', frame):
+    if CLAUDE_CONFIRM_FOOTER.casefold() not in SGR.sub('', frame).casefold():
         return None
     styled = _rows(frame)
     rows = [text for text, _ in styled]
     while rows and not rows[-1]:
         rows.pop()
-    if not rows or rows.pop() != CLAUDE_CONFIRM_FOOTER:
+    if not rows or rows.pop().casefold() != CLAUDE_CONFIRM_FOOTER.casefold():
         return None
     top = next((i for i in reversed(range(len(rows))) if re.fullmatch(r'▔{3,}', rows[i])), None)
     if top is None:
