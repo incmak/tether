@@ -856,6 +856,8 @@ class Client(cdp.AgentClient):
 
 
 class Handler(cdp.Handler):
+    serves_proof = False  # a signed grant token is not the config token: /proof goes through route() and is refused
+
     def route(self):
         proxy = self.server.proxy
         parts = urlsplit(self.path)

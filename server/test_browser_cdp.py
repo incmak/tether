@@ -1,9 +1,15 @@
 """Agent CDP contract tests. Terminal writes and browser transport use isolated fakes."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import contextlib
 import io
 import errno
+import hashlib
+import hmac
 import json
+import os
+import secrets
 from email.message import Message
+from http.client import HTTPConnection
 from pathlib import Path
 import socket
 import struct
@@ -281,6 +287,18 @@ class TransportTests(unittest.TestCase):
 
 
 class ConfigTests(unittest.TestCase):
+    def test_read_without_write_leaves_the_file_modes(self):
+        # B1392 r2: a server reads the config before it holds the owner lock; it must not even chmod the file then.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'config/agent-browser.json'
+            saved = cdp.load_config(path)
+            path.parent.chmod(0o750)
+            path.chmod(0o640)
+            self.assertEqual(cdp.load_config(path, write=False), saved)
+            self.assertEqual((path.parent.stat().st_mode & 0o777, path.stat().st_mode & 0o777), (0o750, 0o640))
+            self.assertEqual(cdp.load_config(path), saved)
+            self.assertEqual((path.parent.stat().st_mode & 0o777, path.stat().st_mode & 0o777), (0o700, 0o600))
+
     def test_new_config_port_is_in_range(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'config/agent-browser.json'
@@ -669,6 +687,7 @@ class ProxyTests(unittest.TestCase):
     def test_start_fallback_port_and_shutdown_hooks_without_real_sockets_or_tmux(self):
         port = 29281
         self.proxy.config['port'] = port
+        self.proxy.port_wait = 0
         cdp.save_config(self.proxy.config_path, self.proxy.config)
         httpd = Mock(server_port=port + 1)
         saved_handler = []
@@ -681,7 +700,9 @@ class ProxyTests(unittest.TestCase):
             self.assertEqual(factory.call_count, 2)
             self.assertEqual([call.args[0] for call in factory.call_args_list],
                              [('127.0.0.1', port), ('127.0.0.1', port + 1)])
-            self.assertEqual(cdp.load_config(self.proxy.config_path)['port'], port + 1)
+            saved = cdp.load_config(self.proxy.config_path)
+            self.assertEqual((saved['port'], saved['live_port']), (port, port + 1))  # the home port stays (B1392)
+            self.assertEqual(self.proxy.url, 'ws://127.0.0.1:%d/cdp/%s' % (port + 1, saved['token']))
             register.assert_called_once_with(self.proxy.stop)
             saved_handler[0](cdp.signal.SIGTERM, None)
             previous.assert_called_once_with(cdp.signal.SIGTERM, None)
@@ -694,6 +715,7 @@ class ProxyTests(unittest.TestCase):
 
     def test_busy_top_port_wraps_to_base(self):
         self.proxy.config['port'] = 29999
+        self.proxy.port_wait = 0
         cdp.save_config(self.proxy.config_path, self.proxy.config)
         httpd = Mock(server_port=cdp.PORT_BASE)
         with patch.object(cdp, 'ThreadingHTTPServer',
@@ -702,18 +724,361 @@ class ProxyTests(unittest.TestCase):
                 self.proxy.start()
                 self.assertEqual([call.args[0] for call in factory.call_args_list],
                                  [('127.0.0.1', 29999), ('127.0.0.1', cdp.PORT_BASE)])
-                self.assertEqual(cdp.load_config(self.proxy.config_path)['port'], cdp.PORT_BASE)
+                self.assertEqual(cdp.load_config(self.proxy.config_path)['live_port'], cdp.PORT_BASE)
             finally:
                 self.proxy.stop()
 
     def test_all_busy_ports_stay_in_range(self):
         self.proxy.config['port'] = 29999
+        self.proxy.port_wait = 0
+        cdp.save_config(self.proxy.config_path, self.proxy.config)
         with patch.object(cdp, 'ThreadingHTTPServer',
                           side_effect=OSError(errno.EADDRINUSE, 'occupied')) as factory:
             with self.assertRaisesRegex(OSError, 'No free agent browser port'):
                 self.proxy.start()
         ports = [call.args[0][1] for call in factory.call_args_list]
         self.assertEqual(ports, [29999, *range(29000, 29999)])
+
+    def test_init_writes_nothing_and_start_creates_the_config_under_the_owner_lock(self):
+        # B1392 r1: a server reads the config before it holds the owner lock, so only the owner may create it.
+        self.assertFalse(self.proxy.config_path.exists())
+        self.proxy.port_wait = 0
+        self.proxy.start()
+        self.addCleanup(self.proxy.stop)
+        self.assertTrue(self.proxy.owner)
+        self.assertEqual(cdp.load_config(self.proxy.config_path)['token'], self.proxy.config['token'])
+        self.assertEqual(self.proxy.config_path.stat().st_mode & 0o777, 0o600)
+
+    def test_start_sets_the_file_modes_only_when_it_owns_the_config(self):
+        # B1392 r3: init reads the config with its modes unchanged; start() sets them under the owner lock.
+        self.proxy.config['port'] = self.free_home_port()
+        cdp.save_config(self.proxy.config_path, self.proxy.config)
+        path = self.proxy.config_path
+        path.parent.chmod(0o750)
+        path.chmod(0o640)
+        proxy = cdp.Proxy(self.browser, path, env_runner=Mock())
+        self.assertEqual((path.parent.stat().st_mode & 0o777, path.stat().st_mode & 0o777), (0o750, 0o640))
+        proxy.port_wait = 0
+        proxy.start()
+        self.addCleanup(proxy.stop)
+        self.assertIs(proxy.owner, True)
+        self.assertEqual((path.parent.stat().st_mode & 0o777, path.stat().st_mode & 0o777), (0o700, 0o600))
+
+    def free_home_port(self):
+        for port in range(cdp.PORT_BASE + 500, cdp.PORT_BASE + 1000):
+            with socket.socket() as probe:
+                try:
+                    probe.bind(('127.0.0.1', port))
+                except OSError:
+                    continue
+            return port
+        self.skipTest('no free agent browser port')
+
+    def test_restart_with_a_connected_client_keeps_the_endpoint(self):
+        # B1392: SO_REUSEADDR lets a restarted server rebind the home port at once, even with a client still connected.
+        self.proxy.config['port'] = self.free_home_port()
+        cdp.save_config(self.proxy.config_path, self.proxy.config)
+        self.proxy.port_wait = 0
+        self.proxy.start()
+        url = self.proxy.url
+        client = socket.create_connection(('127.0.0.1', self.proxy.port), timeout=2)
+        self.addCleanup(client.close)
+        self.proxy.stop()
+        again = cdp.Proxy(self.browser, self.proxy.config_path, env_runner=Mock())
+        again.port_wait = 0
+        again.start()
+        self.addCleanup(again.stop)
+        self.assertTrue(again.owner)
+        self.assertEqual(again.url, url)
+        with socket.create_connection(('127.0.0.1', again.port), timeout=2) as probe:
+            probe.sendall(b'GET /health/' + again.config['token'].encode() + b' HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n' % again.port)
+            self.assertIn(b' 200 ', probe.recv(200))
+
+    def health(self, port, host_port):
+        with socket.create_connection(('127.0.0.1', port), timeout=2) as probe:
+            probe.sendall(b'GET /health/%s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n\r\n'
+                          % (self.proxy.config['token'].encode(), host_port))
+            return probe.recv(200).split(b'\r\n', 1)[0]
+
+    def test_moved_run_serves_its_live_port(self):
+        # B1392: the Host check and the pane lookup used the home port, so a moved run refused every request.
+        home = self.free_home_port()
+        self.proxy.config['port'] = home
+        cdp.save_config(self.proxy.config_path, self.proxy.config)
+        holder = socket.socket()
+        self.addCleanup(holder.close)
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        holder.bind(('127.0.0.1', home))
+        holder.listen()
+        self.proxy.port_wait = 0
+        with self.assertLogs(cdp.LOG, 'WARNING'):
+            self.proxy.start()
+        self.addCleanup(self.proxy.stop)
+        live = self.proxy.port
+        self.assertNotEqual(live, home)
+        self.assertEqual(self.health(live, live), b'HTTP/1.1 200 OK')
+        self.assertIn(b' 403 ', self.health(live, home))
+        finder = Mock(return_value=None)
+        self.proxy.pane_finder = finder
+        with socket.create_connection(('127.0.0.1', live), timeout=2) as probe:  # a real upgrade, through Handler.upgrade
+            probe.sendall(('GET /cdp/%s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\n'
+                           'Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n'
+                           'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'
+                           % (self.proxy.config['token'], live)).encode())
+            self.assertEqual(probe.recv(200).split(b'\r\n', 1)[0], b'HTTP/1.1 101 Switching Protocols')
+            finder.assert_called_once_with(probe.getsockname()[1], live)
+
+    def get(self, port, path, host=None, origin=None):
+        with socket.create_connection(('127.0.0.1', port), timeout=2) as probe:
+            probe.sendall(('GET %s HTTP/1.1\r\nHost: %s\r\n%sConnection: close\r\n\r\n'
+                           % (path, host or '127.0.0.1:%d' % port, 'Origin: %s\r\n' % origin if origin else '')).encode())
+            data = b''
+            while chunk := probe.recv(4096):
+                data += chunk
+        head, _, body = data.partition(b'\r\n\r\n')
+        return int(head.split()[1]), body
+
+    def test_proof_shows_the_token_for_this_port_without_the_token(self):
+        # B1392 r1: a client sends the token only to a listener that answers its nonce with HMAC(token, nonce:port).
+        self.proxy.config['port'] = self.free_home_port()
+        cdp.save_config(self.proxy.config_path, self.proxy.config)
+        self.proxy.port_wait = 0
+        self.proxy.start()
+        self.addCleanup(self.proxy.stop)
+        port, token = self.proxy.port, self.proxy.config['token'].encode()
+        nonce = secrets.token_hex(32)
+        for host in ('127.0.0.1:%d' % port, 'localhost:%d' % port):
+            code, body = self.get(port, '/proof?nonce=' + nonce, host=host)
+            self.assertEqual(code, 200)
+            self.assertNotIn(token, body)
+            answer = json.loads(body)
+            self.assertEqual(set(answer), {'service', 'proof'})
+            self.assertEqual(answer['proof'], hmac.new(token, f'{nonce}:{port}'.encode(), hashlib.sha256).hexdigest())
+            self.assertNotEqual(answer['proof'], cdp.proof(token.decode(), nonce, port + 1))
+        for path in ('/proof', '/proof?nonce=', '/proof?nonce=abc', '/proof?nonce=' + nonce.upper(),
+                     '/proof?nonce=' + nonce + '0', '/proof?nonce=%s&x=1' % nonce, '/proof?x=1&nonce=' + nonce):
+            with self.subTest(path=path):
+                self.assertEqual(self.get(port, path), (400, b'{}'))
+        for host, origin in (('example.test:%d' % port, None), ('127.0.0.1:%d' % (port + 1), None),
+                             (None, 'http://127.0.0.1:%d' % port), (None, 'null')):
+            with self.subTest(host=host, origin=origin):
+                self.assertEqual(self.get(port, '/proof?nonce=' + nonce, host=host, origin=origin), (403, b'{}'))
+
+    def test_token_goes_on_the_connection_that_proved_itself(self):
+        # B1392 r2: the proof connection stays open, so a client sends the token on the connection it checked.
+        self.proxy.config['port'] = self.free_home_port()
+        cdp.save_config(self.proxy.config_path, self.proxy.config)
+        self.proxy.port_wait = 0
+        self.proxy.start()
+        self.addCleanup(self.proxy.stop)
+        port, token = self.proxy.port, self.proxy.config['token']
+        connection = HTTPConnection('127.0.0.1', port, timeout=2)
+        self.addCleanup(connection.close)
+        nonce = secrets.token_hex(32)
+        connection.request('GET', '/proof?nonce=' + nonce)
+        response = connection.getresponse()
+        self.assertEqual((response.status, response.getheader('Connection')), (200, None))
+        self.assertEqual(json.loads(response.read())['proof'], cdp.proof(token, nonce, port))
+        connection.auto_open = 0  # NotConnected if the server closed it
+        connection.request('GET', '/health/' + token)
+        self.assertIn(connection.getresponse().status, (200, 503))
+        for path in ('/proof?nonce=bad', '/health/wrong'):  # an error still ends the connection
+            with self.subTest(path=path):
+                other = HTTPConnection('127.0.0.1', port, timeout=2)
+                self.addCleanup(other.close)
+                other.request('GET', path)
+                response = other.getresponse()
+                response.read()
+                self.assertEqual(response.getheader('Connection'), 'close')
+
+    def test_a_server_that_does_not_own_the_config_serves_no_token_route(self):
+        # B1392 r2: a server that timed out on the owner lock may hold a stale setting (a disable saved by the owner
+        # never reaches it), so every token route and the proof answer 503 until it owns the config.
+        self.proxy.config['port'] = self.free_home_port()
+        cdp.save_config(self.proxy.config_path, self.proxy.config)
+        self.proxy.port_wait = 0
+        self.proxy.start()
+        self.addCleanup(self.proxy.stop)
+        times = iter(range(100))
+        second = cdp.Proxy(self.browser, self.proxy.config_path, env_runner=Mock(), clock=lambda: next(times), sleep=Mock())
+        second.start()
+        self.addCleanup(second.stop)
+        self.assertIs(second.owner, False)
+        token = second.config['token']
+        for path in ('/health/' + token, '/cdp/%s/json/version' % token, '/cdp/' + token,
+                     '/proof?nonce=' + secrets.token_hex(32)):
+            with self.subTest(path=path):
+                code, body = self.get(second.port, path)
+                self.assertEqual((code, json.loads(body)), (503, {'ok': False, 'reason': cdp.OWNED_ELSEWHERE}))
+        self.assertEqual((second.state()['available'], second.state()['reason']), (False, cdp.OWNED_ELSEWHERE))
+        self.assertNotEqual(self.proxy.state()['reason'], cdp.OWNED_ELSEWHERE)
+        self.assertEqual(self.get(self.proxy.port, '/health/' + token)[0] in (200, 503), True)
+        self.assertNotEqual(json.loads(self.get(self.proxy.port, '/health/' + token)[1]).get('reason'),
+                            cdp.OWNED_ELSEWHERE)
+
+    def test_disable_during_the_handoff_stays_disabled(self):
+        # B1392 r1: the successor read the config before the lock and saved it back over the old owner's disable.
+        self.proxy.config['port'] = self.free_home_port()
+        cdp.save_config(self.proxy.config_path, self.proxy.config)
+        holder = contextlib.ExitStack()
+        holder.enter_context(cdp.file_lock.exclusive(self.proxy.config_path.with_name('agent-browser.owner.lock'),
+                                                     legacy=False))
+        env = Mock()
+        successor = cdp.Proxy(self.browser, self.proxy.config_path, env_runner=env, clock=lambda: 0)
+        self.assertTrue(successor.config['enabled'])
+        def sleep(seconds):  # the old owner turns the browser off, then exits
+            cdp.save_config(self.proxy.config_path, dict(self.proxy.config, enabled=False))
+            holder.close()
+        successor.sleep = sleep
+        successor.start()
+        self.addCleanup(successor.stop)
+        self.assertTrue(successor.owner)
+        self.assertFalse(successor.config['enabled'])
+        self.assertFalse(cdp.load_config(self.proxy.config_path)['enabled'])
+        self.assertTrue(env.call_args_list)
+        self.assertTrue(all('-gu' in call.args[0] for call in env.call_args_list))
+
+    def test_a_stopped_owner_never_writes_the_env_or_the_config_again(self):
+        # B1392 r1: a late Chromium callback published the old URL after the lock went to the next owner.
+        self.proxy.config['port'] = self.free_home_port()
+        cdp.save_config(self.proxy.config_path, self.proxy.config)
+        self.proxy.port_wait = 0
+        self.proxy.start()
+        self.proxy.stop()
+        self.assertEqual(self.env.call_args_list[-1].args[0][-2:], ['-gu', 'TETHER_CDP_URL'])
+        saved = self.proxy.config_path.read_text()
+        self.env.reset_mock()
+        self.proxy.sync_env()
+        self.proxy.version_checked('Chrome/120.0.0.0')  # the late Chromium callback
+        self.proxy.config['enabled'] = False
+        self.proxy.save()
+        self.env.assert_not_called()
+        self.assertEqual(self.proxy.config_path.read_text(), saved)
+
+    def test_a_callback_during_stop_never_publishes_the_url_again(self):
+        self.proxy.config['port'] = self.free_home_port()
+        cdp.save_config(self.proxy.config_path, self.proxy.config)
+        self.proxy.port_wait = 0
+        self.proxy.start()
+        stopped = self.proxy.browser_stopped
+        def late():  # Chromium reports its version after stop() cleared the env, before the lock is released
+            self.proxy.version_checked('Chrome/120.0.0.0')
+            stopped()
+        self.proxy.browser_stopped = late
+        self.proxy.stop()
+        self.assertEqual(self.env.call_args_list[-1].args[0][-2:], ['-gu', 'TETHER_CDP_URL'])
+
+    def test_stop_waits_for_a_setting_save_before_it_releases_the_owner_lock(self):
+        # A disable that lands while stop() runs must reach the file before the next owner may read it (B1392 r1).
+        self.proxy.config['port'] = self.free_home_port()
+        cdp.save_config(self.proxy.config_path, self.proxy.config)
+        self.proxy.port_wait = 0
+        self.proxy.start()
+        order, saving, stop_done = [], threading.Event(), threading.Event()
+        real_save = cdp.save_config
+        def slow_save(path, config):
+            saving.set()
+            stop_done.wait(1)  # an unguarded stop() finishes here first; a guarded one waits for this save
+            real_save(path, config)
+            order.append('saved')
+        lock = self.proxy.owner_lock
+        release = lock.close
+        lock.close = lambda: (order.append('released'), release())
+        setting = threading.Thread(target=self.proxy.set_enabled, args=(False,))
+        http_thread = self.proxy.thread
+        class LateSetting:  # the disable arrives after the HTTP thread ends, just before the lock goes
+            def join(self, timeout=None):
+                http_thread.join(timeout)
+                setting.start()
+                saving.wait(2)
+        self.proxy.thread = LateSetting()
+        def stop():
+            self.proxy.stop()
+            stop_done.set()
+        with patch.object(cdp, 'save_config', slow_save):
+            stopping = threading.Thread(target=stop)
+            stopping.start()
+            stopping.join(5)
+            setting.join(5)
+        self.assertEqual(order, ['saved', 'released'])
+        self.assertFalse(cdp.load_config(self.proxy.config_path)['enabled'])
+
+    def test_second_server_on_the_same_config_never_moves_the_port_or_clears_the_url(self):
+        # B1392: a second server on Mak's config moved the saved port and cleared TETHER_CDP_URL when it stopped.
+        self.proxy.config['port'] = self.free_home_port()
+        cdp.save_config(self.proxy.config_path, self.proxy.config)
+        self.proxy.port_wait = 0
+        self.proxy.start()
+        self.addCleanup(self.proxy.stop)
+        saved = self.proxy.config_path.read_text()
+        times = iter(range(100))
+        second_env = Mock()
+        second = cdp.Proxy(self.browser, self.proxy.config_path, env_runner=second_env,
+                           clock=lambda: next(times), sleep=Mock())
+        second.start()
+        self.assertIs(second.owner, False)
+        self.assertNotEqual(second.port, self.proxy.port)
+        with self.assertRaisesRegex(ValueError, 'Another Tether server owns'):
+            second.set_enabled(False)  # the owner's setting stays; the second server never writes it
+        second.stop()
+        self.assertEqual(self.proxy.config_path.read_text(), saved)
+        second_env.assert_not_called()
+        self.assertTrue(self.proxy.owner)
+
+    def test_owner_lock_waits_for_an_exiting_server(self):
+        self.proxy.config['port'] = self.free_home_port()
+        cdp.save_config(self.proxy.config_path, self.proxy.config)
+        holder = contextlib.ExitStack()
+        holder.enter_context(cdp.file_lock.exclusive(self.proxy.config_path.with_name('agent-browser.owner.lock'),
+                                                     legacy=False))
+        naps = []
+        def sleep(seconds):
+            naps.append(seconds)
+            holder.close()  # the old server exits during the wait
+        self.proxy.clock, self.proxy.sleep = lambda: 0, sleep
+        self.proxy.start()
+        self.addCleanup(self.proxy.stop)
+        self.assertEqual(naps, [.1])
+        self.assertTrue(self.proxy.owner)
+        self.assertEqual(self.proxy.port, self.proxy.config['port'])
+
+    def test_busy_home_port_that_frees_during_the_wait_keeps_the_endpoint(self):
+        home = 29281
+        self.proxy.config['port'] = home
+        cdp.save_config(self.proxy.config_path, self.proxy.config)
+        busy = OSError(errno.EADDRINUSE, 'occupied')
+        times = iter([0, 1, 2, 3])
+        self.proxy.clock, self.proxy.sleep = lambda: next(times), Mock()
+        with patch.object(cdp, 'ThreadingHTTPServer', side_effect=[busy, busy, Mock(server_port=home)]) as factory:
+            self.proxy.start()
+            self.addCleanup(self.proxy.stop)
+        self.assertEqual([call.args[0][1] for call in factory.call_args_list], [home, home, home])
+        self.assertEqual(self.proxy.sleep.call_count, 2)
+        saved = cdp.load_config(self.proxy.config_path)
+        self.assertEqual((saved['port'], saved['live_port']), (home, home))
+
+    def test_held_home_port_moves_for_one_run_then_returns(self):
+        home = 29281
+        self.proxy.config['port'] = home
+        cdp.save_config(self.proxy.config_path, self.proxy.config)
+        busy = OSError(errno.EADDRINUSE, 'occupied')
+        times = iter([0, 2, 4, 6])
+        self.proxy.clock, self.proxy.sleep = lambda: next(times), Mock()
+        with patch.object(cdp, 'ThreadingHTTPServer', side_effect=[busy, busy, busy, Mock(server_port=home + 1)]) as factory, \
+             self.assertLogs(cdp.LOG, 'WARNING') as logs:
+            self.proxy.start()
+        self.proxy.stop()
+        self.assertEqual([call.args[0][1] for call in factory.call_args_list], [home] * 3 + [home + 1])
+        self.assertIn('29281 is busy; this run uses 29282', logs.output[0])
+        saved = cdp.load_config(self.proxy.config_path)
+        self.assertEqual((saved['port'], saved['live_port']), (home, home + 1))
+        again = cdp.Proxy(self.browser, self.proxy.config_path, env_runner=Mock())
+        with patch.object(cdp, 'ThreadingHTTPServer', return_value=Mock(server_port=home)) as factory:
+            again.start()
+            again.stop()
+        factory.assert_called_once()
+        self.assertEqual(factory.call_args.args[0], ('127.0.0.1', home))
+        self.assertEqual(cdp.load_config(self.proxy.config_path)['live_port'], home)
 
     def test_binary_check_does_not_start_chromium(self):
         self.client.cleanup()
@@ -729,6 +1094,7 @@ class ProxyTests(unittest.TestCase):
     @patch.object(browser_api.agent_browser_setup, 'stale_panes', return_value=[])
     def test_availability_config_env_asks_and_panel_routes(self, _stale, _setup):
         config = self.proxy.config_path
+        self.proxy.save()  # start() creates it; this test never starts the proxy
         self.assertEqual(config.stat().st_mode & 0o777, 0o600)
         self.assertEqual(config.parent.stat().st_mode & 0o777, 0o700)
         self.assertEqual(len(self.proxy.config['token']), 43)
@@ -774,7 +1140,7 @@ class HTTPTests(unittest.TestCase):
         handler.headers = Message()
         for key, value in (headers or {'Host': '127.0.0.1:47123'}).items():
             handler.headers[key] = value
-        handler.server = SimpleNamespace(proxy=proxy or SimpleNamespace(config={'port': 47123, 'token': 'secret'}))
+        handler.server = SimpleNamespace(proxy=proxy or SimpleNamespace(config={'port': 47123, 'token': 'secret'}, live_port=47123, owner=True))
         handler.respond = Mock()
         return handler
 
@@ -796,6 +1162,25 @@ class HTTPTests(unittest.TestCase):
         handler.headers['Host'] = 'evil.test'
         self.assertIsNone(handler.route())
 
+    def test_signed_listener_has_no_proof_route(self):
+        # B1392 r2: the signed-in listener has grant tokens, not the config token; /proof there is a 403 like any
+        # other unknown route, and never reaches the proof code.
+        proxy = SimpleNamespace(config={'port': 47123}, owner=True)
+        nonce = secrets.token_hex(32)
+        handler = object.__new__(signed_access.Handler)
+        handler.path = '/proof?nonce=' + nonce
+        handler.headers = Message()
+        handler.headers['Host'] = '127.0.0.1:47123'
+        handler.server = SimpleNamespace(proxy=proxy, server_port=47123)
+        handler.respond = Mock()
+        handler.do_GET()
+        handler.respond.assert_called_once_with(403, {})
+        handler.respond.reset_mock()
+        handler.raw_requestline = ('GET /proof?nonce=%s HTTP/1.1\r\n' % nonce).encode()
+        handler.rfile = io.BytesIO(b'Host: 127.0.0.1:47123\r\n\r\n')
+        self.assertFalse(handler.parse_request())
+        handler.respond.assert_called_once_with(403, {})
+
     def test_unsupported_methods_still_require_token_and_safe_headers(self):
         for path, expected in (('/health/wrong', 404), ('/health/secret', 403)):
             handler = self.handler(path, {'Host': 'evil.test'})
@@ -805,7 +1190,7 @@ class HTTPTests(unittest.TestCase):
             handler.respond.assert_called_once_with(expected, {})
 
     def test_health_discovery_and_max_clients_before_upgrade(self):
-        proxy = SimpleNamespace(config={'port': 47123, 'token': 'secret'}, url='ws://127.0.0.1:47123/cdp/secret',
+        proxy = SimpleNamespace(config={'port': 47123, 'token': 'secret'}, live_port=47123, owner=True, url='ws://127.0.0.1:47123/cdp/secret',
                                 browser=SimpleNamespace(product='Chrome/147.0.0.0'), availability=lambda: (True, ''),
                                 lock=threading.RLock(), clients=set(range(8)))
         for suffix in ('json/version', 'json/version/'):
@@ -829,6 +1214,7 @@ class HTTPTests(unittest.TestCase):
         proxy = cdp.Proxy(SimpleNamespace(signed=False, product=None), folder / 'config.json',
                           notifier=Mock(), pane_finder=Mock(), caller_check=caller_check)
         proxy.config.update(port=47123, token='secret')
+        proxy.owner = True  # as start() sets it once the owner lock is held
         proxy.signed_access = Mock()
         return proxy
 

@@ -1,6 +1,7 @@
 """Loopback-only CDP bridge. Each program owns contexts on Tether's existing Chromium pipe."""
 import atexit
 import base64
+import contextlib
 import errno
 import hashlib
 import hmac
@@ -24,6 +25,7 @@ from urllib.parse import quote, urlsplit
 
 import browser
 import caller_pane
+import file_lock
 import paths
 import procinfo
 
@@ -38,6 +40,13 @@ TAB_LIMIT = 3
 ENV_NAMES = ('PLAYWRIGHT_MCP_CDP_ENDPOINT', 'TETHER_CDP_URL')
 TAB_ERROR = 'Tab limit (3) for this agent. Close a tab first.'
 CONFIG = paths.CONFIG / 'agent-browser.json'
+SERVICE = 'tether-agent-browser'
+PROOF_NONCE = re.compile(r'[0-9a-f]{64}')
+OWNED_ELSEWHERE = 'Another Tether server owns the agent browser.'
+PROOF_IDLE = 10  # seconds a connection stays open after a proof, for the request with the token
+# A restart rebinds at once (SO_REUSEADDR), so a busy saved port means a live listener: often a process that is
+# still exiting. Wait this long for it before the proxy uses another port for this run (B1392).
+PORT_WAIT = 5.0
 
 
 def _read_text(path):
@@ -108,23 +117,33 @@ def peer_pane(peer_port, server_port, *, read_text=_read_text, list_dir=procinfo
     return None
 
 
-def load_config(path):
+def load_config(path, write=True):
+    """write=False never writes the file: a server reads it once before start() holds the owner lock."""
     try:
         config = json.loads(path.read_text())
         if (type(config.get('enabled')) is not bool or type(config.get('port')) is not int
                 or not 0 < config['port'] < 65536 or not isinstance(config.get('token'), str)
                 or not re.fullmatch(r'[A-Za-z0-9_-]{43}', config['token'])):
             raise ValueError('Invalid agent browser config.')
-        path.parent.chmod(0o700)
-        path.chmod(0o600)
+        if write:  # never change the file before this server holds the owner lock
+            path.parent.chmod(0o700)
+            path.chmod(0o600)
         if not PORT_BASE <= config['port'] < PORT_BASE + 1000:
             config['port'] = PORT_BASE + secrets.randbelow(1000)
-            save_config(path, config)
+            if write:
+                save_config(path, config)
         return config
     except FileNotFoundError:
         config = {'enabled': True, 'port': PORT_BASE + secrets.randbelow(1000), 'token': secrets.token_urlsafe(32)}
-        save_config(path, config)
+        if write:
+            save_config(path, config)
         return config
+
+
+def proof(token, nonce, port):
+    """HMAC-SHA256(token, "<nonce>:<port>"), hex. A listener shows that it holds the token, for this port, before
+    a client sends the token to it (B1392). agent_browser_cli.py and ui/browser_test_helper.cjs check it."""
+    return hmac.new(token.encode(), f'{nonce}:{port}'.encode(), hashlib.sha256).hexdigest()
 
 
 def save_config(path, config):
@@ -578,15 +597,22 @@ class AgentClient:
 
 class Proxy:
     def __init__(self, the_browser=None, config_path=CONFIG, notifier=lambda *args, **kwargs: None,
-                 env_runner=subprocess.run, pane_finder=peer_pane, caller_check=caller_pane.verify):
+                 env_runner=subprocess.run, pane_finder=peer_pane, caller_check=caller_pane.verify,
+                 clock=time.monotonic, sleep=time.sleep):
         self.browser = the_browser or browser.BROWSER
         if self.browser.signed:
             raise ValueError('Agents cannot access the signed-in browser.')
         self.config_path = Path(config_path)
-        self.config = load_config(self.config_path)
+        self.config = load_config(self.config_path, write=False)  # start() loads it again under the owner lock
         self.notifier, self.env_runner, self.pane_finder = notifier, env_runner, pane_finder
         self.caller_check = caller_check
+        self.clock, self.sleep = clock, sleep
+        self.port_wait = PORT_WAIT
+        # config['port'] is the home port that every start binds first; self.port is where this run listens.
+        # owner: None before start, then whether this process holds the config lock and may publish the endpoint.
+        self.port = self.owner = self.owner_lock = None
         self.lock = threading.RLock()
+        self.env_lock = threading.Lock()  # orders tmux env writes against stop()
         self.clients = set()
         self.asks = []
         self.denied = set()
@@ -596,11 +622,15 @@ class Proxy:
         self.signed_access = None
         self.browser.agent_proxy = self
         if self.browser.product:
-            self.version_checked(self.browser.product)
+            self.version_checked(self.browser.product, publish=False)  # start() publishes once it owns the config
+
+    @property
+    def live_port(self):
+        return self.port or self.config['port']  # where this run listens; the Host check and pane lookup use it
 
     @property
     def url(self):
-        return 'ws://127.0.0.1:%d/cdp/%s' % (self.config['port'], self.config['token'])
+        return 'ws://127.0.0.1:%d/cdp/%s' % (self.live_port, self.config['token'])
 
     def availability(self):
         if not self.config['enabled']:
@@ -611,37 +641,87 @@ class Proxy:
             return False, 'Chromium 120 or newer is required.'
         return True, ''
 
-    def version_checked(self, product):
+    def version_checked(self, product, publish=True):
         found = re.search(r'/(\d+)', product)
         self.major = int(found.group(1)) if found else 0
-        self.sync_env()
+        if publish:
+            self.sync_env()
 
     def sync_env(self, clear=False):
-        available = not clear and self.availability()[0]
-        for name in ENV_NAMES:
-            command = [paths.TMUX, 'set-environment', '-g', name, self.url] if available else [paths.TMUX, 'set-environment', '-gu', name]
-            try:
-                self.env_runner(command, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
-            except (OSError, subprocess.SubprocessError):
-                LOG.warning('Could not update tmux environment for %s', name)
+        with self.env_lock:
+            # Another Tether server publishes this config's endpoint; never set or clear it from here. After stop()
+            # starts, only its own clear runs: a late browser callback must not publish to the next owner's tabs.
+            if self.owner is False or (self.stopped and not clear):
+                return
+            available = not clear and self.availability()[0]
+            for name in ENV_NAMES:
+                command = [paths.TMUX, 'set-environment', '-g', name, self.url] if available else [paths.TMUX, 'set-environment', '-gu', name]
+                try:
+                    self.env_runner(command, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+                except (OSError, subprocess.SubprocessError):
+                    LOG.warning('Could not update tmux environment for %s', name)
 
-    def start(self, shutdown_hooks=False):
-        start_port = self.config['port']
-        for n in range(1000):
-            port = PORT_BASE + (start_port - PORT_BASE + n) % 1000
+    def save(self):
+        # Until stop() revokes ownership, this server still holds the lock: a setting saved during stop() stands.
+        if self.owner is not False:
+            save_config(self.config_path, self.config)
+
+    def claim(self, deadline):
+        """Hold the config lock for the life of this process, so only one Tether server writes the config and the
+        tmux environment. A second server on the same config once moved the saved port and cleared the URL (B1392)."""
+        path = self.config_path.with_name(self.config_path.stem + '.owner.lock')  # 0200: a sandbox cannot hold it
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)  # a fresh install has no config folder yet
+        while True:
+            lock = contextlib.ExitStack()
             try:
-                self.httpd = ThreadingHTTPServer(('127.0.0.1', port), Handler)
-                break
+                lock.enter_context(file_lock.exclusive(path, legacy=False, blocking=False))
+            except BlockingIOError:
+                if self.clock() >= deadline:
+                    return False
+                self.sleep(.1)
+                continue
+            self.owner_lock = lock
+            return True
+
+    def bind(self, deadline):
+        home = self.config['port']
+        while True:
+            try:
+                return ThreadingHTTPServer(('127.0.0.1', home), Handler)
             except OSError as exc:
                 if exc.errno != errno.EADDRINUSE:  # retry occupied ports, never sandbox/permission errors
                     raise
-        if self.httpd is None:
-            raise OSError('No free agent browser port.')
+                if self.clock() >= deadline:
+                    break
+                self.sleep(.2)
+        for n in range(1, 1000):
+            port = PORT_BASE + (home - PORT_BASE + n) % 1000
+            try:
+                httpd = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+                continue
+            LOG.warning('Agent browser port %d is busy; this run uses %d. Open tabs keep the old URL.', home, port)
+            return httpd
+        raise OSError('No free agent browser port.')
+
+    def start(self, shutdown_hooks=False):
+        deadline = self.clock() + self.port_wait
+        self.owner = self.claim(deadline)
+        if self.owner:
+            # The copy read before the lock can be stale: the old owner may have changed it while this one waited.
+            with self.lock:
+                self.config = load_config(self.config_path)
+            self.httpd = self.bind(deadline)
+        else:
+            LOG.warning('Another Tether server owns %s; this agent browser proxy stays private.', self.config_path)
+            self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.httpd.daemon_threads = True
         self.httpd.proxy = self
-        self.config['port'] = self.httpd.server_port
-        save_config(self.config_path, self.config)
-        LOG.info('Agent CDP proxy on 127.0.0.1:%d', self.config['port'])
+        self.port = self.config['live_port'] = self.httpd.server_port
+        self.save()  # The home port stays; helpers read live_port when a tab's URL refuses.
+        LOG.info('Agent CDP proxy on 127.0.0.1:%d', self.port)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True, name='agent-cdp-http')
         self.thread.start()
         self.sync_env()
@@ -670,6 +750,11 @@ class Proxy:
             self.httpd.server_close()
         if self.thread:
             self.thread.join(timeout=2)
+        with self.env_lock, self.lock:
+            self.owner = False  # no config or env write after this point; the next owner may hold the lock at once
+        if self.owner_lock is not None:
+            self.owner_lock.close()  # releases the config lock
+            self.owner_lock = None
 
     def busy(self):
         with self.lock:
@@ -705,6 +790,8 @@ class Proxy:
 
     def state(self):
         available, reason = self.availability()
+        if self.owner is False:  # its token routes answer 503: the panel must not say that agents can use it
+            available, reason = False, OWNED_ELSEWHERE
         with self.lock:
             clients, asks = list(self.clients), list(self.asks)
         agents = []
@@ -720,8 +807,10 @@ class Proxy:
         if type(enabled) is not bool:
             raise ValueError('enabled must be a boolean.')
         with self.lock:
+            if self.owner is False:  # a second server, or one that is stopping: its write would be lost
+                raise ValueError('Another Tether server owns the agent browser setting. Change it there.')
             self.config['enabled'] = enabled
-            save_config(self.config_path, self.config)
+            self.save()
         self.sync_env()
         if not enabled:
             self.browser_stopped()
@@ -750,24 +839,32 @@ class Proxy:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+    serves_proof = True  # the signed-in listener has no config token to prove
 
     def log_message(self, *args):
         pass  # never log the capability token in a request path
 
     def parse_request(self):
-        # Apply capability and rebinding checks even to unsupported HTTP methods.
-        return super().parse_request() and self.route() is not None
+        # Apply capability and rebinding checks even to unsupported HTTP methods. GET /proof carries no token:
+        # send_proof makes its own Host and Origin checks.
+        if not super().parse_request():
+            return False
+        if self.serves_proof and self.command == 'GET' and urlsplit(self.path).path == '/proof':
+            return True
+        return self.route() is not None
 
-    def respond(self, status, body):
+    def respond(self, status, body, keep=False):
         data = json.dumps(body).encode()
         self.send_response(status)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(data)))
         self.send_header('Cache-Control', 'no-store')
-        self.send_header('Connection', 'close')
+        keep = keep and not self.close_connection  # a client that sent Connection: close gets it
+        if not keep:
+            self.send_header('Connection', 'close')
         self.end_headers()
         self.wfile.write(data)
-        self.close_connection = True
+        self.close_connection = not keep
 
     def route(self):
         parts = urlsplit(self.path).path.split('/')
@@ -780,13 +877,42 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(403, {})
             return None
         hosts = self.headers.get_all('Host', [])
-        port = proxy.config['port']
+        port = proxy.live_port
         if len(hosts) != 1 or hosts[0] not in ('127.0.0.1:%d' % port, 'localhost:%d' % port):
             self.respond(403, {})
             return None
+        if proxy.owner is not True:
+            # Another Tether server owns this config, so this listener's setting can be stale: a disable saved there
+            # never reaches it. Serve nothing with the token (B1392 r2).
+            self.respond(503, {'ok': False, 'reason': OWNED_ELSEWHERE})
+            return None
         return '/' + '/'.join([parts[1], *parts[3:]])
 
+    def send_proof(self):
+        """GET /proof?nonce=<64 hex>, with no token: one HMAC over the client's nonce and this port, and nothing else.
+        A relay on another port cannot pass it on: the client checks the port it connected to."""
+        port = self.server.server_port
+        hosts = self.headers.get_all('Host', [])
+        if self.server.proxy.owner is not True:
+            self.respond(503, {'ok': False, 'reason': OWNED_ELSEWHERE})  # clients then use the owner's port
+            return
+        if (self.headers.get_all('Origin') is not None or len(hosts) != 1
+                or hosts[0] not in ('127.0.0.1:%d' % port, 'localhost:%d' % port)):
+            self.respond(403, {})
+            return
+        query = urlsplit(self.path).query
+        nonce = query[len('nonce='):] if query.startswith('nonce=') else ''
+        if not PROOF_NONCE.fullmatch(nonce):
+            self.respond(400, {})
+            return
+        # The connection stays open for one more request: a client sends the token only on this proven connection.
+        self.respond(200, {'service': SERVICE, 'proof': proof(self.server.proxy.config['token'], nonce, port)}, keep=True)
+        self.connection.settimeout(PROOF_IDLE)
+
     def do_GET(self):
+        if self.serves_proof and urlsplit(self.path).path == '/proof':
+            self.send_proof()
+            return
         route = self.route()
         if route is None:
             return
@@ -803,6 +929,9 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, {'Browser': proxy.browser.product or 'Chrome', 'webSocketDebuggerUrl': proxy.url})
         else:
             self.upgrade(proxy)
+
+    def client_pane(self, proxy):
+        return proxy.pane_finder(self.client_address[1], proxy.live_port)
 
     def upgrade(self, proxy):
         key = self.headers.get('Sec-WebSocket-Key', '')
@@ -824,7 +953,7 @@ class Handler(BaseHTTPRequestHandler):
         transport = None
         try:
             if client.pane is None:
-                client.pane = proxy.pane_finder(self.client_address[1], proxy.config['port'])
+                client.pane = self.client_pane(proxy)
             client.open()
             self.send_response(101)
             self.send_header('Upgrade', 'websocket')

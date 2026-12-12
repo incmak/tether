@@ -1,7 +1,12 @@
 // Shared browser discovery for fixture-only UI tests.
+const { Buffer } = require('node:buffer')
+const crypto = require('node:crypto')
 const fs = require('node:fs')
+const http = require('node:http')
+const https = require('node:https')
 const os = require('node:os')
 const path = require('node:path')
+const { URL } = require('node:url')
 const { execFileSync } = require('node:child_process')
 const { chromium } = require('playwright-core')
 
@@ -75,8 +80,7 @@ function guardBrowser(browser) {
   return browser
 }
 
-function sharedEndpoint(env = process.env) {
-  if (env.TETHER_CDP_URL) return { url: env.TETHER_CDP_URL, source: 'TETHER_CDP_URL' }
+function configEndpoint(env = process.env) {
   // server/paths.py CONFIG and server/browser_cdp.py Proxy.url are authoritative.
   const home = env.MOBILE_TMUX_HOME || os.homedir()
   const configPath = path.join(env.MOBILE_TMUX_CONFIG || path.join(home, '.config/mobile-tmux'), 'agent-browser.json')
@@ -85,11 +89,111 @@ function sharedEndpoint(env = process.env) {
     if (error.code === 'ENOENT') return null
     throw new Error('Cannot read Tether browser config. Repair agent-browser.json or set TETHER_CDP_URL.')
   }
-  if (!config || typeof config.enabled !== 'boolean' || !Number.isInteger(config.port) || config.port < 1 || config.port > 65535 || !/^[A-Za-z0-9_-]{43}$/.test(config.token)) {
+  const valid = port => Number.isInteger(port) && port >= 1 && port <= 65535
+  if (!config || typeof config.enabled !== 'boolean' || !valid(config.port) || !/^[A-Za-z0-9_-]{43}$/.test(config.token)
+      || (config.live_port !== undefined && !valid(config.live_port))) {
     throw new Error('Invalid Tether browser config. Repair agent-browser.json or set TETHER_CDP_URL.')
   }
   if (!config.enabled) throw new Error('Tether agent browser is disabled. Enable it in Tether before running UI tests.')
-  return { url: `ws://127.0.0.1:${config.port}/cdp/${config.token}`, source: 'Tether browser config' }
+  // live_port is where Tether listens this run; port is the home port it binds first after each restart (B1392).
+  return { url: `ws://127.0.0.1:${config.live_port ?? config.port}/cdp/${config.token}`, source: 'Tether browser config' }
+}
+
+function sharedEndpoint(env = process.env) {
+  if (env.TETHER_CDP_URL) return { url: env.TETHER_CDP_URL, source: 'TETHER_CDP_URL' }
+  return configEndpoint(env)
+}
+
+// A tab keeps the TETHER_CDP_URL it started with. When Tether moved its proxy to another port, use the port in its
+// config, but only for the same token on 127.0.0.1 (B1392).
+function movedEndpoint(url, env = process.env) {
+  let current, fresh
+  try { current = new URL(url) } catch { return null }
+  try { fresh = configEndpoint(env) } catch { return null }
+  if (!fresh || current.protocol !== 'ws:' || current.hostname !== '127.0.0.1') return null
+  const next = new URL(fresh.url)
+  return next.pathname === current.pathname && next.port !== current.port ? { url: fresh.url, port: next.port } : null
+}
+
+// Sort a browser URL before anything connects to it (B1392):
+// - Tether's form: any ws, wss, http or https URL on 127.0.0.1 or localhost whose path starts /cdp/<token>, with a
+//   trailing slash or a deeper path. It goes through the proof first, then connects as ws(s)://127.0.0.1:port/cdp/<token>.
+// - A signed grant (exactly ws://127.0.0.1:<port>/cdp-signed/<token>) or a browser you started (no token-shaped
+//   part) connects as given.
+// - Any other URL with a token-shaped part (43 or more token characters, also percent-encoded, in the path, query,
+//   fragment or user info) refuses: Tether's server reads a token in other places too, and an unproven listener
+//   would get it.
+const TOKEN_RUN = /[A-Za-z0-9_-]{43,}/
+// The signed grant URL exactly as server/signed_access.py url() writes it. The raw string is checked, not new URL():
+// the parser rewrites 127.1, an empty ? or #, and dot segments, so a parsed match would pass a URL Tether never issued.
+const SIGNED_FORM = /^ws:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})\/cdp-signed\/[A-Za-z0-9_-]{43}$/
+function cdpToken(url) {
+  let parsed, segments, decoded
+  try {
+    parsed = new URL(url)
+    segments = parsed.pathname.split('/').map(decodeURIComponent)
+    // Every part the parser holds, decoded: new URL() decodes %XX in a ws/http host, so the raw string can miss a token.
+    decoded = [parsed.username, parsed.password, parsed.hostname, parsed.search, parsed.hash].map(decodeURIComponent)
+      .concat(segments, url)
+  } catch { return { refuse: true } }
+  const secure = parsed.protocol === 'wss:' || parsed.protocol === 'https:'
+  if (['ws:', 'wss:', 'http:', 'https:'].includes(parsed.protocol) && ['127.0.0.1', 'localhost'].includes(parsed.hostname)
+      && segments[1] === 'cdp' && /^[A-Za-z0-9_-]{43}$/.test(segments[2] ?? '')
+      && !parsed.username && !parsed.password && !parsed.search && !parsed.hash) {
+    const port = Number(parsed.port || (secure ? 443 : 80))
+    const canonical = `${secure ? 'wss' : 'ws'}://127.0.0.1:${port}/cdp/${segments[2]}`  // localhost can resolve to ::1, another listener
+    return { parsed: new URL(canonical), token: segments[2], port, secure, canonical }
+  }
+  // A signed grant URL has its own token and no proof route: it connects as given only in the exact form that Tether
+  // issues. Any other form with a token refuses.
+  const port = SIGNED_FORM.exec(url)?.[1]
+  const signed = port !== undefined && Number(port) < 65536
+  return signed || !decoded.some(part => TOKEN_RUN.test(part)) ? {} : { refuse: true }
+}
+
+// Before the token goes anywhere, the listener must answer a fresh nonce with HMAC-SHA256(token, "<nonce>:<port>")
+// (server/browser_cdp.py proof, B1392). Another program on a freed port cannot; a relay on another port gets the
+// wrong port. The proof request itself carries no token.
+function proves(url) {
+  const { parsed, token, port, secure } = cdpToken(url)
+  const nonce = crypto.randomBytes(32).toString('hex')
+  return new Promise(resolve => {
+    const request = (secure ? https : http).get({ hostname: parsed.hostname, port, path: `/proof?nonce=${nonce}`, timeout: 3000, agent: false }, response => {
+      let body = ''
+      response.setEncoding('utf8')
+      response.on('data', chunk => { body += chunk; if (body.length > 4096) request.destroy() })
+      response.on('end', () => {
+        try {
+          const proof = Buffer.from(String(JSON.parse(body).proof))
+          const expected = Buffer.from(crypto.createHmac('sha256', token).update(`${nonce}:${port}`).digest('hex'))
+          resolve(response.statusCode === 200 && proof.length === expected.length && crypto.timingSafeEqual(proof, expected))
+        } catch { resolve(false) }
+      })
+      response.on('close', () => resolve(false))
+    })
+    request.on('timeout', () => request.destroy())
+    request.on('error', () => resolve(false))
+  })
+}
+
+// The URL to connect to: the tab's URL when its listener proves itself, else the config port's URL when that one
+// does (Tether moved its proxy). Neither: fail without sending the token.
+// Known gap (B1420): Playwright opens its own WebSocket after the proof. A program that takes the port in that moment
+// can still get the token. This is narrower than a client that sends the token with no proof.
+async function trustedEndpoint(shared, env = process.env) {
+  const tether = cdpToken(shared.url)
+  if (tether.refuse) {
+    throw new Error(`${shared.source} has a token in a form that Tether does not use, so the token was not sent. Use the URL from Tether: ws://127.0.0.1:<port>/cdp/<token>.`)
+  }
+  if (!tether.token) return shared.url
+  if (await proves(tether.canonical)) return tether.canonical
+  const moved = shared.source === 'TETHER_CDP_URL' && movedEndpoint(tether.canonical, env)
+  if (moved && await proves(moved.url)) {
+    // Do not log the endpoint: its path contains a bearer token.
+    console.log(`Browser: TETHER_CDP_URL is stale; Tether moved the shared browser to port ${moved.port}`)
+    return moved.url
+  }
+  throw new Error(`The shared browser at port ${tether.port} did not prove that it is Tether's, so the token was not sent. Start Tether with its agent browser enabled, or fix TETHER_CDP_URL.`)
 }
 
 // local: true is for tests that measure this host's real network (timing, bytes, compression). The shared browser
@@ -98,9 +202,9 @@ async function getBrowser({ local = false } = {}) {
   const shared = local ? null : sharedEndpoint()
   if (shared) {
     console.log(`Browser: shared Chromium via ${shared.source}`)
+    const url = await trustedEndpoint(shared)
     let browser
-    try { browser = await chromium.connectOverCDP(shared.url, { timeout: 15000 }) } catch {
-      // Do not log the endpoint: its path contains a bearer token.
+    try { browser = await chromium.connectOverCDP(url, { timeout: 15000 }) } catch {
       throw new Error('Cannot connect to the shared Tether browser. Start Tether with its agent browser enabled, or fix TETHER_CDP_URL.')
     }
     return guardBrowser(browser)
@@ -256,4 +360,4 @@ const emptyApiFixtures = {
   watches: { watches: [] },
 }
 
-module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, warmViteFixture, serveLocal, shotsDir, prefsStore, prefsSettled, emptyApiFixtures, pageCdp, clickClosingPage, overlaysClosed }
+module.exports = { getBrowser, guardCrashScreen, allowCrashScreen, sharedEndpoint, movedEndpoint, trustedEndpoint, warmViteFixture, serveLocal, shotsDir, prefsStore, prefsSettled, emptyApiFixtures, pageCdp, clickClosingPage, overlaysClosed }

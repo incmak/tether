@@ -1,10 +1,12 @@
 const assert = require('node:assert/strict')
+const crypto = require('node:crypto')
 const { EventEmitter } = require('node:events')
 const fs = require('node:fs')
+const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const vm = require('node:vm')
-const { sharedEndpoint, serveLocal } = require('./browser_test_helper.cjs')
+const { sharedEndpoint, movedEndpoint, serveLocal } = require('./browser_test_helper.cjs')
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'tether-browser-helper-'))
 try {
@@ -18,6 +20,19 @@ try {
   fs.writeFileSync(configPath, JSON.stringify(config))
   assert.equal(sharedEndpoint(env).url, `ws://127.0.0.1:29123/cdp/${config.token}`)
   assert.equal(sharedEndpoint({ MOBILE_TMUX_CONFIG: configDir }).source, 'Tether browser config')
+  // B1392: live_port is where Tether listens this run; a stale TETHER_CDP_URL moves only for the same token.
+  fs.writeFileSync(configPath, JSON.stringify({ ...config, live_port: 29124 }))
+  assert.equal(sharedEndpoint(env).url, `ws://127.0.0.1:29124/cdp/${config.token}`)
+  assert.deepEqual(movedEndpoint(`ws://127.0.0.1:29123/cdp/${config.token}`, env), { url: `ws://127.0.0.1:29124/cdp/${config.token}`, port: '29124' })
+  assert.equal(movedEndpoint(`ws://127.0.0.1:29124/cdp/${config.token}`, env), null)
+  assert.equal(movedEndpoint(`ws://127.0.0.1:29123/cdp/${'b'.repeat(43)}`, env), null)
+  assert.equal(movedEndpoint(`ws://localhost:29123/cdp/${config.token}`, env), null)
+  assert.equal(movedEndpoint(`wss://127.0.0.1:29123/cdp/${config.token}`, env), null)
+  assert.equal(movedEndpoint('not a url', env), null)
+  fs.writeFileSync(configPath, JSON.stringify({ ...config, live_port: 0 }))
+  assert.throws(() => sharedEndpoint(env), /Invalid Tether browser config/)
+  assert.equal(movedEndpoint(`ws://127.0.0.1:29123/cdp/${config.token}`, env), null)
+  fs.writeFileSync(configPath, JSON.stringify(config))
   fs.writeFileSync(configPath, '{')
   assert.throws(() => sharedEndpoint(env), /Cannot read Tether browser config/)
   fs.writeFileSync(configPath, 'null')
@@ -31,6 +46,7 @@ try {
 
 async function testConnections() {
   const logs = [], calls = [], stderr = []
+  let configText = null
   function fakeBrowser(...contexts) {
     return {
       contexts: () => contexts,
@@ -56,7 +72,7 @@ async function testConnections() {
       : name === 'node:child_process' ? { execFileSync: () => { throw new Error('not installed') } }
       : name === 'node:fs' ? {
         ...fs,
-        readFileSync: () => { throw Object.assign(new Error('absent'), { code: 'ENOENT' }) },
+        readFileSync: () => { if (configText) return configText; throw Object.assign(new Error('absent'), { code: 'ENOENT' }) },
         writeSync: (fd, text) => { assert.equal(fd, 2); stderr.push(text.trimEnd()) },
       }
       : require(name) }
@@ -70,6 +86,157 @@ async function testConnections() {
   assert.equal((await shared.newContext()).listenerCount('console'), 1)
   chromium.connectOverCDP = async () => { throw new Error(env.TETHER_CDP_URL) }
   await assert.rejects(getBrowser, error => /Cannot connect/.test(error.message) && !error.message.includes('secret-endpoint'))
+  // B1392 r1: the token goes only to a listener that proves it is Tether's proxy for this token and port.
+  const token = 'c'.repeat(43)
+  const seen = { tether: [], foreign: [], relay: [] }
+  const serve = handler => new Promise(resolve => {
+    const server = http.createServer(handler)
+    server.listen(0, '127.0.0.1', () => resolve(server))
+  })
+  const answer = (port, url) => crypto.createHmac('sha256', token)
+    .update(`${new URL(url, 'http://x').searchParams.get('nonce')}:${port}`).digest('hex')
+  const tether = await serve((request, response) => {
+    seen.tether.push(request.url)
+    response.end(JSON.stringify({ service: 'tether-agent-browser', proof: answer(tether.address().port, request.url) }))
+  })
+  let foreignAnswer
+  const foreign = await serve((request, response) => {
+    seen.foreign.push(request.url)
+    response.writeHead(foreignAnswer.code)
+    response.end(foreignAnswer.body)
+  })
+  const relay = await serve((request, response) => {  // passes the nonce on to the real proxy on another port
+    seen.relay.push(request.url)
+    http.get({ host: '127.0.0.1', port: tether.address().port, path: request.url }, upstream => upstream.pipe(response))
+  })
+  const dead = await serve(() => {})
+  const deadPort = dead.address().port
+  await new Promise(resolve => dead.close(resolve))
+  const at = port => `ws://127.0.0.1:${port}/cdp/${token}`
+  const tetherUrl = at(tether.address().port)
+  const tried = []
+  chromium.connectOverCDP = async url => { tried.push(url); return shared }
+  try {
+    env.TETHER_CDP_URL = tetherUrl
+    configText = JSON.stringify({ enabled: true, port: tether.address().port, token })
+    assert.equal(await getBrowser(), shared)
+    assert.deepEqual(tried, [tetherUrl], 'A URL that proves itself connects at once')
+    assert.equal(seen.tether.length, 1)
+    assert(/^\/proof\?nonce=[0-9a-f]{64}$/.test(seen.tether[0]) && !seen.tether[0].includes(token))
+    configText = JSON.stringify({ enabled: true, port: deadPort, live_port: tether.address().port, token })
+    for (const [name, port] of [['refused', deadPort], ['relay', relay.address().port]]) {
+      tried.length = 0
+      env.TETHER_CDP_URL = at(port)
+      assert.equal(await getBrowser(), shared, name)
+      assert.deepEqual(tried, [tetherUrl], `${name}: only the config port that proves itself gets the token`)
+      assert(logs.at(-1).includes(`moved the shared browser to port ${tether.address().port}`) && !logs.join('\n').includes(token))
+    }
+    assert.equal(seen.relay.length, 1, 'The relay saw one proof request and no token')
+    const wrong = JSON.stringify({ service: 'tether-agent-browser', proof: '0'.repeat(64) })
+    for (const [code, body] of [[404, ''], [200, '{"ok": true}'], [503, '{"ok": false}'], [200, 'not json'], [200, wrong]]) {
+      tried.length = 0
+      foreignAnswer = { code, body }
+      env.TETHER_CDP_URL = at(foreign.address().port)
+      assert.equal(await getBrowser(), shared, `foreign ${code} ${body}`)
+      assert.deepEqual(tried, [tetherUrl])
+    }
+    assert.equal(seen.foreign.length, 5)
+    assert(seen.foreign.every(url => /^\/proof\?nonce=[0-9a-f]{64}$/.test(url)), 'A foreign listener gets only proof requests, never the token')
+    // B1392 r2: every token-bearing form proves first, then connects in one form on 127.0.0.1; unknown forms refuse.
+    const fp = foreign.address().port
+    const tp = tether.address().port
+    configText = JSON.stringify({ enabled: true, port: deadPort, token })  // no other port proves itself
+    foreignAnswer = { code: 404, body: '' }
+    for (const scheme of ['ws', 'http', 'wss', 'https']) {
+      for (const tail of ['', '/', '/json/version', '/json/version/']) {
+        for (const host of ['127.0.0.1', 'localhost']) {
+          const insecure = scheme === 'ws' || scheme === 'http'
+          tried.length = 0
+          env.TETHER_CDP_URL = `${scheme}://${host}:${fp}/cdp/${token}${tail}`
+          await assert.rejects(getBrowser, /did not prove/, `foreign ${env.TETHER_CDP_URL}`)
+          assert.deepEqual(tried, [])
+          env.TETHER_CDP_URL = `${scheme}://${host}:${tp}/cdp/${token}${tail}`
+          if (insecure) {
+            assert.equal(await getBrowser(), shared, env.TETHER_CDP_URL)
+            assert.deepEqual(tried, [tetherUrl], `${env.TETHER_CDP_URL} connects as the proven URL`)
+          } else {
+            await assert.rejects(getBrowser, /did not prove/, 'TLS to a plain listener proves nothing')
+          }
+        }
+      }
+    }
+    tried.length = 0
+    env.TETHER_CDP_URL = `ws://127.0.0.1:${tp}/cdp/%63${token.slice(1)}`
+    assert.equal(await getBrowser(), shared)
+    assert.deepEqual(tried, [tetherUrl], 'A percent-encoded token is the same token')
+    // Every character as %XX: the raw string then has no run of 3 token characters, only the decoded host has the token.
+    const encodeAll = text => [...text].map(c => '%' + c.charCodeAt(0).toString(16)).join('')
+    const foreignSeen = seen.foreign.length
+    for (const url of [`ws://127.0.0.1:${fp}/health/${token}`, `ws://127.0.0.1:${fp}//cdp/${token}`,
+      `ws://127.0.0.1:${fp}/CDP/${token}`, `ws://127.0.0.1:${fp}/cdp/${token}?x=1`, `ws://127.0.0.1:${fp}/cdp/${token}#x`,
+      `ws://127.0.0.1:${fp}/cdp/${token}x`, `ws://u:${token}@127.0.0.1:${fp}/`, `ws://127.0.0.1:${fp}/?t=${token}`,
+      `ws://127.0.0.1:${fp}/x/%${token}`, `ws://192.0.2.1:${fp}/cdp/${token}`, `ws://[::1]:${fp}/cdp/${token}`,
+      `ftp://127.0.0.1:${fp}/cdp/${token}`, `not a url ${token}`,
+      // A signed grant URL in any form but the one Tether issues (ws://127.0.0.1:<port>/cdp-signed/<token>).
+      `ws://192.0.2.1:${fp}/cdp-signed/${token}`, `ws://[::1]:${fp}/cdp-signed/${token}`,
+      `wss://127.0.0.1:${fp}/cdp-signed/${token}`, `http://127.0.0.1:${fp}/cdp-signed/${token}`,
+      `https://127.0.0.1:${fp}/cdp-signed/${token}`, `ws://localhost:${fp}/cdp-signed/${token}`,
+      `ws://u:p@127.0.0.1:${fp}/cdp-signed/${token}`, `ws://u@127.0.0.1:${fp}/cdp-signed/${token}`,
+      `ws://127.0.0.1/cdp-signed/${token}`, `ws://127.0.0.1:${fp}/cdp-signed/${token}?x=1`,
+      `ws://127.0.0.1:${fp}/cdp-signed/${token}#x`, `ws://127.0.0.1:${fp}/cdp-signed/${token}/`,
+      `ws://127.0.0.1:${fp}/cdp-signed/%64${token.slice(1)}`, `ws://127.0.0.1:${fp}/cdp-signed/${token}x`,
+      `ws://127.0.0.1:${fp}/x/cdp-signed/${token}`,
+      // Forms that new URL() rewrites into the issued one: the raw string must match (review r4).
+      `ws://127.1:${fp}/cdp-signed/${token}`, `ws://0x7f.0.0.1:${fp}/cdp-signed/${token}`,
+      `ws://127.0.0.1:${fp}/cdp-signed/${token}?`, `ws://127.0.0.1:${fp}/cdp-signed/${token}#`,
+      `ws://127.0.0.1:${fp}/x/../cdp-signed/${token}`, `ws://127.0.0.1:${fp}/./cdp-signed/${token}`,
+      `ws://127.0.0.1:${fp}/cdp-signed/./${token}`, `ws://127.0.0.1:0${fp}/cdp-signed/${token}`,
+      `WS://127.0.0.1:${fp}/cdp-signed/${token}`, ` ws://127.0.0.1:${fp}/cdp-signed/${token}`,
+      `ws://127.0.0.1:${fp}/cdp-signed/${token} `, `ws:127.0.0.1:${fp}/cdp-signed/${token}`,
+      `ws://127.0.0.1.:${fp}/cdp-signed/${token}`, `ws://127.0.0.1:${fp}\\cdp-signed\\${token}`,
+      // A token in the host name, which the parsed parts above do not hold.
+      `ws://${token}.example:${fp}/`,
+      // A percent-encoded token in the host name: new URL() decodes it, so the raw string has no 43-character run.
+      `ws://${encodeAll(token)}.example:${fp}/`, `http://${encodeAll(token)}.example:${fp}/`,
+      `ws://x.${encodeAll(token)}:${fp}/devtools/browser/x`, `foo://${encodeAll(token)}/`,
+      // A token-shaped scheme: no parsed part but the raw string holds it.
+      `${'d'.repeat(43)}:opaque`]) {
+      tried.length = 0
+      env.TETHER_CDP_URL = url
+      await assert.rejects(getBrowser, error => /form that Tether does not use/.test(error.message) && !error.message.includes(token), url)
+      assert.deepEqual(tried, [], `${url} never connects`)
+    }
+    assert.equal(seen.foreign.length, foreignSeen, 'An unknown form sends not even a proof request')
+    for (const url of [`ws://127.0.0.1:${fp}/devtools/browser/0b6c1f8e-5f1d-4c38-9a2e-6d1f0e2b9c7a`,
+      `ws://127.0.0.1:${fp}/cdp-signed/${'d'.repeat(43)}`, `http://127.0.0.1:${fp}`]) {
+      tried.length = 0
+      env.TETHER_CDP_URL = url
+      assert.equal(await getBrowser(), shared)
+      assert.deepEqual(tried, [url], 'A URL without Tether\'s token connects as given')
+    }
+    assert.equal(seen.foreign.length, foreignSeen)
+    env.TETHER_CDP_URL = at(fp)
+    tried.length = 0
+    configText = JSON.stringify({ enabled: true, port: foreign.address().port, token })  // the config port is foreign too
+    await assert.rejects(getBrowser, error => /did not prove that it is Tether's, so the token was not sent/.test(error.message) && !error.message.includes(token))
+    configText = JSON.stringify({ enabled: true, port: deadPort, live_port: foreign.address().port, token })
+    env.TETHER_CDP_URL = at(deadPort)
+    await assert.rejects(getBrowser, /did not prove/, 'A stale URL never moves to a config port that does not prove itself')
+    configText = JSON.stringify({ enabled: true, port: deadPort, token })
+    await assert.rejects(getBrowser, /did not prove/)
+    delete env.TETHER_CDP_URL
+    configText = JSON.stringify({ enabled: true, port: foreign.address().port, token })
+    await assert.rejects(getBrowser, /did not prove/, 'The config URL must prove itself too')
+    assert.deepEqual(tried, [], 'No connection to an unproven listener')
+    assert(seen.foreign.length > 5 && seen.foreign.every(url => !url.includes(token)), 'The foreign listener never saw the token')
+    configText = JSON.stringify({ enabled: true, port: tether.address().port, token })
+    chromium.connectOverCDP = async () => { throw new Error(tetherUrl) }
+    await assert.rejects(getBrowser, error => /Cannot connect/.test(error.message) && !error.message.includes(token))
+  } finally {
+    for (const server of [tether, foreign, relay]) server.close()
+  }
+  configText = null
+  env.TETHER_CDP_URL = 'ws://secret-endpoint'
   delete env.TETHER_CDP_URL
   calls.length = 0
   assert.equal(await getBrowser(), local)

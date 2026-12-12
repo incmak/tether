@@ -119,3 +119,9 @@ diff is ignored.
 - Paths: `^server/(unittest_environment|unittest_isolated|test_tmux_isolation)\.py$`
 - Check: Run `test_unittest_isolation.AccountHomeGuardTest`. `isolate()` sets no `XDG_*_HOME`, so a child given another HOME uses that HOME's folders. A test fails when it changes a shell rc file or `.gitconfig` in the account home, or leaves a link out of the home or a mention of its temp folder in `~/.local/bin`. The failure prints the fix command; the guard never rewrites the link. Run `readlink ~/.local/bin/claude` after a live probe that starts Claude with the real HOME.
 - Incident: B1202, 2026-12-08. A one-off B1196 probe imported `unittest_isolated`, then started Claude in `private_tmux` with the real HOME. Claude kept the test `XDG_DATA_HOME` and linked the real `~/.local/bin/claude` into the temp folder. Every `claude` call failed until a hand repair.
+
+## R19: A private Tether server never shares the Docker browser containers
+- Paths: `\.(py|sh|md)$`
+- Text: `MOBILE_TMUX_PORT=|MOBILE_TMUX_PORT'|tether-selkies-`
+- Check: A private server for a live check or test sets `MOBILE_TMUX_BROWSER_SELKIES=0`, so it uses a local Chromium. The container names `tether-selkies-test` and `tether-selkies-signed` are the same for every Tether server on one Docker daemon: a private server's browser start runs `docker rm -f` on the live container and starts its own with private sockets. Run `docker inspect -f '{{.State.StartedAt}}' tether-selkies-test` before and after the check; the time must not change.
+- Incident: B1392, 2026-12-13. A private server for the restart check replaced Mak's agent-browser container about 02:55 to 03:07 IST, and agent pages in the shared browser closed. A `docker stop` of that container and the next agent connect brought back Mak's own container.

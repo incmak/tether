@@ -1,25 +1,33 @@
 #!/usr/bin/env python3
 """Agent access to Tether's shared browser, using only the standard library."""
 import argparse
+import hashlib
+import hmac
+import io
 import json
 import os
 import re
+import secrets
 import shlex
 import sys
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit, urlunsplit
-from urllib.request import Request, urlopen
 
 
 def note():
-    command = shlex.join([sys.executable, str(Path(__file__).resolve())]) + ' ask "<what you need>"'
+    cli = shlex.join([sys.executable, str(Path(__file__).resolve())])
+    command, status = cli + ' ask "<what you need>"', cli + ' status'
     return f'''## Tether shared browser
 Tether runs one shared browser that the user can watch from desktop or phone.
 - Playwright MCP already uses it. Do not pass --isolated or launch another browser.
 - In scripts, connect instead of launching: Node `chromium.connectOverCDP(process.env.TETHER_CDP_URL)`, Python `p.chromium.connect_over_cdp(os.environ["TETHER_CDP_URL"])`. Use `browser.contexts[0]`. You get a private context; the user's logins are not in it.
 - Limit: 3 tabs. Close tabs you no longer need.
+- If the shared browser refuses after a Tether restart, run `{status}`. It says when Tether moved the browser to
+  another port and prints the export for scripts. Playwright MCP keeps the old URL until the agent restarts.
+- This command and the UI test helper send the token only after the listener proves that it is Tether. Playwright
+  then opens its own connection, so a program that takes the port in that moment can still get the token (B1420).
 - `ask-signed "<why>" [--minutes N] [--url URL] [--browser auto|server|chrome]`
   gives you one tab with Mak's sign-ins. The default (`auto`) uses the
   Signed-in browser on the Tether server. Use `--browser chrome` (alias `mac`)
@@ -51,6 +59,128 @@ def endpoint(cdp, action):
     return urlunsplit((scheme, url.netloc, url.path.replace('/cdp/', f'/{action}/', 1), '', ''))
 
 
+def config_file():
+    # server/paths.py CONFIG and server/browser_cdp.py Proxy.url are authoritative.
+    home = os.environ.get('MOBILE_TMUX_HOME') or str(Path.home())
+    return Path(os.environ.get('MOBILE_TMUX_CONFIG') or Path(home) / '.config/mobile-tmux') / 'agent-browser.json'
+
+
+class Pinned(HTTPConnection):
+    """One TCP connection to 127.0.0.1 that never opens again: the request with the token goes only on the connection
+    whose listener proved the token (B1392). http.client never uses proxy settings."""
+
+    def __init__(self, port):
+        super().__init__('127.0.0.1', port, timeout=2)
+
+    def connect(self):
+        if self.auto_open != 1:
+            raise OSError('The proven connection to the shared browser closed.')
+        super().connect()
+        self.auto_open = 0  # http.client reopens a closed connection by itself; a reopened one is not proven
+
+
+def canonical(cdp):
+    """The URL with host 127.0.0.1, the only host that Pinned connects to: `localhost` can resolve to ::1, where
+    another program can listen. None when the URL is not a Tether URL on this machine."""
+    try:
+        endpoint(cdp, 'proof')  # checks the URL shape
+        url = urlsplit(cdp)
+        if url.scheme != 'ws' or url.hostname not in ('127.0.0.1', 'localhost') or not url.port:
+            return None
+        return f'ws://127.0.0.1:{url.port}{url.path}'
+    except ValueError:
+        return None
+
+
+def proven(cdp):
+    """A connection whose listener proved that it holds the URL's token, before anything sends the token there:
+    it answers a fresh nonce with HMAC-SHA256(token, "<nonce>:<port>") (browser_cdp.proof, B1392). Another program
+    on a freed port cannot, and a relay to Tether on another port gets the wrong port. None when it does not prove it,
+    or when the URL is not in canonical() form."""
+    connection = None
+    try:
+        if canonical(cdp) != cdp:
+            return None
+        url = urlsplit(cdp)
+        connection = Pinned(url.port)
+        nonce = secrets.token_hex(32)
+        connection.request('GET', '/proof?nonce=' + nonce)
+        response = connection.getresponse()
+        if response.status != 200 or response.length is None or response.length > 4096:
+            raise ValueError('not a proof')
+        body = json.loads(response.read())
+        expected = hmac.new(url.path.rsplit('/', 1)[-1].encode(), f'{nonce}:{url.port}'.encode(),
+                            hashlib.sha256).hexdigest()
+        if (isinstance(body, dict) and isinstance(body.get('proof'), str)
+                and hmac.compare_digest(body['proof'].encode(), expected.encode()) and connection.sock is not None):
+            return connection
+    except (OSError, HTTPException, ValueError, UnicodeError, RecursionError):
+        pass
+    if connection is not None:
+        connection.close()
+    return None
+
+
+def call(connection, cdp, action, data=None, timeout=5):
+    """Send one request with the token on the proven connection. Any status outside 2xx raises HTTPError, a redirect
+    too: a redirect is never followed, since its target did not prove itself."""
+    url = endpoint(cdp, action)
+    connection.timeout = timeout
+    connection.sock.settimeout(timeout)
+    headers = {'Content-Type': 'application/json'} if data is not None else {}
+    connection.request('POST' if data is not None else 'GET', urlsplit(url).path, body=data, headers=headers)
+    response = connection.getresponse()
+    body = response.read(65537)
+    if len(body) > 65536:
+        raise ValueError('The shared browser response is too large.')
+    if not 200 <= response.status < 300:
+        raise HTTPError('[redacted]', response.status, response.reason, response.headers, io.BytesIO(body))
+    return io.BytesIO(body)
+
+
+def config_url(cdp):
+    """The URL on the port in Tether's config, for the same token on 127.0.0.1, when it names another port."""
+    try:
+        url = urlsplit(cdp)
+        token = url.path.rsplit('/', 1)[-1]
+        if url.scheme != 'ws' or url.hostname != '127.0.0.1' or not url.port or url.path != '/cdp/' + token:
+            return None
+        config = json.loads(config_file().read_text())
+        port = config.get('live_port', config.get('port'))
+        if config.get('token') != token or type(port) is not int or not 0 < port < 65536 or port == url.port:
+            return None
+        return f'ws://127.0.0.1:{port}/cdp/{token}'
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def resolve(cdp):
+    """Return (connection, url, stale): a proven connection to the tab's URL, else to the config port's URL (Tether
+    moved its proxy, B1392). Both URLs have host 127.0.0.1, the host that proved itself. Return (None, None, False)
+    when neither proves itself: the token is never sent then."""
+    cdp = canonical(cdp)
+    if not cdp:
+        return None, None, False
+    connection = proven(cdp)
+    if connection:
+        return connection, cdp, False
+    moved = config_url(cdp)
+    connection = moved and proven(moved)
+    if connection:
+        return connection, moved, True
+    return None, None, False
+
+
+def untrusted(cdp):
+    try:
+        port = urlsplit(cdp).port
+    except ValueError:
+        port = None
+    where = f'at port {port}' if port else 'in TETHER_CDP_URL'
+    return (f'the shared browser {where} did not prove that it is Tether\'s, so the token was not sent. '
+            'Tether may be restarting: try again in a minute.')
+
+
 def main(args=None):
     args = sys.argv[1:] if args is None else args
     if args and args[0] == 'ask-signed':
@@ -63,27 +193,35 @@ def main(args=None):
         except Exception:
             pass  # A SessionStart hook must never print an error or stop the agent.
         return 0
+    # `url` feeds TETHER_CDP_URL="$(... url)": on failure its stdout stays empty and the message goes to stderr.
+    out = sys.stderr if args == ['url'] else sys.stdout
     cdp = os.environ.get('TETHER_CDP_URL')
     if not cdp:
-        print('Tether shared browser is not available in this shell.')
+        print('Tether shared browser is not available in this shell.', file=out)
         return 1
     status = args == ['status']
-    if not status and (len(args) != 2 or args[0] != 'ask' or not args[1].strip()):
-        print('Usage: tether-browser ask "<text>" | status | hook')
+    if not status and args != ['url'] and (len(args) != 2 or args[0] != 'ask' or not args[1].strip()):
+        print('Usage: tether-browser ask "<text>" | status | url | hook')
         return 1
+    connection, trusted, stale = resolve(cdp)
+    if connection is None:
+        print(('off: ' if status else '' if args == ['url'] else 'Tether browser error: ') + untrusted(cdp), file=out)
+        return 1
+    cdp = trusted
+    if args == ['url']:
+        connection.close()
+        print(cdp)  # for TETHER_CDP_URL="$(... url)"; the old URL when Tether did not move
+        return 0
     try:
         data = None
-        headers = {}
         if not status:
             body = {'text': args[1]}
             pane = os.environ.get('TMUX_PANE', '')
             if re.fullmatch(r'%[0-9]+', pane):
                 body['pane'] = pane
             data = json.dumps(body).encode('utf-8')
-            headers['Content-Type'] = 'application/json'
-        request = Request(endpoint(cdp, 'health' if status else 'ask'), data=data, headers=headers)
         try:
-            response = urlopen(request, timeout=5)
+            response = call(connection, cdp, 'health' if status else 'ask', data, timeout=5)
         except HTTPError as exc:
             if not status or exc.code != 503:
                 raise
@@ -93,6 +231,10 @@ def main(args=None):
         if status:
             if result.get('ok') is True:
                 print('on')
+                if stale:
+                    print(f'TETHER_CDP_URL in this shell is stale: Tether moved the shared browser to port '
+                          f'{urlsplit(cdp).port}. For scripts, run: export TETHER_CDP_URL="$({sys.executable} '
+                          f'{Path(__file__).resolve()} url)". Playwright MCP keeps the old URL until this agent restarts.')
                 return 0
             reason = ' '.join(str(result.get('reason') or 'unavailable').split())
             print('off: ' + reason)
@@ -108,7 +250,7 @@ def main(args=None):
                 with exc:
                     reply = json.load(exc)
                 if isinstance(reply, dict) and isinstance(reply.get('error'), str):
-                    error = reply['error'].replace(request.full_url, '[redacted]').replace(cdp, '[redacted]')
+                    error = reply['error'].replace(endpoint(cdp, 'ask'), '[redacted]').replace(cdp, '[redacted]')
                     error = error.replace(cdp.rsplit('/', 1)[-1], '[redacted]')
                     reason = ' '.join(error.split())[:300]
             except (OSError, ValueError, HTTPException, RecursionError):
@@ -140,9 +282,12 @@ def ask_signed(args):
         pane = os.environ.get('TMUX_PANE', '')
         if re.fullmatch(r'%[0-9]+', pane):
             body['pane'] = pane
-        request = Request(endpoint(os.environ.get('TETHER_CDP_URL', ''), 'ask-signed'),
-                          data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
-        with urlopen(request, timeout=125) as response:
+        cdp = os.environ.get('TETHER_CDP_URL', '')
+        connection, trusted, _ = resolve(cdp)
+        if connection is None:
+            print(json.dumps({'ok': False, 'reason': 'request failed', 'error': untrusted(cdp)}, separators=(',', ':')))
+            return 1
+        with call(connection, trusted, 'ask-signed', json.dumps(body).encode(), timeout=125) as response:
             result = json.load(response)
         if not isinstance(result, dict) or type(result.get('ok')) is not bool:
             raise ValueError('Invalid signed browser response.')
