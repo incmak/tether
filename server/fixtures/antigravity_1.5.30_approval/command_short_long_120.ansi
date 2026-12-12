@@ -1,0 +1,45 @@
+
+      [38;5;179m▄[38;5;208m[48;5;208m▀[38;5;203m[48;5;209m▀[49m▄[39m        [1m[94mAntigravity CLI 1.5.30[0m
+     [38;5;149m[48;5;113m▀[38;5;143m[48;5;107m▀[38;5;173m[48;5;173m▀[38;5;209m[48;5;209m▀[38;5;203m[48;5;167m▀▀[39m[49m       [90muser@example.com      (Google AI Ultra)[39m
+    [38;5;107m[48;5;113m▀[38;5;71m[48;5;72m▀[38;5;72m[48;5;68m▀[38;5;67m[49m▀[38;5;103m▀[38;5;98m[48;5;68m▀[38;5;97m[48;5;62m▀[38;5;132m[48;5;97m▀[39m[49m      [90mGemini 4 Neon (Medium)[39m
+   [38;5;78m▄[48;5;74m▀[38;5;73m▀[39m[49m    [38;5;68m[48;5;69m▀▀[49m▄[39m     [90m/workspace/agyrun           [39m
+  [38;5;75m▄[38;5;79m[48;5;75m▀[38;5;75m[49m▀[39m      [38;5;69m▀[48;5;69m▀[49m▄[39m
+
+[90m────────────────────────────────────────────────────────────[39m
+[1m[34m> Use your shell tool to run exactly this command, nothing else: tmux -L b1391probe send-keys -t scratch:0 'echo[0m
+[1m[34m  word000 word001 word002 word003 word004 word005 word006 word007 word008 word009 word010 word011 word012 word013[0m
+[1m[34m  word014 word015 word016 word017 word018 word019 word020 word021 word022 word023 word024 word025 word026 word027[0m
+[1m[34m  word028 word029 word030 word031 word032 word033 word034 word035 word036 word037 word038 word039' Enter[0m
+
+[37m○[39m [37mThought for 25.5s[39m [37m(Command execution failed, initially suspected to stem from sandbox path isolation within the s...)[39m
+[33m●[39m [1m[33mRan[0m 2 commands [37m(tmux -L b1391probe s... ×2)[39m [37m(ctrl+o to expand)[39m
+
+[1m[33mCommand[0m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+[37mReason: The command sends keystrokes to a tmux server (`b1391probe`) that was not started by the agent in this[39m
+[37msession, so its effect on that external session cannot be guaranteed reversible.[39m
+[1m[37mRequesting permission for:[0m
+[37m   tmux -L b1391probe send-keys -t scratch:0 'echo word000 word001 word002 word003 word004 word005 word006 word007[39m
+[37mword008 word009 word010 word011 word012 word013 word014 word015 word016 word017 word018 word019 word020 word021[39m
+[37mword022 word023 word024 word025 word026 word027 word028 word029 word030 word031 word032 word033 word034 word035[39m
+[37mword036 word037 word038 word039' Enter[39m
+
+[1mRun this command?[0m
+[94m> 1. Yes, run command[39m
+  2. No, cancel
+
+  [1m[94m↑/↓[0m[90m Navigate · [1m[94mtab[0m[90m Amend · [1m[94mctrl+g[0m[90m edit/expand command[39m
+[90mesc to cancel[39m                                                                              [33mauto[2m[39m · Gemini 4 Neon · medium
+
+
+
+
+
+
+
+
+
+
+
+

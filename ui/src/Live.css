@@ -114,6 +114,8 @@
 .live-approval h4 span { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 13px; font-weight: 400; color: var(--muted); }
 .live-approval p { flex: 0 1 auto; min-height: 1.35em; margin: 0; overflow-y: auto; font-size: 15px; line-height: 1.35; overflow-wrap: anywhere; }
 .live-approval small { font-size: 13px; color: var(--muted); }
+/* A command that must be read whole before Approve: every row, no cut (B1391). */
+.live-approval .live-whole { white-space: pre-wrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
 .live-row { display: grid; flex: none; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
 .live-row button { min-height: 44px; border-radius: 99px; font-size: 15px; font-weight: 500; transition: transform .16s ease-out; }
 .live-row button:active { transform: scale(.97); }
@@ -192,6 +194,7 @@
   .live-window .live-said[data-small="true"] { font-size: 13px; }
   .live-window .live-approval { padding: 10px 12px 12px; border-radius: 14px; gap: 2px; }
   .live-window .live-approval small { display: none; }
+  .live .live-approval small[data-only] { display: block; }
   .live-window .live-row { margin-top: 8px; }
   .live-window .live-row button { min-height: 40px; }
   .live .live-round { width: 44px; height: 44px; }

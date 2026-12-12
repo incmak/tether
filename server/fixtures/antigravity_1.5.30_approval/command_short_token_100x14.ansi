@@ -1,0 +1,14 @@
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────
+
+[37mReason: The command sends keystrokes to a tmux session (b1391probe / scratch:0) that was not[39m
+[37mcreated or started by the agent in this session, which could affect a pre-existing process.[39m
+[1m[37mRequesting permission for:[0m
+[37m   tmux -L b1391probe send-keys -t scratch:0 'echo[39m
+[37mxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...[39m
+
+[1mRun this command?[0m
+[94m> 1. Yes, run command[39m
+  2. No, cancel
+
+  [1m[94m↑/↓[0m[90m Navigate · [1m[94mtab[0m[90m Amend · [1m[94mctrl+g[0m[90m edit/expand command[39m
+[90mesc to cancel[39m                                                          [33mauto[2m[39m · Gemini 4 Neon · medium

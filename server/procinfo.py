@@ -250,7 +250,8 @@ def parent(pid, proc=Path('/proc')):
     return int(stat_fields(pid, proc)[1])
 
 
-def start_ticks(pid, proc=Path('/proc')):
+def start_ticks(pid, proc=None):
+    proc = Path(ROOT) if proc is None else proc  # read ROOT at call time, so a test can give a fake /proc
     if DARWIN:
         sec, usec = _parse_timeval(_darwin_sysctl([1, 14, 1, pid]))
         return '%d.%06d' % (sec, usec)

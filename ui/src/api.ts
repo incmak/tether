@@ -340,7 +340,14 @@ export interface Choice { id: number; text: string; detail?: string; selected?: 
 export interface ScreenBinding { screenPrompt?: string; screenKeys?: string[] }
 export const screenKeysFor = (agent: Agent, card?: ScreenBinding | null) =>
   agent === 'claude' ? (card?.screenPrompt && card.screenKeys || []) : card?.screenKeys
-export interface Approval extends ScreenBinding { id: string | null; text_id?: string; text: string; actionable: boolean; options?: Choice[] }
+/** showWhole: offer Yes only where the whole text is on screen, never from a one-line summary or by voice
+ *  (Antigravity's "Run this command?", B1391). */
+export interface Approval extends ScreenBinding {
+  id: string | null; text_id?: string; text: string; actionable: boolean; options?: Choice[]
+  showWhole?: boolean
+  /** The rows the server answers Approve and Deny with (terminal_input.approval), or null when it offers none. */
+  answers?: { approve: number | null; reject: number | null }
+}
 /** Claude's native question as the screen shows it now. Present only when the whole question is visible. checked = answer mark, selected = cursor. */
 export interface AskCurrent { index: number; total: number; header: string; question: string; multi: boolean; options: { id: number; label: string; text: string; description: string; selected: boolean; checked?: boolean; kind: 'option' | 'free' | 'chat' }[]; tabs: { label: string; active: boolean; answered: boolean }[]; keys: string[] }
 export interface AskQuestion { question: string; header: string; multi: boolean; options: { label: string; description: string }[] }

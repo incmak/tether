@@ -359,6 +359,8 @@ def quick_approval(approval):
     prompts need the full view, so they get no buttons."""
     if not isinstance(approval, dict) or not approval.get('actionable') or not approval.get('id'):
         return None
+    if approval.get('showWhole'):
+        return None  # Approve only where the whole request is on screen (agy's 2-row command chooser, B1391 r1 #5)
     options = [option for option in approval.get('options') or [] if isinstance(option, dict)]
     texts = [str(option.get('text', '')) for option in options]
     answers = approval.get('answers') if isinstance(approval.get('answers'), dict) else {}

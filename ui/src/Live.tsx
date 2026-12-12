@@ -77,8 +77,16 @@ const clearOfComposer = (at: Point): Point => {
 const name = (pane: Pane) => `${paneTitle(pane)} · ${agentNames[pane.agent]}`
 const lastReply = (data: ChatData) => [...chatMessages(data)].reverse().find(isReply) ?? null
 const shortText = (text: string, limit: number) => { const plain = speakable(text); return plain.length > limit ? `${plain.slice(0, limit).replace(/\s+\S*$/, '')}…` : plain }
-const yesOption = (approval: Approval) => approval.options!.find(option => !option.free && !/^no\b/i.test(option.text)) ?? approval.options![0]
-const noOption = (approval: Approval) => { const options = approval.options!; return options.find(option => /^no\b/i.test(option.text)) ?? options[options.length - 1] }
+// The rows Approve and Deny answer with, for every agent, and only on a card the server can answer (actionable).
+// Approve: a row that starts with "Yes" and that the server also names as Approve (answers.approve). Deny: a row that
+// starts with "No" and that the server names as reject. Any other row (Cancel, Reject, a renamed row, a trust card's
+// Yes) gets no button: answer it in the tab (B1391 r1 #5, r2 #3).
+const answerRow = (approval: Approval, id: number | null | undefined, label: RegExp) => !approval.actionable || id == null
+  ? null : approval.options?.find(option => !option.free && Number(option.id) === id && label.test(option.text)) ?? null
+const yesOption = (approval: Approval) => answerRow(approval, approval.answers?.approve, /^yes\b/i)
+const noOption = (approval: Approval) => answerRow(approval, approval.answers?.reject, /^no\b/i)
+// Voice and Friday cannot show the whole request: Approve for a card that must be read whole is a tap on the card.
+const NEEDS_THE_CARD = 'Read the whole command on the card, then tap Approve.'
 // eslint-disable-next-line react-refresh/only-export-components -- The approval selector is exported for unit tests.
 export function approvalTarget(agents: Pane[], chat: string): Pane | { error: string } {
   const waiting = agents.filter(approvalOf)
@@ -472,11 +480,16 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
       if (!('error' in approvalPane)) {
         const approval = approvalOf(approvalPane)!
         if (/^(approve|approved|yes|yeah|yep|allow|go ahead|do it|accept|ok(ay)?)\b/.test(words)) {
-          await flow.current.choose(approvalPane, approval, yesOption(approval), 'Approved.')
+          const yes = yesOption(approval)
+          if (approval.showWhole) await flow.current.say(ASSISTANT, NEEDS_THE_CARD)
+          else if (!yes) await flow.current.say(ASSISTANT, 'This request has no Approve. Say deny, or answer it in the tab.')
+          else await flow.current.choose(approvalPane, approval, yes, 'Approved.')
           return
         }
         if (/^(deny|denied|no|nope|reject|don'?t|do not|decline)\b/.test(words)) {
-          await flow.current.choose(approvalPane, approval, noOption(approval), 'Denied.')
+          const no = noOption(approval)
+          if (!no) await flow.current.say(ASSISTANT, 'This request has no Deny. Answer it in the tab.')
+          else await flow.current.choose(approvalPane, approval, no, 'Denied.')
           return
         }
       }
@@ -607,8 +620,12 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
       const bound = boundApproval(live.current.agents, epochs.current, paneId, ticket, String(chat ?? ''))
       if ('error' in bound) return bound
       const { pane, approval, id, thread, holdEpoch } = bound
-      await flow.current.answer(pane, thread, id, decision === 'approve' ? yesOption(approval) : noOption(approval), holdEpoch)
-      return { ok: true, chat: paneTitle(pane), decision: decision === 'approve' ? 'approve' : 'deny' }
+      const approve = decision === 'approve'
+      if (approve && approval.showWhole) return { error: NEEDS_THE_CARD }
+      const option = approve ? yesOption(approval) : noOption(approval)
+      if (!option) return { error: `This request has no ${approve ? 'Approve' : 'Deny'}. Answer it in the tab.` }
+      await flow.current.answer(pane, thread, id, option, holdEpoch)
+      return { ok: true, chat: paneTitle(pane), decision: approve ? 'approve' : 'deny' }
     },
     read_last_reply: async ({ chat, offset, reply_id }) => {
       const choice = sessionChoice(live.current.agents, String(chat ?? ''))
@@ -1069,9 +1086,15 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
     if (engine.muted) { engine.cancelListening(); if (phaseNow.current === 'listening') go('paused') }
     else if (phaseNow.current === 'paused' || phaseNow.current === 'idle') flow.current.listen(true)
   }
+  // The hint names only the buttons the card shows: a card with no button says to answer in the tab.
+  const approvalYes = approval && yesOption(approval), approvalNo = approval && noOption(approval)
+  const approvalHint = !approval ? '' : !approvalYes && !approvalNo ? 'Answer it in the tab.'
+    : approval.showWhole && approvalYes ? 'Read the whole command, then tap.'
+    : approvalYes && approvalNo ? 'Say approve or deny, or tap.' : approvalNo ? 'Say deny, or tap.' : 'Say approve, or tap.'
   function tapApproval(yes: boolean) {
     if (!approval || !approvalPane) return
     const option = yes ? yesOption(approval) : noOption(approval)
+    if (!option) return
     voice.current?.stopSpeaking()
     void flow.current.choose(approvalPane, approval, option, yes ? 'Approved.' : 'Denied.')
   }
@@ -1173,9 +1196,13 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
 
       {approval && approvalPane && <div className="live-approval" data-no-drag role="group" aria-label={`${paneTitle(approvalPane)} needs your OK`}>
         <h4>Needs your OK <span>{name(approvalPane)}</span></h4>
-        <p>{shortText(approval.text, 220)}</p>
-        <small>Say approve or deny, or tap.</small>
-        <div className="live-row"><button type="button" className="live-deny" onClick={() => tapApproval(false)}>Deny</button><button type="button" className="live-approve" onClick={() => tapApproval(true)}>Approve</button></div>
+        {approval.showWhole ? <p className="live-whole">{approval.text}</p> : <p>{shortText(approval.text, 220)}</p>}
+        {/* Small windows hide the hint beside buttons; a card with no button keeps it: it is the only direction. */}
+        <small data-only={!approvalYes && !approvalNo || undefined}>{approvalHint}</small>
+        {(approvalYes || approvalNo) && <div className="live-row">
+          {approvalNo && <button type="button" className="live-deny" onClick={() => tapApproval(false)}>Deny</button>}
+          {approvalYes && <button type="button" className="live-approve" onClick={() => tapApproval(true)}>Approve</button>}
+        </div>}
       </div>}
 
       <div className="live-controls">

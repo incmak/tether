@@ -49,7 +49,7 @@ const pane = {
   dir: '/srv/example', state: 'Approval', thread: 'original-thread', writable: true,
   approval: { id: 'proof', text_id: 'proof-text', text: 'Publish the proof?', actionable: true, options: [
     { id: '1', text: 'Yes' }, { id: '2', text: 'No' },
-  ] },
+  ], answers: { approve: 1, reject: 2 } },
 }
 const unbound = { error: 'Friday could not check which request you meant. Nothing was decided.' }
 const changed = { error: 'The request in Docs changed after I asked. Nothing was decided.' }
@@ -78,6 +78,8 @@ async function exercise(browser, code, width) {
     await page.goto(origin)
     await page.evaluate(pane => { window.initialPane = pane }, pane)
     await page.addScriptTag({ content: code })
+    // The real Live styles, so the window-size rules apply (B1391 r3: the hint of a card with no button).
+    await page.addStyleTag({ path: path.join(__dirname, 'src', 'Live.css') })
     const stateWith = async (text, ticket) => {
       const state = await page.waitForFunction(({ text, ticket }) => window.friday?.sent.find(({ t, d }) =>
         t === 'state' && d.needs.some(item => item.needs === text) &&
@@ -91,6 +93,13 @@ async function exercise(browser, code, width) {
     const answer = (ticket, decision = 'approve') => page.evaluate(args => window.friday.answer(args), {
       chat: 'Docs', decision, ...(ticket && { pane: pane.id, ticket }),
     })
+    // The approval route records the write before it answers, so the response means the write is in `writes`.
+    const tapped = async locator => { await Promise.all([page.waitForResponse('**/mobile/api/approval'), locator.click()]) }
+    const ticketFor = async id => {
+      const state = await page.waitForFunction(id => window.friday?.sent.findLast(({ t, d }) =>
+        t === 'state' && d.approvals?.some(item => item.ticket.startsWith(`${id}:`))), id)
+      return (await state.jsonValue()).d.approvals.find(item => item.ticket.startsWith(`${id}:`)).ticket
+    }
     const update = async next => {
       await page.evaluate(pane => window.updatePane(pane), next)
       await page.waitForFunction(({ thread, approval }) => {
@@ -134,6 +143,87 @@ async function exercise(browser, code, width) {
     assert.deepEqual(await answer('proof:4', 'deny'), { ok: true, chat: 'Docs', decision: 'deny' })
     assert.deepEqual(writes.slice(1), [{ session: pane.id, thread: 'new-thread', approval: 'proof', choice: '2' }])
     console.log(`Live approval binding, pane updates, thread changes, and reconnect passed at ${width}px`)
+
+    // B1391 r1 #5: Antigravity's "Run this command?" card. Approve never answers the No row and never says Approved for a
+    // No; a card that must be read whole shows every row and takes Approve only by a tap on the card.
+    const command = 'Command\n\nRequesting permission for:\n   curl --version\n\nRun this command?'
+    const agy = { ...pane, agent: 'antigravity', thread: 'agy-thread', approval: { id: 'agy-run', text_id: 'agy-run-text', text: command,
+      actionable: true, showWhole: true, options: [{ id: '1', text: 'Yes, run command' }, { id: '2', text: 'No, cancel' }],
+      answers: { approve: 1, reject: 2 } } }
+    await update(agy)
+    const ticket = await ticketFor('agy-run')
+    const box = page.locator('.live-approval')
+    assert.equal(await box.locator('.live-whole').textContent(), command, 'the whole command, every row')
+    assert.match((await answer(ticket)).error, /Read the whole command on the card/, 'Friday cannot approve it')
+    assert.equal(writes.length, 2)
+    await tapped(box.locator('.live-approve'))
+    assert.equal(writes.length, 3)
+    assert.deepEqual(writes[2], { session: pane.id, thread: 'agy-thread', approval: 'agy-run', choice: '1' })
+
+    const noOnly = { ...agy, approval: { ...agy.approval, id: 'agy-no', options: [{ id: '2', text: 'No, cancel' }],
+      answers: { approve: null, reject: 2 } } }
+    await update(noOnly)
+    const noTicket = await ticketFor('agy-no')
+    assert.equal(await box.locator('.live-approve').count(), 0, 'a No-only card has no Approve button')
+    assert.equal(await box.locator('.live-deny').count(), 1)
+    assert.equal(await box.locator('small').textContent(), 'Say deny, or tap.', 'the hint names only the Deny button')
+    assert.match((await answer(noTicket)).error, /Read the whole command|has no Approve/, 'Approve never answers the No row')
+    assert.equal(writes.length, 3)
+    assert.deepEqual(await answer(noTicket, 'deny'), { ok: true, chat: 'Docs', decision: 'deny' })
+    assert.deepEqual(writes[3], { session: pane.id, thread: 'agy-thread', approval: 'agy-no', choice: '2' })
+    console.log(`Live: the agy command card shows every row, Approve is a tap, and a No-only card has no Approve at ${width}px`)
+
+    // B1391 r2 #3, for every agent: Approve only on a Yes row that the server names as Approve, Deny only on a No row
+    // that the server names as reject, and no button on a card the server cannot answer.
+    const buttons = async () => [await box.locator('.live-deny').count(), await box.locator('.live-approve').count()]
+    const codexRows = (id, first, approve, reject) => ({ ...pane, thread: 'codex-thread', approval: { id, text_id: `${id}-text`,
+      text: 'Would you like to run the following command?\n\n$ touch canary.txt', actionable: true, options: [
+        { id: '1', text: first }, { id: '2', text: 'Yes, proceed (y)' }, { id: '3', text: 'No, and tell Codex what to do differently (esc)' },
+      ], answers: { approve, reject } } })
+    for (const [id, first] of [['codex-cancel', 'Cancel'], ['codex-reject', 'Reject']]) {
+      await update(codexRows(id, first, 2, 3))
+      const ticket = await ticketFor(id)
+      assert.deepEqual(await buttons(), [1, 1], `${first} first, Yes second: Deny and Approve`)
+      const before = writes.length
+      await tapped(box.locator('.live-approve'))
+      assert.deepEqual(writes[before], { session: pane.id, thread: 'codex-thread', approval: id, choice: '2' },
+        `Approve answers the Yes row, never ${first}`)
+      assert.deepEqual(await answer(ticket), { ok: true, chat: 'Docs', decision: 'approve' })
+      assert.equal(writes[before + 1].choice, '2', 'Friday Approve answers the Yes row')
+      await tapped(box.locator('.live-deny'))
+      assert.equal(writes[before + 2].choice, '3', `Deny answers the No row, never ${first}`)
+    }
+    // The server names a row that is not an explicit Yes or No (a renamed row): no button, voice and Friday refuse.
+    await update(codexRows('codex-renamed', 'Cancel', 1, 1))
+    const renamed = await ticketFor('codex-renamed')
+    assert.deepEqual(await buttons(), [0, 0], 'a server Approve on a Cancel row is no Approve')
+    const quiet = writes.length
+    assert.match((await answer(renamed)).error, /has no Approve/)
+    assert.match((await answer(renamed, 'deny')).error, /has no Deny/)
+    assert.equal(writes.length, quiet)
+    // An agy chooser whose footer Tether does not know: the server names no row, so Live shows no button.
+    await update({ ...agy, approval: { ...agy.approval, id: 'agy-unknown', showWhole: false,
+      options: [{ id: '1', text: 'Yes, run command' }, { id: '2', text: 'No, cancel' }], answers: { approve: null, reject: null } } })
+    assert.deepEqual(await buttons(), [0, 0], 'an unknown agy footer has no button')
+    assert.match(await box.locator('small').textContent(), /Answer it in the tab/)
+    // Read-only cards (actionable false) with Yes and No rows the server would otherwise name: no button for any agent.
+    for (const agent of ['claude', 'codex', 'antigravity']) {
+      await update({ ...pane, agent, thread: `${agent}-read-only`, approval: { id: `${agent}-read-only`, text_id: `${agent}-ro`,
+        text: 'Allow this change?', actionable: false, options: [{ id: '1', text: 'Yes' }, { id: '2', text: 'No' }],
+        answers: { approve: 1, reject: 2 } } })
+      assert.deepEqual(await buttons(), [0, 0], `a read-only ${agent} card has no button`)
+      assert.equal(await box.locator('small').textContent(), 'Answer it in the tab.')
+      assert.ok(await box.locator('small').isVisible(), 'a card with no button shows its hint')
+    }
+    assert.equal(writes.length, quiet)
+    // A short window hides the hint beside buttons (Live.css container query), but a card with no button keeps it: it is
+    // the only direction the card gives.
+    const shortWindow = height => page.evaluate(value => { document.querySelector('.live').style.height = value }, height)
+    await shortWindow('420px')
+    assert.equal(await box.locator('small').evaluate(node => getComputedStyle(node).display === 'none'), false,
+      'a card with no button shows its hint in a short window')
+    await shortWindow('')
+    console.log(`Live: Approve and Deny only on server-named Yes and No rows of an actionable card, every agent, at ${width}px`)
   } finally {
     await context.close()
   }

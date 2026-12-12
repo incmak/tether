@@ -27,7 +27,18 @@ The terminal file links (OSC 8) are removed; their visible text stays.
 - `command_120` shows "Run this command?" in 1.5.30. Its layout is the same as in 1.5.25.
 - `command_short_120` and `command_short_50` show the same question in accept-edits mode for `curl --version`, with
   only two rows: `Yes, run command` and `No, cancel`. At 120 columns the status reads
-  `accept-edits · Gemini 4 Neon · medium`; at 50 columns agy drops it. No was answered live on both. Tether keeps
-  this form read-only: Approve was not tried live.
+  `accept-edits · Gemini 4 Neon · medium`; at 50 columns agy drops it. No was answered live on both.
+- The other `command_short_*` captures show the 2-row form in auto mode, where agy asks to run a command outside the
+  sandbox after the sandboxed run failed (B1391):
+  - `command_short_reason_120` and `command_short_reason_50`: a `Reason: ...` paragraph above
+    `Requesting permission for:`. At 50 columns agy cuts the footer at the pane edge and drops the status.
+  - `command_short_review_120`: the footer ends with ` · ctrl+r Review` while agy has an artifact to review.
+  - `command_short_long_120`: a command wrapped over 3 rows. Wrapped rows start at the left edge.
+  - `command_short_cut_80x30`: a longer command, cut to 6 rows that end with `...`.
+  - `command_short_token_100x14`: a 14-row pane. agy drops the `Command` title and cuts a 300-character token
+    with `...`.
+- Tether answers No on the 2-row form whenever the screen matches these captures. It offers Approve only when the
+  whole request is on screen under the `Command` title and the command is the same as the one `run_command` call
+  in the last transcript record. A cut command, or one with a control character, gets No only.
 
 agy 1.5.30 has no file-delete tool (it said so live): a delete is a "Run this command?" request.

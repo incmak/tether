@@ -245,6 +245,73 @@ def live_entry(pids, cwd=None, root=None):
     return {}
 
 
+def owned_transcript(entry):
+    """The transcript of the conversation whose presence lock the entry's agy process holds now, or None (B1391 r1
+    #2). Only that lock proves the conversation is this process's own: a cached report from the same folder can name
+    another conversation, and a pending conversation has no transcript yet. The process must still be the one the
+    entry names, hold exactly one presence lock, for the entry's thread, and the entry's transcript must be that
+    conversation's."""
+    pid = entry.get('owner_pid')
+    if entry.get('pending_conversation') or not pid:
+        return None
+    try:
+        conversations = {(path.stem, found) for path in procinfo.resolved_fds(pid, Path(procinfo.ROOT))
+                         if (found := _presence_root(path)) is not None}
+        started = process_start(pid)
+    except OSError:
+        return None
+    if len(conversations) != 1 or started != entry.get('process_start'):
+        return None
+    conversation, found = conversations.pop()
+    if conversation != entry.get('thread') or not re.fullmatch(r'[a-zA-Z0-9-]+', conversation):
+        return None
+    transcript = str(found / 'brain' / conversation / '.system_generated/logs/transcript.jsonl')
+    return transcript if transcript == entry.get('transcript') else None
+
+
+PENDING_TAIL_LIMIT = 16 << 20
+
+
+def pending_command(transcript):
+    """The command agy waits to run, or None: the CommandLine of the one run_command call in the transcript's last
+    record, a PLANNER_RESPONSE. agy writes that record before it asks "Run this command?" and the step that runs it
+    after the answer (live, 1.5.30). The value is a JSON string (B1391); anything else is None."""
+    if not transcript:
+        return None
+    try:
+        with open(transcript, 'rb') as file:
+            end = file.seek(0, os.SEEK_END)
+            tail, at = b'', end
+            # Read back until the last record starts, up to the limit.
+            while at > 0 and b'\n' not in tail.rstrip(b'\n') and end - at < PENDING_TAIL_LIMIT:
+                at = max(0, at - (1 << 20))
+                file.seek(at)
+                tail = file.read(end - at)
+    except OSError:
+        return None
+    lines = tail.rstrip(b'\n').rsplit(b'\n', 1)
+    if at > 0 and len(lines) < 2:
+        return None  # the last record is longer than the limit
+    try:
+        record = json.loads(lines[-1])
+    except ValueError:
+        return None  # agy is still writing it
+    if not isinstance(record, dict) or record.get('type') != 'PLANNER_RESPONSE':
+        return None
+    calls = record.get('tool_calls')
+    if not isinstance(calls, list) or len(calls) != 1:
+        return None
+    call = calls[0]
+    args = call.get('args') if isinstance(call, dict) and call.get('name') == 'run_command' else None
+    raw = args.get('CommandLine') if isinstance(args, dict) else None
+    if not isinstance(raw, str) or not raw.startswith('"'):
+        return None
+    try:
+        command = json.loads(raw, strict=False)
+    except ValueError:
+        return None
+    return command if isinstance(command, str) else None
+
 
 def _agy_tool_parts(call):
     args = call.get('args') if isinstance(call, dict) and isinstance(call.get('args'), dict) else {}

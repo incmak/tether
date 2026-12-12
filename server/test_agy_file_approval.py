@@ -291,14 +291,18 @@ class FileChooserMismatchTests(unittest.TestCase):
         self.assert_read_only(REVIEW_SCREEN.replace('f full diff · ctrl+r Review', 'ctrl+r Review · f full diff'))
 
 
-class FileChooserKeyTests(unittest.TestCase):
+class ChooserHarness(unittest.TestCase):
+    """Live status and answers on a mocked tmux pane that shows the frames in turn (one per Down)."""
+    mock_verify = True  # False: the subclass gives verify a process tree to check (test_agy_short_command)
+
     def setUp(self):
         self.cache = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, MOBILE_TMUX_CACHE=str(self.cache)))
         self.enterContext(patch.object(paths, 'CACHE', self.cache))
         self.enterContext(patch.object(approval_identity, '_sightings', approval_identity.OrderedDict()))
         self.enterContext(patch.object(approval_identity, '_epoch', 0))
-        self.enterContext(patch.object(terminal, 'verify'))
+        if self.mock_verify:
+            self.enterContext(patch.object(terminal, 'verify'))
         self.entry = {'id': '%679', 'pane_pid': 12, 'pane_start': '100', 'owner_pid': 13, 'writable': True,
                       'agent': 'antigravity', 'thread': 'thread-antigravity', 'agent_version': '1.5.30'}
         self.keys = []
@@ -322,6 +326,8 @@ class FileChooserKeyTests(unittest.TestCase):
         self.assertEqual(status['state'], 'Approval')
         return status['approval']
 
+
+class FileChooserKeyTests(ChooserHarness):
     def test_the_card_keeps_each_diff_row_on_its_own_line(self):
         # Review r1 #6: live status must not join the path and the diff rows into one paragraph.
         text = self.show('create_120')['text'].splitlines()
@@ -430,26 +436,6 @@ class FileChooserKeyTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'An approval appeared'):
                     terminal._antigravity_command_ready(self.entry, self.run_tmux, '/help')
                 self.assertEqual(self.keys, [])
-
-    def test_the_two_row_command_chooser_takes_no_key(self):
-        # Review r3: the live 2-row command chooser (accept-edits mode) stays read-only, as on main before B1359: no
-        # Approve target, no key buttons, and every answer refuses. Its Approve was not tried live; a cut or missing
-        # command row must not get one either (r3 #2).
-        for name in ('command_short_120', 'command_short_50'):
-            text = screen(name)
-            variants = {'as captured': text, 'no command row': text.replace('   curl --version\n', '', 1),
-                        'cut command': text.replace('   curl --version\n', '   curl --ver…\n', 1)}
-            self.assertEqual(len(set(variants.values())), 3)
-            for label, shown_text in variants.items():
-                for answer in ({'action': 'approve'}, {'choice': 1}, {'choice': 2}):
-                    with self.subTest(name=name, variant=label, answer=answer):
-                        shown = self.show(name, shown_text)
-                        self.assertFalse(shown['actionable'])
-                        self.assertEqual(shown['screenKeys'], [])
-                        self.assertIsNone(shown['answers']['approve'])
-                        with self.assertRaises(RuntimeError):
-                            terminal.respond_approval(self.entry, shown['id'], run=self.run_tmux, **answer)
-                        self.assertEqual(self.keys, [])
 
     def test_an_unknown_status_at_the_edge_takes_no_key(self):
         # Review r2 #1: only a known mode, model and effort fill the status; other right-aligned text refuses.

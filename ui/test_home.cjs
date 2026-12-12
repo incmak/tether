@@ -101,6 +101,11 @@ const imports = { './api': apiModule, './AgentBrowser': browserModule }
 const { sendAnswer, answerError, optionForKey, isAnswerKey } = load('useAnswers.ts', imports)
 const { AnswerActions } = load('answers.tsx', imports)
 const approvalItem = needs.inboxItems([approval], {})[0]
+// B1391: Antigravity's "Run this command?" card must be read whole. The Inbox shows one line, so it offers No only.
+const wholeItem = needs.inboxItems([{ ...approval, approval: { ...approval.approval, showWhole: true } }], {})[0]
+assert.equal(wholeItem.yes, undefined, 'a card that must be read whole has no Inbox Yes')
+assert.equal(wholeItem.no, approvalItem.no, 'its No stays')
+console.log('Inbox: a card that must be read whole offers No only')
 // B791: Claude's built-in "Chat about this" row is not an answer. Drop it by kind, or by label for an older server.
 const menuOf = options => needs.inboxItems([{ ...question, attention: { reason: 'menu', menu_verified: 'r', options } }], {})[0].menu
 assert.deepEqual(plain(menuOf([{ id: 1, text: 'Chat about this', kind: 'option' }, { id: 2, text: 'Right-click menu', kind: 'option' }, { id: 3, text: 'Chat about this', kind: 'chat' }]).map(option => [option.id, option.text])),

@@ -35,7 +35,9 @@ export function inboxItems(panes: Pane[], seen: Record<string, number>, selected
       const approval = pane.approval as Approval | null
       // Yes and No only for a request the server can check (it has an id and a cursor). A plan needs reading first.
       if (needs.kind === 'approval' && approval?.id && approval.actionable && approval.options?.length) {
-        item.yes = approval.options.find(option => YES.test(option.text) && !ALWAYS.test(option.text))
+        // The Inbox shows one line: a card that must be read whole (Antigravity's "Run this command?", B1391) gets
+        // its Yes only in the full card.
+        if (!approval.showWhole) item.yes = approval.options.find(option => YES.test(option.text) && !ALWAYS.test(option.text))
         item.no = approval.options.find(option => NO.test(option.text))
       }
       if (needs.kind === 'question' && !approval && pane.attention?.reason === 'menu' && pane.attention.menu_verified && !pane.attention.ask_current?.multi && !pane.attention.trust) {
