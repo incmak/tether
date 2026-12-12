@@ -174,7 +174,9 @@ class CodexImageSubmitTests(unittest.TestCase):
         clock = Clock()
         self.enterContext(own_time(terminal, sleep=clock.sleep, monotonic=clock.monotonic))
         self.visible = ['[Image #1] What is the progress?']
-        self.enterContext(patch.object(terminal, 'prompt_draft', side_effect=lambda *_: self.visible))
+        self.enterContext(patch.object(terminal, 'prompt_draft', side_effect=lambda *_, **__: self.visible))
+        # These tests check Enter. test_codex_0177_frame checks the draft before each later paste on real screens.
+        self.enterContext(patch.object(terminal, '_codex_parts_shown', return_value=True))
 
     def test_pastes_images_and_text_separately_but_keeps_the_unverified_draft(self):
         images = self.images
@@ -239,7 +241,7 @@ class CodexImageSubmitTests(unittest.TestCase):
             if command[1] == 'send-keys':
                 self.visible = []
 
-        def read(*_):
+        def read(*_, **__):
             events.append('read')
             return self.visible
 
@@ -880,7 +882,7 @@ class SubmitTimingTests(unittest.TestCase):
 
     def input_screen(self, draft):
         if self.entry['agent'] == 'codex':
-            return f'› {draft}\n\n  ? for shortcuts\n'
+            return f'› {draft or "Ask Codex to do anything"}\n\n  ? for shortcuts\n'
         return f'──────\n❯ {draft}\n──────\n'
 
     def run_tmux(self, command, **options):
@@ -1498,6 +1500,7 @@ class SubmitTimingTests(unittest.TestCase):
         for version, geometry, exact in (
                 ('v0.172.0', 'tether-width=13\n', True),
                 ('0.172.1', '', False),
+                ('0.172.1', 'tether-width=13\n', False),  # B1323: the width binds the frame, not the wrap
                 ('0.172.0', '', False)):
             with self.subTest(version=version, geometry=geometry):
                 self.reset_pane('codex', 'a foo-\n  barbaz')
@@ -1506,7 +1509,7 @@ class SubmitTimingTests(unittest.TestCase):
                 def run(command, **kwargs):
                     result = self.run_tmux(command, **kwargs)
                     if command[1] == 'capture-pane':
-                        self.assertEqual('tether-width=#{pane_width}' in command, version != '0.172.1')
+                        self.assertIn('tether-width=#{pane_width}', command)  # every Codex write measures the pane
                         result.stdout += geometry
                     return result
 

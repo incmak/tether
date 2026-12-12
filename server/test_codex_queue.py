@@ -301,6 +301,8 @@ class PullBackTests(unittest.TestCase):
                 stdout = screens.popleft()
                 if isinstance(stdout, Exception):
                     raise stdout
+                if 'tether-width=#{pane_width}' in argv:  # tmux answers the width in the same command
+                    stdout += ('' if stdout.endswith('\n') else '\n') + f'tether-width={width}\n'
             elif argv[1] == 'display':
                 if argv[-1] == '#{cursor_x} #{cursor_y}':
                     stdout = '{} {}\n'.format(*probe())
@@ -345,11 +347,11 @@ class PullBackTests(unittest.TestCase):
         preview = rows if preview is None else preview
         before = (f'• Queued follow-up inputs\n  ↳ {preview[0]}\n'
                   + ''.join(f'    {row}\n' for row in preview[1:])
-                  + f'    {edit_hint} edit last queued message\n\n› \n\n  ? for shortcuts\n')
+                  + f'    {edit_hint} edit last queued message\n\n› Ask Codex to do anything\n\n  ? for shortcuts\n')
         start = 4
         after = ('\n' * start + f'› {rows[0]}\n' + ''.join(f'  {row}\n' for row in rows[1:])
                  + '\n  tab to queue message\n')
-        empty = '\n' * start + '› \n\n  ? for shortcuts\n'
+        empty = '\n' * start + '› Ask Codex to do anything\n\n  ? for shortcuts\n'
         return before, after, empty, start
 
     def test_recovers_typed_break_and_soft_wrap_from_identical_rows(self):

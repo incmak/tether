@@ -251,9 +251,10 @@ def _read_web_draft(pane, web_draft, **kwargs):
     return web
 
 
-def _drafts(target, case, styled, run, web_draft, version):
+def _drafts(target, case, styled, run, web_draft, version, pane_width=None):
     try:
-        rows = (terminal_input._captured_draft(target, run, styled, read_only=True, exact=True)
+        # pane_width comes from the same capture, so a Codex frame binds this screen (B1323).
+        rows = (terminal_input._captured_draft(target, run, styled, read_only=True, exact=True, pane_width=pane_width)
                 if case == 'idle' else [])
     except terminal_input.DraftError as exc:
         raise RuntimeError('That tab has an unsent terminal draft that Tether cannot copy exactly, '
@@ -345,7 +346,12 @@ def _tab_identity(entry):
 
 def _capture_screen(target, run, capture, detail):
     options = {'join_wrapped': True} if target['agent'] == 'antigravity' else {}
+    if target['agent'] == 'codex':
+        options = {'draft_width': True}  # the Codex frame rules must span this capture's pane width (B1323)
     styled = capture(target, run, styled=True, **options)
+    detail['pane_width'] = None
+    if target['agent'] == 'codex':
+        styled, detail['pane_width'] = terminal_input.split_pane_width(styled)
     screen = stuck_screen(target, styled)
     detail.update(screen=screen['kind'] if screen else None,
                   digest=screen['digest'] if screen else helper_tabs.digest(prompt_actions.plain(styled)))
@@ -405,7 +411,7 @@ def close(caller, target, record, role, detail, *, fresh, run, status, capture, 
     digest = detail['digest']
     scope = _draft_scope(target, record)
     scoped_web = _read_web_draft(pane, web_draft, scope=scope)
-    drafts = _drafts(target, case, styled, run, web_draft, detail['version'])
+    drafts = _drafts(target, case, styled, run, web_draft, detail['version'], detail['pane_width'])
     title = delegate.source_title(target, fallback=pane)
     who = helper_tabs.visible_name(caller) or caller['id']
     source = _DraftSource(pane, ' '.join(title.splitlines()), helper_tabs._thread(target),
@@ -436,7 +442,8 @@ def close(caller, target, record, role, detail, *, fresh, run, status, capture, 
             live_case, live_styled = inspect(current, info, live_record)
             if (live_case != case or digest != detail['digest'] or live_role != role
                     or _draft_scope(current, live_record) != scope
-                    or _drafts(current, live_case, live_styled, run, web_draft, detail['version']) != drafts
+                    or _drafts(current, live_case, live_styled, run, web_draft, detail['version'],
+                               detail['pane_width']) != drafts
                     or _read_web_draft(pane, web_draft, scope=scope) != scoped_web):
                 raise helper_tabs.Stale('The tab or its drafts changed. Check the tab before closing it.')
         except ERRORS as exc:

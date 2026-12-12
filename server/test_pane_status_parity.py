@@ -57,6 +57,10 @@ def fingerprints():
                                                    # B1214's Codex 0.172.0 rate-limit nudge: test_choice_state,
                                                    # test_tab_tidy and test_terminal_input check them.
                                                    'codex_0.172.0_rate_nudge',
+                                                   # B1323's Codex 0.177.3 ruled composer, approval and trust captures:
+                                                   # test_codex_0177_frame checks them.
+                                                   'codex_0.177.3_composer', 'codex_0.177.3_approval',
+                                                   'codex_0.177.3_trust',
                                                    # B1286's Claude 2.1.340 and 2.1.337 shell-mode captures:
                                                    # test_claude_shell_mode checks them.
                                                    'claude_2.1.340_shell_mode',

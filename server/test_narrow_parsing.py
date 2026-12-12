@@ -28,11 +28,21 @@ class Screen:
         self.commands.append(argv)
         if argv[1] == 'capture-pane':
             output = self.styled if '-e' in argv else terminal.ANSI_SGR.sub('', self.styled)
+            if 'tether-width=#{pane_width}' in argv:  # tmux answers the width in the same command
+                output += ('' if output.endswith('\n') else '\n') + f'tether-width={self.width}\n'
         elif argv[1] == 'display-message':
             output = f'{self.width}\t{self.height}\t80\t40\ttest\tpane\tmanual\n'
         else:
             raise AssertionError(f'Unexpected write: {argv}')
         return subprocess.CompletedProcess(argv, 0, output, '')
+
+
+def box(agent, width):
+    """The rules around a synthetic input: Antigravity's short top rule, or Codex 0.177.3's frame, whose rules span
+    the pane (terminal_input.codex_frame_state). A shorter rule beside a Codex prompt is not a Codex screen."""
+    if agent == 'codex':
+        return '─' * width + '\n', '─' * width
+    return ('────\n' if agent == 'antigravity' else ''), '────'
 
 
 class StyledInputTests(unittest.TestCase):
@@ -65,8 +75,8 @@ class StyledInputTests(unittest.TestCase):
                 for hint in ('Ask about the current project and its tests', 'Another hint with no known wording'):
                     text = hint[:width - 2]
                     with self.subTest(agent=agent, width=width, text=text):
-                        top = '────\n' if agent == 'antigravity' else ''
-                        run = Screen(f'{top}\x1b[1m{marker}\x1b[0m \x1b[2m{text}\x1b[0m\n────\n', width)
+                        top, bottom = box(agent, width)
+                        run = Screen(f'{top}\x1b[1m{marker}\x1b[0m \x1b[2m{text}\x1b[0m\n{bottom}\n', width)
                         self.assertFalse(any(terminal.prompt_draft({'id': '%test', 'agent': agent}, run)))
 
     def test_typed_placeholder_words_are_still_a_draft(self):
@@ -75,8 +85,8 @@ class StyledInputTests(unittest.TestCase):
                 ('codex', '›', 'Ask Codex to do anything'),
                 ('antigravity', '>', 'Auto mode: edits & safe commands')):
             with self.subTest(agent=agent):
-                top = '────\n' if agent == 'antigravity' else ''
-                run = Screen(f'{top}\x1b[1m{marker}\x1b[0m {hint}\n────\n')
+                top, bottom = box(agent, 80)
+                run = Screen(f'{top}\x1b[1m{marker}\x1b[0m {hint}\n{bottom}\n')
                 self.assertEqual(terminal.prompt_draft({'id': '%test', 'agent': agent}, run), [hint])
 
     def test_antigravity_cut_hint_colour_needs_no_mode_words_or_ellipsis(self):
@@ -87,10 +97,10 @@ class StyledInputTests(unittest.TestCase):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             entry = {'id': '%test', 'agent': agent}
             with self.subTest(agent=agent):
-                top = '────\n' if agent == 'antigravity' else ''
-                run = Screen(f'{top}\x1b[2m{marker} a wrapped hint\n  with more words\x1b[0m\n────\n', 20)
+                top, bottom = box(agent, 20)
+                run = Screen(f'{top}\x1b[2m{marker} a wrapped hint\n  with more words\x1b[0m\n{bottom}\n', 20)
                 self.assertFalse(any(terminal.prompt_draft(entry, run)))
-                run = Screen(f'{top}{marker} \x1b[2ma hint\x1b[22m\n  typed continuation\n────\n', 20)
+                run = Screen(f'{top}{marker} \x1b[2ma hint\x1b[22m\n  typed continuation\n{bottom}\n', 20)
                 self.assertTrue(any(terminal.prompt_draft(entry, run)))
 
     def test_colour_parameters_do_not_change_faint_attribute(self):
@@ -326,8 +336,8 @@ class NarrowControlTests(unittest.TestCase):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             with self.subTest(agent=agent), patch.object(terminal, 'verify'), \
                     patch.object(terminal, 'live_status', return_value={'state': 'Idle'}):
-                top = '────\n' if agent == 'antigravity' else ''
-                run = Screen(f'{top}{marker} keep this draft\n────\n', 22)
+                top, bottom = box(agent, 22)
+                run = Screen(f'{top}{marker} keep this draft\n{bottom}\n', 22)
                 with self.assertRaises(terminal.DraftError):
                     model_picker.open_picker({'id': '%test', 'agent': agent}, run=run, sleep=lambda _: None)
                 self.assertTrue(all(argv[1] == 'capture-pane' for argv in run.commands))
@@ -453,6 +463,15 @@ class CapturedScreenTests(unittest.TestCase):
                     top, *rows, end = screen.splitlines()
                     screen = '\n'.join((top, ''.join(rows), end))
                 run = Screen(screen, fixture['width'])
+                rows = terminal.ANSI_SGR.sub('', screen).split('\n')
+                if fixture['agent'] == 'codex' and any(row[:1] not in ('', ' ', '─', '›') for row in rows):
+                    # These replays wrap the input the way tmux soft-wraps a long line: the second row starts in
+                    # column 0 inside the rules. Codex indents its wrapped rows, so this is not a Codex frame and
+                    # Tether refuses before any key (B1323).
+                    with self.assertRaises(RuntimeError) as caught:
+                        terminal.prompt_draft({'id': '%test', 'agent': 'codex'}, run)
+                    self.assertNotIsInstance(caught.exception, terminal.DraftError)
+                    continue
                 draft = terminal.prompt_draft({'id': '%test', 'agent': fixture['agent']}, run)
                 if fixture['agent'] == 'antigravity':
                     self.assertIn('-J', run.commands[0])

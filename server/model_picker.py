@@ -667,8 +667,9 @@ def close(entry, run=subprocess.run, sleep=time.sleep):
 
 
 def open_picker(entry, run=subprocess.run, sleep=time.sleep):
-    from terminal_input import (PROMPT_MARKERS, antigravity_command_screen_ready,
-                                codex_composer_ready, codex_input_box, empty_prompt, live_status, verify)
+    from terminal_input import (PROMPT_MARKERS, DraftError, _captured_draft, antigravity_command_screen_ready,
+                                codex_frame_state, codex_input_box, codex_verified_capture, draft_present, empty_prompt,
+                                live_status, verify)
     verify(entry, run)
     close(entry, run, sleep)  # a picker left open by an earlier attempt would look like an unsent draft
     state = live_status(entry, run)['state']
@@ -677,10 +678,15 @@ def open_picker(entry, run=subprocess.run, sleep=time.sleep):
     empty_prompt(entry, run)
     agent = entry['agent']
     markers = PROMPT_MARKERS[agent]
-    if agent == 'codex' and not codex_composer_ready(visible(entry, run)):
-        raise PickerError('Could not verify the Codex input box. Check the terminal view.')
+    if agent == 'codex':
+        # The capture that authorizes /model also decides that the composer is empty (B1323 review r3 #3).
+        styled, _, start, width = codex_verified_capture(entry, run)
+        if start is None:
+            raise PickerError('Could not verify the Codex input box. Check the terminal view.')
+        if draft_present(_captured_draft(entry, run, styled, read_only=False, verified_box=True, pane_width=width)):
+            raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
 
-    def command_ready(text):
+    def command_ready(text, width=None):
         lines = text.splitlines()
         if agent == 'antigravity':
             return (not picker_open(agent, text)
@@ -688,11 +694,25 @@ def open_picker(entry, run=subprocess.run, sleep=time.sleep):
         start = next((index for index in range(len(lines) - 1, -1, -1) if lines[index].startswith(markers)), None)
         if start is None or lines[start][1:].strip() != '/model' or picker_open(agent, text):
             return False
-        return agent != 'codex' or codex_input_box(lines, start, start + 1, slash_menu=True)
+        if agent != 'codex':
+            return True
+        # In a frame, the closing rule must follow /model: any row between them is more draft (B1323 review r3 #3).
+        frame = codex_frame_state(lines, start, width)
+        return (frame is not None and (not frame or frame[1] == start + 1)
+                and codex_input_box(lines, start, start + 1, slash_menu=True, width=width))
+
+    def codex_command_measured():
+        # Enter rests on one fresh capture whose frame rules span its own pane width (B1323).
+        _, lines, _, width = codex_verified_capture(entry, run)
+        start = next((index for index in range(len(lines) - 1, -1, -1) if lines[index].startswith(markers)), None)
+        if start is not None and width is None and codex_frame_state(lines, start):
+            return False
+        return command_ready('\n'.join(lines), width)
 
     press(entry, '-l', '/model', run=run)
     detail = _agy_screen_detail(entry)
-    if wait_screen(entry, command_ready, run, sleep, REDRAW_TIMEOUT, stable=True) is None:
+    if (wait_screen(entry, command_ready, run, sleep, REDRAW_TIMEOUT, stable=True) is None
+            or agent == 'codex' and not codex_command_measured()):
         raise PickerError('Could not verify /model in the input box. Check the terminal view.' + detail)
     press(entry, 'Enter', run=run)  # exactly one Enter: a second would choose an item
     if wait_screen(entry, lambda text: picker_open(agent, text), run, sleep, COMMAND_TIMEOUT, stable=True) is not None:

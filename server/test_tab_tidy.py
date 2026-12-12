@@ -359,7 +359,7 @@ class TidyTests(unittest.TestCase):
         self.assertEqual(self.events, ['kill'])
         self.assertEqual(self.capture.call_count, 2)
         self.assertEqual(self.draft.call_count, 2)
-        self.assertTrue(all(call.args[2] == 'ready' and call.kwargs == {'read_only': True, 'exact': True}
+        self.assertTrue(all(call.args[2] == 'ready' and call.kwargs == {'read_only': True, 'exact': True, 'pane_width': None}
                             for call in self.draft.call_args_list))
         detail = self.record_detail('done')
         self.assertEqual((detail['authority'], detail['case'], detail['agent'], detail['version'], detail['digest']),
@@ -693,6 +693,26 @@ class TidyTests(unittest.TestCase):
                     self.act()
         self.assertEqual(self.events, [])
         self.close.assert_not_called()
+
+    def test_codex_frame_close_needs_the_width_of_its_own_capture(self):
+        # B1323 review r3 #4: the close itself, not only its draft helper, refuses a Codex 0.177.3 frame whose rules
+        # do not span the width from the same capture, or a capture without that width. No kill on a refusal.
+        self.draft.side_effect = self.real_draft
+        self.target.update(agent='codex', codex_binding='open', agent_version='0.177.3')
+        idle = read('codex_0.177.3_composer', 'idle-60.ansi').rstrip('\n') + '\n'
+        short = idle.replace('─' * 60, '─' * 59)
+        self.assertEqual(short.count('─' * 59), 2)
+        for case, screen in (('short rules, no width', short), ('no width', idle),
+                             ('short rules', short + 'tether-width=60\n'), ('wider pane', idle + 'tether-width=61\n')):
+            with self.subTest(case):
+                self.capture.return_value = screen
+                with self.assertRaisesRegex(RuntimeError, 'could not read the unsent drafts'):
+                    self.act()
+        self.assertEqual(self.events, [])
+        self.close.assert_not_called()
+        self.capture.return_value = idle + 'tether-width=60\n'
+        self.assertEqual(self.act(), {'closed': '%2'})
+        self.assertEqual(self.events, ['kill'])
 
     def test_refuses_missing_project_or_failed_note_write(self):
         self.web_draft.return_value = 'unsent text'

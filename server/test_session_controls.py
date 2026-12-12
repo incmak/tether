@@ -2041,6 +2041,8 @@ class SmallPanePromptTests(unittest.TestCase):
                 self.assertEqual(kwargs.get('timeout'), 5)
             if command == 'capture-pane':
                 out = self.SCREEN if screen is None else screen
+                if 'tether-width=#{pane_width}' in argv:  # tmux answers the width in the same command
+                    out += ('' if out.endswith('\n') else '\n') + 'tether-width=100\n'
             elif command == 'display-message':
                 out = f'100\t{height}\t100\t{window_height or height}\twork\tBugs\t{sizing}\n'
             elif command == 'list-windows':
@@ -2049,6 +2051,14 @@ class SmallPanePromptTests(unittest.TestCase):
                 self.fail(f'Unexpected tmux command: {argv}')
             return subprocess.CompletedProcess(argv, 0, stdout=out)
         return run, calls
+
+    @staticmethod
+    def box(agent):
+        """The rules around a synthetic input. Codex 0.177.3's frame spans the 100-column pane of run_pane
+        (terminal_input.codex_frame_state); a shorter rule beside a Codex prompt is not a Codex screen."""
+        if agent == 'codex':
+            return '─' * 100 + '\n', '─' * 100
+        return ('────\n' if agent == 'antigravity' else ''), '────'
 
     def test_short_pane_applies_size_and_retries_once_for_each_agent(self):
         for agent in ('claude', 'codex', 'antigravity'):
@@ -2063,12 +2073,13 @@ class SmallPanePromptTests(unittest.TestCase):
     def test_repair_reveals_prompt_and_preserves_existing_draft(self):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             with self.subTest(agent=agent):
-                top = '────\n' if agent == 'antigravity' else ''
+                top, bottom = self.box(agent)
                 small_run, calls = self.run_pane()
                 repaired = False
                 def run(argv, **kwargs):
                     if repaired and argv[1] == 'capture-pane':
-                        return subprocess.CompletedProcess(argv, 0, f'{top}{marker} existing draft\n────\n')
+                        return subprocess.CompletedProcess(argv, 0, f'{top}{marker} existing draft\n{bottom}\n'
+                                                           + ('tether-width=100\n' if agent == 'codex' else ''))
                     return small_run(argv, **kwargs)
                 def repair(received_run):
                     nonlocal repaired
@@ -2083,8 +2094,8 @@ class SmallPanePromptTests(unittest.TestCase):
     def test_visible_draft_in_a_short_pane_is_preserved_without_resizing(self):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             with self.subTest(agent=agent):
-                top = '────\n' if agent == 'antigravity' else ''
-                run, calls = self.run_pane(screen=f'{top}{marker} existing draft\n────\n')
+                top, bottom = self.box(agent)
+                run, calls = self.run_pane(screen=f'{top}{marker} existing draft\n{bottom}\n')
                 self.assertEqual(terminal.prompt_draft({'id': '%1', 'agent': agent}, run), ['existing draft'])
                 self.assertEqual([argv[1] for argv in calls], ['capture-pane'])
 
@@ -2101,8 +2112,10 @@ class SmallPanePromptTests(unittest.TestCase):
     def test_visible_prompt_needs_no_size_query_even_in_a_short_pane(self):
         for agent, marker in (('claude', '❯'), ('codex', '›'), ('antigravity', '>')):
             with self.subTest(agent=agent):
-                footer = '' if agent == 'antigravity' else 'status\n'
-                run, calls = self.run_pane(screen=f'output\n────\n{marker}\n────\n{footer}')
+                footer = {'antigravity': '', 'codex': '  ? for shortcuts\n'}.get(agent, 'status\n')
+                top, bottom = self.box(agent)
+                top = top or '────\n'
+                run, calls = self.run_pane(screen=f'output\n{top}{marker}\n{bottom}\n{footer}')
                 self.assertFalse(any(terminal.prompt_draft({'id': '%1', 'agent': agent}, run)))
                 self.assertEqual([argv[1] for argv in calls], ['capture-pane'])
 

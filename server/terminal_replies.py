@@ -309,7 +309,7 @@ def reply_block(before, after):
         # The input box must verify by its footer: a picker's selected row ("› 2. ...") also starts with "›".
         rows = [line.rstrip() for line in screen.splitlines()]
         index = terminal_input.codex_composer_row(rows)
-        return None if index is None else rows[:index]
+        return None if index is None else terminal_input.codex_unframed(rows, index)[:index]
 
     old, new = above_input(before), above_input(after)
     if old is None or new is None:

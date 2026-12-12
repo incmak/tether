@@ -507,8 +507,10 @@ class RestartTests(unittest.TestCase):
             with self.subTest(capture=capture), patch.dict(self.entry, agent=agent):
                 self.screen = (FIXTURES / capture).read_text()
                 terminal_input.empty_prompt(self.entry, self.events.run, read_only=True)
+                # A Codex read takes the pane width in the same tmux command: frame rules must span it (B1323).
+                width = [';', 'display-message', '-p', '-t', '%7', 'tether-width=#{pane_width}'] * (agent == 'codex')
                 self.assertEqual(self.events.run.call_args.args[0],
-                                 [paths.TMUX, 'capture-pane', '-e', '-p', '-t', '%7'])
+                                 [paths.TMUX, 'capture-pane', '-e', '-p', '-t', '%7', *width])
         self.assertEqual(self.writes(), [])
 
     def test_named_rule_needs_a_matching_input_box(self):

@@ -1667,6 +1667,9 @@ cwd = "worker"
                     repo, width = 'project', 60 if '60col' in file.stem else 120  # The footer ends with the folder.
                 elif source == 'codex_0.170.0_queue':
                     cwd = '/tmp/b479'  # The idle capture's folder, as its footer shows.
+                elif source == 'codex_0.177.3_composer':  # B1323: the test tab's worktree, at 120 and 60 columns.
+                    cwd, repo = '~/work/sample-wt/x9999-codex-0177-screen', 'x9999-codex-0177-screen'
+                    width = 60 if file.stem.endswith('-60') else 120
                 elif source.startswith('codex') and 'working' in source:
                     cwd = '~/.cache/b559p' if 'tip_kept' in file.stem else '~/proj'
                 facts = facts or (cwd, repo, 'main', width)

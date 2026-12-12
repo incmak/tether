@@ -8,8 +8,8 @@ import time
 
 from model_picker import codex_effort_id
 from choice_state import terminal_columns
-from terminal_input import (ANSI_SGR, CLAUDE_SHELL_HINT, claude_input_box_bottom, claude_shell_row, codex_composer_row,
-                            dim_prompt_text)
+from terminal_input import (ANSI_SGR, CLAUDE_SHELL_HINT, _codex_composer_end, claude_input_box_bottom, claude_shell_row,
+                            codex_composer_row, codex_unframed, dim_prompt_text)
 
 RULE = re.compile(r'^─+')
 EFFORT = re.compile(r'[○◔◐◕●]\s*(low|medium|high|xhigh|max)\b', re.I)
@@ -44,7 +44,8 @@ def codex_screen(screen):
     """Only the bottom status line, never percentages quoted in conversation text."""
     lines = ANSI_SGR.sub('', screen).splitlines()
     if (start := codex_composer_row(lines)) is not None:
-        end = next(i for i in range(start + 1, len(lines)) if not lines[i].strip())
+        end = _codex_composer_end(lines, start)
+        lines = codex_unframed(lines, start)
         status = [line.strip() for line in lines[end + 1:] if line.strip()][:-1]
         if len(status) > 1 and CODEX_MODEL.match(status[0]):
             # A verified composer footer can wrap the context field onto another physical row.

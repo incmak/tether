@@ -9,7 +9,7 @@ import time
 import detection_rules
 import paths
 import terminal_input
-from terminal_input import _agent_version, _terminal_columns, codex_composer_row
+from terminal_input import _agent_version, _terminal_columns, codex_composer_row, codex_unframed
 
 TITLES = (
     ('steer', 'Messages to be submitted after next tool call'),
@@ -147,10 +147,11 @@ def _read_entries(body, kind, entries, width, *, include_rows):
 def _parse_with_key(plain_screen, width, *, include_rows=False):
     """Return (entries, key text) or a short refusal reason. Optionally keep the raw preview rows."""
     lines = plain_screen.splitlines()
-    composer = codex_composer_row(lines)
+    composer = codex_composer_row(lines, width)
     if composer is None:
         # This layout can establish an empty queue only. All entries require the footer check.
         return ([], None) if _restored_draft(lines) else 'unverified composer'
+    lines = codex_unframed(lines, composer, width)
 
     bottom = composer - 1
     # Codex can leave a composer padding row in addition to the preview separator.
@@ -240,15 +241,30 @@ def _pane_number(entry, field, run):
 
 
 def _draft_start(entry, draft, run):
-    # The poll returned text rows without a screen offset. Bind cursor checks to the same draft.
-    styled = terminal_input.capture(entry, run, styled=True)
-    screen = terminal_input.ANSI_SGR.sub('', styled)
-    lines = screen.splitlines()
-    start = codex_composer_row(lines)
-    if (start is not None and not terminal_input.approval(screen)
-            and terminal_input.codex_draft_rows(entry, styled, lines, start, raw=True) == draft):
+    # The poll returned text rows without a screen offset. Bind cursor checks to the same draft, and the frame to
+    # the pane width of this same capture (terminal_input.codex_verified_capture).
+    styled, lines, start, width = terminal_input.codex_verified_capture(entry, run)
+    if (start is not None and not terminal_input.approval('\n'.join(lines))
+            and terminal_input.codex_draft_rows(entry, styled, lines, start, raw=True, width=width) == draft):
         return start
     return None
+
+
+def _composer_empty(entry, styled, lines, start, width):
+    """True only in the one empty state that every Codex capture shows: Codex replaces a draft with the pulled-back
+    message. The prompt row shows the placeholder, the composer ends on the next row (the closing rule of the frame,
+    terminal_input.codex_frame_state, or the blank padding row), and the footer starts right after it. A bare prompt
+    row, blank rows inside the frame, or extra blank rows before the footer are a blank-only draft (B1323)."""
+    if any(terminal_input.codex_draft_rows(entry, styled, lines, start, width=width)):
+        return False
+    if terminal_input.codex_blank_only(lines, start, start + 1):
+        return False
+    end = terminal_input._codex_composer_end(lines, start, width)
+    rows = codex_unframed(lines, start, width)
+    footer = next((i for i in range(len(rows), end, -1) if rows[i - 1].strip()), end)
+    while footer > end and rows[footer - 1].strip():
+        footer -= 1
+    return end == start + 1 and footer == end + 1 and not rows[end].strip()
 
 
 def _draft_kept(entry):
@@ -356,20 +372,17 @@ def pull_back(entry, expect, count, run=subprocess.run, sleep=time.sleep, *, sta
     if not isinstance(expect, str) or not expect or type(count) is not int or count <= 0:
         raise ValueError('Select the last queued message first.')
     terminal_input.verify(entry, run, leave_copy_mode=True)
-    styled = terminal_input.capture(entry, run, styled=True)
+    # The width comes from the same tmux command as the screen, so the frame rules bind this capture (B1323).
+    styled, width = terminal_input.capture_with_width(entry, run)
     screen = terminal_input.ANSI_SGR.sub('', styled)
-    try:
-        width = _pane_number(entry, '#{pane_width}', run)
-    except ValueError:
-        width = 0
-    if width <= len(INDENT):
+    if width is None or width <= len(INDENT):
         raise RuntimeError('Tether could not read the Codex pane width. Check the terminal.')
     if terminal_input.approval(screen):
         raise RuntimeError('Respond to the pending approval before pulling back a queued message.')
 
     lines = screen.splitlines()
-    start = codex_composer_row(lines)
-    if start is not None and any(terminal_input.codex_draft_rows(entry, styled, lines, start)):
+    start = codex_composer_row(lines, width)
+    if start is not None and not _composer_empty(entry, styled, lines, start, width):
         raise terminal_input.DraftError('There is an unsent draft in the Codex input. Tether pulls a queued message '
                                         'back only into an empty input, because Codex replaces the draft.')
     result = 'unverified composer' if start is None else _parse_with_key(screen, width, include_rows=True)
