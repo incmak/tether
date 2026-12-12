@@ -218,6 +218,92 @@ class LinuxProcTests(unittest.TestCase):
             self.verify(clock=lambda: now, pane_reader=panes)
 
 
+class LocateTests(unittest.TestCase):
+    """B1379: locate fails closed. Only a socket of another user (a proxy such as Tailscale Serve) returns None."""
+    setUp, process, socket_row = LinuxProcTests.setUp, LinuxProcTests.process, LinuxProcTests.socket_row
+
+    def locate(self, **kwargs):
+        readers = dict(proc=self.proc, clock=lambda: 0, pane_reader=lambda remaining: PANES)
+        readers.update(kwargs)
+        return caller_pane.locate(handler(), **readers)
+
+    def test_same_user_holder_inside_or_outside_a_pane(self):
+        self.process(12, 10, holder=True)
+        self.assertEqual(self.locate(), (12, '%1'))
+        self.process(12, 1)
+        self.assertEqual(self.locate(), (12, None))
+
+    def test_a_socket_of_another_user_is_a_proxy(self):
+        for uid in (0, UID + 1, 1000000):
+            with self.subTest(uid=uid):
+                self.tcp.write_text('header\n' + self.socket_row(uid))
+                self.assertIsNone(self.locate())
+
+    def test_unknown_without_an_established_row(self):
+        self.process(10, 1, holder=True)
+        closing = self.socket_row(UID).replace(' 01 ', ' 06 ')
+        for tcp in ('header\n', 'header\n' + closing, 'header\n' + self.socket_row(UID, hosts=('0200007F', '0100007F'))):
+            with self.subTest(tcp=tcp):
+                self.tcp.write_text(tcp)
+                with self.assertRaises(caller_pane.Unknown):
+                    self.locate()
+
+    def test_unknown_when_the_socket_tables_cannot_be_read(self):
+        self.process(10, 1, holder=True)
+
+        def read(path):
+            if path.endswith(('/net/tcp', '/net/tcp6')):
+                raise PermissionError(path)
+            return procinfo.read_text(path)
+
+        with self.assertRaises(caller_pane.Unknown):
+            self.locate(read_text=read)
+        self.tcp.unlink()
+        self.tcp6.unlink()
+        with self.assertRaises(caller_pane.Unknown):
+            self.locate()
+
+    def test_one_unreadable_table_refuses_even_with_a_proxy_row_in_the_other(self):
+        # A root-owned row would pass as a proxy. The row of this socket may sit in the table that failed.
+        self.tcp.write_text('header\n' + self.socket_row(0))
+        for failing in ('/net/tcp', '/net/tcp6'):
+            with self.subTest(failing=failing):
+                def read(path):
+                    if path.endswith(failing):
+                        raise PermissionError(path)
+                    return procinfo.read_text(path)
+
+                with self.assertRaises(caller_pane.Unknown):
+                    self.locate(read_text=read)
+        self.tcp6.unlink()  # no IPv6 at all: the tcp table alone decides
+        self.assertIsNone(self.locate())
+        self.tcp.unlink()
+        with self.assertRaises(caller_pane.Unknown):
+            self.locate()
+
+    def test_a_truncated_matching_row_refuses_even_beside_a_valid_row(self):
+        valid = self.socket_row(0)
+        truncated = valid.rsplit(' ', 1)[0] + '\n'  # 9 fields: no inode
+        for tcp in (truncated, valid + truncated, truncated + valid):
+            with self.subTest(tcp=tcp):
+                self.tcp.write_text('header\n' + tcp)
+                with self.assertRaises(caller_pane.Unknown):
+                    self.locate()
+
+    def test_unknown_for_a_bad_owner_field_or_two_rows(self):
+        self.process(10, 1, holder=True)
+        bad = self.socket_row(UID).replace(f' {UID} 0 ', ' x 0 ')
+        for tcp in ('header\n' + bad, 'header\n' + self.socket_row(UID) + self.socket_row(UID + 1)):
+            with self.subTest(tcp=tcp):
+                self.tcp.write_text(tcp)
+                with self.assertRaises(caller_pane.Unknown):
+                    self.locate()
+
+    def test_unknown_when_no_process_holds_a_same_user_socket(self):
+        with self.assertRaises(caller_pane.Unknown):
+            self.locate()
+
+
 class DarwinTests(unittest.TestCase):
     def test_lsof_owner_is_checked_against_fresh_parent_links(self):
         output = 'p32\nn[::1]:55001->[::1]:47123\np12\nn127.0.0.1:55001->127.0.0.1:47123\n'

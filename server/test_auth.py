@@ -277,7 +277,9 @@ class AuthTests(unittest.TestCase):
                 self.assertEqual(response.status, status)
         response, _ = self.request('POST', path, '{}', {**headers, 'Origin': 'https://evil.test'})
         self.assertEqual(response.status, 403)
-        response, _ = self.request('POST', path, '{}', headers)
+        # The browser through Tailscale Serve: a socket of another user, in no tmux pane (B1379).
+        with mock.patch.object(server.caller_pane, 'locate', return_value=None):
+            response, _ = self.request('POST', path, '{}', headers)
         self.assertEqual(response.status, 400)  # the authenticated request reaches the discard validator
 
     def test_terminal_ime_script_requires_sign_in(self):
@@ -356,7 +358,9 @@ class AuthTests(unittest.TestCase):
             connection.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi')
             connection.close()
         threading.Thread(target=serve, daemon=True).start()
-        with mock.patch.object(server, 'TTYD_PORT', upstream.getsockname()[1]):
+        # The test runner may sit in a tmux pane; the browser here comes through a proxy of another user (B1379).
+        with mock.patch.object(server, 'TTYD_PORT', upstream.getsockname()[1]), \
+                mock.patch.object(server.answer_gate.caller_pane, 'locate', return_value=None):
             self.assertEqual(self.request('GET', '/terminal/live/')[0].status, 302)
             self.assertEqual(seen, [])
             cookie = self.sign_in(auth.token())[0].getheader('Set-Cookie').split(';')[0]

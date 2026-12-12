@@ -609,8 +609,10 @@ class OfficeTests(unittest.TestCase):
         self.enable()
         http = self.serve(server.Handler)
         editor = self.serve(server.OfficeOriginHandler)
+        # The runner may sit in a tmux pane; the browser here comes through a proxy of another user (B1379).
         with mock.patch.object(auth, 'signed_in', return_value=True), \
-                mock.patch.object(server, 'TTYD_PORT', upstream.server_port):
+                mock.patch.object(server, 'TTYD_PORT', upstream.server_port), \
+                mock.patch.object(server.answer_gate.caller_pane, 'locate', return_value=None):
             for listener, route in ((editor, '/socket?x=1'), (http, '/terminal/live/socket?x=1')):
                 with socket.create_connection(('127.0.0.1', listener.server_port), timeout=3) as connection:
                     head = f'GET {route} HTTP/1.1\r\nHost: tether.test\r\nOrigin: http://tether.test\r\nCookie: private\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n'

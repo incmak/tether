@@ -43,12 +43,24 @@ def _panes(output):
     return panes, pids
 
 
-def verify(handler, claimed, *, pane_reader=_pane_list, clock=time.monotonic, proc=procinfo.ROOT,
-           read_text=procinfo.read_text, list_dir=procinfo.list_dir, read_link=procinfo.read_link,
-           uid_of=procinfo.uid_of, uid=None):
+def verify(handler, claimed, **readers):
     """Verify a pane claim against the socket holder and fresh process ancestry."""
     if not isinstance(claimed, str) or not PANE.fullmatch(claimed):
         raise Mismatch
+    found = locate(handler, **readers)
+    if found is None:
+        raise Unknown
+    if found[1] != claimed:
+        raise Mismatch
+
+
+def locate(handler, *, pane_reader=_pane_list, clock=time.monotonic, proc=procinfo.ROOT,
+           read_text=procinfo.read_text, list_dir=procinfo.list_dir, read_link=procinfo.read_link,
+           uid_of=procinfo.uid_of, uid=None):
+    """Return (pid, pane) of the process of this user that holds the loopback socket, or None when another user
+    owns the socket (a proxy such as Tailscale Serve). pane is None outside all tmux panes.
+    Raise Mismatch for a peer that is not loopback and Unknown when the lookup did not finish.
+    On macOS, lsof cannot tell a socket of another user from a failed lookup: both return None (B1393)."""
     deadline = clock() + 2
 
     def remaining():
@@ -67,14 +79,21 @@ def verify(handler, claimed, *, pane_reader=_pane_list, clock=time.monotonic, pr
         if procinfo.DARWIN:
             pid = procinfo.socket_owner(peer_port, local_port, uid, addresses=addresses, timeout=min(1, remaining()))
             if pid is None:
-                raise Unknown
+                return None
             panes, _ = _panes(pane_reader(min(1, remaining())))
             parents = procinfo.darwin_parents(min(1, remaining()))
             actual = procinfo.pane_for_pid(pid, panes, parents.__getitem__, remaining)
         else:
             proc = os.fspath(proc)
-            inode = procinfo.tcp_socket_inode(peer_port, local_port, uid, proc, read=read_text,
-                                             check=remaining, addresses=addresses)
+            # Fail closed (B1379): no row, a socket that is not established or an unreadable table is Unknown.
+            # Only a row owned by another user, such as tailscaled for Tailscale Serve, is a proxy.
+            rows = procinfo.tcp_socket_rows(peer_port, local_port, proc, read=read_text, check=remaining,
+                                            addresses=addresses)
+            if len(rows) != 1:
+                raise Unknown
+            owner, inode = rows[0]
+            if owner != uid:
+                return None
             if not inode or inode == '0':
                 raise Unknown
             panes, _ = _panes(pane_reader(min(1, remaining())))
@@ -103,8 +122,7 @@ def verify(handler, claimed, *, pane_reader=_pane_list, clock=time.monotonic, pr
         remaining()
     except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError) as exc:
         raise Unknown from exc
-    if actual != claimed:
-        raise Mismatch
+    return pid, actual
 
 
 def gate(handler, claimed, *, verify=verify) -> bool:

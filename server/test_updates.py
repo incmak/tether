@@ -539,6 +539,8 @@ class UpdateEndpointTests(unittest.TestCase):
 
     def test_post_success_and_refusal(self):
         data = dict(state='running', target='0.2.0', error='', started_at=time.time())
+        # The browser, in no tmux pane: an update is Mak's decision (B1379).
+        self.enterContext(mock.patch.object(self.server.caller_pane, 'locate', return_value=None))
         with mock.patch.object(updates, 'start', return_value=data) as start:
             self.assertEqual(self.post({'version': '0.2.0'}, **self.headers()), (202, {'run': data}))
             start.assert_called_once_with('0.2.0')

@@ -1372,6 +1372,7 @@ class HttpRoundtripTests(unittest.TestCase):
                 with patch.object(bridge, 'pending', store), patch.object(bridge, 'enabled', return_value=True), \
                         patch.object(server, 'choose', return_value=entry), patch.object(bridge, 'verify_entry', return_value=SOCKET), \
                         patch.object(auth, 'TOKEN_FILE', token), patch.object(auth, 'MODE', 'token'), \
+                        patch.object(server.caller_pane, 'locate', return_value=None), \
                         patch.object(store, 'register', side_effect=signal_registration):
                     worker.start()
                     try:

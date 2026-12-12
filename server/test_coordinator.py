@@ -2257,6 +2257,8 @@ class BrowserRoleRoute(unittest.TestCase):
         self.enterContext(patch.object(server, 'fresh_status', self.world.fresh_status))
         self.enterContext(patch.object(server.subprocess, 'run', self.world.tmux))
         self.send = self.enterContext(patch.object(server, 'send_text', side_effect=self.send_text))
+        # The browser, in no tmux pane: coordinator-role is Mak's choice (B1379).
+        self.enterContext(patch.object(server.caller_pane, 'locate', return_value=None))
 
     def send_text(self, entry, text, state, *, held):
         self.assertTrue(held)
@@ -2268,7 +2270,7 @@ class BrowserRoleRoute(unittest.TestCase):
         handler.command = 'POST'
         handler.path = '/mobile/api/coordinator-role'
         handler.headers = {'Host': 'tether.test', 'Origin': origin, 'Content-Length': str(len(body)),
-                           'X-Codex-Mobile': header, 'X-Tether-Hook': self.server.auth.session_value()}
+                           'X-Codex-Mobile': header}
         if cookie:
             handler.headers['Cookie'] = f'{self.server.auth.COOKIE}={self.server.auth.session_value()}'
         handler.client_address = ('127.0.0.1', 0)

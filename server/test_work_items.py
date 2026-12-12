@@ -665,6 +665,20 @@ class Cli(unittest.TestCase):
         code, out, _ = self.run_cli('list')
         self.assertIn('T-001 [Needs you]', out)
 
+    def test_an_agent_stage_report_keeps_the_agent_as_actor(self):
+        # B1379: the HTTP work/stage route is Mak's only. An agent reports its stage here, without HTTP.
+        self.run_cli('project', 'add', '--name', 'shop', '--prefix', 'T', '--folder', '/srv/shop')
+        self.run_cli('new', 'Login fails', '--project', 'shop')
+        with mock.patch('urllib.request.urlopen') as urlopen, mock.patch('http.client.HTTPConnection') as http:
+            code, out, _ = self.run_cli('stage', 'T-001', 'building', '--text', 'starting')
+        self.assertEqual(code, 0, out)
+        urlopen.assert_not_called()
+        http.assert_not_called()
+        item = work_items.find('T-001')[1]
+        self.assertEqual(item['stage'], 'building')
+        self.assertEqual(item['history'][-1]['by'], 'agent')
+        self.assertIn('starting', item['history'][-1]['text'])
+
     def test_ask_outside_a_tab_fails(self):
         self.run_cli('project', 'add', '--name', 'shop', '--prefix', 'T', '--folder', '/srv/shop')
         self.run_cli('new', 'Login fails', '--project', 'shop')

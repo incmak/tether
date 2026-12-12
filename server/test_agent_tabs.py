@@ -14,6 +14,7 @@ from urllib.error import HTTPError, URLError
 
 import agent_tab_cli as cli
 import agent_tabs
+import answer_gate
 import antigravity_provider as agy_provider
 import audit
 import auth
@@ -98,14 +99,15 @@ class AgentTabsTests(unittest.TestCase):
             yield 'gabcdef12', 'Task', owner
         self.enterContext(patch.object(agent_tabs, '_start_group', start_group))
 
-    def request(self, payload, headers=None, peer='127.0.0.1', denied=False, path=agent_tabs.PATH):
+    def request(self, payload, headers=None, peer='127.0.0.1', denied=False, path=agent_tabs.PATH, hook=True):
         handler = object.__new__(server.Handler)
         handler.path, handler.command = path, 'POST'
         handler.client_address = (peer, 1234)
         encoded = json.dumps(dict({'session': '%12'}, **payload)).encode()
         handler.rfile = io.BytesIO(encoded)
         handler.headers = {'Host': 'localhost', 'Origin': 'http://localhost', 'X-Codex-Mobile': '1',
-                           'X-Tether-Hook': 'test-credential', 'Content-Length': str(len(encoded)), **(headers or {})}
+                           **({'X-Tether-Hook': 'test-credential'} if hook else {}),
+                           'Content-Length': str(len(encoded)), **(headers or {})}
         if denied is not None:
             handler.deny = Mock(return_value=denied)
         handler.respond = Mock()
@@ -227,7 +229,9 @@ class AgentTabsTests(unittest.TestCase):
             return {'linked': True}
         with patch.object(agent_tabs, 'link_pair', side_effect=link_pair) as link:
             for path in ('/mobile/api/review-link', agent_tabs.PATH):
-                self.assertEqual(self.request({'action': 'link', 'worker': '%12', 'reviewer': '%13'}, path=path),
+                # B1379: review-link is Mak's (it resets the round cap); agents link through agent-tab.
+                self.assertEqual(self.request({'action': 'link', 'worker': '%12', 'reviewer': '%13'}, path=path,
+                                              hook=path == agent_tabs.PATH),
                                  (200, {'linked': True}))
             self.assertEqual(link.call_count, 2)
             self.assertEqual([call.kwargs for call in link.call_args_list], [{'reset': True}, {}])
@@ -236,14 +240,14 @@ class AgentTabsTests(unittest.TestCase):
     def test_browser_link_route_success_errors_auth_and_size(self):
         path = '/mobile/api/review-link'
         self.assertIn(path, server.TMUX_WRITES)
-        self.assertEqual(self.request({'worker': '%12', 'reviewer': '%13'}, path=path), (200, {'linked': True}))
+        self.assertEqual(self.request({'worker': '%12', 'reviewer': '%13'}, path=path, hook=False), (200, {'linked': True}))
         self.assertEqual(review_links.reviewed_by(), {'%12': ['%13']})
-        self.assertEqual(self.request({'worker': '%12', 'reviewer': '%13'}, path=path),
+        self.assertEqual(self.request({'worker': '%12', 'reviewer': '%13'}, path=path, hook=False),
                          (400, {'error': 'That review link already exists.'}))
         for headers in ({'Origin': 'https://evil.test'}, {'X-Codex-Mobile': ''}):
-            self.assertEqual(self.request({'worker': '%12', 'reviewer': '%14'}, headers=headers, path=path)[0], 403)
-        self.assertIsNone(self.request({'worker': '%12', 'reviewer': '%14'}, denied=True, path=path))
-        self.assertEqual(self.request({'worker': '%12', 'reviewer': '%14', 'padding': 'x' * 65536}, path=path)[0], 413)
+            self.assertEqual(self.request({'worker': '%12', 'reviewer': '%14'}, headers=headers, path=path, hook=False)[0], 403)
+        self.assertIsNone(self.request({'worker': '%12', 'reviewer': '%14'}, denied=True, path=path, hook=False))
+        self.assertEqual(self.request({'worker': '%12', 'reviewer': '%14', 'padding': 'x' * 65536}, path=path, hook=False)[0], 413)
         self.assertEqual(review_links.reviewed_by(), {'%12': ['%13']})
         self.run.assert_not_called()
 
@@ -716,7 +720,7 @@ class AgentTabsTests(unittest.TestCase):
                                    for row in audit.query(kinds=['tab.done'])['entries']])
 
             self.assertEqual(self.request({'pane': '%12', 'thread': THREAD, 'done': False},
-                                          {'X-Tether-Client': 'web'}, path='/mobile/api/task-tree/done'),
+                                          {'X-Tether-Client': 'web'}, path='/mobile/api/task-tree/done', hook=False),
                              (200, {'ok': True}))
             rows = audit.query(kinds=['tab.done'])['entries']
         self.assertEqual(len(rows), 3)
@@ -759,7 +763,7 @@ class AgentTabsTests(unittest.TestCase):
         with patch.object(audit.paths, 'CONFIG', self.root), \
                 patch.object(audit, '_tab_name', return_value=(None, None)):
             pair = {'worker': '%12', 'reviewer': '%13'}
-            self.assertEqual(self.request(pair, headers, path='/mobile/api/review-link')[0], 200)
+            self.assertEqual(self.request(pair, headers, path='/mobile/api/review-link', hook=False)[0], 200)
             self.assertEqual(self.request({'action': 'stop', **pair}, headers)[0], 200)
             self.assertEqual(self.request({'action': 'stop', **pair}, headers)[1], {'stopped': False})
             entries = audit.query()['entries']
@@ -947,7 +951,7 @@ class AgentTabsTests(unittest.TestCase):
         self.assertEqual(self.request(dict(action='hold', **pair)), (200, {'held': True}))
         error = 'That review link is on hold. The worker or reviewer tab can resume it, or you can stop it.'
         self.assertEqual(self.request(dict(action='link', **pair)), (400, {'error': error}))
-        self.assertEqual(self.request(pair, path='/mobile/api/review-link'), (400, {'error': error}))
+        self.assertEqual(self.request(pair, path='/mobile/api/review-link', hook=False), (400, {'error': error}))
         self.assertEqual(self.request(dict(action='stop', **pair)), (200, {'stopped': True}))
         self.assertEqual(review_links.reviewed_by(), {})
 
@@ -982,17 +986,21 @@ class AgentTabsTests(unittest.TestCase):
             for headers, status in (({}, 401), (dict(cookie, Origin='https://evil.test'), 403),
                                     (dict(cookie, **{'X-Codex-Mobile': ''}), 403)):
                 with self.subTest(status=status, headers=headers):
-                    self.assertEqual(self.request(payload, headers, denied=None, path=path)[0], status)
+                    self.assertEqual(self.request(payload, headers, denied=None, path=path, hook=False)[0], status)
             self.fresh.assert_not_called()
             self.assertEqual(self.request(dict(payload, action='grant'), path=agent_tabs.PATH)[0], 400)
-            self.assertEqual(self.request(dict(payload, thread=None), cookie, denied=None, path=path),
+            self.assertEqual(self.request(dict(payload, thread=None), cookie, denied=None, path=path, hook=False),
                              (400, {'error': 'The worker conversation changed. Reload and try again.'}))
-            self.assertEqual(self.request(dict(payload, token='stale'), cookie, denied=None, path=path),
+            self.assertEqual(self.request(dict(payload, token='stale'), cookie, denied=None, path=path, hook=False),
                              (400, {'error': 'The review cap changed. Reload and try again.'}))
+            # B1379: a review grant is Mak's decision. An agent header is refused and the grant stays open.
+            self.assertEqual(self.request(payload, cookie, denied=None, path=path),
+                             (403, {'error': answer_gate.AGENT_MESSAGE}))
+            self.assertEqual(review_links.grantable()['%12']['token'], token)
             with patch.object(server, 'review_send') as send:
-                self.assertEqual(self.request(payload, cookie, denied=None, path=path), (200, {'limit': 7}))
+                self.assertEqual(self.request(payload, cookie, denied=None, path=path, hook=False), (200, {'limit': 7}))
                 send.assert_not_called()
-            self.assertEqual(self.request(payload, cookie, denied=None, path=path)[0], 400)
+            self.assertEqual(self.request(payload, cookie, denied=None, path=path, hook=False)[0], 400)
         self.assertEqual(review_links.grantable(), {})
 
     def test_relink_below_the_cap_carries_rounds(self):
@@ -1032,7 +1040,7 @@ class AgentTabsTests(unittest.TestCase):
         for reviewer in ('%13', '%14'):
             with self.subTest(reviewer=reviewer):
                 self.stop_review_at(5, paused=True, limit=5, grant_rounds=3)
-                self.assertEqual(self.request({'worker': '%12', 'reviewer': reviewer}, path='/mobile/api/review-link'),
+                self.assertEqual(self.request({'worker': '%12', 'reviewer': reviewer}, path='/mobile/api/review-link', hook=False),
                                  (200, {'linked': True}))
                 link, cap = json.loads(review_links.FILE.read_text())
                 for row in (link, cap):

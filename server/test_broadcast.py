@@ -257,6 +257,8 @@ class EndpointTests(unittest.TestCase):
         self.enterContext(patch.object(server.auth, 'MODE', 'proxy'))
         self.enterContext(patch.object(server.auth, 'session_value', return_value='fixture-hook'))
         self.verify_caller = self.enterContext(patch.object(server.caller_pane, 'verify'))
+        # B1379: these requests stand for the browser, so no process of this user holds the socket in a pane.
+        self.enterContext(patch.object(server.caller_pane, 'locate', return_value=None))
         self.enterContext(patch.object(server.audit, '_folder', return_value=root / 'audit'))
         self.enterContext(patch.object(server.audit, '_tab_name', return_value=(None, None)))
         self.enterContext(patch.object(server.review_links, 'FILE', self.store))
@@ -363,6 +365,17 @@ class EndpointTests(unittest.TestCase):
             with self.subTest(headers=headers):
                 self.assertEqual(self.message(headers)[0], 200)
                 self.assert_cap_unchanged(cap)
+
+    def test_a_forged_web_header_from_a_pane_delivers_but_leaves_saved_cap_unchanged(self):
+        # B1379: X-Tether-Client: web is a header any process can send. The reset also needs the socket proof.
+        cap = self.save_cap()
+        for locate in (Mock(return_value=(4321, '%2')), Mock(side_effect=server.caller_pane.Unknown)):
+            with self.subTest(locate=locate), patch.object(server.caller_pane, 'locate', locate):
+                self.sent.clear()
+                self.assertEqual(self.message()[0], 200)
+                self.assertEqual(self.sent, [('%1', 'Continue the review.')])
+                self.assert_cap_unchanged(cap)
+                locate.assert_called()
 
     def test_command_messages_leave_saved_cap_unchanged(self):
         cap = self.save_cap()
@@ -486,7 +499,7 @@ class EndpointTests(unittest.TestCase):
             self.assertIsNotNone(digest)
             body = {'pane': '%1', 'thread': WORKER_THREAD, 'digest': digest, 'text': 'Use the second option.'}
             self.assertEqual(self.post(body, path='/mobile/api/task-tree/answer',
-                                       headers={'X-Tether-Client': 'claude-canary'})[0], 200)
+                                       headers={'User-Agent': 'curl/8.0'})[0], 200)
             self.assert_cap_unchanged(cap)
             status, data = self.post(body, path='/mobile/api/task-tree/answer', headers=BROWSER)
         self.assertEqual((status, data), (200, {'ok': True}))

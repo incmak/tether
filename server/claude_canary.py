@@ -55,6 +55,8 @@ import terminal_input
 
 ATTEMPTS = 3
 NOTICE_RETRY_SECONDS = 300
+# A canary run may answer its own prompts for at most this long after it starts (B1379).
+GRANT_SECONDS = 2 * 3600
 NOTICE_TRIES = 5
 WIDTHS = (120, 47)
 # Short, long one-row (83 characters: 2.1.335 draws the dim gutter on that row; fix dd99dfe5) and wrapped questions,
@@ -535,6 +537,30 @@ def _finish(state, result, directory, now, *, cleanup_pending=False, only=None, 
 
 def _cleanup_issue(session):
     return f'Could not remove the canary tab in tmux session {session}; close it by hand'
+
+
+def answer_grant(pid, pane, *, profile=CLAUDE, run=subprocess.run, now=time.time):
+    """B1379: True only when process pid is this profile's running canary and pane is that run's own canary pane.
+    Agents may not answer prompts; this grant lets the canary answer its own test prompts and no other pane's.
+    A finished run (its cleanup failed) or a run older than GRANT_SECONDS grants nothing.
+    It reads the state file without its lock, as the run child may hold the lock. The file is replaced atomically."""
+    record = _read(_store(profile) / 'state.json').get('running')
+    if not isinstance(record, dict) or type(pid) is not int or pid <= 0 or record.get('pid') != pid:
+        return False
+    started_at = record.get('started')
+    if (record.get('finished') or type(started_at) not in (int, float)
+            or not 0 <= now() - started_at <= GRANT_SECONDS):
+        return False
+    started = record.get('process_start')
+    if not started or _process_start(pid) != started:
+        return False
+    if not isinstance(pane, str) or record.get('pane') != pane:
+        return False
+    try:
+        identity = _pane_identity(run, pane, record.get('session'))
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
+        return False
+    return identity is not None and identity == (record.get('pane_pid'), record.get('server_pid'))
 
 
 def _interrupted(state, now, *, run=subprocess.run, profile=CLAUDE):

@@ -521,6 +521,39 @@ def _tcp_addresses(addresses, table):
     return tuple(''.join(f'{word:08X}' for (word,) in struct.iter_unpack('=I', ip.packed)) for ip in ips)
 
 
+def tcp_socket_rows(local_port, remote_port, proc=Path('/proc'), *, read=read_text, check=lambda: None,
+                    addresses=None):
+    """(uid, inode) of each established socket from local_port to remote_port, any owner. It follows the rules of
+    tcp_peer_uid: an unreadable table raises OSError (only a missing tcp6 file is skipped: no IPv6), and a matching
+    row without a full owner and inode raises ValueError. A caller that needs one row fails closed on either."""
+    rows = []
+    local_suffix, remote_suffix = f':{local_port:04X}', f':{remote_port:04X}'
+    for table in ('tcp', 'tcp6'):
+        check()
+        pair = _tcp_addresses(addresses, table) if addresses is not None else None
+        if addresses is not None and pair is None:
+            continue
+        try:
+            lines = read(f'{proc}/net/{table}').splitlines()[1:]
+        except FileNotFoundError:
+            if table == 'tcp6':
+                continue
+            raise
+        for line in lines:
+            check()
+            fields = line.split()
+            if (len(fields) < 4 or fields[3] != '01'
+                    or not fields[1].endswith(local_suffix) or not fields[2].endswith(remote_suffix)):
+                continue
+            if pair is not None and pair != (fields[1].rpartition(':')[0], fields[2].rpartition(':')[0]):
+                continue
+            # A row for this socket must be complete, even if another row is valid.
+            if len(fields) < 10 or not fields[7].isascii() or not fields[7].isdecimal():
+                raise ValueError('Incomplete socket row')
+            rows.append((int(fields[7]), fields[9]))
+    return rows
+
+
 def tcp_socket_inode(local_port, remote_port, uid, proc=Path('/proc'), *, read=read_text,
                      check=lambda: None, addresses=None):
     for table in ('tcp', 'tcp6'):

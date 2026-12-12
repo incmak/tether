@@ -31,6 +31,7 @@ from agents import records
 import agents
 import audit
 import caller_pane
+import answer_gate
 import codex_messages
 import codex_queue
 import continuations
@@ -4272,7 +4273,7 @@ class Handler(BaseHTTPRequestHandler):
             previews.serve(self)
             return
         if path.startswith('/terminal/live/'):
-            if not self.deny():
+            if not self.deny() and not answer_gate.gate(self, path=path):
                 self.proxy_terminal()
             return
         if path == '/mobile/login':
@@ -4823,7 +4824,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith(files.PREFIX):  # the Files explorer: same sign-in and CSRF checks as below
             if not self.deny():
                 if auth.same_origin(self.headers.get('Origin', ''), self.headers.get('Host', '')) and self.headers.get('X-Codex-Mobile') == '1':
-                    files.serve_post(self, self.path)
+                    if not (answer_gate.early(self.path) and answer_gate.gate(self, path=self.path)):  # files/secrets
+                        files.serve_post(self, self.path)
                 else:
                     self.close_connection = True
                     self.respond(403, {'error': 'Reload the page and try again.'})
@@ -4839,6 +4841,8 @@ class Handler(BaseHTTPRequestHandler):
         host = self.headers.get('Host', '')
         if not auth.same_origin(origin, host) or self.headers.get('X-Codex-Mobile') != '1':
             self.respond(403, {'error': 'Reload the page and try again.'})
+            return
+        if answer_gate.early(self.path) and answer_gate.gate(self, path=self.path):
             return
         if self.path == host_actions.PATH:
             host_actions.post(self, host_stats.SAMPLER)
@@ -4958,6 +4962,9 @@ class Handler(BaseHTTPRequestHandler):
             message = body.get('message') if isinstance(body, dict) else None
             if not isinstance(body, dict):
                 raise ValueError('Invalid request.')
+            if answer_gate.handles(self.path, body) and (refused := answer_gate.refusal(self, body, path=self.path)):
+                self.respond(*refused)
+                return
             if watches.handles(self.path):
                 self.watch_post(body)
                 return
@@ -5158,6 +5165,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, result)
                 return
             if self.path == '/mobile/api/prefs':
+                changes = body.get('changes')
+                if (isinstance(changes, dict) and answer_gate.AUTHORITY_PREFS & changes.keys()
+                        and (refused := answer_gate.refusal(self, body, path=self.path))):
+                    self.respond(*refused)  # an agent cannot turn on its own full auto (B1379)
+                    return
                 try:
                     with prefs_sync.LOCK:  # the read before, the save and the record are one step for an undo (undo.run)
                         before = prefs_sync.load()['prefs']
@@ -5976,7 +5988,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 resume_check = _prepare_resume_message(message)
                 resume = {'resume_check': resume_check} if resume_check is not None else {}
-                if self.path == '/mobile/api/message' and not shell_mode and _mak_reply(self.headers, message):
+                # A header proves nothing: the reset also needs the socket proof. Without it the message still goes.
+                if (self.path == '/mobile/api/message' and not shell_mode and _mak_reply(self.headers, message)
+                        and answer_gate.from_mak(self)):
                     resume['on_sent'] = partial(_restart_saved_review, config, self.headers)
                 try:
                     delivery = send_text(config, message, user=True, **resume)
