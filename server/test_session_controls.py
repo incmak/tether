@@ -1099,12 +1099,25 @@ class CodexTimeMatchTests(unittest.TestCase):
         db.execute('CREATE TABLE threads (id, rollout_path, cwd, created_at_ms, updated_at_ms, source, archived)')
         db.execute("INSERT INTO threads VALUES ('old','/o','/a',1000000,9000000,'vscode',0)")
         db.execute("INSERT INTO threads VALUES ('new','/n','/b',5000000,6000000,'vscode',0)")
-        entries = [{'agent': 'codex', 'process_start': '1', 'pending_conversation': True},
-                   {'agent': 'codex', 'process_start': '2', 'pending_conversation': True}]
+        entries = [{'agent': 'codex', 'process_start': '1', 'pending_conversation': True, 'folders': {'/a'}},
+                   {'agent': 'codex', 'process_start': '2', 'pending_conversation': True, 'folders': {'/b'}}]
         with patch.object(agents, 'started_ms', side_effect=lambda ticks: {'1': 1000000, '2': 5000000}[ticks]):
             agents.match_unresolved_codex(db, entries)
         self.assertEqual([e['thread'] for e in entries], ['old', 'new'])
         self.assertFalse(any(e.get('pending_conversation') for e in entries))
+
+    def test_time_never_matches_a_conversation_outside_the_panes_folders(self):
+        # B1375: another program (VS Code, a daemon-attached TUI) begins conversations in its own folder at any time
+        import sqlite3, agents
+        db = sqlite3.connect(':memory:')
+        db.execute('CREATE TABLE threads (id, rollout_path, cwd, created_at_ms, updated_at_ms, source, archived)')
+        db.execute("INSERT INTO threads VALUES ('other','/o','/spike',1010000,1020000,'vscode',0)")
+        db.execute("INSERT INTO threads VALUES ('early','/e','/a',960000,1020000,'cli',0)")
+        entries = [{'agent': 'codex', 'process_start': '1', 'pending_conversation': True, 'folders': {'/a'}},
+                   {'agent': 'codex', 'process_start': '1', 'pending_conversation': True}]
+        with patch.object(agents, 'started_ms', return_value=1000000):
+            agents.match_unresolved_codex(db, entries)
+        self.assertTrue(all(e.get('pending_conversation') and 'thread' not in e for e in entries))
 
 
 class ShellLogTests(unittest.TestCase):
