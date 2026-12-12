@@ -3230,7 +3230,7 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     return 'queued' if delivery == 'queued' or (state == 'Working' and delivery != 'submitted') else 'submitted'
 
 
-AGENT_MESSAGE_POINTER = '[Tether message]'  # a long agent-to-tab message sent as a file pointer (B1343)
+AGENT_MESSAGE_POINTER = injected_prompts.AGENT_MESSAGE_POINTER  # a long agent-to-tab message sent as a file pointer (B1343)
 
 
 def _agent_message_file(config, message):
@@ -3246,17 +3246,18 @@ def _agent_message_file(config, message):
     return (text, note) if needs_prompt_file(config, continuations.prepare(config, text)[0]) else None
 
 
-def agent_send(config, message, state=None, *, resume_check=None):
+def agent_send(config, message, state=None, *, resume_check=None, sender=None):
     """A coordinator's message to another tab: a long one goes to Claude as a file pointer, like agent_tab_cli send.
-    A resume message keeps send_text and its resume check (B577)."""
+    A resume message keeps send_text and its resume check (B577). sender: the coordinator's name for the chat."""
     if resume_check is None and _agent_message_file(config, message) is not None:
-        return review_send(config, message, state, held=True, agent_message=True)
+        return review_send(config, message, state, held=True, agent_message=True, sender=sender)
     return send_text(config, message, state, held=True, resume_check=resume_check)
 
 
-def review_send(config, message, state=None, *, receipt=False, held=False, ready=None, agent_message=False):
+def review_send(config, message, state=None, *, receipt=False, held=False, ready=None, agent_message=False, sender=None):
     """Deliver a review around a quiet Claude draft, preserving ordinary send guards.
-    agent_message: an agent's message to another tab (agent_tab_cli send); a long one goes to Claude as a file."""
+    agent_message: an agent's message to another tab (agent_tab_cli send); a long one goes to Claude as a file.
+    sender: the sending tab's name, kept in the receipt so the chat can say who sent the long message (B1395)."""
     _require_writable(config)
     import spend_guard
     spend_guard.check_entry(config)
@@ -3287,7 +3288,8 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
                     raise RuntimeError(AGENT_MESSAGE_PENDING)
                 text, note = pointer
                 prompt = tracked_tether_delivery(config, text, AGENT_MESSAGE_POINTER, injected_prompts.AGENT_MESSAGE,
-                                                 prepare_draft=prepare_draft, keep_pasted=False)
+                                                 sender=sender, body=message.strip(), prepare_draft=prepare_draft,
+                                                 keep_pasted=False)
                 options['exact'] = True
             else:
                 prepare_draft()

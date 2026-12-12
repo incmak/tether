@@ -404,7 +404,7 @@ class HelperTests(unittest.TestCase):
         with patch.object(review_links, 'mark_parent_send') as stamp, \
                 patch.object(review_links, 'agent_prompt') as mark:
             self.assertEqual(self.request('send'), (200, {'sent': True, 'pane': '%13', 'delivery': 'queued'}))
-        self.send.assert_called_once_with(self.entries[1], 'Follow up', 'Idle', held=True, agent_message=True)
+        self.send.assert_called_once_with(self.entries[1], 'Follow up', 'Idle', held=True, agent_message=True, sender='%12')
         stamp.assert_called_once_with('%13', worker_thread=HELPER)
         mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER)
 
@@ -423,12 +423,12 @@ class HelperTests(unittest.TestCase):
     def test_agent_send_ignores_review_link_for_a_previous_conversation(self):
         self.link_reviewer(thread=OTHER)
         self.assertEqual(self.request('send')[0], 200)
-        self.send.assert_called_once_with(self.entries[1], 'Follow up', 'Idle', held=True, agent_message=True)
+        self.send.assert_called_once_with(self.entries[1], 'Follow up', 'Idle', held=True, agent_message=True, sender='%12')
 
     def test_agent_send_delivers_to_an_advisor(self):
         self.entries[1]['role'] = 'advisor'  # discovery uses this for both advisor marks
         self.assertEqual(self.request('send')[0], 200)
-        self.send.assert_called_once_with(self.entries[1], 'Follow up', 'Idle', held=True, agent_message=True)
+        self.send.assert_called_once_with(self.entries[1], 'Follow up', 'Idle', held=True, agent_message=True, sender='%12')
 
     def test_agent_send_stamps_the_review_cap_before_delivery_and_keeps_it_on_failure(self):
         # B292: a parent's turn can finish before the send returns, so the stamp must already be stored. A failed
@@ -568,7 +568,7 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(server.SEND_LOCK.locked(), held)
             return {'state': 'Idle'}
 
-        def send(entry, message, state, *, held, agent_message):
+        def send(entry, message, state, *, held, agent_message, sender):
             self.assertTrue(server.SEND_LOCK.locked())
             self.assertTrue(held and agent_message)
             self.assertEqual(self.run.record()['before'], helpers.digest('Old reply'))

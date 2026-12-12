@@ -117,8 +117,10 @@ function WatchGroup({ id, run, time, api, session }: { id: string; run: WatchRun
       : <div key={item.id} className="watch-reply" data-msg-id={item.id}>{item.text.split(/\n\s*\n/).map((part, at) => <p key={at}><Linked text={part.trim()} /></p>)}<MessageActions text={item.text} time={item.time} worked={item.worked_ms} /></div>)}</div>
   </details>
 }
-export function Message({ id, role, kind, title, text, source, legacy, tabs, count, time, worked, tools, api, session, actions = true, images, imageKey, live, runningShown, watch, advisor, reviewAction }: { reviewAction?: ReactNode; watch?: WatchRun; live?: boolean; runningShown?: boolean; images?: number; imageKey?: string; actions?: boolean; id: string; role: string; kind?: unknown; title?: string; text: string; source?: ChatMessage['source']; legacy?: ChatMessage['legacy']; tabs?: ChatMessage['tabs']; count?: unknown; time?: string; worked?: number; tools?: ToolSummary[]; advisor?: AdvisorCall; api: Api; session: string }) {
+export function Message({ id, role, kind, title, text, source, legacy, tabs, prompt, sender, unavailable, count, time, worked, tools, api, session, actions = true, images, imageKey, live, runningShown, watch, advisor, reviewAction }: { reviewAction?: ReactNode; watch?: WatchRun; live?: boolean; runningShown?: boolean; images?: number; imageKey?: string; actions?: boolean; id: string; role: string; kind?: unknown; title?: string; text: string; source?: ChatMessage['source']; legacy?: ChatMessage['legacy']; tabs?: ChatMessage['tabs']; prompt?: ChatMessage['prompt']; sender?: string; unavailable?: boolean; count?: unknown; time?: string; worked?: number; tools?: ToolSummary[]; advisor?: AdvisorCall; api: Api; session: string }) {
   if (kind === 'watch' && watch) return <WatchGroup id={id} run={watch} time={time} api={api} session={session} />
+  // Before the text rules below: the body of an agent's message can look like a review, a status or a shell command.
+  if (role === 'user' && !kind && source === 'tether' && prompt === 'agent-message') return <AgentMessage id={id} text={text} sender={sender} unavailable={unavailable} time={time} />
   if (kind === 'advisor') return advisor
     ? <AdvisorRow id={id} advisor={advisor} time={time} live={live} />
     : <p className="notice-line" data-msg-id={id}><span>{text}</span></p>
@@ -188,6 +190,18 @@ export function Message({ id, role, kind, title, text, source, legacy, tabs, cou
   return <MessagePrimitive.Root className={role === 'user' ? 'user-message' : 'assistant-message'} data-msg-id={id}>
     {role === 'user' ? <MessagePrimitive.Parts /> : <><MessagePrimitive.Parts components={{ Text: Markdown }} />{actions && <MessageActions id={id} text={text} time={time} worked={worked} />}</>}
   </MessagePrimitive.Root>
+}
+// A long message from another tab (agent_tab_cli send). Claude got one line that points to its file; the chat shows the
+// message itself, folded like a message from another session (B1395).
+function AgentMessage({ id, text, sender, unavailable, time }: { id: string; text: string; sender?: string; unavailable?: boolean; time?: string }) {
+  const preview = unavailable ? 'Full text unavailable' : text.split('\n').find(line => line.trim())
+  // B1395: another tab wrote this text, so it shows as plain text: no Markdown, links, HTML or images.
+  return <details className="peer-message agent-message" data-msg-id={id}>
+    <summary><MessageSquare size={15} /><strong>{sender ? `From ${sender}` : 'From another tab'}</strong><span className="peer-preview">{preview}</span><ChevronRight size={15} /></summary>
+    {unavailable
+      ? <><p className="review-meta">The full text is unavailable. Tether could not read the file this line points to:</p><p className="agent-message-pointer"><code>{text}</code></p></>
+      : <><div className="agent-message-text">{text}</div><MessageActions text={text} time={time} /></>}
+  </details>
 }
 // A request starts folded: its body is the other tab's reply, which that tab already shows. Feedback starts open: it is what this tab acts on.
 // An approval starts folded: its one line says what it approves. The other relays from the review loop start open.
@@ -353,7 +367,7 @@ function QuoteBlock(props: React.ComponentProps<'blockquote'>) {
 export function Markdown() { return <MarkdownTextPrimitive remarkPlugins={[remarkGfm, remarkPaths, remarkTabs]} smooth={false} components={{ CodeHeader, code: InlineCode, a: Link, blockquote: QuoteBlock }} /> }
 export const convertMessage = (message: ChatMessage): ThreadMessageLike => ({
   id: message.id, role: message.role, content: message.text,
-  metadata: { custom: { kind: message.kind, title: message.title, count: message.count, tools: message.tools, advisor: message.advisor, text: message.text, source: message.source, legacy: message.legacy, tabs: message.tabs, time: message.time, worked: message.worked_ms, images: message.images, imageKey: message.image_key,
+  metadata: { custom: { kind: message.kind, title: message.title, count: message.count, tools: message.tools, advisor: message.advisor, text: message.text, source: message.source, legacy: message.legacy, tabs: message.tabs, prompt: message.prompt, sender: message.sender, unavailable: message.unavailable, time: message.time, worked: message.worked_ms, images: message.images, imageKey: message.image_key,
     watch: message.kind === 'watch' ? { members: message.members ?? [], watches: message.watches ?? [], cycles: message.cycles ?? 1, rearmed: !!message.rearmed, schedule: !!message.schedule, reported: !!message.reported, result: message.result } : undefined } },
 })
 

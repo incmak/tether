@@ -5711,8 +5711,10 @@ def needs_prompt_file(entry, text):
 
 
 @contextmanager
-def tracked_tether_delivery(entry, text, label, kind, *, tabs=None, prepare_draft=None, keep_pasted=True):
+def tracked_tether_delivery(entry, text, label, kind, *, tabs=None, sender=None, body=None, prepare_draft=None,
+                            keep_pasted=True):
     """Bind the receipt before touching the draft, and write a long prompt only after that check.
+    body: the part of text that the chat shows from the prompt file (B1395); it must end text.
     After a failed send, the pointer's file stays while someone may still press Enter on the pasted pointer.
     It follows what Tether knows about Enter (B1343 rule A). It goes when the agent cannot have the pointer: tmux never
     took the paste, Tether refused Enter on a draft it could read, or tmux refused the Enter key. It stays when the
@@ -5732,7 +5734,8 @@ def tracked_tether_delivery(entry, text, label, kind, *, tabs=None, prepare_draf
     created = False
     sends = set()
     try:
-        with injected_prompts.track_send(entry, delivery, kind, tabs=tabs) as wire:
+        with injected_prompts.track_send(entry, delivery, kind, tabs=tabs, sender=sender,
+                                         body=body if path is not None else None) as wire:
             if path is not None and needs_prompt_file(entry, wire):
                 # The exact text on the wire, with the receipt lines: a long or multi-line file path can make the
                 # pointer collapse too. Refuse before the draft or the file changes.

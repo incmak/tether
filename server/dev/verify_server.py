@@ -19,6 +19,7 @@ from pathlib import Path
 import pwd
 import secrets
 import select
+import shlex
 import shutil
 import signal
 import site
@@ -519,7 +520,9 @@ def guard(root, dist):
             target = getattr(open_context, 'target', target)
             if flags & WRITE_FLAGS:
                 write(target, 'write')
-            else:
+            elif not flags & (getattr(os, 'O_PATH', 0) | os.O_DIRECTORY):
+                # B1395's folder walk: an O_PATH or O_DIRECTORY descriptor reads no file contents (read() gives
+                # EISDIR). Its listings and every open relative to it are checked above by the folder's real path.
                 read(target)
         elif event in ('os.listdir', 'os.scandir'):
             target = args[0]
@@ -553,6 +556,11 @@ def guard(root, dist):
 
 
 REVIEW_COMMIT = '3f9c2a7b41d6e8f05a1c9b2d7e4f6a8c0b1d2e3f'
+AGENT_MESSAGE_LONG_SENDER = 'B1395 coordinator tab with a long visible name that runs past the phone edge'
+AGENT_MESSAGE = ('Please review the parser change before I merge it.\n\n'
+                 + '\n'.join(f'{n}. Check that record type {n} keeps its fields and its order in the chat.' for n in range(1, 31))
+                 + '\n\nThe chat shows this as typed: **not bold**, <b>not HTML</b>, [not a link](https://example.com).\n'
+                 + '    This line keeps its four leading spaces.\n\nReply APPROVED when nothing is wrong.')
 
 
 def seed(root, pane, pane_pid, session):
@@ -604,6 +612,28 @@ def seed(root, pane, pane_pid, session):
         advisor = SERVER / 'fixtures' / 'claude_2.1.327_advisor'
         for name in ('answered.jsonl', 'error.jsonl'):
             stream.write((advisor / name).read_text().rstrip('\n') + '\n')
+    # B1395: a long message from another tab arrives as a pointer to its file (the chat-agent-message surface).
+    folder = paths.CACHE / 'prompt-files'
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    body = folder / ('0' * 31 + '1.txt')
+    body.write_text(AGENT_MESSAGE)
+    body.chmod(0o600)
+    pointer = f'{injected_prompts.AGENT_MESSAGE_POINTER} Read the full text in {shlex.quote(str(body))}'
+    with injected_prompts.track_send(entry, pointer, injected_prompts.AGENT_MESSAGE, sender='B12 parser fix',
+                                     body=AGENT_MESSAGE) as delivery, \
+            transcript.open('a') as stream:
+        stream.write(json.dumps({'type': 'user', 'uuid': '00000000-0000-4000-8000-0000000000e1', 'sessionId': SESSION, 'cwd': work,
+                                 'timestamp': '2026-01-05T09:10:00.000Z',
+                                 'message': {'role': 'user', 'content': delivery}}) + '\n')
+    # The chat-agent-message-unavailable surface: the file is gone, so the chat keeps the pointer line and says why.
+    missing = folder / ('0' * 31 + '2.txt')
+    pointer = f'{injected_prompts.AGENT_MESSAGE_POINTER} Read the full text in {shlex.quote(str(missing))}'
+    with injected_prompts.track_send(entry, pointer, injected_prompts.AGENT_MESSAGE, sender=AGENT_MESSAGE_LONG_SENDER,
+                                     body=AGENT_MESSAGE) as delivery, \
+            transcript.open('a') as stream:
+        stream.write(json.dumps({'type': 'user', 'uuid': '00000000-0000-4000-8000-0000000000e2', 'sessionId': SESSION, 'cwd': work,
+                                 'timestamp': '2026-01-05T09:11:00.000Z',
+                                 'message': {'role': 'user', 'content': delivery}}) + '\n')
     backlog.add('Write the release notes')
     inbox = backlog.add('Fix the flaky share test', source='codex', project='tether', details=['The teardown races the HTTP worker'])
     done = backlog.add('Add backlog search', source='claude', project='tether')

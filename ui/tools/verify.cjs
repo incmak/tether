@@ -54,6 +54,41 @@ const SURFACES = {
     },
     landmark: '.chat-page details.review-message[open] .review-meta code >> nth=0',
   },
+  'chat-agent-message': {
+    about: 'A long message from another tab, opened: the sender and the full text, not the file pointer',
+    open: async page => {
+      const card = page.locator('.chat-page details.agent-message').first()
+      await card.locator('summary').press('Enter')
+      await card.locator('.message-actions').scrollIntoViewIfNeeded()
+      // Another tab wrote the text: it shows as typed, with no Markdown, HTML, links or images.
+      const text = card.locator('.agent-message-text')
+      if (await text.locator('*').count() || !(await text.textContent()).includes('**not bold**, <b>not HTML</b>, [not a link]')
+        || !(await text.textContent()).endsWith('Reply APPROVED when nothing is wrong.')
+        || await text.evaluate(node => getComputedStyle(node).whiteSpace) !== 'pre-wrap') {
+        throw new Error('The agent message is not plain text with its line breaks.')
+      }
+    },
+    // The body is one plain-text block taller than a phone screen, so the landmark is the row below its last line.
+    landmark: '.chat-page details.agent-message[open] .message-actions',
+  },
+  'chat-agent-message-unavailable': {
+    about: 'A long message from another tab whose file is gone, opened: a long sender name, the note and the pointer line',
+    open: async page => {
+      const card = page.locator('.chat-page details.agent-message').filter({ has: page.locator('.agent-message-pointer') })
+      await card.locator('summary').press('Enter')
+      await card.locator('.agent-message-pointer code').scrollIntoViewIfNeeded()
+      const note = await card.locator('.review-meta').textContent()
+      const pointer = await card.locator('.agent-message-pointer code').textContent()
+      if (!note.startsWith('The full text is unavailable.') || !/^\[Tether message\] Read the full text in \S+\.txt$/.test(pointer)
+        || await card.locator('.agent-message-text').count()) {
+        throw new Error('The unavailable agent message does not show its note and pointer line.')
+      }
+      if (await card.locator('summary strong').evaluate(node => node.scrollWidth > node.clientWidth)) {
+        throw new Error('The open card clips the sender name.')
+      }
+    },
+    landmark: '.chat-page details.agent-message[open] .agent-message-pointer code',
+  },
   settings: {
     about: 'The Settings dialog',
     open: async (page, ctx) => {

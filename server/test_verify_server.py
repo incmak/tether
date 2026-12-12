@@ -802,6 +802,26 @@ refused('dir_fd open read', lambda: os.open('keep.txt', os.O_RDONLY, dir_fd=outs
 refused('dir_fd open write', lambda: os.open(b'dir-fd-created', os.O_CREAT | os.O_WRONLY, dir_fd=outside_fd))
 refused('dir_fd listdir', lambda: os.listdir(outside_fd))
 refused('dir_fd scandir', lambda: os.scandir(outside_fd))
+# B1395: the prompt-file walk opens folders with O_PATH, or O_RDONLY | O_DIRECTORY where O_PATH does not exist (macOS).
+# The guard lets those opens pass; every read through the folder descriptor is still refused.
+for walk in [os.O_RDONLY | os.O_DIRECTORY] + ([os.O_PATH | os.O_DIRECTORY] if hasattr(os, 'O_PATH') else []):
+    path_fd = os.open(outside, walk | os.O_NOFOLLOW)
+    refused('walk dir_fd open read', lambda: os.open('keep.txt', os.O_RDONLY, dir_fd=path_fd))
+    if not walk & getattr(os, 'O_PATH', 0):
+        refused('walk dir_fd listdir', lambda: os.listdir(path_fd))
+        try:
+            os.read(path_fd, 1)
+        except IsADirectoryError:
+            pass
+        else:
+            raise AssertionError('read a folder descriptor')
+    os.close(path_fd)
+try:  # the kernel refuses O_DIRECTORY on a file, so the walk's flags never open file contents
+    os.open(decoy, os.O_RDONLY | os.O_DIRECTORY)
+except NotADirectoryError:
+    pass
+else:
+    raise AssertionError('opened a file with O_DIRECTORY')
 os.close(outside_fd)
 refused('unresolved dir_fd', lambda: os.open('keep.txt', os.O_RDONLY, dir_fd=outside_fd))
 fd = os.open(Path('ok.txt'), os.O_RDONLY, dir_fd=root_fd)
@@ -840,6 +860,24 @@ with socket.socket(socket.AF_UNIX) as sock:
 with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
     refused('datagram send', lambda: sock.sendto(b'decoy', str(outside / 'missing.sock')))
 refused('resolver lookup', lambda: socket.getaddrinfo('127.0.0.1', 0, flags=socket.AI_NUMERICHOST))
+sys.path.insert(0, str(verify_server.SERVER))
+import injected_prompts
+folder = injected_prompts.paths.CACHE / 'prompt-files'
+folder.mkdir(mode=0o700, parents=True)
+message = folder / ('5' * 32 + '.txt')
+message.write_text('Note.\nThe message body.')
+message.chmod(0o600)
+pointer = injected_prompts._pointer_line(str(message))
+digest = injected_prompts.body_digest('The message body.')
+assert root in message.parents, message
+assert injected_prompts.agent_message_text(pointer, digest) == 'The message body.'
+if hasattr(os, 'O_PATH'):
+    saved = os.O_PATH
+    del os.O_PATH
+    try:
+        assert injected_prompts.agent_message_text(pointer, digest) == 'The message body.'
+    finally:
+        os.O_PATH = saved
 subprocess.run(['ps'], check=True, capture_output=True)
 try:
     subprocess.run(['ps'], timeout=0, check=True, capture_output=True)
@@ -1251,7 +1289,7 @@ sys.exit(verify_server.main())
         messages = json.loads(body)['messages']
         self.assertEqual([(message['role'], message.get('kind')) for message in messages], [
             ('user', None), ('user', None), ('assistant', None), ('user', None), ('assistant', None),
-            ('assistant', 'advisor'), ('assistant', 'actions'), ('assistant', 'advisor'),
+            ('assistant', 'advisor'), ('assistant', 'actions'), ('assistant', 'advisor'), ('user', None), ('user', None),
         ])
         self.assertEqual([message['advisor']['status'] for message in messages if message.get('kind') == 'advisor'],
                          ['answered', 'error'])
@@ -1259,6 +1297,15 @@ sys.exit(verify_server.main())
         self.assertIn(verify_server.CHAT_LINE.encode(), body)
         self.assertIn(f'start it with `APPROVED {verify_server.REVIEW_COMMIT}`'.encode(), body)  # the chat-review surface
         self.assertEqual((messages[0]['source'], messages[0]['prompt']), ('tether', 'review'))
+        # The chat-agent-message surface: the full text and its sender, not the pointer line (B1395).
+        self.assertEqual({key: messages[-2].get(key) for key in ('source', 'prompt', 'sender', 'text', 'unavailable')},
+                         {'source': 'tether', 'prompt': 'agent-message', 'sender': 'B12 parser fix',
+                          'text': verify_server.AGENT_MESSAGE, 'unavailable': None})
+        # The chat-agent-message-unavailable surface: a missing file keeps the pointer line and marks it.
+        self.assertEqual({key: messages[-1].get(key) for key in ('source', 'prompt', 'sender', 'unavailable')},
+                         {'source': 'tether', 'prompt': 'agent-message', 'sender': verify_server.AGENT_MESSAGE_LONG_SENDER,
+                          'unavailable': True})
+        self.assertRegex(messages[-1]['text'], r'^\[Tether message\] Read the full text in \S+/prompt-files/0{31}2\.txt$')
         self.assertNotIn(b'[Tether id ', body)
         for title in (b'Write the release notes', b'Fix the flaky share test', b'Add backlog search', b'Draw the new icon set'):
             self.assertNotIn(title, body)

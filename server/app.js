@@ -867,22 +867,42 @@ async function refresh(pushed) {
     for (let position = data.messages.length - 1; position >= 0; position--) {
       const message = data.messages[position], existing = rendered.get(message.id);
       // A receipt can bind after the first render: same id and text, new provenance. Key on both.
-      const key = message.text + '\u0000' + (message.source || '') + '\u0000' + (message.prompt || '');
+      const key = message.text + '\u0000' + (message.source || '') + '\u0000' + (message.prompt || '') + '\u0000' + (message.sender || '') + (message.unavailable ? '\u0000!' : '');
       if (existing?.key === key) { next = existing.element; continue; }
       const article = document.createElement('article');
       article.className = 'message ' + message.role;
       if (message.kind === 'notice') article.classList.add('agent-notice');
       if (message.kind === 'banner') article.classList.add('agent-banner');
-      const carried = message.role === 'user' && /^This session is being continued from a previous conversation/.test(message.text);
+      // A send receipt names what Tether sent, so its kind wins over text that looks like a carried summary (B1395).
+      const carried = message.role === 'user' && !(message.source === 'tether' && message.prompt)
+        && /^This session is being continued from a previous conversation/.test(message.text);
       // A prompt Tether sent (the server proved it with a send receipt): never shown as your words.
       const sent = message.role === 'user' && message.source === 'tether';
       if (carried || sent) {
         // The summary Claude Code inserts after a context reset, or a Tether prompt: not something you wrote, so it stays folded.
         article.className = 'message agent-actions' + (sent ? ' tether-sent' : '');
         const details = document.createElement('details'), summary = document.createElement('summary'), body = document.createElement('div');
-        summary.textContent = carried ? 'Summary of the earlier conversation' : (Object.hasOwn(TETHER_PROMPTS, message.prompt) ? TETHER_PROMPTS[message.prompt] : 'Sent by Tether');
+        // A long message from another tab (B1395): the text is the message itself, or the pointer line when its file is unreadable.
+        summary.textContent = carried ? 'Summary of the earlier conversation' : message.prompt === 'agent-message'
+          ? (typeof message.sender === 'string' && message.sender ? 'Message from ' + message.sender : 'Message from another tab')
+          : (Object.hasOwn(TETHER_PROMPTS, message.prompt) ? TETHER_PROMPTS[message.prompt] : 'Sent by Tether');
         body.className = 'carried-summary';
-        details.append(summary, body); article.append(details); format(body, message.text);
+        // A sender name can be long: its summary wraps instead of clipping the name (B1395).
+        if (message.prompt === 'agent-message' && !carried) summary.classList.add('agent-message-summary');
+        details.append(summary, body); article.append(details);
+        // Another tab wrote this text: plain text only, with its line breaks, and no Markdown, links, HTML or images.
+        // An unreadable file: the note sits in the body above the pointer line, so a long sender name cannot clip it.
+        if (message.prompt === 'agent-message') {
+          body.classList.add('agent-message-text');
+          if (message.unavailable) {
+            const note = document.createElement('p'), pointer = document.createElement('div');
+            note.className = 'agent-message-note';
+            note.textContent = 'Full text unavailable. Tether could not read the file this line points to:';
+            pointer.className = 'agent-message-pointer';
+            pointer.textContent = message.text;
+            body.append(note, pointer);
+          } else body.textContent = message.text;
+        } else format(body, message.text);
         rendered.set(message.id, {key, element: article, role: message.role});
         if (existing) existing.element.replaceWith(article); else if (next) next.before(article); else chat.append(article);
         changed = true; next = article;

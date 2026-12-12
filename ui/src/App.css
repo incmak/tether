@@ -1263,6 +1263,10 @@ button.live-chip:active { background: var(--line); }
 .peer-preview { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .peer-message[open] .peer-preview { display: none; }
 .peer-message .assistant-message { margin: 4px 0 8px; }
+.agent-message-pointer { margin: 4px 0 8px; overflow-wrap: anywhere; }
+/* Open, the preview hides, so a long sender name wraps instead of clipping (B1395). */
+.agent-message[open] summary strong { white-space: normal; overflow-wrap: anywhere; }
+.agent-message-text { margin: 8px 0 4px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
 .review-message summary .badge { flex: none; }
 .review-meta { margin: 2px 0 8px; font-size: 13px; color: var(--muted); }
 .review-meta code { overflow-wrap: anywhere; font-size: 12px; }

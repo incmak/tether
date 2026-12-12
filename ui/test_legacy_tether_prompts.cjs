@@ -15,6 +15,12 @@ const assets = askShots && process.argv[4] ? path.resolve(process.argv[4]) : ser
 const origin = 'http://127.0.0.1:9878'
 const pane = { id: '%21', tmux_session: '$1', label: 'Legacy', dir: '/fixture', agent: 'claude', state: 'Idle',
   writable: true, thread: 'legacy-thread', approval: null }
+// Another tab wrote this text: Markdown, HTML and image syntax stay literal, and the line breaks and spaces stay.
+const AGENT_TEXT = 'Please review the parser.\n\n# Not a heading\n**not bold** [not a link](https://example.com)\n'
+  + '<img src="x" onerror="window.agentImage = 1"> <b>not bold</b>\n  indented line\n' + 'x'.repeat(2000)
+const POINTER = '[Tether message] Read the full text in /srv/cache/prompt-files/0123.txt'
+const LONG_SENDER = 'B1395 coordinator tab with a long visible name that runs past the phone edge'
+const UNAVAILABLE = 'Full text unavailable. Tether could not read the file this line points to:'
 const user = (id, text, extra = {}) => ({ id: String(id), role: 'user', text, ...extra })
 const messages = [
   user(1, 'Please fix the login page.'),
@@ -25,6 +31,12 @@ const messages = [
   user(5, 'A Tether prompt of a kind this page does not know.', { source: 'tether', prompt: 'future-kind' }),
   user(8, 'A Tether prompt whose kind names an inherited property.', { source: 'tether', prompt: 'constructor' }),
   user(9, 'Another kind that names an inherited property.', { source: 'tether', prompt: 'toString' }),
+  // B1395: a long agent message shows its full text, folded with its sender; an unreadable file keeps the pointer.
+  user(10, AGENT_TEXT, { source: 'tether', prompt: 'agent-message', sender: 'B12 parser fix' }),
+  user(11, POINTER, { source: 'tether', prompt: 'agent-message', sender: LONG_SENDER, unavailable: true }),
+  // A receipt's kind wins over words that look like a carried context summary.
+  user(12, 'This session is being continued from a previous conversation. A relay that quotes it.',
+    { source: 'tether', prompt: 'review' }),
   // Pasted by the person: same words as a relay, but no receipt, so it stays theirs.
   user(6, '[Tether review] Feedback from the reviewer tab:\n\nPasted by hand.'),
   { id: '7', role: 'assistant', text: 'On it.' },
@@ -36,6 +48,9 @@ const folded = [
   ['5', 'Sent by Tether', 'does not know'],
   ['8', 'Sent by Tether', 'whose kind names'],
   ['9', 'Sent by Tether', 'Another kind'],
+  ['10', 'Message from B12 parser fix', 'Please review the parser.'],
+  ['11', `Message from ${LONG_SENDER}`, 'prompt-files/0123.txt'],
+  ['12', 'Review message from Tether', 'A relay that quotes it.'],
 ]
 
 const state = { messages, busy: false }
@@ -446,6 +461,28 @@ async function main() {
         assert.match(await row.locator('.carried-summary').innerText(), new RegExp(body), `${width} px: "${label}" opens to the full text`)
         const box = await row.boundingBox()
         assert.ok(box.x >= 0 && box.x + box.width <= width, `${width} px: "${label}" fits (id ${id})`)
+        if (id === '10') {
+          const text = row.locator('.carried-summary')
+          assert.equal(await text.evaluate(node => node.textContent), AGENT_TEXT, `${width} px: the agent message is the exact text`)
+          assert.equal(await text.locator('*').count(), 0, `${width} px: the agent message has no markup: no heading, link, image or bold`)
+          assert.equal(await text.evaluate(node => getComputedStyle(node).whiteSpace), 'pre-wrap', `${width} px: line breaks and spaces stay`)
+          assert.equal(await page.evaluate(() => window.agentImage), undefined, `${width} px: no image loaded`)
+        }
+        if (id === '11') {
+          // The note sits in the open body, where a long sender name cannot clip it; the summary has the sender only.
+          assert.doesNotMatch(await row.locator('summary').textContent(), /unavailable/i, `${width} px: no note in the summary`)
+          assert.equal(await row.locator('summary').evaluate(node => node.scrollWidth <= node.clientWidth), true,
+            `${width} px: the long sender name wraps, not clipped`)
+          const note = row.locator('.carried-summary .agent-message-note')
+          assert.equal(await note.textContent(), UNAVAILABLE, `${width} px: the note is in the body`)
+          assert.equal(await row.locator('.carried-summary .agent-message-pointer').textContent(), POINTER, `${width} px: the pointer line follows`)
+          const noteBox = await note.boundingBox()
+          assert.ok(noteBox.x >= 0 && noteBox.x + noteBox.width <= width, `${width} px: the note fits`)
+          assert.equal(await note.evaluate(node => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight + 1), true,
+            `${width} px: the note is not clipped`)
+          assert.equal(await row.locator('.carried-summary').evaluate(node => [...node.querySelectorAll('*')].every(child => child.className === 'agent-message-note' || child.className === 'agent-message-pointer')), true,
+            `${width} px: the unavailable body is plain text`)
+        }
       }
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${width} px: no side scroll`)
       if (shots) {

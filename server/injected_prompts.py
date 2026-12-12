@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
+import stat
 import tempfile
 import threading
 import time
@@ -26,6 +28,9 @@ TASK_STOP = 'task-stop'
 # A long agent-to-tab message that Tether sent as a file pointer (B1343). Its receipt makes the turn a Tether turn,
 # not the user's, also after a restart.
 AGENT_MESSAGE = 'agent-message'
+AGENT_MESSAGE_POINTER = '[Tether message]'  # the label of its pointer line
+# A message is at most 20000 characters (helper_tabs.send_message); a handoff wrapper and a folder note add a few KB.
+AGENT_MESSAGE_MAX_BYTES = 256 * 1024
 WAKE_KINDS = (watches.KIND, TASK_STOP)
 _lock = threading.Lock()
 _sending = [threading.Lock() for _ in range(32)]
@@ -176,21 +181,23 @@ def has_delivery_id(text):
     return DELIVERY_LINE.search(text) is not None
 
 
-def _record(path, text, kind, *, before, delivery_id, tabs):
+def _record(path, text, kind, *, before, delivery_id, tabs, sender=None, body=None):
     file = _file(path)
-    metadata = {'prompt': kind, **({'tabs': tabs} if kind == 'status' else {})}
+    metadata = {'prompt': kind, **({'tabs': tabs} if kind == 'status' else {}), **({'sender': sender} if sender else {})}
     with _lock:
         data = _read(file)
         scanned = data.get('scanned')
         if scanned and (scanned['file'] != before['file'] or scanned['offset'] > before['offset']):
             data.pop('scanned')  # This anchor was not covered by the saved scan.
-        receipt = dict(before, delivery_id=delivery_id, hash=_hash(_text(text)), metadata=metadata)
+        receipt = dict(before, delivery_id=delivery_id, hash=_hash(_text(text)), metadata=metadata,
+                       **({'body': body_digest(body)} if body is not None else {}))
         _write(file, dict(data, transcript=str(path), receipts=[*data.get('receipts', ()), receipt]))
 
 
 @contextmanager
-def track_send(entry, text, kind, *, tabs=None):
-    """Save a pending receipt before yielding the wire text."""
+def track_send(entry, text, kind, *, tabs=None, sender=None, body=None):
+    """Save a pending receipt before yielding the wire text. sender: the name of the tab that sent an agent message;
+    body: that message without Tether's additions, kept only as a hash and a length (B1395)."""
     path = _transcript(entry)
     if path is None:
         yield text
@@ -204,7 +211,7 @@ def track_send(entry, text, kind, *, tabs=None):
         delivery_id = secrets.token_hex(8)
         try:
             before = anchor(entry)
-            _record(path, text, kind, before=before, delivery_id=delivery_id, tabs=tabs)
+            _record(path, text, kind, before=before, delivery_id=delivery_id, tabs=tabs, sender=sender, body=body)
         except (OSError, ReceiptsUnreadable) as exc:
             raise ReceiptNotSaved('Could not save the Tether prompt receipt. Try again.') from exc
         # Keep the receipt pending on send failure. The text may have partly reached the pane.
@@ -400,6 +407,107 @@ def bound_receipt(entry, record):
     return bound.get(identifier) if isinstance(identifier, str) else None
 
 
+def _open_folder(folder):
+    """A descriptor for `folder`, opened one part at a time from / without following a link at any level (B1395).
+    O_PATH (Linux) opens each folder for the walk only: nothing in it is read until the final file. Without O_PATH
+    (macOS), O_RDONLY with O_DIRECTORY opens the folder; read() on it fails, so it reads no file either.
+    O_DIRECTORY with O_NOFOLLOW refuses a link to a folder (ENOTDIR) in both forms."""
+    flags = getattr(os, 'O_PATH', os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open('/', flags)
+    try:
+        for part in Path(folder).parts[1:]:
+            if part in ('.', '..'):
+                raise OSError(f'{part} in the prompt-files path')
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_safe(folder_fd, name):
+    """The bytes of `name` in folder_fd, or None: a regular file with one link, owned by this user, mode 0600,
+    at most AGENT_MESSAGE_MAX_BYTES, read to its end and no further."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        if info.st_nlink != 1:  # a hard link would show a file from another folder
+            return None
+        if info.st_uid != os.getuid():
+            return None
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            return None
+        if info.st_size > AGENT_MESSAGE_MAX_BYTES:
+            return None
+        data = b''
+        while len(data) < info.st_size:
+            chunk = os.read(fd, info.st_size - len(data))
+            if not chunk:
+                break
+            data += chunk
+        if len(data) != info.st_size:  # a short read: the text would be incomplete
+            return None
+        if os.read(fd, 1):  # the file grew after fstat
+            return None
+        return data
+    finally:
+        os.close(fd)
+
+
+def agent_message_text(pointer, body):
+    """The message an agent sent, behind its pointer line, or None (B1395).
+
+    pointer must be the exact line tracked_tether_delivery writes for a file `CACHE/prompt-files/<32 hex>.txt`.
+    body is the receipt's {'sha256', 'chars'} of the message: the file holds the handoff wrapper and folder note
+    first, so the text shown is the file's last `chars` characters, and only when their hash matches."""
+    if not isinstance(body, dict) or not isinstance(body.get('chars'), int) or not isinstance(body.get('sha256'), str):
+        return None
+    folder = str((paths.CACHE / 'prompt-files').absolute())
+    name = re.search(r'([0-9a-f]{32}\.txt)\'?\Z', pointer.strip())
+    if not name or pointer.strip() != _pointer_line(f'{folder}/{name[1]}'):
+        return None
+    folder_fd = None
+    try:
+        folder_fd = _open_folder(folder)
+        if os.fstat(folder_fd).st_uid != os.getuid():
+            return None
+        data = _read_safe(folder_fd, name[1])
+        text = data.decode('utf-8') if data is not None else None
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        if folder_fd is not None:
+            os.close(folder_fd)
+    chars = body['chars']
+    if text is None or chars <= 0 or chars > len(text):
+        return None
+    shown = text[-chars:]
+    return shown if hashlib.sha256(shown.encode()).hexdigest() == body['sha256'] else None
+
+
+def _pointer_line(path):
+    """The pointer line for a prompt file, as terminal_input.tracked_tether_delivery writes it."""
+    return f'{AGENT_MESSAGE_POINTER} Read the full text in {shlex.quote(path)}'
+
+
+def body_digest(text):
+    """What a receipt keeps of an agent message body: enough to check the file, not the text itself."""
+    return {'sha256': hashlib.sha256(text.encode()).hexdigest(), 'chars': len(text)}
+
+
+def _with_agent_message(message, receipt):
+    """Show the message an agent sent, not the pointer line Claude received; flag it when the file cannot be read.
+    The receipt's hash of the pointer is checked again here: a changed record never reaches the reader."""
+    text = None
+    if receipt.get('hash') == _hash(message['text']):
+        text = agent_message_text(message['text'], receipt.get('body'))
+    return dict(message, text=text) if text is not None else dict(message, unavailable=True)
+
+
 def mark(entry, messages):
     """Decorate user records without changing the cached transcript."""
     unreadable = False
@@ -432,6 +540,8 @@ def mark(entry, messages):
                     prompt, found = _split_delivery(text)
                     if found == delivery_id:
                         message = dict(message, text=prompt, source='tether', **match['metadata'])
+                        if message.get('prompt') == AGENT_MESSAGE:
+                            message = _with_agent_message(message, match)
             elif antigravity and watches.antigravity_prompt(entry, message['text']):
                 message = dict(message, source='tether', prompt=watches.KIND)
         result.append(message)

@@ -1,5 +1,6 @@
 """Local agent commands share the browser's guarded tab launcher."""
 import contextlib
+from functools import partial
 import hmac
 import os
 import re
@@ -444,6 +445,11 @@ def _test_tabs(caller, entries, run):
     return tabs
 
 
+def _from(caller, send):
+    """send, with the sending tab's name for the receipt of a long message (B1395)."""
+    return partial(send, sender=helper_tabs.visible_name(caller) or caller['id'])
+
+
 def _reuse_test_tab(handler, body, caller, entries, *, run, status, send, last_reply, lock):
     request = _start_request(body, caller)
     mark = _test_mark(request, body)
@@ -474,7 +480,7 @@ def _reuse_test_tab(handler, body, caller, entries, *, run, status, send, last_r
     entry, _ = max(free, key=lambda pair: pair[1]['sent_at'])
     pane, name = entry['id'], helper_tabs.visible_name(entry)
     _, result = helper_tabs.send_message(
-        {'pane': pane, 'message': body['message']}, caller, entries, run, status, send, last_reply, lock,
+        {'pane': pane, 'message': body['message']}, caller, entries, run, status, _from(caller, send), last_reply, lock,
         before_send=lambda helper: _before_helper_send(helper, run), answered=True)
     review_links.agent_prompt(pane, sender=caller['id'], sender_thread=owner_thread,
                               worker_thread=helper_tabs._thread(entry) or '')
@@ -522,7 +528,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                 if caller is None:
                     raise ValueError('That session has ended. Select another tab.')
                 result = helper_tabs.send_message(
-                    body, caller, entries, run, status, send, last_reply, lock,
+                    body, caller, entries, run, status, _from(caller, send), last_reply, lock,
                     before_send=lambda helper: _before_helper_send(helper, run))
                 # A prompt from another agent continues the worker's current review task (B189).
                 pane = result[1]['pane']

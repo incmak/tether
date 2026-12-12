@@ -354,7 +354,7 @@ class AgentTabsTests(unittest.TestCase):
         helper = self.entries[1]
         record = self.mark_test_tab(helper)
 
-        def deliver(entry, message, state, *, held, agent_message):
+        def deliver(entry, message, state, *, held, agent_message, sender):
             self.assertTrue(server.SEND_LOCK.locked())
             self.assertTrue(held and agent_message)
             return 'submitted'
@@ -365,7 +365,7 @@ class AgentTabsTests(unittest.TestCase):
                                                           'test': True, 'delivery': 'submitted'}))
         self.test_read.assert_called_once_with(self.run)
         self.test_start.assert_not_called()
-        self.test_send.assert_called_once_with(helper, 'Run a test.', 'Idle', held=True, agent_message=True)
+        self.test_send.assert_called_once_with(helper, 'Run a test.', 'Idle', held=True, agent_message=True, sender='Source')
         self.test_save.assert_called_once()
         pane, previous, updated, run = self.test_save.call_args.args
         self.assertEqual((pane, previous, run), ('%13', record, self.run))
@@ -404,7 +404,7 @@ class AgentTabsTests(unittest.TestCase):
             self.assertEqual(self.start_test_tab(agent='antigravity', credential='vertex'), (200, {
                 'pane': '%13', 'name': 'Antigravity test', 'reused': True, 'test': True, 'delivery': 'submitted'}))
             self.test_start.assert_not_called()
-            self.test_send.assert_called_once_with(helper, 'Run a test.', 'Idle', held=True, agent_message=True)
+            self.test_send.assert_called_once_with(helper, 'Run a test.', 'Idle', held=True, agent_message=True, sender='Source')
             # Explicit --test --signin vertex does NOT reuse the Google test tab; it starts a Vertex test tab.
             self.test_send.reset_mock()
             self.assertEqual(self.start_test_tab(agent='antigravity', signin='vertex')[0], 201)
@@ -421,7 +421,7 @@ class AgentTabsTests(unittest.TestCase):
             self.assertEqual(self.start_test_tab(agent='antigravity')[0], 201)
         self.assertEqual(self.request({'action': 'send', 'pane': '%13', 'message': 'Second task'}),
                          (200, {'sent': True, 'pane': '%13', 'delivery': 'submitted'}))
-        self.test_send.assert_called_with(helper, 'Second task', 'Idle', held=True, agent_message=True)
+        self.test_send.assert_called_with(helper, 'Second task', 'Idle', held=True, agent_message=True, sender='Source')
         self.assertEqual(review_links.reviewed_by(), {})
         with patch.object(server, 'timeline', return_value={}):
             self.assertEqual(self.request({'action': 'wait', 'pane': '%13'}), (200, {
@@ -490,7 +490,7 @@ class AgentTabsTests(unittest.TestCase):
         self.mark_test_tab(older, test=mark)
         self.mark_test_tab(newer, test=mark, sent_at=20, helper_thread=None)
         self.assertEqual(self.start_test_tab(**mark)[1]['pane'], '%14')
-        self.test_send.assert_called_once_with(newer, 'Run a test.', 'Idle', held=True, agent_message=True)
+        self.test_send.assert_called_once_with(newer, 'Run a test.', 'Idle', held=True, agent_message=True, sender='Source')
         self.test_start.assert_not_called()
 
     def test_start_test_refuses_a_tab_that_another_start_just_gave_a_task(self):

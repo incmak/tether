@@ -123,7 +123,7 @@ class World:
                                         fresh=fresh, lock=self.lock, run=self.tmux,
                                         status=self.fresh_status, send=self.send)
 
-    def send(self, entry, message, state=None):
+    def send(self, entry, message, state=None, *, sender=None):
         assert self.lock.locked()
         if self.fail:
             raise self.fail
@@ -2225,7 +2225,7 @@ class HookRouteTests(unittest.TestCase):
         self.assertFalse(server.SEND_LOCK.locked())
 
     def test_send_records_the_verified_actor(self):
-        def send(entry, message, state, *, held, resume_check=None):  # B577: a resume command checks Sleep first.
+        def send(entry, message, state, *, held, resume_check=None, sender=None):  # B577: a resume command checks Sleep first.
             audit.record('test.send', 'Sent a coordinator message', pane=entry['id'])
             return self.world.send(entry, message, state)
 
@@ -2260,7 +2260,7 @@ class HookRouteTests(unittest.TestCase):
                     status, body = self.request('send', message=message)
                     self.assertEqual(status, 200, body)
         self.assertEqual([(call.args[0]['id'], call.args[1], call.kwargs) for call in review_send.call_args_list],
-                         [('%2', long, {'held': True, 'agent_message': True})])
+                         [('%2', long, {'held': True, 'agent_message': True, 'sender': 'tab 1'})])  # B1395: the coordinator's name
         self.assertEqual([(call.args[0]['id'], call.args[1], call.kwargs['held']) for call in send_text.call_args_list],
                          [('%2', 'Status?', True)])
         # A resume message keeps send_text and its Sleep check (B577), also when it is long.

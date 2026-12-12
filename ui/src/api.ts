@@ -173,7 +173,11 @@ export interface ChatMessage {
   text: string
   source?: 'tether'
   legacy?: true
-  prompt?: 'status' | 'rules' | 'review'
+  prompt?: 'status' | 'rules' | 'review' | 'agent-message'
+  // An agent-message (B1395): sender is the sending tab's name; unavailable: Tether could not read the full text, so
+  // text is the pointer line Claude got.
+  sender?: string
+  unavailable?: true
   tabs?: StatusTab[]
   kind?: 'actions' | 'advisor' | 'terminal' | 'notice' | 'peer' | 'watch' | 'side'
   quiet?: string
@@ -259,7 +263,9 @@ const cleanMessage = (item: unknown): ChatMessage | null => {
   for (const [key, type] of Object.entries(MESSAGE_FIELDS)) if (item[key] !== undefined && typeof item[key] !== type) set(key, undefined)
   if (item.source !== undefined && item.source !== 'tether') set('source', undefined)
   if (item.legacy !== undefined && item.legacy !== true) set('legacy', undefined)
-  if (item.prompt !== undefined && item.prompt !== 'status' && item.prompt !== 'rules' && item.prompt !== 'review') set('prompt', undefined)
+  if (item.prompt !== undefined && !['status', 'rules', 'review', 'agent-message'].includes(item.prompt as string)) set('prompt', undefined)
+  if (item.sender !== undefined && typeof item.sender !== 'string') set('sender', undefined)
+  if (item.unavailable !== undefined && item.unavailable !== true) set('unavailable', undefined)
   if (item.tabs !== undefined && !isStatusTabs(item.tabs)) set('tabs', undefined)
   const advisor = cleanAdvisor(item.advisor)
   if (advisor !== item.advisor) set('advisor', advisor)

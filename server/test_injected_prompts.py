@@ -3,11 +3,14 @@ import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from copy import deepcopy
 from datetime import datetime, timezone
 from functools import partial
+import hashlib
 import importlib
 import json
 import os
 from pathlib import Path
+import shlex
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -137,6 +140,264 @@ class InjectedPromptTests(unittest.TestCase):
                                   for record, raw in zip(records, raws)], [None, 'tether'])
                 short, long = self.messages(entry)
                 self.assertEqual((short.get('source'), long.get('source'), long['text']), (None, 'tether', pointer))
+
+    # B1395: the chat shows the full text behind an agent-message pointer. Each refusal test below has its own control
+    # (the same setup without the fault reads), so removing any one guard fails its test.
+    BODY = 'Please review the parser.\n' + 'Line of the message.\n' * 120
+
+    def agent_message_file(self, text=None, *, name='0' * 32, mode=0o600, cache=None):
+        folder = (cache or self.folder) / 'prompt-files'
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = folder / f'{name}.txt'
+        path.write_text(self.BODY if text is None else text)
+        path.chmod(mode)
+        return path
+
+    @staticmethod
+    def pointer(path):
+        return f'[Tether message] Read the full text in {shlex.quote(str(path))}'
+
+    def agent_message(self, pointer, body=BODY, sender='B12 parser fix'):
+        entry = self.entry('claude')
+        with injected_prompts.track_send(entry, pointer, injected_prompts.AGENT_MESSAGE, sender=sender, body=body) as delivery:
+            self.append(entry, delivery)
+        return self.messages(entry)[-1]
+
+    def assert_shown(self, pointer, body=BODY):
+        message = self.agent_message(pointer, body)
+        self.assertEqual((message['text'], message.get('unavailable')), (body, None))
+
+    def assert_refused(self, pointer, body=BODY):
+        message = self.agent_message(pointer, body)
+        self.assertEqual((message['text'], message['source'], message.get('unavailable')), (pointer, 'tether', True))
+
+    def fake_fstat(self, path, **changes):
+        """os.fstat that reports `changes` for `path` (a file or a folder) only."""
+        real, target = os.fstat, os.stat(path)
+
+        def fstat(fd):
+            info = real(fd)
+            if (info.st_dev, info.st_ino) != (target.st_dev, target.st_ino):
+                return info
+            fields = list(info)
+            for field, value in changes.items():
+                fields[('st_mode', 'st_ino', 'st_dev', 'st_nlink', 'st_uid', 'st_gid', 'st_size').index(field)] = value(info)
+            return os.stat_result(fields)
+        return patch.object(injected_prompts.os, 'fstat', fstat)
+
+    def test_chat_shows_the_message_body_and_who_sent_it(self):
+        # The file holds the folder note before the body. The chat shows the body only.
+        note = shell_log._FOLDER_NOTE % '/srv/work'
+        entry = dict(self.entry('claude'), version='2.1.346')
+        with patch.object(injected_prompts.continuations, 'ROOT', self.folder / 'continuations'):
+            with server.tracked_tether_delivery(entry, note + self.BODY, server.AGENT_MESSAGE_POINTER,
+                                                injected_prompts.AGENT_MESSAGE, sender='B12 parser fix',
+                                                body=self.BODY) as delivery:
+                self.assertTrue(delivery.startswith('[Tether message] Read the full text in '))
+                self.append(entry, delivery)
+        file, = (self.folder / 'prompt-files').iterdir()
+        self.assertTrue(file.read_text().startswith(note))
+        message = self.messages(entry)[-1]
+        self.assertEqual((message['text'], message['source'], message['prompt'], message['sender']),
+                         (self.BODY, 'tether', 'agent-message', 'B12 parser fix'))
+        self.assertNotIn('unavailable', message)
+        self.assertNotIn('body', message)
+
+    def test_agent_message_drops_the_handoff_wrapper_and_folder_note(self):
+        wrapper = '<tether_handoff_context id="' + 'a' * 32 + '">\n{"goal": "x"}\n</tether_handoff_context>\n\n'
+        path = self.agent_message_file(wrapper + shell_log._FOLDER_NOTE % '/srv/work' + self.BODY)
+        self.assert_shown(self.pointer(path))
+
+    def test_agent_message_refuses_a_file_that_does_not_end_with_the_body(self):
+        path = self.agent_message_file()
+        self.assert_shown(self.pointer(path))
+        self.assert_refused(self.pointer(path), body=self.BODY.replace('parser', 'reader'))
+        self.assert_refused(self.pointer(path), body=None)  # a receipt from before B1395 keeps no body
+        path.write_text('x')
+        self.assert_refused(self.pointer(path))  # the body is longer than the file
+
+    def test_agent_message_refuses_a_missing_file(self):
+        self.assert_refused(self.pointer(self.folder / 'prompt-files' / ('2' * 32 + '.txt')))
+
+    def test_agent_message_refuses_any_line_the_writer_does_not_write(self):
+        good = self.agent_message_file()
+        outside = self.folder / 'secret' / good.name  # the same name: only the folder in the line differs
+        outside.parent.mkdir()
+        outside.write_text(self.BODY)
+        outside.chmod(0o600)
+        self.agent_message_file(name='notes')
+        self.assert_shown(self.pointer(good))
+        for pointer in (self.pointer(outside), self.pointer(self.folder / 'prompt-files' / '..' / 'secret' / outside.name),
+                        self.pointer(self.folder / 'prompt-files' / 'notes.txt'), f"{self.pointer(good)[:-37]}'{good}'",
+                        self.pointer(good).replace('[Tether message]', '[Tether review]')):
+            with self.subTest(pointer):
+                self.assert_refused(pointer)
+
+    def test_agent_message_reads_the_quoted_path_the_writer_makes(self):
+        cache = self.folder / "it's cache"
+        path = self.agent_message_file(cache=cache)
+        with patch.object(injected_prompts.paths, 'CACHE', cache):
+            self.assert_shown(self.pointer(path))
+            self.assertIn("'\"'\"'", self.pointer(path))
+            self.assert_refused(f'[Tether message] Read the full text in {path}')  # the same path, not as shlex.quote writes it
+
+    def test_agent_message_refuses_a_symlinked_file(self):
+        target = self.agent_message_file(name='1' * 32)
+        link = self.folder / 'prompt-files' / ('3' * 32 + '.txt')
+        link.symlink_to(target)
+        self.assert_shown(self.pointer(target))
+        self.assert_refused(self.pointer(link))
+
+    def test_agent_message_refuses_a_symlinked_prompt_files_folder(self):
+        real = self.folder / 'elsewhere'
+        path = self.agent_message_file(cache=real)
+        cache = self.folder / 'cache'
+        cache.mkdir()
+        (cache / 'prompt-files').symlink_to(real / 'prompt-files')
+        with patch.object(injected_prompts.paths, 'CACHE', real):
+            self.assert_shown(self.pointer(path))
+        with patch.object(injected_prompts.paths, 'CACHE', cache):
+            self.assert_refused(self.pointer(cache / 'prompt-files' / path.name))
+
+    def test_agent_message_refuses_a_symlink_in_any_parent_folder(self):
+        real = self.folder / 'real'
+        path = self.agent_message_file(cache=real / 'cache')
+        link = self.folder / 'link'
+        link.symlink_to(real)
+        with patch.object(injected_prompts.paths, 'CACHE', real / 'cache'):
+            self.assert_shown(self.pointer(path))
+        with patch.object(injected_prompts.paths, 'CACHE', link / 'cache'):
+            self.assert_refused(self.pointer(link / 'cache' / 'prompt-files' / path.name))
+
+    def test_agent_message_refuses_a_dot_dot_in_the_cache_path(self):
+        path = self.agent_message_file()
+        (self.folder / 'up').mkdir()
+        with patch.object(injected_prompts.paths, 'CACHE', self.folder / 'up' / '..'):
+            self.assert_refused(self.pointer(self.folder / 'up' / '..' / 'prompt-files' / path.name))
+
+    def test_agent_message_walk_works_without_o_path(self):
+        # macOS has no O_PATH: the walk opens each folder with O_RDONLY | O_DIRECTORY | O_NOFOLLOW and still refuses links.
+        real_open, walked = os.open, []
+
+        def spy(path, flags, *args, **kwargs):
+            if flags & os.O_DIRECTORY:
+                walked.append(flags)
+            return real_open(path, flags, *args, **kwargs)
+        with patch.dict(os.__dict__), patch.object(injected_prompts.os, 'open', spy):
+            os.__dict__.pop('O_PATH', None)
+            self.assertFalse(hasattr(os, 'O_PATH'))
+            for check in (self.test_agent_message_drops_the_handoff_wrapper_and_folder_note,
+                          self.test_agent_message_refuses_a_symlinked_file,
+                          self.test_agent_message_refuses_a_symlinked_prompt_files_folder,
+                          self.test_agent_message_refuses_a_symlink_in_any_parent_folder,
+                          self.test_agent_message_refuses_a_dot_dot_in_the_cache_path):
+                with self.subTest(check.__name__):
+                    check()
+        self.assertTrue(walked)
+        self.assertEqual(set(walked), {os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC})
+
+    # Each length guard alone: the digest matches the text the bad count selects, so only the count check refuses.
+    def digest_of(self, text, chars):
+        return {'chars': chars, 'sha256': hashlib.sha256(text.encode()).hexdigest()}
+
+    def test_agent_message_reads_a_count_of_the_whole_file(self):
+        text = 'Wrapper.\n' + self.BODY
+        path = self.agent_message_file(text)
+        self.assertEqual(injected_prompts.agent_message_text(self.pointer(path), self.digest_of(text, len(text))), text)
+
+    def test_agent_message_refuses_a_count_of_zero(self):
+        text = 'Wrapper.\n' + self.BODY
+        path = self.agent_message_file(text)
+        self.assertIsNone(injected_prompts.agent_message_text(self.pointer(path), self.digest_of(text, 0)))  # text[-0:] is all
+
+    def test_agent_message_refuses_a_negative_count(self):
+        text = 'Wrapper.\n' + self.BODY
+        path = self.agent_message_file(text)
+        self.assertIsNone(injected_prompts.agent_message_text(self.pointer(path), self.digest_of(text[9:], -9)))
+
+    def test_agent_message_refuses_a_count_longer_than_the_file(self):
+        text = 'Wrapper.\n' + self.BODY
+        path = self.agent_message_file(text)
+        self.assertIsNone(injected_prompts.agent_message_text(self.pointer(path), self.digest_of(text, len(text) + 1)))
+
+    def test_agent_message_refuses_a_hard_link(self):
+        path = self.agent_message_file()
+        self.assert_shown(self.pointer(path))
+        os.link(path, self.folder / 'copy.txt')
+        self.assert_refused(self.pointer(path))
+
+    def test_agent_message_refuses_a_file_that_is_not_regular(self):
+        fifo = self.folder / 'prompt-files' / ('4' * 32 + '.txt')
+        self.agent_message_file()
+        os.mkfifo(fifo, 0o600)
+        self.assert_refused(self.pointer(fifo))
+        path = self.agent_message_file()  # a readable file that reports another type, such as a device
+        with self.fake_fstat(path, st_mode=lambda info: stat.S_IFCHR | 0o600):
+            self.assert_refused(self.pointer(path))
+
+    def test_agent_message_refuses_a_file_with_another_mode(self):
+        self.assert_shown(self.pointer(self.agent_message_file()))
+        self.assert_refused(self.pointer(self.agent_message_file(name='5' * 32, mode=0o644)))
+
+    def test_agent_message_refuses_a_file_another_user_owns(self):
+        path = self.agent_message_file()
+        pointer = self.pointer(path)
+        self.assert_shown(pointer)
+        with self.fake_fstat(path, st_uid=lambda info: info.st_uid + 1):
+            self.assert_refused(pointer)
+
+    def test_agent_message_refuses_a_folder_another_user_owns(self):
+        pointer = self.pointer(self.agent_message_file())
+        with self.fake_fstat(self.folder / 'prompt-files', st_uid=lambda info: info.st_uid + 1):
+            self.assert_refused(pointer)
+
+    def test_agent_message_refuses_a_file_over_the_size_cap(self):
+        body = 'x' * (injected_prompts.AGENT_MESSAGE_MAX_BYTES + 1)
+        pointer = self.pointer(self.agent_message_file(body))
+        self.assert_refused(pointer, body=body)
+        with patch.object(injected_prompts, 'AGENT_MESSAGE_MAX_BYTES', len(body)):
+            self.assert_shown(pointer, body=body)
+
+    def test_agent_message_refuses_a_short_read(self):
+        path = self.agent_message_file()
+        pointer = self.pointer(path)
+        with self.fake_fstat(path, st_size=lambda info: info.st_size + 10):
+            self.assert_refused(pointer)
+
+    def test_agent_message_refuses_a_file_that_grew_after_it_was_checked(self):
+        path = self.agent_message_file(self.BODY + 'more')
+        pointer = self.pointer(path)
+        self.assert_shown(pointer, body=self.BODY + 'more')
+        with self.fake_fstat(path, st_size=lambda info: info.st_size - 4):  # the first st_size bytes end with BODY
+            self.assert_refused(pointer, body=self.BODY)
+
+    def test_agent_message_refuses_a_file_that_is_not_utf8(self):
+        path = self.agent_message_file()
+        path.write_bytes(b'\xff\xfe' + self.BODY.encode())
+        self.assert_refused(self.pointer(path))
+
+    def test_agent_message_refuses_a_bound_record_whose_pointer_changed(self):
+        first, second = self.agent_message_file(name='6' * 32), self.agent_message_file(name='7' * 32)
+        entry = self.entry('claude')
+        with injected_prompts.track_send(entry, self.pointer(first), injected_prompts.AGENT_MESSAGE, body=self.BODY) as delivery:
+            self.append(entry, delivery)
+        self.assertEqual(self.messages(entry)[-1]['text'], self.BODY)  # bound
+        transcript = Path(entry['transcript'])
+        changed = transcript.with_suffix('.new')
+        changed.write_text(transcript.read_text().replace(first.name, second.name))
+        changed.replace(transcript)  # a new file, so the transcript cache reads it again
+        message = self.messages(entry)[-1]
+        self.assertEqual((message['text'], message.get('unavailable')), (self.pointer(second), True))
+
+    def test_a_pointer_line_without_an_agent_message_receipt_is_never_read(self):
+        pointer = self.pointer(self.agent_message_file())
+        entry = self.entry('claude')
+        self.append(entry, pointer)  # typed or pasted by a person: no receipt
+        with injected_prompts.track_send(entry, pointer, 'review') as delivery:
+            self.append(entry, delivery)  # a receipt of another kind
+        typed, review = self.messages(entry)[-2:]
+        self.assertEqual((typed['text'], review['text']), (pointer, pointer))
+        self.assertNotIn('unavailable', review)
 
     def test_two_sends_with_identical_paste_in_between(self):
         for agent in ('claude', 'codex'):
