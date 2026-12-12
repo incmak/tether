@@ -8,6 +8,7 @@ import { RunningList, UsageSheet, runningPanes, runningSummary, type Session } f
 import { highestPlanUsage, sidebarUsageRows, usePlanUsage, visibleSidebarUsageRows } from './usage'
 import type { WorkLinks } from './WorkTrigger'
 import './TabletRail.css'
+import { shownWorking } from './paneState'
 
 interface Props {
   api: Api
@@ -56,7 +57,7 @@ export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp,
   const [showRunning, setShowRunning] = useState(false)
   const hasAgents = sessions.some(session => session.panes.some(pane => pane.agent !== 'shell'))
   const running = runningPanes(sessions)
-  const working = running.filter(item => item.pane.state === 'Working').length
+  const working = running.filter(item => shownWorking(item.pane)).length
   const runningTone = running.length > working ? 'attention' : working ? 'working' : ''
   // The highest of the visible agents' headline figures, matching the desktop rail.
   const highest = highestPlanUsage(usage.data, usageHidden)

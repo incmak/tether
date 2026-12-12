@@ -22,6 +22,7 @@ import type { FileEntry, FileList, FilePreview, FileSearch, FileStat, PlacesData
 import './Explorer.css'
 import { wheelSideways } from './wheelSideways'
 import { useTetherZone } from './zone'
+import { shownWorking } from './paneState'
 
 const MENU_ICONS = { open: FolderOpen, add: AtSign, terminal: SquareTerminal, rename: Pencil, duplicate: CopyPlus, copyTo: Copy, moveTo: FolderInput, copyPath: Copy, pin: BookMarked, download: Download, trash: Trash2 }
 
@@ -452,7 +453,7 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   const sessionDot = (id: string) => {
     const own = panes.filter(item => item.id === id)
     if (own.some(item => needsYou(item.state))) return { kind: 'approval', label: 'Needs you' }
-    if (own.some(item => item.state === 'Working')) return { kind: 'working', label: 'Working' }
+    if (own.some(shownWorking)) return { kind: 'working', label: 'Working' }
     if (own.some(item => item.state === 'Unknown')) return { kind: 'unknown', label: 'Unknown' }
     return { kind: 'idle', label: own.length ? 'Idle' : 'Ended' }
   }

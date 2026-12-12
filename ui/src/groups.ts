@@ -1,5 +1,5 @@
 import type { GroupInfo, Pane } from './api'
-import { isDone, needsYou } from './paneState'
+import { isDone, needsYou, shownWorking } from './paneState'
 
 // Groups: named sets of tabs inside one tmux session (server/groups.py). A tab's `group` is a group id;
 // a tab with no id, or an id the session does not list, is in Unstacked. Sessions with no groups do not change.
@@ -67,7 +67,7 @@ export function stripKey(session: string, group: string) { return `${session}/${
 export function topState(panes: Pane[], seen: Record<string, number>, selected?: string): GroupState {
   if (panes.some(pane => needsYou(pane.state))) return 'needs'
   if (panes.some(pane => isDone(pane, seen, selected))) return 'done'
-  if (panes.some(pane => pane.state === 'Working')) return 'working'
+  if (panes.some(shownWorking)) return 'working'
   return 'idle'
 }
 

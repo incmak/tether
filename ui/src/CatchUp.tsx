@@ -17,6 +17,7 @@ import './CatchUp.css'
 import type { Session } from './Sidebar'
 import { ContextMark } from './ContextMark'
 import { contextWarning } from './usage'
+import { shownWorking } from './paneState'
 
 const FINISHED_SHOWN = 5
 
@@ -56,7 +57,7 @@ export function CatchUp({ sessions, prefs, update, selected, loaded, error, now,
   const finished = keptPane ? [...unread, keptPane].sort((a, b) => (b.finished ?? 0) - (a.finished ?? 0)) : unread
   // The deck shows each tab that waits: an ask as its card, a wait by state only (an approval with no ask) as a card that opens the tab.
   const asks = prefs.attention ? waiting : 0
-  const working = runningPanes(sessions).filter(item => item.pane.state === 'Working')
+  const working = runningPanes(sessions).filter(item => shownWorking(item.pane))
   const markRead = () => update(current => ({ seen: { ...current.seen, ...Object.fromEntries(unread.map(pane => [pane.id, pane.finished ?? now])) } }))
   // The open row always shows, also past the first five.
   const folded = finished.filter((pane, at) => at < FINISHED_SHOWN || pane.id === selected), hidden = finished.length - folded.length

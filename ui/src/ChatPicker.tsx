@@ -8,6 +8,7 @@ import type { Api, ChatAgent, HistoryData, Pane, PastChat, SessionsData } from '
 import { useNow } from './attention'
 import { usePolling } from './hooks'
 import { AgentIcon, agentNames, ago, needsYou, paneTitle } from './Sidebar'
+import { shownState } from './paneState'
 import { FolderMenu } from './SelectMenu'
 import './ChatPicker.css'
 import { useTetherZone, zonedTime, zoneParts } from './zone'
@@ -211,7 +212,7 @@ export function ChatPicker({ api, exclude, here, onChat, onTab, onMove, disabled
         <button type="button" className="cp-main" disabled={!!busy} onClick={() => onTab(pane)}>
           <span className="cp-icon"><AgentIcon agent={pane.agent} icon={pane.pane_icon} size={15} /></span>
           <span className="cp-text"><span className="cp-title">{paneTitle(pane)}</span><span className="cp-meta"><span className="cp-session"><TerminalSquare size={11} aria-hidden="true" /><span className="cp-session-text" title={pane.label}>{pane.label}</span></span>{pane.dir && <bdi dir="ltr">{pane.dir}</bdi>}</span></span>
-          <span className={`cp-end ${pane.state === 'Working' ? 'working' : needsYou(pane.state) ? 'needs' : ''}`}>{needsYou(pane.state) ? 'Needs you' : pane.state === 'Working' ? 'Working' : isAsleep(pane) ? 'Asleep' : 'Open'}</span>
+          <span className={`cp-end ${shownState(pane) === 'Working' ? 'working' : needsYou(pane.state) ? 'needs' : ''}`}>{needsYou(pane.state) ? 'Needs you' : shownState(pane) === 'Working' ? 'Working' : isAsleep(pane) ? 'Asleep' : 'Open'}</span>
         </button>
         {onMove && pane.tmux_session !== here && <button type="button" className="cp-move" disabled={!!busy} aria-label={`Move ${paneTitle(pane)} here`} title="Move this tab here" onClick={() => void run(`move-${pane.id}`, () => onMove(pane))}>{busy === `move-${pane.id}` ? <Spinner /> : <ArrowRightToLine size={14} />}<span>Move here</span></button>}
       </li>)}</ul></section>}

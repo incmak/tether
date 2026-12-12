@@ -14,7 +14,7 @@ function load(name, dependencies = {}) {
 }
 const helpers = load('helperTabs')
 const groups = load('groups', { './paneState': load('paneState') })
-const { taskOf, taskChildren, taskState, canMoveInto, moveIntoTask } = load('taskTree', { './groups': groups, './helperTabs': helpers })
+const { taskOf, taskChildren, taskState, canMoveInto, moveIntoTask } = load('taskTree', { './groups': groups, './helperTabs': helpers, './paneState': load('paneState') })
 const tab = (id, more = {}) => ({ id, tmux_session: '$1', dir: '/w', thread: `t${id}`, state: 'Idle', agent: 'claude', ...more })
 
 for (const more of [{ state: 'Approval' }, { state: 'Input needed' }, { ask: { next: 'Select a test' } }, { escalated: true }]) {

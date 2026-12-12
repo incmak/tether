@@ -2,7 +2,7 @@ import type { Pane } from './api'
 import type { Session } from './Sidebar'
 import { inboxItems } from './needs'
 import type { BrowserAskRow, InboxItem } from './needs'
-import { formatElapsed, isDone, needsYou } from './paneState'
+import { formatElapsed, isDone, needsYou, shownWorking } from './paneState'
 
 export interface HomeCard extends InboxItem { session?: Session }
 export interface HomeGroups { needs: HomeCard[]; working: HomeCard[]; done: HomeCard[] }
@@ -26,7 +26,7 @@ export function homeGroups(panes: Pane[], sessions: Session[], seen: Record<stri
     .map((pane): InboxItem => ({ pane, kind: 'stopped', text: '', at: pane.since ?? 0 }))
   const needs = [...asking, ...stopped].map(withSession).sort(oldestFirst)
   const waiting = new Set(needs.map(item => item.pane.id))
-  const working = visible.filter(pane => pane.state === 'Working' && !waiting.has(pane.id)).map(pane => withSession({
+  const working = visible.filter(pane => shownWorking(pane) && !waiting.has(pane.id)).map(pane => withSession({
     pane, kind: 'working', text: pane.tasks?.join(', ') ?? '', at: pane.since ?? 0,
   })).sort(oldestFirst)
   const done = inboxItems(visible.filter(pane => !needsYou(pane.state) && !waiting.has(pane.id) && isDone(pane, seen, selected)), seen, selected)

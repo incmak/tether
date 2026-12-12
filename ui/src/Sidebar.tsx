@@ -13,7 +13,7 @@ import type { WorkLinks } from './WorkTrigger'
 import { Bone, SkeletonRows, Spinner } from './Skeleton'
 import { RetryButton } from './Retry'
 import { rememberCount, rememberedCount } from './skeletonCounts'
-import { needsYou, isDone } from './paneState'
+import { needsYou, isDone, shownState, shownWorking } from './paneState'
 import { groupOf, tabFor, topState } from './groups'
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
@@ -112,7 +112,7 @@ export function status(panes: Pane[], seen: Record<string, number>, selected?: s
   if (panes.some(pane => needsYou(pane.state))) return { kind: 'approval', label: 'Needs you', at }
   const done = panes.filter(pane => isDone(pane, seen, selected))
   if (done.length) return { kind: 'done', label: `Done · ${agoSeconds(Math.max(...done.map(pane => pane.finished!)))}`, at }
-  if (panes.some(pane => pane.state === 'Working')) return { kind: 'working', label: 'Working', at }
+  if (panes.some(pane => shownState(pane) === 'Working')) return { kind: 'working', label: 'Working', at }
   const tasks = panes.flatMap(pane => pane.tasks ?? [])
   if (tasks.length) return { kind: 'background', label: tasks.join(' · '), at }
   if (panes.some(pane => pane.state === 'Unknown')) return { kind: 'unknown', label: 'Unknown', at }  // the server cannot read this pane: never show it as idle
@@ -168,7 +168,7 @@ export function groupSessions(panes: Pane[], hide?: (pane: Pane) => boolean): Se
     const sorted = [...list].sort((a, b) => paneIndex(a).localeCompare(paneIndex(b), undefined, { numeric: true }))
     const shown = hide ? sorted.filter(pane => !hide(pane)) : sorted
     if (!shown.length) return []
-    const states = shown.map(pane => pane.state)
+    const states = shown.map(pane => shownState(pane))
     return [{
       id, name: sessionName(sorted[0]), panes: shown, dir: sorted[0].dir,
       agent: shown.find(pane => pane.agent !== 'shell')?.agent ?? 'shell',
@@ -233,7 +233,7 @@ export const dot = (state: Status) => <span className="state-slot">{state.kind =
 
 // Agents that work now or wait for you, across every session, so one look answers "what is running?" (and "can I restart?").
 export const runningPanes = (sessions: Session[]) => sessions.flatMap(session => session.panes
-  .filter(pane => pane.agent !== 'shell' && (pane.state === 'Working' || needsYou(pane.state)))
+  .filter(pane => pane.agent !== 'shell' && (shownWorking(pane) || needsYou(pane.state)))
   .map(pane => ({ pane, session })))
   .sort((a, b) => Number(needsYou(b.pane.state)) - Number(needsYou(a.pane.state)) || (a.pane.since ?? 0) - (b.pane.since ?? 0))
 
@@ -245,7 +245,7 @@ export const unreadPanes = (sessions: Session[], seen: Record<string, number>, s
 
 // "2 need you · 1 working", or "All idle". One wording for the sidebar bar and the bubble.
 export function runningSummary(running: ReturnType<typeof runningPanes>) {
-  const working = running.filter(item => item.pane.state === 'Working').length
+  const working = running.filter(item => shownWorking(item.pane)).length
   const waiting = running.length - working
   return running.length ? [waiting && `${waiting} need you`, working && `${working} working`].filter(Boolean).join(' · ') : 'All idle'
 }
@@ -256,7 +256,7 @@ export function RunningList({ running, selected, seen = {}, onOpen, rowProps }: 
     {dot(status([pane], seen, undefined))}
     <span className="running-name"><strong>{paneTitle(pane)}</strong><small>{session.name} · {agentNames[pane.agent]}</small></span>
     <ContextMark warning={contextWarning(pane)} />
-    {pane.state === 'Working' && pane.since ? <small className="running-time"><Elapsed since={pane.since * 1000} /></small>
+    {shownWorking(pane) && pane.since ? <small className="running-time"><Elapsed since={pane.since * 1000} /></small>
       : needsYou(pane.state) ? <small className="running-time needs">{pane.state === 'Approval' ? 'Approval' : 'Question'}</small>
       : <small className="running-time">{pane.finished ? (ago => ago === 'now' ? 'Just now' : `${ago} ago`)(agoSeconds(pane.finished)) : 'Done'}</small>}
   </button></li>)}</ul>
@@ -267,7 +267,7 @@ function RunningNow({ sessions, selected, onOpen }: { sessions: Session[]; selec
   const [open, setOpen] = useState(false)
   const running = runningPanes(sessions)
   if (!sessions.some(session => session.panes.some(pane => pane.agent !== 'shell'))) return null
-  const waiting = running.some(item => item.pane.state !== 'Working')
+  const waiting = running.some(item => !shownWorking(item.pane))
   return <section className="running-now">
     <button type="button" className="running-toggle" aria-expanded={open} aria-controls="running-now-list" onClick={() => setOpen(!open)}>
       <span className={`running-mark ${waiting ? 'attention' : running.length ? 'working' : ''}`} aria-hidden="true" />

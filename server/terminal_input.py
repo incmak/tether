@@ -3455,7 +3455,10 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
             registry = {} if screen_only else claude_registry(entry)
             # The overlay hides the status area. Without a registry status, the overlay's own answering state is the signal.
             working = registry['status'] == 'busy' if registry.get('status') else bool(side.get('answering'))
-            return {'state': 'Working' if working else 'Idle', 'approval': None, 'attention': side}
+            status = {'state': 'Working' if working else 'Idle', 'approval': None, 'attention': side}
+            if not side.get('answering'):
+                mark_background_wait(status, entry, registry)
+            return status
     trust_card = trust_screen(entry, styled_screen)
     if trust_card and not verified_numbered_menu(entry, styled_screen, parse_screen=parse_screen):
         # A trust card Tether cannot read (another Codex version, a clipped card): show it, offer no answer.
@@ -3501,11 +3504,12 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
             # A trust card takes no raw key, so it gets no key buttons; an ordinary approval keeps them (review r3).
             return {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False,
                                                       **({'screenKeys': []} if trust_card else {})}}
-    registry = {}
+    registry, spinner = {}, False
     idle_state = 'Idle'
     if entry['agent'] == 'claude':
         registry = {} if screen_only else claude_registry(entry)
-        working = parse_screen(claude_screen_working, screen) is True or registry.get('status') == 'busy'
+        spinner = parse_screen(claude_screen_working, screen) is True
+        working = spinner or registry.get('status') == 'busy'
     elif live is not None:
         working = live['busy'] and not live['waiting']
     elif entry['agent'] == 'codex':
@@ -3544,7 +3548,10 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
                                read_only=read_only, screen_only=screen_only)
     state = 'Working' if working else idle_state
     if needed and needed.get('requiresResponse') is False:  # navigation does not ask for an answer
-        return {'state': state, 'approval': None, 'attention': needed}
+        status = {'state': state, 'approval': None, 'attention': needed}
+        if entry['agent'] == 'claude' and not spinner:
+            mark_background_wait(status, entry, registry)
+        return status
     if needed:
         return {'state': 'Input needed', 'approval': None, 'attention': needed}
     if waiting_approval(registry) and (_attention_seen.get(entry['id']) or {}).get('reason') != 'menu':
@@ -3557,6 +3564,20 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
     if (not read_only and entry['agent'] == 'claude' and not working
             and (reply := suggestion(entry, run, parse_screen=parse_screen))):
         status['suggestion'] = reply
+    if entry['agent'] == 'claude' and not spinner:
+        mark_background_wait(status, entry, registry)
+    return status
+
+
+def mark_background_wait(status, entry, registry):
+    """Add backgroundWait to a Working Claude status when the turn ended and only a background agent runs (B1368).
+
+    Claude Code keeps its registry at "busy" for that whole wait, so the state stays Working: every writer, close,
+    sleep, restart and tidy path keeps main's rule. The flag is for display only. The UI shows the word Idle with the
+    agent chip, and the end-of-turn notification counts the turn as done. The caller adds it only with no spinner on
+    screen and no /btw answer in progress; claude_hooks.claude_busy holds the rest of the proof."""
+    if status['state'] == 'Working' and registry.get('status') == 'busy' and not claude_hooks.claude_busy(entry, registry):
+        status['backgroundWait'] = True
     return status
 
 

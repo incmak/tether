@@ -31,6 +31,7 @@ import { ASSISTANT } from './assistant'
 import { answered, heard, remember, type Hero, type Line, type Spoken } from './liveHistory'
 import './Live.css'
 import { zoneParts } from './zone'
+import { shownWorking } from './paneState'
 
 // Live mode: talk to the agents hands-free. The orb listens, the words go to the target pane,
 // and the reply comes back as one or two spoken sentences. Colors come from the Settings color scheme.
@@ -580,7 +581,7 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
     async brief() {
       const { agents } = live.current
       const data = await live.current.api<Brief>('live/brief').catch(() => null)
-      const working = agents.filter(pane => pane.state === 'Working').map(paneTitle)
+      const working = agents.filter(shownWorking).map(paneTitle)
       const waiting = agents.filter(approvalOf).map(paneTitle)
       const local = !agents.length ? 'No chats are open.'
         : [waiting.length ? `${waiting.join(', ')} ${waiting.length > 1 ? 'need' : 'needs'} your OK.` : '', working.length ? `${working.join(', ')} ${working.length > 1 ? 'are' : 'is'} working.` : '',
@@ -890,7 +891,7 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
         void api<ChatData>(`chat?session=${encodeURIComponent(id)}&limit=6`).then(async data => {
           if (!watches.current.has(id)) return
           const message = lastReply(data)
-          const done = !data.busy && data.state !== 'Working' && Date.now() - watch.since > 1500
+          const done = (!data.busy || data.backgroundWait === true) && !shownWorking(data) && Date.now() - watch.since > 1500
           if (Date.now() - watch.since > 15 * 60000) { watches.current.delete(id); setWatching(watches.current.size); return }
           if (!done || !message || message.id === watch.lastId || data.approval) return
           watches.current.delete(id)
@@ -1108,11 +1109,11 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
   useEffect(() => { if (reveal !== revealed.current) { revealed.current = reveal; if (mode === 'bubble') setMode('window') } }, [reveal, mode, setMode])
   useEffect(() => { talkButton.current?.focus() }, [])
 
-  const working = agents.filter(pane => pane.state === 'Working').length
+  const working = agents.filter(shownWorking).length
   const status = stopped ? 'Not started' : STATUS[phase]
   const talkLabel = stopped ? 'Start again' : agentOn ? 'Interrupt' : phase === 'speaking' ? 'Interrupt' : phase === 'listening' ? 'Send now' : phase === 'paused' ? 'Resume' : 'Talk'
-  const picker = agents.map(pane => <button key={pane.id} type="button" role="menuitemradio" aria-checked={pane.id === resolvedId} className="live-pane" data-state={approvalOf(pane) ? 'asking' : pane.state === 'Working' ? 'working' : 'idle'} onClick={() => { setTargetId(pane.id); setMenu(false) }}>
-    <i aria-hidden="true" /><span><b>{paneTitle(pane)}</b><small>{agentNames[pane.agent]}{approvalOf(pane) ? ' · needs your OK' : pane.state === 'Working' ? ' · working' : ''}</small></span><Check size={15} className="live-check" aria-hidden="true" />
+  const picker = agents.map(pane => <button key={pane.id} type="button" role="menuitemradio" aria-checked={pane.id === resolvedId} className="live-pane" data-state={approvalOf(pane) ? 'asking' : shownWorking(pane) ? 'working' : 'idle'} onClick={() => { setTargetId(pane.id); setMenu(false) }}>
+    <i aria-hidden="true" /><span><b>{paneTitle(pane)}</b><small>{agentNames[pane.agent]}{approvalOf(pane) ? ' · needs your OK' : shownWorking(pane) ? ' · working' : ''}</small></span><Check size={15} className="live-check" aria-hidden="true" />
   </button>)
 
   const asks = !!(approval && approvalPane)

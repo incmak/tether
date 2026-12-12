@@ -16,7 +16,7 @@
 import type { Pane } from './api'
 import type { Item, Row } from './backlogItems'
 import { tabOfSource } from './backlogItems'
-import { needsYou } from './paneState'
+import { needsYou, shownWorking } from './paneState'
 import { isAsleep } from './sleep'
 import { dayParts, fmtDate, fmtDay, fmtTime, zonedTime, zonedTimeLatest } from './zone'
 
@@ -139,7 +139,7 @@ export function itemTabs(panes: Pane[], rows: Row[]): Map<string, ItemTab[]> {
 export function agentState(pane: Pane): AgentState {
   if (isAsleep(pane)) return 'asleep'  // B577: its agent ended to free memory; Wake starts it again
   if (needsYou(pane.state)) return 'prompt'
-  if (pane.state === 'Working') return 'working'
+  if (shownWorking(pane)) return 'working'
   if (pane.ask && !pane.ask.later && !(pane.ask.snoozed_until && pane.ask.snoozed_until * 1000 > Date.now())) return 'waits'
   return 'idle'
 }
@@ -150,7 +150,7 @@ const toolText = (tool: FactoryTool) => `${tool.name} ${tool.title}`
 export function stepOf(pane: Pane, tools: FactoryTool[]) {
   if (needsYou(pane.state)) return pane.needs?.text || (pane.state === 'Approval' ? 'Asks for permission' : 'Asks a question')
   const last = tools[tools.length - 1]
-  if (!last) return pane.state === 'Working' ? 'Working (no step read)' : 'No step read'
+  if (!last) return shownWorking(pane) ? 'Working (no step read)' : 'No step read'
   return last.title ? `${last.name}: ${last.title}` : last.name
 }
 
@@ -216,7 +216,7 @@ export function buildFloor({ panes, rows, data, groupName, now, zone }: Input): 
   const byId = agentPanes(panes)
   const agents = [...byId.values()]
   const toolsOf = (pane: Pane) => data?.tools[pane.id] ?? []
-  const lastOf = (pane: Pane) => Math.max(toolMs(toolsOf(pane)), toMs(pane.finished ?? 0), pane.state === 'Working' ? now : 0)
+  const lastOf = (pane: Pane) => Math.max(toolMs(toolsOf(pane)), toMs(pane.finished ?? 0), shownWorking(pane) ? now : 0)
   const reviewerOf = reviewersOf(byId)
   const agent = (pane: Pane, role: Role): Agent => ({ pane, name: paneName(pane), role, state: agentState(pane), step: stepOf(pane, toolsOf(pane)), tools: toolsOf(pane), last: lastOf(pane), sweep: (data?.sweep?.lines ?? []).filter(line => line.pane === pane.id) })
 

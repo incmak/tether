@@ -9,6 +9,7 @@ import { ListSearch } from './ListSearch'
 import { useListSearch } from './listSearch'
 import './NewTask.css'
 import './ReviewLinks.css'
+import { shownState } from './paneState'
 
 const POP_WIDTH = 300
 const plural = (count: number) => `${count} ${count === 1 ? 'tab' : 'tabs'}`
@@ -103,7 +104,7 @@ function ReviewPop({ api, pane, at, reviewing, reviewers, onClose, onOpen, onCha
   }
   const row = (link: Link) => {
     const name = link.other ? paneTitle(link.other) : link.otherId
-    const state = link.other?.state
+    const state = link.other && shownState(link.other)
     return <li key={link.otherId} className="review-row">
       <button type="button" className="review-go" disabled={!link.other} onClick={() => link.other && onOpen(link.other)}>
         {link.other && <AgentIcon agent={link.other.agent} icon={link.other.pane_icon} size={14} />}

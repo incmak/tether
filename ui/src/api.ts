@@ -101,6 +101,7 @@ export interface Pane {
   finished?: number | null
   context_percent?: number | null
   tasks?: string[]  // background work from Claude's footer: "1 shell", "1 monitor"
+  backgroundWait?: boolean  // B1368: state Working, shown Idle (paneState.shownState)
   crons?: PaneCron[]  // Claude's session cron jobs (CronCreate), from its last Stop hook (server/claude_hooks.crons)
   attention?: Attention | null
   needs?: Needs | null  // a one-line summary while the pane waits on you (the desktop "Needs you" list)
@@ -312,6 +313,7 @@ export interface ChatData {
   earlier: number
   limit: number
   state: string
+  backgroundWait?: boolean  // B1368: state Working, shown Idle (paneState.shownState)
   approval: unknown
   plan?: { id: string; text: string } | null
   claude_name?: string | null  // Claude's own session name (/rename); null when it has none

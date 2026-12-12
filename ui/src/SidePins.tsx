@@ -10,6 +10,7 @@ import { QuickReply } from './QuickReply'
 import { paneRowProps } from './slotDrop'
 import type { PaneSource } from './slotDrop'
 import './SidePins.css'
+import { shownWorking } from './paneState'
 
 type PinnedChat = { pin: SidePin; pane: Pane; session: Session }
 interface Props {
@@ -42,7 +43,7 @@ function PinnedRow({ pin, pane, session, seen, selected, onOpen, api, expanded, 
     <button type="button" className="side-pin-open" aria-current={pane.id === selected ? 'page' : undefined} onClick={() => onOpen(pane)} {...rowProps?.(pane.id)}>
       {dot(status([pane], seen, selected))}
       <span className="side-pin-text">
-        <span className="side-pin-line"><strong>{paneTitle(pane)}</strong><small className="side-pin-time">{pane.state === 'Working' && pane.since
+        <span className="side-pin-line"><strong>{paneTitle(pane)}</strong><small className="side-pin-time">{shownWorking(pane) && pane.since
           ? <Elapsed since={pane.since * 1000} /> : ago ? ago === 'now' ? 'Just now' : `${ago} ago` : ''}</small></span>
         {needs ? <><small className="side-pin-needs">Needs you{pane.needs?.text ? ` · ${pane.needs.text}` : ''}</small>{pin.note && <small className="side-pin-note">{pin.note}</small>}</>
           : <small>{pin.note && <><span className="side-pin-note">{pin.note}</span> · </>}{session.name} · {agentNames[pane.agent]}</small>}

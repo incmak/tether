@@ -307,7 +307,11 @@ def update(state, data, now):
         return
     # Removing a unique agent id is independent of main-turn ordering.
     if event == 'SubagentStop':
-        state.setdefault('agents', {}).pop(agent, None)
+        # B1368: a finished background agent hands its result back to the main agent, which starts a turn. So the
+        # last Stop no longer proves that no turn runs. Claude 2.1.346 also sends SubagentStop for its own helpers
+        # (an unknown id, no agent_type, no SubagentStart) after a main Stop; those keep the proof.
+        if state.setdefault('agents', {}).pop(agent, None) is not None:
+            state.pop('stop_at', None)
         return
     if now < state.get('reported_at', 0):
         return
@@ -320,6 +324,12 @@ def update(state, data, now):
         return  # subagent completions must not end the parent's turn
     else:
         state['reported_at'] = now
+        # B1368: proof that the main turn ended. Only a main-session Stop sets it; any other main event that can
+        # start or continue a turn clears it. Claude's idle reminder does not clear it.
+        if event == 'Stop':
+            state['stop_at'] = now
+        elif not (event == 'Notification' and data.get('notification_type') == 'idle_prompt'):
+            state.pop('stop_at', None)
     if agent or event in ('SubagentStart', 'SubagentStop'):
         return
     if event in ('UserPromptSubmit', 'SessionStart', 'SessionEnd'):
@@ -407,6 +417,15 @@ def capture(data, now=None, agent='claude'):
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     session = data['session_id']
     target = folder / (session + '.json')
+    if agent == 'claude' and data['hook_event_name'] == 'UserPromptSubmit' and not data.get('agent_id'):
+        # B1368: mark the prompt before the writer lock. A capture that times out on the lock drops the event, and
+        # the mark still shows that a turn started after the last Stop.
+        try:
+            mark = folder / (session + '.prompt')
+            os.close(os.open(mark, os.O_CREAT | os.O_WRONLY, 0o600))
+            os.utime(mark, (now, now))
+        except OSError:
+            pass
     # Atomic rename protects readers; a short lock also protects concurrent writers.
     with contextlib.ExitStack() as stack:
         # Give permission requests up to 0.5 s for the writer lock. Claude's hook timeout is 1 s.
@@ -582,6 +601,147 @@ def install_codex():
     finally:
         Path(temporary).unlink(missing_ok=True)
     return added
+
+
+# Transcript records that Claude Code 2.1.346 writes after a turn's end while it waits on a background agent and
+# no turn runs. A file-history-snapshot also counts when its snapshot is not newer than the turn's end: a new prompt
+# writes a newer one. Any other record can belong to a new or continuing turn, so it keeps the tab Working.
+WAIT_RECORDS = frozenset({'data-flow-records', 'tools-used'})
+TAIL_BYTES = 256 * 1024
+
+
+class TranscriptUnreadable(ValueError):
+    """The transcript tail has a cut, unreadable or malformed record."""
+
+
+def _iso_seconds(value):
+    from datetime import datetime
+    if not isinstance(value, str):
+        raise TranscriptUnreadable('no timestamp')
+    try:
+        stamp = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    except ValueError as exc:
+        raise TranscriptUnreadable('a bad timestamp') from exc
+    if stamp.tzinfo is None:
+        raise TranscriptUnreadable('no time zone')
+    return stamp.timestamp()
+
+
+def _record(line):
+    try:
+        record = json.loads(line)
+    except ValueError as exc:
+        raise TranscriptUnreadable('an unreadable record') from exc
+    if not isinstance(record, dict):
+        raise TranscriptUnreadable('not a record')
+    return record
+
+
+def _main_turn_end(record):
+    return (isinstance(record, dict) and record.get('type') == 'system' and record.get('subtype') == 'turn_duration'
+            and record.get('isSidechain') is False and not record.get('isMeta'))
+
+
+def turn_ended_at(transcript, *, reply=True):
+    """(ended, replied): the time of the transcript's last main turn end, when that turn left a background agent
+    running and only wait records follow it, and the time of that turn's final main reply (its last assistant
+    record before the turn end). replied is None when no reply lies in the last TAIL_BYTES, or with reply=False.
+
+    Raise TranscriptUnreadable for a cut or unreadable record. Raise ValueError when the tail shows anything else:
+    a prompt, a queued message, a tool result, a newer file snapshot, an unknown record, a turn end with no pending
+    background agent, or no turn end in the last TAIL_BYTES."""
+    with open(transcript, 'rb') as stream:
+        size = stream.seek(0, os.SEEK_END)
+        start = max(0, size - TAIL_BYTES)
+        stream.seek(start)
+        data = stream.read()
+    if data and not data.endswith(b'\n'):
+        raise TranscriptUnreadable('the last record is still being written')
+    lines = data.split(b'\n')
+    if start:
+        lines = lines[1:]  # the first line is cut
+    snapshots = []
+    lines.reverse()
+    for index, line in enumerate(lines):
+        if not line.strip():
+            continue
+        record = _record(line)
+        kind = record.get('type')
+        if kind in WAIT_RECORDS:
+            continue
+        if kind == 'file-history-snapshot' and isinstance(record.get('snapshot'), dict):
+            snapshots.append(_iso_seconds(record['snapshot'].get('timestamp')))
+            continue
+        if _main_turn_end(record):
+            pending = record.get('pendingBackgroundAgentCount')
+            ended = _iso_seconds(record.get('timestamp'))
+            if type(pending) is not int or pending < 1:
+                raise ValueError('the turn left no background agent')
+            if any(snapshot > ended for snapshot in snapshots):
+                raise ValueError('a file snapshot after the turn end')
+            return ended, (_last_reply(lines[index + 1:]) if reply else None)
+        raise ValueError(f'{kind} record after the turn end')
+    raise ValueError('no turn end in the transcript tail')
+
+
+def _last_reply(lines):
+    """The time of the turn's final reply: lines run newest first from the turn end, and the first main user or
+    assistant record must be an assistant record. None when a user record or an earlier turn end comes first, or the
+    tail has none: Tether cannot then tell which turn the reply belongs to."""
+    for line in lines:
+        if b'assistant' not in line and b'"user"' not in line and b'turn_duration' not in line:
+            continue
+        record = _record(line)
+        if record.get('isSidechain') is True:
+            continue
+        if record.get('type') == 'assistant' and record.get('isSidechain') is False:
+            return _iso_seconds(record.get('timestamp'))
+        if record.get('type') in ('user', 'assistant') or _main_turn_end(record):
+            return None
+    return None
+
+
+def claude_busy(entry, registry, now=None):
+    """Whether Claude's registry status "busy" means a running main turn.
+
+    Claude Code 2.1.346 keeps the registry (and `claude agents --json`) at "busy" after a turn ends while a
+    background agent runs ("Waiting for N background agent(s) to finish"). The registry stamp does not move when
+    a later turn starts in that wait. So the tab reads idle only when all of these prove that no turn runs (B1368):
+    - Tether's hook state: the last main event is a Stop, strictly newer than the registry stamp, with no
+      prompt mark at or after it (a prompt whose capture lost the lock still leaves the mark). A background agent
+      that Tether saw start has no SubagentStop yet: its end hands a new turn back to the main agent.
+    - The transcript: its tail ends with the main turn_duration record, which Claude Code writes after every
+      Stop hook ran and none blocked, with only wait records after it.
+    - The pair: that Stop belongs to that turn end. It comes after the turn's final reply (Claude runs the Stop
+      hooks after it; a Stop that a hook blocked comes before the next reply) and not after the turn end.
+    Anything else, or any read error, keeps the registry's busy. The answer is for display only: the live status
+    adds backgroundWait from it (terminal_input.mark_background_wait). The state, discovery's busy and every close
+    path keep the raw registry busy."""
+    if not isinstance(registry, dict) or registry.get('status') != 'busy':
+        return False
+    thread, changed = entry.get('thread'), registry.get('statusUpdatedAt')
+    if (entry.get('agent') != 'claude' or entry.get('ambiguous') or not valid_session(thread)
+            or registry.get('sessionId') != thread or not is_timestamp(changed) or not entry.get('transcript')):
+        return True
+    now = time.time() if now is None else now
+    since = changed / 1000
+    try:
+        state = read_state(thread)
+        stopped = state.get('stop_at')
+        if not (state['session_id'] == thread and state.get('agent', 'claude') == 'claude'
+                and not state.get('ended') and state.get('busy') is False and not state.get('waiting')
+                and not state.get('tools') and state.get('agents') and is_timestamp(stopped) and since < stopped <= now):
+            return True
+        import paths
+        try:
+            if os.stat(paths.CACHE / 'hooks' / (thread + '.prompt')).st_mtime >= stopped:
+                return True
+        except FileNotFoundError:
+            pass
+        ended, replied = turn_ended_at(entry['transcript'])
+        return replied is None or not replied < stopped <= ended <= now
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return True
 
 
 def with_effort(result, metrics, state=None):

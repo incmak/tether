@@ -1,0 +1,30 @@
+{
+ "session_id": "c21a0c0b-9ee7-4ffd-993a-6cf964d1a398",
+ "agent": "claude",
+ "busy": false,
+ "waiting": false,
+ "ended": false,
+ "reported_at": 1797086335.4250782,
+ "stop_at": 1797086335.4250782,
+ "prompt_at": 1797086330.1573193,
+ "started": 1797086330.1573193,
+ "tasks_at": 1797086335.4250782,
+ "tools": {},
+ "agents": {
+  "af8ca2a54daafb2e6": {
+   "name": "general-purpose",
+   "started": 1797086333.6792188
+  }
+ },
+ "background_tasks": {
+  "af8ca2a54daafb2e6": {
+   "id": "af8ca2a54daafb2e6",
+   "type": "subagent",
+   "status": "running",
+   "description": "Run three 60s sleeps",
+   "agent_type": "general-purpose",
+   "started": 1797086335.4250782
+  }
+ },
+ "mode": "\u23f5\u23f5 auto mode on"
+}

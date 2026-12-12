@@ -3,6 +3,14 @@ import type { Pane } from './api'
 // A turn that ended after you last looked at the pane. The open pane never counts: you are reading it.
 // A permission prompt ("Approval") or a question, menu or plan ("Input needed"): the agent waits on you.
 export const needsYou = (state: string) => state === 'Approval' || state === 'Input needed'
+
+// B1368: Claude's turn ended and only a background agent runs (server terminal_input.mark_background_wait). The server
+// keeps the state Working for every action: send, Stop, restart, close, sleep. Only the shown word, the dot and the
+// working line use Idle; the agent chip shows the running agent.
+export const shownState = (status: { state: string; backgroundWait?: boolean }) =>
+  status.state === 'Working' && status.backgroundWait === true ? 'Idle' : status.state
+// Shown as working: the labels, dots, counts and timers. Writers (send pickers, close warnings) read the raw state.
+export const shownWorking = (status: { state: string; backgroundWait?: boolean }) => shownState(status) === 'Working'
 export const isDone = (pane: Pane, seen: Record<string, number>, selected?: string) =>
   pane.id !== selected && pane.state !== 'Working' && !needsYou(pane.state) && !!pane.finished && pane.finished > (seen[pane.id] ?? 0)
 

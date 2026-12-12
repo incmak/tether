@@ -91,6 +91,7 @@ test('approval cards preserve local state by text and submit the latest instance
     './api': load('src/api.ts', {}),
     './hooks': { usePolling: () => ({ data: getData(), refresh: async () => {} }) },
     './Sidebar': { agentNames: { claude: 'Claude' }, chatTitle: () => pane.label, paneTitle: () => pane.label },
+    './paneState': load('src/paneState.ts', {}),
   })
 
   await t.test('desktop Chat retains plan feedback and clears it for new text', async () => {

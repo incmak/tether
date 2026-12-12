@@ -419,6 +419,11 @@ class Notifier:
     def observe(self, entry, status, *, opened_by_tab=False):
         if not isinstance(status, dict):
             return
+        if status.get('state') == 'Working' and status.get('backgroundWait') is True:
+            # B1368: the turn ended and only a background agent runs. Count the turn as done, as the UI shows it.
+            # A copy: the caller's status keeps Working for every other reader. Another state (auto_resume's
+            # Stopped overlay) keeps its own meaning, as in paneState.shownState.
+            status = dict(status, state='Idle')
         state, now = status.get('state'), self.clock()
         record = self.seen.setdefault(entry['id'], {'state': state, 'since': now, 'worked': None, 'sent': None})
         if state != record['state']:

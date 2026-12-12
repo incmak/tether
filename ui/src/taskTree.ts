@@ -2,6 +2,7 @@ import type { Api, Pane } from './api'
 import { groupOf } from './groups'
 import { needsMak } from './helperTabs'
 import type { GroupInfo } from './api'
+import { shownWorking } from './paneState'
 
 export function taskOf(pane: Pane, panes: Pane[]) {
   return pane.task ? panes.find(item => item.id === pane.task && !item.task) ?? pane : pane
@@ -14,7 +15,7 @@ export function taskChildren(task: Pane, panes: Pane[]) {
 export function taskState(pane: Pane, children: Pane[] = []) {
   if (needsMak(pane) || children.some(needsMak)) return 'needs'
   if (pane.done) return 'done'
-  if (pane.state === 'Working') return 'working'
+  if (shownWorking(pane)) return 'working'
   if (pane.state === 'Stopped') return 'stopped'
   if (pane.sleeping) return 'asleep'
   return 'idle'

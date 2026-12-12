@@ -7,6 +7,7 @@ import type { Api, Approval, AskAnswer, AskBridge, Attention, BridgeNotice, Chat
 import { ChoiceDock } from './Dock'
 import { usePolling } from './hooks'
 import { agentNames, agoSeconds, paneTitle } from './Sidebar'
+import { shownWorking } from './paneState'
 
 interface Props {
   api: Api
@@ -126,7 +127,7 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
   const transcript = chatMessages(data)
   const lastTurn = pane.finished ?? (transcript.length ? Date.parse(transcript[transcript.length - 1].time) / 1000 : 0)
   const ago = lastTurn ? agoSeconds(lastTurn) : 'now'
-  const context = approval ? `${agent} needs your permission` : data?.state === 'Working' || data?.busy ? 'Working'
+  const context = approval ? `${agent} needs your permission` : data && (shownWorking(data) || (data.busy && data.backgroundWait !== true)) ? 'Working'
     : ago === 'now' ? 'Last turn just now' : `Last turn ${ago} ago`
 
   return <div id={id} className="side-pin-quick" aria-busy={busy}>

@@ -22,6 +22,7 @@ import { useWords } from './words'
 import type { WorkLinks } from './WorkTrigger'
 import { hasPanel, panelCols } from './workspace'
 import { useTetherZone } from './zone'
+import { shownWorking } from './paneState'
 
 export type Screen = 'home' | 'chats' | 'files' | 'terminals' | 'share'
 
@@ -265,7 +266,7 @@ export function Rail({ api, screen, desk, workspace, waiting, now, inboxCount, o
   const meters = planUsageMeters(usage, now, usageHidden)
   const allUsageHidden = sidebarUsageRows(usage).length > 0 && meters.length === 0
   const running = runningPanes(sessions)
-  const working = running.filter(item => item.pane.state === 'Working').length
+  const working = running.filter(item => shownWorking(item.pane)).length
   const runningName = `Running now: ${runningSummary(running)}`
   const tone = running.length > working ? 'attention' : working ? 'working' : ''
   const layout = LAYOUTS.find(choice => choice.count === desk.count && (choice.count !== 2 || choice.stack === !!desk.stack)) ?? LAYOUTS[0]
