@@ -9,8 +9,8 @@ import subprocess
 import tempfile
 import urllib.request
 
+import codex_models
 import codex_provider
-import paths
 
 PATH = '/mobile/api/suggest-groups'
 BODY_LIMIT = 4 * 1024 * 1024
@@ -165,12 +165,8 @@ def output_groups(output, entries, prefix='$', kind='sessions'):
 
 def codex_fast_model():
     try:
-        cache = Path(os.environ.get('CODEX_HOME') or paths.CODEX) / 'models_cache.json'
-        models = json.loads(cache.read_text(encoding='utf-8'))
-        if isinstance(models, dict):
-            models = models.get('models')
-        if not isinstance(models, list) or not all(
-                isinstance(model, dict) and isinstance(model.get('slug'), str) for model in models):
+        models = codex_models.rows()
+        if not all(isinstance(model, dict) and isinstance(model.get('slug'), str) for model in models):
             return None
         return next((model['slug'] for model in models
                      if re.fullmatch(r'gpt-[0-9.]+-luna', model['slug'])), None)

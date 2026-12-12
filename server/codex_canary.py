@@ -31,6 +31,7 @@ from urllib.parse import urlencode
 import agents
 import claude_canary as shared
 from claude_canary import ApiError, CanaryError, Profile, TRANSPORT_ERROR
+import codex_models
 import codex_trust
 import model_picker
 import needs
@@ -59,8 +60,7 @@ class Refused(CanaryError):
 
 
 def launch_arguments():
-    models = shared._read(codex_trust.home() / 'models_cache.json').get('models')
-    model = next((row['slug'] for row in (models if isinstance(models, list) else ()) if isinstance(row, dict)
+    model = next((row['slug'] for row in codex_models.rows(codex_trust.home()) if isinstance(row, dict)
                   and row.get('visibility') == 'list' and isinstance(row.get('slug'), str)
                   and 'luna' in row['slug']), None)
     return (*(('-m', model) if model else ()), '-c', 'model_reasoning_effort="low"',

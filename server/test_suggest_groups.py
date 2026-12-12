@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 import urllib.error
 
 import auth
+import codex_models
 import server
 import suggest_groups
 from test_tts import handler
@@ -462,7 +463,7 @@ class CodexFastModelTests(unittest.TestCase):
 
     def test_empty_codex_home_uses_default_path(self):
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CODEX_HOME=''), \
-                patch.object(suggest_groups.paths, 'CODEX', Path(folder)):
+                patch.object(codex_models.paths, 'CODEX', Path(folder)):
             (Path(folder) / 'models_cache.json').write_text('[{"slug":"gpt-6-luna"}]', encoding='utf-8')
             self.assertEqual(suggest_groups.codex_fast_model(), 'gpt-6-luna')
 

@@ -197,5 +197,7 @@ def isolate():
                 'TETHER_FRIDAY_MODELS', 'TETHER_FRIDAY_NOTES', 'TETHER_FRIDAY_DRAFTS', 'TETHER_FRIDAY_THINK', 'TETHER_FRIDAY_ASK', 'TETHER_SUBAGENTS_INDEX',
                 'MOBILE_TMUX_FILES_ROOT', 'TMUX_CHAT_DIST'):
         os.environ.pop(key, None)
+    # codex_models must not start the real Codex on PATH: tests read models_cache.json as it is, or mock the run.
+    os.environ['TETHER_CODEX_BIN'] = str(root / 'no-codex')
     if account is not None and not str(root).startswith(str(account) + os.sep):
         guard(account, str(root))

@@ -1,5 +1,4 @@
 """Validate and launch a task in a new window beside its source chat."""
-import json
 import os
 from pathlib import Path
 import re
@@ -12,6 +11,7 @@ from uuid import uuid4
 import antigravity_accounts
 import antigravity_models
 import antigravity_provider
+import codex_models
 import codex_provider
 import helper_close
 import helper_tabs
@@ -38,7 +38,7 @@ def task_models(home=None, codex_signin=None):
     codex = []
     if (codex_signin or codex_provider.chosen()) != 'foundry':
         try:
-            rows = json.loads((Path(home or paths.HOME) / '.codex' / 'models_cache.json').read_text())['models']
+            rows = codex_models.rows(Path(home or paths.HOME) / '.codex')
             codex = [{'id': row['slug'], 'label': row.get('display_name') or row['slug']}
                      for row in sorted((row for row in rows if row.get('visibility') == 'list'),
                                        key=lambda row: row.get('priority', 0))]

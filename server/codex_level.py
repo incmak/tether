@@ -26,6 +26,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import audit  # noqa: E402
+import codex_models  # noqa: E402
 import paths  # noqa: E402
 import procinfo  # noqa: E402
 import projects  # noqa: E402
@@ -165,14 +166,10 @@ def run_path():
 
 
 def models(codex_home=None):
-    """[{'slug', 'name', 'efforts', 'fast'}] from Codex's own model cache, in Codex's order. Hidden models are left out."""
-    home = Path(codex_home or os.environ.get('CODEX_HOME') or paths.CODEX)
-    try:
-        data = json.loads((home / 'models_cache.json').read_text(encoding='utf-8', errors='replace'))
-    except (OSError, ValueError):
-        return []
+    """[{'slug', 'name', 'efforts', 'fast'}] from the installed Codex's catalog (codex_models), in Codex's order.
+    Hidden models are left out."""
     out = []
-    for item in data.get('models', []) if isinstance(data, dict) else []:
+    for item in codex_models.rows(codex_home):
         if not isinstance(item, dict) or item.get('visibility') != 'list' or not SLUG.fullmatch(str(item.get('slug', ''))):
             continue
         efforts = [level.get('effort') for level in item.get('supported_reasoning_levels') or []
