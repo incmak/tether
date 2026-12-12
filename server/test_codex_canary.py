@@ -29,8 +29,11 @@ REV = 'a' * 64
 
 
 def menu(question, labels, revision=REV):
-    return dict(id=revision, reason='menu', menu_verified=revision, question=question,
+    card = dict(id=revision, reason='menu', menu_verified=revision, question=question,
                 options=[dict(id=index, text=label) for index, label in enumerate(labels, 1)])
+    if question == 'Select Model and Effort':
+        card['window'] = dict(above=False, below=False)  # the whole list fits: no ↑ or ↓
+    return card
 
 
 def option(model, effort, efforts=None):
@@ -55,6 +58,9 @@ class CanaryTests(unittest.TestCase):
         self.home_id = codex_trust._identity(paths.CODEX, follow=False)
         self.profile = canary.CodexProfile()
         self.enterContext(patch.object(canary, 'import_module', side_effect=ModuleNotFoundError('codex_command_center')))
+        # The Codex catalog the menu leg counts against: as many models as model-options lists, unless a test says.
+        self.catalog = 2
+        self.enterContext(patch.object(canary.codex_level, 'models', side_effect=lambda home=None: [{}] * self.catalog))
         self.now = 10000
         self.requests = Mock()
         self.subprocess = Mock(side_effect=AssertionError('Unexpected subprocess'))
@@ -449,13 +455,16 @@ class CanaryTests(unittest.TestCase):
     def test_model_legs_and_skip_max(self):
         trial = self.trial()
         trial.chat = Mock(return_value=IDLE)
+        trial.result['cases']['model-120'] = {}
         receipt = dict(applied=True, message='Model changed for this session only')
+        refusal = canary.ApiError(shared.API + 'model', 503, error='Tether cannot set Max reasoning yet (B1345).')
         for efforts, targets in ((None, ['medium', 'max', 'low']), (['low', 'medium'], ['medium', 'low'])):
             with self.subTest(efforts=efforts):
                 self.requests.reset_mock()
                 responses = [option('Luna', 'low', efforts), receipt, option('Sol', 'medium')]
                 if efforts is None:
-                    responses.extend([receipt, option('Luna', 'max')])
+                    # Review r2 #1: Max is refused (B1345) and leaves the model and effort as they were.
+                    responses.extend([refusal, option('Sol', 'medium')])
                 responses.extend([receipt, option('Luna', 'low')])
                 self.requests.side_effect = responses
                 trial.model(120)
@@ -463,6 +472,25 @@ class CanaryTests(unittest.TestCase):
                 self.assertEqual([body['effort'] for body in writes], targets)
                 self.assertTrue(all(body['active'] is False for body in writes))
                 trial.chat.assert_called()
+                self.assertEqual(trial.result['cases']['model-120']['advanced'],
+                                 'refused: B1345' if efforts is None else
+                                 'not tested: max is not listed for the original model')
+
+    def test_model_leg_fails_when_max_is_applied_or_moves_the_effort(self):
+        trial = self.trial()
+        trial.chat = Mock(return_value=IDLE)
+        trial.result['cases']['model-120'] = {}
+        receipt = dict(applied=True, message='Model changed for this session only')
+        other = canary.ApiError(shared.API + 'model', 503, error='Could not read the model list.')
+        refusal = canary.ApiError(shared.API + 'model', 503, error='Tether cannot set Max reasoning yet (B1345).')
+        for answer, after, reason in ((receipt, option('Luna', 'max'), 'must refuse until B1345'),
+                                      (other, option('Sol', 'medium'), 'Could not read the model list'),
+                                      (refusal, option('Luna', 'medium'), 'changed the model or effort')):
+            with self.subTest(reason=reason):
+                self.requests.reset_mock()
+                self.requests.side_effect = [option('Luna', 'low'), receipt, option('Sol', 'medium'), answer, after]
+                with self.assertRaisesRegex(canary.Refused, reason):
+                    trial.model(120)
 
     def test_numbered_menu_escapes_only_after_verified_cards(self):
         trial = self.trial()
@@ -478,7 +506,9 @@ class CanaryTests(unittest.TestCase):
                 trial.chat, trial.request, trial.empty = trace.chat, trace.request, trace.empty
                 trial.menu()
                 target = dict(session='%9', thread=THREAD)
-                escape = call.request(shared.API + 'key', dict(target, key='Escape'))
+                # Escape names the card it closes (review r2 #2).
+                escape = call.request(shared.API + 'key', dict(target, key='Escape', revision='b' * 64))
+                back = call.request(shared.API + 'key', dict(target, key='Escape', revision=REV))
                 read_options = call.request(shared.API + 'model-options', target)
                 self.assertEqual(trace.mock_calls, [
                     call.chat(), call.empty(), call.chat(), call.empty(), read_options,
@@ -486,8 +516,90 @@ class CanaryTests(unittest.TestCase):
                     call.chat(), call.request(shared.API + 'menu', dict(target, choice=1, label='Luna (current)',
                                                                          revision=REV)),
                     call.chat(), escape, call.chat(),
-                    *([escape, call.chat()] if returns_to_models else []), call.empty(), read_options,
+                    *([back, call.chat()] if returns_to_models else []), call.empty(), read_options,
                 ])
+
+    NINE = ('Terra', 'Luna', 'Sol', 'Nova', 'Vega', 'Lyra', 'Orion', 'Atlas', 'Rigel')
+
+    def listed(self, labels=NINE, current=2):
+        self.catalog = len(labels)
+        return dict(option('Luna', 'low'), models=[dict(id=str(i), label=label, current=i == current)
+                                                   for i, label in enumerate(labels, 1)])
+
+    def model_card(self, labels, start=1, current=2, above=False, below=False):
+        card = menu('Select Model and Effort', [label + (' (current)' if i == current else '')
+                                                for i, label in enumerate(labels, start)])
+        card['options'] = [dict(option, id=option['id'] + start - 1) for option in card['options']]
+        return dict(card, window=dict(above=above, below=below))
+
+    def run_menu(self, trial, card, listed):
+        levels = menu('Select Reasoning Level for Luna', ('Low (default)', 'Medium'), 'b' * 64)
+        trace = Mock()
+        trace.chat.side_effect = [IDLE, IDLE, {'attention': card}, {'attention': levels}, IDLE]
+        trace.request.side_effect = lambda route, body: listed if route.endswith('model-options') else {'accepted': True}
+        trial.chat, trial.request, trial.empty = trace.chat, trace.request, trace.empty
+        trial.menu()
+        return trace
+
+    def test_numbered_menu_needs_the_whole_window_codex_shows(self):
+        # Review r1 #6: 9 models fill 8 rows with ↓. Rows 1-2 with no mark are a partial card.
+        trial = self.trial()
+        for card in (self.model_card(self.NINE[:2]),                              # too few rows, no ↓
+                     self.model_card(self.NINE[:8]),                              # 8 rows without ↓
+                     self.model_card(self.NINE[1:], start=2, below=True),         # ↓ under the last model
+                     self.model_card(self.NINE[1:], start=2)):                    # rows 2-9 without ↑
+            with self.subTest(ids=[option['id'] for option in card['options']], window=card['window']):
+                with self.assertRaisesRegex(canary.Refused, 'did not verify the expected models'):
+                    self.run_menu(trial, card, self.listed())
+        for card in (self.model_card(self.NINE[:8], below=True),
+                     self.model_card(self.NINE[1:], start=2, above=True)):
+            with self.subTest(ids=[option['id'] for option in card['options']], window=card['window']):
+                trace = self.run_menu(trial, card, self.listed())
+                self.assertIn(call.request(shared.API + 'menu', dict(session='%9', thread=THREAD, choice=2,
+                                                                     label='Luna (current)', revision=REV)),
+                              trace.mock_calls)
+
+    def test_numbered_menu_counts_models_from_the_catalog(self):
+        # Review r2 #3: /model-options and the card read one screen, so a list cut to 8 rows matches itself.
+        trial = self.trial()
+        listed = self.listed(self.NINE[:8])
+        for catalog, error in ((9, 'did not list every model'), (0, 'Could not read the Codex model catalog')):
+            with self.subTest(catalog=catalog):
+                self.catalog = catalog
+                with self.assertRaisesRegex(canary.CanaryError, error):
+                    self.run_menu(trial, self.model_card(self.NINE[:8]), listed)
+
+    def test_numbered_menu_finds_the_current_model_by_number(self):
+        # Two models with one name: the current one is the row with its number, not the first label that matches.
+        trial = self.trial()
+        labels = ('Terra', 'Luna', 'Luna')
+        listed = self.listed(labels, current=3)
+        trace = self.run_menu(trial, self.model_card(labels, current=3), listed)
+        self.assertIn(call.request(shared.API + 'menu', dict(session='%9', thread=THREAD, choice=3,
+                                                             label='Luna (current)', revision=REV)), trace.mock_calls)
+
+    def test_numbered_menu_matches_a_window_of_a_longer_list_by_row_number(self):
+        # B1329: Codex shows 8 rows at most. The card holds the window, each row under its real number.
+        trial = self.trial()
+        window = self.model_card(self.NINE[1:], start=2, above=True)
+        listed = self.listed()
+        levels = menu('Select Reasoning Level for Luna', ('Low (default)', 'Medium'), 'b' * 64)
+        trace = Mock()
+        trace.chat.side_effect = [IDLE, IDLE, {'attention': window}, {'attention': levels}, IDLE]
+        trace.request.side_effect = lambda route, body: listed if route.endswith('model-options') else {'accepted': True}
+        trial.chat, trial.request, trial.empty = trace.chat, trace.request, trace.empty
+        trial.menu()
+        self.assertIn(call.request(shared.API + 'menu', dict(session='%9', thread=THREAD, choice=2,
+                                                             label='Luna (current)', revision=REV)), trace.mock_calls)
+
+        shifted = dict(window, options=[dict(option, id=option['id'] - 1) for option in window['options']])
+        trace = Mock()
+        trace.chat.side_effect = [IDLE, IDLE, {'attention': shifted}, IDLE, IDLE]
+        trace.request.side_effect = lambda route, body: listed if route.endswith('model-options') else {'accepted': True}
+        trial.chat, trial.request, trial.empty = trace.chat, trace.request, trace.empty
+        with self.assertRaisesRegex(canary.Refused, 'did not verify the expected models'):
+            trial.menu()
+        self.assertNotIn(shared.API + 'menu', [c.args[0] for c in trace.request.call_args_list])
 
     def test_numbered_menu_refuses_and_captures_unexpected_screens(self):
         trial = self.trial()

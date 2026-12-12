@@ -420,8 +420,12 @@ class NarrowControlTests(unittest.TestCase):
 
     def test_model_cursor_uses_live_rows_instead_of_old_scrollback(self):
         history = 'Select Model and Effort\n› 1. Model A\n  2. Model B\n\n› 2. Model B\nenter select · esc back\n'
+        # Codex: only a live frame with the whole panel counts. A headless slice is refused, not filled from the
+        # scrollback (B1337 review r1 #1).
         visible = '  1. Model A\n› 2. Model B\nenter select · esc back\n'
-        parsed = model_picker.parse({'agent': 'codex'}, history, visible)
+        self.assertIsNone(model_picker.parse({'agent': 'codex'}, history, visible))
+        whole = 'Select Model and Effort\n' + visible
+        parsed = model_picker.parse({'agent': 'codex'}, history, whole)
         self.assertEqual([row['id'] for row in parsed['rows'] if row['selected']], ['2'])
 
     def test_multiple_or_duplicate_model_rows_never_choose_a_model(self):

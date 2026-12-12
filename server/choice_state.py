@@ -8,6 +8,8 @@ import re
 from types import MappingProxyType
 import unicodedata
 
+import codex_efforts
+
 
 SGR = re.compile(r'\x1b\[([0-9;:]*)m')
 OSC = re.compile(r'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
@@ -167,7 +169,9 @@ def _read(frame, agent):
         if not text.strip() or MORE.fullmatch(text) or RULE.fullmatch(text):
             first -= 1
         elif m and ((numbered and _number(m)) or (multi and m['box'])
-                    or (not numbered and not multi and (m['cursor'] or len(m['indent']) >= label_column))):
+                    or (not numbered and not multi and (m['cursor'] or len(m['indent']) >= label_column))
+                    # A wrapped description below a numbered row; the item loop below reads it as detail.
+                    or (numbered and not m['cursor'] and len(m['indent']) >= label_column)):
             first -= 1
         else:
             break
@@ -712,6 +716,26 @@ def ask_review(frame):
     return {'selected': selected, 'blocks': [(' '.join(question), ' '.join(answer)) for question, answer in blocks]}
 
 
+CODEX_MAX_ROWS = 8  # MAX_POPUP_ROWS in codex-rs tui/src/bottom_pane/popup_consts.rs
+
+
+def codex_window_ok(ids, selected, current, marks, *, scrolls):
+    """One check of a Codex list as drawn, shared by the model picker and the numbered card (review r2 #3): numbers
+    that count up by one, one cursor row and at most one current row. A list that scrolls shows at most 8 rows and ↑
+    exactly when rows are hidden above (selection_popup_common.rs); any other list starts at 1 with no marks."""
+    if not ids or ids != list(range(ids[0], ids[0] + len(ids))) or selected != 1 or current > 1:
+        return False
+    if scrolls:
+        return len(ids) <= CODEX_MAX_ROWS and ('↑' in marks) == (ids[0] > 1)
+    return ids[0] == 1 and not marks
+
+
+def codex_window_complete(ids, marks, total):
+    """The model window against the count of models the installed Codex lists, read from its own catalog and not
+    from this screen: ↓ exactly when rows are hidden below, and no row past the last. No count: nothing to check."""
+    return total is None or (bool(ids) and ids[-1] <= total and ('↓' in marks) == (ids[-1] < total))
+
+
 def codex_numbered_menu(frame):
     """Verify a complete numbered settings panel before it can accept keys."""
     rows = _rows(frame)
@@ -737,6 +761,8 @@ def codex_numbered_menu(frame):
     while first < stop and not rows[first][0].strip():
         first += 1
     before = [text.strip() for text, _ in rows[:first] if text.strip()]
+    # Codex shows at most 8 rows of a longer list: ↑ above the first row and ↓ below the last (picker_style.rs).
+    marks = {before.pop()} if before[-1:] == ['↑'] else set()
     reasoning_title = ' '.join(before[-2:] if len(before) >= 2 and before[-2].startswith('Select Reasoning')
                                else before[-1:])
     effort = (select or default) and re.fullmatch(r'Select Reasoning Level for [\w.-]+(?: [\w.-]+)*', reasoning_title)
@@ -771,6 +797,8 @@ def codex_numbered_menu(frame):
                 return None
             options.append({'id': int(match[2]), 'text': label, 'detail': detail, 'selected': bool(match[1])})
             detail_column = terminal_columns(text[:-len(detail)]) if detail else None
+        elif text == '↓' and text is body[-1] and options:
+            marks.add('↓')
         elif options and re.fullmatch(r' {5,}(?![↑↓▲▼])\S.*', text):
             if effort and len(text) - len(text.lstrip(' ')) != detail_column:
                 return None
@@ -778,8 +806,12 @@ def codex_numbered_menu(frame):
             wrapped = True
         else:
             return None
-    if (len(options) < 2 or [o['id'] for o in options] != list(range(1, len(options) + 1))
-            or sum(o['selected'] for o in options) != 1):
+    start = options[0]['id'] if options else 0
+    # Only the model list is long enough to scroll. A window keeps its real row numbers, and ↑ shows exactly when
+    # rows are hidden above (B1329).
+    if len(options) < 2 or not codex_window_ok(
+            [o['id'] for o in options], sum(o['selected'] for o in options),
+            sum(o['text'].endswith(' (current)') for o in options), marks, scrolls=question == 'Select Model and Effort'):
         return None
     labels = [option['text'] for option in options]
     unmarked = [label.removesuffix(' (current)') for label in labels]
@@ -792,7 +824,7 @@ def codex_numbered_menu(frame):
         more = 'More reasoning…'
         levels = [label.removesuffix(' (default)') for label in unmarked]
         # Models can omit levels. The captured layout starts at Low and keeps them in order.
-        known_levels = ('Low', 'Medium', 'High', 'Extra high', more)
+        known_levels = (*(label for level, label in codex_efforts.LABELS.items() if level not in codex_efforts.ADVANCED), more)
         # Codex 0.170 switches to the default footer when focus leaves More reasoning.
         modern = (levels[0] == 'Low' and levels == [level for level in known_levels if level in levels]
                   and (select or unmarked[-1] == more and not options[-1]['selected']))
@@ -803,6 +835,10 @@ def codex_numbered_menu(frame):
             labels = labels[:-1]
     if any('…' in value or '...' in value for value in labels + [o['detail'] for o in options]):
         return None
+    if question == 'Select Model and Effort':
+        # The card says which part of a longer list it shows, so a window of rows 2-9 keeps its real numbers through
+        # the revision and the write (review r1 #5).
+        return {'question': question, 'options': options, 'window': {'above': '↑' in marks, 'below': '↓' in marks}}
     return {'question': question, 'options': options}
 
 

@@ -512,7 +512,7 @@ for (const button of document.querySelectorAll('#attention-keys button'))
   button.addEventListener('click', () => {
     if (!pendingAttention || button.hidden || button.disabled) return;
     const key = button.dataset.key;
-    const binding = agent === 'claude' ? screenKeyBinding(pendingAttention, key) : {};
+    const binding = agent === 'claude' ? screenKeyBinding(pendingAttention, key) : codexCardBinding(pendingAttention, key);
     if (binding) sendTerminalInput('/mobile/api/key', {key, ...binding, ...(key === 'Escape' ? {escape: 'key'} : {})});
   });
 document.querySelector('#attention-type').addEventListener('submit', event => {
@@ -1164,8 +1164,16 @@ window.TetherTerminalIme?.attachTerminalIme(modelFrame);
 let modelSession = null, modelThread = null, modelAgent = null, modelEpoch;
 const modelKeys = document.querySelector('#model-keys');
 const sendingModelKeys = new Set();
+// Cancel on a Codex /model card names the card (its menu_verified revision); the server refuses it when the screen moved.
+function codexCardBinding(attention, key) {
+  const question = attention?.reason === 'menu' ? attention.question || '' : '';
+  const card = question === 'Select Model and Effort' || question === 'Advanced Reasoning' || question.startsWith('Select Reasoning Level for ');
+  return key === 'Escape' && card && attention.menu_verified ? {revision: attention.menu_verified} : {};
+}
 function modelKeyBinding(key) {
   if (!modelSession || modelKeys.hidden) return null;
+  if (modelAgent === 'codex' && key !== 'C-c' && modelSession === selected && modelThread === thread)
+    return codexCardBinding(pendingAttention, key);
   if (modelAgent !== 'claude' || key === 'C-c') return {};
   if (modelSession !== selected || modelThread !== thread) return null;
   return screenKeyBinding(pendingApproval ?? pendingAttention, key);

@@ -61,6 +61,9 @@ def fingerprints():
                                                    # test_codex_0177_frame checks them.
                                                    'codex_0.177.3_composer', 'codex_0.177.3_approval',
                                                    'codex_0.177.3_trust',
+                                                   # B1337/B1329's Codex 0.177.3 model list, effort and max-settle
+                                                   # captures: test_codex_0177_model checks them.
+                                                   'codex_0.177.3_model',
                                                    # B1286's Claude 2.1.340 and 2.1.337 shell-mode captures:
                                                    # test_claude_shell_mode checks them.
                                                    'claude_2.1.340_shell_mode',

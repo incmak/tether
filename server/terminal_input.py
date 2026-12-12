@@ -29,6 +29,7 @@ from approval_labels import APPROVAL_ONCE, APPROVAL_REJECT, one_time_index, reje
 import ask_bridge
 from quota_notices import capture as capture_quota_notices
 from codex_provider import PROFILE_NAME
+import codex_efforts
 import codex_wrap
 from codex_wrap import _codex_minimum_cells
 import detection_rules
@@ -1698,11 +1699,94 @@ def menu_digest(menu):
     """Bind the question and options, independent of the cursor, checks and free-answer draft."""
     question = menu.get('question')
     options = menu.get('options')
-    if not question or not options or [option['id'] for option in options] != list(range(1, len(options) + 1)):
+    # Only a verified window of a longer list (a Codex model list) may start below row 1, and ↑ must say so.
+    window = menu.get('window')
+    start = options[0]['id'] if options and window else 1
+    if (not question or not options or [option['id'] for option in options] != list(range(start, start + len(options)))
+            or window is not None and window.get('above') != (start > 1)):
         return None
     content = [(option['id'], option['text'], option.get('detail')) if not option.get('free')
                else (option['id'], None, None) for option in options]
-    return hashlib.sha256(json.dumps([question, content, menu.get('menu_identity')]).encode()).hexdigest()
+    payload = [question, content, menu.get('menu_identity')]
+    if window is not None:
+        payload.append([window['above'], window['below']])
+    return hashlib.sha256(json.dumps(payload).encode()).hexdigest()
+
+
+CODEX_CARD_HEADINGS = (model_picker.CODEX_MODEL_HEADER, model_picker.CODEX_ADVANCED_HEADER)
+CODEX_CARD_KEYS = 'Codex shows its model picker. Use the buttons on the card, or press keys in the terminal view.'
+
+
+def codex_model_card(menu):
+    """A card of the Codex model picker (0.177.3): the model list, an effort list, or Advanced Reasoning."""
+    question = (menu or {}).get('question') or ''
+    return question in CODEX_CARD_HEADINGS or question.startswith(model_picker.CODEX_EFFORT_HEADER)
+
+
+CODEX_POPUP_ROW = re.compile(r'\s*(?:›\s*)?\d+\.\s')
+
+
+def codex_picker_shown(screen):
+    """The Codex model picker may be open, even when it does not verify. Keys on such a screen need a verified card.
+    Only the active popup counts: the key hint with esc on the last line, the rows above it (with their wrapped
+    details and the ↑ and ↓ marks), and the heading right above the rows. A model heading in the chat above another
+    menu is not the popup (review r3 #3)."""
+    lines = screen.rstrip().splitlines()
+    if not lines or 'esc ' not in lines[-1].lower() + ' ':
+        return False
+    at, rows = len(lines) - 2, False
+    while at >= 0:
+        line, text = lines[at], lines[at].strip()
+        if CODEX_POPUP_ROW.match(line):
+            rows = True
+        elif text and text not in ('↑', '↓') and len(line) - len(line.lstrip()) < 4:
+            break  # not a row, a mark, a blank or a row's wrapped detail: the bottom line of the heading
+        at -= 1
+    heading = []
+    while rows and at >= 0 and lines[at].strip() and len(heading) < 4:  # the heading can wrap in a narrow pane
+        heading.insert(0, lines[at].strip())
+        at -= 1
+    heading = ' '.join(' '.join(heading).split())
+    return rows and (codex_model_card({'question': heading}) or heading == ' '.join(
+        (model_picker.CODEX_ADVANCED_HEADER, model_picker.CODEX_ADVANCED_WARNING)))
+
+
+def codex_card_read(entry, run, total, *, dialog=None):
+    """(menu, card) from one capture that also measures the pane width. card: the Codex model picker is on screen.
+    Its card verifies only when no line is wider than the pane, and for the model list only when the scroll marks
+    agree with the installed Codex's model count. total: a list that keeps that count, so a write reads it once."""
+    frame, width = capture_with_width(entry, run)
+    menu = verified_numbered_menu(entry, frame, dialog=dialog)
+    plain = prompt_actions.plain(frame)
+    if dialog is not None or not (codex_model_card(menu) or codex_picker_shown(plain)):
+        return menu, False
+    if not codex_model_card(menu) or not model_picker.codex_measured(plain.splitlines(), width):
+        return None, True
+    if menu['question'] == model_picker.CODEX_MODEL_HEADER:
+        if not total:
+            try:
+                total.append(model_picker.codex_model_total(entry))
+            except model_picker.PickerError:
+                return None, True
+        window = menu.get('window') or {}
+        marks = ('↑' if window.get('above') else '') + ('↓' if window.get('below') else '')
+        if not choice_state.codex_window_complete([option['id'] for option in menu['options']], marks, total[0]):
+            return None, True
+    return menu, True
+
+
+def codex_key_check(entry, key, revision, run=subprocess.run):
+    """A key from the chat (/key) on a Codex tab. On the model picker the only key is Cancel (Escape), bound to the
+    revision of the card the user saw, on a measured capture of the whole card. Every other screen takes keys as
+    before, and a revision there names a card that is gone."""
+    menu, card = codex_card_read(entry, run, [])
+    if card:
+        if key != 'Escape':
+            raise MenuChanged(CODEX_CARD_KEYS)
+        if menu is None or not revision or menu_digest(menu) != revision:
+            raise MenuChanged(menu_refusal(entry))
+    elif revision is not None:
+        raise MenuChanged(menu_refusal(entry))
 
 
 def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, sleep=time.sleep, *, digest=None,
@@ -1718,17 +1802,28 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
         if not look(typed, writing=True)[0][index]['selected']:
             raise MenuChanged(menu_refusal(entry, helper=digest is not None))
 
+    codex = entry['agent'] == 'codex'
+    total, model_card = [], False
+
     def press(*keys, index, typed=None, check=False):
         with ask_bridge.screen_reply(entry):
-            if entry['agent'] == 'claude' or check or dialog is not None:
+            # A Codex model card is checked whole, on a measured capture, before every key (review r2 #2).
+            if entry['agent'] == 'claude' or check or dialog is not None or model_card:
                 confirm_cursor(index, typed)
             run([paths.TMUX, 'send-keys', '-t', entry['id'], *keys], check=True, capture_output=True, timeout=5)
 
     def look(typed=None, *, writing=False):
+        nonlocal model_card
         if writing:
             verify(entry, run)
-        frame = capture(entry, run, styled=True)
-        menu = verified_numbered_menu(entry, frame, dialog=dialog)
+        if codex:
+            menu, card = codex_card_read(entry, run, total, dialog=dialog)
+            model_card = model_card or card
+            if menu and menu['question'] == model_picker.CODEX_ADVANCED_HEADER:
+                # The Advanced Reasoning card names no model: Enter could set Max on another model (B1345).
+                raise MenuChanged(str(model_picker.codex_advanced_refusal(entry)))
+        else:
+            menu = verified_numbered_menu(entry, capture(entry, run, styled=True), dialog=dialog)
         if not menu or menu.get('multi') or current_prompt is not None and not current_prompt():
             raise MenuChanged(menu_refusal(entry, helper=digest is not None))
         content = menu_digest(menu)
@@ -1979,7 +2074,10 @@ def picker_choose(entry, row, labels, then='Enter', run=subprocess.run, sleep=ti
         raise ValueError('Choose a row first.')
     answering = then in ('Space', 'Enter')
     claude = entry['agent'] == 'claude'
-    bound = (answering or claude) and revision is not None
+    codex = entry['agent'] == 'codex'
+    # Codex: Show more (Up or Down) on a scrolled model card is bound to that card's revision (review r2 #4).
+    bound = (answering or claude or codex) and revision is not None
+    total = []
     uses_screen_prompt = claude and not bound and screen_prompt is not None
     if bound and then == 'Space' and not isinstance(ticked, bool):
         raise MenuChanged(menu_refusal(entry))
@@ -1988,7 +2086,7 @@ def picker_choose(entry, row, labels, then='Enter', run=subprocess.run, sleep=ti
 
     def press(key, *, check=None):
         with ask_bridge.screen_reply(entry):
-            if claude:
+            if claude or codex and bound:
                 if not bound:
                     verify(entry, run)
                 if not (check() if check else look()[0] == at):
@@ -2006,8 +2104,21 @@ def picker_choose(entry, row, labels, then='Enter', run=subprocess.run, sleep=ti
         target = row
         if bound:
             verify(entry, run)
+        if bound and codex:
+            menu, card = codex_card_read(entry, run, total)
+            if (not card or not menu or then not in ('Up', 'Down') or menu['question'] != heading
+                    or [picker_row_key(item) for item in menu['options']] != labels or menu_digest(menu) != revision):
+                raise MenuChanged(menu_refusal(entry))
+            at = [index for index, item in enumerate(menu['options']) if item['selected']]
+            if len(at) != 1:
+                raise MenuChanged(menu_refusal(entry))
+            return at[0], target, len(menu['options']), menu
         stamp = screen_stamp(entry) if uses_screen_prompt else None
         frame = capture(entry, run, styled=True)
+        if codex and not bound and (codex_model_card(verified_numbered_menu(entry, frame))
+                                    or codex_picker_shown(prompt_actions.plain(frame))):
+            # The model list moves only on a bound write: the UI sends the revision of the card it showed.
+            raise MenuChanged(menu_refusal(entry))
         if bound:
             menu = verified_numbered_menu(entry, frame)
             if not menu or not menu.get('multi') or menu_digest(menu) != revision:
@@ -2303,6 +2414,8 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
         found['menu_verified'] = revision or False
         if revision:
             found.update(question=menu['question'], options=menu['options'])
+            if 'window' in menu:
+                found['window'] = menu['window']
         elif parsed := parse_screen(menu_question, parse_screen(menu_lines, lines), entry['agent']):
             found['question'] = parsed['question']
     elif reason == 'picker':
@@ -2768,7 +2881,7 @@ CODEX_STARTUP_ART_ROWS = 17
 CODEX_STARTUP_ART_SHA256 = 'f58a7b6c6e311096a01200ebcff7600ab22014dba05bccd9dd7258866221f49c'
 # GPT-<dotted version> and optional name words ("GPT-6.2-Sol", "GPT-6-Luna", "GPT-6.1"), then the effort and speed.
 CODEX_IDLE_MODEL = re.compile(r'GPT-\d+(?:\.\d+)*(?:-[A-Z][A-Za-z0-9]*)*'
-                              r'(?: (?:default|minimal|low|medium|high|xhigh|extra high|max))?(?: (?:fast|ultrafast))?')
+                              r'(?: (?:default|' + codex_efforts.PATTERN + r'))?(?: (?:fast|ultrafast))?')
 CODEX_IDLE_STATUS_FIELD = re.compile(
     r'No changes|\+\d+ -\d+|Ask for approval|Approve for me|granular'
     r'|Context \d+(?:\.\d+)?% (?:used|left)|(?:weekly|5h|7d) \d+(?:\.\d+)?% (?:used|left)')
@@ -3482,7 +3595,7 @@ def small_pane_reason(entry, run=subprocess.run):
 # ("← for agents · ? for shortcuts", with an optional "⚠ 4 warnings · f2 to view"). Every row must fit: a phrase
 # somewhere in the rows is not enough (R8). Codex indents every footer row by exactly two spaces, wrapped rows too.
 CODEX_STATUS_START = re.compile(r'^[A-Za-z][\w.-]*\d[\w.-]*'
-                                r'(?:\s+(?:default|none|minimal|low|medium|high|xhigh|extra high|max|ultra))?'
+                                r'(?:\s+(?:default|' + codex_efforts.PATTERN + r'))?'
                                 r'(?:\s+(?:fast|ultrafast))?\s+·(?:\s|$)', re.I)
 CODEX_FOOTER_INDENT = re.compile(r'^  \S')
 CODEX_HINT = r'(?:\?\s+for\s+shortcuts|←\s+for\s+agents)'

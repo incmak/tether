@@ -5838,6 +5838,18 @@ class Handler(BaseHTTPRequestHandler):
                         if key == 'f':
                             self.respond(400, {'error': 'Open a finished side question first.'})
                             return
+                        if config['agent'] == 'codex':
+                            # On the model picker only Cancel passes, bound to the card the user saw (review r2 #2).
+                            from terminal_input import codex_key_check, MenuChanged
+                            revision = body.get('revision')
+                            try:
+                                if not (revision is None or isinstance(revision, str)
+                                        and re.fullmatch('[a-f0-9]{64}', revision)):
+                                    raise MenuChanged('The question changed or is no longer open.')
+                                codex_key_check(config, key, revision, subprocess.run)
+                            except MenuChanged as exc:
+                                self.respond(409, {'error': str(exc)})
+                                return
                         subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], key],
                                        check=True, capture_output=True, timeout=5)
                 self.respond(200, {'accepted': True})

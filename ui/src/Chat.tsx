@@ -77,7 +77,7 @@ import { autoBlock } from './noticeText'
 import { ChoiceDock, HeadsUp, taskLabel, LiveSheet, SearchSheet } from './Dock'
 import { SessionDetails } from './SessionDetails'
 import { AskBar } from './ChoiceExtras'
-import { pickHeading } from './pickKeys'
+import { codexModelCard, pickHeading } from './pickKeys'
 import type { PickKey } from './ChoiceExtras'
 import { LiveTerminal } from './Terminal'
 import { WORKSPACE_QUERY } from './workspace'
@@ -1551,7 +1551,9 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     try {
       return await write('key', { session: pane.id, thread: data?.thread ?? null, key, holdEpoch: options?.card ? options.holdEpoch : data?.holdEpoch,
         screenPrompt: key === 'C-c' ? undefined : options ? options.screenPrompt : screenCard?.screenPrompt,
-        permissionsTab: options?.permissionsTab, ...(options?.card ? { card: true } : {}), ...(key === 'Escape' ? { escape: 'key' } : {}) })
+        permissionsTab: options?.permissionsTab, ...(options?.card ? { card: true } : {}), ...(key === 'Escape' ? { escape: 'key' } : {}),
+        // Cancel on a Codex model card names that card: the server refuses it when the screen moved on.
+        ...(key === 'Escape' && !options?.card && activePane.agent === 'codex' && data?.attention && codexModelCard(data.attention) ? { revision: menuRevision } : {}) })
     } finally { setActing(false) }
   }
   // Open Claude's /permissions dialog. No queued bubble: the dialog opens over the chat, even while Claude works.

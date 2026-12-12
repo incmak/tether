@@ -31,6 +31,7 @@ from urllib.parse import urlencode
 import agents
 import claude_canary as shared
 from claude_canary import ApiError, CanaryError, Profile, TRANSPORT_ERROR
+import codex_level
 import codex_models
 import codex_trust
 import model_picker
@@ -245,13 +246,16 @@ def _abort(kind, payload):
     return kind == 'event_msg' and payload.get('type') == 'turn_aborted' and payload.get('reason') == 'interrupted'
 
 
-def _menu(card):
+def _menu(card, window=False):
+    """window: the card may start below row 1 (a scrolled model list, B1329); its rows still count up by one."""
     revision = card.get('menu_verified')
-    return (card.get('reason') == 'menu' and isinstance(revision, str) and shared.REVISION.fullmatch(revision)
-            and isinstance(card.get('options'), list)
+    if not (card.get('reason') == 'menu' and isinstance(revision, str) and shared.REVISION.fullmatch(revision)
+            and isinstance(card.get('options'), list) and card['options']
             and all(isinstance(row, dict) and isinstance(row.get('text'), str) and type(row.get('id')) is int
-                    for row in card['options'])
-            and [row['id'] for row in card['options']] == list(range(1, len(card['options']) + 1)))
+                    for row in card['options'])):
+        return False
+    start = card['options'][0]['id'] if window else 1
+    return start >= 1 and [row['id'] for row in card['options']] == list(range(start, start + len(card['options'])))
 
 
 class Trial(shared.Trial):
@@ -507,7 +511,22 @@ class Trial(shared.Trial):
 
         switch(other, 'medium')
         if 'max' in efforts:
-            switch(original, 'max')
+            # Max sits on the Advanced Reasoning step, which names no model: Tether refuses it before any key
+            # (review r2 #1, B1345). The refusal must leave the model and effort as they were.
+            self.wait_ready('Codex was not idle before asking for Max')
+            try:
+                self.screen_post('model', require_accepted=False, model=original['id'],
+                                 label=original['label'], effort='max', active=False)
+            except Refused as exc:
+                if 'B1345' not in str(exc):
+                    raise
+            else:
+                raise Refused('model applied Max, which Tether must refuse until B1345')
+            self.wait_ready('Codex was not idle after the Max refusal')
+            current, _, actual, _ = self.options()
+            if (current['label'], actual) != (other['label'], 'medium'):
+                raise Refused('The Max refusal changed the model or effort')
+            self.result['cases'][f'model-{width}']['advanced'] = 'refused: B1345'
         else:
             self.result['cases'][f'model-{width}']['advanced'] = 'not tested: max is not listed for the original model'
         switch(original, effort)
@@ -516,16 +535,36 @@ class Trial(shared.Trial):
         self.wait_ready('Codex was not idle before checking the numbered menu')
         original, models, effort, _ = self.options()
 
+        by_id = {row['id']: row['label'] for row in models}
+        # The count comes from the Codex catalog, not from /model-options: both read the screen, so a truncated
+        # list would match itself (review r2 #3).
+        total = len(codex_level.models(codex_trust.home()))
+        if not total:
+            raise CanaryError('Could not read the Codex model catalog')
+        if len(models) != total:
+            raise Refused('model-options did not list every model in the Codex catalog')
+
         def verified_models(card):
-            return (_menu(card) and card.get('question') == 'Select Model and Effort'
+            # Codex shows at most 8 rows: the card holds the visible window, each row under its real number (B1329).
+            # The canary pane is 40 rows tall, so Codex draws a full window of min(8, N) rows, ↑ exactly when rows
+            # are hidden above and ↓ exactly when rows are hidden below (review r1 #6).
+            if not (_menu(card, window=True) and card.get('question') == 'Select Model and Effort'):
+                return False
+            ids = [row['id'] for row in card['options']]
+            return (len(ids) == min(model_picker.CODEX_MAX_ROWS, total)
+                    and card.get('window') == {'above': ids[0] > 1, 'below': ids[-1] < total}
                     and [row['text'].removesuffix(' (current)') for row in card['options']]
-                    == [row['label'] for row in models])
+                    == [by_id.get(str(row['id'])) for row in card['options']])
 
         self.send('/model')
         card = self.card('attention', 'Codex did not show a numbered model card')
         if not verified_models(card):
             raise Refused('The numbered model card did not verify the expected models')
-        row = next(row for row in card['options'] if row['text'].removesuffix(' (current)') == original['label'])
+        # The current model by its number, then its label: two models can share a name.
+        row = next((row for row in card['options'] if str(row['id']) == original['id']), None)
+        if row is None or row['text'] != original['label'] + ' (current)':
+            # Codex opens the list on the current model, so it is in the window.
+            raise Refused('The numbered model card did not show the current model')
         self.choose(card, row)
 
         def changed():
@@ -553,11 +592,12 @@ class Trial(shared.Trial):
                 return None if current.get('menu_verified') == card['menu_verified'] else chat
             return self.poll(10, moved, 'Codex did not close the numbered card after Escape')
 
-        self.screen_post('key', key='Escape')
+        # Escape on a model card names the card it closes (review r2 #2).
+        self.screen_post('key', key='Escape', revision=levels['menu_verified'])
         chat = left(levels)
         if not chat.get('approval') and verified_models(chat.get('attention') or {}):
             models_card = chat['attention']
-            self.screen_post('key', key='Escape')
+            self.screen_post('key', key='Escape', revision=models_card['menu_verified'])
             chat = left(models_card)
         if not self.idle(chat):
             raise Refused('Codex did not return to the composer after closing the numbered menu')

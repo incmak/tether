@@ -14,7 +14,7 @@ import { Linked, PanelText, PanelPre, CopyButton, Markdown } from './Messages'
 import { Elapsed } from './Notices'
 import { LoginLink } from './LoginLink'
 import { AskForm, Box, ChoiceList, ChoiceMeta, OptionPreview, PickList } from './ChoiceExtras'
-import { pickRowKey } from './pickKeys'
+import { codexModelCard, pickRowKey } from './pickKeys'
 import { rovingRows, useRovingStop } from './rovingRows'
 import type { PickKey } from './ChoiceExtras'
 import './InfoPanel.css'
@@ -186,6 +186,10 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
   const numberedMulti = !approval && attention?.reason === 'menu' && multiBox
   const pickRevision = numberedMulti ? attention.menu_verified || undefined : undefined
   const tickPick = !!pickRevision && !!onPick
+  // Codex's model list scrolls in a window of 8 rows. Show more moves past its edge, bound to the card shown. The
+  // server also sends the generic `choice` for this card; its Show more has no card revision, so the window wins.
+  const modelRevision = attention && codexModelCard(attention) ? attention.menu_verified || undefined : undefined
+  const modelWindow = modelRevision ? attention?.window : undefined
   const tick = async (at: number) => { if (onPick && picked === null) await onPick(at, options.map(pickRowKey), 'Space', pickRevision, pickRevision ? !!checkedById.get(options[at]?.id) : undefined) }
   const roving = useRovingStop()
   const options = (approval ? (approval.actionable ? approval.options : undefined) : attention?.options) ?? []
@@ -312,11 +316,15 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
           ? <span><strong>Type your own answer</strong><small>{option.text === 'Type something.' ? 'Write it in the message box below, then send.' : `In the terminal now: “${option.text}”. Your answer from the message box replaces it.`}</small></span>
           : <span><strong>{checkedById.has(option.id) ? option.text.replace(/^\[[ ✔xX]\]\s+/, '') : option.text}</strong>{chat(option) ? <small>Close the question and talk it through in the message box.</small> : option.detail && <small>{option.detail}</small>}</span>}</button>
         {!option.free && !chat(option) && <OptionPreview text={option.preview} label={option.text} />}</Fragment>)}</div>}
-      {!picker && choice && options.length > 0 && (choice.more_above !== 0 || choice.more_below !== 0) && (onPick && !approval
+      {!picker && choice && !modelWindow && options.length > 0 && (choice.more_above !== 0 || choice.more_below !== 0) && (onPick && !approval
         ? <div className="choice-more">{([['Up', choice.more_above, 0], ['Down', choice.more_below, options.length - 1]] as const).filter(([, count]) => count !== 0).map(([key, count, row]) =>
           <button key={key} type="button" disabled={disabled || picked !== null || (!pickRevision && !allows(key))} onClick={() => void onPick(row, options.map(pickRowKey), key, pickRevision)}>
             {key === 'Up' ? '↑' : '↓'} {count === -1 ? 'Show more' : `Show ${count} more`} {key === 'Up' ? 'above' : 'below'}</button>)}</div>
         : <p className="choice-hints">{[choice.more_above !== 0 && (choice.more_above === -1 ? 'More options above.' : `${choice.more_above} more above.`), choice.more_below !== 0 && (choice.more_below === -1 ? 'More options below.' : `${choice.more_below} more below.`)].filter(Boolean).join(' ')} Use ↑ and ↓ to reach them.</p>)}
+      {!picker && !approval && onPick && modelWindow && options.length > 0 && (modelWindow.above || modelWindow.below) && <div className="choice-more">
+        {([['Up', modelWindow.above, 0], ['Down', modelWindow.below, options.length - 1]] as const).filter(([, shown]) => shown).map(([key, , row]) =>
+          <button key={key} type="button" disabled={disabled || picked !== null} onClick={() => void onPick(row, options.map(pickRowKey), key, modelRevision)}>
+            {key === 'Up' ? '↑ Show more above' : '↓ Show more below'}</button>)}</div>}
       {perms ? null : info ? <div className="choice-keys">{(info.body ?? text) && <CopyButton text={info.body ?? text} label="Copy panel text" className="copy-chip" />}</div> : <div className="choice-keys">
         {panel && screenKeys && ['Up', 'Down', 'Left', 'Right', 'Tab', 'Space', 'Enter'].filter(key => screenKeys.includes(key)).map(key => <button key={key} type="button" disabled={disabled} onClick={() => void onKey(key)}>{key === 'Up' ? '↑' : key === 'Down' ? '↓' : key === 'Left' ? '←' : key === 'Right' ? '→' : key}</button>)}
         {!options.length && !panel && !login && (picker && onPick ? multiPick ? ['Enter'] : [] : [...(picker ? [] : keys), ...(ask ? [] : ['Up', 'Down']), ...(spaceKey ? ['Space'] : []), ...(ask ? [] : ['Enter'])]).map(key => <button key={key} type="button" disabled={disabled || !allows(key)} onClick={() => void (key === 'Enter' && picker && onPick ? done() : onKey(key))} aria-label={ask?.length === 1 && /^\d$/.test(key) ? `Choose ${key}: ${ask[0].options[Number(key) - 1]?.label ?? (Number(key) === ask[0].options.length + 1 ? 'Type something' : 'Chat about this')}` : undefined}>{key === 'Up' ? '↑' : key === 'Down' ? '↓' : key === 'Left' ? '← Question' : key === 'Tab' ? 'Question →' : key === 'Enter' && picker && onPick ? 'Done (Enter)' : key}</button>)}

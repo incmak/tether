@@ -504,6 +504,8 @@ export interface Attention extends ScreenBinding { id: string; text: string; rea
   /** reason 'command-center' without center: the reader refused this layout ('blocked': a 🔒 card, a lock or a provider error). message names the Codex version. */
   unread?: { kind: 'list' | 'blocked'; message: string };
   menu_verified?: false | string;
+  /** Codex's model list shows 8 rows at most: ↑ (above) and ↓ (below) mark the rows past the window. */
+  window?: { above: boolean; below: boolean };
   bridgeMismatch?: true;
   /** reason 'side' (Claude's /btw): pending = no answer yet, markdown = text is the raw Markdown answer, fork = the fork key is offered. */
   pending?: boolean; markdown?: boolean; fork?: boolean;

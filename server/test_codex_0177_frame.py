@@ -90,8 +90,9 @@ class CodexRuledComposerTest(unittest.TestCase):
                 _, plain = load(name)
                 self.assertIsNone(terminal_input.codex_composer_row(plain.split('\n')))
                 self.assertEqual(model_picker.codex_kind(plain), 'models')
-                # The list shows a "↓" scroll mark: the chat menu card refuses a clipped list, as on 0.170.0.
-                self.assertIsNone(choice_state.codex_numbered_menu(plain))
+                # The list shows a "↓" scroll mark: the card reads the window with its real numbers (B1329).
+                card = choice_state.codex_numbered_menu(plain)
+                self.assertEqual([option['id'] for option in card['options']], list(range(1, 9)))
 
     def test_approval_card(self):
         for name, command in (('approval-120', 'touch canary-yes-120.txt'), ('approval-60', 'touch canary-no-60.txt')):

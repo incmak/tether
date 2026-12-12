@@ -122,14 +122,19 @@ class ChoiceStateTests(unittest.TestCase):
                 self.assertNotIn('choice', found)
 
     def test_numbered_menu_over_nine_keeps_ids_and_existing_fields(self):
-        screen = frame(80, [styled('› 1. One')] + [f'  {i}. Option {i}' for i in range(2, 13)],
-                       'enter select · esc back', [styled('Select Model and Effort', '1'), ''])
+        # Codex shows at most 8 model rows: a long list scrolls, and ↑ marks the rows above (review r2 #3).
+        rows = ['↑', styled('› 5. Five')] + [f'  {i}. Option {i}' for i in range(6, 13)]
+        screen = frame(80, rows, 'enter select · esc back', [styled('Select Model and Effort', '1'), ''])
         found = self.attention(screen, 'codex')
         self.assertTrue(found['menu_verified'])
-        self.assertEqual([i['id'] for i in found['options']], list(range(1, 13)))
-        self.assertEqual([i['id'] for i in found['choice']['items']], list(range(1, 13)))
-        self.assertEqual(found['options'][0]['text'], 'One')
+        self.assertEqual([i['id'] for i in found['options']], list(range(5, 13)))
+        self.assertEqual([i['id'] for i in found['choice']['items']], list(range(5, 13)))
+        self.assertEqual(found['options'][0]['text'], 'Five')
         self.assertEqual(found['id'], self.attention(terminal.ANSI_SGR.sub('', screen), 'codex')['id'])
+        # Twelve rows on one screen is not the Codex model picker: no card.
+        long = frame(80, [styled('› 1. One')] + [f'  {i}. Option {i}' for i in range(2, 13)],
+                     'enter select · esc back', [styled('Select Model and Effort', '1'), ''])
+        self.assertFalse(self.attention(long, 'codex').get('menu_verified'))
 
     def test_numbered_prompt_refuses_a_heading_above_the_dialog(self):
         fixtures = Path(__file__).with_name('fixtures')
@@ -250,7 +255,8 @@ class ChoiceStateTests(unittest.TestCase):
                 ('codex_0.170.0_menus/effort-120.ansi', True),
                 ('codex_0.170.0_menus/effort-44.ansi', True),
                 ('codex_0.170.0_menus/more-120.ansi', True),
-                ('codex_0.170.0_menus/model-wide.ansi', False),
+                # B1329: a window of a longer model list verifies when its ↓ mark and row numbers agree.
+                ('codex_0.170.0_menus/model-wide.ansi', True),
                 ('codex_0.172.0_replies/pwd_then_model_after.ansi', True),
                 # Live 2026-12-07: details on one row at 120 columns, current level More reasoning.
                 ('codex_0.172.0_model/effort_details_120.ansi', True),

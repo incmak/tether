@@ -12,7 +12,7 @@ content, not the frame (`draft3-120`).
   row, and a row that wraps at 60 columns.
 - `slash-model-120`, `slash-model-60`: `/model` typed, the slash menu above the frame.
 - `model-menu-120`, `model-menu-60`: the open `/model` list. It shows a `↓` scroll
-  mark, as in Codex 0.170.0, so the chat menu card refuses it; the model picker reads it.
+  mark, as in Codex 0.170.0. The chat menu card shows rows 1-8 under their real numbers (B1329).
 - `working-120`, `working-draft-120`, `queued-120`: a working tab, a draft while
   it works, and a message queued with Tab (`shift+←` edits it).
 - `canary-composer-120`, `canary-composer-60`: the canary tab that first refused.

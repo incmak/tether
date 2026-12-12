@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import time
 
+import codex_efforts
 from model_picker import codex_effort_id
 from choice_state import terminal_columns
 from terminal_input import (ANSI_SGR, CLAUDE_SHELL_HINT, _codex_composer_end, claude_input_box_bottom, claude_shell_row,
@@ -35,7 +36,7 @@ CARD_KEYS = {
 AGENT = re.compile(r'^\s*([●◯○])\s+(\S+)(?:\s{2,}(.*?))?(?:\s{2,}(\d[\dhms ]*\S.*))?\s*$')
 AGENT_LOOSE = re.compile(r'^\s*([●◯○])\s+(\S+)\s(.*)$')
 CODEX_CONTEXT = re.compile(r'\bContext\s+(\d+(?:\.\d+)?)%\s+(left|used)\b|(\d+(?:\.\d+)?)%\s+context\s+(left|used)\b', re.I)
-CODEX_MODEL = re.compile(r'^\s*([\w.-]+)(?:\s+(default|none|minimal|low|medium|high|xhigh|extra high|max|ultra))?'
+CODEX_MODEL = re.compile(r'^\s*([\w.-]+)(?:\s+(default|' + codex_efforts.PATTERN + r'))?'
                          r'(?:\s+(fast|ultrafast))?\s+·', re.I)
 CODEX_KEY_HINT = re.compile(r'(?:^|·)\s*esc\s+\S', re.I)
 
