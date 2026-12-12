@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from textwrap import fill
 import unittest
+import uuid
 from unittest.mock import Mock, patch
 
 import antigravity
@@ -407,6 +408,380 @@ class ReviewDraftTests(unittest.TestCase):
             action.assert_not_called()
         self.assertEqual(len(enters), 1, 'The second Enter would submit the person\'s restored draft.')
         self.assertEqual(self.draft.return_value, [restored])
+
+
+
+class AgentMessageFileTests(unittest.TestCase):
+    """B1343: a long agent-to-tab message reaches Claude as a short pointer to its own private file."""
+    # About 2,000 characters on 10 lines, like the reported coordinator send.
+    message = '\n'.join(f'Step {number}: check the long helper message path and report what you find. ' * 3
+                          for number in range(1, 11)).rstrip()
+    shell_log_real = {name: getattr(server.shell_log, name) for name in ('folder_note', 'folder_told')}
+
+    def setUp(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(paths, 'CACHE', folder))
+        self.enterContext(patch.object(server.injected_prompts, 'ROOT', folder / 'injected'))
+        self.enterContext(patch.object(server, 'stash_quiet_draft', return_value=None))
+        self.enterContext(patch.object(server.shell_log, 'folder_note', return_value=''))
+        self.told = self.enterContext(patch.object(server.shell_log, 'folder_told'))
+        self.folder = folder
+        transcript = folder / 'helper.jsonl'
+        transcript.write_text('')
+        self.entry = {'id': '%7', 'agent': 'claude', 'agent_version': '2.1.346', 'transcript': str(transcript)}
+
+    def files(self):
+        return sorted((self.folder / 'prompt-files').glob('*.txt'))
+
+    def test_long_message_to_claude_is_a_pointer_to_its_own_private_file(self):
+        self.assertGreater(len(self.message), 1900)
+        with patch.object(server, 'terminal_submit', return_value='submitted') as submit:
+            for _ in range(2):
+                server.review_send(self.entry, self.message, 'Idle', held=True, agent_message=True)
+        wires = [call.args[1] for call in submit.call_args_list]
+        self.assertEqual(len(set(wires)), 2, 'Each send needs its own file and delivery ID.')
+        for wire in wires:
+            self.assertTrue(wire.startswith('[Tether message] Read the full text in '), wire)
+            # The pointer stays below the lengths at which Claude collapses a paste.
+            self.assertLess(wire.count('\n'), 3)
+            self.assertLessEqual(len(wire.encode('utf-16-le')), 1600)
+            self.assertTrue(server.injected_prompts.has_delivery_id(wire))
+            path = Path(shlex.split(server.injected_prompts.strip_delivery_id(wire).partition('full text in ')[2])[0])
+            self.assertEqual(path.read_text(), self.message, 'The helper reads the original text.')
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len(self.files()), 2)
+
+    def test_a_finished_pointer_turn_is_not_a_user_prompt_after_a_restart(self):
+        self.check_pointer_turn_after_restart(dict(self.entry, thread=str(uuid.UUID(int=7)), registry='/fixture/claude'))
+
+    def test_a_pointer_to_a_tab_without_a_conversation_waits_for_registration(self):
+        # A pending Claude tab has no transcript, so a send gets no receipt, and after a restart its turn would read
+        # as Mak's. Tether refuses the pointer until the conversation registers, for the coordinator too.
+        pending = {'id': '%7', 'agent': 'claude', 'agent_version': '2.1.346', 'pending_conversation': True,
+                   'writable': True}
+        for name, send in (('agent tab', lambda: server.review_send(pending, self.message, 'Idle', held=True,
+                                                                     agent_message=True)),
+                           ('coordinator', lambda: server.agent_send(pending, self.message, 'Idle'))):
+            with self.subTest(name), patch.object(server, 'terminal_submit', return_value='submitted') as submit:
+                with self.assertRaises(RuntimeError) as raised:
+                    send()
+                self.assertEqual(str(raised.exception), server.AGENT_MESSAGE_PENDING)
+                submit.assert_not_called()
+                server.stash_quiet_draft.assert_not_called()
+                self.assertEqual(self.files(), [])
+        # The conversation registers: the tab now has its session and transcript, and the same send goes through.
+        registered = dict(pending, transcript=self.entry['transcript'], thread=str(uuid.UUID(int=7)),
+                          registry='/fixture/claude')
+        registered.pop('pending_conversation')
+        self.check_pointer_turn_after_restart(registered)
+
+    def check_pointer_turn_after_restart(self, entry):
+        # Task close, review caps and notifications must not read a long agent send as Mak's own prompt. A restart
+        # clears the in-memory record of agent sends (TASK_AUTOMATED); the receipt on disk still names the turn.
+        transcript = Path(entry['transcript'])
+        self.enterContext(patch.dict(server.TASK_AUTOMATED, clear=True))
+        self.enterContext(patch.object(server.helper_tabs, 'verified_thread', return_value=entry['thread']))
+
+        def record(kind, content, at):
+            return json.dumps({'type': kind, 'uuid': str(uuid.uuid4()), 'message': {'role': kind, 'content': content},
+                               'timestamp': datetime.datetime.fromtimestamp(at, datetime.timezone.utc)
+                               .isoformat(timespec='milliseconds')}) + '\n'
+
+        def submit(config, wire, **options):
+            # Claude writes the prompt after Enter, then its reply ends the turn. Milliseconds cut the time: add 2 ms.
+            at = time.time() + 0.002
+            with transcript.open('a') as stream:
+                stream.write(record('user', wire, at))
+                stream.write(record('assistant', [{'type': 'text', 'text': 'Read it. Done.'}], at + 1))
+            return 'submitted'
+
+        with patch.object(server, 'terminal_submit', side_effect=submit) as sent:
+            server.review_send(entry, self.message, 'Idle', held=True, agent_message=True)
+        self.assertTrue(sent.call_args.args[1].startswith('[Tether message] '))
+        server.TASK_AUTOMATED.clear()  # the restart
+        self.assertEqual(server.task_user_prompt_at(entry), 0, 'An agent message is not a user prompt.')
+        self.assertEqual(server.review_turn_source(entry)[0], 'tether')
+
+    def test_folder_note_goes_into_the_file_not_the_pointer(self):
+        note = '[Working directory changed. Follow the task in this folder.] '
+        with patch.object(server.shell_log, 'folder_note', return_value=note), \
+                patch.object(server, 'terminal_submit', return_value='submitted') as submit:
+            server.review_send(self.entry, self.message, 'Idle', held=True, agent_message=True)
+        self.assertNotIn('Working directory', submit.call_args.args[1])
+        self.assertEqual([path.read_text() for path in self.files()], [note + self.message])
+        self.told.assert_called_once_with('%7', server.agent_folder(self.entry), note)
+
+    def test_the_folder_note_is_told_only_after_the_pointer_is_delivered(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(server.shell_log, 'CACHE', folder / 'shell'))
+        for name, real in self.shell_log_real.items():
+            self.enterContext(patch.object(server.shell_log, name, real))
+        server.shell_log._save('%7', {'cwd': str(folder), 'moved_at': 42.0})
+        note = server.shell_log._FOLDER_NOTE % folder
+        with patch.object(server, 'agent_folder', return_value='/elsewhere'), \
+                patch.object(server, 'terminal_submit', side_effect=terminal.DraftUnverified()):
+            with self.assertRaises(terminal.DraftUnverified):
+                server.review_send(self.entry, self.message, 'Idle', held=True, agent_message=True)
+            self.assertNotIn('told_at', server.shell_log.load('%7'), 'The pointer was refused: the note is untold.')
+        with patch.object(server, 'agent_folder', return_value='/elsewhere'), \
+                patch.object(server, 'terminal_submit', return_value='submitted'):
+            server.review_send(self.entry, self.message, 'Idle', held=True, agent_message=True)
+        self.assertEqual([path.read_text() for path in self.files()], [note + self.message], 'The retry has the note.')
+        self.assertEqual(server.shell_log.load('%7')['told_at'], 42.0)
+
+    def test_a_refused_short_send_keeps_the_folder_note_for_the_retry(self):
+        # Rule B: nothing marks the note as told before the send succeeds, on the short path too.
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(server.shell_log, 'CACHE', folder / 'shell'))
+        for name, real in self.shell_log_real.items():
+            self.enterContext(patch.object(server.shell_log, name, real))
+        server.shell_log._save('%7', {'cwd': str(folder), 'moved_at': 42.0})
+        note = server.shell_log._FOLDER_NOTE % folder
+        for name, send in (('agent tab', lambda: server.review_send(self.entry, 'Check it.', 'Idle', held=True,
+                                                                     agent_message=True)),
+                           ('coordinator', lambda: server.agent_send(self.entry, 'Check it.', 'Idle'))):
+            with self.subTest(name), patch.object(server, 'agent_folder', return_value='/elsewhere'):
+                server.shell_log._save('%7', {'cwd': str(folder), 'moved_at': 42.0})
+                with patch.object(server, 'terminal_submit', side_effect=terminal.DraftUnverified()):
+                    with self.assertRaises(terminal.DraftUnverified):
+                        send()
+                self.assertNotIn('told_at', server.shell_log.load('%7'), 'The send was refused: the note is untold.')
+                with patch.object(server, 'terminal_submit', return_value='submitted') as submit:
+                    send()
+                self.assertEqual(submit.call_args.args[1], note + 'Check it.', 'The retry carries the note.')
+                self.assertEqual(server.shell_log.load('%7')['told_at'], 42.0)
+        self.assertEqual(self.files(), [])
+
+    def test_the_decision_counts_the_folder_note_and_the_handoff_wrapper(self):
+        # The paste would carry the folder note and, on a tab's first message, the handoff wrapper (4 more lines).
+        note = '[Working directory changed to /srv/work. Run commands and resolve relative paths there.] '
+        near = 'b' * (800 - len(note) // 2)
+        wrapper = ('<tether_handoff_context id="h1">\n"brief"\n</tether_handoff_context>\n\n{}', 'h1')
+        cases = [('note', near, patch.object(server.shell_log, 'folder_note', return_value=note), note + near),
+                 ('wrapper', 'Line one\nline two', patch.object(server.continuations, 'prepare',
+                  side_effect=lambda entry, text: (wrapper[0].format(text), wrapper[1])), 'Line one\nline two')]
+        for name, message, context, expected in cases:
+            with self.subTest(name), context, patch.object(server, 'terminal_submit', return_value='submitted') as submit:
+                server.review_send(self.entry, message, 'Idle', held=True, agent_message=True)
+                self.assertTrue(submit.call_args.args[1].startswith('[Tether message] '), name)
+                self.assertIn(expected, [path.read_text().removeprefix(wrapper[0].format('')) for path in self.files()])
+        # Without the note, the same text stays a paste, and send_text adds no second note.
+        with patch.object(server, 'send_text', return_value='submitted') as send:
+            server.review_send(self.entry, near, 'Idle', held=True, agent_message=True)
+        send.assert_called_once_with(dict(self.entry, _review=True), near, 'Idle', held=True)
+
+    def test_short_messages_and_other_agents_keep_the_paste(self):
+        cases = [(self.entry, 'Check the test tab and reply.', True),
+                 (self.entry, 'Line one\nline two', True),
+                 (self.entry, 'Line one\nline two\nline three', True),
+                 (self.entry, 'a' * 800, True),  # 1600 UTF-16 bytes: the most that main pastes as text
+                 (self.entry, '/model', True),
+                 (self.entry, '/compact keep the review notes\n' * 4, True),  # a slash command with a real name
+                 (dict(self.entry, agent='codex', agent_version='0.177.3'), self.message, True),
+                 (dict(self.entry, agent='antigravity', agent_version='1.5.30', transcript=None), self.message, True),
+                 (self.entry, self.message, False)]  # the work board sends Mak's answer, not an agent message
+        for entry, message, agent_message in cases:
+            with self.subTest(agent=entry['agent'], message=message[:20], agent_message=agent_message), \
+                    patch.object(server, 'send_text', return_value='submitted') as send:
+                server.review_send(entry, message, 'Idle', held=True, agent_message=agent_message)
+                send.assert_called_once_with(dict(entry, _review=True), message, 'Idle', held=True)
+        self.assertEqual(self.files(), [])
+
+    def test_four_lines_or_more_than_1600_utf16_bytes_go_to_a_file(self):
+        # Prose that starts with an absolute path is not a slash command.
+        report = '/srv/work/report.md has the findings.\nOne\ntwo\nthree'
+        prose = '/srv contains the reports.\nOne\ntwo\nthree'  # command-shaped, but Claude has no /srv command
+        for message in ('One\ntwo\nthree\nfour', 'a' * 801, '😀' * 401, report, prose):
+            with self.subTest(message=message[:12]), \
+                    patch.object(server, 'terminal_submit', return_value='submitted') as submit:
+                server.review_send(self.entry, message, 'Idle', held=True, agent_message=True)
+                self.assertTrue(submit.call_args.args[1].startswith('[Tether message] Read the full text in '))
+        self.assertEqual(sorted(path.read_text() for path in self.files()),
+                         sorted(('One\ntwo\nthree\nfour', 'a' * 801, '😀' * 401, report, prose)))
+
+    def test_slash_commands_claude_accepts_keep_the_paste(self):
+        # Documented commands, their aliases, and the tab folder's own commands and skills run as commands.
+        project = self.folder / 'project'
+        (project / '.claude' / 'commands').mkdir(parents=True)
+        (project / '.claude' / 'commands' / 'release-notes-draft.md').write_text('Draft the notes.\n')
+        (project / '.claude' / 'skills' / 'tidy-backlog').mkdir(parents=True)
+        (project / '.claude' / 'skills' / 'tidy-backlog' / 'SKILL.md').write_text('---\nname: tidy-backlog\n---\n')
+        with patch.object(server, 'agent_folder', return_value=str(project)):
+            for command in ('/compact', '/quit', '/release-notes-draft', '/tidy-backlog', '!ls'):
+                message = f'{command} keep the review notes\n' * 4
+                with self.subTest(command), patch.object(server, 'send_text', return_value='submitted') as send:
+                    server.review_send(self.entry, message, 'Idle', held=True, agent_message=True)
+                    send.assert_called_once_with(dict(self.entry, _review=True), message, 'Idle', held=True)
+            for prose in ('/srv contains the reports.', '/tidy keeps nothing.', '/releases are late.'):
+                with self.subTest(prose), patch.object(server, 'terminal_submit', return_value='submitted') as submit:
+                    server.review_send(self.entry, prose + '\nOne\ntwo\nthree', 'Idle', held=True,
+                                       agent_message=True)
+                    self.assertTrue(submit.call_args.args[1].startswith('[Tether message] '), prose)
+
+    UNREADABLE = object()
+
+    def check_pointer_submit(self, drawn, *, clears=True, then=None, enter_error=None):
+        """Run the real terminal submit; the pane draws `drawn(wire)` after the paste. Return the keys sent.
+        clears: Enter empties the box. then: runs after the submit returns, as a later step of the send would.
+        drawn may return UNREADABLE: the pane is then too small to read. enter_error: tmux's stderr for a refused Enter."""
+        draft = []
+        keys = []
+        wire = None
+
+        def run(command, **kwargs):
+            nonlocal wire, draft
+            if command[1] == 'load-buffer':
+                wire = kwargs['input'].decode()
+            elif command[1] == 'paste-buffer':
+                draft = drawn(wire)
+            elif command[1] == 'send-keys':
+                keys.append(command[-1])
+                if command[-1] == 'Enter' and enter_error is not None:
+                    raise subprocess.CalledProcessError(1, command, output=b'', stderr=enter_error)
+                if command[-1] == 'Enter' and draft == wire.split('\n') and clears:
+                    draft = []
+            return subprocess.CompletedProcess(command, 0, stdout='')
+
+        def read(*args, **kwargs):
+            if draft is self.UNREADABLE:
+                raise terminal.PaneTooSmall('The pane is too small to show the input box.')
+            return list(draft)
+
+        def submit(*args, **kwargs):
+            result = terminal.submit(*args, run=run, **kwargs)
+            if then is not None:
+                then()
+            return result
+
+        with patch.object(server, 'terminal_submit', submit), \
+                patch.object(server, 'clear_unsent'), \
+                patch.object(terminal, 'verify'), \
+                patch.object(terminal, 'leave_scrollback'), \
+                patch.object(terminal, 'prompt_draft', side_effect=read), \
+                own_time(terminal, sleep=Mock(), monotonic=count(step=.05).__next__):
+            try:
+                server.review_send(self.entry, self.message, 'Idle', held=True, agent_message=True)
+            except (terminal.DraftError, terminal.DraftUnverified, terminal.DeliveryUncertain, RuntimeError) as exc:
+                return keys, exc
+        return keys, None
+
+    def test_pointer_is_submitted_when_the_draft_shows_exactly_it(self):
+        keys, error = self.check_pointer_submit(lambda wire: wire.split('\n'))
+        self.assertIsNone(error)
+        self.assertEqual(keys, ['Enter'])
+
+    def test_a_competing_paste_in_the_pane_blocks_enter_and_removes_the_file(self):
+        for name, drawn in (
+                ('placeholder', lambda wire: ['[Pasted text #2 +9 lines]']),
+                ('other text first', lambda wire: ['someone else typed this ' + wire.split('\n')[0],
+                                                   *wire.split('\n')[1:]]),
+                ('extra line', lambda wire: [*wire.split('\n'), 'more text'])):
+            with self.subTest(name):
+                keys, error = self.check_pointer_submit(drawn)
+                self.assertIsInstance(error, terminal.DraftUnverified)
+                self.assertNotIn('Enter', keys)
+                # tmux took the paste, but Tether refused Enter on a draft it could read: the agent never got the
+                # pointer. The error must not tell anyone to press Enter on a pointer to a removed file.
+                self.assertEqual(self.files(), [])
+                self.assertEqual(str(error), terminal.DraftUnverified.STALE_POINTER)
+                self.assertNotIn('press Enter', str(error))
+
+    def test_an_unreadable_draft_after_the_paste_keeps_the_file(self):
+        # Rule A: Tether cannot tell what the draft holds. The error tells someone to review it and press Enter, so
+        # the pointer must still name a real file.
+        keys, error = self.check_pointer_submit(lambda wire: self.UNREADABLE)
+        self.assertIsInstance(error, terminal.DraftUnverified)
+        self.assertIn('press Enter', str(error))
+        self.assertNotIn('Enter', keys)
+        self.assertEqual([path.read_text() for path in self.files()], [self.message])
+
+    def test_tmux_refusing_the_enter_key_removes_the_file(self):
+        # Rule A: tmux found no pane, so it sent no key, and nobody can press Enter on that draft.
+        for stderr in (b"can't find pane: %7\n", b'no server running on /tmp/tmux-1000/default\n'):
+            with self.subTest(stderr=stderr):
+                keys, error = self.check_pointer_submit(lambda wire: wire.split('\n'), enter_error=stderr)
+                self.assertEqual(keys, ['Enter'])
+                self.assertIsNotNone(error)
+                self.assertNotIsInstance(error, terminal.UnconfirmedDelivery)
+                self.assertEqual(self.files(), [])
+        # Another tmux failure after the lookup may follow a sent key: delivery is uncertain and the file stays.
+        keys, error = self.check_pointer_submit(lambda wire: wire.split('\n'), enter_error=b'server exited unexpectedly\n')
+        self.assertIsInstance(error, terminal.DeliveryUncertain)
+        self.assertEqual(len(self.files()), 1)
+
+    def test_a_failure_after_enter_keeps_the_file_the_agent_may_read(self):
+        def fail():
+            raise OSError('a later step of the send failed')
+        for name, options, expected in (
+                ('unconfirmed Enter', {'clears': False}, terminal.DeliveryUncertain),
+                ('later step', {'then': fail}, RuntimeError)):
+            with self.subTest(name):
+                keys, error = self.check_pointer_submit(lambda wire: wire.split('\n'), **options)
+                self.assertIsInstance(error, expected)
+                self.assertIn('Enter', keys)
+                self.assertEqual(len(self.files()), 1, 'Tether pressed Enter: the agent may read the file.')
+                for path in self.files():
+                    path.unlink()
+
+    def test_a_filename_collision_refuses_and_keeps_the_other_file(self):
+        fixed = uuid.UUID(int=0x1343)
+        with patch.object(terminal, 'uuid', SimpleNamespace(uuid4=lambda: fixed)), \
+                patch.object(server, 'terminal_submit', return_value='submitted') as submit:
+            server.review_send(self.entry, self.message, 'Idle', held=True, agent_message=True)
+            with self.assertRaises(RuntimeError):
+                server.review_send(self.entry, 'Second message.\n' * 4, 'Idle', held=True, agent_message=True)
+        self.assertEqual(submit.call_count, 1, 'The second pointer would name the first message.')
+        self.assertEqual([path.read_text() for path in self.files()], [self.message])
+
+    def test_a_pointer_that_could_collapse_is_refused(self):
+        # The wire carries the path and the receipt's two lines. A long path or one with a newline would collapse.
+        for name, cache in (('long path', self.folder.joinpath(*['d' * 200] * 5)),
+                            ('newline in path', self.folder / 'line\nbreak')):
+            with self.subTest(name), patch.object(paths, 'CACHE', cache), \
+                    patch.object(server, 'terminal_submit', return_value='submitted') as submit:
+                with self.assertRaises(terminal.DraftUnverified) as raised:
+                    server.review_send(self.entry, self.message, 'Idle', held=True, agent_message=True)
+                self.assertIn('too long', str(raised.exception))
+                submit.assert_not_called()
+                server.stash_quiet_draft.assert_not_called()
+                self.assertEqual(list(self.folder.rglob('*.txt')), [])
+
+
+class ClaudePasteLimitTests(unittest.TestCase):
+    """B1343: where Claude collapses a paste, measured live per version (measure-r3 in tether-notes:b1343)."""
+
+    def test_claude_2_1_346_collapses_past_800_utf16_units_or_at_three_newlines(self):
+        for message, collapses in (('a' * 800, False), ('a' * 801, True), ('😀' * 400, False), ('😀' * 401, True),
+                                   ('one\ntwo\nthree', False), ('one\ntwo\nthree\nfour', True),
+                                   ('pointer\n\n[Tether id 0123456789abcdef]', False),
+                                   ('\n'.join(['x' * 250] * 3), False)):
+            with self.subTest(message=message[:16], length=len(message)):
+                self.assertIs(terminal._paste_too_long('claude', '2.1.346', message, [message]), collapses)
+
+    def test_an_unmeasured_version_gets_the_strictest_measured_limits(self):
+        limits = {'2.1.336': (3, 800), '2.1.346': (2, 900), '2.1.350': (4, 500)}
+        with patch.dict(terminal.CLAUDE_PASTE_LIMITS, limits, clear=True), \
+                patch.object(terminal, 'CLAUDE_PASTE_STRICTEST', (2, 500)):
+            for version in ('2.1.999', '', '3.0.0'):
+                with self.subTest(version=version):
+                    self.assertTrue(terminal._paste_too_long('claude', version, 'one\ntwo\nthree', ['']))
+                    self.assertTrue(terminal._paste_too_long('claude', version, 'a' * 501, ['']))
+                    self.assertFalse(terminal._paste_too_long('claude', version, 'one\n' + 'a' * 495, ['']))
+            self.assertFalse(terminal._paste_too_long('claude', '2.1.350', 'one\ntwo\nthree', ['']))
+        self.assertEqual(terminal.CLAUDE_PASTE_STRICTEST, (min(lines for lines, _ in terminal.CLAUDE_PASTE_LIMITS.values()),
+                                                           min(units for _, units in terminal.CLAUDE_PASTE_LIMITS.values())))
+
+    def test_a_pointer_that_an_unknown_version_could_collapse_is_refused(self):
+        # With a stricter measured version on file, a new version's pointer must meet those limits too.
+        with tempfile.TemporaryDirectory() as folder, patch.object(paths, 'CACHE', Path(folder)), \
+                patch.object(terminal, 'CLAUDE_PASTE_STRICTEST', (3, 60)), \
+                patch.object(server.injected_prompts, 'keeps_receipts', return_value=False):
+            entry = {'id': '%7', 'agent': 'claude', 'agent_version': '2.1.999'}
+            with self.assertRaises(terminal.DraftUnverified) as raised:
+                with terminal.tracked_tether_delivery(entry, 'x' * 2000, '[Tether message]', 'agent'):
+                    pass
+            self.assertIn('too long', str(raised.exception))
+            self.assertEqual(list(Path(folder).rglob('*.txt')), [])
 
 
 class SessionControlTests(unittest.TestCase):

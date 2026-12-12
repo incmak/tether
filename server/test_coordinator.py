@@ -2121,9 +2121,10 @@ class HookRouteTests(unittest.TestCase):
         self.enterContext(patch.object(server.auth, 'session_value', return_value='test-credential'))
         self.verify = self.enterContext(patch.object(caller_pane, 'verify'))
 
-    def request(self, action, *, session='%1', credential='test-credential', peer='127.0.0.1', headers=None):
+    def request(self, action, *, session='%1', credential='test-credential', peer='127.0.0.1', headers=None,
+                message='Status?'):
         handler = object.__new__(self.server.Handler)
-        body = json.dumps({'action': action, 'session': session, 'pane': '%2', 'message': 'Status?'}).encode()
+        body = json.dumps({'action': action, 'session': session, 'pane': '%2', 'message': message}).encode()
         handler.command, handler.path = 'POST', coordinator.PATH
         handler.headers = {'Host': 'localhost', 'Origin': 'http://localhost', 'Content-Length': str(len(body)),
                            'X-Codex-Mobile': '1', 'X-Tether-Hook': credential,
@@ -2242,6 +2243,33 @@ class HookRouteTests(unittest.TestCase):
             entries = audit.query()['entries']
         self.assertEqual([(entry['kind'], entry['actor']) for entry in entries],
                          [('test.send', {'source': 'agent-cli', 'pane': '%1'})])
+
+    def test_a_long_send_to_claude_goes_as_a_file_pointer(self):
+        # B1343: the coordinator takes the same pointer path as agent_tab_cli send. A short send keeps send_text.
+        long = '\n'.join(f'Step {number}: check the coordinator path.' for number in range(6))
+        with patch.object(self.server, 'current_sessions', self.world.fresh), \
+                patch.object(self.server, 'fresh_sessions', self.world.fresh), \
+                patch.object(self.server, 'shared_status', self.world.status), \
+                patch.object(self.server, 'fresh_status', self.world.fresh_status), \
+                patch.object(self.server, 'SEND_LOCK', self.world.lock), \
+                patch.object(self.server.shell_log, 'folder_note', return_value=''), \
+                patch.object(self.server, 'review_send', return_value='submitted') as review_send, \
+                patch.object(self.server, 'send_text', return_value='submitted') as send_text:
+            for message in (long, 'Status?'):
+                with self.subTest(message=message[:8]):
+                    status, body = self.request('send', message=message)
+                    self.assertEqual(status, 200, body)
+        self.assertEqual([(call.args[0]['id'], call.args[1], call.kwargs) for call in review_send.call_args_list],
+                         [('%2', long, {'held': True, 'agent_message': True})])
+        self.assertEqual([(call.args[0]['id'], call.args[1], call.kwargs['held']) for call in send_text.call_args_list],
+                         [('%2', 'Status?', True)])
+        # A resume message keeps send_text and its Sleep check (B577), also when it is long.
+        check = object()
+        with patch.object(self.server, 'review_send') as review_send, \
+                patch.object(self.server, 'send_text', return_value='submitted') as send_text:
+            self.server.agent_send(self.world.fresh()[1], long, 'Idle', resume_check=check)
+        review_send.assert_not_called()
+        self.assertIs(send_text.call_args.kwargs['resume_check'], check)
 
 
 class BrowserRoleRoute(unittest.TestCase):

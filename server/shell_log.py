@@ -156,14 +156,31 @@ def strip_folder_note(text):
     return text
 
 
-def folder_note(pane, agent_folder):
-    """Once per `!cd`, a line telling the agent where the tab now works (it never sees `!` commands); '' if nothing to say."""
-    state = load(pane)
+def _untold_folder(state, agent_folder):
     folder, when = state.get('cwd'), state.get('moved_at')
     if not folder or not when or not os.path.isdir(folder) or folder == agent_folder or state.get('told_at') == when:
+        return None
+    return folder
+
+
+def folder_note(pane, agent_folder, *, record=True):
+    """Once per `!cd`, a line telling the agent where the tab now works (it never sees `!` commands); '' if nothing to say.
+    record=False only reads: a sender that can fail calls folder_told once the agent has the note."""
+    state = load(pane)
+    folder = _untold_folder(state, agent_folder)
+    if not folder:
         return ''
-    _save(pane, dict(state, told_at=when))
+    if record:
+        _save(pane, dict(state, told_at=state['moved_at']))
     return _FOLDER_NOTE % folder
+
+
+def folder_told(pane, agent_folder, note):
+    """Record that the agent got `note`. A later `!cd` to another folder keeps its own note."""
+    state = load(pane)
+    folder = _untold_folder(state, agent_folder)
+    if folder and note == _FOLDER_NOTE % folder:
+        _save(pane, dict(state, told_at=state['moved_at']))
 
 
 def current(pane, start=None):

@@ -23,6 +23,9 @@ PENDING_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 DELIVERY_LINE = re.compile(r'\r?\n\r?\n\[Tether id ([0-9a-f]{16})\][ \t\r\n]*\Z')
 UNKNOWN_RECEIPT = 'unknown-receipt'
 TASK_STOP = 'task-stop'
+# A long agent-to-tab message that Tether sent as a file pointer (B1343). Its receipt makes the turn a Tether turn,
+# not the user's, also after a restart.
+AGENT_MESSAGE = 'agent-message'
 WAKE_KINDS = (watches.KIND, TASK_STOP)
 _lock = threading.Lock()
 _sending = [threading.Lock() for _ in range(32)]

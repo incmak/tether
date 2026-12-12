@@ -582,7 +582,7 @@ class AskPasteCases:
         self.run.assert_not_called()
 
     def check_replacement_during_folder_lookup(self, text):
-        def folder_note(*_):
+        def folder_note(*_, **__):
             nonlocal newer
             newer = self.replace_ask()
             return ''
@@ -597,7 +597,7 @@ class AskPasteCases:
         self.check_replacement_during_folder_lookup('Use plan A.')
 
     def test_ask_cleared_during_folder_lookup_sends_nothing(self):
-        def folder_note(*_):
+        def folder_note(*_, **__):
             self.assertFalse(self.store.lock.locked())
             self.assertTrue(self.store.clear('%7', 'thread-a', ask_id=self.target['ask_id']))
             return ''
@@ -667,7 +667,7 @@ class CallReplyPasteTest(AskPasteCases, unittest.TestCase):
     def check_action_during_folder_lookup(self, action):
         ask_id = self.target['ask_id']
 
-        def folder_note(*_):
+        def folder_note(*_, **__):
             self.assertTrue(self.store.act('%7', 'thread-a', action, ask_id=ask_id))
             return ''
 

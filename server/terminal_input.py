@@ -3720,8 +3720,12 @@ class DraftError(RuntimeError):
 
 
 class DraftUnverified(RuntimeError):
-    def __init__(self, *, too_long=False, typed=False):
-        super().__init__('This message is too long for Tether to verify in the tab. Send a shorter message.'
+    STALE_POINTER = ('Tether pasted the message, but the draft did not show exactly that text, so Tether did not send '
+                     'it and removed the file that the pasted text names. Clear the draft in the tab and send again.')
+
+    def __init__(self, *, too_long=False, typed=False, stale_pointer=False):
+        super().__init__(self.STALE_POINTER if stale_pointer else
+                         'This message is too long for Tether to verify in the tab. Send a shorter message.'
                          if too_long else
                          'Someone typed in this terminal while Tether pasted the message, so it did not press Enter. '
                          'Review the draft in the tab and press Enter to send.'
@@ -5620,10 +5624,19 @@ def _typed_in_pane(entry, run, since):
         raise DraftUnverified() from exc
 
 
+# Where Claude collapses a bracketed paste into "[Pasted text #N]": (newlines, UTF-16 code units). A paste collapses at
+# that many newlines or more, or at more code units. Measured live on a 120-column tab; line wrap does not count.
+# 2.1.346: 800 ASCII and 400 emoji stay, 801 and 401 collapse; 2 newlines stay, 3 collapse (B1343 round 3).
+CLAUDE_PASTE_LIMITS = {'2.1.336': (3, 800), '2.1.346': (3, 800)}
+# An unmeasured or unreadable version gets the strictest measured limits.
+CLAUDE_PASTE_STRICTEST = (min(lines for lines, _ in CLAUDE_PASTE_LIMITS.values()),
+                          min(units for _, units in CLAUDE_PASTE_LIMITS.values()))
+
+
 def _paste_too_long(agent, version, message, parts):
-    if agent == 'claude' and version == '2.1.336':
-        # The initial paste collapses at four lines or more than 800 UTF-16 code units.
-        return message.count('\n') >= 3 or len(message.encode('utf-16-le')) > 1600
+    if agent == 'claude':
+        lines, units = CLAUDE_PASTE_LIMITS.get(version, CLAUDE_PASTE_STRICTEST)
+        return message.count('\n') >= lines or len(message.encode('utf-16-le')) > 2 * units
     if agent == 'codex' and version == '0.172.0':
         return any(len(part) > 1000 for part in parts)
     return False
@@ -5681,31 +5694,48 @@ def _long_draft(agent, draft, message):
             and label == f'[PastedContent{len(message)}chars]')
 
 
-_pointer_pastes = ContextVar('pointer_pastes', default=None)
+# (stage, pane, text): submit records 'pasted' once tmux may have taken the paste, 'entered' once it pressed or may have
+# pressed Enter, and 'unsent' when it refused its first Enter or tmux refused the key. tracked_tether_delivery reads it
+# to decide whether a failed send's pointer file can go.
+_pointer_sends = ContextVar('pointer_sends', default=None)
+# tmux errors from a failed target or server lookup: tmux stops before it sends a key.
+_TMUX_NO_TARGET = re.compile(r"can't find (?:pane|window|session)|no server running|error connecting to")
+
+
+def needs_prompt_file(entry, text):
+    """Whether a paste of exactly `text` could collapse into a placeholder, so Tether sends a file pointer instead.
+    Every agent keeps the B350 limits; Claude adds the limits measured for its version, or the strictest for a new one."""
+    version = (_agent_version(entry) or '').removeprefix('v')
+    return (text.count('\n') >= 3 or len(text.encode('utf-16-le')) > 1600
+            or _paste_too_long(entry['agent'], version, text, [text]))
 
 
 @contextmanager
-def tracked_tether_delivery(entry, text, label, kind, *, tabs=None, prepare_draft=None):
-    """Bind the receipt before touching the draft, and write a long prompt only after that check."""
+def tracked_tether_delivery(entry, text, label, kind, *, tabs=None, prepare_draft=None, keep_pasted=True):
+    """Bind the receipt before touching the draft, and write a long prompt only after that check.
+    After a failed send, the pointer's file stays while someone may still press Enter on the pasted pointer.
+    It follows what Tether knows about Enter (B1343 rule A). It goes when the agent cannot have the pointer: tmux never
+    took the paste, Tether refused Enter on a draft it could read, or tmux refused the Enter key. It stays when the
+    pointer may be sent: Enter may have reached the agent, or the draft was unreadable and the error says to press Enter.
+    keep_pasted: no longer changes the cleanup; rule A is the same for every sender. Callers may still pass it."""
     import continuations
     import injected_prompts
 
     full, marker = continuations.prepare(entry, text)
-    agent = entry['agent']
-    version = (_agent_version(entry) or '').removeprefix('v')
     # Receipts append a blank line and a line with a 16-digit delivery ID.
     probe = full + '\n\n[Tether id 0000000000000000]' if injected_prompts.keeps_receipts(entry) else full
     path = None
     delivery = full
-    if (probe.count('\n') >= 3 or len(probe.encode('utf-16-le')) > 1600
-            or _paste_too_long(agent, version, probe, [probe])):
+    if needs_prompt_file(entry, probe):
         path = (paths.CACHE / 'prompt-files' / f'{uuid.uuid4().hex}.txt').absolute()
         delivery = f'{label} Read the full text in {shlex.quote(str(path))}'
     created = False
-    pastes = set()
+    sends = set()
     try:
         with injected_prompts.track_send(entry, delivery, kind, tabs=tabs) as wire:
-            if path is not None and _paste_too_long(agent, version, wire, [wire]):
+            if path is not None and needs_prompt_file(entry, wire):
+                # The exact text on the wire, with the receipt lines: a long or multi-line file path can make the
+                # pointer collapse too. Refuse before the draft or the file changes.
                 raise DraftUnverified(too_long=True)
             if prepare_draft is not None:
                 prepare_draft()
@@ -5718,20 +5748,28 @@ def tracked_tether_delivery(entry, text, label, kind, *, tabs=None, prepare_draf
                         output.write(full)
                 except OSError as exc:
                     raise RuntimeError('Could not save the full Tether message.') from exc
-            token = _pointer_pastes.set(pastes) if created else None
+            token = _pointer_sends.set(sends) if created else None
             try:
                 yield wire
             finally:
                 if token is not None:
-                    _pointer_pastes.reset(token)
+                    _pointer_sends.reset(token)
     except DeliveryUncertain:
         raise  # The agent may already have received the pointer.
     except Exception as exc:
-        if created and agent in ENTER_POLL and (entry['id'], wire) not in pastes:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError as cleanup:
-                exc.add_note(f'Could not remove the unsent Tether message file: {cleanup}')
+        # Check `created` first: `wire` is unbound when the receipt failed before it yielded.
+        if created and entry.get('agent') in ENTER_POLL:
+            pasted = ('pasted', entry['id'], wire) in sends
+            refused = ('unsent', entry['id'], wire) in sends and ('entered', entry['id'], wire) not in sends
+            if not pasted or refused:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as cleanup:
+                    exc.add_note(f'Could not remove the unsent Tether message file: {cleanup}')
+                else:
+                    if pasted and isinstance(exc, DraftUnverified):
+                        # The pointer may still sit in the draft, and it now names a missing file.
+                        raise DraftUnverified(stale_pointer=True) from exc
         raise
 
 
@@ -6205,23 +6243,26 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 if not _codex_parts_shown(so_far, parts[:index], image):
                     raise DraftUnverified()
             with hold() if index == 0 and hold is not None else nullcontext():
-                pastes = _pointer_pastes.get()
                 try:
                     run([paths.TMUX, 'paste-buffer', '-p', '-d', '-b', buffer, '-t', entry['id']],
                         check=True, capture_output=True, timeout=5)
                 except subprocess.TimeoutExpired:
                     pasted = True  # tmux may have taken the paste before timing out; the note reads the box.
-                    if pastes is not None:
-                        pastes.add((entry['id'], message))  # tmux may have taken the paste before timing out.
+                    if (sends := _pointer_sends.get()) is not None:
+                        sends.add(('pasted', entry['id'], message))
                     raise
                 buffer_pending = False
                 pasted = True
-                if pastes is not None:
-                    pastes.add((entry['id'], message))
+                if (sends := _pointer_sends.get()) is not None:
+                    sends.add(('pasted', entry['id'], message))
         verify(entry, run)
+        sends = _pointer_sends.get()
+        if sends is None:
+            sends = set()  # not a pointer send
         if agent == 'antigravity':
             if approval(capture(entry, run), agent=agent):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
+            sends.add(('entered', entry['id'], message))  # both submits below press Enter
             if not agy_prompt:
                 entered = True  # it presses Enter first: a later failure may follow a sent command
                 return antigravity_command_submit(entry, message, run)
@@ -6255,8 +6296,13 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     long_draft = (not full_draft and not attempt and empty_verified and len(parts) == 1
                                   and _long_draft(agent, current, message))
                     if not full_draft and not long_draft:
+                        if not attempt and getattr(current, 'complete', True) and any(current):
+                            # A draft Tether could read shows other text: it refuses Enter (B1343 rule A).
+                            sends.add(('unsent', entry['id'], message))
                         raise DraftUnverified()
                     if agent == 'codex' and _typed_in_pane(entry, run, typed_since):
+                        if not attempt:
+                            sends.add(('unsent', entry['id'], message))
                         raise DraftUnverified(typed=True)
                     anchor = None
                     if long_draft or same_stash or tracked_claude:
@@ -6265,12 +6311,24 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         except OSError:
                             pass  # Without a transcript, Enter can still send the draft, but cannot confirm it.
                     enter_attempted = True  # send-keys can time out after tmux receives the key.
+                    sends.add(('entered', entry['id'], message))
                     try:
                         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
                     except subprocess.TimeoutExpired:
                         if not (long_draft or same_stash):
                             raise
                         long_draft = True  # The transcript is the way to settle an ambiguous Enter.
+                    except subprocess.CalledProcessError as refused:
+                        stderr = refused.stderr or b''
+                        if isinstance(stderr, bytes):
+                            stderr = stderr.decode('utf-8', 'replace')
+                        if attempt or not _TMUX_NO_TARGET.search(stderr):
+                            raise  # An earlier Enter may have sent the message, or tmux failed after the lookup.
+                        # tmux found no pane to send to, so it sent no key (B1343 rule A).
+                        enter_attempted = False
+                        sends.discard(('entered', entry['id'], message))
+                        sends.add(('unsent', entry['id'], message))
+                        raise
                 if long_draft:
                     _confirm_transcript(entry, message, anchor)
                     return confirmed()

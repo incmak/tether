@@ -75,7 +75,7 @@ from terminal_input import _agent_version as agent_version
 from terminal_input import UUID, UNVERIFIED_RESUME, ResumeSyntaxError, resume_command, resume_session, resume_targets, rename_agent
 from terminal_input import codex_rollout_mark, codex_rollout_state, fresh_codex_screen, transcript_busy
 from terminal_input import stash_quiet_draft, restore_check, clear_unsent, prompt_draft
-from terminal_input import ScreenPromptChanged, choose_permissions_tab, escape_sent, screen_key_prompt, screen_stamp, tracked_tether_delivery, verify_screen_key
+from terminal_input import ScreenPromptChanged, choose_permissions_tab, escape_sent, needs_prompt_file, screen_key_prompt, screen_stamp, tracked_tether_delivery, verify_screen_key
 import model_picker
 import prompt_actions
 import notification_priority
@@ -3149,6 +3149,28 @@ def task_user_delivery(entry):
         pass  # The recorded user send still invalidates the mark.
 
 
+AGENT_MESSAGE_PENDING = ('This Claude tab has not started its conversation yet, so Tether cannot mark a long message '
+                         'as sent by an agent. Wait until the tab shows its conversation, then send again.')
+
+
+def _claude_command(config, message):
+    """B1343: a shell line, or a slash command whose name Claude accepts in this tab's folder: the documented commands
+    and aliases, and the user, project and plugin commands and skills. Prose such as "/srv contains the reports." is a
+    message. When the list cannot be read, a command-shaped name counts as a command, which keeps the plain paste."""
+    text = message.lstrip()
+    if text.startswith('!'):
+        return True
+    name = re.match(r'/([a-z][\w:.-]*)(?:\s|$)', text, re.I)
+    if not name:
+        return False
+    try:
+        listed = catalog.claude_catalog(agent_folder(config), config.get('transcript'), probe=False)['commands']
+    except (OSError, ValueError, KeyError, TypeError):
+        return True
+    names = {alias.casefold() for item in listed for alias in [item.get('name') or '', *(item.get('aliases') or [])]}
+    return name[1].casefold() in names
+
+
 def send_text(config, message, state=None, *, held=False, user=False, exact=False, resume_check=None,
               on_sent=None, hold=None, expected_restore=None):
     """The chat composer's guarded send to one pane. Returns 'submitted' on native confirmation, else 'queued' if the
@@ -3171,8 +3193,11 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
         resume_check = _prepare_resume_message(message, preload=True)
     if held and resume_check is None and resume_targets(message)[0]:
         raise pane_transition.Conflict('Open the chat composer to resume a chat by id.')
+    note = ''
     if not exact:
-        note = '' if message.strip().startswith(('/', '!')) else shell_log.folder_note(config['id'], agent_folder(config))
+        # Record the note as told only after the send succeeds: a refused send keeps it for the retry (B1343).
+        note = '' if message.strip().startswith(('/', '!')) else shell_log.folder_note(
+            config['id'], agent_folder(config), record=False)
         message = note + message.strip()
     if wants_reply:
         with nullcontext() if held else SEND_LOCK:
@@ -3197,11 +3222,41 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     else:
         with nullcontext() if held else SEND_LOCK:
             delivery = submit_locked(message, config, user=user, exact=exact, resume_check=resume_check, **options)
+    if note:
+        try:
+            shell_log.folder_told(config['id'], agent_folder(config), note)
+        except OSError:
+            pass  # The agent has the message; the note may repeat once.
     return 'queued' if delivery == 'queued' or (state == 'Working' and delivery != 'submitted') else 'submitted'
 
 
-def review_send(config, message, state=None, *, receipt=False, held=False, ready=None):
-    """Deliver a review around a quiet Claude draft, preserving ordinary send guards."""
+AGENT_MESSAGE_POINTER = '[Tether message]'  # a long agent-to-tab message sent as a file pointer (B1343)
+
+
+def _agent_message_file(config, message):
+    """B1343: (text, folder note) when an agent's message to a Claude tab goes as a file pointer, else None.
+    Claude shows a long paste as "[Pasted text #N]" and can draw it too late to verify, so a long message goes to
+    its own private file and Tether pastes and verifies a short pointer line. Codex and Antigravity keep the paste:
+    their placeholder and scrolled-draft checks cover it. The decision counts what a paste would carry: the folder
+    note, the message and any handoff wrapper."""
+    if config.get('agent') != 'claude' or _claude_command(config, message):
+        return None
+    note = shell_log.folder_note(config['id'], agent_folder(config), record=False)
+    text = note + message.strip()
+    return (text, note) if needs_prompt_file(config, continuations.prepare(config, text)[0]) else None
+
+
+def agent_send(config, message, state=None, *, resume_check=None):
+    """A coordinator's message to another tab: a long one goes to Claude as a file pointer, like agent_tab_cli send.
+    A resume message keeps send_text and its resume check (B577)."""
+    if resume_check is None and _agent_message_file(config, message) is not None:
+        return review_send(config, message, state, held=True, agent_message=True)
+    return send_text(config, message, state, held=True, resume_check=resume_check)
+
+
+def review_send(config, message, state=None, *, receipt=False, held=False, ready=None, agent_message=False):
+    """Deliver a review around a quiet Claude draft, preserving ordinary send guards.
+    agent_message: an agent's message to another tab (agent_tab_cli send); a long one goes to Claude as a file."""
     _require_writable(config)
     import spend_guard
     spend_guard.check_entry(config)
@@ -3212,6 +3267,7 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
             return None
         stashed = None
         delivery = None
+        note = ''  # the folder note, recorded as told once the agent has it
         options = {'exact': True} if receipt else {}
 
         def prepare_draft():
@@ -3223,13 +3279,26 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
 
         try:
             if receipt:
-                note = shell_log.folder_note(config['id'], agent_folder(config))
+                note = shell_log.folder_note(config['id'], agent_folder(config), record=False)
                 prompt = review_links.track_delivery(config, message, folder_note=note, prepare_draft=prepare_draft)
+            elif agent_message and (pointer := _agent_message_file(config, message)):
+                if not injected_prompts.keeps_receipts(config):
+                    # Without a conversation there is no receipt, so the turn would read as Mak's after a restart.
+                    raise RuntimeError(AGENT_MESSAGE_PENDING)
+                text, note = pointer
+                prompt = tracked_tether_delivery(config, text, AGENT_MESSAGE_POINTER, injected_prompts.AGENT_MESSAGE,
+                                                 prepare_draft=prepare_draft, keep_pasted=False)
+                options['exact'] = True
             else:
                 prepare_draft()
                 prompt = nullcontext(message)
             with prompt as delivery:
                 result = send_text(config, delivery, state, held=True, **options)
+            if note:
+                try:
+                    shell_log.folder_told(config['id'], agent_folder(config), note)
+                except OSError:
+                    pass  # The agent has the message; the note may repeat once.
         except (DraftUnverified, UnconfirmedDelivery):
             raise
         except Exception as exc:
@@ -5037,7 +5106,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == agent_tabs.PATH:
                 agent_tabs.serve(self, body, sessions=current_sessions, fresh=fresh_sessions, folder=agent_folder, snapshot=marked_snapshot,
                                  last_reply=last_reply, run=subprocess.run, lock=pane_write(bind='thread' in body), send_lock=SEND_LOCK,
-                                 status=shared_status, send=partial(review_send, held=True), timeline=timeline,
+                                 status=shared_status, send=partial(review_send, held=True, agent_message=True), timeline=timeline,
                                  task_tree=live_task_tree, fresh_status=fresh_status, watching=watching,
                                  screen_write=screen_write, web_draft=partial(_web_draft, bounded=True),
                                  user_prompt_at=task_user_prompt_at, last_turn=last_turn)
@@ -5081,7 +5150,7 @@ class Handler(BaseHTTPRequestHandler):
                 resume_check = _prepare_resume_message(body.get('message'), preload=True) if body.get('action') == 'send' else None
                 coordinator.serve(self, body, sessions=current_sessions, fresh=fresh_sessions, lock=pane_write(bind='thread' in body),
                                   run=subprocess.run, status=shared_status, fresh_status=fresh_status,
-                                  send=partial(send_text, held=True, resume_check=resume_check),
+                                  send=partial(agent_send, resume_check=resume_check),
                                   last_reply=last_reply, timeline=timeline, send_lock=SEND_LOCK, watching=watching,
                                   screen_write=screen_write, web_draft=partial(_web_draft, bounded=True),
                                   user_prompt_at=task_user_prompt_at, last_turn=last_turn)

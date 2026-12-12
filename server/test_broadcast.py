@@ -455,7 +455,7 @@ class EndpointTests(unittest.TestCase):
                 patch.object(server, 'review_send', return_value='submitted') as send:
             status, data = self.post(body, path=server.agent_tabs.PATH, headers=headers)
         self.assertEqual(status, 200, data)
-        send.assert_called_once_with(self.worker, body['message'], 'Idle', held=True)
+        send.assert_called_once_with(self.worker, body['message'], 'Idle', held=True, agent_message=True)
         current, = json.loads(self.store.read_text())
         self.assertTrue(current['paused'])
         self.assertEqual(current['cap_reset'], cap['cap_reset'])

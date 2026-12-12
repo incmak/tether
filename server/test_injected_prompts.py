@@ -122,6 +122,22 @@ class InjectedPromptTests(unittest.TestCase):
                 self.send(entry, 'Identical prompt')
                 self.assertEqual(self.sources(entry), [None, 'tether'])
 
+    def test_long_agent_message_pointer_is_a_tether_turn(self):
+        # B1343: the pointer's receipt marks its turn as Tether's, not the user's. The receipt is on disk, so the
+        # source holds after a restart, when the in-memory record of agent sends is gone.
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                entry = self.entry(agent)
+                pointer = '[Tether message] Read the full text in /srv/cache/prompt-files/0123.txt'
+                self.append(entry, 'Short agent message')
+                self.send(entry, pointer, injected_prompts.AGENT_MESSAGE)
+                records = server.notification_records(entry, with_offset=True)
+                raws = self.raw(entry)
+                self.assertEqual([review_links.prompt_source(entry, record, raw['text'])
+                                  for record, raw in zip(records, raws)], [None, 'tether'])
+                short, long = self.messages(entry)
+                self.assertEqual((short.get('source'), long.get('source'), long['text']), (None, 'tether', pointer))
+
     def test_two_sends_with_identical_paste_in_between(self):
         for agent in ('claude', 'codex'):
             with self.subTest(agent=agent):
