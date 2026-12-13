@@ -1924,7 +1924,7 @@ class ServerSend(unittest.TestCase):
     def test_claude_feed_sends_private_pointer_and_keeps_the_receipt(self):
         clock = Mock()
         clock.monotonic.return_value = 0
-        run = Mock()
+        run = Mock(return_value=Mock(stdout=''))
         wire = []
         expected = coordinator.message([{'pane': '%2', 'kind': 'needs', 'text': 'update', 'name': 'tab 2'}], 'all')
 

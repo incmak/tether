@@ -4913,7 +4913,7 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
 def _input_draft_complete(agent, rows):
     return (getattr(rows, 'complete', True)
             and not any(EXACT_DRAFT_PLACEHOLDER.search(row) for row in rows)
-            and not _collapsed_draft(rows))
+            and not _collapsed_draft(rows, agent))
 
 
 class InputDraftUnreadable(ScreenPromptChanged):
@@ -5119,7 +5119,7 @@ def _visual_draft_rows(styled, lines, start, end, *, complete, width, scrolled, 
     if scroll_margin and not any(draft):
         raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
     # A shell-mode box is never empty: its "!" is a typed draft, and a plain message sent into it would run in the shell.
-    if (any(draft) and not shell and not scroll_margin and not _collapsed_draft(draft)
+    if (any(draft) and not shell and not scroll_margin and not _collapsed_draft(draft, agent)
             and placeholder_text(styled, lines[start][0], start=start, end=end) is not None):
         return _DraftRows([], complete=complete, height=len(lines))
     if not ANSI_SGR.search(styled) and ((agent == 'codex' and draft == ['Ask Codex to do anything'])
@@ -6144,12 +6144,17 @@ def leave_scrollback(entry, run=subprocess.run, *, mode=None):
 
 
 DRAFT_PLACEHOLDER = re.compile(r'\[(?:Pastedtext#\d+(?:\+\d+lines)?|PastedContent\d+chars|Image#\d+)\]')
+CLAUDE_DRAFT_PLACEHOLDER = re.compile(r'\[(?:Pastedtext#\d+(?:\+\d+lines?)?|PastedContent\d+chars|Image#\d+)\]')
 IMAGE_SUFFIX = r'\.(?i:png|jpe?g|gif|webp)'
 
 
-def _collapsed_draft(draft):
+def _collapsed_draft(draft, agent=None):
     # A placeholder can wrap across visual rows. Its label cannot identify the hidden content.
-    return DRAFT_PLACEHOLDER.search(''.join(draft).replace(' ', ''))
+    # Claude 2.1.346 uses singular "+1 line" for 1-newline collapsed pastes; keep other agents unchanged.
+    pattern = (CLAUDE_DRAFT_PLACEHOLDER
+               if agent == 'claude' or (agent is None and getattr(draft, 'claude_wrap', False))
+               else DRAFT_PLACEHOLDER)
+    return pattern.search(''.join(draft).replace(' ', ''))
 
 
 def _codex_draft_matches(draft, message, *, scrolled=False):
@@ -6183,19 +6188,86 @@ def _codex_parts_shown(draft, parts, image):
     return bool(pattern) and re.fullmatch(pattern, shown) is not None
 
 
+def _claude_wrap_word(rows, word, width):
+    """Port wrap-ansi's hard word break for one space-free token."""
+    cells = _terminal_columns(rows[-1])
+    for char in word:
+        char_cells = _terminal_columns(char)
+        if cells + char_cells > width and cells > 0:
+            rows.append('')
+            cells = 0
+        rows[-1] += char
+        cells += char_cells
+
+
+def _claude_wrap_line(line, width):
+    """Port wrap-ansi({hard: true, trim: false}) on one logical line (no newline)."""
+    rows = ['']
+    for index, word in enumerate(line.split(' ')):
+        cells = _terminal_columns(rows[-1])
+        word_cells = _terminal_columns(word)
+        if index:
+            if cells >= width:
+                rows.append(' ')
+                cells = 1
+            else:
+                rows[-1] += ' '
+                cells += 1
+        if word_cells > width:
+            _claude_wrap_word(rows, word, width)
+        else:
+            if cells + word_cells > width and cells > 0:
+                rows.append('')
+                cells = 0
+            rows[-1] += word
+    return rows
+
+
+def _claude_pending_draft(draft, message):
+    """Verify a Claude composer capture against wrap-ansi({hard: true, trim: false}).
+
+    Claude replaces each tab with four ASCII spaces before wrapping, strips leading ASCII spaces on wrapped
+    continuation rows, and capture-pane trims trailing ASCII spaces on non-last rows (the last row keeps trailing
+    spaces strict so a reverse-video cursor after a trailing space still distinguishes message from message + ' ').
+    Refuses missing/non-positive width or any row wider than the composer width (inconsistent geometry).
+    """
+    width = getattr(draft, 'width', None)
+    if width is None or width <= 0:
+        return False
+    text = message.replace('\t', '    ')
+    shell = getattr(draft, 'claude_shell', False)
+    if shell:
+        if not text.startswith('!'):
+            return False
+        text = text[1:]
+    if any(_terminal_columns(row) > width + (1 if shell and index == 0 else 0)
+           for index, row in enumerate(draft)):
+        return False
+    logical = text.split('\n')
+    expected = []
+    for line_index, line in enumerate(logical):
+        wrapped = _claude_wrap_line(line, width)
+        for vis_index, row in enumerate(wrapped):
+            if vis_index > 0:
+                row = row.lstrip(' ')
+            if not (line_index == len(logical) - 1 and vis_index == len(wrapped) - 1):
+                row = row.rstrip(' ')
+            if shell and line_index == 0 and vis_index == 0:
+                row = '!' + row
+            expected.append(row)
+    return list(draft) == expected
+
+
 def _pending_draft(draft, message):
     if not any(draft) or _collapsed_draft(draft):
         return False
     if getattr(draft, 'exact_codex_wrap', False):
         return _codex_draft_matches(draft, message)
+    if getattr(draft, 'claude_wrap', False):
+        return _claude_pending_draft(draft, message)
     width = getattr(draft, 'width', None)
-    # Claude wraps with wrap-ansi {hard: true, trim: false}. After a row that fills the width, the break space opens the
-    # next row. capture-pane does not show it, but it takes one cell, so that row holds width - 1 (B1204).
-    claude_wrap = getattr(draft, 'claude_wrap', False)
     offset = 0
-    lead = -1 if getattr(draft, 'claude_shell', False) else 0
     for index, row in enumerate(draft):
-        row_lead, lead = lead, 0
         if not message.startswith(row, offset):
             return False
         offset += len(row)
@@ -6209,13 +6281,12 @@ def _pending_draft(draft, message):
         following = draft[index + 1]
         if width is None or width <= 0 or not row or not following:
             return False
-        cells = _terminal_columns(row) + row_lead
+        cells = _terminal_columns(row)
         if separator == ' ':
             word = re.split(r'[ \n]', message[offset + 1:], maxsplit=1)[0]
             if not word or cells + 1 + _terminal_columns(word) <= width:
                 return False
             offset += 1
-            lead = int(claude_wrap and cells == width)
         # A wide character that does not fit moves to the next row and leaves the last cell empty.
         elif (not separator or row[-1].isspace() or following[0].isspace()
               or cells > width or cells + _terminal_columns(following[0]) <= width):
@@ -6226,14 +6297,15 @@ def _pending_draft(draft, message):
 TYPED_STAMP = '@tether_keys_at'  # pane option: when the pane view last typed in the pane, in epoch seconds
 
 
-def _typed_in_pane(entry, run, since):
-    """Whether a person may have typed in the pane in whole second `since` or later. Codex only, before each Enter.
+def _typed_in_pane(entry, run, since, *, require_stamp=False):
+    """Whether a person may have typed in the pane in whole second `since` or later. Claude and Codex, before each Enter.
 
     A screen cannot prove whitespace: a newline typed where the wrap falls, or a tab typed for a space, draws the same
     rows as the message (Codex review r1 of B1358). So Enter also needs proof that nobody typed while Tether pasted.
     tmux moves #{client_activity} (whole seconds) on each key or mouse event of an attached client, such as Termius or
     the whole-window terminal view. The pane view types with send-keys, which moves no client activity, so it stamps
-    TYPED_STAMP on the pane first. A tie counts as typed. A failed lookup or an unexpected answer raises DraftUnverified.
+    TYPED_STAMP on the pane first. A tie counts as typed. With require_stamp=True (Claude collapsed pastes), a missing
+    TYPED_STAMP refuses instead of passing. A failed lookup or an unexpected answer raises DraftUnverified.
     Not seen: send-keys from programs outside Tether. Tether's own writers wait for SEND_LOCK."""
     pane = entry['id']
     try:
@@ -6245,6 +6317,8 @@ def _typed_in_pane(entry, run, since):
         clients = run([paths.TMUX, 'list-clients', '-F',
                        '#{client_activity}\t#{client_control_mode}\t#{P:#{?#{==:#{pane_id},%s},1,}}' % pane],
                       check=True, capture_output=True, text=True, timeout=5).stdout.splitlines()
+        if require_stamp and not stamp:
+            raise ValueError('missing typing stamp')
         if stamp and not re.fullmatch(r'\d+(?:\.\d*)?', stamp):
             raise ValueError(stamp)
         if stamp and float(stamp) >= since:
@@ -6272,7 +6346,9 @@ CLAUDE_PASTE_STRICTEST = (min(lines for lines, _ in CLAUDE_PASTE_LIMITS.values()
 def _paste_too_long(agent, version, message, parts):
     if agent == 'claude':
         lines, units = CLAUDE_PASTE_LIMITS.get(version, CLAUDE_PASTE_STRICTEST)
-        return message.count('\n') >= lines or len(message.encode('utf-16-le')) > 2 * units
+        # Claude replaces each tab with 4 spaces before checking the 800 UTF-16 unit limit (measured live on 2.1.346).
+        expanded = message.replace('\t', '    ')
+        return expanded.count('\n') >= lines or len(expanded.encode('utf-16-le')) > 2 * units
     if agent == 'codex' and version == '0.172.0':
         return any(len(part) > 1000 for part in parts)
     return False
@@ -6300,10 +6376,26 @@ def _codex_draft_exceeds_rows(message, width, visible):
     return visible < 0
 
 
+def _claude_placeholder_number(draft, message):
+    """The verified paste counter #N when `draft` is Claude's exact collapsed placeholder for `message`, else None."""
+    if not getattr(draft, 'complete', True) or getattr(draft, 'claude_shell', False):
+        return None
+    if not _paste_too_long('claude', '2.1.336', message, [message]):
+        return None
+    lines = message.count('\n')
+    suffix = f' +{lines} line{"s" if lines != 1 else ""}' if lines else ''
+    label = ''.join(draft).replace(' ', '')
+    match = re.fullmatch(rf'\[Pastedtext#([1-9]\d*){re.escape(suffix.replace(" ", ""))}\]', label)
+    if not match:
+        return None
+    placeholder = f'[Pasted text #{match[1]}{suffix}]'
+    return match[1] if _claude_pending_draft(draft, placeholder) else None
+
+
 def _long_draft(agent, draft, message):
     """Check the shape and all the text that the agent exposes for a long paste."""
     if getattr(draft, 'scrolled', False):
-        if (_collapsed_draft(draft) or draft.width is None or draft.width <= 0
+        if (_collapsed_draft(draft, agent) or draft.width is None or draft.width <= 0
                 or not _codex_draft_exceeds_rows(message, draft.width, len(draft))):
             return False
         if getattr(draft, 'exact_codex_wrap', False):
@@ -6320,12 +6412,9 @@ def _long_draft(agent, draft, message):
         return offset > 0 and _pending_draft(draft, message[offset:])
     if not getattr(draft, 'complete', True):
         return False
-    label = ''.join(draft).replace(' ', '')
     if agent == 'claude':
-        lines = message.count('\n')
-        suffix = rf'\+{lines}lines' if lines else ''
-        return (_paste_too_long(agent, '2.1.336', message, [message])
-                and re.fullmatch(rf'\[Pastedtext#[1-9]\d*{suffix}\]', label) is not None)
+        return _claude_placeholder_number(draft, message) is not None
+    label = ''.join(draft).replace(' ', '')
     return (agent == 'codex' and len(message) > 1000
             and label == f'[PastedContent{len(message)}chars]')
 
@@ -6742,11 +6831,29 @@ def _transcript_prompt(agent, record):
 
 def _claude_person_source(record):
     """False for a Claude record that the person did not send, whatever its text: an automatic compact summary,
-    a scheduled task, a system or hook injection. agents.person_prompt checks the other flags and the text."""
+    a scheduled task, a peer/background origin, humanTurn=False, or a system/hook injection.
+    Applies to top-level records and nested queued_command attachment payloads alike."""
     from notification_priority import claude_background
-    return not (record.get('isSidechain') or record.get('isMeta') or record.get('isCompactSummary')
-                or record.get('isAutoCompactSummary') or record.get('scheduledTaskId')
-                or record.get('turnOrigin') == 'scheduled' or claude_background(record, ''))
+    if (record.get('isSidechain') or record.get('isMeta') or record.get('isCompactSummary')
+            or record.get('isAutoCompactSummary') or record.get('scheduledTaskId')
+            or claude_background(record, '')):
+        return False
+    scopes = [record]
+    if record.get('type') == 'attachment' and isinstance(record.get('attachment'), dict):
+        scopes.append(record['attachment'])
+    for scope in scopes:
+        origin = scope.get('origin')
+        if origin is not None and not (isinstance(origin, dict) and origin.get('kind') == 'human'):
+            return False
+        turn_origin = scope.get('turnOrigin')
+        if turn_origin is not None and turn_origin != 'human':
+            return False
+        human_turn = scope.get('humanTurn')
+        if human_turn is not None and human_turn is not True:
+            return False
+        if scope is not record and claude_background(scope, ''):
+            return False
+    return True
 
 
 def _claude_shell_input(record):
@@ -6760,16 +6867,31 @@ def _claude_shell_input(record):
     return None
 
 
+def _claude_queue_enqueue(record):
+    """The queued prompt text of a Claude queue-operation enqueue, or None for background/non-human notices (B1079)."""
+    from notification_priority import claude_background
+    if (record.get('type') != 'queue-operation' or record.get('operation') != 'enqueue'
+            or not _claude_person_source(record)):
+        return None
+    text = record.get('content')
+    if not isinstance(text, str) or not text or claude_background(record, text):
+        return None
+    return text
+
+
 def _confirm_transcript(entry, message, anchor, *, allow_queue=False):
     """Require a new user prompt in this pane's transcript within the post-Enter budget."""
     from history import records
     from injected_prompts import timestamp_ms
 
-    if anchor is None:
+    if anchor is None or (entry['agent'] == 'claude' and not entry.get('thread')):
         raise DeliveryUncertain()
     path = entry['transcript']
     # Codex's composer trims outer whitespace after it expands the paste placeholder.
-    expected = message.strip() if entry['agent'] == 'codex' else message
+    # Claude replaces each tab with four ASCII spaces in both inline and pasted prompts (live 2.1.346).
+    expected = (message.strip() if entry['agent'] == 'codex'
+                else message.replace('\t', '    ') if entry['agent'] == 'claude'
+                else message)
     identity, offset = anchor['file'], anchor['offset']
     boundary = offset == 0
     deadline = time.monotonic() + 5
@@ -6795,19 +6917,23 @@ def _confirm_transcript(entry, message, anchor, *, allow_queue=False):
                         offset = position + length
                         stamp = timestamp_ms(record.get('timestamp')) if isinstance(record, dict) else None
                         if stamp is not None and stamp >= anchor['at']:
-                            queued = (allow_queue and entry['agent'] == 'claude' and record.get('type') == 'queue-operation'
-                                      and record.get('operation') == 'enqueue')
-                            text = record.get('content') if queued else _transcript_prompt(entry['agent'], record)
+                            if entry['agent'] == 'claude' and record.get('sessionId') != entry['thread']:
+                                continue
+                            queued = False
+                            text = None
+                            if allow_queue and entry['agent'] == 'claude' and record.get('type') == 'queue-operation':
+                                text = _claude_queue_enqueue(record)
+                                queued = text is not None
+                            else:
+                                text = _transcript_prompt(entry['agent'], record)
                             if (text is None and not queued and entry['agent'] == 'claude'
                                     and message.startswith('!') and isinstance(record, dict)):
                                 text = _claude_shell_input(record)  # Claude runs "!" drafts in its shell.
-                            if queued and not isinstance(text, str):
-                                continue
                             if text is not None:
                                 if text == message or text == expected:
                                     return 'queued' if queued else 'submitted'
                                 if entry['agent'] == 'claude' and (wrapper := _CLAUDE_PASTE_WRAPPER.fullmatch(text)):
-                                    if wrapper[2] == message:
+                                    if wrapper[2] in (message, expected):
                                         return 'queued' if queued else 'submitted'
                                 if not queued:
                                     raise DeliveryUncertain()
@@ -6864,6 +6990,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         return delivery
 
     typed_since = int(time.time())  # whole seconds, like #{client_activity}: a key in this second counts as typed
+    claude_long_candidate = agent == 'claude' and _paste_too_long(agent, version, message, parts)
     try:
         for index, part in enumerate(parts):
             buffer_pending = True
@@ -6871,6 +6998,13 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             verify(entry, run, leave_copy_mode=not index)
             if not index:
                 empty = empty_prompt(draft_entry, run, **({'busy_ok': True} if agy_prompt and not idle_only else {}))
+                if claude_long_candidate:
+                    # Seed TYPED_STAMP without overwriting any existing stamp so a collapsed paste requires positive
+                    # proof that the activity stamp exists and shows no intervening input before Enter.
+                    if not re.fullmatch(r'%\d+', entry['id']):
+                        raise DraftUnverified()
+                    run([paths.TMUX, 'set-option', '-p', '-o', '-q', '-t', entry['id'], TYPED_STAMP, '0'],
+                        check=True, capture_output=True, timeout=5)
             elif approval(capture(entry, run), agent=agent):
                 raise DraftUnverified()
             elif agent == 'codex':
@@ -6910,11 +7044,13 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 proof['delivered'] = True  # The native receipt or queue row confirmed delivery.
             return delivery
         empty_verified = getattr(empty, 'complete', True)
-        current = wait_for_draft(draft_entry, run, present=True, budget=.2, allow_scrolled=empty_verified)
+        first_draft = wait_for_draft(draft_entry, run, present=True, budget=.2, allow_scrolled=empty_verified)
+        current = first_draft
         settle = ENTER_SETTLE.get(agent, .2)
         if settle:
             time.sleep(settle)
             verify(entry, run)
+        first_placeholder = _claude_placeholder_number(first_draft, message) if agent == 'claude' else None
         # The agent can swallow an Enter that arrives right behind a bracketed paste, leaving the
         # message sitting in the input box. Give it the old .3 + .2 seconds before retrying.
         enter_attempted = False
@@ -6932,14 +7068,20 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     # 2026-12-04, Mak's choice: a hidden long paste can go through after an empty box
                     # shows our paste shape. Use the transcript after Enter to confirm the full message.
                     full_draft = getattr(current, 'complete', True) and _pending_draft(current, message)
-                    long_draft = (not full_draft and not attempt and empty_verified and len(parts) == 1
-                                  and _long_draft(agent, current, message))
+                    if agent == 'claude':
+                        current_placeholder = _claude_placeholder_number(current, message)
+                        long_draft = (not full_draft and not attempt and empty_verified and len(parts) == 1
+                                      and current_placeholder is not None and current_placeholder == first_placeholder)
+                    else:
+                        long_draft = (not full_draft and not attempt and empty_verified and len(parts) == 1
+                                      and _long_draft(agent, current, message))
                     if not full_draft and not long_draft:
                         if not attempt and getattr(current, 'complete', True) and any(current):
                             # A draft Tether could read shows other text: it refuses Enter (B1343 rule A).
                             sends.add(('unsent', entry['id'], message))
                         raise DraftUnverified()
-                    if agent == 'codex' and _typed_in_pane(entry, run, typed_since):
+                    if agent in ENTER_POLL and _typed_in_pane(
+                            entry, run, typed_since, require_stamp=agent == 'claude' and long_draft):
                         if not attempt:
                             sends.add(('unsent', entry['id'], message))
                         raise DraftUnverified(typed=True)
@@ -6969,6 +7111,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         sends.add(('unsent', entry['id'], message))
                         raise
                 if long_draft:
+                    if agent == 'claude':
+                        return confirmed(_confirm_transcript(entry, message, anchor, allow_queue=True))
                     _confirm_transcript(entry, message, anchor)
                     return confirmed()
                 try:

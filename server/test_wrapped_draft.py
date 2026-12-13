@@ -81,11 +81,11 @@ class ClaudeDraftTextTests(unittest.TestCase):
     def test_tracked_claude_queue_confirmation_requires_a_new_matching_enqueue(self):
         stamp = '2099-01-01T12:00:00Z'
         text = 'Task stopped.\n\n[Tether id 0000000000000000]'
-        self.write_transcript(queue_operation('enqueue', text, timestamp=stamp))
+        self.write_transcript(queue_operation('enqueue', text, timestamp=stamp, sessionId=THREAD))
         anchor = injected_prompts.anchor(self.entry)
         with self.transcript.open('a') as stream:
             for operation, content in [('enqueue', 'another message'), ('remove', text), ('enqueue', text)]:
-                stream.write(json.dumps(queue_operation(operation, content, timestamp=stamp)) + '\n')
+                stream.write(json.dumps(queue_operation(operation, content, timestamp=stamp, sessionId=THREAD)) + '\n')
         self.assertEqual(terminal._confirm_transcript(self.entry, text, anchor, allow_queue=True), 'queued')
         with patch.object(terminal.time, 'monotonic', side_effect=[0, 6]):
             with self.assertRaises(terminal.DeliveryUncertain):

@@ -881,23 +881,32 @@ class SubmitTimingTests(unittest.TestCase):
 
     def reset_pane(self, agent, rendered_draft=None):
         self.entry = {'id': '%45', 'agent': agent}
+        if agent == 'claude':
+            self.entry['thread'] = 'claude-thread'
         self.rendered_draft = rendered_draft
         self.clock.now = 0
         self.pasted = self.clears = float('inf')
         self.enters = []
         self.commands = []
         self.reads_before_enter = []
+        self.pane_options = {}
 
     def input_screen(self, draft):
         if self.entry['agent'] == 'codex':
             return f'› {draft or "Ask Codex to do anything"}\n\n  ? for shortcuts\n'
-        return f'──────\n❯ {draft}\n──────\n'
+        rule = '─' * 120
+        return f'{rule}\n❯ {draft}\n{rule}\n'
 
     def run_tmux(self, command, **options):
         operation = command[1]
         self.commands.append(operation)
         output = ''
-        if operation == 'paste-buffer':
+        if operation == 'set-option':
+            if '-o' not in command or command[-2] not in self.pane_options:
+                self.pane_options[command[-2]] = command[-1]
+        elif operation == 'show-options':
+            output = self.pane_options.get(command[-1], '')
+        elif operation == 'paste-buffer':
             self.pasted = self.clock.now + self.paste_delay
         elif operation == 'send-keys':
             self.assertEqual(command[-1], 'Enter')
@@ -923,7 +932,7 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertEqual(self.enters, [0])
         self.assertEqual(self.clock.now, 0)
         self.assertEqual(self.commands, ['load-buffer', 'capture-pane', 'paste-buffer', 'capture-pane',
-                                         'send-keys', 'capture-pane'])
+                                         'show-options', 'list-clients', 'send-keys', 'capture-pane'])
         self.assertEqual(self.verify.call_count, 2)
 
     def test_capture_joins_wraps_and_reads_width_in_one_tmux_command(self):
@@ -1185,7 +1194,7 @@ class SubmitTimingTests(unittest.TestCase):
         def append(text, *, when=None):
             timestamp = datetime.fromtimestamp(when or terminal.time.time() + .01, timezone.utc).isoformat()
             if agent == 'claude':
-                record = dict(records[1], timestamp=timestamp)
+                record = dict(records[1], timestamp=timestamp, sessionId=self.entry['thread'])
                 record['message'] = dict(record['message'], content=text)
             else:
                 record = dict(records[-1], timestamp=timestamp)

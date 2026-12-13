@@ -230,7 +230,8 @@ class CachedMessageTests(MessageHandler, unittest.TestCase):
             else:
                 output = f'{in_mode}\t{mode}'
         elif operation == 'capture-pane':
-            output = f'──────\n❯ {self.draft}\n──────\n'
+            rule = '─' * 120
+            output = f'{rule}\n❯ {self.draft}\n{rule}\n'
         else:
             output = ''
             if operation == 'load-buffer':

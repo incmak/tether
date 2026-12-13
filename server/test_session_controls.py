@@ -2610,12 +2610,13 @@ class SmallPanePromptTests(unittest.TestCase):
             commands.append(argv[1])
             if argv[1] == 'capture-pane' and not entered:
                 draft = ' hello' if pasted else ''
-                return subprocess.CompletedProcess(argv, 0, stdout=f'reply\n────\n❯{draft}\n────\n')
+                rule = '─' * 20
+                return subprocess.CompletedProcess(argv, 0, stdout=f'reply\n{rule}\n❯{draft}\n{rule}\n')
             if argv[1] == 'paste-buffer':
                 pasted = True
             if argv[1] == 'send-keys':
                 entered = True
-            if argv[1] in ('load-buffer', 'paste-buffer', 'send-keys', 'delete-buffer'):
+            if argv[1] in ('load-buffer', 'paste-buffer', 'send-keys', 'delete-buffer', 'show-options', 'list-clients'):
                 return subprocess.CompletedProcess(argv, 0, stdout='')
             return small_run(argv, **kwargs)
         with patch.object(terminal, 'verify'), patch.object(terminal, 'leave_scrollback'), \
@@ -2815,13 +2816,14 @@ class PickerEnterTests(unittest.TestCase):
         self.enterContext(own_time(terminal, sleep=Mock(), monotonic=count(step=.05).__next__))
 
     def run_pane(self, after_enter):
-        state = {'enters': 0, 'screen': 'history\n' + '─' * 8 + '\n❯\xa0\n' + '─' * 8}
+        rule = '─' * 20
+        state = {'enters': 0, 'screen': f'history\n{rule}\n❯\xa0\n{rule}'}
         def run(argv, **kwargs):
             out = ''
             if argv[:2] == [paths.TMUX, 'capture-pane']:
                 out = state['screen']
             elif 'paste-buffer' in argv:
-                state['screen'] = 'history\n' + '─' * 8 + '\n❯\xa0/model\n' + '─' * 8
+                state['screen'] = f'history\n{rule}\n❯\xa0/model\n{rule}'
             elif argv[-1] == 'Enter':
                 state['enters'] += 1
                 state['screen'] = after_enter

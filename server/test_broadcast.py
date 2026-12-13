@@ -68,7 +68,7 @@ class BrokerTests(unittest.TestCase):
         target = pane('%1')
         for replacement in ('A different draft.', '[Pasted text #2 +1 lines]'):
             with self.subTest(replacement=replacement):
-                run = Mock()
+                run = Mock(return_value=Mock(stdout=''))
 
                 def read(*_, **_options):
                     operation = run.call_args.args[0][1]

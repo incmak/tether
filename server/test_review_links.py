@@ -3406,7 +3406,7 @@ class ReviewLinksTests(unittest.TestCase):
 
     def test_review_relay_does_not_retry_approval_seen_after_enter(self):
         self.send.side_effect = server.review_send
-        run = Mock()
+        run = Mock(return_value=Mock(stdout=''))
 
         def read(*_, **_options):
             operation = run.call_args.args[0][1]

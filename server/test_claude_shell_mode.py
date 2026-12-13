@@ -256,6 +256,7 @@ class ClaudeShellSendTests(unittest.TestCase):
                     frames.pop(0)
             elif command[1] == 'paste-buffer' and len(frames) > 1:
                 frames.pop(0)
+            return Mock(stdout='', stderr='')
 
         self.enterContext(patch.object(terminal, 'capture', side_effect=capture))
         return run
@@ -294,20 +295,22 @@ class ClaudeShellTranscriptTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'session.jsonl'
             path.write_text('')
-            entry = {'id': '%1800', 'agent': 'claude', 'transcript': str(path)}
+            entry = {'id': '%1800', 'agent': 'claude', 'thread': 'shell-thread', 'transcript': str(path)}
             anchor = injected_prompts.anchor(entry)
-            record = {'type': 'user', 'timestamp': '2099-01-01T00:00:00.000Z',
+            record = {'type': 'user', 'sessionId': 'shell-thread', 'timestamp': '2099-01-01T00:00:00.000Z',
                       'message': {'role': 'user', 'content': '<bash-input> echo hi</bash-input>'}}
             path.write_text(json.dumps(record) + '\n')
             self.assertEqual(terminal._confirm_transcript(entry, '! echo hi', anchor), 'submitted')
             with self.assertRaises(terminal.DeliveryUncertain):
                 terminal._confirm_transcript(entry, '! echo bye', anchor)
-            # Records Claude writes itself, or from another source, are not the person's command.
+            # Records Claude writes itself, or from another source/conversation, are not the person's command.
             # The same flags refuse a typed prompt (_transcript_prompt): one gate for both.
             for flag in ({'isMeta': True}, {'isSidechain': True}, {'isCompactSummary': True},
-                         {'turnOrigin': 'scheduled'}, {'isAutoCompactSummary': True}, {'scheduledTaskId': 'j1'},
+                         {'turnOrigin': 'scheduled'}, {'turnOrigin': 'peer'}, {'humanTurn': False},
+                         {'isAutoCompactSummary': True}, {'scheduledTaskId': 'j1'},
                          {'isSystemInjected': True}, {'source': 'hook'}, {'source': 'cron'},
-                         {'origin': {'kind': 'task-notification'}}):
+                         {'origin': {'kind': 'task-notification'}}, {'origin': {'kind': 'peer'}},
+                         {'sessionId': 'other-thread'}, {'sessionId': None}):
                 with self.subTest(flag=flag):
                     path.write_text('')
                     anchor = injected_prompts.anchor(entry)
