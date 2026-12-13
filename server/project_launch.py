@@ -807,7 +807,9 @@ def _codex_project_args(pid, args, options, group, cwd):
     if pid:
         import backlog
         import projects
-        parts.append(projects.render(pid, 'codex', group=group, backlog_project=backlog.project_name()))
+        folder = _instruction_cwd(options, cwd)
+        project = backlog.project_name(folder) if folder else ''
+        parts.append(projects.render(pid, 'codex', group=group, backlog_project=project))
         record_revision(pid, group)
     browser_args = []
     if os.environ.get('TETHER_CDP_URL'):

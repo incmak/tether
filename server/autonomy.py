@@ -53,9 +53,9 @@ RULES = (
     'Otherwise continue.',
     'Decide from the evidence and continue. Do not stop mid-task to ask. Ask your open questions together at the end of '
     'the turn, each with the default you used.',
-    'Do not ask about normal decisions. Decide from the evidence, list each decision in the final reply, and continue '
+    'Do not ask about normal decisions. Decide from the evidence, report material decisions, and continue '
     'until the work is done and verified. Ask only when you need new authority or a decision that only the user can make.',
-    'Work alone until the task is done and verified. Decide normal questions and list each decision in the final reply. '
+    'Work alone until the task is done and verified. Decide normal questions and report material decisions. '
     'When the evidence supports an in-scope, reversible option, use it and continue. This includes routine taste and '
     'placement choices. Split large work with your own subagents and start reviewers with '
     f'`{paths.agent_cli("agent_tab_cli.py")} start`, run as its own command. When the task '
@@ -68,7 +68,7 @@ RULES = (
 )
 EVIDENCE = ('Never guess. Before you decide or ask, check the evidence in this order: the request and this '
             'conversation; the project notes and saved answers; the code, tests and git history; the primary docs and '
-            'standards (official docs, WCAG 2.2, platform guidelines). In the final reply, mark each material decision '
+            'standards (official docs, WCAG 2.2, platform guidelines). For material decisions only, report '
             'Verified (with its evidence) or Advisor (with the advisor answer).')
 ADVISOR = ('When the evidence, your own research and your own subagents do not settle a material decision, ask '
            'the advisor ({who}): '
@@ -86,21 +86,19 @@ FULL_AUTO_ASK_USER = (
     'and the items in the safety rule. If a finished spec or prototype needs approval before work can start, '
     'add it to the backlog when it has no item yet.'
 )
-PRODUCT = ('Own the product decisions in this task. Decide what the product and its users need: check how comparable '
-           'products and the market solve it (web search when it changes the decision) and choose the best user '
-           'experience, not the quickest change. Meet the standards in full: accessibility (WCAG 2.2 AA), layouts '
-           'from 320 px wide, tests for changed behavior, loading, empty and error states, and the project '
-           'conventions. Do not leave shortcuts, placeholders or TODOs in place of the work. Put larger follow-up '
-           'work in the backlog.')
+PRODUCT = ('For product changes, own the product decisions. Research comparable products when it affects the '
+           'choice. Choose the best user experience over the quickest change. Meet applicable standards in full. '
+           'For UI changes check WCAG 2.2 AA, layouts from 320 px and affected loading, empty and error states. '
+           'Follow project conventions and test changed behavior. Never substitute shortcuts, placeholders or TODOs '
+           'for finished work. Put larger follow-up work in the backlog.')
 # B1269 (Mak 2026-12-09): name the messages that need an ask; a vague rule made models hold back on routine work.
 SAFETY = ('At every level, ask before you delete data, force-push, run a destructive migration, spend money, make a '
           'public release, or send a message as the user to a person: an email, a chat message (Teams, Slack), or a '
           'post or comment (Jira, GitHub, Confluence). Messages to Tether tabs or agent sessions, and backlog notes, '
           'do not count.')
-VERIFIED = ('End each commit message you write with a "Verified:" line that says how you checked the work, for example '
-            '"Verified: tests(server 412 ok, ui 91/93) screenshots(24) review(codex APPROVED)". When you did not check '
-            'it, write "Verified: none (reason)". Each deploy record you write (such as a DEPLOYED.md line) ends with '
-            'the same stamp.')
+VERIFIED = ('End each commit message and deploy record with a "Verified:" line naming checks and results, '
+            'or "Verified: none (reason)" if unchecked.')
+FINAL_LINE = 'End each reply with "Needs you: yes" if the user must decide, answer or act. Otherwise end with "Needs you: no".'
 URGENT = ('When you ask the user or wait for the user (a question, a plan approval, a milestone stop), end the reply '
           'with "Needs you: yes". Just before it, list what you need under "What I need from you:", one numbered item '
           'per decision or action. Give each decision its options (A, B, C) with a one-line trade-off; put the '
@@ -338,6 +336,7 @@ def rules(resolved, pid=None, agent='claude', prompt='', helper=False, tab_advis
     lines.extend(_learning_rules(pid, agent, prompt, helper))
     lines.append(VERIFIED)  # B189: every commit and deploy says how it was verified
     lines.append(SAFETY)
+    lines.append(FINAL_LINE)
     lines.append(URGENT)  # every level: Tether reads the Needs you line to notify the user
     if level >= 3 and pid is not None:
         try:
@@ -439,6 +438,7 @@ def codex_standing_rules(resolved, codex_resolved):
         f'Autonomy level {level} ({LEVELS[level][0]}). Codex level {codex} ({codex_level.LEVELS[codex][0]}).',
         *(['Proceed on a known reversible choice.'] if level == 5 else []),
         SAFETY,
+        FINAL_LINE,
         VERIFIED,
         ' '.join((REVIEWER_HEADING, *REVIEWER_CHOICES)),
         'Tether may send newer rules in this chat; the newest rules win.',

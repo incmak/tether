@@ -42,19 +42,12 @@ Mak approved these rules to cut agent usage. They stay after the test pause ends
 - `server/`: Python standard-library server, agent adapters, fixtures, and tests.
 - `ui/`: React/Vite UI. Production builds go to `ui/dist`, served at `/chat/`.
 - `server/index.html` and `server/app.js`: legacy UI, served at `/mobile/chat/`.
-- Server checks: `python3 scripts/run_tests.py server --jobs 8`, from the repository root.
-  It runs the same tests as `cd server && python3 -m unittest discover -q`, one new process for each test module, in about 3 minutes.
-  It fails when a module does not load the tests that discovery found.
-  CI runs the serial `discover` command. Run it too when you change test isolation or state that tests share: only one process shows leaks between modules.
-  If you run a suite with `timeout`, add `-k 10s` so a leaked child cannot keep it alive after SIGTERM.
-- Run agent load tests, full test suites, builds and benchmarks in a low-weight scope.
-  Use `systemd-run --user --scope --quiet --collect -p CPUWeight=20 -- COMMAND`.
-  On cgroup v2, `nice -n 19` only orders tasks inside the agent's own cgroup.
-  Use `CPUWeight=idle` for synthetic CPU hogs. If `systemd-run --user` is unavailable, run the command directly.
-- UI checks: `cd ui && pnpm install --frozen-lockfile && pnpm exec tsc -b && pnpm exec eslint .`. Build from a clean checkout before deployment.
-  To migrate an existing npm install, run `cd ui && rm -rf node_modules && pnpm install --frozen-lockfile` from the repository root. pnpm can leave old npm packages in place.
-- Before a commit that changes `ui/`, run `node ui/tools/verify.cjs --surface NAME` for each changed surface and look at every screenshot. Add the printed `screenshots(...)` item to the `Verified:` line only when the driver builds the UI, the source ID matches before and after the run, and all shots pass at both 320 px and 1280 px. See [.claude/skills/verify/SKILL.md](.claude/skills/verify/SKILL.md).
-- Deployment and configuration: see [README.md](README.md).
+- Before testing or building, read [Tests and builds](AGENT_OPERATIONS.md#tests-and-builds).
+  Use the low-weight scope for full suites, builds, load tests and benchmarks.
+  Before a push, run the server suite once for server changes. For UI work, run typecheck, lint
+  and the surface verifier. Inspect all screenshots at 320 and 1280 px before committing.
+- If a test is flaky, follow [Flaky tests](AGENT_OPERATIONS.md#flaky-tests). Never hide failures with retries.
+- For deployment configuration see [README.md](README.md).
 
 ## Rules and architecture
 
@@ -76,16 +69,6 @@ Mak approved these rules to cut agent usage. They stay after the test pause ends
   (first run, sign-in, review links) needs a fresh tab: start it without `--test`.
 - Restart the backend after Python or legacy UI changes. Legacy assets load at startup; React assets come from `ui/dist`.
 
-## Flaky tests
-
-A test that passes on one run and fails on another is a failure.
-
-- Do not add a sleep, a longer wait, or a retry to make a test pass.
-- Fix the cause: wait on a condition, isolate the state the test shares, or use a clock the test controls.
-- If you cannot fix it, delete the test. Give the reason in the commit message.
-- To find flaky tests, run `python3 scripts/run_tests.py server --jobs 8 --label-flaky`. It runs each failed test once more, alone, and labels it `flaky` or `failed` in the report. The run still fails.
-- This rule is for tests. Network steps in CI, such as a package download, can retry.
-
 ## Terminal screens change with each agent update
 
 Claude Code, Codex and Antigravity redraw their screens between versions. Code that reads or drives a screen must survive that.
@@ -105,16 +88,8 @@ Claude Code, Codex and Antigravity redraw their screens between versions. Code t
 - Contact the sessions that own conflicting changes. Agree on file or hunk ownership, consolidate compatible changes, and verify the result.
 - Resolve routine conflicts between sessions. Ask Mak only when the conflict requires a product decision or destructive action.
 - Preserve unrelated work. Build the UI from the selected commit in a clean checkout, then install the output atomically.
-- Install with `python3 scripts/deploy-ui.py --verified STAMP BUILD_DIR ui/dist`. It preserves old chunks and publishes the entry page last.
-- The commit gate checks each Claude `git commit` for a valid `Verified:` line (`server/commit_gate.py`; mode in Settings › Commit & merge, log in `~/.cache/tether/commit-gate.log`). It starts in observe mode: it logs and does not block.
-  Install it as a Git `commit-msg` hook for Codex and terminal commits with `python3 server/commit_gate.py install-hook`.
-- The review gate refuses a push to `main` or a tag, a `deploy-ui.py` install, and an auto-merge when the commit is not the hash that every live reviewer of the tab approved. For a `main` push and a deploy only, a clean merge of remote `main` into the approved commit also passes; a tag push and auto-merge need the exact hash. Install it from the main checkout with `python3 server/review_gate.py install-hook`; it adds a block to the `pre-push` hook. Any lookup error refuses.
-- Every commit and deploy says how it was verified. End each commit message with a stamp such as `Verified: tests(server 412 ok, ui 91/93) screenshots(24) review(codex APPROVED)`, or `Verified: none (reason)`. Give the same stamp to `deploy-ui.py --verified`; it refuses an install without one and adds the `DEPLOYED.md` line. For a backend-only deploy, run `python3 scripts/verification.py log --verified STAMP --commit HASH "what changed"`. List unverified work with `python3 scripts/verification.py unverified`.
-- The build writes `.build-commit`; the install records it in `ui/dist/.live-commit`. The install refuses a build that does not contain the live commit, or one from uncommitted changes. To fix, rebase or merge `origin/main` and any deployed commits not yet pushed, then rebuild. Check first with `--dry-run`. Use `--force` only to remove deployed work on purpose.
-- Verify the served entry page and deployed behavior after installation.
-- Use `--shots DIR` with `scripts/deploy-ui.py` or `scripts/verification.py log` to record screenshot proof.
-  Keep the folder outside temporary folders.
-- Run `python3 scripts/checklist.py` before a review. Add a checklist row after an incident.
-- A review covers one commit. The review request names the hash and [REVIEW.md](REVIEW.md) from `origin/main`; an approval for another hash is not forwarded. Tether asks a linked reviewer only when the worker reports the work done: the last reply does not end with `Needs you: yes`, and the turn leaves no uncommitted changes and a new commit or an answer to open findings (for example a dispute). Any other turn asks nothing; `resume` still asks for the work since `hold`. Commit your work before you end a turn that a reviewer checks: only an approval of a commit with a clean tree counts as an approved commit (auto-merge needs one). If you get an approval of uncommitted work, commit in the next turn; Tether then asks the reviewer to confirm that commit.
-- The backend loads the shared working tree on restart. Coordinate pending server edits before a restart.
+- Before committing, reviewing, pushing or deploying, read [Commit, review and deploy](AGENT_OPERATIONS.md#commit-review-and-deploy).
+  Run the checklist before review. Use the exact reviewed commit and preserve the review and verification gates.
+  End each commit and deploy record with a Verified line. Use the atomic UI installer. Coordinate backend
+  restarts and check the served page and live behavior after deployment.
 - A public release publishes an update to all users. Publish release tags, packages, or update channels only when Mak explicitly requests a release.

@@ -52,7 +52,7 @@ def arguments(argv):
     start.add_argument('--name')
     start.add_argument('--role', choices=('advisor', 'second-advisor'), help='name the tab after this tab and mark it with the role icon')
     start.add_argument('--cwd')
-    start.add_argument('--worktree', metavar='BRANCH')
+    start.add_argument('--worktree', metavar='BRANCH', help='create a new branch and worktree')
     start.add_argument('--owner', metavar='self|%N',
                        help='The placement owner defaults to this tab. Use self for a separate task in Unstacked. '
                             'Use %%N for a Claude, Codex or Antigravity tab in this tmux session.')
@@ -72,10 +72,10 @@ def arguments(argv):
     escalate.add_argument('--pane', required=True, help='pane of the helper tab with a review waiting on you')
     name = actions.add_parser('name', help='the exact tab name to write in a reply so Tether links it')
     name.add_argument('--pane', required=True)
-    link = actions.add_parser('link')
+    link = actions.add_parser('link', help='link an open worker and reviewer')
     link.add_argument('--worker', required=True)
     link.add_argument('--reviewer', required=True)
-    actions.add_parser('list')
+    actions.add_parser('list', help='show this tab’s links')
     send = actions.add_parser('send')
     send.add_argument('--pane', required=True)
     send.add_argument('text')
@@ -87,7 +87,9 @@ def arguments(argv):
     dismiss.add_argument('--pane', required=True)
     done = actions.add_parser('done')
     done.add_argument('--self', required=True, action='store_true', help='mark this tab Done when its task is finished and verified')
-    wait = actions.add_parser('wait')
+    wait = actions.add_parser('wait', description='Wait up to 600 seconds for a reply in JSON. Exit codes: '
+                              '0 finished, 3 timeout (working), 4 gone, 5 needs_input (with prompt), '
+                              '6 no_turn (60 s, delivery uncertain).')
     wait.add_argument('--pane', required=True)
     wait.add_argument('--timeout', type=int, default=600)
     args = parser.parse_args(argv)
