@@ -468,11 +468,11 @@ button.stop-button:not(:disabled):hover { background: var(--muted); }
   @starting-style { .app-toast, .update-banner, .heads-up { translate: none; } }
 }
 .state-dot { display: inline-block; width: 6px; height: 6px; flex-shrink: 0; border-radius: 50%; background: var(--muted); }
-.state-dot.working { width: 10px; height: 10px; background: none; border: 2px solid color-mix(in srgb, var(--accent) 25%, transparent); border-top-color: var(--accent); animation: spin .9s linear infinite; }
+/* Working can last for hours. Keep the accent ring static even when motion is enabled. */
+.state-dot.working { width: 10px; height: 10px; background: none; border: 2px solid var(--accent); }
 .state-dot.approval { background: var(--attention); width: 8px; height: 8px; }
 .state-dot.done { background: var(--done); width: 8px; height: 8px; }
 @keyframes spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .state-dot.working { animation: none; border-color: var(--accent); } }
 .session-status { font-size: 12px; color: var(--muted); }
 .session-status.working { color: var(--accent-ink); }
 .session-status.approval { color: var(--attention); font-weight: 600; }
@@ -921,7 +921,7 @@ dialog::backdrop { background: #11110e66; opacity: calc(1 - var(--sheet-progress
 .work-glint > span { position: absolute; top: 0; left: 0; white-space: nowrap; color: color-mix(in srgb, var(--accent) 35%, var(--bg)); animation: glint-text 2.2s linear infinite; will-change: transform; }
 @keyframes glint-window { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
 @keyframes glint-text { from { transform: translateX(40%); } to { transform: translateX(-100%); } }
-.app-shell[data-background] :is(.work-glint, .work-glint > span, .state-dot.working, .agent-bubble-ring),
+.app-shell[data-background] :is(.work-glint, .work-glint > span, .agent-bubble-ring),
 .chat-peek .work-glint, .chat-peek .work-glint > span { animation-play-state: paused; }
 @media (prefers-reduced-motion: reduce) { .work-glint { display: none; } }
 .running-title small { font-size: inherit; color: var(--muted); }
