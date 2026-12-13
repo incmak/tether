@@ -37,7 +37,12 @@ export function StatusStack({ priorityKey, items, chips }: { priorityKey: string
   return <section ref={stack} hidden={!available.length && !chips} className="status-stack" aria-label="Session status" style={height ? { maxHeight: height } : undefined}>
     {open && <div className="status-grip" role="separator" aria-orientation="horizontal" aria-label="Resize status panel. Drag, or use the arrow keys. Double-tap to reset." tabIndex={0} aria-valuenow={height ?? undefined} {...grip}><span /></div>}
     <div className="status-rail">
-      {available.map(item => <button key={item.id} type="button" className={`status-chip ${item.id === 'action' || item.id === 'browser-ask' || item.id === 'browser-signed-ask' ? 'needs-action' : ''}${item.id === 'browser-signed-ask' ? ' gemini-glow' : ''}`} aria-expanded={open?.id === item.id} aria-controls={`${prefix}-${item.id}`} onClick={() => toggle(item.id)}>{item.label}</button>)}
+      {available.map(item => <button key={item.id} type="button" className={`status-chip ${item.id === 'action' || item.id === 'browser-ask' || item.id === 'browser-signed-ask' ? 'needs-action' : ''}${item.id === 'browser-signed-ask' ? ' gemini-glow' : ''}`} aria-expanded={open?.id === item.id} aria-controls={`${prefix}-${item.id}`}
+        onMouseDown={event => {
+          // On narrow screens blurring the composer brings the tab bar back and moves the chip before mouseup.
+          if (event.button === 0 && document.activeElement?.matches('.composer textarea')) event.preventDefault()
+        }}
+        onClick={event => { event.currentTarget.focus({ preventScroll: true }); toggle(item.id) }}>{item.label}</button>)}
       {chips}
     </div>
     {available.map(item => <div key={item.id} id={`${prefix}-${item.id}`} className="status-content" hidden={open?.id !== item.id}>

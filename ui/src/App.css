@@ -1080,7 +1080,7 @@ button.live-chip:active { background: var(--line); }
 .failed-message small { color: var(--error); flex-wrap: wrap; }
 .failed-message .failed-reason { flex: 1 1 100%; text-align: right; }
 :is(.failed-message, .terminal-note) .failed-action { width: auto; height: var(--control); padding: 0 10px; gap: 4px; border-radius: var(--radius); color: var(--text); font-size: 12px; font-weight: 600; }
-.failed-message .failed-action { margin: -8px 0; }
+.failed-message small button { margin: 0; }
 .terminal-note small { color: color-mix(in srgb, var(--muted) 80%, var(--text)); flex-wrap: wrap; }
 .terminal-note small button { flex-shrink: 0; margin: 0; }
 .terminal-note-text { display: inline-flex; align-items: center; gap: 5px; }
