@@ -737,9 +737,9 @@ def _note_parts(pid, level):
 
 
 def _group_parts(group, home):
-    """A stack's identity and guidance, and its separate notes block in reading order."""
+    """A stack's identity and guidance, its separate notes block in reading order, and its rendered revision."""
     gpid, name = group['pid'], group['name']
-    _, instructions_text, pinned = _settings_snapshot(gpid, home)
+    gdata, instructions_text, pinned = _settings_snapshot(gpid, home)
     text = instructions_text.strip()
     folder = bundle(gpid)
     parts = [((1, 0), f'\n## Stack: {name}\nThis tab is in the stack "{name}" of this tmux session. '
@@ -752,11 +752,22 @@ def _group_parts(group, home):
     if pinned:
         lines = '\n'.join(f'- {item["name"]}: {item["path"]}{" (gone)" if item["missing"] else ""}' for item in pinned)
         parts.append(((2, 0), f'\n### Stack pinned files\nRead a file when the task needs it.\n{lines}\n'))
-    return parts, _note_parts(gpid, 'Stack')
+    return parts, _note_parts(gpid, 'Stack'), gdata['revision']
 
 
 def _settings_snapshot(pid, home):
     return _read_settings(pid, lambda data: (data, _read(bundle(pid) / 'INSTRUCTIONS.md'), _pins(pid, home)))
+
+
+def render_with_revision(pid, agent='claude', home=None, group=None, backlog_project=None):
+    """Return (rendered prompt, '@project_rev' mark captured from the exact rendered snapshot(s))."""
+    settings = _settings_snapshot(pid, home)
+    group_rev = [None]
+    prompt, _ = _render(pid, settings, home, group, backlog_project, group_rev=group_rev)
+    mark = f'{pid}:{settings[0]["revision"]}'
+    if group and group_rev[0] is not None:
+        mark += f'+{group["pid"]}:{group_rev[0]}'
+    return prompt, mark
 
 
 def render(pid, agent='claude', home=None, group=None, backlog_project=None):
@@ -771,7 +782,7 @@ def render(pid, agent='claude', home=None, group=None, backlog_project=None):
     return prompt
 
 
-def _render(pid, settings, home, group=None, backlog_project=None):
+def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=None):
     """Build the prompt and count the characters that do not use the project budget."""
     data, instructions_text, pinned = settings
     text = instructions_text.strip()
@@ -790,7 +801,9 @@ def _render(pid, settings, home, group=None, backlog_project=None):
         content.append(((2, 0), f'\n## Pinned files\nRead a file when the task needs it.\n{lines}\n'))
     stack_notes = []
     if group:
-        group_parts, stack_notes = _group_parts(group, home)
+        group_parts, stack_notes, grev = _group_parts(group, home)
+        if group_rev is not None:
+            group_rev[0] = grev
         content.extend(group_parts)
     fixed = ['\n## Tab icon\nOnce the task is clear, run `tmux set-option -p -t "$TMUX_PANE" @chat_icon NAME`. NAME: a lucide.dev '
              f'icon name, or svg-X after you write a 24x24 stroke SVG to {paths.TETHER}/icons/X.svg. Skip it if @chat_icon_by is "user" or "tether".\n']

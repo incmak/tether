@@ -245,17 +245,23 @@ def hook_project(cwd, env=os.environ, tmux=_tmux):
     return found.pop() if len(found) == 1 else None
 
 
-def hook_output(data, env=os.environ, tmux=_tmux):
-    """The hook's stdout for one UserPromptSubmit input, as a JSON string.
-
-    The rules go out once per conversation (prompt_context.py)."""
+def hook_text(data, env=os.environ, tmux=None, *, defer=None):
+    """The prompt-context text for one UserPromptSubmit / PreInvocation input."""
+    tmux = _tmux if tmux is None else tmux
     cwd = data.get('cwd') if isinstance(data, dict) else None
     try:
         pid = hook_project(cwd, env, tmux)
     except (OSError, subprocess.SubprocessError):
         pid = None
     text = rules(resolve(pid))
-    text = prompt_context.once(data, 'codex-level', text)
+    return prompt_context.once(data, 'codex-level', text, defer=defer)
+
+
+def hook_output(data, env=os.environ, tmux=None):
+    """The hook's stdout for one UserPromptSubmit input, as a JSON string.
+
+    The rules go out once per conversation (prompt_context.py)."""
+    text = hook_text(data, env=env, tmux=tmux)
     return json.dumps({'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit', 'additionalContext': text}})
 
 

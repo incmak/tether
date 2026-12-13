@@ -267,7 +267,7 @@ def _lesson_line(row):
             (' (disputed)' if lessons.disputed(row) else ''))
 
 
-def lesson_lines(data, pid, prompt='', names=(), helper=False, full=False):
+def lesson_lines(data, pid, prompt='', names=(), helper=False, full=False, *, defer=None):
     """The lessons block of one prompt (B74): the lessons that match it and that the conversation does not have yet.
 
     names: the tab name and the folder name, matched like the prompt. full: the standing rules go out in full with
@@ -295,7 +295,10 @@ def lesson_lines(data, pid, prompt='', names=(), helper=False, full=False):
     head = LESSON_RULES.format(cli=HERE / 'agent_lessons_cli.py')
     block = '\n'.join([head, *had, *new]) if had or new else ''
     if block != '\n'.join(record):
-        prompt_context.mark(data, 'lessons', block)
+        if defer is not None:
+            defer.append(lambda d=data, b=block: prompt_context.mark(d, 'lessons', b))
+        else:
+            prompt_context.mark(data, 'lessons', block)
     lines = [head, *had, *new] if full or not had else [LESSONS_AGAIN, *new]
     if len(lines) == 1:
         lines = []
@@ -496,8 +499,9 @@ def review_line(pane):
         return []
 
 
-def hook_output(data, env=os.environ, tmux=codex_level._tmux, agent='claude'):
-    """The hook's stdout for one UserPromptSubmit input, as a JSON string."""
+def hook_text(data, env=os.environ, tmux=None, agent='claude', *, defer=None):
+    """The prompt-context text for one UserPromptSubmit / PreInvocation input."""
+    tmux = codex_level._tmux if tmux is None else tmux
     cwd = data.get('cwd') if isinstance(data, dict) else None
     try:
         pid = hook_project(cwd, env, tmux)
@@ -538,10 +542,15 @@ def hook_output(data, env=os.environ, tmux=codex_level._tmux, agent='claude'):
     extra = [line for line in rules(resolved, pid, agent=agent, prompt=prompt, helper=helper,
                                     tab_advisor=tab_advisor).splitlines()
              if line not in shown]
-    head = prompt_context.once(data, 'autonomy', standing)
+    head = prompt_context.once(data, 'autonomy', standing, defer=defer)
     # The lessons are chosen for this prompt. A conversation gets each lesson once, like the standing rules.
-    matched = lesson_lines(data, pid, prompt, names, helper, full=head == standing)
-    text = '\n'.join([head, *extra, *review_line(pane), *matched])
+    matched = lesson_lines(data, pid, prompt, names, helper, full=head == standing, defer=defer)
+    return '\n'.join([head, *extra, *review_line(pane), *matched])
+
+
+def hook_output(data, env=os.environ, tmux=None, agent='claude'):
+    """The hook's stdout for one UserPromptSubmit input, as a JSON string."""
+    text = hook_text(data, env=env, tmux=tmux, agent=agent)
     return json.dumps({'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit', 'additionalContext': text}})
 
 

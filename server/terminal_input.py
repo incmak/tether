@@ -7449,12 +7449,13 @@ def _sandbox_mode(credential, full_auto, checks=3, pause=.5):
     return status['mode']
 
 
-def antigravity_command(credential, *, mode=None, full_auto=False, settings=True):
+def antigravity_command(credential, *, mode=None, full_auto=False, settings=True, hooks_dir=None):
     """settings=False: the caller adds its own --settings (start_agent with a user --settings), so add none."""
     if mode is None:
         mode = _sandbox_mode(credential, full_auto)
     if mode not in ('auto', 'default', 'preserve'):
         raise ValueError('Choose a supported Antigravity mode.')
+    add_dir = f' --add-dir {shlex.quote(str(hooks_dir))}' if hooks_dir is not None else ''
     if credential is None:
         command = LAUNCHERS['antigravity']
     elif credential == antigravity_provider.VERTEX:
@@ -7466,18 +7467,19 @@ def antigravity_command(credential, *, mode=None, full_auto=False, settings=True
         prefix = 'TETHER_AGY_DEFAULT_MODE=1 ' if mode == 'default' else ''
         command = (f'{prefix}{spend_guard.LEDGER_ENV}={shlex.quote(str(spend_guard.gemini_ledger()))} '
                    f'sh {shlex.quote(str(script))} {shlex.quote(str(antigravity_provider.KEY_FILE))}')
-        return f'{command} --mode auto{AGY_FULL_AUTO_FLAGS if full_auto else ""}' if mode == 'auto' else command
+        return f'{command} --mode auto{AGY_FULL_AUTO_FLAGS if full_auto else ""}{add_dir}' if mode == 'auto' else command + add_dir
     else:
         raise ValueError('Choose a supported Antigravity credential.')
     if mode == 'auto':
-        return f'{command} --mode auto{agy_settings_arg()}{AGY_FULL_AUTO_FLAGS if full_auto else ""}'
+        return f'{command} --mode auto{agy_settings_arg()}{AGY_FULL_AUTO_FLAGS if full_auto else ""}{add_dir}'
     if mode == 'default':
-        return command + agy_settings_arg(agentMode='')
-    return command + agy_settings_arg() if settings else command
+        return command + agy_settings_arg(agentMode='') + add_dir
+    return (command + agy_settings_arg() if settings else command) + add_dir
 
 
 def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(), credential=None):
     """Type the agent's launch command at the pane's idle shell prompt. profile: a Codex profile (`codex -p foundry`); None = the plan."""
+    import agy_hooks
     command = LAUNCHERS.get(agent)
     if not command:
         raise ValueError('Choose a supported agent.')
@@ -7485,6 +7487,8 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
         if agent != 'codex' or not PROFILE_NAME.fullmatch(profile):
             raise ValueError('Choose a supported Codex provider.')
         command += ' -p ' + profile
+    has_settings = False
+    has_mode = False
     if agent == 'antigravity':
         # The user's --mode or --settings wins over Tether's mode. A user --settings can be a file, so Tether adds no
         # second one; with a user --mode only, the tab still gets the survey setting (B1362).
@@ -7493,14 +7497,25 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
         command = antigravity_command(credential, mode='preserve' if has_mode else None, settings=not has_settings)
     elif credential is not None:
         raise ValueError('Choose a supported Antigravity credential.')
-    if arguments:
-        command += ' ' + shlex.join(arguments)
+    arg_suffix = (' ' + shlex.join(arguments)) if arguments else ''
+    command += arg_suffix
     if any(ord(char) < 32 or ord(char) == 127 for char in command):
         # The paste must read back as one shell line; a newline or other control character would not.
         raise ValueError('The launch command must be one line without control characters.')
     prompt = idle_shell_prompt(entry, run)
     if prompt is None:
         raise RuntimeError('There is terminal input or an unrecognized shell prompt. Clear it before starting an agent.')
+    hooks_dir = None
+    if agent == 'antigravity':
+        hooks_dir = agy_hooks.prepare_launch(entry['id'], run=run)
+        if hooks_dir is not None:
+            candidate = (command[:-len(arg_suffix)] if arg_suffix else command) + f' --add-dir {shlex.quote(str(hooks_dir))}' + arg_suffix
+            if any(ord(char) < 32 or ord(char) == 127 for char in candidate):
+                agy_hooks._warn('agy_hooks: hooks path contains control characters; launching without hooks')
+                agy_hooks.clear_launch(entry['id'], run=run)
+                hooks_dir = None
+            else:
+                command = candidate
     buffer = 'tmux-mobile-launch-' + uuid.uuid4().hex
     try:
         run([paths.TMUX, 'load-buffer', '-b', buffer, '-'], input=command.encode(), check=True, capture_output=True, timeout=5)
@@ -7518,8 +7533,16 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
                 raise RuntimeError('Could not confirm the launch command. Check the terminal before retrying.')
             time.sleep(.05)
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
+    except BaseException:
+        if hooks_dir is not None:
+            agy_hooks.clear_launch(entry['id'], run=run)
+        raise
     finally:
         run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
+    if agent == 'antigravity' and hooks_dir is not None:
+        agy_hooks.bind_launch_process(entry['id'], hooks_dir, run=run)
+    elif agent != 'antigravity':
+        agy_hooks.clear_launch(entry['id'], run=run, only_if_present=True)
 
 
 def shell_snapshot(entry, run=subprocess.run):

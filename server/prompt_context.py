@@ -65,8 +65,9 @@ def _write(path, text):
         raise
 
 
-def once(data, kind, text):
-    """text, or a one-line reminder when this conversation already has this exact text. Any error sends the full text."""
+def once(data, kind, text, *, defer=None):
+    """text, or a one-line reminder when this conversation already has this exact text. Any error sends the full text.
+    When defer is a list, append the record write instead of running it now so callers can commit after stdout flush."""
     key = conversation(data)
     if key is None or kind not in KINDS or not text:
         return text
@@ -75,12 +76,18 @@ def once(data, kind, text):
     try:
         seen, count, _ = _read(path)
         if seen == digest and count + 1 < FULL_EVERY:
-            _write(path, f'{digest} {count + 1}\n{text}')
-            return f'{text.splitlines()[0]} {SAME}'
-        _write(path, f'{digest} 0\n{text}')
+            payload = f'{digest} {count + 1}\n{text}'
+            result = f'{text.splitlines()[0]} {SAME}'
+        else:
+            payload = f'{digest} 0\n{text}'
+            result = text
+        if defer is not None:
+            defer.append(lambda p=path, body=payload: _write(p, body))
+        else:
+            _write(path, payload)
+        return result
     except OSError:
-        pass
-    return text
+        return text
 
 
 def _read(path):

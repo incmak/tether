@@ -299,35 +299,45 @@ class FirstTaskTests(unittest.TestCase):
             self.assertEqual(str(raised.exception), provider.MISSING_KEY)
 
     def test_antigravity_launch_in_checks_credential_again_and_types_gemini_command(self):
+        import agy_hooks
         run = Mock()
         provider = delegate.antigravity_provider
         prompt = Path('/prompt folder/task.md')
         script = Path(delegate.__file__).with_name('agy_gemini.sh')
         key = Path('/key folder/key')
         message = '-Fix the bug\nCheck the result'
+        nonce = 'a' * 32
+        hooks_dir = paths.agy_hooks() / f'pane-40-{nonce}'
         with patch.object(provider, 'launch', side_effect=[None, provider.GEMINI_KEY]) as launch, \
                 patch.object(provider, 'KEY_FILE', key), \
                 patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}), \
-                patch.object(delegate, 'write_prompt', return_value=prompt) as write:
+                patch.object(delegate, 'write_prompt', return_value=prompt) as write, \
+                patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce):
             task = delegate.first_task({'agent': 'antigravity', 'message': message}, {'antigravity': []})
             self.assertEqual(delegate.launch_in('%40', task, run=run), '-Fix the bug')
         self.assertEqual([call.args for call in launch.call_args_list], [(None,), (None,)])
         write.assert_called_once_with(message)
-        command = f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} --mode auto -i "$(cat {shlex.quote(str(prompt))})"'
-        self.assertEqual(run.call_args_list[1].args[0][1:], ['send-keys', '-t', '%40', '-l', command])
+        command = f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} --mode auto --add-dir {shlex.quote(str(hooks_dir))} -i "$(cat {shlex.quote(str(prompt))})"'
+        self.assertEqual(run.call_args_list[-2].args[0][1:], ['send-keys', '-t', '%40', '-l', command])
+        agy_hooks.remove_pane('%40')
 
     def test_antigravity_first_task_passes_effort_alone(self):
+        import agy_hooks
         request = {'agent': 'antigravity', 'message': 'Task', 'effort': 'medium'}
         run = Mock()
+        nonce = 'b' * 32
+        hooks_dir = paths.agy_hooks() / f'pane-40-{nonce}'
         with patch.object(antigravity_provider, 'launch', return_value=None), \
                 patch.object(antigravity_provider, 'sandbox_status', return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}), \
-                patch.object(delegate, 'write_prompt', return_value='/prompt.md'):
+                patch.object(delegate, 'write_prompt', return_value='/prompt.md'), \
+                patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce):
             task = delegate.first_task(request, {'antigravity': []})
             self.assertEqual(task, request)
             delegate.launch_in('%40', task, run=run)
         self.assertEqual(run.call_args_list[-2].args[0][1:],
                          ['send-keys', '-t', '%40', '-l',
-                          'agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\' --effort medium -i "$(cat /prompt.md)"'])
+                          f'agy --settings \'{{"agentMode":"","showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(hooks_dir))} --effort medium -i "$(cat /prompt.md)"'])
+        agy_hooks.remove_pane('%40')
 
     def test_launch_in_names_tab_writes_prompt_and_types_command(self):
         temporary = tempfile.TemporaryDirectory()
@@ -383,9 +393,13 @@ class TaskModelsTests(unittest.TestCase):
         request = body(agent='antigravity', model=model)
         source = entry()
         run = Mock()
+        import agy_hooks
+        nonce = 'c' * 32
+        hooks_dir = paths.agy_hooks() / f'pane-13-{nonce}'
         with patch.object(antigravity_models, '_run') as refresh, \
                 patch.object(delegate, 'new_window_after', return_value='%13'), \
-                patch.object(delegate, 'write_prompt', return_value='/prompt.md'):
+                patch.object(delegate, 'write_prompt', return_value='/prompt.md'), \
+                patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce):
             listing = delegate.task_models()
             self.assertEqual(listing['antigravity'], rows)
             self.assertNotIn('antigravity_loading', listing)
@@ -396,7 +410,8 @@ class TaskModelsTests(unittest.TestCase):
             refresh.assert_not_called()
         self.assertEqual(run.call_args_list[-2].args[0][1:],
                          ['send-keys', '-t', '%13', '-l',
-                          f'agy --settings \'{{"agentMode":"","showFeedbackSurvey":false}}\' --model {model} -i "$(cat /prompt.md)"'])
+                          f'agy --settings \'{{"agentMode":"","showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(hooks_dir))} --model {model} -i "$(cat /prompt.md)"'])
+        agy_hooks.remove_pane('%13')
         # The sign-in changes after validate: the Gemini key has no list, so neither launch path may send the model.
         provider = delegate.antigravity_provider
         provider._write(provider.KEY_FILE, b'fake-gemini-key-aaaaaaaaaaaa')
@@ -861,12 +876,16 @@ class LaunchTests(unittest.TestCase):
                 delegate.launch_command(entry(), agent, '/prompt', 'Task', credential=credential)
 
     def test_start_types_antigravity_command_and_writes_multiline_prompt(self):
+        import agy_hooks
         source = entry()
         message = '-Fix the bug\nCheck the result'
         provider = delegate.antigravity_provider
         path = Path('/prompt folder/task.md')
         script = Path(delegate.__file__).with_name('agy_gemini.sh')
         key = Path('/key folder/key')
+        nonce = 'd' * 32
+        hooks_dir = paths.agy_hooks() / f'pane-13-{nonce}'
+        add_dir = f' --add-dir {shlex.quote(str(hooks_dir))}'
         for credential, auto_base, default_base in (
                 (None, 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\'', 'agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\''),
                 (provider.GEMINI_KEY,
@@ -878,16 +897,18 @@ class LaunchTests(unittest.TestCase):
                         patch.object(provider, 'sandbox_status', return_value={'available': available, 'mode': 'auto' if available else 'default', 'reason': None}), \
                         patch.object(provider, 'KEY_FILE', key), \
                         patch.object(delegate, 'write_prompt', return_value=path) as write, \
-                        patch.object(delegate.codex_provider, 'launch_profile') as profile:
+                        patch.object(delegate.codex_provider, 'launch_profile') as profile, \
+                        patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce):
                     run = self.placement_run('')
                     self.assertEqual(delegate.start(source, body(agent='antigravity', message=message, effort='max'),
                                                     '/project', run=run), ('%13', '-Fix the bug'))
                     launch.assert_called_once_with(source)
                     profile.assert_not_called()
                     write.assert_called_once_with(message)
-                    command = f'{base} --effort max -i "$(cat {shlex.quote(str(path))})"'
+                    command = f'{base}{add_dir} --effort max -i "$(cat {shlex.quote(str(path))})"'
                     self.assertEqual(run.call_args_list[-2].args[0][1:], ['send-keys', '-t', '%13', '-l', command])
                     self.assertEqual(run.call_args_list[-1].args[0][1:], ['send-keys', '-t', '%13', 'Enter'])
+                    agy_hooks.remove_pane('%13')
 
     def test_start_refuses_missing_antigravity_key_before_any_tmux_call(self):
         run = Mock()

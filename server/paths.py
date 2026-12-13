@@ -170,3 +170,8 @@ def items():
 def private_file(name):
     """A file under the config folder (owner-only data such as the access token and push keys)."""
     return CONFIG / name
+
+
+def agy_hooks():
+    """Per-launch Antigravity hook folders (agy_hooks.py). Read at call time: tests move HOME."""
+    return Path(os.environ.get('TETHER_AGY_HOOKS') or HOME / '.local/state/tether/agy-hooks')

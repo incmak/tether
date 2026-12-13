@@ -887,11 +887,15 @@ class SessionControlTests(unittest.TestCase):
             self.assertTrue(entry['pending_conversation'])
 
     def test_start_agent_uses_direct_shortcuts_without_paths(self):
+        import agy_hooks
         self.assertEqual(terminal.LAUNCHERS, {'codex': 'codex', 'claude': 'claude', 'antigravity': 'agy'})
+        nonce = 'a' * 32
+        hooks_dir = paths.agy_hooks() / f'pane-1-{nonce}'
+        agy_cmd = f'agy --settings \'{{"agentMode":"","showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(hooks_dir))}'
         with patch.object(terminal.antigravity_provider, 'sandbox_status',
-                          return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}):
-            for agent, cmd in (('codex', 'codex'), ('claude', 'claude'),
-                               ('antigravity', 'agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\'')):
+                          return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}), \
+                patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce):
+            for agent, cmd in (('codex', 'codex'), ('claude', 'claude'), ('antigravity', agy_cmd)):
                 calls = []
                 def run(argv, **kwargs):
                     if 'load-buffer' in argv:
@@ -907,18 +911,25 @@ class SessionControlTests(unittest.TestCase):
                     terminal.start_agent(entry, agent, run=run)
                 self.assertEqual(calls[0], ('load-buffer', cmd.encode()))
                 self.assertEqual(calls[-1], ('send-keys', 'Enter'))
+            agy_hooks.remove_pane('%1')
 
     def test_start_agent_handles_delayed_echo_and_whitespace_tolerances(self):
+        import agy_hooks
         entry = {'id': '%1', 'agent': 'shell'}
+        nonce = 'b' * 32
+        hooks_dir = paths.agy_hooks() / f'pane-1-{nonce}'
+        agy_cmd = f'agy --settings \'{{"agentMode":"","showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(hooks_dir))}'
         def run(argv, **kwargs):
             return subprocess.CompletedProcess(argv, 0, stdout='')
         # Delayed echo: initial, pre-paste check, poll 1 (not arrived yet), poll 2 (arrived with extra spacing)
         with patch.object(terminal.antigravity_provider, 'sandbox_status',
                           return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}), \
+             patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce), \
              patch.object(terminal, 'shell_prompt', side_effect=['user@host:~$', 'user@host:~$', 'user@host:~$',
-                                                                 'user@host:~$  agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\'  ']), \
+                                                                 f'user@host:~$  {agy_cmd}  ']), \
              own_time(terminal, sleep=Mock()):
             terminal.start_agent(entry, 'antigravity', run=run)
+        agy_hooks.remove_pane('%1')
 
         # zsh-autosuggestions draws grey text after the pasted command
         with patch.object(terminal, 'shell_prompt', side_effect=['alex@example-host:~ %', 'alex@example-host:~ %', 'alex@example-host:~ % claude --resume']), \
@@ -1056,10 +1067,15 @@ class ShellPromptTests(unittest.TestCase):
         return run, calls
 
     def test_start_agent_confirms_launch_wrapped_in_a_28_column_pane(self):
+        import agy_hooks
         prompt = 'user@host:~/apps/project % '
+        nonce = 'c' * 32
+        hooks_dir = paths.agy_hooks() / f'pane-{self.entry["id"][1:]}-{nonce}'
+        agy_cmd = terminal.antigravity_command(None, mode='default', hooks_dir=hooks_dir)
         with patch.object(terminal.antigravity_provider, 'sandbox_status',
-                          return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}):
-            commands = {'codex': 'codex', 'claude': 'claude', 'antigravity': 'agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\''}
+                          return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}), \
+                patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce):
+            commands = {'codex': 'codex', 'claude': 'claude', 'antigravity': agy_cmd}
             for agent, command in commands.items():
                 with self.subTest(agent=agent):
                     # The first command character fills the prompt row; the rest wraps below it.
@@ -1070,17 +1086,22 @@ class ShellPromptTests(unittest.TestCase):
                         terminal.start_agent(self.entry, agent, run=run)
                     self.assertEqual([argv[-1] for argv, _ in calls if 'send-keys' in argv], ['Enter'])
                     self.assertEqual([kwargs['input'] for argv, kwargs in calls if 'load-buffer' in argv], [command.encode()])
+            agy_hooks.remove_pane(self.entry['id'])
 
     def test_start_agent_confirms_launch_whose_start_scrolled_above_a_short_pane(self):
+        import agy_hooks
         # B1362 review: a long launch command in a short, narrow pane pushes its first rows into tmux history.
         # The logical line at the cursor starts there, so the read must include those rows (28x3 and 40x2 failed).
         prompt = 'user@host:~/apps/project % '
+        nonce = 'd' * 32
+        hooks_dir = paths.agy_hooks() / f'pane-{self.entry["id"][1:]}-{nonce}'
         with patch.object(terminal.antigravity_provider, 'sandbox_status',
-                          return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}):
+                          return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}), \
+                patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce):
             for width, height in ((28, 3), (40, 2), (20, 2)):
                 for agent, arguments in (('antigravity', ()), ('claude', ('--append-system-prompt', 'x' * 60))):
                     with self.subTest(width=width, height=height, agent=agent):
-                        command = (terminal.antigravity_command(None, mode='default') if agent == 'antigravity'
+                        command = (terminal.antigravity_command(None, mode='default', hooks_dir=hooks_dir) if agent == 'antigravity'
                                    else 'claude ' + shlex.join(arguments))
                         rows = lambda text: [text[i:i + width] for i in range(0, len(text), width)]
                         full = rows(prompt + command)
@@ -1093,6 +1114,7 @@ class ShellPromptTests(unittest.TestCase):
                         self.assertEqual([argv[-1] for argv, _ in calls if 'send-keys' in argv], ['Enter'])
                         self.assertEqual([kwargs['input'] for argv, kwargs in calls if 'load-buffer' in argv],
                                          [command.encode()])
+            agy_hooks.remove_pane(self.entry['id'])
 
     def test_shell_prompt_joins_history_rows_only_while_they_fill_the_width(self):
         # A history row joins the line at the cursor only when it fills the width; "old out" ends the walk.

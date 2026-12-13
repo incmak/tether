@@ -36,6 +36,7 @@ class TestStoreIsolation(unittest.TestCase):
                   if name.isupper() and isinstance(value, Path)}
         stores.update(work=paths.work(), reminders=paths.reminders(), task_sources=paths.task_sources(), items=paths.items(),
                       friday_notes=paths.friday_notes(), friday_drafts=paths.friday_drafts(),
+                      agy_hooks=paths.agy_hooks(),
                       private_file=paths.private_file('test'), path_home=Path.home(),
                       expanduser_home=Path(os.path.expanduser('~')), tempdir=Path(tempfile.gettempdir()))
         for name, store in stores.items():

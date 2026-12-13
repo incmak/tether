@@ -545,6 +545,7 @@ def close_tab(pane, run, tab, title, *, close=None, server=None):
     def recover():
         auto_resume.forget_pane(pane, run=run)
         helper_close.release_reviews(pane)
+        helper_close.release_agy_hooks(pane)
 
     def after():
         if tab:
@@ -637,6 +638,7 @@ def close_session(session_id, run, saved, panes, close):
     def release():
         for pane in panes:
             helper_close.release_reviews(pane)
+            helper_close.release_agy_hooks(pane)
 
     def kill():
         close()
@@ -1501,6 +1503,7 @@ def _redo_kill(target, server, env, close, recover, checkpoint, previous, pendin
 def _redo_pane_cleanup(pane, env):
     auto_resume.forget_pane(pane, run=env.run)
     helper_close.release_reviews(pane)
+    helper_close.release_agy_hooks(pane)
     env.forget()
 
 
@@ -1525,6 +1528,7 @@ class TabClose:
             if a.get('release_reviews'):
                 auto_resume.forget_pane(tab['pane'], run=env.run)
                 helper_close.release_reviews(tab['pane'])
+                helper_close.release_agy_hooks(tab['pane'])
             a['reopened'] = _reopen(tab, env)
             a['reopened_server'] = _server(env.run)
             _restack_released(tab, a['reopened'], env.run)
@@ -1757,6 +1761,7 @@ class TaskTreeClose:
         for member in a['closed']:
             if member.pop('release_reviews', False):
                 helper_close.release_reviews(member['tab']['pane'])
+                helper_close.release_agy_hooks(member['tab']['pane'])
         warning = _restore_reviews(tabs, panes, env, sources=a.get('closed_panes'))
         for tab in tabs:
             try:
@@ -1971,6 +1976,7 @@ class SessionClose:
             if a.get('release_reviews'):
                 for pane in a.get('removed_panes', ()):
                     helper_close.release_reviews(pane)
+                    helper_close.release_agy_hooks(pane)
             panes = _reopen_session(a['saved'], env)
             a['reopened'] = _show(env.run, panes[0], '#{session_id}')[0] if panes else None
             a['reopened_server'] = _server(env.run)
@@ -1991,6 +1997,7 @@ class SessionClose:
                 _release_session_claims(captured, panes)
                 for pane in panes:
                     helper_close.release_reviews(pane)
+                    helper_close.release_agy_hooks(pane)
                 env.forget()
 
             interrupted = _redo_kill(session, a['reopened_server'], env, lambda: _close_session(session, env),

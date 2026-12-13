@@ -62,6 +62,7 @@ def close_pane(pane, run, *, guard=None, hold=None, server=None):
         if guard is not None:
             auto_resume.forget_pane(pane, run=run)
     release_reviews(pane)
+    release_agy_hooks(pane)
 
 
 def close_identity(entry):
@@ -107,6 +108,15 @@ def release_reviews(pane):
     except OSError as exc:
         # The pane is gone even if its review record cannot be updated. Keep the close eligible for Undo.
         print(f'could not release review links for {pane}: {exc}', file=sys.stderr)
+
+
+def release_agy_hooks(pane):
+    import agy_hooks
+    try:
+        agy_hooks.remove_pane(pane)
+    except Exception as exc:  # noqa: BLE001 - hook cleanup must never block close or Undo
+        # The pane is gone even if its per-launch hooks folder could not be removed.
+        agy_hooks._warn(f'could not remove Antigravity hooks folder for {pane}: {exc}')
 
 
 def _panes(run):
@@ -269,6 +279,11 @@ class Closer:
             except Exception as exc:
                 print(f'helper close audit failed: {exc!r}', file=sys.stderr)
         self.since = {key: when for key, when in self.since.items() if key in seen}
+        try:
+            import agy_hooks
+            agy_hooks.reap_exited(entries, run=run)
+        except Exception as exc:  # noqa: BLE001 - hook reaping must never disrupt helper sweep
+            agy_hooks._warn(f'agy_hooks sweep failed: {exc!r}')
         return closed
 
     def _still_quiet(self, pane, placement, entry, status, watching, run, lock, worker=None):

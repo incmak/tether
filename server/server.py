@@ -6401,6 +6401,11 @@ if __name__ == '__main__':
     share_api.get_store()  # Reconcile private storage before accepting requests.
     # Staging copies that a stopped delete left can hold private words.
     command_history.clear_leftovers()
+    import agy_hooks
+    try:
+        agy_hooks.cleanup_stale()
+    except Exception as exc:
+        agy_hooks._warn(f'agy_hooks startup cleanup skipped: {type(exc).__name__}')
     import atexit
     import browser
     import pane_view

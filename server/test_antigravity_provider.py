@@ -413,21 +413,29 @@ class AntigravityProviderTest(unittest.TestCase):
         self.assertEqual(list(self.folder.iterdir()), [])
 
     def test_terminal_command_quotes_paths_and_never_contains_the_key(self):
+        import agy_hooks
+        import paths
         provider.save_key(FAKE_KEY)
         entry = {'id': '%1', 'agent': 'shell'}
         run = Mock()
         script = self.folder / 'script with a space' / 'agy_gemini.sh'
         import spend_guard
+        nonce = 'a' * 32
+        hooks_dir = paths.agy_hooks() / f'pane-1-{nonce}'
         # The proxy gets the cost guard's ledger folder in the environment (B1203 phase 3a).
         words = ['TETHER_AGY_DEFAULT_MODE=1', f'{spend_guard.LEDGER_ENV}={spend_guard.gemini_ledger()}',
-                 'sh', str(script), str(self.key)]
+                 'sh', str(script), str(self.key), '--add-dir', str(hooks_dir)]
         command = shlex.join(words)
         with patch.object(terminal_input, '__file__', str(script.with_name('terminal_input.py'))), \
+                patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce), \
                 patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', '$ ' + command]):
             terminal_input.start_agent(entry, 'antigravity', run=run, credential='gemini-key')
-        typed = run.call_args_list[0].kwargs['input'].decode()
+        load_call = next(call for call in run.call_args_list if 'load-buffer' in call.args[0])
+        typed = load_call.kwargs['input'].decode()
         self.assertEqual(shlex.split(typed), words)
         self.assertNotIn(FAKE_KEY, typed)
+        self.assertTrue((hooks_dir / '.agents' / 'hooks.json').is_file())
+        agy_hooks.remove_pane('%1')
         for agent, credential in (('antigravity', 'unknown'), ('claude', 'gemini-key'), ('codex', 'gemini-key')):
             with self.assertRaisesRegex(ValueError, 'Antigravity credential'):
                 terminal_input.start_agent(entry, agent, run=run, credential=credential)

@@ -353,6 +353,7 @@ def close_task(pane, tree, close_children, plan, snapshots, server, *, recheck=N
             def recover():
                 auto_resume.forget_pane(member, run=tree.run)
                 helper_close.release_reviews(member)
+                helper_close.release_agy_hooks(member)
 
             journal.kill(member, tree.run, close_member, actions, recover)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:

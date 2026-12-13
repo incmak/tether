@@ -66,16 +66,20 @@ class NeonStartAndPaidGateTests(RolesBase):
         request = agent_tabs._start_request(parsed, self.caller)
         self.assertEqual((request['agent'], request['launch_role']), ('antigravity', 'new-tabs'))
         self.assertNotIn('credential', request)
+        import agy_hooks
+        nonce = 'a' * 32
+        hooks_dir = paths.agy_hooks() / f'pane-21-{nonce}'
         with (patch.object(provider, 'status', return_value={'agy_installed': True}),
               patch.object(antigravity_models, 'models', return_value=[{'id': 'gemini-4-neon-high'}]),
               patch.object(delegate, 'new_window_after', return_value='%21'),
-              patch.object(delegate, 'write_prompt', return_value=Path('/tmp/p.md'))):
+              patch.object(delegate, 'write_prompt', return_value=Path('/tmp/p.md')),
+              patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce)):
             self.assertIs(delegate.validate(request, [self.caller]), self.caller)
             run = Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
             pane, _ = delegate.start(self.caller, request, str(self.folder), run=run)
         self.assertEqual(pane, '%21')
         typed = run.call_args_list[-2].args[0][-1]
-        self.assertEqual(typed, 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\' --model gemini-4-neon-high -i "$(cat /tmp/p.md)"')
+        self.assertEqual(typed, f'agy --mode auto --settings \'{{"showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(hooks_dir))} --model gemini-4-neon-high -i "$(cat /tmp/p.md)"')
 
     def test_plan_usage_gemini_key_route_applies_key_and_spend_guard(self):
         self.key.write_text(FAKE_KEY)
@@ -124,13 +128,17 @@ class NeonStartAndPaidGateTests(RolesBase):
                                                   'test': True, 'message': 'Probe'}, self.caller)
         self.assertNotIn('credential', test_default)
         self.assertNotIn('signin', test_default)
+        import agy_hooks
+        nonce = 'b' * 32
+        hooks_dir = paths.agy_hooks() / f'pane-22-{nonce}'
         with (patch.object(provider, 'status', return_value={'agy_installed': True}),
               patch.object(delegate, 'new_window_after', return_value='%22'),
-              patch.object(delegate, 'write_prompt', return_value=Path('/tmp/p.md'))):
+              patch.object(delegate, 'write_prompt', return_value=Path('/tmp/p.md')),
+              patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce)):
             self.assertIs(delegate.validate(test_default, [self.caller]), self.caller)
             run = Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
             delegate.start(self.caller, test_default, str(self.folder), run=run)
-        self.assertEqual(run.call_args_list[-2].args[0][-1], 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\' -i "$(cat /tmp/p.md)"')
+        self.assertEqual(run.call_args_list[-2].args[0][-1], f'agy --mode auto --settings \'{{"showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(hooks_dir))} -i "$(cat /tmp/p.md)"')
 
         # Stored Test-role choice of Antigravity on Vertex moves to Google sign-in unless --signin vertex is explicit.
         roles.set_role('test', choice('antigravity', provider.VERTEX, paid=False))
@@ -190,17 +198,21 @@ class NeonStartAndPaidGateTests(RolesBase):
         # When Google sign-in IS ready -> falls back to Google sign-in (free), even if Gemini spend guard is paused!
         token_file.write_text(json.dumps({'id_token_email': 'user@example.com'}))
         self.assertTrue(provider.google_ready())
+        import agy_hooks
+        nonce = 'c' * 32
+        hooks_dir = paths.agy_hooks() / f'pane-24-{nonce}'
         with (patch.object(provider, 'status', return_value={'agy_installed': True}),
               patch.object(antigravity_models, 'models', return_value=[{'id': 'google-only-model'}]) as models,
               patch.object(spend_guard, 'check', side_effect=AssertionError('free Google fallback must not check guard')),
               patch.object(delegate, 'new_window_after', return_value='%24'),
-              patch.object(delegate, 'write_prompt', return_value=Path('/tmp/rev.md'))):
+              patch.object(delegate, 'write_prompt', return_value=Path('/tmp/rev.md')),
+              patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce)):
             model_rev = dict(rev_req, model='google-only-model')
             self.assertIs(delegate.validate(model_rev, [self.caller]), self.caller)
             self.assertIsNone(delegate._launch_credential('antigravity', self.caller, model_rev))
             run = Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
             delegate.start(self.caller, model_rev, str(self.folder), run=run)
-        self.assertEqual(run.call_args_list[-2].args[0][-1], 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\' --dangerously-skip-permissions --sandbox --model google-only-model -i "$(cat /tmp/rev.md)"')
+        self.assertEqual(run.call_args_list[-2].args[0][-1], f'agy --mode auto --settings \'{{"showFeedbackSurvey":false}}\' --dangerously-skip-permissions --sandbox --add-dir {shlex.quote(str(hooks_dir))} --model google-only-model -i "$(cat /tmp/rev.md)"')
         self.assertEqual([c.args for c in models.call_args_list], [(None,), (None,)])
         # Ordinary (non-reviewer) task still uses Plan-usage Gemini API key + spend guard.
         task_req = agent_tabs._start_request({'session': self.caller['id'], 'agent': 'antigravity',
@@ -444,27 +456,37 @@ class SandboxDetectionAndModeTests(unittest.TestCase):
             self.assertIsNone(provider.pane_mode(42))
 
     def test_antigravity_command_and_start_agent_respect_sandbox_and_existing_mode(self):
-        with patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}):
+        import agy_hooks
+        nonce = 'd' * 32
+        hooks_dir = paths.agy_hooks() / f'pane-1-{nonce}'
+        add_dir = f' --add-dir {shlex.quote(str(hooks_dir))}'
+        with patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}), \
+                patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce):
             self.assertEqual(terminal_input.antigravity_command(None), 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\'')
             self.assertTrue(terminal_input.antigravity_command(provider.VERTEX).endswith(' --mode auto --settings \'{"showFeedbackSurvey":false}\''))
             entry = {'id': '%1', 'agent': 'shell'}
             run = Mock()
-            with patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', '$ agy --mode auto --settings \'{"showFeedbackSurvey":false}\'']):
+            typed = 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\'' + add_dir
+            with patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', '$ ' + typed]):
                 terminal_input.start_agent(entry, 'antigravity', run=run)
-            self.assertEqual(run.call_args_list[0].kwargs['input'], b'agy --mode auto --settings \'{"showFeedbackSurvey":false}\'')
+            load_call = next(c for c in run.call_args_list if 'load-buffer' in c.args[0])
+            self.assertEqual(load_call.kwargs['input'], typed.encode())
             # Explicit --mode in arguments is not duplicated; the tab still gets the survey setting (B1362).
             run.reset_mock()
-            typed = 'agy --settings \'{"showFeedbackSurvey":false}\' --mode plan'
+            typed = 'agy --settings \'{"showFeedbackSurvey":false}\'' + add_dir + ' --mode plan'
             with patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', '$ ' + typed]):
                 terminal_input.start_agent(entry, 'antigravity', run=run, arguments=('--mode', 'plan'))
-            self.assertEqual(run.call_args_list[0].kwargs['input'], typed.encode())
+            load_call = next(c for c in run.call_args_list if 'load-buffer' in c.args[0])
+            self.assertEqual(load_call.kwargs['input'], typed.encode())
             # A user --settings (JSON or a file) is the only --settings: Tether adds no second one.
             for arguments in (('--settings', '{"agentMode":"plan"}'), ('--settings=/tmp/agy.json',)):
                 run.reset_mock()
-                typed = shlex.join(('agy', *arguments))
+                typed = f'agy{add_dir} ' + shlex.join(arguments)
                 with patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', '$ ' + typed]):
                     terminal_input.start_agent(entry, 'antigravity', run=run, arguments=arguments)
-                self.assertEqual(run.call_args_list[0].kwargs['input'], typed.encode())
+                load_call = next(c for c in run.call_args_list if 'load-buffer' in c.args[0])
+                self.assertEqual(load_call.kwargs['input'], typed.encode())
+            agy_hooks.remove_pane('%1')
         with patch.object(provider, 'sandbox_status', return_value={'available': False, 'mode': 'default', 'reason': 'no'}):
             self.assertEqual(terminal_input.antigravity_command(None), 'agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\'')
             self.assertTrue(terminal_input.antigravity_command(provider.VERTEX).endswith(
@@ -638,14 +660,19 @@ class AntigravityReviewLoopTests(unittest.TestCase):
         source = agy_entry(id='%12', thread=THREAD, pane_name='Neon work')
         self.assertIn('Antigravity chat', delegate.prompt_text(source, 'Task', 'claude', context=True))
         self.assertIn('Antigravity tab', delegate.reviewer_prompt(source, 'Check it', ''))
+        import agy_hooks
+        nonce = 'e' * 32
+        hooks_dir = paths.agy_hooks() / f'pane-30-{nonce}'
+        add_dir = f' --add-dir {shlex.quote(str(hooks_dir))}'
         with (patch.object(provider, 'launch', return_value=None),
               patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}),
               patch.object(delegate, 'new_window_after', return_value='%30'),
-              patch.object(delegate, 'write_prompt', return_value=Path('/tmp/rev.md'))):
+              patch.object(delegate, 'write_prompt', return_value=Path('/tmp/rev.md')),
+              patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce)):
             run = Mock(return_value=subprocess.CompletedProcess([], 0, '', ''))
             delegate.start(source, {'agent': 'antigravity', 'review': 'new', 'message': ''}, str(self.folder), run=run)
             typed = run.call_args_list[-2].args[0][-1]
-            self.assertEqual(typed, 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\' --dangerously-skip-permissions --sandbox --effort high -i "$(cat /tmp/rev.md)"')
+            self.assertEqual(typed, f'agy --mode auto --settings \'{{"showFeedbackSurvey":false}}\' --dangerously-skip-permissions --sandbox{add_dir} --effort high -i "$(cat /tmp/rev.md)"')
             # When model is specified, --effort is NOT added (mutually exclusive on agy).
             review_links.remove('%12', '%30')
             run.reset_mock()
@@ -653,7 +680,8 @@ class AntigravityReviewLoopTests(unittest.TestCase):
                 delegate.start(source, {'agent': 'antigravity', 'review': 'new', 'model': 'gemini-4-neon-high',
                                         'message': ''}, str(self.folder), run=run)
             typed = run.call_args_list[-2].args[0][-1]
-            self.assertEqual(typed, 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\' --dangerously-skip-permissions --sandbox --model gemini-4-neon-high -i "$(cat /tmp/rev.md)"')
+            self.assertEqual(typed, f'agy --mode auto --settings \'{{"showFeedbackSurvey":false}}\' --dangerously-skip-permissions --sandbox{add_dir} --model gemini-4-neon-high -i "$(cat /tmp/rev.md)"')
+            agy_hooks.remove_pane('%30')
 
     def test_end_to_end_review_loop_with_antigravity_worker_and_antigravity_reviewer(self):
         worker_log = self.folder / 'worker.jsonl'

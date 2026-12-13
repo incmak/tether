@@ -33,6 +33,11 @@ def main(args):
             raise OSError
         home.mkdir(mode=0o700, parents=True, exist_ok=True)
         env.update(vertex, HOME=str(home), AGY_CLI_DISABLE_AUTO_UPDATE='1', AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1')
+        # Keep Tether's non-credential context stores reachable from the Vertex home while HOME/XDG stay isolated.
+        env.setdefault('MOBILE_TMUX_CONFIG', str(provider.paths.CONFIG))
+        env.setdefault('TETHER_HOME', str(provider.paths.TETHER))
+        env.setdefault('MOBILE_TMUX_CACHE', str(provider.paths.CACHE))
+        env.setdefault('TETHER_AGY_HOOKS', str(provider.paths.agy_hooks()))
         for kind, path in (('CONFIG', '.config'), ('CACHE', '.cache'), ('DATA', '.local/share'), ('STATE', '.local/state')):
             folder = home / path
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)

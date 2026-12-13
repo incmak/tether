@@ -443,7 +443,7 @@ def agy_full_auto():
 
 
 def launch_command(entry, agent, path, name, *, context=False, profile=None, model=None, effort=None, credential=None,
-                   agent_started=False):
+                   agent_started=False, hooks_dir=None):
     """agent_started: an agent or a review opened this tab. Codex then hides its rate-limit model nudge, which nobody
     would answer (B1214). tether-codex adds the same flag on a resume in this pane (project_launch.agent_started_tab)."""
     if credential is not None and agent in ('claude', 'codex'):
@@ -464,7 +464,7 @@ def launch_command(entry, agent, path, name, *, context=False, profile=None, mod
         if agent_started:
             command += ' -c notice.hide_rate_limit_model_nudge=true'
     elif agent == 'antigravity':
-        command = antigravity_command(credential, full_auto=agent_started and agy_full_auto())
+        command = antigravity_command(credential, full_auto=agent_started and agy_full_auto(), hooks_dir=hooks_dir)
         if model is not None:
             command += f' --model {shlex.quote(model)}'
         if effort is not None:
@@ -536,14 +536,22 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
     if effort is None and review == 'new' and (agent in ('claude', 'codex')
                                                or agent == 'antigravity' and body.get('model') is None):
         effort = REVIEW_EFFORT
-    command = launch_command(entry, agent, path, name, context=context, profile=profile, model=body.get('model'),
-                             effort=effort, credential=credential,
-                             agent_started=owner is not None or review == 'new')
-    start_head = review_scope.head(folder) if review == 'source' else None
+    import agy_hooks
+    hooks_dir = agy_hooks.prepare_launch(pane, run=run) if agent == 'antigravity' else None
+    if hooks_dir is not None and any(ord(char) < 32 or ord(char) == 127 for char in str(hooks_dir)):
+        agy_hooks._warn('agy_hooks: hooks path contains control characters; launching without hooks')
+        agy_hooks.clear_launch(pane, run=run)
+        hooks_dir = None
     try:
+        command = launch_command(entry, agent, path, name, context=context, profile=profile, model=body.get('model'),
+                                 effort=effort, credential=credential,
+                                 agent_started=owner is not None or review == 'new', hooks_dir=hooks_dir)
+        start_head = review_scope.head(folder) if review == 'source' else None
         # The pty buffers input even while the new shell starts.
         run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
         run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'], check=True, capture_output=True, timeout=5)
+        if hooks_dir is not None:
+            agy_hooks.bind_launch_process(pane, hooks_dir, run=run)
         if review == 'new':
             review_links.add(worker=entry['id'], reviewer=pane, reviewer_thread=None,
                              name=source_title(entry), agent=entry['agent'], seen_working=True,
@@ -553,6 +561,8 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
             review_links.add(worker=pane, reviewer=entry['id'], reviewer_thread=helper_tabs._thread(entry),
                              name=name, agent=agent, source=True, done_base=start_head)
     except Exception as exc:
+        if hooks_dir is not None:
+            agy_hooks.clear_launch(pane, run=run)
         if review:
             try:
                 helper_close.close_pane(pane, run)
@@ -602,6 +612,7 @@ def first_task(value, models=None):
 
 def launch_in(pane, task, run=subprocess.run):
     """Start the agent of a checked first task in a fresh pane (a new session's only tab). Returns the tab name."""
+    import agy_hooks
     agent = task['agent']
     profile = codex_provider.launch_profile() if agent == 'codex' else None
     _check_profile(profile)
@@ -612,8 +623,20 @@ def launch_in(pane, task, run=subprocess.run):
          'set-option', '-p', '-t', pane, '@chat_name_at', str(int(time.time() * 1000))],
         check=True, capture_output=True, timeout=5)
     path = write_prompt(task['message'].strip())
-    command = launch_command(None, agent, path, name, profile=profile, model=task.get('model'),
-                             effort=task.get('effort'), credential=credential)
-    run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
-    run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'], check=True, capture_output=True, timeout=5)
+    hooks_dir = agy_hooks.prepare_launch(pane, run=run) if agent == 'antigravity' else None
+    if hooks_dir is not None and any(ord(char) < 32 or ord(char) == 127 for char in str(hooks_dir)):
+        agy_hooks._warn('agy_hooks: hooks path contains control characters; launching without hooks')
+        agy_hooks.clear_launch(pane, run=run)
+        hooks_dir = None
+    try:
+        command = launch_command(None, agent, path, name, profile=profile, model=task.get('model'),
+                                 effort=task.get('effort'), credential=credential, hooks_dir=hooks_dir)
+        run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
+        run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'], check=True, capture_output=True, timeout=5)
+        if hooks_dir is not None:
+            agy_hooks.bind_launch_process(pane, hooks_dir, run=run)
+    except Exception:
+        if hooks_dir is not None:
+            agy_hooks.clear_launch(pane, run=run)
+        raise
     return name

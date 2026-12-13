@@ -1,0 +1,1088 @@
+"""Per-launch Antigravity hook folders bound to one Tether agent and conversation (B1427).
+
+Antigravity CLI 1.5.30 rejects hooks in --settings, so Tether hands each agy tab
+its own read-only folder via --add-dir containing only .agents/hooks.json.
+Each folder lives under paths.agy_hooks() as pane-<digits>-<32hex> (dir 0500,
+.agents 0500, hooks.json 0400), records its birth inode identity at creation
+(both in @tether_agy_launch and in a private birth registry under paths.CACHE),
+binds to the launched agy process (pid + start time) at launch time (refusing
+every hook while that identity is unknown), binds to its first conversation id,
+and verifies birth inodes before any cleanup chmod or unlink.
+"""
+from contextlib import ExitStack, contextmanager
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+import file_lock
+import paths
+import procinfo
+
+OPTION = '@tether_agy_launch'
+PANE_RE = re.compile(r'^%([0-9]+)$')
+NONCE_RE = re.compile(r'^[0-9a-f]{32}$')
+DIR_RE = re.compile(r'^pane-([0-9]+)-([0-9a-f]{32})$')
+CID_RE = re.compile(r'^[a-zA-Z0-9-]+$')
+START_RE = re.compile(r'^[0-9]+(?:\.[0-9]{6})?$')
+EVENTS = ('SessionStart', 'PreInvocation')
+TIMEOUT = 5
+HOOK_SCRIPT = Path(__file__).resolve().with_name('claude_hooks.py')
+_NO_SERVER_RE = re.compile(r'^no server running(?:\s+on\s+.+)?$', re.IGNORECASE)
+_OPEN_DIR = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
+_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+_OPEN_RO_FILE = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | _NOFOLLOW
+_MAX_ANCESTOR_DEPTH = 32
+_SHELL_NAMES = frozenset({'sh', 'dash', 'bash', 'zsh', 'fish', 'ksh', 'csh', 'tcsh'})
+_UNBOUND_REAP_GRACE = 5.0
+_BIND_TIMEOUT = 3.0
+_BIND_POLL = 0.025
+_BIRTH_FILE = 'agy-hooks-birth.json'
+_BIRTH_KEYS = ('dir_dev', 'dir_ino', 'agents_dev', 'agents_ino', 'hooks_dev', 'hooks_ino')
+_PREPARED_SHELLS = {}  # str(launch_path) -> (pane_pid, pane_start) from prepare_launch
+
+
+def _warn(message):
+    """Best-effort stderr logging: a failing stderr write must never break a launch or close."""
+    try:
+        print(message, file=sys.stderr)
+    except Exception:  # noqa: BLE001 - diagnostics must never escape
+        pass
+
+
+def parse_folder_name(name):
+    """Return ('%N', nonce) for a Tether launch folder name, or None."""
+    if not isinstance(name, str):
+        return None
+    match = DIR_RE.fullmatch(name)
+    if not match:
+        return None
+    return f'%{match.group(1)}', match.group(2)
+
+
+def _check_owned_dir(fd, path_label, *, allowed_uids=None):
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode):
+        raise NotADirectoryError(f'Not a directory: {path_label}')
+    uid = os.getuid()
+    allowed = (uid,) if allowed_uids is None else allowed_uids
+    if st.st_uid not in allowed:
+        raise PermissionError(f'Directory not owned by current user: {path_label}')
+    return st
+
+
+def _trusted_parts(root):
+    """Validate root lexically BEFORE any normalization: absolute path, no '.' or '..' components."""
+    text = os.fspath(root)
+    if not isinstance(text, str) or not text or not os.path.isabs(text) or '\x00' in text:
+        raise ValueError(f'Hooks root must be absolute: {root}')
+    raw_parts = [part for part in text.split('/') if part]
+    if not raw_parts:
+        raise ValueError('Hooks root cannot be /.')
+    if any(part in ('.', '..') for part in raw_parts):
+        raise ValueError(f'Hooks root must not contain relative components: {root}')
+    if sys.platform == 'darwin' and raw_parts[0] in ('tmp', 'var'):
+        raw_parts = ['private', *raw_parts]
+    return Path('/' + '/'.join(raw_parts)), raw_parts
+
+
+def _open_root(base=None, *, create=False):
+    """Open paths.agy_hooks() safely from '/' with O_NOFOLLOW at every component.
+
+    Rejects '..' and '.' before normalization, refuses any symlinked ancestor for both
+    normal and Vertex environments, and never changes permissions on a redirected path.
+    """
+    raw_root = paths.agy_hooks() if base is None else base
+    root, parts = _trusted_parts(raw_root)
+    fd = os.open('/', _OPEN_DIR)
+    try:
+        slash_st = os.fstat(fd)
+        if not stat.S_ISDIR(slash_st.st_mode):
+            raise NotADirectoryError('Not a directory: /')
+        uid = os.getuid()
+        # Top-level system mounts (/tmp, /home) map host uid 0 to 65534 (overflowuid) inside Linux user namespaces.
+        top_uids = (0, uid, 65534)
+        ancestor_uids = (0, uid)
+        last = len(parts) - 1
+        for index, part in enumerate(parts):
+            created_here = False
+            try:
+                next_fd = os.open(part, _OPEN_DIR, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(part, 0o700, dir_fd=fd)
+                created_here = True
+                next_fd = os.open(part, _OPEN_DIR, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+            allowed = None if (index == last or created_here) else (top_uids if index == 0 else ancestor_uids)
+            st = _check_owned_dir(fd, part, allowed_uids=allowed)
+            if index == 0 and st.st_uid == 65534 and (st.st_mode & 0o002) and not (st.st_mode & stat.S_ISVTX):
+                raise PermissionError(f'Directory not owned by current user: {part}')
+        if create:
+            st = os.fstat(fd)
+            if st.st_mode & 0o077:
+                os.fchmod(fd, 0o700)
+        return fd, root
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+_LOCK_THREADS = threading.RLock()
+_LOCK_DEPTH = 0
+
+
+def _lock_path():
+    paths.CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return paths.CACHE / 'agy-hooks.lock'
+
+
+@contextmanager
+def _hook_lock():
+    """Reentrant thread + process exclusive lock for @tether_agy_launch and the birth registry."""
+    global _LOCK_DEPTH
+    with _LOCK_THREADS, ExitStack() as stack:
+        if _LOCK_DEPTH == 0:
+            stack.enter_context(file_lock.exclusive(_lock_path()))
+        _LOCK_DEPTH += 1
+        try:
+            yield
+        finally:
+            _LOCK_DEPTH -= 1
+
+
+def _birth_store_path():
+    return paths.CACHE / _BIRTH_FILE
+
+
+def _valid_birth(birth):
+    return (isinstance(birth, dict)
+            and all(type(birth.get(key)) is int and birth[key] >= 0 for key in _BIRTH_KEYS))
+
+
+def _birth_key(base_st, name):
+    return f'{base_st.st_dev}:{base_st.st_ino}:{name}'
+
+
+def _read_birth_map():
+    path = _birth_store_path()
+    try:
+        fd = os.open(path, _OPEN_RO_FILE)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return {}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+            return {}
+        with os.fdopen(fd, 'r', encoding='utf-8') as stream:
+            fd = -1
+            data = json.load(stream)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not isinstance(data, dict):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(k, str) and _valid_birth(v)}
+
+
+def _write_birth_map(entries):
+    paths.CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = _birth_store_path()
+    fd, tmp = tempfile.mkstemp(dir=paths.CACHE, prefix='.agy-birth-')
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            fd = -1
+            json.dump(entries, stream, separators=(',', ':'), allow_nan=False)
+            stream.flush()
+        os.replace(tmp, target)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _save_birth(base_st, name, birth):
+    try:
+        with _hook_lock():
+            entries = _read_birth_map()
+            entries[_birth_key(base_st, name)] = dict(birth)
+            _write_birth_map(entries)
+    except OSError:
+        pass
+
+
+def _lookup_birth(base_st, name):
+    try:
+        with _hook_lock():
+            return _read_birth_map().get(_birth_key(base_st, name))
+    except OSError:
+        return None
+
+
+def _forget_birth(base_st, name):
+    try:
+        with _hook_lock():
+            entries = _read_birth_map()
+            if entries.pop(_birth_key(base_st, name), None) is not None:
+                _write_birth_map(entries)
+    except OSError:
+        pass
+
+
+def hook_command(launch_dir):
+    """Canonical hook command written into a launch folder's .agents/hooks.json."""
+    return shlex.join((paths.AGENT_PYTHON, str(HOOK_SCRIPT), 'agy', '--launch', str(launch_dir)))
+
+
+def hooks_payload(launch_dir):
+    """The .agents/hooks.json object for one per-launch folder."""
+    command = hook_command(launch_dir)
+    return {'tether': {event: [{'type': 'command', 'command': command, 'timeout': TIMEOUT}] for event in EVENTS}}
+
+
+def _remove_one(base_fd, name, expected_birth=None, *, partial=False):
+    """Safely remove one pane-<digits>-<nonce> folder ONLY after verifying its recorded birth identity.
+
+    Never chmods, unlinks, or rmdirs a directory or file whose (st_dev, st_ino) does not
+    match expected_birth. When expected_birth is None, looks up the birth registry; if no
+    birth identity is recorded, leaves the directory untouched.
+    """
+    if not DIR_RE.fullmatch(name):
+        return False
+    base_st = os.fstat(base_fd)
+    birth = expected_birth if expected_birth is not None else _lookup_birth(base_st, name)
+    if not isinstance(birth, dict):
+        return False
+    if not partial and not _valid_birth(birth):
+        return False
+    if partial and not (type(birth.get('dir_dev')) is int and type(birth.get('dir_ino')) is int):
+        return False
+    try:
+        launch_fd = os.open(name, _OPEN_DIR, dir_fd=base_fd)
+    except FileNotFoundError:
+        _forget_birth(base_st, name)
+        return False
+    agents_fd = None
+    has_hooks = False
+    try:
+        lst = _check_owned_dir(launch_fd, name)
+        if (lst.st_dev, lst.st_ino) != (birth['dir_dev'], birth['dir_ino']):
+            return False
+        # Verify .agents and hooks.json inodes BEFORE any chmod or unlink!
+        try:
+            agents_fd = os.open('.agents', _OPEN_DIR, dir_fd=launch_fd)
+        except FileNotFoundError:
+            agents_fd = None
+        if agents_fd is not None:
+            ast = _check_owned_dir(agents_fd, f'{name}/.agents')
+            if (ast.st_dev, ast.st_ino) != (birth.get('agents_dev'), birth.get('agents_ino')):
+                return False
+            try:
+                hooks_fd = os.open('hooks.json', _OPEN_RO_FILE, dir_fd=agents_fd)
+            except FileNotFoundError:
+                hooks_fd = None
+            if hooks_fd is not None:
+                try:
+                    hst = os.fstat(hooks_fd)
+                    if (not stat.S_ISREG(hst.st_mode) or hst.st_uid != os.getuid()
+                            or (hst.st_dev, hst.st_ino) != (birth.get('hooks_dev'), birth.get('hooks_ino'))):
+                        return False
+                    has_hooks = True
+                finally:
+                    os.close(hooks_fd)
+        elif not partial:
+            return False
+
+        # All existing objects match the recorded birth identity: now chmod and remove.
+        if agents_fd is not None:
+            os.fchmod(agents_fd, 0o700)
+            if has_hooks:
+                try:
+                    os.unlink('hooks.json', dir_fd=agents_fd)
+                except FileNotFoundError:
+                    pass
+            os.close(agents_fd)
+            agents_fd = None
+        os.fchmod(launch_fd, 0o700)
+        try:
+            os.rmdir('.agents', dir_fd=launch_fd)
+        except FileNotFoundError:
+            pass
+    finally:
+        if agents_fd is not None:
+            os.close(agents_fd)
+        os.close(launch_fd)
+    try:
+        os.rmdir(name, dir_fd=base_fd)
+    except FileNotFoundError:
+        _forget_birth(base_st, name)
+        return False
+    _forget_birth(base_st, name)
+    return True
+
+
+def create_launch_dir(pane, *, base=None, nonce=None):
+    """Create a read-only (0500/0400) per-launch hooks folder bound to pane + nonce.
+
+    Returns (launch_path, nonce, birth) where birth holds the exact (dev, ino) captured
+    from the open descriptors at creation time.
+    """
+    match = PANE_RE.fullmatch(pane) if isinstance(pane, str) else None
+    if not match:
+        raise ValueError(f'Invalid pane id: {pane!r}')
+    if nonce is None:
+        nonce = secrets.token_hex(16)
+    elif not isinstance(nonce, str) or not NONCE_RE.fullmatch(nonce):
+        raise ValueError('Invalid launch nonce.')
+    base_fd, root = _open_root(base, create=True)
+    base_st = os.fstat(base_fd)
+    folder_name = f'pane-{match.group(1)}-{nonce}'
+    launch_path = root / folder_name
+    partial_birth = {}
+    try:
+        os.mkdir(folder_name, 0o700, dir_fd=base_fd)
+        launch_fd = os.open(folder_name, _OPEN_DIR, dir_fd=base_fd)
+        try:
+            dir_st = _check_owned_dir(launch_fd, launch_path)
+            partial_birth['dir_dev'] = dir_st.st_dev
+            partial_birth['dir_ino'] = dir_st.st_ino
+            os.mkdir('.agents', 0o700, dir_fd=launch_fd)
+            agents_fd = os.open('.agents', _OPEN_DIR, dir_fd=launch_fd)
+            try:
+                agents_st = _check_owned_dir(agents_fd, launch_path / '.agents')
+                partial_birth['agents_dev'] = agents_st.st_dev
+                partial_birth['agents_ino'] = agents_st.st_ino
+                raw = (json.dumps(hooks_payload(launch_path), indent=2, allow_nan=False) + '\n').encode('utf-8')
+                hooks_fd = os.open('hooks.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600,
+                                   dir_fd=agents_fd)
+                try:
+                    hooks_st = os.fstat(hooks_fd)
+                    if not stat.S_ISREG(hooks_st.st_mode):
+                        raise OSError('hooks.json is not a regular file')
+                    if hooks_st.st_uid != os.getuid():
+                        raise PermissionError('hooks.json not owned by current user')
+                    partial_birth['hooks_dev'] = hooks_st.st_dev
+                    partial_birth['hooks_ino'] = hooks_st.st_ino
+                    view = memoryview(raw)
+                    written = 0
+                    while written < len(raw):
+                        written += os.write(hooks_fd, view[written:])
+                    os.fchmod(hooks_fd, 0o400)
+                finally:
+                    os.close(hooks_fd)
+                os.fchmod(agents_fd, 0o500)
+            finally:
+                os.close(agents_fd)
+            os.fchmod(launch_fd, 0o500)
+        finally:
+            os.close(launch_fd)
+        birth = {key: partial_birth[key] for key in _BIRTH_KEYS}
+        _save_birth(base_st, folder_name, birth)
+        return launch_path, nonce, birth
+    except BaseException:
+        if partial_birth:
+            try:
+                _remove_one(base_fd, folder_name, partial_birth, partial=True)
+            except OSError:
+                pass
+        raise
+    finally:
+        os.close(base_fd)
+
+
+def _valid_pid_start(pid, start):
+    return (type(pid) is int and pid > 1 and isinstance(start, str)
+            and START_RE.fullmatch(start) is not None)
+
+
+def _parse_record(raw):
+    """Parse and validate a @tether_agy_launch JSON record, or return None."""
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    nonce = data.get('nonce')
+    if not isinstance(nonce, str) or not NONCE_RE.fullmatch(nonce):
+        return None
+    if not _valid_birth(data):
+        return None
+    pane_pid, pane_start = data.get('pane_pid'), data.get('pane_start')
+    if pane_pid is not None or pane_start is not None:
+        if not _valid_pid_start(pane_pid, pane_start):
+            return None
+    agy_pid, agy_start = data.get('agy_pid'), data.get('agy_start')
+    if agy_pid is not None or agy_start is not None:
+        if not _valid_pid_start(agy_pid, agy_start):
+            return None
+    cid = data.get('conversation_id')
+    if cid is not None:
+        if agy_pid is None or not isinstance(cid, str) or not CID_RE.fullmatch(cid):
+            return None
+    return data
+
+
+def _serialize_record(record):
+    return json.dumps(record, separators=(',', ':'), allow_nan=False)
+
+
+def _pane_shell_identity(pane, run):
+    """Return (pane_pid, pane_start) for a live tmux pane, or (None, None) when unavailable."""
+    result = run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_id}\t#{pane_pid}'],
+                 capture_output=True, text=True, timeout=5)
+    rc = getattr(result, 'returncode', 0)
+    if isinstance(rc, int) and rc != 0:
+        raise RuntimeError(f'tmux display-message exited {rc}')
+    out = getattr(result, 'stdout', '')
+    if not isinstance(out, str) or '\t' not in out:
+        return None, None
+    fields = out.rstrip('\r\n').split('\t')
+    if len(fields) != 2 or not PANE_RE.fullmatch(fields[0]):
+        return None, None
+    found, pid_s = fields
+    if found != pane or not pid_s.isdigit():
+        raise RuntimeError(f'unexpected pane identity for {pane}')
+    pane_pid = int(pid_s)
+    try:
+        pane_start = procinfo.start_ticks(pane_pid)
+    except OSError:
+        return None, None
+    if not _valid_pid_start(pane_pid, pane_start):
+        return None, None
+    return pane_pid, pane_start
+
+
+def _process_alive(pid, start):
+    """True only when pid is currently alive with the exact recorded start time."""
+    if not _valid_pid_start(pid, start):
+        return False
+    try:
+        return procinfo.start_ticks(pid) == start
+    except OSError:
+        return False
+
+
+def _argv_has_launch_dir(argv, launch_dir, *, allow_gemini_wrapper=False):
+    """True when decoded argv carries --add-dir pointing at launch_dir."""
+    if not argv:
+        return False
+    base = os.path.basename(argv[0])
+    if base in _SHELL_NAMES:
+        if not (allow_gemini_wrapper and len(argv) >= 2 and os.path.basename(argv[1]) == 'agy_gemini.sh'):
+            return False
+    if any(os.path.basename(arg) == HOOK_SCRIPT.name for arg in argv[1:3]):
+        return False
+    target = os.path.normpath(launch_dir)
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg == '--':
+            break
+        if arg == '--add-dir' and i + 1 < len(argv):
+            if os.path.normpath(argv[i + 1]) == target:
+                return True
+            i += 2
+            continue
+        if arg.startswith('--add-dir='):
+            if os.path.normpath(arg.split('=', 1)[1]) == target:
+                return True
+        i += 1
+    return False
+
+
+def _read_ancestor_chain(start_pid=None):
+    """List of (pid, ppid, start_ticks, decoded_argv) walking upward from start_pid (default: parent)."""
+    pid = os.getppid() if start_pid is None else start_pid
+    chain = []
+    seen = set()
+    parents = procinfo.darwin_parents(1) if procinfo.DARWIN else None
+    for _ in range(_MAX_ANCESTOR_DEPTH):
+        if pid <= 1 or pid in seen:
+            break
+        seen.add(pid)
+        try:
+            if procinfo.DARWIN:
+                ppid = parents.get(pid, 0)
+                started = procinfo.start_ticks(pid)
+            else:
+                fields = procinfo.stat_fields(pid)
+                ppid, started = int(fields[1]), fields[19]
+            argv = [arg.decode(errors='replace') for arg in procinfo.argv(pid)]
+        except (OSError, ValueError, IndexError):
+            break
+        chain.append((pid, ppid, started, argv))
+        pid = ppid
+    return chain
+
+
+def _invoking_agy(launch_dir, pane_pid=None, pane_start=None, *, chain=None):
+    """Identify the live agy ancestor (pid, start_ticks) that spawned this hook under pane_pid."""
+    ancestors = _read_ancestor_chain() if chain is None else chain
+    if not ancestors:
+        return None
+    if pane_pid is not None:
+        pane_index = next(
+            (idx for idx, (pid, _, st, _) in enumerate(ancestors) if pid == pane_pid and st == pane_start),
+            None,
+        )
+        if pane_index is None:
+            return None
+        candidates = ancestors[:pane_index]
+    else:
+        candidates = ancestors
+    for pid, _, started, argv in candidates:
+        if _valid_pid_start(pid, started) and _argv_has_launch_dir(argv, launch_dir):
+            return pid, started
+    return None
+
+
+def _find_launched_process(pane_pid, pane_start, launch_dir):
+    """Find the live child/descendant (pid, start_ticks) under pane_pid carrying --add-dir launch_dir."""
+    if not _valid_pid_start(pane_pid, pane_start) or not _process_alive(pane_pid, pane_start):
+        return None
+    try:
+        if procinfo.DARWIN:
+            parents = procinfo.darwin_parents(1)
+            starts = {}
+        else:
+            parents = {}
+            starts = {}
+            for pid in procinfo.pids():
+                try:
+                    fields = procinfo.stat_fields(pid)
+                    parents[pid] = int(fields[1])
+                    starts[pid] = fields[19]
+                except (OSError, ValueError, IndexError):
+                    continue
+    except (OSError, subprocess.SubprocessError):
+        return None
+    children = {}
+    for pid, ppid in parents.items():
+        children.setdefault(ppid, []).append(pid)
+    # BFS from pane_pid so the outermost launched process (agy / agy_vertex.py / agy_gemini.sh) is found first.
+    queue = list(children.get(pane_pid, ()))
+    visited = set()
+    while queue:
+        pid = queue.pop(0)
+        if pid in visited:
+            continue
+        visited.add(pid)
+        try:
+            argv = [arg.decode(errors='replace') for arg in procinfo.argv(pid)]
+        except OSError:
+            argv = []
+        if _argv_has_launch_dir(argv, launch_dir, allow_gemini_wrapper=True):
+            try:
+                started = starts[pid] if pid in starts else procinfo.start_ticks(pid)
+            except OSError:
+                started = ''
+            if _valid_pid_start(pid, started):
+                return pid, started
+        queue.extend(children.get(pid, ()))
+    return None
+
+
+def _pane_has_launch_process(pane_pid, pane_start, launch_dir):
+    return _find_launched_process(pane_pid, pane_start, launch_dir) is not None
+
+
+def remove_pane(pane, *, base=None):
+    """Remove all birth-verified launch folders belonging to pane. Returns the number removed."""
+    if not isinstance(pane, str) or not PANE_RE.fullmatch(pane):
+        return 0
+    try:
+        base_fd, _ = _open_root(base, create=False)
+    except (FileNotFoundError, OSError, ValueError):
+        return 0
+    removed = 0
+    try:
+        for name in os.listdir(base_fd):
+            parsed = parse_folder_name(name)
+            if parsed is not None and parsed[0] == pane:
+                try:
+                    if _remove_one(base_fd, name):
+                        removed += 1
+                except OSError:
+                    pass
+    finally:
+        os.close(base_fd)
+    return removed
+
+
+def clear_launch(pane, run=None, *, base=None, only_if_present=False):
+    """Remove launch folders for pane and clear its @tether_agy_launch option. Never raises."""
+    removed = 0
+    try:
+        removed = remove_pane(pane, base=base)
+    except Exception as exc:  # noqa: BLE001 - hook cleanup must never break any launch or close
+        _warn(f'agy_hooks: could not remove launch folder for {pane}: {exc}')
+    if run is not None and isinstance(pane, str) and PANE_RE.fullmatch(pane):
+        if not only_if_present or removed:
+            try:
+                run([paths.TMUX, 'set-option', '-p', '-u', '-t', pane, OPTION],
+                    capture_output=True, text=True, timeout=5)
+            except Exception as exc:  # noqa: BLE001 - hook cleanup must never break any launch or close
+                _warn(f'agy_hooks: could not unset {OPTION} for {pane}: {exc}')
+    return removed
+
+
+def prepare_launch(pane, run=subprocess.run, *, base=None):
+    """Create a per-launch hooks folder for pane and bind its birth identity in @tether_agy_launch.
+
+    Never raises: on any error, logs best-effort, cleans up safely, and returns None so the
+    launch proceeds without hooks rather than failing the tab.
+    """
+    if not isinstance(pane, str) or not PANE_RE.fullmatch(pane):
+        return None
+    try:
+        pane_pid, pane_start = _pane_shell_identity(pane, run)
+    except Exception as exc:  # noqa: BLE001 - hook setup must never break a launch
+        _warn(f'agy_hooks: could not read pane identity for {pane}: {exc}')
+        return None
+    try:
+        remove_pane(pane, base=base)
+        launch_path, nonce, birth = create_launch_dir(pane, base=base)
+    except Exception as exc:  # noqa: BLE001 - hook setup must never break a launch
+        _warn(f'agy_hooks: could not create launch folder for {pane}: {exc}')
+        return None
+    record = {
+        'nonce': nonce,
+        **birth,
+        'pane_pid': pane_pid,
+        'pane_start': pane_start,
+        'agy_pid': None,
+        'agy_start': None,
+        'conversation_id': None,
+    }
+    try:
+        result = run([paths.TMUX, 'set-option', '-p', '-t', pane, OPTION, _serialize_record(record)],
+                     check=True, capture_output=True, text=True, timeout=5)
+        rc = getattr(result, 'returncode', 0)
+        if isinstance(rc, int) and rc != 0:
+            raise RuntimeError(f'tmux set-option exited {rc}')
+    except Exception as exc:  # noqa: BLE001 - hook setup must never break a launch
+        _warn(f'agy_hooks: could not bind launch folder for {pane}: {exc}')
+        try:
+            remove_pane(pane, base=base)
+        except Exception:  # noqa: BLE001 - never let secondary cleanup error escape
+            pass
+        return None
+    _PREPARED_SHELLS[str(launch_path)] = (pane_pid, pane_start)
+    return launch_path
+
+
+def bind_launch_process(pane, launch_dir, run=subprocess.run, *, base=None,
+                        timeout=_BIND_TIMEOUT, poll=_BIND_POLL, find_proc=None):
+    """Bind the launched agy process (pid + start time) in @tether_agy_launch right after launch.
+
+    Hooks refuse every invocation while agy_pid/agy_start is unknown, so a later process in
+    the same pane can never claim a folder left by an agent that exited before its first hook.
+    Best-effort: never raises into the launch path. Returns (agy_pid, agy_start) or None.
+    """
+    if launch_dir is None or not isinstance(pane, str) or not PANE_RE.fullmatch(pane):
+        return None
+    launch_key = os.fspath(launch_dir)
+    cached_shell = _PREPARED_SHELLS.pop(launch_key, None)
+    if find_proc is None and cached_shell == (None, None):
+        return None
+    parsed = parse_folder_name(os.path.basename(os.path.normpath(launch_key)))
+    if parsed is None or parsed[0] != pane:
+        return None
+    bound_nonce = parsed[1]
+    try:
+        shown = run([paths.TMUX, 'display-message', '-p', '-t', pane, f'#{{pane_id}}\t#{{pane_pid}}\t#{{{OPTION}}}'],
+                    capture_output=True, text=True, timeout=5)
+        rc = getattr(shown, 'returncode', 0)
+        out = getattr(shown, 'stdout', '')
+        if (isinstance(rc, int) and rc != 0) or not isinstance(out, str):
+            return None
+        fields = out.rstrip('\r\n').split('\t', 2)
+        if len(fields) != 3 or fields[0] != pane:
+            return None
+        record = _parse_record(fields[2])
+        if record is None or not hmac.compare_digest(record['nonce'], bound_nonce):
+            return None
+        if record['agy_pid'] is not None:
+            return record['agy_pid'], record['agy_start']
+        pane_pid, pane_start = record['pane_pid'], record['pane_start']
+        if pane_pid is None and find_proc is None:
+            return None
+        finder = _find_launched_process if find_proc is None else find_proc
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        found = None
+        while True:
+            found = finder(pane_pid, pane_start, os.fspath(launch_dir))
+            if found is not None or time.monotonic() >= deadline:
+                break
+            time.sleep(min(poll, max(0.0, deadline - time.monotonic())))
+        if found is None or not _valid_pid_start(*found):
+            return None
+        with _hook_lock():
+            latest = run([paths.TMUX, 'display-message', '-p', '-t', pane, f'#{{pane_id}}\t#{{{OPTION}}}'],
+                         capture_output=True, text=True, timeout=5)
+            lout = getattr(latest, 'stdout', '')
+            if (isinstance(getattr(latest, 'returncode', 0), int) and latest.returncode != 0) or not isinstance(lout, str):
+                return None
+            lfields = lout.rstrip('\r\n').split('\t', 1)
+            if len(lfields) != 2 or lfields[0] != pane:
+                return None
+            current = _parse_record(lfields[1])
+            if current is None or not hmac.compare_digest(current['nonce'], bound_nonce):
+                return None
+            if current['agy_pid'] is not None:
+                return current['agy_pid'], current['agy_start']
+            updated = dict(current, agy_pid=found[0], agy_start=found[1])
+            saved = run([paths.TMUX, 'set-option', '-p', '-t', pane, OPTION, _serialize_record(updated)],
+                        capture_output=True, text=True, timeout=5)
+            if isinstance(getattr(saved, 'returncode', 0), int) and saved.returncode != 0:
+                return None
+        return found
+    except Exception as exc:  # noqa: BLE001 - launch binding must never break a launch
+        _warn(f'agy_hooks: could not bind agy process for {pane}: {exc}')
+        return None
+
+
+def _is_no_server_error(stderr):
+    """True only when tmux's stderr is the exact 'no server running' diagnostic (not a socket path match)."""
+    if not isinstance(stderr, str):
+        return False
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    return len(lines) == 1 and _NO_SERVER_RE.fullmatch(lines[0]) is not None
+
+
+def _record_is_live(record, pane_pid_s, launch_path, *, is_alive=None, has_launch_proc=None):
+    """True while the bound agy process (or a launching agy process before bind finishes) is still alive."""
+    alive_fn = _process_alive if is_alive is None else is_alive
+    if record['agy_pid'] is not None:
+        return bool(alive_fn(record['agy_pid'], record['agy_start']))
+    if record['pane_pid'] is not None:
+        if pane_pid_s != str(record['pane_pid']) or not alive_fn(record['pane_pid'], record['pane_start']):
+            return False
+        proc_fn = _pane_has_launch_process if has_launch_proc is None else has_launch_proc
+        return bool(proc_fn(record['pane_pid'], record['pane_start'], str(launch_path)))
+    return False
+
+
+def cleanup_stale(run=subprocess.run, *, base=None, is_alive=None, has_launch_proc=None, now=None):
+    """Remove birth-verified launch folders whose pane or agent is no longer alive.
+
+    Only tmux's exact 'no server running' diagnostic proves the tmux server is absent;
+    any other tmux error preserves all folders. Never unsets a pane's option while keeping
+    its folder under the launch grace period.
+    """
+    try:
+        base_fd, root = _open_root(base, create=False)
+    except (FileNotFoundError, OSError, ValueError):
+        return 0
+    try:
+        names = [name for name in os.listdir(base_fd) if parse_folder_name(name) is not None]
+        if not names:
+            return 0
+        try:
+            result = run([paths.TMUX, 'list-panes', '-a', '-F', f'#{{pane_id}}\t#{{pane_pid}}\t#{{{OPTION}}}'],
+                         capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return 0
+        stale_pane_records = {}  # (pane_id, nonce) -> birth dict (or None)
+        malformed_panes = []
+        dead_bound = set()
+        if result.returncode == 0:
+            active = set()
+            for line in (result.stdout or '').splitlines():
+                parts = line.split('\t', 2)
+                if len(parts) != 3:
+                    continue
+                pane_id, pane_pid_s, raw_rec = parts
+                if not PANE_RE.fullmatch(pane_id) or not raw_rec:
+                    continue
+                record = _parse_record(raw_rec)
+                if record is None:
+                    malformed_panes.append(pane_id)
+                    continue
+                folder_name = f'pane-{pane_id[1:]}-{record["nonce"]}'
+                launch_path = root / folder_name
+                if _record_is_live(record, pane_pid_s, launch_path,
+                                   is_alive=is_alive, has_launch_proc=has_launch_proc):
+                    active.add((pane_id, record['nonce']))
+                else:
+                    key = (pane_id, record['nonce'])
+                    stale_pane_records[key] = {k: record[k] for k in _BIRTH_KEYS}
+                    if record['agy_pid'] is not None:
+                        dead_bound.add(key)
+        else:
+            if _is_no_server_error(result.stderr):
+                active = set()
+            else:
+                return 0
+        removed = 0
+        kept_under_grace = set()
+        for name in names:
+            parsed = parse_folder_name(name)
+            if parsed is not None and parsed not in active:
+                if now is not None and parsed not in dead_bound:
+                    try:
+                        st = os.stat(name, dir_fd=base_fd, follow_symlinks=False)
+                        if now - st.st_mtime < _UNBOUND_REAP_GRACE:
+                            kept_under_grace.add(parsed)
+                            continue
+                    except OSError:
+                        pass
+                try:
+                    if _remove_one(base_fd, name, expected_birth=stale_pane_records.get(parsed)):
+                        removed += 1
+                except OSError:
+                    pass
+        panes_to_unset = list(malformed_panes) + [
+            pane_id for (pane_id, nonce) in stale_pane_records
+            if (pane_id, nonce) not in kept_under_grace
+        ]
+        for pane_id in panes_to_unset:
+            try:
+                run([paths.TMUX, 'set-option', '-p', '-u', '-t', pane_id, OPTION],
+                    capture_output=True, text=True, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return removed
+    finally:
+        os.close(base_fd)
+
+
+def reap_exited(entries=(), run=subprocess.run, *, base=None, is_alive=None, has_launch_proc=None, now=None):
+    """Sweep during normal server operation: check every existing launch folder's bound pid/agent."""
+    try:
+        base_fd, _ = _open_root(base, create=False)
+    except (FileNotFoundError, OSError, ValueError):
+        return 0
+    try:
+        has_any = any(parse_folder_name(name) is not None for name in os.listdir(base_fd))
+    finally:
+        os.close(base_fd)
+    if not has_any:
+        return 0
+    return cleanup_stale(
+        run=run, base=base, is_alive=is_alive, has_launch_proc=has_launch_proc,
+        now=time.time() if now is None else now,
+    )
+
+
+def _default_tmux(*args):
+    return subprocess.run([paths.TMUX, *args], capture_output=True, text=True, timeout=2)
+
+
+def _verify_birth_files(base_fd, folder_name, raw_path, record):
+    """Verify launch_dir, .agents, and hooks.json match birth (dev, ino), owner uid, and exact modes."""
+    launch_fd = os.open(folder_name, _OPEN_DIR, dir_fd=base_fd)
+    try:
+        st = _check_owned_dir(launch_fd, folder_name)
+        if stat.S_IMODE(st.st_mode) != 0o500:
+            return False
+        if (st.st_dev, st.st_ino) != (record['dir_dev'], record['dir_ino']):
+            return False
+        lst = os.lstat(raw_path)
+        if stat.S_ISLNK(lst.st_mode) or (lst.st_dev, lst.st_ino) != (record['dir_dev'], record['dir_ino']):
+            return False
+        agents_fd = os.open('.agents', _OPEN_DIR, dir_fd=launch_fd)
+        try:
+            ast = _check_owned_dir(agents_fd, f'{folder_name}/.agents')
+            if stat.S_IMODE(ast.st_mode) != 0o500:
+                return False
+            if (ast.st_dev, ast.st_ino) != (record['agents_dev'], record['agents_ino']):
+                return False
+            hooks_fd = os.open('hooks.json', _OPEN_RO_FILE, dir_fd=agents_fd)
+            try:
+                hst = os.fstat(hooks_fd)
+                if not stat.S_ISREG(hst.st_mode) or hst.st_uid != os.getuid():
+                    return False
+                if stat.S_IMODE(hst.st_mode) != 0o400:
+                    return False
+                if (hst.st_dev, hst.st_ino) != (record['hooks_dev'], record['hooks_ino']):
+                    return False
+            finally:
+                os.close(hooks_fd)
+        finally:
+            os.close(agents_fd)
+    finally:
+        os.close(launch_fd)
+    return True
+
+
+def verify_launch(launch_dir, *, cid, env=os.environ, tmux=None, base=None, find_agy=None, is_alive=None):
+    """Verify that the launch-bound agy process and conversation own launch_dir.
+
+    Checks:
+    1. Valid folder name, conversation id, TMUX + TMUX_PANE match.
+    2. Trusted-anchor component-by-component O_NOFOLLOW walk from '/' (no '..' or symlinks).
+    3. Pane @tether_agy_launch JSON matches nonce + birth (dev, ino) + exact 0500/0500/0400 modes.
+    4. Launch-bound (agy_pid, agy_start) MUST already be recorded (refuses while unknown!), MUST
+       still be alive, and MUST match the invoking agy process; binds first conversation_id only
+       for that exact bound process, and retires dead launches cleanly after checking birth inodes.
+    """
+    if not isinstance(launch_dir, (str, os.PathLike)):
+        return None
+    if not isinstance(cid, str) or not CID_RE.fullmatch(cid):
+        return None
+    raw = os.fspath(launch_dir)
+    if not raw or not os.path.isabs(raw) or '\x00' in raw:
+        return None
+    if any(part in ('.', '..') for part in raw.split('/') if part):
+        return None
+    parsed = parse_folder_name(os.path.basename(raw.rstrip('/')))
+    if parsed is None:
+        return None
+    bound_pane, bound_nonce = parsed
+    if not env.get('TMUX') or env.get('TMUX_PANE') != bound_pane:
+        return None
+
+    tmux_fn = _default_tmux if tmux is None else tmux
+    alive_fn = _process_alive if is_alive is None else is_alive
+    folder_name = f'pane-{bound_pane[1:]}-{bound_nonce}'
+
+    try:
+        with _hook_lock():
+            try:
+                shown = tmux_fn('display-message', '-p', '-t', bound_pane,
+                                f'#{{pane_id}}\t#{{pane_pid}}\t#{{{OPTION}}}\t#{{pane_current_path}}')
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if shown.returncode != 0:
+                return None
+            fields = shown.stdout.rstrip('\r\n').split('\t', 3)
+            if len(fields) != 4:
+                return None
+            live_pane, live_pane_pid, raw_record, pane_cwd = fields
+            if live_pane != bound_pane:
+                return None
+            record = _parse_record(raw_record)
+            if record is None or not hmac.compare_digest(record['nonce'], bound_nonce):
+                return None
+
+            # Refuse every hook while the launched agy process identity is unknown!
+            if record['agy_pid'] is None or record['agy_start'] is None:
+                return None
+
+            if record['pane_pid'] is not None:
+                if live_pane_pid != str(record['pane_pid']) or not alive_fn(record['pane_pid'], record['pane_start']):
+                    return None
+
+            try:
+                base_fd, root = _open_root(base, create=False)
+            except (OSError, ValueError):
+                return None
+            canonical_launch = str(root / folder_name)
+            try:
+                birth = {k: record[k] for k in _BIRTH_KEYS}
+                if not alive_fn(record['agy_pid'], record['agy_start']):
+                    # The original bound agy process exited: retire record and birth-verified folder immediately.
+                    try:
+                        _remove_one(base_fd, folder_name, expected_birth=birth)
+                    except OSError:
+                        pass
+                    try:
+                        tmux_fn('set-option', '-p', '-u', '-t', bound_pane, OPTION)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    return None
+
+                if not _verify_birth_files(base_fd, folder_name, raw, record):
+                    return None
+
+                invoker = (find_agy or _invoking_agy)(canonical_launch, record['pane_pid'], record['pane_start'])
+                if invoker is None or invoker != (record['agy_pid'], record['agy_start']):
+                    return None
+
+                if record['conversation_id'] is None:
+                    bound_record = dict(record, conversation_id=cid)
+                    try:
+                        saved = tmux_fn('set-option', '-p', '-t', bound_pane, OPTION, _serialize_record(bound_record))
+                    except (OSError, subprocess.SubprocessError):
+                        return None
+                    if saved.returncode != 0:
+                        return None
+                elif record['conversation_id'] != cid:
+                    return None
+            except OSError:
+                return None
+            finally:
+                os.close(base_fd)
+    except OSError:
+        return None
+
+    return {
+        'pane': bound_pane,
+        'nonce': bound_nonce,
+        'launch_dir': canonical_launch,
+        'pane_cwd': pane_cwd,
+    }
+
+
+def _is_same_dir(candidate, launch_dir):
+    if not isinstance(candidate, str) or not candidate.startswith('/'):
+        return False
+    norm_c = os.path.normpath(candidate)
+    norm_l = os.path.normpath(launch_dir)
+    if norm_c == norm_l:
+        return True
+    try:
+        if os.path.samefile(norm_c, norm_l):
+            return True
+    except OSError:
+        pass
+    try:
+        return os.path.realpath(norm_c) == os.path.realpath(norm_l)
+    except OSError:
+        return False
+
+
+def _is_existing_dir(path):
+    if not isinstance(path, str) or not path.startswith('/') or '\x00' in path:
+        return False
+    try:
+        return os.path.isdir(path)
+    except OSError:
+        return False
+
+
+def resolve_project_cwd(data, launch_dir, pane_cwd=''):
+    """Resolve the project folder from workspacePaths[0] when it is an existing project directory,
+    else the pane folder; never reads data['cwd'] and never falls through to secondary workspaces.
+    """
+    workspaces = data.get('workspacePaths') if isinstance(data, dict) else None
+    if isinstance(workspaces, list) and workspaces:
+        first = workspaces[0]
+        if _is_existing_dir(first) and not _is_same_dir(first, launch_dir):
+            return first
+    if isinstance(pane_cwd, str) and pane_cwd.startswith('/') and not _is_same_dir(pane_cwd, launch_dir):
+        return pane_cwd
+    return ''
+
+
+def hooks_workspace_note(launch_dir):
+    """Tell the model that the extra --add-dir workspace is Tether's hook folder, not a project."""
+    return (
+        f"Tether added `{launch_dir}` to your Active Workspaces only to load Tether's per-session hooks "
+        "(`.agents/hooks.json`). It is Tether's hook folder, not a project workspace. Ignore it when choosing "
+        "files or workspaces and do not edit it."
+    )

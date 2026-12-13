@@ -1,0 +1,939 @@
+"""Tests for per-launch Antigravity --add-dir hook folders and context injection (B1427)."""
+import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import io
+import json
+import os
+from pathlib import Path
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+import agy_hooks
+import agy_vertex
+import antigravity_provider as provider
+import autonomy
+import backlog
+import claude_hooks
+import codex_level
+import delegate
+import groups
+import helper_close
+import paths
+import projects
+import prompt_context
+import terminal_input
+import undo
+
+
+def _ok(stdout='', returncode=0, stderr=''):
+    return subprocess.CompletedProcess([], returncode, stdout, stderr)
+
+
+def _record(nonce, birth, *, pane_pid=1000, pane_start='100', agy_pid=2000, agy_start='200', cid=None):
+    return {
+        'nonce': nonce,
+        **birth,
+        'pane_pid': pane_pid,
+        'pane_start': pane_start,
+        'agy_pid': agy_pid,
+        'agy_start': agy_start,
+        'conversation_id': cid,
+    }
+
+
+class LaunchFolderTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = self.tmp / 'agy-hooks'
+        self.enterContext(patch.object(paths, 'CACHE', self.tmp / 'cache'))
+
+    def test_create_launch_dir_sets_readonly_modes_birth_ids_and_valid_hooks_json(self):
+        launch_dir, nonce, birth = agy_hooks.create_launch_dir('%42', base=self.root)
+        self.assertEqual(launch_dir.parent, self.root)
+        self.assertEqual(launch_dir.name, f'pane-42-{nonce}')
+        self.assertRegex(nonce, r'^[0-9a-f]{32}$')
+
+        agents_dir = launch_dir / '.agents'
+        hooks_file = agents_dir / 'hooks.json'
+        lst_dir = os.lstat(launch_dir)
+        lst_agents = os.lstat(agents_dir)
+        lst_hooks = os.lstat(hooks_file)
+        self.assertEqual(stat.S_IMODE(lst_dir.st_mode), 0o500)
+        self.assertEqual(stat.S_IMODE(lst_agents.st_mode), 0o500)
+        self.assertEqual(stat.S_IMODE(lst_hooks.st_mode), 0o400)
+        self.assertEqual(birth, {
+            'dir_dev': lst_dir.st_dev, 'dir_ino': lst_dir.st_ino,
+            'agents_dev': lst_agents.st_dev, 'agents_ino': lst_agents.st_ino,
+            'hooks_dev': lst_hooks.st_dev, 'hooks_ino': lst_hooks.st_ino,
+        })
+        for st in (lst_dir, lst_agents, lst_hooks):
+            self.assertEqual(st.st_uid, os.getuid())
+
+        payload = json.loads(hooks_file.read_text(encoding='utf-8'))
+        self.assertEqual(list(payload.keys()), ['tether'])
+        self.assertEqual(set(payload['tether'].keys()), {'SessionStart', 'PreInvocation'})
+        expected_argv = [paths.AGENT_PYTHON, str(agy_hooks.HOOK_SCRIPT), 'agy', '--launch', str(launch_dir)]
+        for event in ('SessionStart', 'PreInvocation'):
+            handlers = payload['tether'][event]
+            self.assertEqual(len(handlers), 1)
+            self.assertEqual(handlers[0]['type'], 'command')
+            self.assertEqual(shlex.split(handlers[0]['command']), expected_argv)
+            self.assertEqual(handlers[0]['timeout'], agy_hooks.TIMEOUT)
+
+    def test_create_launch_dir_refuses_duplicate_o_excl(self):
+        nonce = 'a' * 32
+        first, _, _ = agy_hooks.create_launch_dir('%7', base=self.root, nonce=nonce)
+        with self.assertRaises(FileExistsError):
+            agy_hooks.create_launch_dir('%7', base=self.root, nonce=nonce)
+        self.assertTrue((first / '.agents' / 'hooks.json').is_file())
+
+    def test_rejects_dotdot_and_dot_before_normalization_and_never_chmods_parent(self):
+        """r2 Finding 4: reject '..' and '.' BEFORE normalization; never chmod a parent directory."""
+        victim = self.tmp / 'victim'
+        victim.mkdir(mode=0o755)
+        os.chmod(victim, 0o755)
+        sub = victim / 'sub'
+        sub.mkdir(mode=0o755)
+        for bad in (f'{victim}/sub/..', f'{victim}/..', f'{victim}/./agy-hooks', 'relative/agy-hooks'):
+            with self.subTest(base=bad):
+                with self.assertRaises(ValueError):
+                    agy_hooks.create_launch_dir('%1', base=bad)
+        self.assertEqual(stat.S_IMODE(os.lstat(victim).st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(os.lstat(sub).st_mode), 0o755)
+
+    def test_symlinked_ancestor_outside_home_is_refused_and_never_chmodded(self):
+        """r1 Finding 3: component-by-component O_NOFOLLOW from '/' for both normal and Vertex homes."""
+        real_dir = self.tmp / 'real-target'
+        real_dir.mkdir(mode=0o755)
+        real_hooks = real_dir / 'agy-hooks'
+        real_hooks.mkdir(mode=0o755)
+        os.chmod(real_hooks, 0o755)
+        before_mode = stat.S_IMODE(os.lstat(real_hooks).st_mode)
+
+        sym_parent = self.tmp / 'sym-ancestor'
+        sym_parent.symlink_to(real_dir)
+        redirected_root = sym_parent / 'agy-hooks'
+        vertex_home = self.tmp / 'vertex-home'
+        vertex_home.mkdir()
+        with patch.object(paths, 'HOME', vertex_home):
+            with self.assertRaises(OSError):
+                agy_hooks.create_launch_dir('%1', base=redirected_root)
+            self.assertEqual(stat.S_IMODE(os.lstat(real_hooks).st_mode), before_mode)
+
+            real_launch, nonce, birth = agy_hooks.create_launch_dir('%1', base=real_hooks)
+            rec = _record(nonce, birth)
+            tmux = Mock(return_value=_ok(f'%1\t1000\t{json.dumps(rec)}\t{self.tmp}'))
+            self.assertIsNone(agy_hooks.verify_launch(
+                redirected_root / real_launch.name,
+                cid='cid-1',
+                env={'TMUX': '/tmp/sock,1,0', 'TMUX_PANE': '%1'},
+                tmux=tmux,
+                base=redirected_root,
+                find_agy=lambda *_: (2000, '200'),
+                is_alive=lambda *_: True,
+            ))
+
+        self.root.mkdir(mode=0o700)
+        nonce2 = 'b' * 32
+        (self.root / f'pane-9-{nonce2}').symlink_to(real_dir)
+        with self.assertRaises(FileExistsError):
+            agy_hooks.create_launch_dir('%9', base=self.root, nonce=nonce2)
+
+    def test_cleanup_verifies_birth_inode_and_leaves_replaced_folder_untouched(self):
+        """r2 Finding 3: cleanup checks birth (dev, ino) before any chmod or unlink."""
+        orig, nonce, orig_birth = agy_hooks.create_launch_dir('%18', base=self.root)
+        # Keep orig inode allocated by moving it aside (needs temporary write bit to update '..'), then plant a replacement!
+        moved = self.tmp / 'kept-orig'
+        os.chmod(orig, 0o700)
+        orig.rename(moved)
+        os.mkdir(orig, 0o755)
+        os.mkdir(orig / '.agents', 0o755)
+        (orig / '.agents' / 'hooks.json').write_text('{"keep":"me"}\n', encoding='utf-8')
+        os.chmod(orig / '.agents' / 'hooks.json', 0o444)
+        os.chmod(orig / '.agents', 0o555)
+        os.chmod(orig, 0o555)
+        self.assertNotEqual(os.lstat(orig).st_ino, orig_birth['dir_ino'])
+
+        # Neither remove_pane nor cleanup_stale may chmod or unlink the replacement folder!
+        self.assertEqual(agy_hooks.remove_pane('%18', base=self.root), 0)
+        self.assertEqual(
+            agy_hooks.cleanup_stale(run=Mock(return_value=_ok(returncode=1, stderr='no server running')), base=self.root),
+            0,
+        )
+        self.assertEqual(stat.S_IMODE(os.lstat(orig).st_mode), 0o555)
+        self.assertEqual(stat.S_IMODE(os.lstat(orig / '.agents').st_mode), 0o555)
+        self.assertEqual((orig / '.agents' / 'hooks.json').read_text(encoding='utf-8'), '{"keep":"me"}\n')
+
+        # Restore write perms so TemporaryDirectory cleanup succeeds cleanly.
+        for p in (orig, orig / '.agents', moved, moved / '.agents'):
+            os.chmod(p, 0o700)
+
+    def test_fifo_at_birth_registry_or_hooks_json_never_blocks(self):
+        """r3 Finding 2: O_RDONLY|O_NONBLOCK|O_NOFOLLOW + S_ISREG prevents FIFO stalls on every read path."""
+        # 1. Real FIFO at birth registry (paths.CACHE / 'agy-hooks-birth.json')
+        birth_fifo = agy_hooks._birth_store_path()
+        birth_fifo.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(birth_fifo)
+        self.assertEqual(agy_hooks._read_birth_map(), {})
+        # All three launchers (antigravity, claude, codex) must complete immediately without blocking!
+        entry = {'id': '%19', 'agent': 'shell'}
+        run = Mock(return_value=_ok())
+        nonce_fifo = 'f' * 32
+        agy_fifo_dir = self.root / f'pane-19-{nonce_fifo}'
+        agy_typed = f'agy --mode auto --settings \'{{"showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(agy_fifo_dir))}'
+        with patch.object(paths, 'agy_hooks', return_value=self.root), \
+                patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce_fifo), \
+                patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}):
+            for agent, typed in (
+                ('antigravity', agy_typed),
+                ('claude', 'claude'),
+                ('codex', 'codex'),
+            ):
+                run.reset_mock()
+                with patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', f'$ {typed}']):
+                    terminal_input.start_agent(entry, agent, run=run)
+                self.assertTrue(any('send-keys' in c.args[0] and c.args[0][-1] == 'Enter' for c in run.call_args_list))
+            agy_hooks.remove_pane('%19', base=self.root)
+            if birth_fifo.exists():
+                birth_fifo.unlink()
+
+        # 2. Real FIFO replacing hooks.json in both _remove_one (remove_pane) and _verify_birth_files (verify_launch)
+        launch_dir, nonce, birth = agy_hooks.create_launch_dir('%23', base=self.root)
+        agents_dir = launch_dir / '.agents'
+        hooks_path = agents_dir / 'hooks.json'
+        os.chmod(launch_dir, 0o700)
+        os.chmod(agents_dir, 0o700)
+        hooks_path.unlink()
+        os.mkfifo(hooks_path, 0o400)
+        os.chmod(agents_dir, 0o500)
+        os.chmod(launch_dir, 0o500)
+        self.assertTrue(stat.S_ISFIFO(os.lstat(hooks_path).st_mode))
+
+        # remove_pane must return immediately without blocking and leave the FIFO untouched.
+        self.assertEqual(agy_hooks.remove_pane('%23', base=self.root), 0)
+        self.assertTrue(stat.S_ISFIFO(os.lstat(hooks_path).st_mode))
+
+        # verify_launch must return None immediately without blocking.
+        rec = _record(nonce, birth, pane_pid=1000, pane_start='100', agy_pid=2000, agy_start='200')
+        tmux = Mock(return_value=_ok(f'%23\t1000\t{json.dumps(rec)}\t{self.tmp}'))
+        self.assertIsNone(agy_hooks.verify_launch(
+            launch_dir, cid='conv-fifo',
+            env={'TMUX': '/tmp/sock,1,0', 'TMUX_PANE': '%23'},
+            tmux=tmux, base=self.root,
+            find_agy=lambda *_: (2000, '200'), is_alive=lambda *_: True,
+        ))
+
+        os.chmod(launch_dir, 0o700)
+        os.chmod(agents_dir, 0o700)
+
+    def test_create_and_verify_refuse_foreign_owner_uid(self):
+        launch_dir, nonce, birth = agy_hooks.create_launch_dir('%5', base=self.root)
+        rec = _record(nonce, birth)
+        real_fstat = os.fstat
+
+        def foreign_fstat(fd):
+            st = real_fstat(fd)
+            vals = list(st)
+            vals[stat.ST_UID] = os.getuid() + 1
+            return os.stat_result(vals)
+
+        with patch.object(agy_hooks.os, 'fstat', side_effect=foreign_fstat):
+            with self.assertRaises(PermissionError):
+                agy_hooks.create_launch_dir('%6', base=self.root)
+            tmux = Mock(return_value=_ok(f'%5\t1000\t{json.dumps(rec)}\t{self.tmp}'))
+            self.assertIsNone(agy_hooks.verify_launch(
+                launch_dir, cid='cid-1', env={'TMUX': '/tmp/sock,1,0', 'TMUX_PANE': '%5'},
+                tmux=tmux, base=self.root, find_agy=lambda *_: (2000, '200'), is_alive=lambda *_: True))
+
+    def test_remove_pane_helper_close_undo_session_close_and_redo_remove_launch_dirs(self):
+        d11, _, _ = agy_hooks.create_launch_dir('%11', base=self.root)
+        d12, _, _ = agy_hooks.create_launch_dir('%12', base=self.root)
+        with patch.object(paths, 'agy_hooks', return_value=self.root), \
+                patch.object(helper_close.auto_resume, 'forget_pane'), \
+                patch.object(helper_close.groups, 'closing'), \
+                patch.object(helper_close, 'release_reviews'):
+            helper_close.close_pane('%11', Mock(return_value=_ok()))
+        self.assertFalse(d11.exists())
+        self.assertTrue(d12.exists())
+
+        d15, _, _ = agy_hooks.create_launch_dir('%15', base=self.root)
+        with patch.object(paths, 'agy_hooks', return_value=self.root), \
+                patch.object(undo.auto_resume, 'forget_pane'), \
+                patch.object(undo.helper_close, 'release_reviews'), \
+                patch.object(undo, '_journal_close', side_effect=lambda *a: a[7]()):
+            undo.close_tab('%15', Mock(), None, 'Test tab')
+        self.assertFalse(d15.exists())
+
+        d21, _, _ = agy_hooks.create_launch_dir('%21', base=self.root)
+        d22, _, _ = agy_hooks.create_launch_dir('%22', base=self.root)
+        with patch.object(paths, 'agy_hooks', return_value=self.root), \
+                patch.object(undo.helper_close, 'release_reviews') as rev, \
+                patch.object(undo, '_journal_close', side_effect=lambda *a, **kw: a[6]()):
+            undo.close_session('$1', Mock(), None, ['%21', '%22'], Mock())
+        self.assertEqual(rev.call_count, 2)
+        self.assertFalse(d21.exists())
+        self.assertFalse(d22.exists())
+
+        d31, _, _ = agy_hooks.create_launch_dir('%31', base=self.root)
+        env = Mock()
+        with patch.object(paths, 'agy_hooks', return_value=self.root), \
+                patch.object(undo.auto_resume, 'forget_pane'), \
+                patch.object(undo.helper_close, 'release_reviews'):
+            undo._redo_pane_cleanup('%31', env)
+        self.assertFalse(d31.exists())
+
+    def test_cleanup_stale_exact_no_server_diagnostic_reap_exited_and_grace_period(self):
+        """r2 Backlog 6 + Backlog 8: exact 'no server running' match, sweep checks bound pid even on agy panes, grace keeps record."""
+        live_dir, live_nonce, live_birth = agy_hooks.create_launch_dir('%20', base=self.root)
+        dead_agy_dir, dead_agy_nonce, dead_agy_birth = agy_hooks.create_launch_dir('%21', base=self.root)
+        fresh_unbound_dir, fresh_nonce, fresh_birth = agy_hooks.create_launch_dir('%22', base=self.root)
+        unrelated = self.root / 'keep-me'
+        unrelated.mkdir()
+
+        # Socket path containing 'no server running' with Permission denied / Connection refused MUST NOT clean!
+        for fake_err in (
+            'error connecting to /tmp/no server running/sock (Permission denied)',
+            'error connecting to /tmp/no server running/sock (Connection refused)',
+            'no server running\nextra error line',
+        ):
+            with self.subTest(stderr=fake_err):
+                run_err = Mock(return_value=_ok(returncode=1, stderr=fake_err))
+                self.assertEqual(agy_hooks.cleanup_stale(run=run_err, base=self.root), 0)
+                self.assertTrue(live_dir.exists())
+
+        # reap_exited checks bound pid EVEN WHEN entries still report agent == 'antigravity'!
+        # And the 5-second grace period for %22 keeps BOTH fresh_unbound_dir AND its @tether_agy_launch option!
+        live_rec = _record(live_nonce, live_birth, agy_pid=2000, agy_start='200', cid='cid-live')
+        dead_rec = _record(dead_agy_nonce, dead_agy_birth, agy_pid=3000, agy_start='300', cid='cid-dead')
+        fresh_rec = _record(fresh_nonce, fresh_birth, agy_pid=None, agy_start=None, cid=None)
+        sweep_run = Mock(return_value=_ok(
+            f'%20\t1000\t{json.dumps(live_rec)}\n'
+            f'%21\t1001\t{json.dumps(dead_rec)}\n'
+            f'%22\t1002\t{json.dumps(fresh_rec)}\n'
+        ))
+        entries = [
+            {'id': '%20', 'agent': 'antigravity'},
+            {'id': '%21', 'agent': 'antigravity'},  # replacement agy still shows antigravity!
+            {'id': '%22', 'agent': 'antigravity'},
+        ]
+        removed = agy_hooks.reap_exited(
+            entries, run=sweep_run, base=self.root,
+            is_alive=lambda pid, st: (pid, st) in {(2000, '200'), (1002, '100')},
+            has_launch_proc=lambda *_: False,
+            now=time.time(),
+        )
+        self.assertEqual(removed, 1)
+        self.assertTrue(live_dir.exists())
+        self.assertFalse(dead_agy_dir.exists())
+        self.assertTrue(fresh_unbound_dir.exists())
+        unset_panes = [c.args[0][5] for c in sweep_run.call_args_list if 'set-option' in c.args[0] and '-u' in c.args[0]]
+        self.assertEqual(unset_panes, ['%21'])  # %22 was NOT unset while kept under grace!
+
+        # Exact 'no server running on ...' diagnostic removes remaining launch folders.
+        nosrv_run = Mock(return_value=_ok(returncode=1, stderr='no server running on /tmp/tmux-1000/default'))
+        self.assertEqual(agy_hooks.cleanup_stale(run=nosrv_run, base=self.root), 2)
+        self.assertFalse(live_dir.exists())
+        self.assertFalse(fresh_unbound_dir.exists())
+        self.assertTrue(unrelated.exists())
+
+
+class LaunchBindingAndResolutionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = self.tmp / 'agy-hooks'
+        self.enterContext(patch.object(paths, 'CACHE', self.tmp / 'cache'))
+        self.launch_dir, self.nonce, self.birth = agy_hooks.create_launch_dir('%42', base=self.root)
+        self.env = {'TMUX': '/tmp/tmux.sock,123,0', 'TMUX_PANE': '%42'}
+        self.pane_dir = self.tmp / 'pane-project'
+        self.pane_dir.mkdir()
+        self.app_dir = self.tmp / 'app-project'
+        self.app_dir.mkdir()
+
+    def _stateful_tmux(self, initial_rec, *, pane='%42', pane_pid='1000', pane_cwd=None):
+        pane_cwd = str(self.pane_dir) if pane_cwd is None else pane_cwd
+        state = {'raw': json.dumps(initial_rec)}
+
+        def fake(*args):
+            if args[:1] == ('display-message',):
+                fmt = args[-1]
+                if fmt == f'#{{pane_id}}\t#{{{agy_hooks.OPTION}}}':
+                    return _ok(f'{pane}\t{state["raw"]}\n')
+                if fmt == f'#{{pane_id}}\t#{{pane_pid}}\t#{{{agy_hooks.OPTION}}}':
+                    return _ok(f'{pane}\t{pane_pid}\t{state["raw"]}\n')
+                return _ok(f'{pane}\t{pane_pid}\t{state["raw"]}\t{pane_cwd}\n')
+            if args[:1] == ('set-option',):
+                state['raw'] = '' if '-u' in args else args[-1]
+                return _ok('')
+            return _ok('')
+
+        return fake, state
+
+    def test_refuses_every_hook_while_process_unbound_and_binds_at_launch(self):
+        """r2 Finding 1: process is bound at launch, never by the first hook; unbound record refuses all hooks."""
+        unbound = _record(self.nonce, self.birth, pane_pid=1000, pane_start='100', agy_pid=None, agy_start=None, cid=None)
+        tmux, state = self._stateful_tmux(unbound)
+        alive = {(1000, '100'), (2000, '200'), (2001, '201')}
+        is_alive = lambda pid, st: (pid, st) in alive
+
+        # Before launch binding completes (agy_pid is None), EVERY hook is refused!
+        self.assertIsNone(agy_hooks.verify_launch(
+            self.launch_dir, cid='conv-1', env=self.env, tmux=tmux, base=self.root,
+            find_agy=lambda *_: (2000, '200'), is_alive=is_alive,
+        ))
+        self.assertIsNone(json.loads(state['raw'])['agy_pid'])
+
+        # Launch binds (2000, '200') via bind_launch_process!
+        bound_proc = agy_hooks.bind_launch_process(
+            '%42', self.launch_dir,
+            run=lambda argv, **kw: tmux(*argv[1:]),
+            base=self.root, timeout=0.0,
+            find_proc=lambda *_: (2000, '200'),
+        )
+        self.assertEqual(bound_proc, (2000, '200'))
+        rec = json.loads(state['raw'])
+        self.assertEqual((rec['agy_pid'], rec['agy_start'], rec['conversation_id']), (2000, '200', None))
+
+        # Suppose original agent (2000, '200') exits BEFORE its first hook succeeds!
+        # A second agent (2001, '201') in the same pane MUST be refused and the folder retired!
+        alive.remove((2000, '200'))
+        self.assertIsNone(agy_hooks.verify_launch(
+            self.launch_dir, cid='conv-hijack', env=self.env, tmux=tmux, base=self.root,
+            find_agy=lambda *_: (2001, '201'), is_alive=is_alive,
+        ))
+        self.assertFalse(self.launch_dir.exists())
+        self.assertEqual(state['raw'], '')
+
+    def test_bound_process_locks_to_first_conversation_and_refuses_other_conversations_or_processes(self):
+        bound = _record(self.nonce, self.birth, pane_pid=1000, pane_start='100', agy_pid=2000, agy_start='200', cid=None)
+        tmux, state = self._stateful_tmux(bound)
+        alive = {(1000, '100'), (2000, '200'), (2001, '201')}
+        is_alive = lambda pid, st: (pid, st) in alive
+
+        # First hook from the bound process locks conversation_id to 'conv-1'.
+        self.assertIsNotNone(agy_hooks.verify_launch(
+            self.launch_dir, cid='conv-1', env=self.env, tmux=tmux, base=self.root,
+            find_agy=lambda *_: (2000, '200'), is_alive=is_alive,
+        ))
+        self.assertEqual(json.loads(state['raw'])['conversation_id'], 'conv-1')
+
+        # Second hook from same bound process + same conversation passes.
+        self.assertIsNotNone(agy_hooks.verify_launch(
+            self.launch_dir, cid='conv-1', env=self.env, tmux=tmux, base=self.root,
+            find_agy=lambda *_: (2000, '200'), is_alive=is_alive,
+        ))
+
+        # Different conversation ID -> refused!
+        self.assertIsNone(agy_hooks.verify_launch(
+            self.launch_dir, cid='conv-2', env=self.env, tmux=tmux, base=self.root,
+            find_agy=lambda *_: (2000, '200'), is_alive=is_alive,
+        ))
+
+        # Different process or recycled PID -> refused!
+        for other in ((2001, '201'), (2000, '999')):
+            self.assertIsNone(agy_hooks.verify_launch(
+                self.launch_dir, cid='conv-1', env=self.env, tmux=tmux, base=self.root,
+                find_agy=lambda *_, o=other: o, is_alive=is_alive,
+            ))
+
+    def test_verify_launch_refuses_replaced_inode_and_relaxed_modes(self):
+        bound = _record(self.nonce, self.birth, pane_pid=1000, pane_start='100', agy_pid=2000, agy_start='200', cid=None)
+        tmux, _ = self._stateful_tmux(bound)
+        kw = dict(cid='conv-1', env=self.env, tmux=tmux, base=self.root,
+                  find_agy=lambda *_: (2000, '200'), is_alive=lambda *_: True)
+
+        # Relaxed hooks.json mode (0600) -> refused.
+        os.chmod(self.launch_dir, 0o700)
+        os.chmod(self.launch_dir / '.agents', 0o700)
+        os.chmod(self.launch_dir / '.agents' / 'hooks.json', 0o600)
+        os.chmod(self.launch_dir / '.agents', 0o500)
+        os.chmod(self.launch_dir, 0o500)
+        self.assertIsNone(agy_hooks.verify_launch(self.launch_dir, **kw))
+
+        # Relaxed dir mode (0700) -> refused.
+        os.chmod(self.launch_dir, 0o700)
+        os.chmod(self.launch_dir / '.agents', 0o700)
+        os.chmod(self.launch_dir / '.agents' / 'hooks.json', 0o400)
+        self.assertIsNone(agy_hooks.verify_launch(self.launch_dir, **kw))
+
+        # Replaced dir with exact 0500/0500/0400 modes but different inode -> refused.
+        moved = self.tmp / 'moved-original'
+        self.launch_dir.rename(moved)
+        _, _, new_birth = agy_hooks.create_launch_dir('%42', base=self.root, nonce=self.nonce)
+        self.assertNotEqual(new_birth['dir_ino'], self.birth['dir_ino'])
+        self.assertIsNone(agy_hooks.verify_launch(self.launch_dir, **kw))
+        os.chmod(moved, 0o700)
+        os.chmod(moved / '.agents', 0o700)
+
+    def test_resolve_project_cwd_requires_existing_directory_at_workspace_zero(self):
+        """r2 Backlog 7 + r1 Finding 8: workspacePaths[0] must be an existing project dir, else pane; never secondary or data['cwd']."""
+        launch_s = str(self.launch_dir)
+        pane_s = str(self.pane_dir)
+        app_s = str(self.app_dir)
+        secondary = self.tmp / 'secondary'
+        secondary.mkdir()
+        missing = str(self.tmp / 'does-not-exist')
+
+        # Existing directory at workspacePaths[0] wins.
+        self.assertEqual(
+            agy_hooks.resolve_project_cwd({'cwd': '/decoy', 'workspacePaths': [app_s, launch_s]}, launch_s, pane_s),
+            app_s,
+        )
+        # Missing absolute path or /dev/null at workspacePaths[0] -> falls back to pane_cwd!
+        for bad_first in (missing, '/dev/null', launch_s, 'relative/dir'):
+            with self.subTest(first=bad_first):
+                self.assertEqual(
+                    agy_hooks.resolve_project_cwd(
+                        {'cwd': '/decoy', 'workspacePaths': [bad_first, str(secondary)]},
+                        launch_s, pane_s,
+                    ),
+                    pane_s,
+                )
+        # Missing workspacePaths + empty pane_cwd -> '', never data['cwd'].
+        self.assertEqual(agy_hooks.resolve_project_cwd({'cwd': app_s}, launch_s, ''), '')
+
+
+class AgyHookContextTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = self.tmp / 'agy-hooks'
+        self.enterContext(patch.object(paths, 'CACHE', self.tmp / 'cache'))
+        self.enterContext(patch.object(paths, 'TETHER', self.tmp / 'tether'))
+        self.launch_dir, self.nonce, self.birth = agy_hooks.create_launch_dir('%42', base=self.root)
+        self.work_dir = self.tmp / 'demo-repo'
+        self.work_dir.mkdir()
+        self.cid = '11111111-2222-3333-4444-555555555555'
+        self.env = {
+            'TMUX': '/tmp/tmux.sock,123,0',
+            'TMUX_PANE': '%42',
+            'TETHER_CDP_URL': 'http://127.0.0.1:9222/cdp/testtoken',
+        }
+        self.stored_raw = json.dumps(_record(self.nonce, self.birth, pane_pid=1000, pane_start='100',
+                                             agy_pid=2000, agy_start='200', cid=None))
+
+    def _tmux(self, *, pid='', session_id='$1', pane_cwd=None):
+        pane_cwd = str(self.work_dir) if pane_cwd is None else pane_cwd
+        state = {'raw': self.stored_raw, 'rev': []}
+
+        def fake(*args):
+            fmt = args[-1] if args else ''
+            if args[:1] == ('display-message',):
+                if agy_hooks.OPTION in fmt:
+                    return _ok(f'%42\t1000\t{state["raw"]}\t{pane_cwd}\n')
+                if fmt == '#{session_id}':
+                    return _ok(f'{session_id}\n')
+                if fmt == '#{@project}':
+                    return _ok(f'{pid}\n')
+                if fmt == '#{@tether_helper}':
+                    return _ok('\n')
+                if fmt == '#{@chat_name}':
+                    return _ok('Demo tab\n')
+            if args[:1] == ('show-options',):
+                if '@project' in args:
+                    return _ok(f'{pid}\n')
+                if '@groups' in args:
+                    return _ok('\n')
+            if args[:1] == ('set-option',):
+                if agy_hooks.OPTION in args:
+                    state['raw'] = '' if '-u' in args else args[-1]
+                elif '@project_rev' in args:
+                    state['rev'].append(args[-1])
+                return _ok('')
+            return _ok('')
+
+        return fake, state
+
+    def _verify_kw(self, tmux):
+        return dict(
+            launch_dir=self.launch_dir, env=self.env, tmux=tmux, base=self.root,
+            find_agy=lambda *_: (2000, '200'), is_alive=lambda *_: True,
+        )
+
+    def test_unverified_session_returns_empty_without_calling_builders(self):
+        tmux, _ = self._tmux()
+        data = {
+            'hookEventName': 'SessionStart',
+            'conversationId': self.cid,
+            'workspacePaths': [str(self.work_dir), str(self.launch_dir)],
+        }
+        with patch.object(projects, 'render_with_revision', side_effect=AssertionError('must not read project')), \
+                patch.object(autonomy, 'hook_text', side_effect=AssertionError('must not read autonomy')), \
+                patch.object(codex_level, 'hook_text', side_effect=AssertionError('must not read codex_level')):
+            out, commits = claude_hooks.agy_hook_output(
+                data, launch_dir=self.launch_dir, env={}, tmux=tmux, base=self.root,
+                find_agy=lambda *_: (2000, '200'), is_alive=lambda *_: True)
+        self.assertEqual(out, '{}')
+        self.assertEqual(commits, [])
+
+    def test_session_start_records_the_rendered_revision_even_after_concurrent_edit(self):
+        pid = 'abcdef012345'
+        projects.set_name(pid, 'Demo')
+        projects.set_instructions(pid, 'Version 1 guidance', projects.meta(pid)['revision'])
+        rev_rendered = projects.meta(pid)['revision']
+
+        tmux, state = self._tmux(pid=pid)
+        decoy = self.tmp / 'decoy-cwd'
+        decoy.mkdir()
+        data = {
+            'hookEventName': 'SessionStart',
+            'conversationId': self.cid,
+            'cwd': str(decoy),
+            'workspacePaths': [str(self.work_dir), str(self.launch_dir)],
+        }
+        with patch.object(projects, 'session_project', return_value=(pid, None)), \
+                patch.object(groups, 'group_of_pane', return_value=('$1', None)), \
+                patch.object(backlog, 'project_name', return_value='demo-repo') as b_mock:
+            out, commits = claude_hooks.agy_hook_output(data, **self._verify_kw(tmux))
+        text = json.loads(out)['injectSteps'][0]['systemMessage']['systemMessage']
+        self.assertIn('Version 1 guidance', text)
+        self.assertIn(str(self.launch_dir), text)
+        self.assertIn("Tether's hook folder, not a project workspace", text)
+        self.assertIn('## Tether shared browser', text)
+        b_mock.assert_called_once_with(str(self.work_dir))
+        self.assertEqual(state['rev'], [])
+
+        projects.set_instructions(pid, 'Version 2 guidance', rev_rendered)
+        self.assertGreater(projects.meta(pid)['revision'], rev_rendered)
+        for fn in commits:
+            fn()
+        self.assertEqual(state['rev'], [f'{pid}:{rev_rendered}'])
+
+    def test_pre_invocation_injects_once_per_turn_skips_followups_and_refuses_second_conversation(self):
+        tmux, _ = self._tmux()
+        first = {
+            'hookEventName': 'PreInvocation',
+            'conversationId': self.cid,
+            'cwd': '/decoy/never-used',
+            'workspacePaths': [str(self.work_dir), str(self.launch_dir)],
+            'lastUserInput': 'Check the server',
+        }
+        out1, commits1 = claude_hooks.agy_hook_output(first, **self._verify_kw(tmux))
+        text1 = json.loads(out1)['injectSteps'][0]['systemMessage']['systemMessage']
+        self.assertIn('Autonomy level', text1)
+        self.assertIn('Needs you:', text1)
+        self.assertIn('Codex', text1)
+        self.assertFalse((prompt_context.folder() / f'{self.cid}.autonomy').exists())
+        for fn in commits1:
+            fn()
+        self.assertTrue((prompt_context.folder() / f'{self.cid}.autonomy').exists())
+
+        other_conv = dict(first, conversationId='99999999-2222-3333-4444-555555555555')
+        out_other, commits_other = claude_hooks.agy_hook_output(other_conv, **self._verify_kw(tmux))
+        self.assertEqual(out_other, '{}')
+        self.assertEqual(commits_other, [])
+
+        second = dict(first, invocationNum=0, lastUserInput='Next turn')
+        out2, _ = claude_hooks.agy_hook_output(second, **self._verify_kw(tmux))
+        text2 = json.loads(out2)['injectSteps'][0]['systemMessage']['systemMessage']
+        self.assertIn(prompt_context.SAME, text2)
+        self.assertLess(len(text2), len(text1))
+
+        for bad_inv in (1, 2, True, False, '0'):
+            with self.subTest(invocationNum=bad_inv), \
+                    patch.object(autonomy, 'hook_text', return_value='AUTONOMY_WOULD_LEAK') as a_mock, \
+                    patch.object(codex_level, 'hook_text', return_value='CODEX_WOULD_LEAK') as c_mock:
+                out_f, commits_f = claude_hooks.agy_hook_output(
+                    dict(first, invocationNum=bad_inv), **self._verify_kw(tmux),
+                )
+                self.assertEqual(out_f, '{}')
+                self.assertEqual(commits_f, [])
+                a_mock.assert_not_called()
+                c_mock.assert_not_called()
+
+    def test_flush_failure_prevents_recording_delivery(self):
+        committed = []
+
+        class BrokenFlushStdout(io.StringIO):
+            def flush(self):
+                raise BrokenPipeError('pipe closed on flush')
+
+        payload = json.dumps({'hookEventName': 'PreInvocation', 'conversationId': self.cid})
+        with patch.object(sys, 'stdin', io.StringIO(payload)), \
+                patch.object(sys, 'stdout', BrokenFlushStdout()), \
+                patch.object(claude_hooks, 'agy_hook_output',
+                             return_value=('{"injectSteps":[]}', [lambda: committed.append('ran')])):
+            claude_hooks._run_agy_hook(['--launch', str(self.launch_dir)])
+        self.assertEqual(committed, [])
+
+    def test_builder_failure_discards_its_partial_commits_and_keeps_other_builders(self):
+        tmux, _ = self._tmux()
+        partial = []
+
+        def failing_autonomy(data, **kwargs):
+            kwargs['defer'].append(lambda: partial.append('leaked'))
+            raise RuntimeError('autonomy exploded')
+
+        data = {
+            'hookEventName': 'PreInvocation',
+            'conversationId': self.cid,
+            'workspacePaths': [str(self.work_dir), str(self.launch_dir)],
+        }
+        with patch.object(autonomy, 'hook_text', side_effect=failing_autonomy):
+            out, commits = claude_hooks.agy_hook_output(data, **self._verify_kw(tmux))
+        text = json.loads(out)['injectSteps'][0]['systemMessage']['systemMessage']
+        self.assertIn('Codex', text)
+        for fn in commits:
+            fn()
+        self.assertEqual(partial, [])
+        self.assertTrue((prompt_context.folder() / f'{self.cid}.codex-level').exists())
+        self.assertFalse((prompt_context.folder() / f'{self.cid}.autonomy').exists())
+
+    def test_run_agy_hook_fails_open_with_empty_json_on_bad_input_or_args(self):
+        for argv, stdin_text in (
+            ([], '{}'),
+            (['--wrong', '/tmp/x'], '{}'),
+            (['--launch', str(self.launch_dir)], '{not json'),
+        ):
+            buf = io.StringIO()
+            with patch.object(sys, 'stdin', io.StringIO(stdin_text)), patch.object(sys, 'stdout', buf):
+                claude_hooks._run_agy_hook(argv)
+            self.assertEqual(buf.getvalue().strip(), '{}')
+
+
+class LaunchIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = self.tmp / 'agy-hooks'
+        self.enterContext(patch.object(paths, 'agy_hooks', return_value=self.root))
+        self.enterContext(patch.object(paths, 'CACHE', self.tmp / 'cache'))
+
+    def test_failing_stderr_never_breaks_claude_codex_or_agy_launches_or_cleanup(self):
+        """r2 Finding 5: all diagnostics are best-effort; a broken stderr never escapes."""
+        class BrokenStderr:
+            def write(self, _):
+                raise BrokenPipeError('stderr is broken')
+
+            def flush(self):
+                raise BrokenPipeError('stderr is broken')
+
+        entry = {'id': '%7', 'agent': 'shell'}
+        run = Mock(return_value=_ok())
+
+        with patch.object(sys, 'stderr', BrokenStderr()):
+            # Relative hooks root + broken stderr -> agy still launches before/through Enter!
+            with patch.object(paths, 'agy_hooks', return_value=Path('relative/bad')), \
+                    patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}), \
+                    patch.object(terminal_input, 'shell_prompt',
+                                 side_effect=['$', '$', '$ agy --mode auto --settings \'{"showFeedbackSurvey":false}\'']):
+                terminal_input.start_agent(entry, 'antigravity', run=run)
+            self.assertTrue(any('send-keys' in c.args[0] and c.args[0][-1] == 'Enter' for c in run.call_args_list))
+
+            # Claude & Codex with failing cleanup + broken stderr -> no exception after Enter!
+            for agent in ('claude', 'codex'):
+                run.reset_mock()
+                with patch.object(agy_hooks, 'remove_pane', side_effect=OSError('no access')), \
+                        patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', f'$ {agent}']):
+                    terminal_input.start_agent(entry, agent, run=run)
+                self.assertTrue(any('send-keys' in c.args[0] and c.args[0][-1] == 'Enter' for c in run.call_args_list))
+
+            # release_agy_hooks + bind_launch_process + clear_launch all swallow broken stderr.
+            with patch.object(agy_hooks, 'remove_pane', side_effect=OSError('boom')):
+                helper_close.release_agy_hooks('%7')
+            agy_hooks.clear_launch('%7', run=Mock(side_effect=OSError('tmux down')))
+            self.assertIsNone(agy_hooks.bind_launch_process('%7', self.root / f'pane-7-{"a" * 32}',
+                                                            run=Mock(side_effect=OSError('tmux down')),
+                                                            find_proc=lambda *_: (2000, '200')))
+
+    def test_start_agent_merges_hooks_add_dir_with_caller_add_dir_and_settings(self):
+        nonce = 'e' * 32
+        hooks_dir = self.root / f'pane-7-{nonce}'
+        caller_args = ('--add-dir', '/work/extra', '--settings', '{"agentMode":"plan"}')
+        expected = f'agy --add-dir {shlex.quote(str(hooks_dir))} ' + shlex.join(caller_args)
+        run = Mock(return_value=_ok())
+        entry = {'id': '%7', 'agent': 'shell'}
+        with patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}), \
+                patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce), \
+                patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', '$ ' + expected]):
+            terminal_input.start_agent(entry, 'antigravity', run=run, arguments=caller_args)
+        load_call = next(c for c in run.call_args_list if 'load-buffer' in c.args[0])
+        argv = shlex.split(load_call.kwargs['input'].decode())
+        self.assertEqual(argv, ['agy', '--add-dir', str(hooks_dir), '--add-dir', '/work/extra',
+                                '--settings', '{"agentMode":"plan"}'])
+        # Failed launch cleans up the created hooks folder and unsets @tether_agy_launch.
+        import types
+        run2 = Mock(return_value=_ok())
+        fake_time = types.SimpleNamespace(monotonic=Mock(side_effect=[0, 0, 10]), sleep=Mock())
+        with patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}), \
+                patch.object(terminal_input, 'shell_prompt', return_value='$'), \
+                patch.object(terminal_input, 'time', fake_time):
+            with self.assertRaises(RuntimeError):
+                terminal_input.start_agent(entry, 'antigravity', run=run2)
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertTrue(any(agy_hooks.OPTION in c.args[0] and '-u' in c.args[0] for c in run2.call_args_list))
+
+    def test_agy_gemini_sh_merges_settings_and_preserves_option_values_containing_settings(self):
+        """r2 Finding 2: option values (-i '--settings', -i JSON, --add-dir) are never treated as --settings flags."""
+        key_file = self.tmp / 'gemini-key'
+        key_file.write_text('fake-gemini-key-for-agy-hooks-test')
+        key_file.chmod(0o600)
+        fake_agy = self.tmp / 'agy'
+        fake_agy.write_text(
+            '#!/usr/bin/env python3\n'
+            'import json, sys\n'
+            'print(json.dumps(sys.argv[1:]), flush=True)\n'
+        )
+        fake_agy.chmod(0o700)
+        launch_dir, _, _ = agy_hooks.create_launch_dir('%3', base=self.root)
+        settings_file = self.tmp / 'caller.json'
+        settings_file.write_bytes(b'\xef\xbb\xbf{"agentMode":"plan","showTips":false,"modelProvider":"google"}')
+        script = Path(delegate.__file__).with_name('agy_gemini.sh')
+        env = dict(os.environ, PATH=f'{self.tmp}:/usr/bin:/bin')
+
+        cases = [
+            # Prompt text literally '--settings' (must NOT fail with missing value!)
+            (['--mode', 'auto', '-i', '--settings'],
+             {'modelProvider': 'gemini', 'showFeedbackSurvey': False},
+             ['--mode', 'auto', '-i', '--settings']),
+            # Prompt text in --settings=JSON form (must NOT be parsed as settings!)
+            (['--mode', 'auto', '-i', '--settings={"agentMode":"plan"}'],
+             {'modelProvider': 'gemini', 'showFeedbackSurvey': False},
+             ['--mode', 'auto', '-i', '--settings={"agentMode":"plan"}']),
+            # Real --settings X PLUS prompt text '--settings' (both handled cleanly!)
+            (['--add-dir', str(launch_dir), '--settings', '{"agentMode":"plan"}', '-i', '--settings'],
+             {'modelProvider': 'gemini', 'showFeedbackSurvey': False, 'agentMode': 'plan'},
+             ['--add-dir', str(launch_dir), '-i', '--settings']),
+            # Real --settings=X PLUS prompt text '--settings={"agentMode":"auto"}'
+            (['--add-dir', str(launch_dir), '--settings={"agentMode":"plan","modelProvider":"google"}',
+              '-i', '--settings={"agentMode":"auto"}'],
+             {'modelProvider': 'gemini', 'showFeedbackSurvey': False, 'agentMode': 'plan'},
+             ['--add-dir', str(launch_dir), '-i', '--settings={"agentMode":"auto"}']),
+            # Real --settings file (with BOM) and --settings=file
+            (['--add-dir', str(launch_dir), '--settings', str(settings_file)],
+             {'modelProvider': 'gemini', 'showFeedbackSurvey': False, 'agentMode': 'plan', 'showTips': False},
+             ['--add-dir', str(launch_dir)]),
+            (['--add-dir', str(launch_dir), f'--settings={settings_file}'],
+             {'modelProvider': 'gemini', 'showFeedbackSurvey': False, 'agentMode': 'plan', 'showTips': False},
+             ['--add-dir', str(launch_dir)]),
+        ]
+        for extra, expected_settings, expected_rest in cases:
+            with self.subTest(extra=extra):
+                proc = subprocess.run(
+                    ['sh', str(script), str(key_file), *extra],
+                    capture_output=True, text=True, env=env, timeout=10,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                forwarded = json.loads(proc.stdout)
+                self.assertEqual(forwarded[0], '--settings')
+                self.assertEqual(json.loads(forwarded[1]), expected_settings)
+                self.assertEqual(forwarded[2:], expected_rest)
+
+    def test_delegate_start_and_launch_in_clean_up_on_command_construction_failure(self):
+        source = {'id': '%1', 'agent': 'claude', 'thread': None, 'tmux_session': 'work'}
+        run = Mock(return_value=_ok())
+        with patch.object(provider, 'launch', return_value=None), \
+                patch.object(delegate, 'new_window_after', return_value='%55'), \
+                patch.object(delegate, 'write_prompt', return_value=Path('/tmp/p.md')), \
+                patch.object(delegate, 'launch_command', side_effect=RuntimeError('command build failed')):
+            with self.assertRaises(RuntimeError):
+                delegate.start(source, {'agent': 'antigravity', 'message': 'Run check'}, str(self.tmp), run=run)
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertTrue(any(agy_hooks.OPTION in c.args[0] and '-u' in c.args[0] for c in run.call_args_list))
+
+        run2 = Mock(return_value=_ok())
+        with patch.object(provider, 'launch', return_value=None), \
+                patch.object(delegate, 'write_prompt', return_value=Path('/tmp/p.md')), \
+                patch.object(delegate, 'launch_command', side_effect=RuntimeError('launch_in build failed')):
+            with self.assertRaises(RuntimeError):
+                delegate.launch_in('%56', {'agent': 'antigravity', 'message': 'Run check'}, run=run2)
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertTrue(any(agy_hooks.OPTION in c.args[0] and '-u' in c.args[0] for c in run2.call_args_list))
+
+    def test_delegate_start_and_launch_in_reject_ctrl_u_and_ctrl_c_in_hooks_dir(self):
+        """r3 Finding 3: both delegate launch paths drop hooks_dir containing control chars (Ctrl-U, Ctrl-C)."""
+        source = {'id': '%1', 'agent': 'claude', 'thread': None, 'tmux_session': 'work'}
+        for label, bad_char in (('ctrl-u', '\x15'), ('ctrl-c', '\x03')):
+            bad_root = self.tmp / f'hooks-{label}-{bad_char}dir'
+            with self.subTest(control=label, path='delegate.start'):
+                run = Mock(return_value=_ok())
+                with patch.object(paths, 'agy_hooks', return_value=bad_root), \
+                        patch.object(provider, 'launch', return_value=None), \
+                        patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}), \
+                        patch.object(delegate, 'new_window_after', return_value='%57'), \
+                        patch.object(delegate, 'write_prompt', return_value=Path('/tmp/p.md')):
+                    delegate.start(source, {'agent': 'antigravity', 'message': 'Run check'}, str(self.tmp), run=run)
+                send_call = next(c for c in run.call_args_list if 'send-keys' in c.args[0] and '-l' in c.args[0])
+                typed = send_call.args[0][-1]
+                self.assertNotIn('--add-dir', typed)
+                self.assertNotIn(bad_char, typed)
+                self.assertEqual(list(bad_root.iterdir()), [])
+                self.assertTrue(any(agy_hooks.OPTION in c.args[0] and '-u' in c.args[0] for c in run.call_args_list))
+
+            with self.subTest(control=label, path='delegate.launch_in'):
+                run = Mock(return_value=_ok())
+                with patch.object(paths, 'agy_hooks', return_value=bad_root), \
+                        patch.object(provider, 'launch', return_value=None), \
+                        patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}), \
+                        patch.object(delegate, 'write_prompt', return_value=Path('/tmp/p.md')):
+                    delegate.launch_in('%58', {'agent': 'antigravity', 'message': 'Run check'}, run=run)
+                send_call = next(c for c in run.call_args_list if 'send-keys' in c.args[0] and '-l' in c.args[0])
+                typed = send_call.args[0][-1]
+                self.assertNotIn('--add-dir', typed)
+                self.assertNotIn(bad_char, typed)
+                self.assertEqual(list(bad_root.iterdir()), [])
+                self.assertTrue(any(agy_hooks.OPTION in c.args[0] and '-u' in c.args[0] for c in run.call_args_list))
+
+    def test_vertex_launcher_passes_add_dir_and_preserves_tether_context_store_env(self):
+        nonce = 'f' * 32
+        hooks_dir = self.root / f'pane-9-{nonce}'
+        cmd = terminal_input.antigravity_command(provider.VERTEX, mode='auto', hooks_dir=hooks_dir)
+        argv = shlex.split(cmd)
+        self.assertEqual(argv[-2:], ['--add-dir', str(hooks_dir)])
+        self.assertIn('agy_vertex.py', argv[2])
+
+        vertex_home = self.tmp / 'vertex-home'
+        exec_calls = []
+        clean_env = {k: v for k, v in os.environ.items()
+                     if k not in ('MOBILE_TMUX_CONFIG', 'TETHER_HOME', 'MOBILE_TMUX_CACHE', 'TETHER_AGY_HOOKS')}
+        clean_env.update({'GEMINI_API_KEY': 'secret', 'TMUX': '/tmp/s,1,0', 'TMUX_PANE': '%9'})
+        with patch.object(provider, 'vertex_env', return_value={
+            'GOOGLE_APPLICATION_CREDENTIALS': str(self.tmp / 'cred.json'),
+            'GOOGLE_CLOUD_PROJECT': 'proj',
+            'GOOGLE_CLOUD_LOCATION': 'global',
+            'AGY_ADC_AUTH': '1',
+        }), patch.object(provider, 'agy_binary', return_value='/usr/bin/true'), \
+                patch.object(provider, 'VERTEX_HOME', vertex_home), \
+                patch.object(agy_vertex.os, 'execve', side_effect=lambda *a: exec_calls.append(a)), \
+                patch.dict(os.environ, clean_env, clear=True):
+            rc = agy_vertex.main(['--mode', 'auto', '--add-dir', str(hooks_dir)])
+        self.assertIsNone(rc)
+        self.assertEqual(len(exec_calls), 1)
+        _, exec_argv, exec_env = exec_calls[0]
+        self.assertEqual(exec_argv, ['agy', '--mode', 'auto', '--add-dir', str(hooks_dir)])
+        self.assertEqual(exec_env['HOME'], str(vertex_home.resolve()))
+        self.assertEqual(exec_env['TETHER_AGY_HOOKS'], str(self.root))
+        self.assertEqual(exec_env['MOBILE_TMUX_CONFIG'], str(paths.CONFIG))
+        self.assertEqual(exec_env['TETHER_HOME'], str(paths.TETHER))
+        self.assertEqual(exec_env['MOBILE_TMUX_CACHE'], str(paths.CACHE))
+        self.assertNotIn('GEMINI_API_KEY', exec_env)
+
+    def test_unittest_environment_clears_agy_hooks_and_vertex_home_overrides(self):
+        code = (
+            'import os, sys, unittest\n'
+            'def check():\n'
+            '    import paths, antigravity_provider\n'
+            '    assert "TETHER_AGY_HOOKS" not in os.environ\n'
+            '    assert "TETHER_AGY_VERTEX_HOME" not in os.environ\n'
+            '    assert paths.agy_hooks().is_relative_to(paths.HOME)\n'
+            '    assert antigravity_provider.VERTEX_HOME.is_relative_to(paths.HOME)\n'
+            'res = unittest.FunctionTestCase(check).run()\n'
+            'assert res.wasSuccessful(), res.failures + res.errors\n'
+        )
+        env = {
+            'PATH': os.defpath,
+            'TETHER_AGY_HOOKS': '/tmp/leaked-agy-hooks',
+            'TETHER_AGY_VERTEX_HOME': '/tmp/leaked-vertex-home',
+        }
+        proc = subprocess.run(
+            [sys.executable, '-S', '-c', code],
+            cwd=Path(__file__).resolve().parent, env=env,
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()

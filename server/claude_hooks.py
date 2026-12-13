@@ -917,7 +917,164 @@ def commit_gate_output(data):
         pass  # the gate fails open
 
 
+def _ensure_server_path():
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)  # python -I omits the script's folder.
+
+
+def _agy_project_context(pane, project_cwd, tmux):
+    """(rendered project text, deferred commit callback or None) for an agy SessionStart."""
+    import backlog
+    import groups
+    import paths
+    import projects
+    import subprocess
+
+    run = (lambda argv, **kw: tmux(*argv[1:])) if tmux is not None else subprocess.run
+    shown = run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{session_id}'],
+                capture_output=True, text=True, timeout=3)
+    if shown.returncode:
+        return '', None
+    session_id = shown.stdout.strip()
+    if not session_id:
+        return '', None
+    pid = projects.session_project(session_id, run)[0]
+    if pid is None:
+        return '', None
+    group = None
+    try:
+        g_session, g_info = groups.group_of_pane(pane, run)
+        if g_info:
+            group = {'pid': groups.context(g_session, g_info['id'], run), 'name': g_info['name']}
+    except Exception:  # noqa: BLE001 - a broken group never drops the project context
+        group = None
+    backlog_project = None
+    if project_cwd:
+        try:
+            backlog_project = backlog.project_name(project_cwd)
+        except Exception:  # noqa: BLE001 - backlog lookup failure never drops project context
+            backlog_project = None
+    text, mark = projects.render_with_revision(pid, 'antigravity', group=group, backlog_project=backlog_project)
+    if not text:
+        return '', None
+
+    def record_rev():
+        run([paths.TMUX, 'set-option', '-p', '-t', pane, '@project_rev', mark],
+            capture_output=True, text=True, timeout=3)
+
+    return text, record_rev
+
+
+def agy_hook_output(data, *, launch_dir, env=os.environ, tmux=None, base=None, find_agy=None, is_alive=None):
+    """(protojson stdout string, deferred state-commit callbacks) for one agy hook event.
+
+    Verifies the per-launch binding (pane, birth inode/modes, live agy pid+start, and
+    conversation id) before reading or changing any context. Resolves the project folder
+    from workspacePaths[0] or the pane, never data['cwd'] or secondary workspaces.
+    Returns ('{}', []) on any refusal or non-applicable event.
+    """
+    _ensure_server_path()
+    import agy_hooks
+
+    if not isinstance(data, dict):
+        return '{}', []
+    event = data.get('hookEventName')
+    cid = data.get('conversationId')
+    if event not in agy_hooks.EVENTS or not valid_session(cid):
+        return '{}', []
+    launch = agy_hooks.verify_launch(
+        launch_dir, cid=cid, env=env, tmux=tmux, base=base, find_agy=find_agy, is_alive=is_alive,
+    )
+    if launch is None:
+        return '{}', []
+
+    project_cwd = agy_hooks.resolve_project_cwd(data, launch['launch_dir'], launch['pane_cwd'])
+    prompt = data.get('lastUserInput') if isinstance(data.get('lastUserInput'), str) else ''
+    hook_data = {'session_id': cid, 'cwd': project_cwd, 'prompt': prompt}
+
+    parts = []
+    commits = []
+    if event == 'SessionStart':
+        import prompt_context
+
+        parts.append(agy_hooks.hooks_workspace_note(launch['launch_dir']))
+        commits.append(lambda d=hook_data: prompt_context.forget(d))
+        if env.get('TETHER_CDP_URL'):
+            try:
+                from agent_browser_cli import note
+                browser_text = note()
+                if browser_text:
+                    parts.append(browser_text)
+            except Exception:  # noqa: BLE001 - fail open per builder
+                pass
+        try:
+            proj_text, rev_commit = _agy_project_context(launch['pane'], project_cwd, tmux)
+            if proj_text:
+                parts.append(proj_text)
+                if rev_commit is not None:
+                    commits.append(rev_commit)
+        except Exception:  # noqa: BLE001 - fail open per builder
+            pass
+    elif event == 'PreInvocation':
+        inv = data.get('invocationNum', 0)
+        # protojson omits default 0; follow-up tool invocations carry invocationNum >= 1.
+        if type(inv) is not int or inv != 0:
+            return '{}', []
+        import autonomy
+        import codex_level
+
+        autonomy_commits = []
+        try:
+            text = autonomy.hook_text(hook_data, env=env, tmux=tmux, agent='antigravity', defer=autonomy_commits)
+            if text:
+                parts.append(text)
+                commits.extend(autonomy_commits)
+        except Exception:  # noqa: BLE001 - isolate builder failure and discard partial commits
+            pass
+        codex_commits = []
+        try:
+            text = codex_level.hook_text(hook_data, env=env, tmux=tmux, defer=codex_commits)
+            if text:
+                parts.append(text)
+                commits.extend(codex_commits)
+        except Exception:  # noqa: BLE001 - isolate builder failure and discard partial commits
+            pass
+
+    body = '\n\n'.join(part for part in parts if part)
+    if not body:
+        return '{}', []
+    return json.dumps({'injectSteps': [{'systemMessage': {'systemMessage': body}}]}, allow_nan=False), commits
+
+
+def _run_agy_hook(args):
+    printed = False
+    try:
+        if len(args) != 2 or args[0] != '--launch' or not args[1]:
+            print('{}', flush=True)
+            return
+        raw = sys.stdin.read()
+        data = json.loads(raw) if raw.strip() else {}
+        out, commits = agy_hook_output(data, launch_dir=args[1])
+        print(out, flush=True)
+        printed = True
+        for commit in commits:
+            try:
+                commit()
+            except Exception:  # noqa: BLE001 - never fail hook after output succeeded
+                pass
+    except Exception:  # noqa: BLE001 - agy hooks always fail open with {}
+        if not printed:
+            try:
+                print('{}', flush=True)
+            except Exception:
+                pass
+
+
 def main():
+    if sys.argv[1:2] == ['agy']:
+        _run_agy_hook(sys.argv[2:])
+        return
     if sys.argv[1:] == ['install-codex']:
         added = install_codex()
         print('Added Codex hooks: ' + ', '.join(added) if added else 'Codex hooks already installed.')
@@ -931,9 +1088,7 @@ def main():
             commit_gate_output(data)
         if (agent == 'codex' and isinstance(data, dict) and valid_session(data.get('session_id'))
                 and data.get('hook_event_name') == 'UserPromptSubmit'):
-            here = str(Path(__file__).resolve().parent)
-            if here not in sys.path:
-                sys.path.insert(0, here)  # python -I omits the script's folder.
+            _ensure_server_path()
             import autonomy
             print(autonomy.hook_output(data, agent='codex'))
         if (isinstance(data, dict) and valid_session(data.get('session_id'))
