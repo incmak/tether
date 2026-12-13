@@ -1,5 +1,6 @@
 """Agent CDP contract tests. Terminal writes and browser transport use isolated fakes."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import base64
 import contextlib
 import io
 import errno
@@ -1100,12 +1101,22 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(len(self.proxy.config['token']), 43)
         self.assertEqual(cdp.load_config(config), self.proxy.config)
         self.proxy.sync_env()
-        command = self.env.call_args_list[-1].args[0]
-        self.assertEqual(command, [cdp.paths.TMUX, 'set-environment', '-g', 'TETHER_CDP_URL', self.proxy.url])
+        published = [call.args[0] for call in self.env.call_args_list[-2:]]
+        self.assertEqual(published, [
+            [cdp.paths.TMUX, 'set-environment', '-g', 'PLAYWRIGHT_MCP_CDP_ENDPOINT', self.proxy.cdp_endpoint],
+            [cdp.paths.TMUX, 'set-environment', '-g', 'TETHER_CDP_URL', self.proxy.url],
+        ])
+        self.assertEqual(self.proxy.cdp_endpoint,
+                         'ws://127.0.0.1:%d/cdp?token=%s' % (self.proxy.live_port, self.proxy.config['token']))
+        self.assertFalse(hasattr(self.proxy, 'cdp_headers'))
         handler = FakeHandler('/mobile/api/browser/agents', {'enabled': False})
         browser_api.post(handler, self.browser, self.proxy)
         self.assertFalse(handler.replies[0][1]['available'])
-        self.assertEqual(self.env.call_args_list[-1].args[0][-2:], ['-gu', 'TETHER_CDP_URL'])
+        cleared = [call.args[0][-2:] for call in self.env.call_args_list[-2:]]
+        self.assertEqual(cleared, [
+            ['-gu', 'PLAYWRIGHT_MCP_CDP_ENDPOINT'],
+            ['-gu', 'TETHER_CDP_URL'],
+        ])
         self.assertEqual(self.client.transport.closes, [1011])
         self.proxy.set_enabled(True)
         self.proxy.version_checked('Chrome/119.0.0.0')
@@ -1300,6 +1311,143 @@ class HTTPTests(unittest.TestCase):
         handler = self.handler('/signed/secret/policy')
         handler.do_POST()
         handler.respond.assert_called_once_with(404, {})
+
+    def test_query_token_auth_routes_and_rejects_bad_queries_and_non_loopback(self):
+        # B1443: query-string token auth keeps ONE env var (PLAYWRIGHT_MCP_CDP_ENDPOINT) while
+        # playwright-core's stripQueryParams(url) strips ?token=... from WebSocket errors and call logs.
+        for path in ('/cdp', '/cdp/json/version', '/cdp/json/version/', '/health', '/ask', '/ask-signed'):
+            for host in ('127.0.0.1:47123', 'localhost:47123'):
+                handler = self.handler(f'{path}?token=secret', {'Host': host})
+                self.assertEqual(handler.route(), path)
+                self.assertTrue(handler._query_auth)
+        # Missing, wrong, malformed, duplicate, or extra query params fail closed (never falling back to path token).
+        bad_queries = [
+            ('no token on /cdp', '/cdp'),
+            ('wrong query token', '/cdp?token=wrong'),
+            ('empty query token', '/cdp?token='),
+            ('duplicate token param', '/cdp?token=secret&token=secret'),
+            ('extra query param', '/cdp?token=secret&x=1'),
+            ('leading extra param', '/cdp?x=1&token=secret'),
+            ('other param name', '/cdp?key=secret'),
+            ('bad query does not fall back to path token', '/cdp/secret?token=wrong'),
+            ('extra query does not fall back to path token', '/cdp/secret?x=1'),
+        ]
+        for label, path in bad_queries:
+            with self.subTest(label=label):
+                handler = self.handler(path)
+                self.assertIsNone(handler.route())
+                handler.respond.assert_called_once_with(404, {})
+        # Host, Origin, and loopback peer checks apply to query-token auth too.
+        for headers in ({'Host': 'evil.test:47123'},
+                        {'Host': '127.0.0.1:47123', 'Origin': 'http://localhost'}):
+            handler = self.handler('/cdp?token=secret', headers)
+            self.assertIsNone(handler.route())
+            handler.respond.assert_called_once_with(403, {})
+        remote = self.handler('/cdp?token=secret')
+        remote.client_address = ('192.0.2.10', 55000)
+        self.assertIsNone(remote.route())
+        remote.respond.assert_called_once_with(403, {})
+        # Query-auth /cdp/json/version returns query-auth webSocketDebuggerUrl.
+        proxy = SimpleNamespace(
+            config={'port': 47123, 'token': 'secret'}, live_port=47123, owner=True,
+            url='ws://127.0.0.1:47123/cdp/secret', cdp_endpoint='ws://127.0.0.1:47123/cdp?token=secret',
+            browser=SimpleNamespace(product='Chrome/147.0.0.0'), availability=lambda: (True, ''),
+            lock=threading.RLock(), clients=set(),
+        )
+        for suffix in ('/cdp/json/version', '/cdp/json/version/'):
+            handler = self.handler(suffix + '?token=secret', proxy=proxy)
+            handler.do_GET()
+            handler.respond.assert_called_once_with(
+                200, {'Browser': 'Chrome/147.0.0.0', 'webSocketDebuggerUrl': 'ws://127.0.0.1:47123/cdp?token=secret'})
+        # Query-auth with wrong path returns 404 without leaking token.
+        wrong = self.handler('/cdp/wrong?token=secret', proxy=proxy)
+        wrong.do_GET()
+        wrong.respond.assert_called_once_with(404, {})
+        # B1443 r3 finding 2: WebSocket upgrade requests on discovery routes must be rejected
+        # before sending discovery JSON (which would echo the authenticated webSocketDebuggerUrl).
+        for path in ('/cdp/json/version?token=secret', '/cdp/json/version/?token=secret',
+                     '/cdp/secret/json/version', '/cdp/secret/json/version/'):
+            for ws_headers in (
+                {'Host': '127.0.0.1:47123', 'Upgrade': 'websocket', 'Connection': 'Upgrade'},
+                {'Host': '127.0.0.1:47123', 'Upgrade': 'h2c, WebSocket'},
+                {'Host': '127.0.0.1:47123', 'Sec-WebSocket-Key': base64.b64encode(b'the sample nonce').decode()},
+            ):
+                with self.subTest(path=path, ws_headers=ws_headers):
+                    handler = self.handler(path, ws_headers, proxy=proxy)
+                    handler.do_GET()
+                    status, body = handler.respond.call_args.args
+                    self.assertEqual(status, 400)
+                    self.assertNotIn('secret', json.dumps(body))
+                    self.assertNotIn('webSocketDebuggerUrl', body)
+
+    def test_query_auth_websocket_upgrade_and_send_error_never_echoes_path_or_query(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fake = Chrome()
+        self.addCleanup(fake.close)
+        real_browser = browser.Browser(launcher=fake.launcher, chrome_finder=lambda: '/fake/chrome')
+        proxy = cdp.Proxy(real_browser, folder / 'config/agent-browser.json', env_runner=Mock(),
+                          pane_finder=Mock(return_value='%12'))
+        proxy.port_wait = 0
+        proxy.start()
+        self.addCleanup(proxy.stop)
+        port, token = proxy.port, proxy.config['token']
+        # Real WebSocket upgrade over TCP using ?token= query auth.
+        with socket.create_connection(('127.0.0.1', port), timeout=2) as probe:
+            probe.sendall((
+                f'GET /cdp?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n'
+                'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+                'Sec-WebSocket-Version: 13\r\n'
+                'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n'
+            ).encode())
+            self.assertEqual(probe.recv(200).split(b'\r\n', 1)[0], b'HTTP/1.1 101 Switching Protocols')
+        # Malformed request line carrying path or query token must never echo path/query/token in HTTP error response.
+        for bad_target in (f'/cdp/{token}?q=1', f'/cdp?token={token}'):
+            with socket.create_connection(('127.0.0.1', port), timeout=2) as probe:
+                probe.sendall(f'GET {bad_target} HTTP/9.9\r\nHost: 127.0.0.1:{port}\r\n\r\n'.encode())
+                data = b''
+                while chunk := probe.recv(4096):
+                    data += chunk
+            self.assertNotIn(token.encode(), data)
+            self.assertNotIn(b'/cdp', data)
+        # Disabled proxy with query token returns 503 JSON with no token.
+        proxy.set_enabled(False)
+        with socket.create_connection(('127.0.0.1', port), timeout=2) as probe:
+            probe.sendall((
+                f'GET /cdp?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n'
+                'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+                'Sec-WebSocket-Version: 13\r\n'
+                'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nConnection: close\r\n\r\n'
+            ).encode())
+            data = b''
+            while chunk := probe.recv(4096):
+                data += chunk
+        self.assertIn(b' 503 ', data.split(b'\r\n', 1)[0])
+        self.assertNotIn(token.encode(), data)
+        # Bad WebSocket handshake with query token returns 400 with no token.
+        proxy.set_enabled(True)
+        with socket.create_connection(('127.0.0.1', port), timeout=2) as probe:
+            probe.sendall((
+                f'GET /cdp?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n'
+                'Connection: close\r\n\r\n'
+            ).encode())
+            data = b''
+            while chunk := probe.recv(4096):
+                data += chunk
+        self.assertIn(b' 400 ', data.split(b'\r\n', 1)[0])
+        self.assertNotIn(token.encode(), data)
+        # Non-owner proxy refuses query token with 503 and no token.
+        proxy.owner = False
+        with socket.create_connection(('127.0.0.1', port), timeout=2) as probe:
+            probe.sendall((
+                f'GET /cdp?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n'
+                'Connection: close\r\n\r\n'
+            ).encode())
+            data = b''
+            while chunk := probe.recv(4096):
+                data += chunk
+        self.assertIn(b' 503 ', data.split(b'\r\n', 1)[0])
+        self.assertNotIn(token.encode(), data)
+        proxy.owner = True
 
 
 class PeerTests(unittest.TestCase):

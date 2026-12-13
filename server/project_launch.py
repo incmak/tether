@@ -9,6 +9,7 @@ Claude Code's SessionStart hook.
 ~/.local/bin/tether-claude and tether-codex call this. Any failure runs the plain agent with the same args, and the
 hook prints nothing on a failure, so a broken project never stops an agent from starting."""
 import json
+import logging
 import os
 import re
 import shlex
@@ -19,6 +20,9 @@ from pathlib import Path
 from uuid import UUID
 
 from agent_browser_setup import has_browser_env, playwright_server
+
+LOG = logging.getLogger(__name__)
+_BARE_TOML_KEY = re.compile(r'^[A-Za-z0-9_-]+$')
 
 HERE = Path(__file__).resolve().parent
 GUARD = 'TETHER_LAUNCH'
@@ -854,12 +858,16 @@ def codex_browser_env_args():
         variable = 'PLAYWRIGHT_MCP_CDP_ENDPOINT'
         if has_browser_env(env_vars):
             continue
+        if not _BARE_TOML_KEY.fullmatch(name):
+            LOG.warning('tether-codex: skipping -c env_vars override for non-bare MCP server %r; '
+                        'configure env_vars in config.toml.', name)
+            continue
         env_vars.append(variable)
         # Preserve both plain names and Codex's {name, source} entries.
         values = [toml_string(value) if isinstance(value, str) else
                   '{' + ', '.join(toml_string(key) + ' = ' + toml_string(val) for key, val in value.items()) + '}'
                   for value in env_vars]
-        overrides.extend(['-c', 'mcp_servers.' + toml_string(name) + '.env_vars=[' + ', '.join(values) + ']'])
+        overrides.extend(['-c', 'mcp_servers.' + name + '.env_vars=[' + ', '.join(values) + ']'])
     return overrides
 
 

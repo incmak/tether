@@ -89,7 +89,9 @@ class AgyBrowserMcpLauncherTests(unittest.TestCase):
         exe, argv, child_env = exec_calls[0]
         self.assertEqual(exe, '/usr/bin/npx')
         self.assertEqual(argv, ['npx', '-y', '@playwright/mcp@latest'])
-        self.assertEqual(child_env['PLAYWRIGHT_MCP_CDP_ENDPOINT'], proxy.url)
+        self.assertEqual(child_env['PLAYWRIGHT_MCP_CDP_ENDPOINT'], proxy.cdp_endpoint)
+        self.assertIn('?token=', child_env['PLAYWRIGHT_MCP_CDP_ENDPOINT'])
+        self.assertNotIn('PLAYWRIGHT_MCP_CDP_HEADERS', child_env)
         # Token must not appear in argv or stderr.
         self.assertNotIn(proxy.config['token'], ' '.join(argv))
         self.assertEqual(stderr.getvalue(), '')
@@ -103,7 +105,8 @@ class AgyBrowserMcpLauncherTests(unittest.TestCase):
         env = {
             'PATH': os.defpath,
             'HOME': str(self.tmp),
-            'PLAYWRIGHT_MCP_CDP_ENDPOINT': stale_proxy.url,
+            'PLAYWRIGHT_MCP_CDP_ENDPOINT': stale_proxy.cdp_endpoint,
+            'PLAYWRIGHT_MCP_CDP_HEADERS': 'Authorization: Bearer ' + ('S' * 43),
             'TETHER_CDP_URL': stale_proxy.url,
         }
 
@@ -117,8 +120,9 @@ class AgyBrowserMcpLauncherTests(unittest.TestCase):
         self.assertEqual(rc, 0, stderr.getvalue())
         self.assertEqual(len(exec_calls), 1)
         _, _, child_env = exec_calls[0]
-        self.assertEqual(child_env['PLAYWRIGHT_MCP_CDP_ENDPOINT'], live_proxy.url)
-        self.assertNotEqual(child_env['PLAYWRIGHT_MCP_CDP_ENDPOINT'], stale_proxy.url)
+        self.assertEqual(child_env['PLAYWRIGHT_MCP_CDP_ENDPOINT'], live_proxy.cdp_endpoint)
+        self.assertNotEqual(child_env['PLAYWRIGHT_MCP_CDP_ENDPOINT'], stale_proxy.cdp_endpoint)
+        self.assertNotIn('PLAYWRIGHT_MCP_CDP_HEADERS', child_env)
 
     def test_disabled_browser_refuses_without_starting_playwright_or_leaking_token(self):
         proxy, cfg = self._start_proxy('disabled', enabled=False)
@@ -218,6 +222,7 @@ class AgyBrowserMcpLauncherTests(unittest.TestCase):
             'PLAYWRIGHT_MCP_HOST': '127.0.0.1',
             'PLAYWRIGHT_MCP_ISOLATED': '1',
             'PLAYWRIGHT_MCP_CDP_ENDPOINT': 'ws://127.0.0.1:1/cdp/' + ('X' * 43),
+            'PLAYWRIGHT_MCP_CDP_HEADERS': 'Authorization: Bearer ' + ('X' * 43),
         }
         rc = agy_browser_mcp.launch(
             ['--config', str(cfg)],
@@ -230,7 +235,7 @@ class AgyBrowserMcpLauncherTests(unittest.TestCase):
         self.assertEqual(len(exec_calls), 1)
         _, _, child_env = exec_calls[0]
         pw_keys = {k: v for k, v in child_env.items() if k.startswith('PLAYWRIGHT_MCP_')}
-        self.assertEqual(pw_keys, {'PLAYWRIGHT_MCP_CDP_ENDPOINT': proxy.url})
+        self.assertEqual(pw_keys, {'PLAYWRIGHT_MCP_CDP_ENDPOINT': proxy.cdp_endpoint})
         self.assertEqual(child_env['HOME'], str(self.tmp))
 
     def test_refuses_without_explicit_config_never_falling_back_to_child_env(self):
@@ -280,7 +285,7 @@ class AgyBrowserMcpLauncherTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn('NON-JSON-JUNK', proc.stdout)
         self.assertIn('ARGV=-y @playwright/mcp@latest', proc.stdout)
-        self.assertIn(f'CDP={proxy.url}', proc.stdout)
+        self.assertIn(f'CDP={proxy.cdp_endpoint}\n', proc.stdout)
         self.assertIn('CFG=\n', proc.stdout)
         self.assertIn('PORT=\n', proc.stdout)
 

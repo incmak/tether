@@ -6,6 +6,7 @@ import errno
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import logging
 import os
@@ -632,6 +633,12 @@ class Proxy:
     def url(self):
         return 'ws://127.0.0.1:%d/cdp/%s' % (self.live_port, self.config['token'])
 
+    @property
+    def cdp_endpoint(self):
+        # Playwright strips query params from WebSocket errors and call logs (stripQueryParams),
+        # so putting the token in ?token= keeps ONE env var without leaking the token on failures.
+        return 'ws://127.0.0.1:%d/cdp?token=%s' % (self.live_port, self.config['token'])
+
     def availability(self):
         if not self.config['enabled']:
             return False, 'Agent browser is disabled.'
@@ -654,8 +661,13 @@ class Proxy:
             if self.owner is False or (self.stopped and not clear):
                 return
             available = not clear and self.availability()[0]
+            values = {
+                'PLAYWRIGHT_MCP_CDP_ENDPOINT': self.cdp_endpoint,
+                'TETHER_CDP_URL': self.url,
+            }
             for name in ENV_NAMES:
-                command = [paths.TMUX, 'set-environment', '-g', name, self.url] if available else [paths.TMUX, 'set-environment', '-gu', name]
+                command = ([paths.TMUX, 'set-environment', '-g', name, values[name]]
+                           if available else [paths.TMUX, 'set-environment', '-gu', name])
                 try:
                     self.env_runner(command, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
                 except (OSError, subprocess.SubprocessError):
@@ -837,12 +849,35 @@ class Proxy:
         return self.state()
 
 
+def _query_token(query):
+    """Extract token from an exact 'token=<value>' query string.
+    Returns '' when malformed, empty, or containing extra/duplicate parameters."""
+    if query.startswith('token=') and '&' not in query:
+        return query[len('token='):]
+    return ''
+
+
+def _is_loopback_peer(handler):
+    addr = getattr(handler, 'client_address', None)
+    if addr is None:
+        return True
+    try:
+        return ipaddress.ip_address(addr[0]).is_loopback
+    except (ValueError, IndexError, TypeError):
+        return False
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     serves_proof = True  # the signed-in listener has no config token to prove
 
     def log_message(self, *args):
         pass  # never log the capability token in a request path
+
+    def send_error(self, code, message=None, explain=None):
+        # Never echo request lines, paths, or query strings in HTTP error responses.
+        self.close_connection = True
+        self.respond(int(code), {})
 
     def parse_request(self):
         # Apply capability and rebinding checks even to unsupported HTTP methods. GET /proof carries no token:
@@ -867,13 +902,26 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = not keep
 
     def route(self):
-        parts = urlsplit(self.path).path.split('/')
-        token = parts[2] if len(parts) >= 3 else ''
+        parsed = urlsplit(self.path)
+        path, query = parsed.path, parsed.query
         proxy = self.server.proxy
-        if not hmac.compare_digest(token.encode(), proxy.config['token'].encode()):
-            self.respond(404, {})
-            return None
-        if self.headers.get_all('Origin') is not None:
+        expected = proxy.config['token'].encode()
+        if query:
+            token = _query_token(query)
+            if not hmac.compare_digest(token.encode(), expected):
+                self.respond(404, {})
+                return None
+            query_auth = True
+            resolved = path
+        else:
+            parts = path.split('/')
+            token = parts[2] if len(parts) >= 3 else ''
+            if not hmac.compare_digest(token.encode(), expected):
+                self.respond(404, {})
+                return None
+            query_auth = False
+            resolved = '/' + '/'.join([parts[1], *parts[3:]])
+        if not _is_loopback_peer(self) or self.headers.get_all('Origin') is not None:
             self.respond(403, {})
             return None
         hosts = self.headers.get_all('Host', [])
@@ -886,7 +934,8 @@ class Handler(BaseHTTPRequestHandler):
             # never reaches it. Serve nothing with the token (B1392 r2).
             self.respond(503, {'ok': False, 'reason': OWNED_ELSEWHERE})
             return None
-        return '/' + '/'.join([parts[1], *parts[3:]])
+        self._query_auth = query_auth
+        return resolved
 
     def send_proof(self):
         """GET /proof?nonce=<64 hex>, with no token: one HMAC over the client's nonce and this port, and nothing else.
@@ -896,7 +945,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.server.proxy.owner is not True:
             self.respond(503, {'ok': False, 'reason': OWNED_ELSEWHERE})  # clients then use the owner's port
             return
-        if (self.headers.get_all('Origin') is not None or len(hosts) != 1
+        if (not _is_loopback_peer(self) or self.headers.get_all('Origin') is not None or len(hosts) != 1
                 or hosts[0] not in ('127.0.0.1:%d' % port, 'localhost:%d' % port)):
             self.respond(403, {})
             return
@@ -926,7 +975,14 @@ class Handler(BaseHTTPRequestHandler):
         elif not available:
             self.respond(503, {'ok': False, 'reason': reason})
         elif route != '/cdp':
-            self.respond(200, {'Browser': proxy.browser.product or 'Chrome', 'webSocketDebuggerUrl': proxy.url})
+            if (any(part.strip().lower() == 'websocket' for value in self.headers.get_all('Upgrade', [])
+                    for part in value.split(','))
+                    or self.headers.get('Sec-WebSocket-Key') is not None):
+                self.respond(400, {'ok': False, 'error': 'WebSocket upgrade is not supported on discovery routes.'})
+                return
+            ws_url = (getattr(proxy, 'cdp_endpoint', proxy.url)
+                      if getattr(self, '_query_auth', False) else proxy.url)
+            self.respond(200, {'Browser': proxy.browser.product or 'Chrome', 'webSocketDebuggerUrl': ws_url})
         else:
             self.upgrade(proxy)
 

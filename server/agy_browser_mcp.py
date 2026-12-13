@@ -3,9 +3,9 @@
 
 Resolves and proves Tether's live shared-browser CDP proxy at MCP start (never trusting
 stale/missing shell env and never writing tokens to argv, launch files, or logs), injects
-PLAYWRIGHT_MCP_CDP_ENDPOINT into the child environment only, and execs
-`npx -y @playwright/mcp@latest`. Refuses non-zero when Tether's browser is off or unproven
-so Playwright never launches a standalone browser.
+PLAYWRIGHT_MCP_CDP_ENDPOINT (with ?token= query auth so Playwright strips it from errors)
+into the child environment only, and execs `npx -y @playwright/mcp@latest`. Refuses non-zero
+when Tether's browser is off or unproven so Playwright never launches a standalone browser.
 """
 from http.client import HTTPException
 import json
@@ -71,7 +71,7 @@ def _candidate_ports(config):
 
 
 def resolve_live_endpoint(config_path):
-    """Read Tether's agent-browser.json, prove the live listener, check /health, and return (cdp_url, error)."""
+    """Read Tether's agent-browser.json, prove the live listener, check /health, and return (cdp_endpoint, error)."""
     try:
         config = _read_config(config_path)
     except (OSError, ValueError, UnicodeError, RecursionError):
@@ -100,7 +100,7 @@ def resolve_live_endpoint(config_path):
             with response:
                 result = json.load(response)
             if isinstance(result, dict) and result.get('ok') is True:
-                return candidate, ''
+                return f'ws://127.0.0.1:{port}/cdp?token={token}', ''
             reason = result.get('reason') if isinstance(result, dict) else 'unavailable'
             return None, 'Tether shared browser is off: ' + _redact(reason or 'unavailable', token, candidate)
         except (OSError, HTTPException, ValueError, UnicodeError, RecursionError):

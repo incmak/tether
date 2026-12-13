@@ -962,7 +962,7 @@ class UnitTests(unittest.TestCase):
             '[shell_environment_policy]\ninherit = "core"\n'
             '[shell_environment_policy.set]\nKEEP = "user value"\n')
         values = {'TETHER_CDP_URL': 'ws://127.0.0.1:1/cdp/test',
-                  'PLAYWRIGHT_MCP_CDP_ENDPOINT': 'ws://127.0.0.1:1/cdp/test',
+                  'PLAYWRIGHT_MCP_CDP_ENDPOINT': 'ws://127.0.0.1:1/cdp?token=test',
                   'TMUX': '/tmp/test-tmux,1,0', 'TMUX_PANE': '%42'}
         with mock.patch.dict(os.environ, values):
             args = project_launch.codex_args(None, ['resume', '--last'])
@@ -978,7 +978,7 @@ class UnitTests(unittest.TestCase):
     def test_codex_browser_env_preserves_configured_names(self):
         paths.CODEX.mkdir()
         (paths.CODEX / 'config.toml').write_text('''
-[mcp_servers."browser.tool"]
+[mcp_servers.browser_tool]
 command = "npx"
 args = ["@playwright/mcp"]
 env_vars = ["USER_TOKEN", {name = "REMOTE_TOKEN", source = "remote"}]
@@ -992,12 +992,41 @@ url = "https://example.test/playwright"
 ''')
         with mock.patch.dict(os.environ, TETHER_CDP_URL='ws://127.0.0.1:1/cdp/x'):
             args = project_launch.codex_args(None, [])
-        config = tomllib.loads(next(arg for arg in args if arg.startswith('mcp_servers.')))
-        self.assertEqual(config['mcp_servers']['browser.tool']['env_vars'],
+        mcp_args = [arg for arg in args if arg.startswith('mcp_servers.')]
+        self.assertEqual(len(mcp_args), 1)
+        self.assertTrue(mcp_args[0].startswith('mcp_servers.browser_tool.env_vars='))
+        config = tomllib.loads(mcp_args[0])
+        self.assertEqual(config['mcp_servers']['browser_tool']['env_vars'],
                          ['USER_TOKEN', {'name': 'REMOTE_TOKEN', 'source': 'remote'}, 'PLAYWRIGHT_MCP_CDP_ENDPOINT'])
         with mock.patch.dict(os.environ, TETHER_CDP_URL=''):
             args = project_launch.codex_args(None, [])
             self.assertFalse(any(arg.startswith('mcp_servers.') for arg in args))
+
+    def test_codex_browser_env_skips_non_bare_names_and_logs_one_line(self):
+        # B1443: Codex 0.177.3 rejects -c overrides for non-bare TOML server names like
+        # "browser.tool" and "second tool"; skip them, log one warning line each, and keep bare names working.
+        paths.CODEX.mkdir()
+        (paths.CODEX / 'config.toml').write_text('''
+[mcp_servers."browser.tool"]
+command = "playwright-mcp"
+[mcp_servers."second tool"]
+command = "playwright-mcp"
+[mcp_servers."already.configured"]
+command = "playwright-mcp"
+env_vars = ["PLAYWRIGHT_MCP_CDP_ENDPOINT"]
+[mcp_servers.playwright]
+command = "npx"
+args = ["@playwright/mcp"]
+''')
+        with mock.patch.dict(os.environ, TETHER_CDP_URL='ws://127.0.0.1:1/cdp/x'), \
+                self.assertLogs(project_launch.LOG, 'WARNING') as logs:
+            args = project_launch.codex_args(None, [])
+        mcp_args = [arg for arg in args if arg.startswith('mcp_servers.')]
+        self.assertEqual(mcp_args, ['mcp_servers.playwright.env_vars=["PLAYWRIGHT_MCP_CDP_ENDPOINT"]'])
+        self.assertEqual(len(logs.output), 2)
+        self.assertTrue(all('\n' not in line for line in logs.output))
+        self.assertIn('browser.tool', logs.output[0])
+        self.assertIn('second tool', logs.output[1])
 
     def test_codex_launch_without_project_and_fail_open(self):
         with mock.patch.dict(os.environ, TETHER_CDP_URL='ws://127.0.0.1:1/cdp/x'), \
