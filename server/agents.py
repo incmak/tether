@@ -65,6 +65,9 @@ def descendants(pid, processes):
     return _descendants(pid, _process_children(processes))
 
 
+ANTIGRAVITY_PROCESS_NAMES = ('agy', 'exe')
+
+
 def _pane_agent(pane_pid, processes, tree, registered=()):
     """Choose the closest agent process to the pane root, with PID as the tie-breaker. A process with a Claude
     registry for this pane (`registered`) is Claude whatever its process name; a nested `claude -p` or `codex exec`
@@ -77,7 +80,7 @@ def _pane_agent(pane_pid, processes, tree, registered=()):
         return depth
 
     candidates = (pid for pid in tree if pid in processes
-                  and (pid in registered or processes[pid][1] in ('claude', 'codex', 'agy', 'exe')))
+                  and (pid in registered or processes[pid][1] in ('claude', 'codex', *ANTIGRAVITY_PROCESS_NAMES)))
     owner = min(candidates, key=lambda pid: (depth_from_pane(pid), pid), default=None)
     if owner is None:
         return None, None
@@ -938,7 +941,7 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 entry['codex_profile'] = codex_provider.pane_profile(owner)  # 'foundry' for `codex -p foundry`; None = the plan
                 # bind_codex (below) chooses the conversation once every pane is known: one pane's evidence can rule out another's guess.
                 entry.update(agent='codex', writable=True, cwd=cwd, owner_pid=owner, process_start=started)
-            elif agent in ('agy', 'exe'):
+            elif agent in ANTIGRAVITY_PROCESS_NAMES:
                 entry['agent'] = 'antigravity'
                 entry['agy_credential'] = antigravity_provider.pane_credential(owner)
                 entry['agy_mode'] = antigravity_provider.pane_mode(owner)
@@ -946,7 +949,7 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 entry['agy_root'] = str(agy_root)
                 # The native binary can hold the conversation lock inside the agy wrapper.
                 pids = [owner] + sorted(p for p in _descendants(owner, children)
-                                        if p != owner and processes[p][1] in ('agy', 'exe'))
+                                        if p != owner and processes[p][1] in ANTIGRAVITY_PROCESS_NAMES)
                 entry.update(antigravity_entry(pids, cwd=cwd, root=agy_root))
             entries.append(entry)
         if pane_id:

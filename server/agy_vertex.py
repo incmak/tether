@@ -48,7 +48,17 @@ def main(args):
         print(digest)
         return 0
     try:
-        binary = provider.agy_binary()
+        pinned_binary = None
+        if args and args[0] == '--tether-agy-binary':
+            if len(args) < 2 or not args[1]:
+                raise ValueError('Missing value for --tether-agy-binary')
+            candidate = Path(args[1])
+            if (not candidate.is_absolute() or '..' in candidate.parts or candidate.is_symlink()
+                    or not candidate.is_file() or not os.access(str(candidate), os.X_OK)):
+                raise ValueError('Invalid --tether-agy-binary executable')
+            pinned_binary = str(candidate)
+            args = args[2:]
+        binary = pinned_binary if pinned_binary is not None else provider.agy_binary()
         if not binary:
             raise OSError
         env = {name: value for name, value in os.environ.items()

@@ -1,41 +1,350 @@
-"""Per-session auto-trust for Tether-created linked worktrees in Antigravity (B1428).
+"""Per-session auto-trust for Tether-created linked worktrees in Antigravity (B1428, B1436).
 
-agy 1.5.30 trusts exact folders only (trustedWorkspaces in <agy home>/.gemini/antigravity-cli/settings.json),
-and honors per-session --settings '{"trustedWorkspaces":["<dir>"]}' without ever modifying settings.json.
+In agy 1.5.30 (`store.(*Manager).initWorkspaceDirs` -> `isStartupWorkspaceTrusted`), startup trusts a
+folder without showing the trust prompt if and only if EITHER:
+1. `<agy home>/.gemini/antigravity-cli/settings.json` has `trustedWorkspaces` containing the exact path, OR
+2. `<agy home>/.gemini/config/projects/*.json` contains an `exa.project_pb.Project` JSON file whose
+   `projectResources.resources` (`project_resources.resources`) has a `folderUri` or `gitFolder.folderUri`
+   matching the folder via `project.HasResource` + `types.WorkspaceURIEqualsPath` (exact folder only; no
+   parent/child/git-root inheritance, no `environments`, no `workspace_trust.pbtxt`).
+
+agy 1.5.30 honors per-session `--settings '{"trustedWorkspaces":["<dir>"]}'` without ever modifying
+settings.json or project files.
 
 When Tether launches an Antigravity tab in a worktree it just created:
 1. Verify the held open O_DIRECTORY fd and identity from worktrees.create, rejecting symlinks on <main>-wt,
    <wt>, and Git metadata, and checking bidirectional linkage + Git 2.43.0 is_git_directory / refname rules.
-2. Read-only (O_NOFOLLOW on every home/config component and settings.json, regular single-link user-owned file,
-   strict iterative RFC 8259 JSON refusing duplicate keys, non-finite numbers and excessive depth) check that
-   the launch home's trustedWorkspaces list contains an entry whose canonical path EQUALS realpath(main).
-3. Re-verify the worktree identity and Git linkage right after reading settings.json (immediately before
-   building the launch command).
+2. Read-only (O_NOFOLLOW on every home/config/projects component and file, regular single-link user-owned
+   files, bounded directory enumeration and byte volume, strict iterative RFC 8259 JSON refusing duplicate
+   keys, non-finite numbers, excessive depth, and complete `exa.project_pb.Project` schema/oneof/alias
+   validation) check that the launch home trusts `realpath(main)` under agy 1.5.30's rule. Project-derived
+   trust is gated on the installed agy binary matching a verified version (`VERIFIED_AGY_VERSIONS`), and
+   matching project files plus the `projects/` directory identity are re-opened and re-validated after the
+   scan before granting trust. Any format, version, or safety mismatch refuses trust and logs the detected
+   agy version without ever raising.
+3. Re-verify the worktree identity and Git linkage right after reading agy's trust stores (immediately
+   before building the launch command).
 4. Return {'trustedWorkspaces': [realpath(wt)]} to merge into that launch's single --settings flag, or {} on
-   any doubt so agy shows its normal trust prompt. Never writes settings.json.
+   any doubt so agy shows its normal trust prompt. Never writes settings.json or project files.
 """
+from datetime import datetime, timedelta, timezone
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
+import threading
 
 import paths
 
+LOG = logging.getLogger(__name__)
+
+VERIFIED_AGY_VERSION = '1.5.30'
+VERIFIED_AGY_VERSIONS = frozenset({VERIFIED_AGY_VERSION})
 SETTINGS_NAME = 'settings.json'
+PROJECTS_TAIL = ('.gemini', 'config', 'projects')
 MAX_GIT_META_BYTES = 64 * 1024
+MAX_SETTINGS_BYTES = 4 * 1024 * 1024
+MAX_PROJECT_JSON_BYTES = 1024 * 1024
+MAX_PROJECTS_TOTAL_BYTES = 8 * 1024 * 1024
+MAX_PROJECT_FILES = 1024
+MAX_PROJECT_DIR_ENTRIES = 2048
 MAX_JSON_DEPTH = 256
 _JSON_WS = ' \t\n\r'
 _JSON_NUM = re.compile(r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?')
+_JSON_INT = re.compile(r'-?(?:0|[1-9][0-9]*)')
 _HEX = set('0123456789abcdefABCDEF')
 _GIT_OID = re.compile(r'^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$')
 _BAD_REF_CHARS = set(' ~^:?*[\\')
+_PROTO_TIMESTAMP_RE = re.compile(
+    r'^([0-9]{4})-([0-9]{2})-([0-9]{2})T'
+    r'([0-9]{2}):([0-9]{2}):([0-9]{2})'
+    r'(?:\.([0-9]{1,9}))?'
+    r'(Z|([+-])([0-9]{2}):([0-9]{2}))$'
+)
+
+# Complete transitive protobuf schema of `exa.project_pb.Project` extracted from agy 1.5.30.
+# Maps enum name -> (frozenset of valid enum value names, frozenset of valid integer values).
+_PROJECT_ENUMS = {
+    'BackendType': (
+        frozenset({
+            'BACKEND_TYPE_UNSPECIFIED', 'BACKEND_TYPE_LOCAL',
+            'BACKEND_TYPE_REMOTE_AICODE', 'BACKEND_TYPE_REMOTE_ENTERPRISE',
+            'BACKEND_TYPE_REMOTE_CONTROL',
+        }),
+        frozenset({0, 1, 2, 3, 4}),
+    ),
+    'ForkType': (
+        frozenset({
+            'FORK_TYPE_UNSPECIFIED', 'FORK_TYPE_PIPER', 'FORK_TYPE_JJ', 'FORK_TYPE_FIG',
+        }),
+        frozenset({0, 1, 2, 3}),
+    ),
+    'AgentSettingPolicy': (
+        frozenset({
+            'AGENT_SETTING_POLICY_UNSPECIFIED', 'AGENT_SETTING_POLICY_ALLOW',
+            'AGENT_SETTING_POLICY_ASK', 'AGENT_SETTING_POLICY_DENY',
+        }),
+        frozenset({0, 1, 2, 3}),
+    ),
+    'CascadeCommandsAutoExecution': (
+        frozenset({
+            'CASCADE_COMMANDS_AUTO_EXECUTION_UNSPECIFIED',
+            'CASCADE_COMMANDS_AUTO_EXECUTION_OFF',
+            'CASCADE_COMMANDS_AUTO_EXECUTION_AUTO',
+            'CASCADE_COMMANDS_AUTO_EXECUTION_EAGER',
+            'CASCADE_COMMANDS_AUTO_EXECUTION_PROCEED_IN_SANDBOX',
+        }),
+        frozenset({0, 1, 2, 3, 4}),
+    ),
+    'ArtifactReviewMode': (
+        frozenset({
+            'ARTIFACT_REVIEW_MODE_UNSPECIFIED', 'ARTIFACT_REVIEW_MODE_ALWAYS',
+            'ARTIFACT_REVIEW_MODE_TURBO', 'ARTIFACT_REVIEW_MODE_AUTO',
+        }),
+        frozenset({0, 1, 2, 3}),
+    ),
+    'AgentPermissionPreset': (
+        frozenset({
+            'AGENT_PERMISSION_PRESET_UNSPECIFIED', 'AGENT_PERMISSION_PRESET_DEFAULT',
+            'AGENT_PERMISSION_PRESET_REQUEST_REVIEW', 'AGENT_PERMISSION_PRESET_TURBO',
+            'AGENT_PERMISSION_PRESET_VETTED', 'AGENT_PERMISSION_PRESET_NONE',
+            'AGENT_PERMISSION_PRESET_AUTO',
+        }),
+        frozenset({0, 1, 2, 3, 4, 5, 6}),
+    ),
+}
+
+# Maps message name -> {json_or_proto_key: (canonical_proto_name, field_type, oneof_group_or_None)}.
+_PROJECT_SCHEMA = {
+    'Project': {
+        'id': ('id', 'str', None),
+        'name': ('name', 'str', None),
+        'projectResources': ('project_resources', 'msg:Resources', None),
+        'project_resources': ('project_resources', 'msg:Resources', None),
+        'environments': ('environments', 'msg:Environments', None),
+        'projectConversations': ('project_conversations', 'msg:ProjectConversations', None),
+        'project_conversations': ('project_conversations', 'msg:ProjectConversations', None),
+        'permissionGrants': ('permission_grants', 'msg:PermissionGrants', None),
+        'permission_grants': ('permission_grants', 'msg:PermissionGrants', None),
+        'settings': ('settings', 'msg:ProjectSettings', None),
+        'updatedAt': ('updated_at', 'timestamp', None),
+        'updated_at': ('updated_at', 'timestamp', None),
+        'isWorkspaceOnly': ('is_workspace_only', 'bool', None),
+        'is_workspace_only': ('is_workspace_only', 'bool', None),
+        'archived': ('archived', 'bool', None),
+        'backendType': ('backend_type', 'enum:BackendType', None),
+        'backend_type': ('backend_type', 'enum:BackendType', None),
+        'coordinator': ('coordinator', 'msg:CoordinatorConfig', None),
+        'sidecar': ('sidecar', 'msg:SidecarProjectConfig', None),
+    },
+    'Resources': {
+        'resources': ('resources', 'rep:msg:Resource', None),
+    },
+    'Resource': {
+        'folderUri': ('folder_uri', 'str', 'type'),
+        'folder_uri': ('folder_uri', 'str', 'type'),
+        'google3': ('google3', 'msg:Google3', 'type'),
+        'gitFolder': ('git_folder', 'msg:GitFolder', 'type'),
+        'git_folder': ('git_folder', 'msg:GitFolder', 'type'),
+        'remoteResource': ('remote_resource', 'msg:RemoteResource', 'type'),
+        'remote_resource': ('remote_resource', 'msg:RemoteResource', 'type'),
+    },
+    'Google3': {
+        'forkType': ('fork_type', 'enum:ForkType', None),
+        'fork_type': ('fork_type', 'enum:ForkType', None),
+    },
+    'GitFolder': {
+        'folderUri': ('folder_uri', 'str', None),
+        'folder_uri': ('folder_uri', 'str', None),
+        'defaultBranch': ('default_branch', 'str', None),
+        'default_branch': ('default_branch', 'str', None),
+        'allowWrite': ('allow_write', 'bool', None),
+        'allow_write': ('allow_write', 'bool', None),
+    },
+    'RemoteResource': {
+        'type': ('type', 'str', None),
+        'resourceId': ('resource_id', 'str', None),
+        'resource_id': ('resource_id', 'str', None),
+        'displayName': ('display_name', 'str', None),
+        'display_name': ('display_name', 'str', None),
+        'iconUrl': ('icon_url', 'str', None),
+        'icon_url': ('icon_url', 'str', None),
+        'url': ('url', 'str', None),
+        'isPrivate': ('is_private', 'bool', None),
+        'is_private': ('is_private', 'bool', None),
+        'defaultBranch': ('default_branch', 'str', None),
+        'default_branch': ('default_branch', 'str', None),
+    },
+    'Environments': {
+        'environments': ('environments', 'rep:msg:Environment', None),
+    },
+    'Environment': {
+        'id': ('id', 'str', None),
+        'name': ('name', 'str', None),
+        'resources': ('resources', 'msg:Resources', None),
+    },
+    'ProjectConversations': {
+        'conversations': ('conversations', 'rep:msg:ProjectConversation', None),
+    },
+    'ProjectConversation': {
+        'conversationId': ('conversation_id', 'str', None),
+        'conversation_id': ('conversation_id', 'str', None),
+        'environmentId': ('environment_id', 'str', None),
+        'environment_id': ('environment_id', 'str', None),
+    },
+    'PermissionGrants': {
+        'permissionGrants': ('permission_grants', 'msg:PermissionGrantsConfig', None),
+        'permission_grants': ('permission_grants', 'msg:PermissionGrantsConfig', None),
+        'v2Migrated': ('v2_migrated', 'bool', None),
+        'v2_migrated': ('v2_migrated', 'bool', None),
+        'v2GeCleanupDone': ('v2_ge_cleanup_done', 'bool', None),
+        'v2_ge_cleanup_done': ('v2_ge_cleanup_done', 'bool', None),
+    },
+    'PermissionGrantsConfig': {
+        'allow': ('allow', 'rep:str', None),
+        'deny': ('deny', 'rep:str', None),
+        'ask': ('ask', 'rep:str', None),
+    },
+    'ProjectSettings': {
+        'fileAccessPolicy': ('file_access_policy', 'enum:AgentSettingPolicy', None),
+        'file_access_policy': ('file_access_policy', 'enum:AgentSettingPolicy', None),
+        'internetPolicy': ('internet_policy', 'enum:AgentSettingPolicy', None),
+        'internet_policy': ('internet_policy', 'enum:AgentSettingPolicy', None),
+        'sandboxMode': ('sandbox_mode', 'bool', None),
+        'sandbox_mode': ('sandbox_mode', 'bool', None),
+        'autoExecutionPolicy': ('auto_execution_policy', 'enum:CascadeCommandsAutoExecution', None),
+        'auto_execution_policy': ('auto_execution_policy', 'enum:CascadeCommandsAutoExecution', None),
+        'artifactReviewMode': ('artifact_review_mode', 'enum:ArtifactReviewMode', None),
+        'artifact_review_mode': ('artifact_review_mode', 'enum:ArtifactReviewMode', None),
+        'enablePermissionedGithub': ('enable_permissioned_github', 'bool', None),
+        'enable_permissioned_github': ('enable_permissioned_github', 'bool', None),
+        'shellSetupScript': ('shell_setup_script', 'str', None),
+        'shell_setup_script': ('shell_setup_script', 'str', None),
+        'permissionPreset': ('permission_preset', 'enum:AgentPermissionPreset', None),
+        'permission_preset': ('permission_preset', 'enum:AgentPermissionPreset', None),
+        'securityPlugins': ('security_plugins', 'map:SecurityPluginSettings', None),
+        'security_plugins': ('security_plugins', 'map:SecurityPluginSettings', None),
+    },
+    'SecurityPluginSettings': {
+        'cli': ('cli', 'msg:SecurityPluginToggle', None),
+        'vetted': ('vetted', 'msg:SecurityPluginToggle', None),
+    },
+    'SecurityPluginToggle': {
+        'enabled': ('enabled', 'bool', None),
+    },
+    'CoordinatorConfig': {
+        'goal': ('goal', 'str', None),
+        'icon': ('icon', 'str', None),
+        'color': ('color', 'str', None),
+        'instructions': ('instructions', 'str', None),
+    },
+    'SidecarProjectConfig': {
+        'sidecarId': ('sidecar_id', 'str', None),
+        'sidecar_id': ('sidecar_id', 'str', None),
+    },
+}
+
+_version_lock = threading.Lock()
+_version_cache = (None, 'unknown')
 
 
 class _Unsafe(Exception):
-    """Any path, identity, Git metadata, file or JSON check that requires refusing trust."""
+    """Any path, identity, Git metadata, file, JSON or schema check that requires refusing trust."""
+
+
+class _SessionTrust(dict):
+    """Session settings dict carrying an optional pinned absolute agy binary for project-derived trust."""
+
+    def __init__(self, data, *, agy_binary=None):
+        super().__init__(data)
+        self.agy_binary = agy_binary
+
+
+def _is_recognized_agy_binary(path_str):
+    """Return True iff the resolved executable basename is recognized as Antigravity by agents.py."""
+    import agents
+    return os.path.basename(path_str) in agents.ANTIGRAVITY_PROCESS_NAMES
+
+
+def session_binary(settings):
+    """Return the verified absolute agy executable path bound to `settings`, or None."""
+    binary = getattr(settings, 'agy_binary', None)
+    if (isinstance(binary, str) and binary and os.path.isabs(binary)
+            and not any(ord(ch) < 32 or ord(ch) == 127 for ch in binary)
+            and _is_recognized_agy_binary(binary)):
+        return binary
+    return None
+
+
+def _resolve_agy_executable():
+    """Return (resolved_abs_path, full_stat_key) for the server's agy executable, or (None, None). Never raises."""
+    try:
+        import antigravity_provider
+        binary = antigravity_provider.agy_binary()
+        if not binary:
+            return None, None
+        resolved = Path(binary).resolve(strict=True)
+        path_str = str(resolved)
+        if not os.path.isabs(path_str) or any(ord(ch) < 32 or ord(ch) == 127 for ch in path_str):
+            return None, None
+        info = resolved.stat()
+        if not stat.S_ISREG(info.st_mode) or not os.access(path_str, os.X_OK):
+            return None, None
+        key = (path_str, info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size, info.st_mtime_ns)
+        return path_str, key
+    except Exception:  # noqa: BLE001 - non-throwing helper
+        return None, None
+
+
+def _verified_agy_executable():
+    """Return (resolved_abs_path_or_None, version_str) cached by full executable identity. Never raises."""
+    path_str, key = _resolve_agy_executable()
+    if not path_str or key is None:
+        return None, 'unknown'
+    global _version_cache
+    try:
+        with _version_lock:
+            if _version_cache[0] == key:
+                return path_str, _version_cache[1]
+        proc = subprocess.run(
+            [path_str, '--version'],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=2, check=False,
+        )
+        version = ''
+        if proc.returncode == 0 and proc.stdout:
+            decoded = (proc.stdout.decode('utf-8', errors='replace')
+                       if isinstance(proc.stdout, (bytes, bytearray))
+                       else str(proc.stdout))
+            lines = [line.strip() for line in decoded.splitlines() if line.strip()]
+            if lines:
+                version = lines[0]
+        result = version or 'unknown'
+        with _version_lock:
+            _version_cache = (key, result)
+        return path_str, result
+    except Exception:  # noqa: BLE001 - non-throwing helper
+        return path_str, 'unknown'
+
+
+def _agy_version():
+    """Return the installed agy --version string (cached by executable identity) or 'unknown'. Never raises."""
+    return _verified_agy_executable()[1]
+
+
+def _log_refusal(reason):
+    """Log a trust refusal with the detected agy version. Never raises."""
+    try:
+        LOG.warning(
+            'Antigravity worktree trust refused (%s; agy %s, verified %s)',
+            reason, _agy_version(), VERIFIED_AGY_VERSION,
+        )
+    except Exception:  # noqa: BLE001 - never abort launch from logging
+        pass
 
 
 def agy_home(credential=None):
@@ -371,43 +680,70 @@ def _verify_linked_worktree(worktree_path, wt_fd, wt_identity, *, expected_main=
                 pass
 
 
-# --- Read-only settings.json reader with strict iterative RFC 8259 JSON parser ---
+# --- Read-only agy trust store readers with strict iterative RFC 8259 JSON parsers ---
 
 def _file_key(info):
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
             info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
 
 
+def _read_regular_file_bytes(dir_fd, name, *, max_bytes, skip_dirs=False, return_key=False):
+    """Read `name` under `dir_fd` without following symlinks.
+
+    Refuses symlinks, non-regular files (or skips directories when `skip_dirs=True`), hard links,
+    foreign owners, oversized files, and concurrent modifications during read.
+    Returns raw bytes (or `(raw, file_key)` when `return_key=True`), None if missing (or skipped
+    directory), or raises _Unsafe.
+    """
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0)
+    try:
+        fd = os.open(name, flags, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _Unsafe(f'Cannot safely open {name!r}: {exc}') from exc
+    try:
+        before = os.fstat(fd)
+        if skip_dirs and stat.S_ISDIR(before.st_mode):
+            os.close(fd)
+            return None
+        if not stat.S_ISREG(before.st_mode):
+            raise _Unsafe(f'{name!r} is not a regular file')
+        if before.st_nlink != 1:
+            raise _Unsafe(f'{name!r} has {before.st_nlink} hard links')
+        if before.st_uid != os.geteuid():
+            raise _Unsafe(f'{name!r} is not owned by the current user')
+        if before.st_size > max_bytes:
+            raise _Unsafe(f'{name!r} exceeds maximum size ({before.st_size} > {max_bytes})')
+        handle = os.fdopen(fd, 'rb')
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    with handle:
+        raw = handle.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise _Unsafe(f'{name!r} exceeds maximum size ({max_bytes})')
+        after = os.fstat(handle.fileno())
+        key = _file_key(before)
+        if key != _file_key(after):
+            raise _Unsafe(f'{name!r} changed while reading')
+        return (raw, key) if return_key else raw
+
+
 def _read_settings_bytes(home):
     """Read <home>/.gemini/antigravity-cli/settings.json safely without following symlinks.
 
     Refuses symlinks at every path component, non-regular files, hard-linked files, foreign owners,
-    and concurrent modifications during read. Returns raw bytes or raises _Unsafe.
+    oversized files, and concurrent modifications during read. Returns raw bytes or raises _Unsafe.
     """
     directory = _open_dir_walk(home, tail=('.gemini', 'antigravity-cli'))
     if directory is None:
         return None
     try:
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0)
-        try:
-            fd = os.open(SETTINGS_NAME, flags, dir_fd=directory)
-        except FileNotFoundError:
-            return None
-        except OSError as exc:
-            raise _Unsafe(f'Cannot safely open {SETTINGS_NAME}: {exc}') from exc
-        with os.fdopen(fd, 'rb') as handle:
-            before = os.fstat(handle.fileno())
-            if not stat.S_ISREG(before.st_mode):
-                raise _Unsafe(f'{SETTINGS_NAME} is not a regular file')
-            if before.st_nlink != 1:
-                raise _Unsafe(f'{SETTINGS_NAME} has {before.st_nlink} hard links')
-            if before.st_uid != os.geteuid():
-                raise _Unsafe(f'{SETTINGS_NAME} is not owned by the current user')
-            raw = handle.read()
-            after = os.fstat(handle.fileno())
-            if _file_key(before) != _file_key(after):
-                raise _Unsafe(f'{SETTINGS_NAME} changed while reading')
-            return raw
+        return _read_regular_file_bytes(directory, SETTINGS_NAME, max_bytes=MAX_SETTINGS_BYTES)
     finally:
         try:
             os.close(directory)
@@ -421,7 +757,7 @@ def _skip_ws(text, pos, n):
     return pos
 
 
-def _scan_string(text, pos, n):
+def _scan_string(text, pos, n, *, strict_utf8=False):
     if pos >= n or text[pos] != '"':
         raise _Unsafe('Expected JSON string')
     i = pos + 1
@@ -435,6 +771,11 @@ def _scan_string(text, pos, n):
                 raise _Unsafe(f'Invalid JSON string: {exc}') from exc
             if not isinstance(decoded, str):
                 raise _Unsafe('Expected JSON string')
+            if strict_utf8:
+                try:
+                    decoded.encode('utf-8')
+                except UnicodeEncodeError as exc:
+                    raise _Unsafe('Unpaired Unicode surrogate in JSON string') from exc
             return end, decoded
         if ch == '\\':
             i += 1
@@ -471,13 +812,47 @@ def _scan_number(text, pos, n):
             raise _Unsafe('Overflowing JSON number') from exc
         if not math.isfinite(value):
             raise _Unsafe(f'Non-finite JSON number: {raw!r}')
-    return end
+    return end, raw
+
+
+def _valid_proto_timestamp(value):
+    """Validate RFC 3339 google.protobuf.Timestamp string per Go protojson well_known_types.go."""
+    if not isinstance(value, str):
+        return False
+    match = _PROTO_TIMESTAMP_RE.fullmatch(value)
+    if match is None:
+        return False
+    year, month, day, hour, minute, second = (int(match.group(i)) for i in range(1, 7))
+    tz_raw = match.group(8)
+    if tz_raw == 'Z':
+        tz = timezone.utc
+    else:
+        sign = 1 if match.group(9) == '+' else -1
+        oh, om = int(match.group(10)), int(match.group(11))
+        if oh > 23 or om > 59:
+            return False
+        tz = timezone(timedelta(hours=sign * oh, minutes=sign * om))
+    try:
+        dt = datetime(year, month, day, hour, minute, second, tzinfo=tz)
+        utc_dt = dt.astimezone(timezone.utc)
+        return 1 <= utc_dt.year <= 9999
+    except (ValueError, OverflowError):
+        return False
+
+
+def _valid_proto_enum_int(raw, valid_ints):
+    if not isinstance(raw, str) or _JSON_INT.fullmatch(raw) is None:
+        return False
+    try:
+        return int(raw) in valid_ints
+    except ValueError:
+        return False
 
 
 def _scan_trusted_workspaces(text):
     """Validate strict RFC 8259 JSON iteratively (no recursion, max depth MAX_JSON_DEPTH) and return
-    the top-level `trustedWorkspaces` list (string entries kept, non-strings as None), or None if absent
-    or not a JSON array. Refuses duplicate keys at every nesting depth and non-finite numbers."""
+    the top-level `trustedWorkspaces` list of strings, or None if absent or null. Refuses duplicate
+    keys at every nesting depth, non-finite numbers, and non-list/non-string trustedWorkspaces values."""
     n = len(text)
     pos = _skip_ws(text, 0, n)
     if pos >= n or text[pos] != '{':
@@ -499,14 +874,21 @@ def _scan_trusted_workspaces(text):
             if parent[3] != 'value':
                 raise _Unsafe('Unexpected JSON value in object')
             if parent[2] == 1 and parent[4] == 'trustedWorkspaces':
-                trusted_items = payload if kind == 'arr' else None
+                if kind == 'arr':
+                    trusted_items = payload
+                elif kind == 'null':
+                    trusted_items = None
+                else:
+                    raise _Unsafe(f'settings.json trustedWorkspaces must be an array or null, got {kind}')
             parent[3] = 'comma'
             parent[4] = None
         else:
             if parent[2] not in ('start', 'value'):
                 raise _Unsafe('Unexpected JSON value in array')
             if parent[4]:
-                parent[3].append(payload if kind == 'str' else None)
+                if kind != 'str':
+                    raise _Unsafe(f'settings.json trustedWorkspaces entries must be strings, got {kind}')
+                parent[3].append(payload)
             parent[2] = 'comma'
 
     while stack:
@@ -582,11 +964,11 @@ def _scan_trusted_workspaces(text):
             stack.append(['arr', len(stack) + 1, 'start', [] if track else None, track])
             pos += 1
         elif ch == '"':
-            end, decoded = _scan_string(text, pos, n)
+            end, decoded = _scan_string(text, pos, n, strict_utf8=True)
             finish_value('str', decoded)
             pos = end
         elif ch == '-' or ('0' <= ch <= '9'):
-            end = _scan_number(text, pos, n)
+            end, _ = _scan_number(text, pos, n)
             finish_value('num', None)
             pos = end
         elif text.startswith('true', pos) and (pos + 4 == n or text[pos + 4] in ' \t\n\r,]}'):
@@ -607,9 +989,282 @@ def _scan_trusted_workspaces(text):
     return trusted_items
 
 
-def _main_is_trusted(home, main_real):
-    """True only when <home>/.gemini/antigravity-cli/settings.json is safe, strict JSON whose
-    trustedWorkspaces list contains `main_real` by exact canonical path."""
+def _scan_project_folder_uris(text, filename):
+    """Validate an agy 1.5.30 `exa.project_pb.Project` JSON file iteratively (no recursion, max depth
+    MAX_JSON_DEPTH) against the complete transitive protobuf schema and extract all resource
+    `folderUri` / `gitFolder.folderUri` values from `projectResources.resources`.
+
+    Refuses duplicate keys, non-finite numbers, any unrecognized field at any nesting depth,
+    conflicting camelCase/snake_case protojson aliases, conflicting `Resource` oneof branches,
+    invalid enums/timestamps, `null` inside repeated/map values, and any schema type mismatch.
+    """
+    n = len(text)
+    pos = _skip_ws(text, 0, n)
+    if pos >= n or text[pos] != '{':
+        raise _Unsafe(f'{filename}: project top level must be a JSON object')
+
+    # Frame layouts:
+    #   msg: ['msg', seen_keys, depth, state, cur_spec, schema_name, seen_fields, active_oneofs, collect]
+    #   map: ['map', seen_keys, depth, state, cur_key, val_schema]
+    #   rep: ['rep', depth, state, elem_type, collect]
+    stack = [['msg', set(), 1, 'start', None, 'Project', set(), set(), False]]
+    pos += 1
+    uris = []
+
+    def check_scalar(field_type, kind, payload, label):
+        if field_type == 'str':
+            if kind != 'str':
+                raise _Unsafe(f'{filename}: {label} must be a string, got {kind}')
+        elif field_type == 'bool':
+            if kind != 'bool':
+                raise _Unsafe(f'{filename}: {label} must be a bool, got {kind}')
+        elif field_type == 'timestamp':
+            if kind != 'str' or not _valid_proto_timestamp(payload):
+                raise _Unsafe(f'{filename}: {label} must be a valid RFC 3339 timestamp')
+        elif field_type.startswith('enum:'):
+            enum_name = field_type[5:]
+            names, nums = _PROJECT_ENUMS[enum_name]
+            if kind == 'str':
+                if payload not in names:
+                    raise _Unsafe(f'{filename}: {label} has invalid {enum_name} value {payload!r}')
+            elif kind == 'num':
+                if not _valid_proto_enum_int(payload, nums):
+                    raise _Unsafe(f'{filename}: {label} has invalid {enum_name} number {payload!r}')
+            else:
+                raise _Unsafe(f'{filename}: {label} must be a {enum_name} enum, got {kind}')
+        elif field_type.startswith(('msg:', 'map:')):
+            if kind != 'obj':
+                raise _Unsafe(f'{filename}: {label} must be a JSON object, got {kind}')
+        elif field_type.startswith('rep:'):
+            if kind != 'arr':
+                raise _Unsafe(f'{filename}: {label} must be a JSON array, got {kind}')
+        else:
+            raise _Unsafe(f'{filename}: unsupported field type {field_type!r}')
+
+    def finish_value(kind, payload):
+        if not stack:
+            return
+        parent = stack[-1]
+        if parent[0] == 'msg':
+            if parent[3] != 'value':
+                raise _Unsafe(f'{filename}: unexpected JSON value in {parent[5]}')
+            canon_name, field_type, oneof_group = parent[4]
+            if kind != 'null':
+                if oneof_group is not None:
+                    if oneof_group in parent[7]:
+                        raise _Unsafe(f'{filename}: conflicting {parent[5]} oneof {oneof_group!r}')
+                    parent[7].add(oneof_group)
+                check_scalar(field_type, kind, payload, f'{parent[5]}.{canon_name}')
+                if parent[8] and parent[5] in ('Resource', 'GitFolder') and canon_name == 'folder_uri' and payload:
+                    uris.append(payload)
+            parent[3] = 'comma'
+            parent[4] = None
+        elif parent[0] == 'map':
+            if parent[3] != 'value':
+                raise _Unsafe(f'{filename}: unexpected JSON value in map')
+            if kind != 'obj':
+                raise _Unsafe(f'{filename}: map value for {parent[4]!r} must be a non-null {parent[5]} object, got {kind}')
+            parent[3] = 'comma'
+            parent[4] = None
+        else:
+            if parent[2] not in ('start', 'value'):
+                raise _Unsafe(f'{filename}: unexpected JSON value in array')
+            elem_type = parent[3]
+            if kind == 'null':
+                raise _Unsafe(f'{filename}: repeated {elem_type} cannot contain null')
+            check_scalar(elem_type, kind, payload, f'repeated {elem_type}')
+            parent[2] = 'comma'
+
+    while stack:
+        pos = _skip_ws(text, pos, n)
+        if pos >= n:
+            raise _Unsafe(f'{filename}: unexpected end of JSON')
+        frame = stack[-1]
+        ch = text[pos]
+
+        if frame[0] in ('msg', 'map'):
+            state = frame[3]
+            if state == 'start' and ch == '}':
+                stack.pop()
+                finish_value('obj', None)
+                pos += 1
+                continue
+            if state == 'comma':
+                if ch == '}':
+                    stack.pop()
+                    finish_value('obj', None)
+                    pos += 1
+                    continue
+                if ch == ',':
+                    frame[3] = 'key'
+                    pos += 1
+                    continue
+                raise _Unsafe(f'{filename}: expected "," or "}}" in JSON object')
+            if state in ('start', 'key'):
+                if ch != '"':
+                    raise _Unsafe(f'{filename}: expected string key in JSON object')
+                end, key = _scan_string(text, pos, n, strict_utf8=True)
+                if key in frame[1]:
+                    raise _Unsafe(f'{filename}: duplicate JSON key {key!r}')
+                frame[1].add(key)
+                if frame[0] == 'msg':
+                    spec = _PROJECT_SCHEMA[frame[5]].get(key)
+                    if spec is None:
+                        raise _Unsafe(f'{filename}: unrecognized field {frame[5]}.{key!r}')
+                    canon_name = spec[0]
+                    if canon_name in frame[6]:
+                        raise _Unsafe(f'{filename}: conflicting {frame[5]} alias key {key!r}')
+                    frame[6].add(canon_name)
+                    frame[4] = spec
+                else:
+                    frame[4] = key
+                frame[3] = 'colon'
+                pos = end
+                continue
+            if state == 'colon':
+                if ch != ':':
+                    raise _Unsafe(f'{filename}: expected ":" in JSON object')
+                frame[3] = 'value'
+                pos += 1
+                continue
+        else:
+            state = frame[2]
+            if state == 'start' and ch == ']':
+                stack.pop()
+                finish_value('arr', None)
+                pos += 1
+                continue
+            if state == 'comma':
+                if ch == ']':
+                    stack.pop()
+                    finish_value('arr', None)
+                    pos += 1
+                    continue
+                if ch == ',':
+                    frame[2] = 'value'
+                    pos += 1
+                    continue
+                raise _Unsafe(f'{filename}: expected "," or "]" in JSON array')
+
+        if ch == '{':
+            if len(stack) >= MAX_JSON_DEPTH:
+                raise _Unsafe(f'{filename}: JSON nesting too deep')
+            if frame[0] == 'msg':
+                canon_name, field_type, _ = frame[4]
+                if field_type.startswith('msg:'):
+                    child_schema = field_type[4:]
+                    child_collect = (
+                        (frame[5] == 'Project' and canon_name == 'project_resources')
+                        or (frame[8] and frame[5] == 'Resource' and canon_name == 'git_folder')
+                    )
+                    stack.append(['msg', set(), len(stack) + 1, 'start', None, child_schema, set(), set(), child_collect])
+                elif field_type.startswith('map:'):
+                    stack.append(['map', set(), len(stack) + 1, 'start', None, field_type[4:]])
+                else:
+                    raise _Unsafe(f'{filename}: {frame[5]}.{canon_name} expected {field_type}, got obj')
+            elif frame[0] == 'map':
+                stack.append(['msg', set(), len(stack) + 1, 'start', None, frame[5], set(), set(), False])
+            else:
+                elem_type = frame[3]
+                if not elem_type.startswith('msg:'):
+                    raise _Unsafe(f'{filename}: repeated {elem_type} cannot contain object')
+                stack.append(['msg', set(), len(stack) + 1, 'start', None, elem_type[4:], set(), set(), frame[4]])
+            pos += 1
+        elif ch == '[':
+            if len(stack) >= MAX_JSON_DEPTH:
+                raise _Unsafe(f'{filename}: JSON nesting too deep')
+            if frame[0] == 'msg':
+                canon_name, field_type, _ = frame[4]
+                if not field_type.startswith('rep:'):
+                    raise _Unsafe(f'{filename}: {frame[5]}.{canon_name} expected {field_type}, got arr')
+                arr_collect = (frame[8] and frame[5] == 'Resources' and canon_name == 'resources')
+                stack.append(['rep', len(stack) + 1, 'start', field_type[4:], arr_collect])
+            else:
+                raise _Unsafe(f'{filename}: unexpected nested JSON array')
+            pos += 1
+        elif ch == '"':
+            end, decoded = _scan_string(text, pos, n, strict_utf8=True)
+            finish_value('str', decoded)
+            pos = end
+        elif ch == '-' or ('0' <= ch <= '9'):
+            end, raw_num = _scan_number(text, pos, n)
+            finish_value('num', raw_num)
+            pos = end
+        elif text.startswith('true', pos) and (pos + 4 == n or text[pos + 4] in ' \t\n\r,]}'):
+            finish_value('bool', True)
+            pos += 4
+        elif text.startswith('false', pos) and (pos + 5 == n or text[pos + 5] in ' \t\n\r,]}'):
+            finish_value('bool', False)
+            pos += 5
+        elif text.startswith('null', pos) and (pos + 4 == n or text[pos + 4] in ' \t\n\r,]}'):
+            finish_value('null', None)
+            pos += 4
+        else:
+            raise _Unsafe(f'{filename}: unexpected JSON token at offset {pos}')
+
+    pos = _skip_ws(text, pos, n)
+    if pos != n:
+        raise _Unsafe(f'{filename}: trailing characters after JSON object')
+    return uris
+
+
+def _project_uri_matches(uri, main_real):
+    """Match a Project resource folderUri against canonical POSIX `main_real` like agy 1.5.30
+    project.HasResource + types.WorkspaceURIEqualsPath, failing closed on ambiguous URIs."""
+    if not isinstance(uri, str) or not uri or not isinstance(main_real, str) or not main_real.startswith('/'):
+        return False
+    # Fast path in agy 1.5.30 project.HasResource: exact byte match against "file://" + targetPath.
+    if uri == 'file://' + main_real:
+        return True
+    # General path: file:/// URI with empty host, no userinfo, no '?'/'#'/'\\', valid %XX UTF-8.
+    if not uri.startswith('file:///'):
+        return False
+    if '?' in uri or '#' in uri or '\\' in uri:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in uri):
+        return False
+    raw_path = uri[len('file://'):]
+    out = bytearray()
+    i = 0
+    n = len(raw_path)
+    while i < n:
+        ch = raw_path[i]
+        if ch == '%':
+            if i + 2 >= n or raw_path[i + 1] not in _HEX or raw_path[i + 2] not in _HEX:
+                return False
+            byte_val = int(raw_path[i + 1:i + 3], 16)
+            # Refuse encoded NUL, '/', or '\\' to prevent path-separator smuggling.
+            if byte_val in (0x00, 0x2f, 0x5c):
+                return False
+            out.append(byte_val)
+            i += 3
+        else:
+            out.extend(ch.encode('utf-8'))
+            i += 1
+    try:
+        decoded = out.decode('utf-8')
+    except UnicodeDecodeError:
+        return False
+    if not decoded.startswith('/') or '\0' in decoded or '\\' in decoded:
+        return False
+    # agy 1.5.30 types.URIToLocalPath strips leading '/' from '/<char>:/...' (Windows drive paths).
+    if len(decoded) >= 3 and decoded[2] == ':':
+        return False
+    # Allow at most one trailing slash (agy's normalizeForAncestry strips trailing '/'),
+    # while refusing '//', '.' or '..' segments.
+    if len(decoded) > 1 and decoded.endswith('/'):
+        decoded = decoded[:-1]
+    if '//' in decoded:
+        return False
+    parts = decoded.split('/')[1:]
+    if any(part in ('', '.', '..') for part in parts):
+        return False
+    return decoded == main_real
+
+
+def _settings_trusts_main(home, main_real):
+    """True when <home>/.gemini/antigravity-cli/settings.json lists `main_real` in trustedWorkspaces.
+    Raises _Unsafe on any safety, JSON, or schema failure."""
     raw = _read_settings_bytes(home)
     if raw is None:
         return False
@@ -621,6 +1276,152 @@ def _main_is_trusted(home, main_real):
     if not isinstance(trusted, list):
         return False
     return any(isinstance(entry, str) and entry == main_real for entry in trusted)
+
+
+def _projects_trust_main(home, main_real):
+    """Return the verified absolute agy executable path when the installed agy is a verified
+    version and <home>/.gemini/config/projects/*.json contains a valid `exa.project_pb.Project`
+    whose `projectResources.resources` folderUri or gitFolder.folderUri matches `main_real`,
+    or None when no project trusts `main_real`.
+
+    Caps directory enumeration and aggregate JSON volume, validates every `.json` file in the
+    directory (skipping subdirectories like agy does), re-opens and re-validates the `projects/`
+    directory identity and matching project file(s) after the scan, then re-checks the current
+    `projects/` pathname identity after all rereads. Raises _Unsafe on any unverified agy version,
+    symlink, hardlink, foreign owner, corrupt JSON, schema mismatch, or concurrent modification.
+    """
+    projects_fd = _open_dir_walk(home, tail=PROJECTS_TAIL)
+    if projects_fd is None:
+        return None
+    reopened_fd = None
+    final_dir_fd = None
+    try:
+        dir_info = os.fstat(projects_fd)
+        if dir_info.st_uid != os.geteuid():
+            raise _Unsafe('projects directory is not owned by the current user')
+        if dir_info.st_nlink <= 0:
+            raise _Unsafe('projects directory is unlinked')
+        projects_dir_id = (dir_info.st_dev, dir_info.st_ino)
+
+        # Gate project-derived trust on an explicitly verified agy executable and version.
+        exe_path, version = _verified_agy_executable()
+        if version not in VERIFIED_AGY_VERSIONS:
+            raise _Unsafe(f'project-derived trust requires a verified agy version (found {version!r})')
+        if not exe_path:
+            raise _Unsafe('project-derived trust requires a verified absolute agy executable')
+        if not _is_recognized_agy_binary(exe_path):
+            raise _Unsafe(
+                f'project-derived trust requires a recognized Antigravity executable name '
+                f'(resolved {os.path.basename(exe_path)!r})'
+            )
+
+        json_names = []
+        seen_entries = 0
+        try:
+            with os.scandir(projects_fd) as entries:
+                for entry in entries:
+                    seen_entries += 1
+                    if seen_entries > MAX_PROJECT_DIR_ENTRIES:
+                        raise _Unsafe(
+                            f'Too many entries in projects directory (> {MAX_PROJECT_DIR_ENTRIES})'
+                        )
+                    if entry.name.endswith('.json'):
+                        json_names.append(entry.name)
+                        if len(json_names) > MAX_PROJECT_FILES:
+                            raise _Unsafe(f'Too many project files (> {MAX_PROJECT_FILES})')
+        except _Unsafe:
+            raise
+        except OSError as exc:
+            raise _Unsafe(f'Cannot list projects directory: {exc}') from exc
+        json_names.sort()
+
+        total_bytes = 0
+        matched_files = []
+        for name in json_names:
+            loaded = _read_regular_file_bytes(
+                projects_fd, name, max_bytes=MAX_PROJECT_JSON_BYTES, skip_dirs=True, return_key=True,
+            )
+            if loaded is None:
+                continue
+            raw, file_key = loaded
+            total_bytes += len(raw)
+            if total_bytes > MAX_PROJECTS_TOTAL_BYTES:
+                raise _Unsafe(
+                    f'Projects directory exceeds aggregate size limit ({total_bytes} > {MAX_PROJECTS_TOTAL_BYTES})'
+                )
+            try:
+                text = raw.decode('utf-8')
+            except UnicodeDecodeError as exc:
+                raise _Unsafe(f'Project file {name!r} is not valid UTF-8') from exc
+            uris = _scan_project_folder_uris(text, name)
+            if any(_project_uri_matches(uri, main_real) for uri in uris):
+                matched_files.append((name, file_key))
+        if not matched_files:
+            return None
+
+        # Post-scan re-validation while still holding projects_fd (preventing inode reuse):
+        # re-open projects/ fresh and verify directory identity and every matching project file.
+        reopened_fd = _open_dir_walk(home, tail=PROJECTS_TAIL)
+        if reopened_fd is None:
+            raise _Unsafe('projects directory disappeared during scan')
+        reopened_info = os.fstat(reopened_fd)
+        if reopened_info.st_uid != os.geteuid():
+            raise _Unsafe('projects directory owner changed during scan')
+        if reopened_info.st_nlink <= 0 or (reopened_info.st_dev, reopened_info.st_ino) != projects_dir_id:
+            raise _Unsafe('projects directory identity changed during scan')
+        for name, first_key in matched_files:
+            reloaded = _read_regular_file_bytes(
+                reopened_fd, name, max_bytes=MAX_PROJECT_JSON_BYTES, skip_dirs=False, return_key=True,
+            )
+            if reloaded is None:
+                raise _Unsafe(f'Matching project file {name!r} disappeared during scan')
+            raw2, second_key = reloaded
+            if second_key != first_key:
+                raise _Unsafe(f'Matching project file {name!r} changed during scan')
+            try:
+                text2 = raw2.decode('utf-8')
+            except UnicodeDecodeError as exc:
+                raise _Unsafe(f'Matching project file {name!r} is no longer valid UTF-8') from exc
+            uris2 = _scan_project_folder_uris(text2, name)
+            if not any(_project_uri_matches(uri, main_real) for uri in uris2):
+                raise _Unsafe(f'Matching project file {name!r} no longer trusts main checkout')
+
+        # Re-check the current projects/ pathname identity AFTER all matching-file rereads.
+        final_dir_fd = _open_dir_walk(home, tail=PROJECTS_TAIL)
+        if final_dir_fd is None:
+            raise _Unsafe('projects directory disappeared after reread')
+        final_dir_info = os.fstat(final_dir_fd)
+        if final_dir_info.st_uid != os.geteuid():
+            raise _Unsafe('projects directory owner changed after reread')
+        if final_dir_info.st_nlink <= 0 or (final_dir_info.st_dev, final_dir_info.st_ino) != projects_dir_id:
+            raise _Unsafe('projects directory identity changed after reread')
+        projects_path = os.path.join(os.fspath(home), *PROJECTS_TAIL)
+        try:
+            path_stat = os.lstat(projects_path)
+        except OSError as exc:
+            raise _Unsafe(f'projects directory pathname lstat failed after reread: {exc}') from exc
+        if (not stat.S_ISDIR(path_stat.st_mode)
+                or path_stat.st_uid != os.geteuid()
+                or (path_stat.st_dev, path_stat.st_ino) != projects_dir_id):
+            raise _Unsafe('projects directory pathname changed after reread')
+        return exe_path
+    finally:
+        for fd in (final_dir_fd, reopened_fd, projects_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def _main_is_trusted(home, main_real):
+    """Return True (exact settings.json trust), the verified absolute agy executable path string
+    (project-derived trust), or False when `home` does not trust `main_real`.
+    Raises _Unsafe on any safety, JSON, schema, or version mismatch."""
+    if _settings_trusts_main(home, main_real):
+        return True
+    exe_path = _projects_trust_main(home, main_real)
+    return exe_path if exe_path else False
 
 
 def _unpack_worktree(worktree, *, dir_fd=None, identity=None, expected_main=None, expected_branch=None):
@@ -665,9 +1466,9 @@ def verify_worktree(worktree, expected_wt=None, *, dir_fd=None, identity=None,
 def session_settings(worktree, *, credential=None, home=None, dir_fd=None, identity=None,
                      expected_main=None, expected_branch=None):
     """Return {'trustedWorkspaces': [realpath(wt)]} for a newly Tether-created linked worktree whose
-    main checkout is trusted in the launch's agy home, or {} on any doubt. Never writes settings.json.
+    main checkout is trusted in the launch's agy home, or {} on any doubt. Never writes agy files.
 
-    Re-checks the held worktree identity and Git linkage AFTER reading settings.json, right before
+    Re-checks the held worktree identity and Git linkage AFTER reading agy's trust stores, right before
     returning settings for the launch command.
     """
     try:
@@ -684,8 +1485,16 @@ def session_settings(worktree, *, credential=None, home=None, dir_fd=None, ident
         wt_real, main_real = verified
 
         target_home = home if home is not None else agy_home(credential)
-        if not _main_is_trusted(target_home, main_real):
+        trusted = _main_is_trusted(target_home, main_real)
+        if not trusted:
             return {}
+        pinned_bin = trusted if isinstance(trusted, str) else None
+        if pinned_bin is not None and (
+            not os.path.isabs(pinned_bin)
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in pinned_bin)
+            or not _is_recognized_agy_binary(pinned_bin)
+        ):
+            raise _Unsafe('project-derived trust binary path is invalid')
 
         # Final identity and Git linkage re-check right before building the launch command.
         again = _verify_linked_worktree(
@@ -693,6 +1502,10 @@ def session_settings(worktree, *, credential=None, home=None, dir_fd=None, ident
         )
         if again != (wt_real, main_real):
             return {}
-        return {'trustedWorkspaces': [wt_real]}
-    except Exception:  # noqa: BLE001 - fail closed on any doubt; never abort launch
+        return _SessionTrust({'trustedWorkspaces': [wt_real]}, agy_binary=pinned_bin)
+    except _Unsafe as exc:
+        _log_refusal(str(exc))
+        return {}
+    except Exception as exc:  # noqa: BLE001 - fail closed on any doubt; never abort launch
+        _log_refusal(f'unexpected error: {exc}')
         return {}

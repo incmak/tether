@@ -445,7 +445,8 @@ def agy_full_auto():
 
 
 def launch_command(entry, agent, path, name, *, context=False, profile=None, model=None, effort=None, credential=None,
-                   agent_started=False, hooks_dir=None, agy_settings=None, agy_home=None, agy_mode=None):
+                   agent_started=False, hooks_dir=None, agy_settings=None, agy_home=None, agy_mode=None,
+                   agy_binary=None):
     """agent_started: an agent or a review opened this tab. Codex then hides its rate-limit model nudge, which nobody
     would answer (B1214). tether-codex adds the same flag on a resume in this pane (project_launch.agent_started_tab)."""
     if credential is not None and agent in ('claude', 'codex'):
@@ -467,7 +468,8 @@ def launch_command(entry, agent, path, name, *, context=False, profile=None, mod
             command += ' -c notice.hide_rate_limit_model_nudge=true'
     elif agent == 'antigravity':
         command = antigravity_command(credential, mode=agy_mode, full_auto=agent_started and agy_full_auto(),
-                                      hooks_dir=hooks_dir, extra_settings=agy_settings, home=agy_home)
+                                      hooks_dir=hooks_dir, extra_settings=agy_settings, home=agy_home,
+                                      agy_binary=agy_binary)
         if model is not None:
             command += f' --model {shlex.quote(model)}'
         if effort is not None:
@@ -551,16 +553,19 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         agy_home = None
         agy_mode = None
         agy_settings = None
+        agy_binary = None
         if agent == 'antigravity':
             agy_home = antigravity_trust.agy_home(credential)
             # Resolve sandbox mode (including retries) BEFORE checking worktree identity and reading trust.
             agy_mode = terminal_input._sandbox_mode(credential, agent_started and agy_full_auto())
             if worktree_handle is not None:
                 agy_settings = antigravity_trust.session_settings(worktree_handle, credential=credential, home=agy_home) or None
+                agy_binary = antigravity_trust.session_binary(agy_settings)
         command = launch_command(entry, agent, path, name, context=context, profile=profile, model=body.get('model'),
                                  effort=effort, credential=credential,
                                  agent_started=agent_started, hooks_dir=hooks_dir,
                                  **({'agy_settings': agy_settings} if agy_settings else {}),
+                                 **({'agy_binary': agy_binary} if agy_binary else {}),
                                  **({'agy_home': agy_home, 'agy_mode': agy_mode} if agent == 'antigravity' else {}))
         # Final identity re-check immediately before send-keys (after sandbox retries and all launch prep).
         if agy_settings and not antigravity_trust.verify_worktree(worktree_handle, agy_settings['trustedWorkspaces'][0]):
@@ -653,15 +658,18 @@ def launch_in(pane, task, run=subprocess.run, *, worktree_handle=None):
         agy_home = None
         agy_mode = None
         agy_settings = None
+        agy_binary = None
         if agent == 'antigravity':
             agy_home = antigravity_trust.agy_home(credential)
             # Resolve sandbox mode BEFORE checking worktree identity and reading trust.
             agy_mode = terminal_input._sandbox_mode(credential, False)
             if worktree_handle is not None:
                 agy_settings = antigravity_trust.session_settings(worktree_handle, credential=credential, home=agy_home) or None
+                agy_binary = antigravity_trust.session_binary(agy_settings)
         command = launch_command(None, agent, path, name, profile=profile, model=task.get('model'),
                                  effort=task.get('effort'), credential=credential, hooks_dir=hooks_dir,
                                  **({'agy_settings': agy_settings} if agy_settings else {}),
+                                 **({'agy_binary': agy_binary} if agy_binary else {}),
                                  **({'agy_home': agy_home, 'agy_mode': agy_mode} if agent == 'antigravity' else {}))
         # Final identity re-check immediately before send-keys.
         if agy_settings and not antigravity_trust.verify_worktree(worktree_handle, agy_settings['trustedWorkspaces'][0]):

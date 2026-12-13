@@ -7588,9 +7588,10 @@ def _check_single_line_command(command):
 
 
 def antigravity_command(credential, *, mode=None, full_auto=False, settings=True, hooks_dir=None,
-                        extra_settings=None, home=None, worktree_handle=None):
+                        extra_settings=None, home=None, worktree_handle=None, agy_binary=None):
     """Build the Antigravity launch command bound to one explicit HOME, optional hooks --add-dir,
-    and one merged --settings flag (B1366/B1427/B1428).
+    optional pinned absolute agy binary (for project-derived worktree trust, B1436), and one
+    merged --settings flag (B1366/B1427/B1428).
 
     `settings=False`: for Google/Vertex, the caller supplies its own --settings so Tether adds none;
     for GEMINI_KEY, Tether still passes explicit --tether-settings <json> (modelProvider + survey + any
@@ -7604,15 +7605,27 @@ def antigravity_command(credential, *, mode=None, full_auto=False, settings=True
     import antigravity_trust
     launch_home = home if home is not None else antigravity_trust.agy_home(credential)
     layers = [extra_settings] if extra_settings else []
+    pinned_binary = agy_binary
+    if pinned_binary is None and extra_settings is not None:
+        pinned_binary = antigravity_trust.session_binary(extra_settings)
     if worktree_handle is not None:
         trust = antigravity_trust.session_settings(worktree_handle, credential=credential, home=launch_home)
         if trust:
             layers.append(trust)
+            if pinned_binary is None:
+                pinned_binary = antigravity_trust.session_binary(trust)
+    if pinned_binary is not None:
+        if (not isinstance(pinned_binary, str) or not os.path.isabs(pinned_binary)
+                or '..' in Path(pinned_binary).parts
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in pinned_binary)):
+            raise ValueError('Pinned Antigravity binary must be a clean absolute path.')
     if credential is None:
-        command = f'HOME={shlex.quote(str(launch_home))} {LAUNCHERS["antigravity"]}'
+        launcher = shlex.quote(pinned_binary) if pinned_binary is not None else LAUNCHERS["antigravity"]
+        command = f'HOME={shlex.quote(str(launch_home))} {launcher}'
     elif credential == antigravity_provider.VERTEX:
+        bin_flag = f' --tether-agy-binary {shlex.quote(pinned_binary)}' if pinned_binary is not None else ''
         command = (f'TETHER_AGY_VERTEX_HOME={shlex.quote(str(launch_home))} '
-                   f'python3 -I {shlex.quote(str(antigravity_provider.VERTEX_LAUNCHER))}')
+                   f'python3 -I {shlex.quote(str(antigravity_provider.VERTEX_LAUNCHER))}{bin_flag}')
     elif credential == antigravity_provider.GEMINI_KEY:
         script = Path(__file__).with_name('agy_gemini.sh')
         import spend_guard
@@ -7621,12 +7634,14 @@ def antigravity_command(credential, *, mode=None, full_auto=False, settings=True
             {'modelProvider': 'gemini'},
             {'agentMode': ''} if mode == 'default' else None,
         )
-        # Always bind HOME and pass merged settings as an explicit CLI argument (--tether-settings <json>)
-        # so agy_gemini.sh never reads settings from the environment.
+        # Always bind HOME and pass merged settings (and any pinned binary) as explicit CLI arguments
+        # so agy_gemini.sh never reads settings or binary paths from the environment.
+        bin_flag = f'--tether-agy-binary {shlex.quote(pinned_binary)} ' if pinned_binary is not None else ''
         command = (
             f'HOME={shlex.quote(str(launch_home))} '
             f'{spend_guard.LEDGER_ENV}={shlex.quote(str(spend_guard.gemini_ledger()))} '
             f'sh {shlex.quote(str(script))} {shlex.quote(str(antigravity_provider.KEY_FILE))} '
+            f'{bin_flag}'
             f'--tether-settings {shlex.quote(json.dumps(merged, separators=(",", ":")))}'
         )
         return f'{command} --mode auto{AGY_FULL_AUTO_FLAGS if full_auto else ""}{add_dir}' if mode == 'auto' else command + add_dir
@@ -7667,6 +7682,7 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
         trust = (antigravity_trust.session_settings(worktree_handle, credential=credential, home=launch_home)
                  if worktree_handle is not None else {})
         agy_trust_wt = trust['trustedWorkspaces'][0] if trust else None
+        agy_trust_bin = antigravity_trust.session_binary(trust)
 
         caller_extra = None
         gemini_passthrough_args = stripped_args
@@ -7679,6 +7695,7 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
                 # launch without session trust and pass caller settings through unchanged.
                 trust = {}
                 agy_trust_wt = None
+                agy_trust_bin = None
                 caller_extra = None
                 gemini_passthrough_args = orig_arguments
             else:
@@ -7705,6 +7722,7 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
             cmd = antigravity_command(
                 credential, mode=agy_mode, settings=use_settings,
                 hooks_dir=hooks_dir, extra_settings=combined, home=launch_home,
+                agy_binary=(agy_trust_bin if trust_layer else None),
             )
             if used_args:
                 cmd += ' ' + shlex.join(used_args)

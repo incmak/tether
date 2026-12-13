@@ -43,8 +43,34 @@ case "$token" in
 esac
 [ "${#token}" -eq 43 ] || bad_handoff
 
-# B1362/B1366/B1428: one --settings flag reaches agy (terminal_input.agy_session_settings).
-# Never read settings from the environment: accept only an explicit --tether-settings <json> argument.
+# B1362/B1366/B1428/B1436: one --settings flag reaches agy (terminal_input.agy_session_settings).
+# Never read settings or binary path from the environment: accept only explicit leading CLI arguments.
+agy_bin=agy
+if [ "${1-}" = "--tether-agy-binary" ]; then
+    if [ "$#" -lt 2 ] || [ -z "${2-}" ]; then
+        echo 'Missing value for --tether-agy-binary.' >&2
+        exit 1
+    fi
+    case "$2" in
+        /*) ;;
+        *)
+            echo 'Invalid --tether-agy-binary path.' >&2
+            exit 1
+            ;;
+    esac
+    case "$2" in
+        */../*|*/..)
+            echo 'Invalid --tether-agy-binary path.' >&2
+            exit 1
+            ;;
+    esac
+    if [ -L "$2" ] || [ ! -f "$2" ] || [ ! -x "$2" ]; then
+        echo 'Invalid --tether-agy-binary executable.' >&2
+        exit 1
+    fi
+    agy_bin=$2
+    shift 2
+fi
 if [ "${1-}" = "--tether-settings" ]; then
     if [ "$#" -lt 2 ] || [ -z "${2-}" ]; then
         echo 'Missing value for --tether-settings.' >&2
@@ -57,7 +83,7 @@ elif [ "${TETHER_AGY_DEFAULT_MODE-}" = "1" ]; then
 else
     settings='{"modelProvider":"gemini","showFeedbackSurvey":false}'
 fi
-unset TETHER_AGY_DEFAULT_MODE TETHER_AGY_SETTINGS
+unset TETHER_AGY_DEFAULT_MODE TETHER_AGY_SETTINGS TETHER_AGY_BINARY
 GEMINI_API_KEY=$token GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:$port
 export GEMINI_API_KEY GOOGLE_GEMINI_BASE_URL
 
@@ -78,7 +104,7 @@ for arg in "$@"; do
     esac
 done
 if [ "$has_settings" -eq 0 ]; then
-    exec agy --settings "$settings" "$@"
+    exec "$agy_bin" --settings "$settings" "$@"
 fi
 exec python3 -I -c '
 import json, os, sys
@@ -90,10 +116,11 @@ VALUE_FLAGS = {
     "--json-schema", "--log-file", "--mode", "--model",
     "--output-format", "--print-timeout", "--project",
 }
-base = json.loads(sys.argv[1])
+agy_bin = sys.argv[1]
+base = json.loads(sys.argv[2])
 if not isinstance(base, dict):
     sys.exit("Error: invalid Tether settings payload")
-args = sys.argv[2:]
+args = sys.argv[3:]
 layers = []
 rest = []
 i = 0
@@ -139,5 +166,8 @@ for layer in layers:
             merged[key] = value
 merged["modelProvider"] = "gemini"
 merged["showFeedbackSurvey"] = False
-os.execvp("agy", ["agy", "--settings", json.dumps(merged, separators=(",", ":"), allow_nan=False), *rest])
-' "$settings" "$@"
+argv = [agy_bin, "--settings", json.dumps(merged, separators=(",", ":"), allow_nan=False), *rest]
+if "/" in agy_bin:
+    os.execv(agy_bin, argv)
+os.execvp(agy_bin, argv)
+' "$agy_bin" "$settings" "$@"
