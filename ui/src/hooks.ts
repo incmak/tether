@@ -53,7 +53,7 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
   }, [fetcher])
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout>
-    let stopped = false, received = 0
+    let stopped = false, received = 0, generation = 0
     let stream: EventSource | null = null
     const connect = () => {
       if (!streamPath || !('EventSource' in window) || document.hidden || stopped) return
@@ -102,12 +102,16 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
         if (received) { stream?.close(); stream = null; received = 0 }
         // Fetch first, then open the stream with what is on screen: its first event is then a short `same`,
         // not the whole payload a second time on the same slow link.
+        const current = generation
         await refresh()
+        // An aborted fetch can settle after hide, even after a new tick on restore.
+        if (stopped || current !== generation || document.hidden) return
         if (!stream) connect()
       }
       if (!stopped) timer = setTimeout(tick, interval)
     }
     const visibility = () => {
+      generation++
       clearTimeout(timer); stream?.close(); stream = null; received = 0
       if (document.hidden) active.current?.abort()
       else void tick()
@@ -128,7 +132,11 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
 const openers = new WeakMap<HTMLDialogElement, HTMLElement[]>()   // the controls that opened each sheet, nearest first
 // The last few focused elements, newest first. A control that opened a sheet can go away as the sheet opens (an item
 // of a small menu that closes), so focus goes back to the newest earlier control that is still on the page.
-const focusHistory: HTMLElement[] = []
+let focusHistory: HTMLElement[] = []
+// A single disconnected input keeps its whole dialog (including every backlog row) alive.
+function pruneFocusHistory() {
+  focusHistory = focusHistory.filter(item => item.isConnected)
+}
 let tracking = false
 /** Start the focus history. main.tsx calls it once; tests that do not call it get the plain opener only. */
 export function trackFocus() {
@@ -136,6 +144,7 @@ export function trackFocus() {
   tracking = true
   document.addEventListener('focusin', event => {
     if (!(event.target instanceof HTMLElement)) return
+    pruneFocusHistory()
     focusHistory.unshift(event.target)
     focusHistory.length = Math.min(focusHistory.length, 8)
   }, true)
@@ -218,6 +227,7 @@ export function useModal(open: boolean, close: () => void, drawer?: { onInterrup
     const chain = [...(opener && !opener.matches('input, textarea, [contenteditable]') ? [opener] : []), ...(host && openers.get(host) || [])]
     openers.set(dialog, chain)
     return () => {
+      pruneFocusHistory()
       const active = document.activeElement
       if (active && active !== document.body && active.isConnected && !dialog.contains(active)) return
       chain.find(item => item.isConnected && item.closest('dialog:not([open])') === null)?.focus({ preventScroll: true })

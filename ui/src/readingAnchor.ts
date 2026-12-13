@@ -85,7 +85,21 @@ function readingTarget(row: HTMLElement, viewTop: number, viewBottom: number): R
 export function takeReadingAnchor(view: HTMLElement): ReadingAnchor | null {
   const viewTop = view.getBoundingClientRect().top
   const viewBottom = viewTop + view.clientHeight
-  for (const row of view.querySelectorAll<HTMLElement>('[data-msg-id]')) {
+  const rows = view.querySelectorAll<HTMLElement>('[data-msg-id]')
+  // Skip whole blocks above the reader. Nested watch replies can end before
+  // their parent, and hidden rows have no position. Scan from the proven
+  // lower bound if a midpoint is not an ordinary transcript row.
+  let low = 0, high = rows.length
+  while (high - low > 4) {
+    const mid = (low + high) >>> 1
+    const row = rows[mid]
+    const rect = row.getBoundingClientRect()
+    if (!rect.height || row.parentElement?.closest('[data-msg-id]')) break
+    if (rect.bottom <= viewTop) low = mid + 1
+    else high = mid
+  }
+  for (let index = low; index < rows.length; index++) {
+    const row = rows[index]
     const rect = row.getBoundingClientRect()
     if (rect.height <= 0 || rect.bottom <= viewTop) continue
     const rowOffset = rect.top - viewTop

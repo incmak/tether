@@ -129,8 +129,19 @@ export function splitToday(entries: AutoEntry[], todayStart: number) {
 export const stillWait = (count: number) => count ? `${count} still wait${count === 1 ? 's' : ''}.` : 'Nothing else waits on you.'
 
 /** Unix seconds, updated every 30 s, so the ages move on while nothing else changes. */
-export function useNow() {
+export function useNow(enabled = true) {
   const [now, setNow] = useState(() => Date.now() / 1000)
-  useEffect(() => { const timer = setInterval(() => setNow(Date.now() / 1000), 30000); return () => clearInterval(timer) }, [])
+  useEffect(() => {
+    if (!enabled) return
+    const tick = () => setNow(Date.now() / 1000)
+    let timer: number
+    const visibility = () => {
+      clearInterval(timer)
+      if (!document.hidden) { tick(); timer = window.setInterval(tick, 30000) }
+    }
+    visibility()
+    document.addEventListener('visibilitychange', visibility)
+    return () => { clearInterval(timer); document.removeEventListener('visibilitychange', visibility) }
+  }, [enabled])
   return now
 }

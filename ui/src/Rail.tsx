@@ -17,6 +17,7 @@ import { PANELS, TOOLBAR_PANELS, extraPanels, togglePanelKind, type SetPanels } 
 import type { DesktopLayout, PanelKind } from './prefs'
 import type { SavedLayout } from './savedLayouts'
 import { RunningList, runningPanes, runningSummary, type Session } from './Sidebar'
+import { useNow } from './attention'
 import { planUsageMeters, sidebarUsageRows, usePlanUsage } from './usage'
 import { useWords } from './words'
 import type { WorkLinks } from './WorkTrigger'
@@ -60,7 +61,6 @@ interface RailProps {
   desk: DesktopLayout
   workspace?: RailWorkspace
   waiting: number
-  now: number
   inboxCount: number
   oldest?: { count: number; onOpen: () => void }
   loading: boolean
@@ -251,7 +251,7 @@ function PanelsMenu({ at, workspace, desk, close }: { at: Anchor; workspace: Rai
   </PopMenu>
 }
 
-export function Rail({ api, screen, desk, workspace, waiting, now, inboxCount, oldest, loading, error, sessions, selected,
+export function Rail({ api, screen, desk, workspace, waiting, inboxCount, oldest, loading, error, sessions, selected,
   onOpenPane, onScreen, onLive, layoutButton, onToggleInbox, onBacklog, reminders, work, usageOpen, usageHidden, onUsage, onSettings }: RailProps) {
   const [menu, setMenu] = useState<{ kind: 'more' | 'layout' | 'panels' | 'running'; at: Anchor } | null>(null)
   const moreButton = useRef<HTMLButtonElement>(null)
@@ -263,7 +263,7 @@ export function Rail({ api, screen, desk, workspace, waiting, now, inboxCount, o
   const reminderName = ['Reminders', reminders.due && `${reminders.due} due`, ...reminderOutbox.labels].filter(Boolean).join(', ')
   const { data: usage } = usePlanUsage(api)
   useTetherZone()
-  const meters = planUsageMeters(usage, now, usageHidden)
+  const meters = planUsageMeters(usage, useNow(), usageHidden)
   const allUsageHidden = sidebarUsageRows(usage).length > 0 && meters.length === 0
   const running = runningPanes(sessions)
   const working = running.filter(item => shownWorking(item.pane)).length

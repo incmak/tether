@@ -147,6 +147,28 @@ async function main() {
   assert.equal(streams.at(-1).closed, true, 'a broken delta resyncs too')
   cleanup()
   console.log('SSE hook B66: deltas apply on the shown version, chain, and resync when they do not fit')
+  // A fetch may resolve after hide and restore even when its signal was aborted.
+  const pendingPolls = []
+  output.exports.usePolling(() => new Promise(resolve => pendingPolls.push(resolve)), 1500, 'stream?session=rapid')
+  cleanup = effect()
+  const oldStreams = streams.length
+  for (let i = 0; i < 2; i++) {
+    document.hidden = true
+    events.get('visibilitychange')()
+    pendingPolls[i]({})
+    await flush()
+    assert.equal(timers.size, 0, 'a hidden page cannot restart polling')
+    document.hidden = false
+    events.get('visibilitychange')()
+  }
+  document.hidden = true; events.get('visibilitychange')()
+  document.hidden = false; events.get('visibilitychange')()
+  pendingPolls[2]({}); await flush()
+  assert.equal(streams.length, oldStreams, 'obsolete read cannot open a stream on restore')
+  pendingPolls[3]({}); await flush()
+  assert.equal(timers.size, 1)
+  assert.equal(streams.length, oldStreams + 1)
+  cleanup()
   delete windowMock.EventSource
   output.exports.usePolling(async () => { calls++; return {} }, 1500, 'stream?session=unsupported')
   const streamCount = streams.length, callCount = calls

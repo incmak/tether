@@ -98,7 +98,7 @@ async function agentBrowserChain() {
 
 async function backlogBadge() {
   let fetcher = null
-  const react = { useCallback: fn => fn, useEffect() {}, useState: init => [typeof init === 'function' ? init() : init, () => {}] }
+  const react = { useCallback: fn => fn, useMemo: fn => fn(), useEffect() {}, useState: init => [typeof init === 'function' ? init() : init, () => {}] }
   const mod = load('backlogNews.ts', { react, './backlogItems': { parseBacklog: () => [] }, './hooks': { usePolling: fn => { fetcher = fn; return {} } },
     './outbox': { BACKLOG_CHANGED: 'tether-backlog-changed' } },
     { localStorage: { getItem: () => null, setItem() {} }, window: fakeWindow })

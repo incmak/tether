@@ -35,15 +35,23 @@ export function MineBar({ view, messages, earlier, onReveal, onEarlier }: {
     const measure = () => {
       frame = 0
       const line = element.getBoundingClientRect().top + MINE_BAR_SPACE - 8
-      let found: string | null = null
-      for (const node of element.querySelectorAll<HTMLElement>('[data-msg-id]')) {
-        const id = node.dataset.msgId
-        const message = id ? mine.get(id) : undefined
-        if (!message || !(node.classList.contains('user-message') || (message.legacy && node.classList.contains('review-message')))) continue
-        if (node.getBoundingClientRect().top < line) found = message.id
-        else break
+      // User rows follow transcript order. Find the boundary with logarithmic layout reads.
+      const rows = element.querySelectorAll<HTMLElement>('.user-message[data-msg-id], .review-message[data-msg-id]')
+      let low = 0, high = rows.length
+      while (low < high) {
+        const mid = (low + high) >>> 1
+        if (rows[mid].getBoundingClientRect().top < line) low = mid + 1
+        else high = mid
       }
-      setAbove(found)
+      while (low > 0) {
+        const node = rows[--low]
+        const message = mine.get(node.dataset.msgId!)
+        if (message && (node.classList.contains('user-message') || message.legacy)) {
+          setAbove(message.id)
+          return
+        }
+      }
+      setAbove(null)
     }
     const hideLater = () => {
       window.clearTimeout(hideTimer.current)
@@ -54,13 +62,21 @@ export function MineBar({ view, messages, earlier, onReveal, onEarlier }: {
       const atEnd = element.scrollHeight - top - element.clientHeight < 48
       // Compare with the last point where the direction was clear: smooth scroll moves in steps under 4px.
       if (atEnd || top > last + 4) { if (!held.current) setShown(false); last = top }
-      else if (top < last - 4) { setShown(true); hideLater(); last = top }
-      if (!frame) frame = requestAnimationFrame(measure)
+      else if (top < last - 4) {
+        // Resolve the target before the first visible frame, so a quick click
+        // cannot land on the previous target or the load-earlier button.
+        if (!shown) measure()
+        setShown(true)
+        hideLater()
+        last = top
+      }
+      if (shown && !frame) frame = requestAnimationFrame(measure)
     }
-    frame = requestAnimationFrame(measure)
+    if (shown) frame = requestAnimationFrame(measure)
     element.addEventListener('scroll', onScroll, { passive: true })
-    return () => { element.removeEventListener('scroll', onScroll); if (frame) cancelAnimationFrame(frame); window.clearTimeout(hideTimer.current) }
-  }, [view, mine])
+    return () => { element.removeEventListener('scroll', onScroll); if (frame) cancelAnimationFrame(frame) }
+  }, [view, mine, shown])
+  useEffect(() => () => window.clearTimeout(hideTimer.current), [])
   const hold = (on: boolean) => {
     held.current = on
     if (on) window.clearTimeout(hideTimer.current)

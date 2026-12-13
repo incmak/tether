@@ -1,3 +1,4 @@
+import { sameData } from './pollData'
 import { TaskChips } from './TaskChips'
 import { onShowTerminal, terminalPanes } from './terminalView'
 import { TaskNeeds } from './TaskNeeds'
@@ -63,7 +64,7 @@ import { WorktreeMark } from './Worktree'
 import { Elapsed, NoticeStack, formatElapsed } from './Notices'
 import type { NoticeItem, NoticeVariant } from './Notices'
 import { State } from './NewSession'
-import { Linked, Message, convertMessage, SelectionCopy } from './Messages'
+import { Linked, Message as ChatMessageRow, convertMessage, SelectionCopy } from './Messages'
 import { INTERRUPTED } from './injectedPrompt'
 import type { WatchRun } from './Messages'
 import { foldWatchCycles } from './watchCycles'
@@ -178,6 +179,26 @@ function saveDock(id: string, page: HTMLElement | null) {
   dockSnapshot.delete(id); dockSnapshot.set(id, html)
   if (dockSnapshot.size > 24) dockSnapshot.delete(dockSnapshot.keys().next().value!)
 }
+// The runtime retains its children callback. Keep the composer and App closures out
+// of it, and let unchanged rows skip a streamed update to their neighbor.
+const Message = memo(ChatMessageRow)
+const Transcript = memo(function Transcript({ api, session, pane, onUpdate, setToast, stoppedReview, stallNotices, liveWork, runningShown, turnEnds }: {
+  api: Api; session: string; pane: Pane; onUpdate: () => void; setToast: (text: string) => void
+  stoppedReview?: string; stallNotices: Map<string, NonNullable<Pane['review_stalls']>[number]>
+  liveWork: string | null; runningShown: boolean; turnEnds: Set<string>
+}) {
+  return <ThreadPrimitive.Messages>{({ message }) => <Message api={api} session={session}
+    reviewAction={message.id === stoppedReview ? <ReviewGrantButton api={api} pane={pane} onChanged={onUpdate} onToast={setToast} /> : stallNotices.has(message.id) ? <StalledReview api={api} worker={pane.id} stall={stallNotices.get(message.id)!} onChanged={onUpdate} onToast={setToast} /> : undefined}
+    live={message.id === liveWork} runningShown={runningShown} actions={turnEnds.has(message.id)}
+    tools={message.metadata.custom.tools as ToolSummary[] | undefined} advisor={message.metadata.custom.advisor as AdvisorCall | undefined}
+    id={message.id} role={message.role} kind={message.metadata.custom.kind} title={message.metadata.custom.title ? String(message.metadata.custom.title) : undefined}
+    count={message.metadata.custom.count} text={String(message.metadata.custom.text ?? '')} source={message.metadata.custom.source as ChatMessage['source']}
+    legacy={message.metadata.custom.legacy === true ? true : undefined} tabs={message.metadata.custom.tabs as ChatMessage['tabs']}
+    prompt={message.metadata.custom.prompt as ChatMessage['prompt']} sender={message.metadata.custom.sender as string | undefined} unavailable={message.metadata.custom.unavailable === true}
+    time={String(message.metadata.custom.time ?? '')} worked={message.metadata.custom.worked as number | undefined}
+    images={message.metadata.custom.images as number | undefined} imageKey={message.metadata.custom.imageKey as string | undefined} watch={message.metadata.custom.watch as WatchRun | undefined} />}</ThreadPrimitive.Messages>
+})
+
 // A still copy of a next-door pane's chat, from the cache. It waits just off screen on its side (side 1 = right,
 // -1 = left), at the place the real chat opens, so a side swipe drags both chats together like photos in a gallery.
 const ChatPeek = memo(function ChatPeek({ id, data, api, side, peekRef }: { id: string; data: ChatData | undefined; api: Api; side: 1 | -1; peekRef: React.RefObject<HTMLDivElement | null> }) {
@@ -291,19 +312,6 @@ function afterTranscript(item: Pending, data: ChatData): Pending | null {
 
 // ttyd's page exposes its xterm.js terminal as window.term. Only the parts used here.
 const PREVIEW_HOLD_MS = 1600  // longer than one 1.5 s poll, so one stray sample in polling mode stays hidden too
-// Claude Code's own spinner: a star that grows and shrinks. A text glyph, so it takes the accent color like the terminal.
-const GLYPHS = ['·', '✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳', '✢']
-function WorkGlyph() {
-  const ref = useRef<HTMLSpanElement>(null)
-  useEffect(() => {
-    if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return
-    let at = 0
-    const timer = window.setInterval(() => { at = (at + 1) % GLYPHS.length; if (ref.current) ref.current.textContent = GLYPHS[at] }, 120)
-    return () => window.clearInterval(timer)
-  }, [])
-  return <span ref={ref} className="work-glyph" aria-hidden="true">✻</span>
-}
-
 function useSteadyPreview(text: string | undefined) {
   const present = !!text
   const [preview, setPreview] = useState({ present, ready: false })
@@ -1483,17 +1491,27 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         // No input box on screen (a dialog, a redraw): keep the chips, but not a card whose keys could reach the dialog.
         const next = result.observed === false ? { ...(footerCache.get(footerId) ?? {}), holdEpoch: result.holdEpoch, heads_up: null, suggestion: '' } : result
         cacheFooter(footerId, next)
-        setFooter({ key: footerId, value: next })
+        setFooter(current => current.key === footerId && sameData(current.value, next) ? current : { key: footerId, value: next })
       }, () => {})
     }
     // The next read starts a set time after the last one ends, so on a slow link the reads never pile up (B64).
     // While Claude works, its verb, tokens and tool change every second.
     const delay = state === 'Working' ? 1000 : 5000
-    const poll = () => { void read().finally(() => { if (live) timer = setTimeout(poll, delay) }) }
+    let generation = 0
+    const poll = () => {
+      clearTimeout(timer)
+      const current = ++generation
+      if (document.hidden) return
+      void read().finally(() => {
+        if (live && current === generation) timer = setTimeout(poll, delay)
+      })
+    }
+    document.addEventListener('visibilitychange', poll)
     readFooter.current = () => { void read() }
     poll()
     return () => {
       live = false; clearTimeout(timer)
+      document.removeEventListener('visibilitychange', poll)
       readFooter.current = () => {}
       if (footerReread.current !== null) clearTimeout(footerReread.current)
       footerReread.current = null
@@ -1842,7 +1860,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
           <button type="button" onClick={() => startWith('/')}><Blocks size={16} />Commands & skills</button>
         </div>}</div>}
 
-      {activePane.agent === 'shell' ? <ShellOutput key={activePane.id} folder={activePane.dir} text={messages.map(message => message.text).join('\n')} /> : <ThreadPrimitive.Messages>{({ message }) => <Message api={api} session={activePane.id} reviewAction={message.id === stoppedReview ? <ReviewGrantButton api={api} pane={pane} onChanged={onUpdate} onToast={setToast} /> : stallNotices.has(message.id) ? <StalledReview api={api} worker={pane.id} stall={stallNotices.get(message.id)!} onChanged={onUpdate} onToast={setToast} /> : undefined} live={message.id === liveWork} runningShown={!!footer.running} actions={turnEnds.has(message.id)} tools={message.metadata.custom.tools as ToolSummary[] | undefined} advisor={message.metadata.custom.advisor as AdvisorCall | undefined} id={message.id} role={message.role} kind={message.metadata.custom.kind} title={message.metadata.custom.title ? String(message.metadata.custom.title) : undefined} count={message.metadata.custom.count} text={String(message.metadata.custom.text ?? '')} source={message.metadata.custom.source as ChatMessage['source']} legacy={message.metadata.custom.legacy === true ? true : undefined} tabs={message.metadata.custom.tabs as ChatMessage['tabs']} prompt={message.metadata.custom.prompt as ChatMessage['prompt']} sender={message.metadata.custom.sender as string | undefined} unavailable={message.metadata.custom.unavailable === true} time={String(message.metadata.custom.time ?? '')} worked={message.metadata.custom.worked as number | undefined} images={message.metadata.custom.images as number | undefined} imageKey={message.metadata.custom.imageKey as string | undefined} watch={message.metadata.custom.watch as WatchRun | undefined} />}</ThreadPrimitive.Messages>}
+      {activePane.agent === 'shell' ? <ShellOutput key={activePane.id} folder={activePane.dir} text={messages.map(message => message.text).join('\n')} /> : <Transcript api={api} session={activePane.id} pane={pane} onUpdate={onUpdate} setToast={setToast}
+        stoppedReview={stoppedReview} stallNotices={stallNotices} liveWork={liveWork} runningShown={!!footer.running} turnEnds={turnEnds} />}
       {bang && <><div className="user-message"><span>{bangItem?.text ?? `!${bang.command}`}</span></div>
         <div className="assistant-message bang-run" role="status"><small><Terminal size={12} />Running{bang.seconds != null ? ` · ${bang.seconds}s` : ''}<button type="button" className="bang-stop" aria-label="Stop this command" disabled={!writable || acting} onClick={() => void sendKey('C-c')}><X size={13} />Stop</button></small><pre>{bang.output ? <Linked text={bang.output} /> : 'No output yet'}</pre></div></>}
       {shown === 'Working' && preview && <div className="assistant-message reply-preview"><small>typing</small><div>{preview}</div></div>}
@@ -1858,7 +1877,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     {data?.login_result && <p className="login-result" role={data.login_result.phase === 'failed' ? 'alert' : 'status'}>{data.login_result.message}</p>}
     {shown !== 'Working' && doneIn?.pane === pane.id && <div className="working-line done-line" role="status"><span className="done-check"><Check size={12} strokeWidth={3} /></span><span><strong>Done in {formatElapsed(doneIn.seconds)}</strong></span></div>}
     {state === 'Stopped' && <div className="working-line" role="status"><span className="state-dot" aria-hidden="true" /><span><strong>Stopped by a restart</strong><small>Send a message to continue.</small></span></div>}
-    {shown === 'Working' && <div className="working-line" role="status"><WorkGlyph /><span><span className="working-head"><strong className="work-verb">{footer.spinner?.verb ?? 'Working…'}<span className="work-glint" aria-hidden="true"><span>{footer.spinner?.verb ?? 'Working…'}</span></span></strong>{footer.spinner?.detail ? <small>{footer.spinner.detail}</small> : workingSince && <Elapsed since={workingSince.at} />}</span>{footer.running && <span className="running-tool"><Terminal size={13} /><span><span className="running-title">{footer.running.title}{footer.running.elapsed && <small> · {footer.running.elapsed}</small>}</span>{footer.running.command && footer.running.command !== footer.running.title && <code>{footer.running.command}</code>}</span></span>}{footer.denied && <button type="button" className="running-tool denied-tool" disabled={!writable || acting} title="Open /permissions, tab Recently blocked" onClick={() => void openPermissions('Recently blocked')}><ShieldAlert size={13} /><span>{footer.denied.text}{footer.denied.reason && <small>{footer.denied.reason}</small>}</span><span className="denied-review">Review</span></button>}</span></div>}
+    {shown === 'Working' && <div className="working-line" role="status"><span className="work-glyph" aria-hidden="true">✻</span><span><span className="working-head"><strong className="work-verb">{footer.spinner?.verb ?? 'Working…'}<span className="work-glint" aria-hidden="true"><span>{footer.spinner?.verb ?? 'Working…'}</span></span></strong>{footer.spinner?.detail ? <small>{footer.spinner.detail}</small> : workingSince && <Elapsed since={workingSince.at} />}</span>{footer.running && <span className="running-tool"><Terminal size={13} /><span><span className="running-title">{footer.running.title}{footer.running.elapsed && <small> · {footer.running.elapsed}</small>}</span>{footer.running.command && footer.running.command !== footer.running.title && <code>{footer.running.command}</code>}</span></span>}{footer.denied && <button type="button" className="running-tool denied-tool" disabled={!writable || acting} title="Open /permissions, tab Recently blocked" onClick={() => void openPermissions('Recently blocked')}><ShieldAlert size={13} /><span>{footer.denied.text}{footer.denied.reason && <small>{footer.denied.reason}</small>}</span><span className="denied-review">Review</span></button>}</span></div>}
     <StatusStack priorityKey={bridge ? `bridge:${bridge.id}` : data?.approval ? `approval:${approvalKey}` : data?.attention ? `attention:${data.attention.id}` : data?.plan ? `plan:${data.plan.id}` : headsUp ? 'heads' : browserAsk ? `browser-ask:${browserAsk.id}` : ''} chips={(footer.goal || !!footer.tasks?.length || !!footer.crons?.length || (footer.suggestion && !draft.trim() && state !== 'Working')) ? <>{(footer.goal || !!footer.tasks?.length || !!footer.crons?.length) ? <div className="live-chips">{footer.goal && <button type="button" className="live-chip" aria-haspopup="dialog" onClick={() => setLiveSheet('goal')}><Target size={14} />{footer.goal_status ? `Goal · ${goalStatusLabel(footer.goal_status)}` : `Goal active${footer.goal !== 'active' ? ` · ${footer.goal}` : ''}`}<ChevronRight size={13} /></button>}{footer.tasks?.map(task => <button type="button" key={task} className="live-chip" aria-haspopup="dialog" onClick={() => setLiveSheet('tasks')}><Layers size={14} /><span className="live-chip-text">{taskLabel(task, footer.task_details)}</span><ChevronRight size={13} /></button>)}{!!footer.crons?.length && <button type="button" className="live-chip" aria-haspopup="dialog" title={cronSummary(footer.crons)} onClick={() => setLiveSheet('crons')}><CalendarClock size={14} /><span className="live-chip-text">{cronsLabel(footer.crons)}</span><ChevronRight size={13} /></button>}</div> : null}{(footer.suggestion && !draft.trim() && state !== 'Working' ? <button type="button" className="prompt-suggestion" title="Use this suggested prompt" onClick={() => setDraft(footer.suggestion ?? '')}><CornerDownRight size={15} /><span>{footer.suggestion}</span></button> : null)}</> : null} items={[
       { id: 'action', label: bridge?.kind === 'plan' || !bridge && data?.plan ? 'Review plan' : bridge?.kind === 'ask' ? `${agentNames[activePane.agent]} asks` : bridge?.kind === 'permission' || data?.approval ? `${agentNames[activePane.agent]} needs permission` : data?.attention?.reason === 'permissions' ? 'Permissions' : data?.attention?.reason === 'side' ? 'Side question' : data?.attention?.reason === 'dialog' ? data.attention.dialog?.title ?? 'Dialog' : data?.attention?.reason === 'command-center' ? data.attention.center?.state === 'locked' ? 'Conversation open elsewhere' : data.attention.unread?.kind === 'blocked' ? 'Codex is blocked here' : 'Agent command center' : data?.attention?.reason === 'panel' || data?.attention?.reason === 'info' ? (data.attention.title ? `${agentNames[activePane.agent]} · ${data.attention.title}` : `${agentNames[activePane.agent]} panel open`) : `${agentNames[activePane.agent]} needs attention`, active: !!(data?.approval || dockAttention || data?.plan), content: <>{data && (data.approval != null || dockAttention || data.plan) && <ChoiceDock key={bridge ? `bridge:${pane.id}` : approvalKey ?? data.attention?.id ?? 'choice'} approval={data.approval as Approval | null} attention={dockAttention ?? null} plan={data.plan} agent={agentNames[activePane.agent]} disabled={!writable || acting} onChoose={choose} onKey={sendKey} screenKeys={screenKeys} onPermissionsTab={tab => sendKey('Right', { screenPrompt: dockAttention?.screenPrompt, permissionsTab: tab })} onOpenTerminal={openTerminal} permissionsTab={permissionsTab} onAction={action => promptAction(data.attention!, action)} onDialog={action => dialogAction(data.attention!, action)} onPick={pickRow} onAsk={askAnswer} onType={(text, loginUrl) => write('type', { session: activePane.id, thread: data?.thread ?? null, holdEpoch: data?.holdEpoch, text, enter: true, ...loginUrl ? { login_url: loginUrl } : {} })} />}</> },
       { id: 'heads', label: '✦ Heads up', active: !!headsUp, content: <>{headsUp && <HeadsUp card={headsUp} disabled={!writable || acting} onKey={key => headsUpKey(key, headsUp.screenPrompt, footer.holdEpoch)} onChat={note => { setDraft(note); requestAnimationFrame(() => { const box = panelRef.current?.querySelector<HTMLTextAreaElement>('.composer textarea'); box?.focus(); box?.setSelectionRange(box.value.length, box.value.length) }) }} />}</> },

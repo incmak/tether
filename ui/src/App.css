@@ -921,6 +921,8 @@ dialog::backdrop { background: #11110e66; opacity: calc(1 - var(--sheet-progress
 .work-glint > span { position: absolute; top: 0; left: 0; white-space: nowrap; color: color-mix(in srgb, var(--accent) 35%, var(--bg)); animation: glint-text 2.2s linear infinite; will-change: transform; }
 @keyframes glint-window { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
 @keyframes glint-text { from { transform: translateX(40%); } to { transform: translateX(-100%); } }
+.app-shell[data-background] :is(.work-glint, .work-glint > span, .state-dot.working, .agent-bubble-ring),
+.chat-peek .work-glint, .chat-peek .work-glint > span { animation-play-state: paused; }
 @media (prefers-reduced-motion: reduce) { .work-glint { display: none; } }
 .running-title small { font-size: inherit; color: var(--muted); }
 .working-line > span { display: flex; flex-direction: column; gap: 3px; min-width: 0; }

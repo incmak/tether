@@ -533,7 +533,7 @@ export function Sidebar({ waitsOn, onDeck, now: appNow, quietTabs, onToggleQuiet
     return () => { drawerScrollTop = scroll; observer.disconnect(); nav.removeEventListener('scroll', save) }
   }, [drawer, search])
   const manual = prefs.sort === 'manual'
-  const ownNow = useNow()
+  const ownNow = useNow(appNow === undefined)
   const now = appNow ?? ownNow
   // Catch up shows what waits on you; Sessions shows the tree. A search always shows the tree.
   const catchUp = prefs.sideMode !== 'sessions' && !search

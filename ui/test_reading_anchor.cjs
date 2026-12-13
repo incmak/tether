@@ -98,6 +98,32 @@ async function textLine(page, script) {
   console.log(`PASS Text line: ${JSON.stringify(state)}`)
 }
 
+async function longTranscript(page, script) {
+  await openFixture(page, '', script)
+  const results = await page.evaluate(() => {
+    const view = document.querySelector('.view')
+    view.innerHTML = Array.from({ length: 1000 }, (_, i) => `<div data-msg-id="${i}" style="height:64px">${i}</div>`).join('')
+    let reads = 0
+    for (const row of view.children) {
+      const rect = row.getBoundingClientRect.bind(row)
+      row.getBoundingClientRect = () => { reads++; return rect() }
+    }
+    view.scrollTop = 940 * 64 + 4
+    const anchor = window.readingAnchor.takeReadingAnchor(view)
+    const measured = reads
+    view.children[500].innerHTML = '<span data-msg-id="nested">Child</span>'
+    view.children[501].hidden = true
+    view.scrollTop = 500 * 64 + 38
+    const nested = window.readingAnchor.takeReadingAnchor(view)
+    view.scrollTop = 501 * 64
+    return [anchor.id, measured, nested.id, window.readingAnchor.takeReadingAnchor(view).id]
+  })
+  assert.equal(results[0], '940')
+  assert.ok(results[1] < 16, 'measured ' + results[1] + ' rows')
+  assert.deepEqual(results.slice(2), ['500', '502'])
+  console.log('PASS 1000 rows, nested replies and hidden rows', results)
+}
+
 async function main() {
   const script = esbuild.buildSync({
     entryPoints: [path.join(__dirname, 'src/readingAnchor.ts')],
@@ -108,7 +134,7 @@ async function main() {
     const context = await browser.newContext({ serviceWorkers: 'block' })
     try {
       const page = await context.newPage()
-      for (const run of [visibleBlock, imageRatio, textLine]) await run(page, script)
+      for (const run of [visibleBlock, imageRatio, textLine, longTranscript]) await run(page, script)
     } finally {
       await context.close()
     }

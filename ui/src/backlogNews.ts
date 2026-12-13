@@ -1,6 +1,6 @@
 // Which agent-added backlog items the person has not seen yet. The sidebar and Home show them; opening the backlog
 // marks them seen. "Seen" is the highest item ID shown in the open sheet, kept per browser.
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { Api } from './api'
 import { parseBacklog } from './backlogItems'
 import type { Item } from './backlogItems'
@@ -44,7 +44,7 @@ export function useBacklogNews(api: Api) {
     return () => { window.removeEventListener(EVENT, changed); window.removeEventListener('storage', changed) }
   }, [])
   const text = data?.text
-  const items = typeof text === 'string' ? parseBacklog(text).filter((row): row is Item => row.kind === 'item' && !row.done) : []
+  const items = useMemo(() => typeof text === 'string' ? parseBacklog(text).filter((row): row is Item => row.kind === 'item' && !row.done) : [], [text])
   useEffect(() => { if (typeof text === 'string' && seen === null) markSeen(highestRef(items)) })
   const fresh = seen === null ? [] : items.filter(item => item.source && number(item) > seen)
   return { open: items.length, fresh }

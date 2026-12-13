@@ -1,4 +1,5 @@
-import { useCallback } from 'react'
+import { shareBoard } from './pollData'
+import { useCallback, useRef } from 'react'
 import type { Api } from './api'
 import { usePolling } from './hooks'
 import { exactField, field, scoreWords } from './search'
@@ -62,7 +63,13 @@ const POLL_MS = 5000
 
 /** The board, polled while the page is open. One call in App feeds Home, the Needs you list and the board. */
 export function useWork(api: Api) {
-  const fetcher = useCallback((signal: AbortSignal) => api<WorkBoard>(BOARD_PATH, undefined, signal), [api])
+  const last = useRef<WorkBoard | undefined>(undefined)
+  const fetcher = useCallback(async (signal: AbortSignal) => {
+    const board = await api<WorkBoard>(BOARD_PATH, undefined, signal)
+    if (signal.aborted) return board
+    last.current = shareBoard(last.current, board)
+    return last.current
+  }, [api])
   return usePolling(fetcher, POLL_MS)
 }
 

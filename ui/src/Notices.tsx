@@ -63,10 +63,20 @@ export function NoticeStack({ items }: { items: NoticeItem[] }) {
 export function Elapsed({ since }: { since: number }) {
   const ref = useRef<HTMLSpanElement>(null)
   useEffect(() => {
-    const tick = () => { if (ref.current) ref.current.textContent = formatElapsed((Date.now() - since) / 1000) }
+    let timer: number
+    const tick = () => {
+      clearTimeout(timer)
+      if (document.hidden || !ref.current) return
+      const elapsed = Date.now() - since
+      const label = formatElapsed(elapsed / 1000)
+      if (ref.current.textContent !== label) ref.current.textContent = label
+      // After one hour the label shows only hours and minutes.
+      const step = elapsed >= 3600000 ? 60000 : 1000
+      timer = window.setTimeout(tick, step - elapsed % step)
+    }
     tick()
-    const timer = setInterval(tick, 1000)
-    return () => clearInterval(timer)
+    document.addEventListener('visibilitychange', tick)
+    return () => { clearTimeout(timer); document.removeEventListener('visibilitychange', tick) }
   }, [since])
   return <span ref={ref} className="elapsed" />
 }

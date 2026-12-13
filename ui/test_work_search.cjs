@@ -12,7 +12,7 @@ const load = (file, extra = {}) => {
   return mod.exports
 }
 const search = load('src/search.ts')
-const work = load('src/work.ts', { './search': search })
+const work = load('src/work.ts', { './search': search, './pollData': load('src/pollData.ts') })
 const words = search.searchWords
 
 const item = (id, title, extra = {}) => ({ id, project: 'shop', title, stage: 'ready', qa: false, ask: null, askFrom: null, refs: [], tabs: [], history: [], source: '', created: 0, updated: 0, doneAt: null, jira: null, version: 1, ...extra })

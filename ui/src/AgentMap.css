@@ -5,10 +5,6 @@
 .agent-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: color-mix(in srgb, var(--muted) 70%, transparent); }
 .agent-dot.running { background: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
 .agent-dot.failed, .agent-dot.stopped { background: var(--error); }
-@media (prefers-reduced-motion: no-preference) {
-  .agent-pill .agent-dot.running { animation: agent-pulse 1.6s ease-in-out infinite; }
-}
-@keyframes agent-pulse { 50% { box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 10%, transparent); } }
 
 .sheet.agent-map { overflow-y: auto; overflow-wrap: anywhere; container: agent-map / inline-size; }
 @media (min-width: 600px) {

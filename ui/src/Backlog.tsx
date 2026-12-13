@@ -1026,7 +1026,14 @@ export function BacklogSheet({ api, onClose, panes, onOpenPane, page = false, qu
   const guard: BacklogGuard = useRef(leave => leave())
   // What waits for "Leave anyway": closing. The switch between the sheet and the page keeps this component, so nothing is lost.
   const [asking, setAsking] = useState<null | (() => void)>(null)
-  const close = useCallback(() => guard.current(onClose, () => setAsking(() => onClose)), [onClose])
+  const leave = useCallback(() => {
+    // Removing a focused input skips focusout. React's selection handler then
+    // retains the entire closed list until another text field gets focus.
+    const field = document.activeElement
+    if ((field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) && field.closest('.backlog-sheet')) field.blur()
+    onClose()
+  }, [onClose])
+  const close = useCallback(() => guard.current(leave, () => setAsking(() => leave)), [leave])
   const modal = useModal(true, close, undefined, { view: page ? 'backlog:page' : 'backlog:sheet' })
   useEffect(() => {
     // Repeated Escape can make the native cancel event non-cancelable. Route the key through Close first.
@@ -1054,7 +1061,7 @@ export function BacklogSheet({ api, onClose, panes, onOpenPane, page = false, qu
       </span>
     </div>
     <p className="sheet-sub">One list for all your sessions</p>
-    <Backlog api={api} guard={guard} panes={panes} layout={page ? 'page' : 'sheet'} initialQuery={query} onHold={onHold} onOpenPane={onOpenPane && (pane => { guard.current(onClose); onOpenPane(pane) })} />
+    <Backlog api={api} guard={guard} panes={panes} layout={page ? 'page' : 'sheet'} initialQuery={query} onHold={onHold} onOpenPane={onOpenPane && (pane => { guard.current(leave); onOpenPane(pane) })} />
     {asking && <div className="confirm-box backlog-leave" role="alertdialog" aria-labelledby="backlog-leave">
       <p id="backlog-leave"><strong>Some text is not saved.</strong> Leave and lose it?</p>
       <div className="sheet-buttons">
