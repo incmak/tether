@@ -211,6 +211,9 @@ async function main() {
       const errors = []
       page.on('pageerror', error => errors.push(error.stack?.split('\n').slice(0, 3).join(' ') ?? error.message))
       try {
+        if (options?.touchPoints !== undefined) await page.addInitScript(points => {
+          Object.defineProperty(navigator, 'maxTouchPoints', { value: points })
+        }, options.touchPoints)
         const { finish, report } = await openFixture(page, width, options)
         await check(page, finish, report)
         assert.deepEqual(errors, [])
@@ -255,6 +258,15 @@ async function main() {
           await waitDismissed(page, 1)
         })
       }
+    }
+    for (const touchPoints of [0, 5]) {
+      await run(`swipe-preview-${touchPoints}`, 1280, async page => {
+        await search(page, 'Release project', /^Release project$/)
+        await chatPage(page, 3).getByText('Fixture reply for Second review.').waitFor()
+        const preview = chat(page, 3).locator('.chat-peek')
+        if (touchPoints) await preview.getByText('Fixture reply for Review candidate.').waitFor({ state: 'attached' })
+        assert.equal(await preview.count(), touchPoints ? 1 : 0)
+      }, { touchPoints })
     }
     await run('compact-multi-tab', 320, async page => {
       await openCover(page, 'Share')

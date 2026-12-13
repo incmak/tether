@@ -69,7 +69,10 @@ export function Elapsed({ since }: { since: number }) {
       if (document.hidden || !ref.current) return
       const elapsed = Date.now() - since
       const label = formatElapsed(elapsed / 1000)
-      if (ref.current.textContent !== label) ref.current.textContent = label
+      // Replacing the child on every tick invalidates ancestor selectors across the workspace.
+      const text = ref.current.firstChild
+      if (!text) ref.current.append(label)
+      else if (text.nodeValue !== label) text.nodeValue = label
       // After one hour the label shows only hours and minutes.
       const step = elapsed >= 3600000 ? 60000 : 1000
       timer = window.setTimeout(tick, step - elapsed % step)

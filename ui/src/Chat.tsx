@@ -455,7 +455,14 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const viewport = useRef<HTMLDivElement>(null)
   const page = useRef<HTMLDivElement>(null)  // everything under the tabs: it slides as one card on a side swipe
   const hold = useRef<{ top: number; until: number } | null>(null)
-  useLayoutEffect(() => { const element = page.current, id = pane.id; return () => saveDock(id, element) }, [pane.id])
+  // Only touch swipes reveal the neighboring transcripts. Keep their data warm for tab clicks too.
+  const [touchPreviews, setTouchPreviews] = useState(() => navigator.maxTouchPoints > 0)
+  // The terminal replaces the page. Release the old subtree and snapshot the new one on return.
+  useLayoutEffect(() => {
+    if (!touchPreviews || term) return
+    const element = page.current, id = pane.id
+    return () => saveDock(id, element)
+  }, [pane.id, touchPreviews, term])
   // A side swipe on the chat: 'wait' until the finger shows a direction, then 'drag' moves the chat with the finger.
   const swipe = useRef<{ x: number; y: number; offset: number; mode: 'wait' | 'drag'; lastX: number; lastAt: number; speed: number } | null>(null)
   const leaving = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -479,7 +486,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const ready = data !== undefined
   const [, setPrefetched] = useState(0)
   const peekNext = useRef<HTMLDivElement>(null), peekPrevious = useRef<HTMLDivElement>(null)
-  const paneIndex = panes.findIndex(item => item.id === pane.id)
+  const paneIndex = touchPreviews ? panes.findIndex(item => item.id === pane.id) : -1
   const nextPane = paneIndex >= 0 ? panes[paneIndex + 1] : undefined, previousPane = paneIndex > 0 ? panes[paneIndex - 1] : undefined
   useEffect(() => {
     const list = view?.panes ?? []
@@ -501,6 +508,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // Swipe left or right on the chat to go to the next or previous pane. A swipe that starts on something that scrolls
   // sideways (a wide table or code block) scrolls it instead, and a swipe from the screen edge stays Android's back gesture.
   const swipeStart = (event: React.TouchEvent) => {
+    // Also handle a touchscreen attached after launch.
+    if (!touchPreviews) setTouchPreviews(true)
     swipe.current = null
     hold.current = null
     if (event.touches.length !== 1) return
