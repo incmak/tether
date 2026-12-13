@@ -149,6 +149,7 @@ class Rules(Base):
                 self.assertIn(safety, text.splitlines())
                 self.assertIn(autonomy.VERIFIED, text.splitlines())
                 self.assertIn('"Verified: none (reason)"', autonomy.VERIFIED)
+                self.assertIn('Needs you: no', text)
                 self.assertIn('Needs you: yes', text)
                 self.assertIn('Urgent: <the question in one sentence>', text)
                 self.assertIn('What I need from you:', text)
@@ -160,8 +161,8 @@ class Rules(Base):
 
     def test_decisions_replace_assumptions_and_sensible_defaults_at_high_levels(self):
         self.assertTrue(autonomy.RULES[3].startswith('Decide from the evidence and continue.'))
-        self.assertIn('Decide from the evidence, list each decision in the final reply', autonomy.RULES[4])
-        self.assertIn('list each decision in the final reply', autonomy.RULES[5])
+        self.assertIn('Decide from the evidence, report material decisions', autonomy.RULES[4])
+        self.assertIn('report material decisions', autonomy.RULES[5])
         for level in (3, 4, 5):
             self.assertNotIn('sensible defaults', autonomy.RULES[level])
             self.assertNotIn('assumptions', autonomy.RULES[level])

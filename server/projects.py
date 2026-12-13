@@ -526,7 +526,7 @@ def _require_writable_note_folder(path):
         raise invalid('The notes folder is a link. Open the file in its original folder.')
 
 
-def notes(pid):
+def notes(pid, *, repository=None):
     """Every note, newest first. A note is new when it changed after the person last looked."""
     folder = bundle(pid) / 'notes'
     seen = meta(pid)['seen']
@@ -535,8 +535,14 @@ def notes(pid):
         for entry in folder.iterdir():
             if NOTE.fullmatch(entry.name) and entry.is_file() and not entry.is_symlink():
                 st = entry.stat()
-                found.append({'name': entry.name, 'title': _title(_read(entry, 4096), entry.name), 'size': st.st_size,
+                header = _read(entry, 4096)
+                found.append({'name': entry.name, 'title': _title(header, entry.name), 'size': st.st_size,
                               'mtime': int(st.st_mtime * 1000), 'new': st.st_mtime > seen})
+                if repository:
+                    # Scope only prompt excerpts. The notes API and preview still show every note.
+                    lines = header.splitlines()
+                    found[-1]['excerpt'] = (len(lines) > 1 and lines[0].startswith('# ')
+                                            and lines[1].strip() in ('Repository: ' + repository, 'Repository: *'))
     return sorted(found, key=lambda item: -item['mtime'])
 
 
@@ -719,20 +725,21 @@ def _fit(parts, budget):
     return out
 
 
-def _note_parts(pid, level):
+def _note_parts(pid, level, repository=None):
     """A notes block in reading order, with its heading attached to the first part."""
-    found = notes(pid)
+    found = notes(pid, repository=repository)
+    selected = [item for item in found if item.get('excerpt', True)][:NEWEST]
     folder = bundle(pid) / 'notes'
     heading = f'\n### {level} notes\n'
     parts = []
-    for item in found[:NEWEST]:
+    for item in selected:
         body = _read(folder / item['name'], EXCERPT + 1).strip()
         excerpt = f'\n#### {item["name"]}\n{body[:EXCERPT]}{" …" if len(body) > EXCERPT else ""}\n'
         parts.append(((4, -item['mtime']), heading + excerpt))
         heading = ''
-    if older := found[NEWEST:]:
+    if older := [item for item in found if item not in selected]:
         lines = ''.join(f'- {item["name"]}: {item["title"]}\n' for item in older)
-        parts.append(((5, 0), heading + '\nOlder notes:\n' + lines))
+        parts.append(((5, 0), heading + ('\nOther notes:\n' if repository else '\nOlder notes:\n') + lines))
     return parts
 
 
@@ -775,7 +782,7 @@ def render(pid, agent='claude', home=None, group=None, backlog_project=None):
     group: {'pid', 'name'} for a tab in a group (groups.py). Stack notes follow the project notes.
     Tether's rules are always whole. The budget goes to the rest by priority: the project name and stack identity,
     then user instructions and pins, then the open backlog, then the newest excerpts across project and stack,
-    then older note titles. Output keeps its reading order.
+    then other note titles. With a repository, excerpt only matching and explicitly shared project notes. Output keeps its reading order.
     backlog_project: the agent's repository name (backlog.project_name). With it, the open backlog items for the inbox
     and that project are listed. The project preview has no tab, so it passes none."""
     prompt, _ = _render(pid, _settings_snapshot(pid, home), home, group, backlog_project)
@@ -793,6 +800,9 @@ def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=
              + f'Project folder: {folder}\n'
              + f'\n## Notes\nSave a project fact that other agents in this session need as a Markdown file in {folder}/notes/ '
              '(one topic per file, a "# Title" first line). Keep your own memory as before. The user reviews notes in Tether.\n')
+    if backlog_project:
+        intro += (f'On line 2 of a project note write "Repository: {backlog_project}" or "Repository: *" for all repos. '
+                  'Other notes appear by title. Read relevant ones from the notes folder.\n')
     content = [((1, 0), ': ' + data['name'] if data['name'] else '')]
     if text:
         content.append(((2, 0), f'\n## Instructions\n{text}\n'))
@@ -815,23 +825,16 @@ def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=
                  'If you skipped the primary source, write "not checked" and name what you skipped. Keep looking if the answer affects what the user does.\n')
     fixed.append('\n## Watchers\nFor messages, CI, logs over 30 min, run `tether watch add --name N --cmd \'SCRIPT\'` (see `--help`). '
                  'It wakes this tab only on events. Monitor: under 30 min. CronCreate: schedules only, never to poll.\n')
-    fixed.append(f'\n## New tabs and reviewers\nUse your own subagents for search, research and side work. '
-                 'Give each worker a full spec. Use `--worktree` for code, then `wait`. '
+    fixed.append(f'\n## New tabs and reviewers\nDelegate only when authorized and useful. Assign scope and ownership. '
+                 'Use `--worktree` for code, then `wait`. '
                  'Use tabs for reviews, advice and work the user steers.\n'
                  f'Start tabs, sessions and reviewers with `{tab_cli} start ...` instead of tmux. '
                  '`--review-it`: review each done commit. `--reviews-me`: let the new tab review you. '
-                 '`--agent claude|codex`, `--name NAME`, `--cwd DIR`, `--worktree BRANCH` (new branch and folder), `--context`, '
-                 '`--owner self|%N` (default: this tab; self: separate task), '
-                 '`--stack GOAL` (1–3 words; names the new tab. A helper opens in its owner\'s stack; `--stack Unstacked` = none). '
-                 '`stop --worker %N [--reviewer %N]` ends a review and closes its reviewer; `hold` (same options) pauses '
-                 'requests during a fix and keeps the reviewer; `resume` reviews the work since. `list` shows this tab\'s links. '
-                 '`escalate --pane %N` sends a helper tab\'s paused review to Mak. '
-                 '`link --worker %N --reviewer %N` makes one open tab review another. '
+                 'See `start --help` for ownership, stacks and worktrees. Use `--help` for review controls. '
                  'Start your review reply with APPROVED when nothing is wrong. '
                  '`send --pane %N "text"` (`-` = stdin) steers your helper. '
                  'Only Tether sends review requests to a reviewer tab. '
-                 '`wait --pane %N [--timeout SECONDS]` returns the new reply as JSON (max 600 s). '
-                 'Exit: 0 finished, 3 timeout (working), 4 gone, 5 needs_input (with prompt), 6 no_turn (60 s, delivery uncertain). '
+                 '`wait --pane %N` returns JSON. See `wait --help` for timeouts and exit codes. '
                  'Save work and findings in notes/. `close --pane %N` closes idle, crashed or verified first-run tabs; '
                  '`dismiss --pane %N` picks Back in Codex app sign-in. '
                  'When asked, run `close --self` (0 schedules close after your reply). '
@@ -867,7 +870,7 @@ def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=
             shown = ''.join(f'- {item}\n' for item in items)  # backlog.summary bounds each line
             more = f'{count - len(items)} more: run `list`.\n' if count > len(items) else ''
             waiting.append(((3, 0), f'\n### Open backlog items ({count})\n{shown}{more}'))
-    project_notes = _note_parts(pid, 'Project')
+    project_notes = _note_parts(pid, 'Project', backlog_project)
     rules = ''.join(fixed)
     fixed_chars = len(heading) + len(intro) + len(rules) + len(tools)
     limit = min(data['budget'], BUDGET_MAX - fixed_chars)

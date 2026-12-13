@@ -520,6 +520,17 @@ class UnitTests(unittest.TestCase):
         key = project_launch.toml_string(os.path.realpath(folder))
         return f'\n[projects.{key}]\n' + (f'trust_level = "{level}"\n' if level else '')
 
+    def test_project_excerpts_follow_launch_directory_and_linked_checkout(self):
+        repo = self.temp / 'sample'
+        checkout = self.temp / 'other'
+        (repo / '.git').mkdir(parents=True)
+        checkout.mkdir()
+        (checkout / '.git').write_text(f'gitdir: {repo}/.git/worktrees/other\n')
+        projects.write_note(PID, 'sample.md', '# Guide\nRepository: sample\nSample body')
+        for target in (repo, checkout):
+            args = project_launch.codex_args(PID, ['-C', str(target)], cwd=self.temp)
+            self.assertIn('Sample body', ' '.join(args))
+
     def assert_codex_text(self, cwd, text, args=()):
         heading = text + '\n\n' if text is not None else ''
         override = 'developer_instructions=' + project_launch.toml_string(heading + self.block(None))

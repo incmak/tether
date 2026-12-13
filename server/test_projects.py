@@ -110,31 +110,9 @@ class ProjectTests(unittest.TestCase):
                       'from memory, a title or a pane id. If none prints, describe the tab.', text)
         self.assertLess(text.index('## Naming tabs'), text.index('## New tabs and reviewers'))
         self.assertLess(text.index('## Notes'), text.index('## Tab icon'))
-        self.assertIn('Use your own subagents', text[text.index('## New tabs and reviewers'):text.index('## Backlog')])
-        self.assertIn(str(Path(projects.__file__).with_name('agent_tab_cli.py')), text)
-        for option in ('--review-it', '--reviews-me', '--agent claude|codex', '--name NAME',
-                       '--cwd DIR', '--worktree BRANCH', '--context', '--owner self|%N', '`list`',
-                       '`stop --worker %N [--reviewer %N]` ends a review and closes its reviewer;',
-                       '`hold` (same options) pauses requests during a fix and keeps the reviewer;',
-                       '`resume` reviews the work since.', "`list` shows this tab's links.",
-                       '`escalate --pane %N` sends a helper tab\'s paused review to Mak.',
-                       '`link --worker %N --reviewer %N` makes one open tab review another.', 'Start your review reply with APPROVED when nothing is wrong.',
-                       'send --pane %N "text"', 'wait --pane %N [--timeout SECONDS]',
-                       'max 600', '3 timeout (working)', '4 gone', '5 needs_input (with prompt)',
-                       '6 no_turn (60 s, delivery uncertain).'):
-            self.assertIn(option, text)
-        self.assertIn(
-            'instead of tmux. '
-            '`--review-it`: review each done commit. '
-            '`--reviews-me`: let the new tab review you. ', text)
-        self.assertIn("`--stack GOAL` (1–3 words; names the new tab. A helper opens in its owner's stack; `--stack Unstacked` = none)", text)
-        self.assertIn(
-            'Start your review reply with APPROVED when nothing is wrong. '
-            '`send --pane %N "text"` (`-` = stdin) steers your helper. '
-            'Only Tether sends review requests to a reviewer tab. '
-            '`wait --pane %N [--timeout SECONDS]` returns the new reply as JSON (max 600 s). '
-            'Exit: 0 finished, 3 timeout (working), 4 gone, 5 needs_input (with prompt), 6 no_turn (60 s, delivery uncertain). '
-            'Save work and findings in notes/.', text)
+        for rule in ('Delegate only when authorized', '--review-it', '--reviews-me', 'start --help', 'wait --help',
+                     'Only Tether sends review requests', 'Start your review reply with APPROVED'):
+            self.assertIn(rule, text)
         self.assertIn('When asked, run `close --self` (0 schedules close after your reply). '
                       'After verified work, if your reply ends Needs you: no, run `done --self`. '
                       'A new user prompt reopens the tab. Helpers and reviewers skip Done.', text)
@@ -427,20 +405,37 @@ class ProjectTests(unittest.TestCase):
         self.assertTrue(shown.endswith(' [doing: claude · pane %4]'), shown)
         self.assertIn(title[:95], shown)
 
+    def test_repository_excerpts_keep_shared_and_stack_notes_and_legacy_titles(self):
+        projects.set_instructions(PID, 'Pinned instruction', 0)
+        projects.write_note(STACK['pid'], 'context.md', '# Stack\nStack detail')
+        projects.write_note(PID, 'old.md', '# Legacy\nLegacy detail')
+        for repo in ('game', 'tether', '*'):
+            name = 'shared' if repo == '*' else repo
+            projects.write_note(PID, name + '.md', f'# {name}\nRepository: {repo}\n{name} detail')
+        for repo, other in [('game', 'tether'), ('tether', 'game')]:
+            text = projects.render(PID, group=STACK, backlog_project=repo)
+            for field in ('Pinned instruction', 'Stack detail', 'shared detail', repo + ' detail', 'old.md: Legacy',
+                          other + '.md: ' + other):
+                self.assertIn(field, text)
+            self.assertNotIn(other + ' detail', text)
+            self.assertNotIn('Legacy detail', text)
+        self.assertIn('Legacy detail', projects.render(PID))
+
     def test_default_budget_fits_all_five_excerpts_before_the_older_notes_list(self):
         for at in range(30):
-            projects.write_note(PID, f'n{at}.md', f'# Note {at}\n' + f'body {at} ' * 100)
+            projects.write_note(PID, f'n{at}.md', f'# Note {at}\nRepository: tether\n' + f'body {at} ' * 100)
             mtime = 1700000000 + at
             os.utime(projects.bundle(PID) / f'notes/n{at}.md', (mtime, mtime))
         items = [f'B{at} ' + 'Backlog item. ' * 7 for at in range(5)]
         with mock.patch('backlog.summary', return_value=(items, len(items))):
-            text = projects.render(PID, home=self.home, backlog_project='tether')
+            text, fixed = projects._render(PID, projects._settings_snapshot(PID, self.home),
+                                           self.home, backlog_project='tether')
         self.assertLess(text.index('## Backlog'), text.index('### Open backlog items (5)'))
         self.assertLess(text.index('### Open backlog items (5)'), text.index('## Tether tools'))
         for at in range(25, 30):
-            self.assertIn(f'\n#### n{at}.md\n# Note {at}\nbody {at} ', text)
+            self.assertIn(f'\n#### n{at}.md\n# Note {at}\nRepository: tether\nbody {at} ', text)
         self.assertIn('[Cut to fit the project size limit.', text)
-        self.assertLessEqual(len(text) - projects.state(PID, self.home)['fixed_chars'], projects.BUDGET)
+        self.assertLessEqual(len(text) - fixed, projects.BUDGET)
 
     def test_default_budget_fits_instructions_pin_five_excerpts_and_two_older_titles(self):
         instructions = 'Use the project notes. ' * 9

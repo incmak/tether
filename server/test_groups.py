@@ -136,7 +136,7 @@ class RenderTests(Bundles):
 
     def test_group_part_comes_after_the_session_part_and_names_its_notes_folder(self):
         projects.set_instructions(PID, 'Use pnpm.', 0)
-        projects.write_note(PID, 'setup.md', '# Setup\nRun make.')
+        projects.write_note(PID, 'setup.md', '# Setup\nRepository: tether\nRun make.')
         projects.set_instructions(self.GPID, 'Only touch the dashboard.', 0)
         projects.write_note(self.GPID, 'chart.md', '# Chart\nUse the bar chart.')
         with mock.patch('backlog.summary', return_value=(['B1 Check the dashboard'], 1)):
@@ -150,7 +150,7 @@ class RenderTests(Bundles):
         self.assertLess(text.index('Only touch the dashboard.'), text.index('## Tab icon'))
         self.assertLess(text.index('## Backlog'), text.index('### Open backlog items (1)'))
         self.assertLess(text.index('### Open backlog items (1)'), text.index('### Project notes'))
-        self.assertLess(text.index('\n### Project notes\n\n#### setup.md\n# Setup\nRun make.'),
+        self.assertLess(text.index('\n### Project notes\n\n#### setup.md\n# Setup\nRepository: tether\nRun make.'),
                         text.index('\n### Stack notes\n\n#### chart.md\n# Chart\nUse the bar chart.'))
         self.assertNotIn('\nOlder notes:\n', text)
 
@@ -190,7 +190,7 @@ class RenderTests(Bundles):
         self.assertNotIn('Stack', text.replace('--stack GOAL', ''))
         self.assertIn('\n## Notes\n', text)
         self.assertIn('\n### Project notes\n\n#### setup.md\n# Setup\nRun make.\n', text)
-        self.assertIn("`--stack GOAL` (1–3 words; names the new tab. A helper opens in its owner's stack; `--stack Unstacked` = none)", text)
+        self.assertIn('See `start --help` for ownership, stacks and worktrees.', text)
 
     def test_marks_cover_the_group_revision(self):
         projects.set_instructions(PID, 'Use pnpm.', 0)
