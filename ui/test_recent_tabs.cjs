@@ -37,5 +37,6 @@ const shown = (selected, dismissed = []) => Array.from(shownRecent(saved, panes,
 assert.deepEqual(shown('b'), ['c', 'b', 'd'], 'skip archived, gone and child task panes; include all other open panes after recent list')
 assert.deepEqual(shown('a'), ['c', 'a', 'b', 'd'], 'keep the selected archived pane once')
 assert.deepEqual(shown('b', ['d', 'c']), ['b'], 'dismissed panes stay out of recent even when open')
+assert.deepEqual(shown('b', ['b', 'd']), ['c', 'b'], 'selected pane stays visible in recent even if dismissed')
 assert.deepEqual(Array.from(shownRecent(['gone'], panes, archived, undefined), item => item.id), ['b', 'c', 'd'], 'all open non-archived panes show even when saved list has only gone ids')
 console.log('recent tabs helpers ok')

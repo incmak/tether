@@ -142,6 +142,8 @@
   flex: 0 0 150px;
   height: 30px;
   border-radius: 8px 8px 0 0;
+  border: 1px solid transparent;
+  border-block-end: 0;
 }
 .recent-tabs[data-tab-fit] .workspace-tab-cell > :is(.recent-open, .recent-remove) { grid-area: tab; }
 .recent-tabs[data-tab-fit] .recent-open {

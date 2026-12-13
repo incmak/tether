@@ -108,7 +108,7 @@ export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit, h
       const state = fit || inline ? taskState(pane, taskChildren(pane, owner?.panes ?? [])) : undefined
       const row = paneRowProps(pane.id, source, () => null, () => undefined, () => null)
       const content = <>
-        <button type="button" className="recent-open" aria-current={pane.id === current ? 'true' : undefined}
+        <button type="button" className="recent-open" data-recent-pane={pane.id} aria-current={pane.id === current ? 'true' : undefined}
           aria-label={fit || inline ? `${title}, ${session}` : undefined} aria-description={state ? taskStateLabel[state] : undefined}
           title={`${title} · ${session}`} tabIndex={pane.id === tabStop ? 0 : -1}
           ref={node => {

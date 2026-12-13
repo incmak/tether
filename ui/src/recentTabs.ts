@@ -35,7 +35,7 @@ export function shownRecent(
   const seen = new Set<string>()
   const out: Pane[] = []
   for (const id of new Set(list)) {
-    if (hidden.has(id)) continue
+    if (hidden.has(id) && id !== selectedId) continue
     const pane = live.get(id)
     if (pane && (id === selectedId || !isTabArchived(pane, archivedTabs))) {
       seen.add(id)
@@ -43,7 +43,7 @@ export function shownRecent(
     }
   }
   for (const pane of panes) {
-    if (seen.has(pane.id) || hidden.has(pane.id)) continue
+    if (seen.has(pane.id) || (hidden.has(pane.id) && pane.id !== selectedId)) continue
     if (pane.task && pane.id !== selectedId) continue
     if (pane.id !== selectedId && isTabArchived(pane, archivedTabs)) continue
     seen.add(pane.id)

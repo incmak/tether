@@ -1323,10 +1323,6 @@ function App() {
     opener?.focus({ preventScroll: true })
   }
   const showPaneActions = (id: string, at?: Anchor) => { setMenuAt(view || tablet ? at : undefined); setPaneClose(false); setPaneActions(id) }
-  const removeFromRecent = (id: string) => update(current => ({
-    recentTabs: removeRecent(current.recentTabs, id),
-    recentDismissed: dismissRecent(current.recentDismissed, id, paneThreads),
-  }))
   const askRemoveRecent = (id: string, at?: Anchor) => {
     setDrawer(false)
     setMenuAt(desked || tablet ? at : undefined)
@@ -1343,6 +1339,28 @@ function App() {
     panes: shownRecent(prefs.recentTabs, openRecentPanes, prefs.archivedTabs, shownPaneId, prefs.recentDismissed), selected: shownPaneId, sessions,
     onOpen: openPane, onRemove: askRemoveRecent, source: paneSource,
   } : null
+  const removeFromRecent = (id: string) => {
+    const list = recentTabs?.panes ?? []
+    const idx = list.findIndex(item => item.id === id)
+    const nextId = idx >= 0 ? (list[idx + 1]?.id ?? list[idx - 1]?.id) : undefined
+    update(current => ({
+      recentTabs: removeRecent(current.recentTabs, id),
+      recentDismissed: dismissRecent(current.recentDismissed, id, paneThreads),
+    }))
+    requestAnimationFrame(() => {
+      const stripEl = document.getElementById('recent-tabs')
+      const recentToggle = document.querySelector<HTMLButtonElement>('.recent-picker-toggle')
+      if (stripEl) {
+        const nextBtn = nextId ? stripEl.querySelector<HTMLButtonElement>(`.recent-open[data-recent-pane="${CSS.escape(nextId)}"]`) : null
+        const fallback = stripEl.querySelector<HTMLButtonElement>('.recent-open')
+          ?? stripEl.closest('.recent-tabs-row')?.querySelector<HTMLButtonElement>(':scope > .recent-toggle, :scope > .recent-picker-toggle')
+          ?? recentToggle
+        ;(nextBtn ?? fallback)?.focus()
+      } else {
+        recentToggle?.focus()
+      }
+    })
+  }
   const commandList: Command[] = [
     ...(!home ? [{ label: 'Home', key: wide ? '⌥H' : undefined, run: () => chooseScreen('home') }] : []),
     ...(desktopKeys && !home ? slotCommands : slotCommands.map(command => ({ ...command, key: undefined }))),
@@ -1555,7 +1573,11 @@ function App() {
     add={hideUpperTabs && owner ? <button type="button" className="tab-add" aria-label={`New ${words.pane}`} title={`New ${words.pane}`}
       onClick={event => addSessionTab(owner, anchorOf(event))}><Plus size={16} aria-hidden="true" /></button> : undefined}
     onHide={hideUpperTabs ? undefined : hideRecent}
-    onContextMenu={event => { if (event.defaultPrevented) return; event.preventDefault(); setRecentMenuAt(anchorOf(event)) }}
+    onContextMenu={event => {
+      if (event.defaultPrevented || (event.target as Element | null)?.closest('.layout-switch, .recent-toggle, .tab-add')) return
+      event.preventDefault()
+      setRecentMenuAt(anchorOf(event))
+    }}
     choices={view && <LayoutChoices desk={desk} zoomed={zoomed && multi} onCount={setCount} />}
     strip={<RecentTabs {...recentTabs} fit={sharedTabs || view ? 'scroll' : undefined} hideLabel={hideUpperTabs} />} /> : undefined
   return <WordsContext.Provider value={words}><main ref={shellRef} className={shellClass} data-background={!documentVisible || undefined} data-tablet-panel={tablet && !tabletPanelShown ? 'closed' : undefined}
