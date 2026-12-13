@@ -3,7 +3,7 @@ import { asShown } from './sleep'
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import { flushSync } from 'react-dom'
-import { Plus, Terminal } from 'lucide-react'
+import { Check, Plus, Terminal } from 'lucide-react'
 import { ApiError, canFork, errorText, normalizeSessionBridges, request, requestIfChanged } from './api'
 import { takeBootSessions } from './boot'
 import type { Api, Pane, PastChat, SessionsData } from './api'
@@ -57,7 +57,7 @@ import type { SlotControls } from './Chat'
 import { RecentStrip, SlotPicker, Workspace } from './Workspace'
 import { RecentTabs } from './RecentTabs'
 import { RecentChooser } from './RecentChooser'
-import { dismissRecent, recordRecent, removeRecent, shownRecent, undismissRecent } from './recentTabs'
+import { dismissRecent, recordRecent, removeRecent, reorderRecent, shownRecent, syncRecentOrder, undismissRecent } from './recentTabs'
 import { Inbox } from './Inbox'
 import { inboxItems } from './needs'
 import { AskChips, OldestButton, WaitingBox } from './Attention'
@@ -517,14 +517,6 @@ function App() {
   const savedLayouts = useSavedLayouts(api, !!view)
   const shownPaneId = openId
   const dataLoaded = !!data
-  useEffect(() => {
-    if (!compactChrome || !dataLoaded || !shownPaneId) return
-    update(current => {
-      const recentTabs = recordRecent(current.recentTabs, shownPaneId, paneThreadsRef.current)
-      const recentDismissed = undismissRecent(current.recentDismissed, shownPaneId, paneThreadsRef.current)
-      return recentTabs === current.recentTabs && recentDismissed === current.recentDismissed ? {} : { recentTabs, recentDismissed }
-    })
-  }, [compactChrome, dataLoaded, shownPaneId, update])
   const desked = !!view
   const tabPickControls = useMemo<TabPickControls>(() => ({
     picked: new Set(tabPick.ids), choosing,
@@ -1335,6 +1327,15 @@ function App() {
     const archivedSessions = new Set(sessions.filter(session => isArchived(session, prefs.archived)).map(session => session.id))
     return orderedSessions.flatMap(session => session.panes).filter(item => item.id === shownPaneId || !archivedSessions.has(item.tmux_session))
   }, [orderedSessions, sessions, prefs.archived, shownPaneId])
+  useEffect(() => {
+    if (!compactChrome || !dataLoaded) return
+    update(current => {
+      const recentDismissed = shownPaneId ? undismissRecent(current.recentDismissed, shownPaneId, paneThreadsRef.current) : current.recentDismissed
+      let recentTabs = openRecentPanes.length ? syncRecentOrder(current.recentTabs, openRecentPanes, recentDismissed) : current.recentTabs
+      if (shownPaneId) recentTabs = recordRecent(recentTabs, shownPaneId, paneThreadsRef.current)
+      return recentTabs === current.recentTabs && recentDismissed === current.recentDismissed ? {} : { recentTabs, recentDismissed }
+    })
+  }, [compactChrome, dataLoaded, openRecentPanes, shownPaneId, update])
   const recentTabs = sharedTabs || (view && recentOpen) ? {
     panes: shownRecent(prefs.recentTabs, openRecentPanes, prefs.archivedTabs, shownPaneId, prefs.recentDismissed), selected: shownPaneId, sessions,
     onOpen: openPane, onRemove: askRemoveRecent, source: paneSource,
@@ -1451,6 +1452,7 @@ function App() {
         swipe: prefs.headerSwipe, touch: tablet, onDismissActions: () => setPaneActions(null),
         onNewStack: at => setNewStack({ pane, at }),
         recent: recentTabs ? onHold => <RecentChooser {...recentTabs} buttonRef={recentButton} mode={prefs.recentMode} stripOpen={recentOpen}
+          showSession={prefs.recentShowSession} onShowSession={recentShowSession => update(() => ({ recentShowSession }))}
           onToggleStrip={toggleRecent} onMode={recentMode => update(() => recentModeChoice(recentMode))} onHold={onHold} /> : undefined,
         // Only tabs that the row does not show already: never the current tab, a tab of this session, or a guest.
         recentInline: recentInline && recentTabs ? shown => <RecentTabs {...recentTabs} inline
@@ -1569,6 +1571,7 @@ function App() {
   const bareChats = !view ? new Map(bareSlots.map(target => [target.id, chatFor(target)])) : undefined
   const recentStrip = recentOpen && recentTabs ? <RecentStrip topOnly={hideUpperTabs}
     lead={hideUpperTabs ? <RecentChooser {...recentTabs} buttonRef={recentButton} mode={prefs.recentMode} stripOpen={recentOpen}
+      showSession={prefs.recentShowSession} onShowSession={recentShowSession => update(() => ({ recentShowSession }))}
       onToggleStrip={toggleRecent} onMode={recentMode => update(() => recentModeChoice(recentMode))} /> : undefined}
     add={hideUpperTabs && owner ? <button type="button" className="tab-add" aria-label={`New ${words.pane}`} title={`New ${words.pane}`}
       onClick={event => addSessionTab(owner, anchorOf(event))}><Plus size={16} aria-hidden="true" /></button> : undefined}
@@ -1579,7 +1582,9 @@ function App() {
       setRecentMenuAt(anchorOf(event))
     }}
     choices={view && <LayoutChoices desk={desk} zoomed={zoomed && multi} onCount={setCount} />}
-    strip={<RecentTabs {...recentTabs} fit={sharedTabs || view ? 'scroll' : undefined} hideLabel={hideUpperTabs} />} /> : undefined
+    strip={<RecentTabs {...recentTabs} fit={sharedTabs || view ? 'scroll' : undefined} hideLabel={hideUpperTabs}
+      showSession={prefs.recentShowSession} colors={prefs.colors}
+      onReorder={ids => update(current => ({ recentTabs: reorderRecent(current.recentTabs, ids) }))} />} /> : undefined
   return <WordsContext.Provider value={words}><main ref={shellRef} className={shellClass} data-background={!documentVisible || undefined} data-tablet-panel={tablet && !tabletPanelShown ? 'closed' : undefined}
     data-tablet-overlay={tabletSessionsOverlay || undefined} style={shellStyle} {...lookAttrs}>
     {wide && <DesktopLead panelOpen={desk.sidebar} catchUp={waitCount(visiblePanes, now, prefs.attention)}
@@ -1702,6 +1707,11 @@ function App() {
       <div className="action-list" role="menu" aria-label="Recent tabs mode">
         <MenuRadios label="Show recent tabs as" options={RECENT_MODES} value={prefs.recentMode}
           onChange={recentMode => { update(() => recentModeChoice(recentMode)); setRecentMenuAt(null) }} />
+        <hr />
+        <button type="button" role="menuitemcheckbox" aria-checked={prefs.recentShowSession}
+          onClick={() => { update(current => ({ recentShowSession: !current.recentShowSession })); setRecentMenuAt(null) }}>
+          <Check size={16} aria-hidden="true" style={{ visibility: prefs.recentShowSession ? 'visible' : 'hidden' }} />Show session name
+        </button>
       </div>
     </PopMenu>}
     {(choosing || tabPick.ids.length > 0) && <TabSelectionBar api={api} panes={panes} drafts={prefs.drafts} sessions={sessions} ids={tabPick.ids} threads={tabPick.threads} choosing={choosing} mainModel={prefs.mainModel} onKeep={ids => setTabPick(current => ({ ids, anchor: ids[0] ?? null, threads: current.threads }))} onClear={clearPick} onDone={() => void refresh()} />}

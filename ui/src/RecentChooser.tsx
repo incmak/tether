@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import type { RefObject } from 'react'
-import { ChevronDown, Search, X } from 'lucide-react'
+import { Check, ChevronDown, Search, X } from 'lucide-react'
 import type { Pane } from './api'
 import { HOLD_MS } from './gesture'
 import { anchorOf } from './hooks'
@@ -92,8 +92,9 @@ function RecentDropdown({ panes, sessions, selected, onOpen, onRemove, source, a
   </PopMenu>
 }
 
-export function RecentChooser({ mode, stripOpen, onToggleStrip, onMode, buttonRef, onHold, ...items }: RecentItems & {
+export function RecentChooser({ mode, stripOpen, onToggleStrip, onMode, showSession, onShowSession, buttonRef, onHold, ...items }: RecentItems & {
   mode: RecentMode; stripOpen: boolean; onToggleStrip: () => void; onMode: (mode: RecentMode) => void
+  showSession?: boolean; onShowSession?: (show: boolean) => void
   buttonRef: RefObject<HTMLButtonElement | null>
   onHold?: StartWorkspaceHold
 }) {
@@ -155,6 +156,13 @@ export function RecentChooser({ mode, stripOpen, onToggleStrip, onMode, buttonRe
       <div className="action-list" role="menu" aria-label="Recent tabs mode">
         <MenuRadios label="Show recent tabs as" options={RECENT_MODES} value={mode}
           onChange={value => { onMode(value); setPopup(null) }} />
+        {onShowSession && <>
+          <hr />
+          <button type="button" role="menuitemcheckbox" aria-checked={showSession !== false}
+            onClick={() => { onShowSession(showSession === false); setPopup(null) }}>
+            <Check size={16} aria-hidden="true" style={{ visibility: showSession !== false ? 'visible' : 'hidden' }} />Show session name
+          </button>
+        </>}
       </div>
     </PopMenu>}
   </>

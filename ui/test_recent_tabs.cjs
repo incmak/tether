@@ -11,7 +11,7 @@ function load(name, deps = {}) {
   }).outputText, { exports, require: source => deps[source] })
   return exports
 }
-const { RECENT_MAX, dismissRecent, recordRecent, removeRecent, shownRecent, undismissRecent } = load('recentTabs', { './tabArchive': load('tabArchive') })
+const { RECENT_MAX, dismissRecent, paneOrderNumber, recordRecent, removeRecent, reorderRecent, shownRecent, syncRecentOrder, undismissRecent } = load('recentTabs', { './tabArchive': load('tabArchive') })
 
 const list = ['a', 'gone', 'b']
 const live = new Set(['a', 'b', 'c'])
@@ -25,11 +25,19 @@ assert.deepEqual([...undismissRecent(['a', 'b'], 'a', live)], ['b'], 'undismiss 
 const stableDismissed = ['a']
 assert.equal(undismissRecent(stableDismissed, 'b', live), stableDismissed, 'undismiss returns same reference when unchanged')
 assert.equal(RECENT_MAX, 30)
-const full = Array.from({ length: RECENT_MAX }, (_, index) => String(index))
-assert.deepEqual([...recordRecent(full, 'new', new Set(full))], ['new', ...full.slice(0, -1)])
+assert.equal(paneOrderNumber('%2108'), 2108)
+assert.equal(paneOrderNumber('other'), -1)
 assert.deepEqual([...recordRecent([], 'first', new Set(['first']))], ['first'])
 
 const pane = (id, extra = {}) => ({ id, dir: '/fixture', thread: id, ...extra })
+const openPanes = [pane('%10'), pane('%25'), pane('%3'), pane('%99', { task: '%10' })]
+assert.deepEqual([...syncRecentOrder([], openPanes)], ['%25', '%10', '%3'], 'initial sync sorts open non-task panes by last-opened descending')
+const seeded = ['%25', '%10', '%3']
+assert.equal(syncRecentOrder(seeded, openPanes), seeded, 'sync returns same reference when unchanged')
+assert.deepEqual([...syncRecentOrder(seeded, [...openPanes, pane('%40')])], ['%40', '%25', '%10', '%3'], 'new pane prepends without shifting existing order')
+assert.deepEqual([...syncRecentOrder(seeded, openPanes, ['%10'])], ['%25', '%3'], 'sync drops dismissed panes')
+assert.deepEqual([...reorderRecent(['%25', '%10', '%3'], ['%3', '%25', '%10'])], ['%3', '%25', '%10'], 'reorder commits drag order')
+
 const panes = [pane('a'), pane('b'), pane('c'), pane('d'), pane('child', { task: 'b' })]
 const archived = { a: { dir: '/fixture', thread: 'a' }, c: { dir: '/fixture', thread: 'old' } }
 const saved = ['c', 'gone', 'a', 'b', 'c', 'a']

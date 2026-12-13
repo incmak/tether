@@ -130,6 +130,17 @@
   gap: 0;
   padding: 0 8px;
   overscroll-behavior-x: contain;
+  user-select: none;
+}
+.recent-tabs[data-tab-fit][data-tab-dragging] { cursor: grabbing; }
+.recent-tabs[data-tab-fit][data-fade-left]:not([data-fade-right]) {
+  mask-image: linear-gradient(to right, transparent 0, #000 18px, #000 100%);
+}
+.recent-tabs[data-tab-fit][data-fade-right]:not([data-fade-left]) {
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 18px), transparent 100%);
+}
+.recent-tabs[data-tab-fit][data-fade-left][data-fade-right] {
+  mask-image: linear-gradient(to right, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%);
 }
 .recent-tabs[data-tab-fit] > .recent-label {
   align-self: center;
@@ -139,12 +150,36 @@
 }
 .recent-tabs[data-tab-fit] .workspace-tab-cell {
   position: relative;
-  flex: 0 0 150px;
+  flex: 0 0 160px;
   height: 30px;
   border-radius: 8px 8px 0 0;
   border: 1px solid transparent;
   border-block-end: 0;
+  transition: background-color 120ms ease-out;
 }
+.recent-tabs[data-tab-fit] .workspace-tab-cell + .workspace-tab-cell::before {
+  content: '';
+  position: absolute;
+  left: -1px;
+  top: 7px;
+  bottom: 7px;
+  width: 1px;
+  background: color-mix(in srgb, var(--muted) 26%, transparent);
+  pointer-events: none;
+  transition: opacity 120ms ease-out;
+}
+.recent-tabs[data-tab-fit] .workspace-tab-cell:is([data-current], :hover, [data-dragging]) + .workspace-tab-cell::before,
+.recent-tabs[data-tab-fit] .workspace-tab-cell + .workspace-tab-cell:is([data-current], :hover, [data-dragging])::before {
+  opacity: 0;
+}
+.recent-tabs[data-tab-fit] .workspace-tab-cell[data-dragging] {
+  z-index: 4;
+  background: var(--tab-tools-fill);
+  border-color: var(--tab-state-edge);
+  box-shadow: 0 4px 12px #00000024;
+  cursor: grabbing;
+}
+.recent-tabs[data-tab-fit] .workspace-tab-cell[data-dragging] .recent-open { cursor: grabbing; }
 .recent-tabs[data-tab-fit] .workspace-tab-cell > :is(.recent-open, .recent-remove) { grid-area: tab; }
 .recent-tabs[data-tab-fit] .recent-open {
   padding-inline: 8px 30px;
@@ -167,9 +202,11 @@
 .recent-tabs[data-tab-fit] .workspace-tab-cell[data-current]::after {
   content: '';
   position: absolute;
+  top: auto;
   bottom: 0;
   width: 8px;
   height: 8px;
+  opacity: 1;
   pointer-events: none;
 }
 .recent-tabs[data-tab-fit] .workspace-tab-cell[data-current]::before {
@@ -189,12 +226,14 @@
   align-self: center;
   margin-inline-end: 4px;
   pointer-events: none;
+  transition: opacity 120ms ease-out, background-color 120ms ease-out;
 }
 .recent-tabs[data-tab-fit] .workspace-tab-cell:is(:hover, :focus-within, [data-current]) .recent-remove {
   opacity: 1;
   pointer-events: auto;
 }
 .recent-tab-label { display: grid; min-width: 0; line-height: 13px; text-align: start; }
+.recent-tab-label.single-line { display: flex; align-items: center; line-height: 1.25; }
 .recent-tab-label small {
   color: var(--muted);
   font-size: 10.5px;
@@ -203,6 +242,11 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+@media (prefers-reduced-motion: reduce) {
+  .recent-tabs[data-tab-fit] .workspace-tab-cell,
+  .recent-tabs[data-tab-fit] .workspace-tab-cell + .workspace-tab-cell::before,
+  .recent-tabs[data-tab-fit] .recent-remove { transition: none; }
 }
 @media (forced-colors: active) {
   .recent-tabs[data-tab-fit] .workspace-tab-cell[data-current] {

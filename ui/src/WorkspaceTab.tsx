@@ -1,11 +1,11 @@
-import type { ReactNode } from 'react'
+import type { HTMLAttributes, ReactNode } from 'react'
 import type { Pane } from './api'
 import { AgentIcon } from './Sidebar'
 import { TaskDot } from './TaskChips'
 import type { taskState } from './taskTree'
 
-export function WorkspaceTabCell({ current, children }: { current: boolean; children: ReactNode }) {
-  return <div className="stack-tab workspace-tab-cell" data-current={current || undefined}>{children}</div>
+export function WorkspaceTabCell({ current, children, ...props }: { current: boolean; children: ReactNode } & HTMLAttributes<HTMLDivElement>) {
+  return <div {...props} className="stack-tab workspace-tab-cell" data-current={current || undefined}>{children}</div>
 }
 
 export function WorkspaceTabContent({ children }: { children: ReactNode }) {
