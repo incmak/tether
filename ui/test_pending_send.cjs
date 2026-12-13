@@ -184,6 +184,28 @@ async function main() {
     console.log('A Codex image send posts and keeps the right queue when the transcript is an object or has bad entries')
     console.log('Pending Codex sends preserve unsent text, retry only missing content, and reconcile within the original pane and thread')
 
+    // A refused paste may already be in Codex. Review it without posting the message twice.
+    messages = []
+    await replacePending({})
+    await open()
+    let refused = 0
+    await page.route('**/terminal/live/**', route => route.fulfill({ contentType: 'text/html', body: 'Terminal fixture' }))
+    const refuse = route => {
+      refused++
+      return route.fulfill({ status: 503, json: { code: 'draft-unverified', error: 'Review the draft.' } })
+    }
+    await page.route('**/mobile/api/message', refuse)
+    await page.locator('.composer textarea').fill(draft)
+    await page.getByRole('button', { name: 'Send message', exact: true }).click()
+    await failure.click()
+    assert.equal(await card.getByRole('button', { name: 'Retry' }).count(), 0)
+    await card.getByRole('button', { name: 'Review in terminal' }).click()
+    await page.locator('iframe.live-terminal').waitFor()
+    assert.equal(refused, 1)
+    await page.unroute('**/mobile/api/message', refuse)
+    await page.getByRole('button', { name: 'Back to chat', exact: true }).first().click()
+    await page.locator('.composer textarea:enabled').waitFor()
+
     const agy = 'agy-fixture'
     const agyPrompt = 'Check the release logs. Report only errors.'
     const agyKey = createHash('sha256').update(agyPrompt).digest('hex')

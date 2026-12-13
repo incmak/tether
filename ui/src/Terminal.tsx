@@ -1,5 +1,5 @@
 import { RetryButton } from './Retry'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useLayoutEffect } from 'react'
 import { SquareTerminal } from 'lucide-react'
 import { copyText } from './clipboard'
 import { Linked } from './Messages'
@@ -89,7 +89,9 @@ function fitPane(frame: HTMLIFrameElement, box: HTMLElement, setWidth: (width: n
     const match = /^tether-pane (\d+)x\d+$/.exec(title)
     if (match && Number(match[1]) !== cols) { cols = paneCols.current = Number(match[1]); fit(false) }
   })
-  new ResizeObserver(() => fit(true)).observe(box)
+  const resize = new ResizeObserver(() => fit(true))
+  resize.observe(box)
+  frame.contentWindow?.addEventListener('pagehide', () => resize.disconnect(), { once: true })
 }
 
 // ttyd exposes the terminal a moment after the iframe loads, in every view.
@@ -118,10 +120,10 @@ function hideResizeOverlay(doc: Document) {
 // The live terminal (ttyd through the server). Each tab has its own tmux window, so the view always shows the tab's pane, zoomed to fit.
 // shell: Tether's own side shell (TerminalPanel). Its window holds only this pane, so the view zooms it to fit and shows no view switch.
 // fixed: the window keeps its own size (btop needs a minimum), so the view never resizes it and scales the font instead.
-export function LiveTerminal({ paneId, onChat, shell = false, fixed = false }: { paneId: string; onChat: () => void; shell?: boolean; fixed?: boolean }) {
+export function LiveTerminal({ paneId, onChat, shell = false, fixed = false, onImages }: { onImages?: (files: File[]) => void; paneId: string; onChat: () => void; shell?: boolean; fixed?: boolean }) {
   const [status, setStatus] = useState<'checking' | 'ok' | 'down'>('checking')
   const [attempt, setAttempt] = useState(0)
-  const [busy, setBusy] = useState(false)
+  const [pasteHint, setPasteHint] = useState('')
   const [width, setWidth] = useState<number | null>(null)
   const view = 'pane'  // one pane per tmux window: no window view, no zoom switch
   const arg = fixed ? paneId : 'z' + paneId
@@ -162,18 +164,39 @@ export function LiveTerminal({ paneId, onChat, shell = false, fixed = false }: {
     try { await copyText(text); setCopyStatus('Copied to clipboard.') }
     catch { setCopyStatus('Could not copy. Use the selection menu to copy the text.') }
   }
-  useEffect(() => {
-    let live = true
-    fetch('/terminal/live/', { credentials: 'same-origin' }).then(response => { if (live) { setStatus(response.ok ? 'ok' : 'down'); setBusy(false) } }, () => { if (live) { setStatus('down'); setBusy(false) } })
-    return () => { live = false }
-  }, [attempt])
-  if (status === 'ok') return <div className="live-terminal-wrap">
+  // Load ttyd once. A separate availability check downloads its entire HTML bundle before the iframe can start.
+  const paste = useRef(onImages)
+  useLayoutEffect(() => { paste.current = onImages }, [onImages])
+  if (status !== 'down') return <div className="live-terminal-wrap">
     <div className="terminal-bar">
       <button type="button" className={`terminal-zoom${selection !== null ? ' active' : ''}`} aria-pressed={selection !== null} onClick={selectText}>{selection !== null ? 'Back to terminal' : 'Select text'}</button>
-      {selection !== null && <button type="button" className="terminal-zoom" onPointerDown={event => event.preventDefault()} onClick={() => void copySelection()}>{hasSelection ? 'Copy selection' : 'Copy all'}</button>}</div>
+      {selection !== null && <button type="button" className="terminal-zoom" onPointerDown={event => event.preventDefault()} onClick={() => void copySelection()}>{hasSelection ? 'Copy selection' : 'Copy all'}</button>}
+      {status === 'checking' && <span role="status">Connecting to the terminal…</span>}
+      {pasteHint && <span role="status">{pasteHint}</span>}</div>
     {(selection !== null || copyStatus) && <p className="terminal-selection-hint" role="status">{copyStatus || 'Drag or long-press to select text. Links open in a new tab. This copy stays still until you return to the terminal.'}</p>}
     <div ref={box} className={`live-terminal-box${selection !== null ? ' selecting' : ''}`}><iframe ref={frame} key={`${attempt}:${arg}`} className="live-terminal" title="Live terminal" style={width ? { width } : undefined} inert={selection !== null}
       src={`/terminal/live/?arg=${encodeURIComponent(arg)}`} onLoad={event => {
+        const win = event.currentTarget.contentWindow
+        if (!win || event.currentTarget.contentDocument?.contentType !== 'text/html') { setStatus('down'); return }
+        setStatus('ok')
+        setPasteHint('')
+        win.addEventListener('paste', event => {
+          setPasteHint('')
+          const files = Array.from(event.clipboardData?.files ?? [])
+          if (!files.length || !paste.current || !files.every(file => file.type.startsWith('image/'))) return
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          paste.current(files)
+        }, true)
+        win.addEventListener('keydown', event => {
+          if (event.key !== 'Control') setPasteHint('')
+          // On macOS Ctrl+V asks Codex to read the remote X11 clipboard. Cmd+V delivers the local paste event.
+          if (!paste.current || !event.ctrlKey || event.metaKey || event.altKey || event.shiftKey ||
+              event.key !== 'v' || !win.navigator.platform.startsWith('Mac')) return
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          setPasteHint('Use ⌘V to paste from your Mac.')
+        }, true)
         paneCols.current = 0
         if (box.current && (shell || view === 'pane')) fitPane(event.currentTarget, box.current, setWidth, paneCols)
         attachDragSelect(event.currentTarget, paneCols, () => {
@@ -188,9 +211,9 @@ export function LiveTerminal({ paneId, onChat, shell = false, fixed = false }: {
         onPointerUp={event => { if (event.pointerType === 'mouse' && pickedText()) void copySelection() }}><Linked text={selection} /></pre>}</div>
     {/* An overlay, so the terminal does not move: a resize would clear the selection. */}
     <p className={`terminal-copied${dragCopied ? ' shown' : ''}`} role="status">{dragCopied ? 'Copied to clipboard' : ''}</p></div>
-  return <div className="live-terminal-empty">{status === 'checking' ? <p role="status">Connecting to the terminal…</p> : <>
-    <SquareTerminal size={28} strokeWidth={1.4} /><p><strong>The live terminal is not running.</strong></p><p>On the server, run <code>python3 ~/apps/mobile_tmux_public/deploy/install.py</code>.</p>
-    <div>{!shell && <button type="button" className="secondary" onClick={onChat}>Back to chat</button>}<RetryButton className="primary" busy={busy} onRetry={() => { setBusy(true); setAttempt(attempt + 1) }} /></div></>}</div>
+  return <div className="live-terminal-empty">
+    <SquareTerminal size={28} strokeWidth={1.4} /><p role="alert"><strong>Could not connect to the terminal.</strong></p>
+    <div>{!shell && <button type="button" className="secondary" onClick={onChat}>Back to chat</button>}<RetryButton className="primary" onRetry={() => { setStatus('checking'); setAttempt(attempt + 1) }} /></div></div>
 }
 
 // Claude draws a text block and writes it to the transcript at almost the same moment, so most previews last under a second.

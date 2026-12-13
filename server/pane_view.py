@@ -30,19 +30,29 @@ FRAME = 0.05     # seconds between redraws while the pane prints
 IDLE = 0.5       # seconds between checks for a phone resize when nothing happens
 HEARTBEAT = 1.0  # a full redraw at least this often: a missed event, and the size title for a page that just loaded
 CHUNK = 256      # bytes per send-keys command
+INPUT_FRAME = 1 / 60  # interactive echo and scrolling, without increasing the background redraw rate
 WHEEL = 3        # history lines for each wheel step
 MOUSE_ON, MOUSE_OFF = b'\x1b[?1000h\x1b[?1006h', b'\x1b[?1000l\x1b[?1006l'  # report buttons and the wheel, SGR format
+APP_MOUSE = '#{&&:#{alternate_on},#{&&:#{mouse_any_flag},#{mouse_sgr_flag}}}'
 SGR_MOUSE = re.compile(rb'\x1b\[<(\d+);\d+;\d+[Mm]')
 
 
-def split_mouse(data):
+def split_mouse(data, app_mouse=False):
     """(typed bytes, wheel lines up (+) or down (-), an unfinished mouse report to keep for the next read).
-    Mouse reports are taken out; only the wheel does something. Clicks stay with the browser's own selection (Shift+drag)."""
+    Mouse reports are taken out; only wheel presses reach a mouse-aware full-screen app. Clicks stay with the browser's own selection (Shift+drag)."""
     lines = 0
-    for match in SGR_MOUSE.finditer(data):
+
+    def report(match):
+        nonlocal lines
         button = int(match.group(1)) & ~0b11100  # drop Shift, Alt and Ctrl
+        if match.group().endswith(b'm'):
+            return b''
+        if app_mouse and button in (64, 65):
+            return match.group()
         lines += WHEEL if button == 64 else -WHEEL if button == 65 else 0
-    keys = SGR_MOUSE.sub(b'', data)
+        return b''
+
+    keys = SGR_MOUSE.sub(report, data)
     start = keys.rfind(b'\x1b[<')
     if start >= 0 and re.fullmatch(rb'\x1b\[<[\d;]*', keys[start:]):
         return keys[:start], lines, keys[start:]
@@ -61,7 +71,19 @@ def key_commands(pane, data, now=None):
         for start in range(0, len(data), CHUNK)]
 
 
-def frame(meta, lines, rows, back=0, history=0):
+def input_commands(pane, data):
+    """Recheck mouse mode inside tmux. Never type a wheel escape sequence at a shell after the app exits."""
+    start = 0
+    for match in SGR_MOUSE.finditer(data):
+        yield from key_commands(pane, data[start:match.start()])
+        stamp, keys = key_commands(pane, match.group())
+        yield stamp
+        yield ('if-shell -F -t %s "%s" "' % (pane, APP_MOUSE)).encode() + keys.rstrip() + b'"\n'
+        start = match.end()
+    yield from key_commands(pane, data[start:])
+
+
+def frame(meta, lines, rows, back=0, history=0, previous=None):
     """The escape sequences that draw the pane at the top of a terminal with `rows` rows.
     A pane taller than the terminal shows its bottom rows, where the prompt is.
     `back` lines up in the history, the cursor hides and a [back/history] tag shows at the top right, as in tmux copy mode."""
@@ -69,8 +91,11 @@ def frame(meta, lines, rows, back=0, history=0):
     top = max(0, height - rows)
     out = ['\x1b[?2026h\x1b[?25l\x1b]2;tether-pane %dx%d\x07' % (width, height)]
     for row, line in enumerate(lines[top:top + rows]):
+        if previous is not None and previous[top + row] == line:
+            continue
         out.append('\x1b[%d;1H\x1b[0m%s\x1b[0m\x1b[K' % (row + 1, line))
-    out.append('\x1b[0m\x1b[J')
+    if previous is None:
+        out.append('\x1b[0m\x1b[J')
     if back:
         tag = '[%d/%d]' % (back, history)
         out.append('\x1b[1;%dH\x1b[0;7m%s\x1b[0m' % (max(1, width - len(tag) + 1), tag))
@@ -82,11 +107,11 @@ def frame(meta, lines, rows, back=0, history=0):
 
 
 def snapshot(pane, back=0):
-    """(cursor_x, cursor_y, cursor_on, width, height), screen lines with colours, history size. None when the pane has ended.
+    """(cursor_x, cursor_y, cursor_on, width, height), screen lines with colours, history size, SGR wheel support. None when the pane has ended.
     `back` > 0 shows the screen that many lines up in the history."""
     capture = ['capture-pane', '-p', '-e', '-t', pane] + (['-S', str(-back)] if back else [])
     result = subprocess.run([paths.TMUX, 'display-message', '-p', '-t', pane,
-                             '#{cursor_x} #{cursor_y} #{cursor_flag} #{pane_width} #{pane_height} #{history_size}', ';',
+                             '#{cursor_x} #{cursor_y} #{cursor_flag} #{pane_width} #{pane_height} #{history_size} ' + APP_MOUSE, ';',
                              *capture], capture_output=True, timeout=5)
     if result.returncode:
         return None
@@ -95,9 +120,9 @@ def snapshot(pane, back=0):
         meta = tuple(int(value) for value in text[0].split())
     except ValueError:
         return None
-    if len(meta) != 6:
+    if len(meta) != 7:
         return None
-    return meta[:5], text[1:1 + meta[4]], meta[5]
+    return meta[:5], text[1:1 + meta[4]], meta[5], bool(meta[6])
 
 
 def tmux(*args):
@@ -306,16 +331,21 @@ def run(pane, zoom=False):
         marker = ('%%output %s ' % pane).encode()
         pending = typed = b''
         dirty, drawn, size = True, 0.0, None
+        previous = None
+        interactive_until = 0.0
+        app_mouse = False
         back, history = 0, 0  # lines scrolled up; the history size at the last draw
         while True:
             now = time.monotonic()
             if os.get_terminal_size(1) != size:
+                previous = None
                 size, dirty = os.get_terminal_size(1), True
                 if zoom and size.columns and size.lines:
                     if view is None:
                         view = zoom_enter(pane)
                     zoom_resize(view, size.columns, size.lines)
-            if dirty and now - drawn >= FRAME or now - drawn >= HEARTBEAT:
+            interval = INPUT_FRAME if now < interactive_until else FRAME
+            if dirty and now - drawn >= interval or now - drawn >= HEARTBEAT:
                 shot = snapshot(pane, back)
                 if shot is None:
                     os.write(1, MOUSE_OFF + b'\x1b[?1049l\r\nThe pane has ended.\r\n')
@@ -323,21 +353,28 @@ def run(pane, zoom=False):
                 if back and shot[2] > history:  # new output pushed lines into the history: stay on the same text
                     back = min(back + shot[2] - history, shot[2])
                     shot = snapshot(pane, back) or shot
-                history = shot[2]
-                os.write(1, frame(shot[0], shot[1], size.lines, back, history).encode())
+                history, app_mouse = shot[2:]
+                # While typing, send only changed rows. Scroll, resize and heartbeat always repaint the full screen.
+                old = None
+                if (previous and not back and now < interactive_until and now - drawn < HEARTBEAT
+                        and previous[0][3:] == shot[0][3:] and len(previous[1]) == len(shot[1])):
+                    old = previous[1]
+                os.write(1, frame(shot[0], shot[1], size.lines, back, history, old).encode())
+                previous = None if back else shot
                 dirty, drawn = False, time.monotonic()
-            wait = max(0.0, FRAME - (time.monotonic() - drawn)) if dirty else IDLE
+            wait = max(0.0, interval - (time.monotonic() - drawn)) if dirty else IDLE
             ready, _, _ = select.select([0, control.stdout], [], [], wait)
             if 0 in ready:
                 data = os.read(0, 4096)
                 if not data:
                     return
-                data, wheel, typed = split_mouse(typed + data)
+                interactive_until = time.monotonic() + 0.2
+                data, wheel, typed = split_mouse(typed + data, app_mouse and not back)
                 if wheel:
                     back, dirty = max(0, min(history, back + wheel)), True
                 if data and back:
                     back, dirty = 0, True  # typing goes back to the live screen
-                for command in key_commands(pane, data):
+                for command in input_commands(pane, data):
                     control.stdin.write(command)
                 control.stdin.flush()
             if control.stdout in ready:

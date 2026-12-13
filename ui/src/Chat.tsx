@@ -72,7 +72,7 @@ import { antigravityNativeCommand } from './commandMatch'
 import { Composer } from './Composer'
 import { PanelTools, type PanelToolActions } from './PanelColumn'
 import { ReplyFeedbackProvider, useReplyFeedback } from './ReplyFeedback'
-import { dropRefusal, useFileDrop } from './chatDrop'
+import { dropRefusal, sendToComposer, useFileDrop } from './chatDrop'
 import { Bone, Skeleton, Spinner } from './Skeleton'
 import { expandPlaceholders } from './pasteText'
 import { autoBlock } from './noticeText'
@@ -236,7 +236,7 @@ const MODES: Record<string, string> = { default: 'Manual', accept: 'Accept edits
 const AGY_MODES: Record<string, string> = { auto: 'Auto', 'accept-edits': 'Accept edits', plan: 'Plan', default: 'Default' }
 const modeKey = (mode?: string | null) => (['accept', 'plan', 'auto', 'bypass'].find(key => (mode ?? '').toLowerCase().includes(key)) ?? 'default')
 // What the terminal is waiting for, as a drawer above the message box: the question, then each real option.
-interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; terminal?: { lastId: string | null } }
+interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; reviewDraft?: boolean; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; terminal?: { lastId: string | null } }
 // Ordinary queue entries expire. Keep uncertain sends and recovered text until they are resolved.
 const PENDING_KEY = 'tether.pending'
 const PENDING_TTL = 1800000
@@ -354,8 +354,12 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const fetchChat = useCallback(async (signal: AbortSignal) => {
     const early = await takeBootChat(chatQuery)  // index.html asked for this chat while the app downloaded (B24)
     if (early) return normalizeBridge(early.data as ChatData)
-    return api<ChatData>(`chat?${chatQuery}${onScreen && document.visibilityState === 'visible' ? '&watch=1' : ''}`, undefined, signal)
-  }, [api, chatQuery, onScreen])
+    const fresh = await api<ChatData>(`chat?${chatQuery}${onScreen && document.visibilityState === 'visible' ? '&watch=1' : ''}`, undefined, signal)
+    // Keep the fresh envelope for read-aloud and pending delivery checks. The server hashes the full snapshot.
+    const cached = chatCache.get(pane.id)
+    return fresh.version && cached?.version === fresh.version && cached.thread === fresh.thread && cached.session === fresh.session
+      ? { ...fresh, messages: cached.messages } : fresh
+  }, [api, chatQuery, onScreen, pane.id])
   const streamPath = useCallback((shown?: ChatData) => `stream?${chatQuery}&delta=1${shown?.version ? `&have=${encodeURIComponent(shown.version)}` : ''}`, [chatQuery])
   const { data: received, error, loading, refresh } = usePolling(fetchChat, onScreen ? 1500 : 15000, onScreen ? streamPath : undefined, chatCache.get(pane.id))
   useLayoutEffect(() => { if (received) cacheChat(pane.id, received) }, [pane.id, received])
@@ -485,6 +489,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const panes = view?.panes ?? []
   const ready = data !== undefined
   const [, setPrefetched] = useState(0)
+  const previewReady = useEffectEvent(() => { if (touchPreviews) setPrefetched(count => count + 1) })
   const peekNext = useRef<HTMLDivElement>(null), peekPrevious = useRef<HTMLDivElement>(null)
   const paneIndex = touchPreviews ? panes.findIndex(item => item.id === pane.id) : -1
   const nextPane = paneIndex >= 0 ? panes[paneIndex + 1] : undefined, previousPane = paneIndex > 0 ? panes[paneIndex - 1] : undefined
@@ -502,7 +507,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       if (chatCache.has(near.id) || prefetching.has(near.id)) continue
       prefetching.add(near.id)
       const query = `session=${encodeURIComponent(near.id)}&limit=${scrollByPane.get(near.id)?.limit ?? 40}&preview=${liveReplyPreview ? 1 : 0}${near.agent === 'shell' ? '&mode=shell' : ''}`
-      api<ChatData>(`chat?${query}`).then(result => { if (!chatCache.has(near.id)) { cacheChat(near.id, result); setPrefetched(count => count + 1) } }).catch(() => {}).finally(() => prefetching.delete(near.id))
+      api<ChatData>(`chat?${query}`).then(result => { if (!chatCache.has(near.id)) { cacheChat(near.id, result); previewReady() } }).catch(() => {}).finally(() => prefetching.delete(near.id))
     }
   }, [ready, pane.id, view?.panes, api, liveReplyPreview])
   // Swipe left or right on the chat to go to the next or previous pane. A swipe that starts on something that scrolls
@@ -922,6 +927,14 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const allowsKey = (key: string) => (key === 'C-c' && !agyApprovalNoKeys) || screenKeys === undefined || screenKeys.includes(key)
   // Files dragged in from the desktop attach to this chat's composer (chatDrop.ts).
   const { dropping, fileDrop } = useFileDrop(activePane.id, dropRefusal({ agent: activePane.agent, writable: activePane.writable && writable }, draft, !!data), setToast)
+  const terminalPaste = useRef<{ files: File[]; key: string } | null>(null)
+  useEffect(() => {
+    const pending = terminalPaste.current
+    if (!pending || term) return
+    terminalPaste.current = null
+    if (pending.key !== draftKey || !sendToComposer(pane.id, pending.files))
+      setToast('Could not attach the image. Paste it in the chat once it is ready.')
+  }, [term, draftKey, pane.id])
   // The name the tab shows: the pane's own name, else the session's (a bare number is not a name).
   const claudeName = pane.pane_name || (session && !/^\d+$/.test(session.name) ? session.name : '')
   const messages = useMemo(() => chatMessages(data), [data])
@@ -1372,7 +1385,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       // eslint-disable-next-line react-hooks/purity -- The runtime invokes this send handler on message submission; these timestamps follow the awaited write, never render.
       const at = retryOf?.at ?? Date.now()
       const item = { ...retryOf, id: retryOf?.id ?? at, text, key, seen, imagesSeen: retryOf?.imagesSeen ?? images?.imageOnly,
-        thread, at, deliveryUnknown, failed: lost ? errorText(failure) : undefined, offline: lost && !(failure instanceof ApiError) }
+        thread, at, deliveryUnknown, reviewDraft: lost && !!images && failure instanceof ApiError && failure.code === 'draft-unverified',
+        failed: lost ? errorText(failure) : undefined, offline: lost && !(failure instanceof ApiError) }
       setPending(list => {
         const queued = list.filter(other => !other.terminal)
         return retryOf ? queued.map(other => other.id === retryOf.id ? item : other) : [...queued, item]
@@ -1821,7 +1835,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     {!pane.task && <OpenedBy pane={pane} panes={allPanes} onOpen={onOpenPane} />}
     {term && bridge && <AskBar key={bridge.id} ask={bridge} disabled={!writable || acting}
       onOpen={() => setTerm(false)} onTerminal={() => askAnswer(bridge, { choice: 'handoff' })} />}
-    {term ? <LiveTerminal paneId={activePane.id} onChat={() => setTerm(false)} /> : <>
+    {term ? <LiveTerminal paneId={activePane.id} onChat={() => setTerm(false)}
+      onImages={activePane.agent === 'codex' ? files => { terminalPaste.current = { files, key: draftKey }; setTerm(false) } : undefined} /> : <>
     {(offline || (error && data)) && <div className="reconnect-banner" role="status"><WifiOff size={15} /><span>{offline ? 'You are offline. Tether reconnects when the network is back.' : `Cannot reach ${host}. Reconnecting…`}</span><RetryButton label="Retry now" className="" onRetry={refresh} /></div>}
     {activePane.agent === 'shell' && !sleeping && <ShellStartOptions api={api} ready={!!data} disabled={!writable || acting} onStart={agent => void start(agent)} />}
     <div className="chat-pager" id={tabPanelId} role={session && showTabs ? 'tabpanel' : undefined} aria-label={session && showTabs ? chatTitle(pane, session) : undefined}><div className="chat-page" ref={page}>
@@ -1893,7 +1908,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       { id: 'agents', label: `${background.length} agents running`, active: background.length > 0, content: <>{background.length > 0 && <div className="agents-strip"><ul>{background.map((agent, index) => <li key={index}><strong>{agent.name}</strong><span>{agent.task}</span><small>{agent.detail}</small></li>)}</ul></div>}</> },
       { id: 'queue', label: queueLabel, active: queued.length + otherQueued.length > 0, content: <>{queued.map(item => {
         if (item.failed || item.deliveryUnknown !== undefined) return <div key={item.id} className="user-message pending-message failed-message"><span>{item.text}</span><small role="alert">{item.deliveryUnknown !== undefined ? <span className="failed-reason">Delivery unknown. Check the terminal.</span> : item.offline ? <><WifiOff size={12} />Not sent</> : <span className="failed-reason">Not sent: {item.failed}</span>}
-          {item.deliveryUnknown === undefined && <button type="button" className="failed-action" disabled={retrying !== null || !writable} onClick={() => void retry(item)}><RotateCcw size={13} />{retrying === item.id ? 'Sending…' : 'Retry'}</button>}
+          {item.reviewDraft ? <button type="button" disabled={!data || changedThread(item, data)} className="failed-action" onClick={openTerminal}><SquareTerminal size={13} />Review in terminal</button>
+            : item.deliveryUnknown === undefined && <button type="button" className="failed-action" disabled={retrying !== null || !writable} onClick={() => void retry(item)}><RotateCcw size={13} />{retrying === item.id ? 'Sending…' : 'Retry'}</button>}
           <button type="button" className="failed-action" onClick={() => editFailed(item)}><Pencil size={13} />Edit</button>
           <button type="button" aria-label={item.deliveryUnknown !== undefined ? 'Dismiss this message' : 'Delete this unsent message'} onClick={() => setPending(list => list.filter(other => other.id !== item.id))}><X size={12} /></button></small></div>
         const match = queueMatches.get(item.id)

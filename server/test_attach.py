@@ -36,10 +36,6 @@ class PaneView(unittest.TestCase):
     def test_a_hidden_cursor_stays_hidden(self):
         self.assertNotIn('?25h', pane_view.frame((0, 0, 0, 10, 2), ['a', 'b'], rows=5))
 
-
-if __name__ == '__main__':
-    unittest.main()
-
     def test_the_wheel_scrolls_and_mouse_reports_never_reach_the_pane(self):
         self.assertEqual(pane_view.split_mouse(b'\x1b[<64;5;3M\x1b[<64;5;3Mx'), (b'x', 6, b''))
         self.assertEqual(pane_view.split_mouse(b'\x1b[<65;1;1M\x1b[<0;2;2M\x1b[<0;2;2m'), (b'', -3, b''))
@@ -51,3 +47,21 @@ if __name__ == '__main__':
         drawn = pane_view.frame((0, 1, 1, 20, 2), ['a', 'b'], rows=2, back=6, history=40)
         self.assertIn('[6/40]', drawn)
         self.assertNotIn('?25h', drawn)
+
+    def test_full_screen_mouse_app_gets_only_wheel_presses_in_order(self):
+        report = b'\x1b[<64;12;9M'
+        self.assertEqual(pane_view.split_mouse(b'a' + report + b'\x1b[<0;2;2M\x1b[<64;1;1mb', True),
+                         (b'a' + report + b'b', 0, b''))
+        self.assertEqual(pane_view.split_mouse(b'\x1b[<65;1;', True), (b'', 0, b'\x1b[<65;1;'))
+
+    def test_echo_skips_unchanged_rows_without_erasing_the_rows_below(self):
+        drawn = pane_view.frame((1, 1, 1, 30, 3), ['top', 'x', 'bottom'], 3, previous=['top', '', 'bottom'])
+        self.assertIn('x', drawn)
+        self.assertNotIn('top', drawn)
+        self.assertNotIn('bottom', drawn)
+        self.assertNotIn('\x1b[J', drawn)
+        self.assertIn('\x1b[2;2H\x1b[?25h', drawn)
+
+
+if __name__ == '__main__':
+    unittest.main()

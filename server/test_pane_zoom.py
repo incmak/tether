@@ -34,7 +34,7 @@ class ZoomExit(unittest.TestCase):
             return ([control.stdout] if exit_path in ('control-eof', 'control-exit') else [0]), [], []
         def install(sig, handler):
             handlers[sig] = handler
-        shot = None if exit_path == 'pane-ended' else ((0, 0, 1, 50, 20), [''] * 20, 0)
+        shot = None if exit_path == 'pane-ended' else ((0, 0, 1, 50, 20), [''] * 20, 0, False)
         with patch.object(pane_view.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '$1', '')), \
              patch.object(pane_view.subprocess, 'Popen', return_value=control), \
              patch.object(pane_view.os, 'isatty', return_value=False), \

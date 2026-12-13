@@ -161,11 +161,13 @@ export function searchIndex(sessions: Session[], archivedTabs: Pane[], prefs: Pi
   return [live, hidden]
 }
 
+const naturalOrder = new Intl.Collator(undefined, { numeric: true })
+
 export function groupSessions(panes: Pane[], hide?: (pane: Pane) => boolean): Session[] {
   const byId = new Map<string, Pane[]>()
   for (const pane of panes) byId.set(pane.tmux_session, [...(byId.get(pane.tmux_session) ?? []), pane])
   return [...byId.entries()].flatMap(([id, list]) => {
-    const sorted = [...list].sort((a, b) => paneIndex(a).localeCompare(paneIndex(b), undefined, { numeric: true }))
+    const sorted = [...list].sort((a, b) => naturalOrder.compare(paneIndex(a), paneIndex(b)))
     const shown = hide ? sorted.filter(pane => !hide(pane)) : sorted
     if (!shown.length) return []
     const states = shown.map(pane => shownState(pane))
@@ -187,13 +189,13 @@ export const toggleArchive = (session: Session) => (current: Prefs) => {
 
 export function sortByPrefs(sessions: Session[], order: string[]) {
   const rank = (session: Session) => { const at = order.indexOf(session.id); return at < 0 ? Number.MAX_SAFE_INTEGER : at }
-  return [...sessions].sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name, undefined, { numeric: true }))
+  return [...sessions].sort((a, b) => rank(a) - rank(b) || naturalOrder.compare(a.name, b.name))
 }
 
 /** The sidebar order for the chosen sort. Smart and recent use agent activity; name is A to Z. */
 export function sortSessions(sessions: Session[], prefs: Pick<Prefs, 'sort' | 'order' | 'seen'>, selected?: string) {
   if (prefs.sort === 'smart') return sortSmart(sessions, prefs.seen, selected)
-  if (prefs.sort === 'name') return [...sessions].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+  if (prefs.sort === 'name') return [...sessions].sort((a, b) => naturalOrder.compare(a.name, b.name))
   if (prefs.sort === 'recent') return sessions.map(session => ({ session, at: status(session.panes, prefs.seen, selected).at })).sort((a, b) => b.at - a.at || a.session.name.localeCompare(b.session.name)).map(item => item.session)
   return sortByPrefs(sessions, prefs.order)
 }
