@@ -162,7 +162,7 @@ async function main() {
     view = host.render(component, hostProps)
     find(view, retryStub).props.onRetry(); view = host.render(component, hostProps)
     assert.equal(find(view, retryStub).props.busy, true)
-    assert.match(text(view), /First failure|live terminal is not running/)
+    assert.match(text(view), /First failure/)
     requests[1].reject(Error('Second failure')); await flush()
     view = host.render(component, hostProps)
     assert.equal(find(view, retryStub).props.busy, false)
@@ -180,10 +180,28 @@ async function main() {
     './Skeleton': { Loading: 'loading' }, 'lucide-react': {}, './ImageViewer': {}, './preview': { PreviewOpener: {} }, './Notices': {}, './toolSummary': { toolSeconds: () => null, toolKind: () => 'read' },
   }, {}, '\nexport { ToolRow }')
   await hostCycle('TerminalPanel.tsx', 'TerminalPanel', { pane: { id: '%fake' }, item: { id: 'fixture' }, onItem() {} }, { './Terminal': { LiveTerminal: 'terminal' } })
-  await hostCycle('Terminal.tsx', 'LiveTerminal', { paneId: '%fake', onChat() {} }, {
+  // Terminal availability comes from the iframe itself. A failed attempt must remount it on retry.
+  const terminal = harness(), terminalProps = { paneId: '%fake', onChat() {} }
+  const { LiveTerminal } = load('Terminal.tsx', {
+    react: terminal.hooks, './Retry': { RetryButton: retryStub },
     'lucide-react': { SquareTerminal: 'icon' }, './Messages': {}, './clipboard': {}, './terminalRows': {}, './terminalMouse': {},
     './terminalIme': {},
   })
+  const render = () => terminal.render(LiveTerminal, terminalProps)
+  let frame = find(render(), 'iframe')
+  for (const contentDocument of [{ contentType: 'application/json' }, null]) {
+    frame.props.onLoad({ currentTarget: { contentWindow: {}, contentDocument } })
+    const failed = render()
+    assert.match(text(failed), /Could not connect to the terminal/)
+    find(failed, retryStub).props.onRetry()
+    const next = find(render(), 'iframe')
+    assert.notEqual(next.key, frame.key)
+    frame = next
+  }
+  frame.props.onLoad({ currentTarget: { contentWindow: { addEventListener() {} }, contentDocument: { contentType: 'text/html' } } })
+  assert.doesNotMatch(text(render()), /Connecting|Could not connect/)
+  assert.ok(find(render(), 'iframe'))
+  terminal.unmount()
   console.log('retry tests passed: errorText (network vs code errors), reach, immediate feedback, minimum duration, pending promise, busy transition, mounted host retries (mocked hooks; no DOM or network)')
 }
 main().catch(error => { console.error(error); process.exitCode = 1 })

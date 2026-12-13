@@ -19,13 +19,17 @@ const blank = { observed: true, goal: '', tasks: [], notices: [], status: '', he
 async function main() {
   const calls = [], intervals = new Map(), timers = new Map(), polls = new Map(), writes = []
   let nextTimer = 0, cleanup, shown = good, failKey = false, pendingKey
+  const pollData = {}
+  runInNewContext(compile(readFileSync('src/pollData.ts', 'utf8')), { exports: pollData })
+  const events = new EventTarget()
   const context = {
+    sameData: pollData.sameData,
     pane: { id: '%fixture', thread: 'thread-1' }, data: { thread: 'thread-1' }, activePane: { agent: 'claude' }, state: 'Idle',
-    document: { visibilityState: 'visible' }, footerId: '',
+    document: Object.assign(events, { visibilityState: 'visible', hidden: false }), footerId: '',
     readFooter: { current: () => {} }, footerReads: { current: { requested: 0, applied: 0 } }, footerReread: { current: null }, cardError: { current: false },
     api: path => new Promise((resolve, reject) => calls.push({ path, resolve, reject })),
     sendKey: async (key, options) => { writes.push({ key, ...options }); return pendingKey ? await pendingKey : !failKey },
-    useEffect: fn => { cleanup = fn() }, setFooter: result => { shown = result.value },
+    useEffect: fn => { cleanup = fn() }, setFooter: update => { shown = update({ key: context.footerId, value: shown }).value },
     setInterval: fn => { intervals.set(++nextTimer, fn); return nextTimer }, clearInterval: id => intervals.delete(id),
     setTimeout: (fn, delay) => {
       if (delay === 700) timers.set(++nextTimer, fn)
@@ -101,6 +105,18 @@ async function main() {
   assert.equal(polls.size, 0); assert.equal(intervals.size, 0)
   context.state = 'Idle'
   console.log('UI B64: the footer poll waits for each read to end, then waits 1 s (Working) before the next; failures continue; cleanup stops it')
+
+  context.start()
+  events.hidden = true; events.visibilityState = 'hidden'; events.dispatchEvent(new Event('visibilitychange'))
+  calls[12].resolve(good); await flush()
+  assert.equal(polls.size, 0)
+  events.hidden = false; events.visibilityState = 'visible'; events.dispatchEvent(new Event('visibilitychange'))
+  assert.equal(calls.length, 14)
+  calls[13].resolve(good); await flush()
+  assert.equal(polls.size, 1)
+  cleanup(); events.dispatchEvent(new Event('visibilitychange'))
+  assert.equal(calls.length, 14)
+  assert.equal(polls.size, 0)
 
   const apiOutput = { exports: {} }
   let ok = true, valid = false, bodyError

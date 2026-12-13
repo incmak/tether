@@ -27,6 +27,7 @@ function harness() {
       return slots[id].fn
     },
   }
+  hooks.useLayoutEffect = hooks.useEffect
   return { hooks, render(fn, props) { cursor = 0; const tree = fn(props); const effects = pending; pending = []; effects.forEach(fn => fn()); return tree } }
 }
 const nodes = tree => !tree || typeof tree !== 'object' ? [] : [tree, ...[tree.props?.children].flat(Infinity).flatMap(nodes)]
@@ -94,7 +95,7 @@ async function main() {
   const ch = harness(), typed = []
   const api = load('src/api.ts', {})
   const rovingRows = load('src/rovingRows.ts', { react: ch.hooks })
-  const dock = load('src/Dock.tsx', { react: ch.hooks, './api': api, './rovingRows': rovingRows }).ChoiceDock
+  const dock = load('src/Dock.tsx', { react: ch.hooks, './api': api, './pickKeys': load('src/pickKeys.ts', {}), './rovingRows': rovingRows }).ChoiceDock
   const url = 'https://claude.com/cai/oauth/authorize?state=' + 'a'.repeat(600)
   const dockProps = { approval: null, attention: { id: 'login', reason: 'prompt', login: { url, code: true } }, agent: 'Claude', disabled: false,
     onType: async (...args) => { typed.push(args); return true }, onChoose() {}, onKey() {} }
@@ -150,8 +151,8 @@ async function main() {
   console.log('PASS account flow starts explicitly, submits code and displays success/failure')
 
   const quickHooks = harness(), quickCalls = [], Dock = () => null
-  quickHooks.hooks.useLayoutEffect = quickHooks.hooks.useEffect
   const quick = load('src/QuickReply.tsx', { react: quickHooks.hooks,
+    './paneState': load('src/paneState.ts', {}),
     './api': api,
     './hooks': { usePolling: () => ({ data: { attention: dockProps.attention, messages: [], thread: 'conversation', holdEpoch: 'login:5', writable: true }, refresh: async () => {} }) },
     './Dock': { ChoiceDock: Dock }, './Sidebar': { paneTitle: () => 'Fixture', agoSeconds: () => 'now', agentNames: { claude: 'Claude' } },
