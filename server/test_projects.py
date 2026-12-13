@@ -421,6 +421,16 @@ class ProjectTests(unittest.TestCase):
             self.assertNotIn('Legacy detail', text)
         self.assertIn('Legacy detail', projects.render(PID))
 
+    def test_only_the_first_nonblank_line_after_the_title_can_scope_a_note(self):
+        projects.write_note(PID, 'match.md', '# Project\n  \n\nRepository: tether\nLocal detail')
+        projects.write_note(PID, 'all.md', '# Shared\n\nRepository: *\nGlobal detail')
+        projects.write_note(PID, 'body.md', '# Example\nText\nRepository: tether\nExample detail')
+        text = projects.render(PID, backlog_project='tether')
+        self.assertIn('Local detail', text)
+        self.assertIn('Global detail', text)
+        self.assertNotIn('Example detail', text)
+        self.assertIn('body.md: Example', text)
+
     def test_default_budget_fits_all_five_excerpts_before_the_older_notes_list(self):
         for at in range(30):
             projects.write_note(PID, f'n{at}.md', f'# Note {at}\nRepository: tether\n' + f'body {at} ' * 100)
@@ -428,14 +438,13 @@ class ProjectTests(unittest.TestCase):
             os.utime(projects.bundle(PID) / f'notes/n{at}.md', (mtime, mtime))
         items = [f'B{at} ' + 'Backlog item. ' * 7 for at in range(5)]
         with mock.patch('backlog.summary', return_value=(items, len(items))):
-            text, fixed = projects._render(PID, projects._settings_snapshot(PID, self.home),
-                                           self.home, backlog_project='tether')
+            text = projects.render(PID, home=self.home, backlog_project='tether')
         self.assertLess(text.index('## Backlog'), text.index('### Open backlog items (5)'))
         self.assertLess(text.index('### Open backlog items (5)'), text.index('## Tether tools'))
         for at in range(25, 30):
             self.assertIn(f'\n#### n{at}.md\n# Note {at}\nRepository: tether\nbody {at} ', text)
         self.assertIn('[Cut to fit the project size limit.', text)
-        self.assertLessEqual(len(text) - fixed, projects.BUDGET)
+        self.assertLessEqual(len(text) - projects.state(PID, self.home)['fixed_chars'], projects.BUDGET)
 
     def test_default_budget_fits_instructions_pin_five_excerpts_and_two_older_titles(self):
         instructions = 'Use the project notes. ' * 9

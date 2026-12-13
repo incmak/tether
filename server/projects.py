@@ -540,9 +540,9 @@ def notes(pid, *, repository=None):
                               'mtime': int(st.st_mtime * 1000), 'new': st.st_mtime > seen})
                 if repository:
                     # Scope only prompt excerpts. The notes API and preview still show every note.
-                    lines = header.splitlines()
-                    found[-1]['excerpt'] = (len(lines) > 1 and lines[0].startswith('# ')
-                                            and lines[1].strip() in ('Repository: ' + repository, 'Repository: *'))
+                    title, _, rest = header.partition('\n')
+                    tag = rest.lstrip().partition('\n')[0].strip()
+                    found[-1]['excerpt'] = title.startswith('# ') and tag in ('Repository: ' + repository, 'Repository: *')
     return sorted(found, key=lambda item: -item['mtime'])
 
 
@@ -800,10 +800,11 @@ def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=
              + f'Project folder: {folder}\n'
              + f'\n## Notes\nSave a project fact that other agents in this session need as a Markdown file in {folder}/notes/ '
              '(one topic per file, a "# Title" first line). Keep your own memory as before. The user reviews notes in Tether.\n')
-    if backlog_project:
-        intro += (f'On line 2 of a project note write "Repository: {backlog_project}" or "Repository: *" for all repos. '
-                  'Other notes appear by title. Read relevant ones from the notes folder.\n')
+    intro += ('After the title, copy the tab’s Repository line if present (blank lines allowed). Use "Repository: *" for all repos. '
+              'Other notes appear by title in repository tabs. Read relevant notes from the folder.\n')
     content = [((1, 0), ': ' + data['name'] if data['name'] else '')]
+    if backlog_project:
+        content.append(((3, 0), f'Repository: {backlog_project}\n'))
     if text:
         content.append(((2, 0), f'\n## Instructions\n{text}\n'))
     if pinned:

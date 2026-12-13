@@ -87,9 +87,10 @@ FULL_AUTO_ASK_USER = (
     'add it to the backlog when it has no item yet.'
 )
 PRODUCT = ('For product changes, own the product decisions. Research comparable products when it affects the '
-           'choice. For UI changes check WCAG 2.2 AA, layouts from 320 px and affected loading, empty and error '
-           'states. Follow project conventions, test changed behavior and finish the work. Put larger follow-up '
-           'work in the backlog.')
+           'choice. Choose the best user experience over the quickest change. Meet applicable standards in full. '
+           'For UI changes check WCAG 2.2 AA, layouts from 320 px and affected loading, empty and error states. '
+           'Follow project conventions and test changed behavior. Never substitute shortcuts, placeholders or TODOs '
+           'for finished work. Put larger follow-up work in the backlog.')
 # B1269 (Mak 2026-12-09): name the messages that need an ask; a vague rule made models hold back on routine work.
 SAFETY = ('At every level, ask before you delete data, force-push, run a destructive migration, spend money, make a '
           'public release, or send a message as the user to a person: an email, a chat message (Teams, Slack), or a '
