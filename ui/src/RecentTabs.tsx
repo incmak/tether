@@ -5,6 +5,8 @@ import type { Pane } from './api'
 import type { TabFit } from './prefs'
 import { AgentIcon, paneTitle, sessionName } from './Sidebar'
 import type { Session } from './Sidebar'
+import { anchorOf } from './hooks'
+import type { Anchor } from './hooks'
 import { wheelSideways } from './wheelSideways'
 import { taskChildren, taskState, taskStateLabel } from './taskTree'
 import { WorkspaceTabCell, WorkspaceTabContent, WorkspaceTabIcon } from './WorkspaceTab'
@@ -17,8 +19,10 @@ interface RecentTabsProps {
   selected: string | undefined
   sessions: Session[]
   onOpen: (pane: Pane) => void
-  onRemove: (id: string) => void
+  onRemove: (id: string, at?: Anchor) => void
   fit?: TabFit
+  /** Hide the "Recent" text label when the strip replaces the top tab row. */
+  hideLabel?: boolean
   /** Tab row mode (B1107): one-line chips after the workspace tabs, behind a dashed divider. */
   inline?: boolean
   /** B1212: drag a chip into a window slot; Shift+F10 opens its tab menu. */
@@ -52,7 +56,7 @@ function watchRoom(group: HTMLElement | null) {
 
 const scrollToChip = (button?: HTMLButtonElement) => button?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 
-export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit, inline, source }: RecentTabsProps) {
+export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit, hideLabel, inline, source }: RecentTabsProps) {
   const buttons = useRef(new Map<string, HTMLButtonElement>())
   const strip = useRef<HTMLDivElement>(null)
   const [lastFocused, setLastFocused] = useState<string>()
@@ -89,9 +93,7 @@ export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit, i
       case 'End': focus(panes.length - 1); break
       case 'Delete':
       case 'Backspace':
-        if (panes.length > 1) focus(index < panes.length - 1 ? index + 1 : index - 1)
-        else fallbackFocus(event.currentTarget)?.focus()
-        onRemove(panes[index].id)
+        onRemove(panes[index].id, anchorOf(event))
         break
       default: return
     }
@@ -126,8 +128,8 @@ export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit, i
             <span className="recent-tab-label"><span className="recent-name pane-tab-name">{title}</span><small>{session}</small></span>
           </WorkspaceTabContent> : <><AgentIcon agent={pane.agent} icon={pane.pane_icon} size={14} /><span className="recent-name">{title}</span></>}
         </button>
-        <button type="button" className="recent-remove" tabIndex={-1} aria-label={`Remove ${title} from recent tabs`}
-          title="Remove from recent tabs (Delete)" onClick={() => onRemove(pane.id)}><X size={12} strokeWidth={2.4} /></button>
+        <button type="button" className="recent-remove" tabIndex={-1} aria-label={`Close or remove ${title}`}
+          title="Close tab or remove from recent (Delete)" onClick={event => onRemove(pane.id, anchorOf(event))}><X size={12} strokeWidth={2.4} /></button>
       </>
       return fit ? <WorkspaceTabCell key={pane.id} current={pane.id === current}>{content}</WorkspaceTabCell>
         : <div className="recent-chip" key={pane.id} data-on={pane.id === current || undefined}>{content}</div>
@@ -138,7 +140,7 @@ export function RecentTabs({ panes, selected, sessions, onOpen, onRemove, fit, i
     <div className="recent-tabs" data-inline="" role="toolbar" aria-label="Recent tabs" ref={node => { strip.current = node; return wheelSideways(node) }}>{chips}</div>
   </div> : null
   return <div className="recent-tabs" id="recent-tabs" data-tab-fit={fit} role="toolbar" aria-label="Recent tabs" ref={node => { strip.current = node; return wheelSideways(node) }}>
-    <span className="recent-label" aria-hidden="true">Recent</span>
+    {!hideLabel && <span className="recent-label" aria-hidden="true">Recent</span>}
     {chips}
     {!panes.length && <p className="recent-empty">No recent tabs</p>}
   </div>

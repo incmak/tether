@@ -701,6 +701,8 @@ dialog::backdrop { background: #11110e66; opacity: calc(1 - var(--sheet-progress
 .past-meta .session-folder { min-width: 0; flex: 1; }
 .confirm-box { display: grid; gap: 14px; padding: 4px 0 8px; }
 .confirm-box p { margin: 0; line-height: 1.5; }
+.confirm-box .sheet-buttons { flex-wrap: wrap; gap: 8px; }
+.sheet.popover:has(.confirm-box .sheet-buttons > :nth-child(3)) { width: min(360px, calc(100vw - 16px)); }
 .action-list .danger-item { color: var(--error); }
 .session-main, .pane-children button, .pane-tabs button { -webkit-touch-callout: none; user-select: none; -webkit-user-select: none; }
 .sheet-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

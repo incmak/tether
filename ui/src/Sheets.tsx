@@ -236,9 +236,10 @@ export function SessionActions({ api, session, tabCount, pane, pinned, archived,
   </dialog>
 }
 
-export function PaneActions({ api, session, tabCount, archived, pane, panes, at, place, targets, onArchive, onFork, onDone, onClose, color, onColor, mainModel, startClose = false, onSelect, tabFit, tabMoves, drafts, onNotice }: {
+export function PaneActions({ api, session, tabCount, archived, pane, panes, at, place, targets, onArchive, onFork, onDone, onClose, color, onColor, mainModel, startClose = false, onRemoveRecent, onSelect, tabFit, tabMoves, drafts, onNotice }: {
   mainModel?: MainModel
   startClose?: boolean  // the × on a tab opens this sheet at the close question; Cancel then closes the sheet
+  onRemoveRecent?: () => void  // when opened from × in Recent tabs: let the user remove from Recent instead of closing the tab
   onSelect?: () => void  // "Select tabs": start choosing several tabs (the way to multi-select on touch)
   tabFit?: TabFitChoice
   tabMoves?: { left?: () => void; right?: () => void }
@@ -306,11 +307,17 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
       : mode === 'icon'
       ? <IconPicker api={api} pane={pane} pending={pending} run={run} onBack={() => setMode('menu')} />
       : closingTask
-      ? <TaskClose api={api} pane={initialPane} pending={pending} run={run} onCancel={cancelClose} />
+      ? <TaskClose api={api} pane={initialPane} pending={pending} run={run} onCancel={cancelClose} onRemoveRecent={onRemoveRecent} />
       : mode === 'close'
       ? <div className="confirm-box" role="alertdialog" aria-labelledby="close-pane-title">
-          <p id="close-pane-title"><strong>Close this {words.pane}?</strong> {last ? `It is the last ${words.pane}, so this also ends the session ${session?.name ?? ''}.` : 'This stops anything running in it.'} You cannot undo this.</p>
-          <div className="sheet-buttons"><button type="button" className="secondary" disabled={pending} onClick={cancelClose}>Cancel</button><button type="button" className="danger" disabled={pending} onClick={() => void run(async () => { await closeTab(api, initialPane); return undefined })}>{pending ? 'Closing…' : `Close ${words.pane}`}</button></div>
+          {onRemoveRecent
+            ? <p id="close-pane-title"><strong>Close this {words.pane}, or remove it from Recent?</strong> Removing hides it from Recent without stopping it. {last ? `Closing also ends the session ${session?.name ?? ''}.` : 'Closing stops anything running in it.'} You cannot undo closing.</p>
+            : <p id="close-pane-title"><strong>Close this {words.pane}?</strong> {last ? `It is the last ${words.pane}, so this also ends the session ${session?.name ?? ''}.` : 'This stops anything running in it.'} You cannot undo this.</p>}
+          <div className="sheet-buttons">
+            <button type="button" className="secondary" disabled={pending} onClick={cancelClose}>Cancel</button>
+            {onRemoveRecent && <button type="button" className="secondary" disabled={pending} onClick={onRemoveRecent}>Remove from recent</button>}
+            <button type="button" className="danger" disabled={pending} onClick={() => void run(async () => { await closeTab(api, initialPane); return undefined })}>{pending ? 'Closing…' : `Close ${words.pane}`}</button>
+          </div>
         </div>
       : <div className="action-list">
           {onColor && <ColorRow value={color} disabled={pending} onChange={onColor} />}

@@ -125,7 +125,7 @@ export function DesktopTopTabs({ children, recent, columnOrder }: { children: Re
     if (!row || !shell) return
     const sidebar = shell.querySelector(':scope > .sidebar')
     const workspace = hasTabs || hasRecent ? shell.querySelector<HTMLElement>(':scope > .workspace') : null
-    const strip = row.querySelector(':scope > .recent-tabs-row')
+    const strip = row.querySelector(':scope > .recent-tabs-row:not([data-top-only])')
     const properties = ['--desktop-panel-edge', '--desktop-workspace-inset', '--desktop-recent-top', '--desktop-recent-left', '--desktop-recent-height']
     const align = () => {
       const bounds = shell.getBoundingClientRect()

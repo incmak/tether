@@ -65,9 +65,9 @@ export function TaskCloseChoices({ plan, pending, checked, setChecked, warningId
   </>
 }
 
-export function TaskClose({ api, pane, pending, run, onCancel }: {
+export function TaskClose({ api, pane, pending, run, onCancel, onRemoveRecent }: {
   api: Api; pane: Pane; pending: boolean
-  run: (action: () => Promise<undefined>) => Promise<void>; onCancel: () => void
+  run: (action: () => Promise<undefined>) => Promise<void>; onCancel: () => void; onRemoveRecent?: () => void
 }) {
   const [plan, setPlan] = useState<ClosePlan>()
   const [error, setError] = useState('')
@@ -95,6 +95,7 @@ export function TaskClose({ api, pane, pending, run, onCancel }: {
     </>}
     <div className="sheet-buttons">
       <button type="button" className="secondary" ref={cancel} autoFocus disabled={pending} onClick={onCancel}>Cancel</button>
+      {onRemoveRecent && <button type="button" className="secondary" disabled={pending} onClick={onRemoveRecent}>Remove from recent</button>}
       <button type="button" className="danger" disabled={pending || !plan} aria-describedby={plan && !plan.task.undo ? warningId : undefined} onClick={() => {
         if (!plan) return
         setChanged('')

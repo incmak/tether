@@ -28,7 +28,7 @@ interface RecentItems {
   sessions: Session[]
   selected?: string
   onOpen: (pane: Pane) => void
-  onRemove: (id: string) => void
+  onRemove: (id: string, at?: Anchor) => void
   /** B1212: Shift+F10 on a row opens its tab menu. The menu is modal, so its rows cannot be dragged. */
   source?: PaneSource
 }
@@ -43,10 +43,9 @@ function RecentDropdown({ panes, sessions, selected, onOpen, onRemove, source, a
   }).filter(item => matchesQuery(query, item.title, item.session))
   const choices = () => [...(list.current?.querySelectorAll<HTMLButtonElement>('.recent-pick') ?? [])]
   const open = (pane: Pane) => { onClose(); onOpen(pane) }
-  const remove = (index: number, rows = choices()) => {
-    const next = rows[index + 1] ?? rows[index - 1] ?? input.current
-    next?.focus()
-    onRemove(results[index].pane.id)
+  const remove = (index: number, at?: Anchor) => {
+    onClose()
+    onRemove(results[index].pane.id, at)
   }
 
   return <PopMenu at={at} label="Recent tabs" onClose={onClose} className="recent-picker">
@@ -71,7 +70,7 @@ function RecentDropdown({ panes, sessions, selected, onOpen, onRemove, source, a
       if (event.key === 'ArrowUp') { event.preventDefault(); (rows[index - 1] ?? input.current)?.focus() }
       if (event.key === 'Delete') {
         event.preventDefault()
-        remove(index, rows)
+        remove(index, anchorOf(event))
       }
     }}>
       {results.map(({ pane, owner, title, session }, index) => {
@@ -82,8 +81,8 @@ function RecentDropdown({ panes, sessions, selected, onOpen, onRemove, source, a
             {...paneRowProps(pane.id, source && { ...source, drag: false }, () => null, onClose, back)} aria-keyshortcuts={source ? 'Delete Shift+F10' : 'Delete'}>
             <WorkspaceTabIcon pane={pane} state={state} /><span>{title}</span><small>{session}</small>
           </button>
-          <button type="button" className="recent-pick-remove icon-button" aria-label={`Remove ${title} from recent tabs`}
-            title="Remove from recent tabs (Delete)" onClick={() => remove(index)}><X size={14} aria-hidden="true" /></button>
+          <button type="button" className="recent-pick-remove icon-button" aria-label={`Close or remove ${title}`}
+            title="Close tab or remove from recent (Delete)" onClick={event => remove(index, anchorOf(event))}><X size={14} aria-hidden="true" /></button>
         </li>
       })}
     </ul>

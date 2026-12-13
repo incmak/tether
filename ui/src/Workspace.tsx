@@ -38,12 +38,22 @@ interface WorkspaceProps {
 
 type Drop = { index: number; mode: 'replace' | 'swap' | 'session' | Side }
 
-export function RecentStrip({ strip, choices, onHide }: { strip: ReactNode; choices: ReactNode; onHide: () => void }) {
-  return <div className="recent-tabs-row" id="tabs-and-layout-strip">
+export function RecentStrip({ lead, strip, add, choices, onHide, onContextMenu, topOnly }: {
+  lead?: ReactNode
+  strip: ReactNode
+  add?: ReactNode
+  choices: ReactNode
+  onHide?: () => void
+  onContextMenu?: (event: ReactMouseEvent<HTMLDivElement>) => void
+  topOnly?: boolean
+}) {
+  return <div className="recent-tabs-row" id="tabs-and-layout-strip" data-top-only={topOnly || undefined} onContextMenu={onContextMenu}>
+    {lead}
     {strip}
+    {add}
     {choices}
-    <button type="button" className="icon-button recent-toggle" aria-label="Hide tabs and layout strip" title="Hide tabs and layout strip"
-      aria-controls="tabs-and-layout-strip" onClick={onHide}><ChevronUp size={16} aria-hidden="true" /></button>
+    {onHide && <button type="button" className="icon-button recent-toggle" aria-label="Hide tabs and layout strip" title="Hide tabs and layout strip"
+      aria-controls="tabs-and-layout-strip" onClick={onHide}><ChevronUp size={16} aria-hidden="true" /></button>}
   </div>
 }
 

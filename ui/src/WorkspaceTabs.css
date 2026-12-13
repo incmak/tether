@@ -1,4 +1,4 @@
-:is(.workspace:has(> .workspace-tabs), .workspace[data-top-tabs], .desktop-top-tabs) {
+:is(.workspace:has(> .workspace-tabs, > .recent-tabs-row), .workspace[data-top-tabs], .desktop-top-tabs) {
   --tab-row-fill: var(--sidebar);
   --tab-tools-fill: var(--surface);
   --tab-state-edge: var(--muted);
@@ -235,10 +235,10 @@
   border-color: var(--text);
   color: var(--surface);
 }
-.workspace:is([data-top-tabs], :has(> .workspace-tabs)) > .workspace-body { background: linear-gradient(var(--tab-tools-fill) 34px, transparent 34px); }
-.workspace:is([data-top-tabs], :has(> .workspace-tabs)) .slots.multi { padding-block-start: 0; }
-.workspace:is([data-top-tabs], :has(> .workspace-tabs)) .slots.multi > .slot { border-block-start: 0; border-start-start-radius: 0; border-start-end-radius: 0; }
-.workspace:is([data-top-tabs], :has(> .workspace-tabs)) .slots.multi > .slot.focused { box-shadow: none; }
+.workspace:is([data-top-tabs], :has(> .workspace-tabs, > .recent-tabs-row[data-top-only])) > .workspace-body { background: linear-gradient(var(--tab-tools-fill) 34px, transparent 34px); }
+.workspace:is([data-top-tabs], :has(> .workspace-tabs, > .recent-tabs-row[data-top-only])) .slots.multi { padding-block-start: 0; }
+.workspace:is([data-top-tabs], :has(> .workspace-tabs, > .recent-tabs-row[data-top-only])) .slots.multi > .slot { border-block-start: 0; border-start-start-radius: 0; border-start-end-radius: 0; }
+.workspace:is([data-top-tabs], :has(> .workspace-tabs, > .recent-tabs-row[data-top-only])) .slots.multi > .slot.focused { box-shadow: none; }
 
 :is(.with-rail, .tablet-shell) .compact-chat > .chat-header.workspace-slot-tools {
   height: 34px;
@@ -370,8 +370,8 @@ html:has(.tablet-shell), body:has(.tablet-shell) { overflow: clip; }
 .tablet-shell .sheet.popover .action-list button:not(:is(.stack-colors > button, .color-row > button)) { min-height: 44px; }
 .tablet-shell .sheet.popover .sheet-heading h2 { white-space: normal; overflow-wrap: anywhere; }
 
-.tablet-shell .recent-tabs-row { grid-template-columns: minmax(0, 1fr) max-content; }
-.tablet-shell .recent-tabs[data-tab-fit] .workspace-tab-cell { height: 44px; }
+.tablet-shell .recent-tabs-row:has(.recent-tabs[data-tab-fit]) { height: 40px; padding-inline: 4px max(6px, env(safe-area-inset-right)); }
+.tablet-shell .recent-tabs[data-tab-fit] .workspace-tab-cell { height: 34px; }
 .tablet-shell .recent-picker .recent-pick { min-height: 44px; }
 .tablet-shell .recent-picker .recent-pick-remove { opacity: 1; }
 .tablet-shell .recent-search input { height: 38px; font-size: 16px; }

@@ -12,11 +12,14 @@
 .recent-tabs-row > .recent-toggle { width: 30px; height: 26px; min-height: 0; margin-right: 4px; }
 /* Keep the optional strip before the workspace tabs in focus order. Place it over
    the space reserved at the top of the workspace, including when Sessions is closed. */
-.desktop-top-tabs > .recent-tabs-row {
+.desktop-top-tabs > .recent-tabs-row:not([data-top-only]) {
   position: absolute;
   top: var(--desktop-recent-top, 100%);
   left: var(--desktop-recent-left, 0px);
   right: var(--desktop-workspace-inset, 0px);
+}
+.desktop-top-tabs > .recent-tabs-row[data-top-only] {
+  height: var(--desktop-row-height);
 }
 .with-rail > .workspace { padding-top: var(--desktop-recent-height, 0px); }
 .recent-tabs {
@@ -78,30 +81,102 @@
 @media (hover: none) { .recent-remove { opacity: 1; } }
 
 .recent-tabs-row:has(.recent-tabs[data-tab-fit]) {
-  min-height: 32px;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  height: 36px;
+  min-height: 36px;
+  padding-inline: 0 6px;
   background: var(--tab-row-fill);
+  border-bottom: 0;
+  box-shadow: inset 0 -1px var(--g-line, var(--line));
+}
+.recent-tabs-row:has(.recent-tabs[data-tab-fit]) > .recent-picker-toggle {
+  display: grid;
+  place-items: center;
+  flex: 0 0 32px;
+  height: 28px;
+  border-radius: 6px;
+  color: var(--text);
+  cursor: default;
+}
+.recent-tabs-row:has(.recent-tabs[data-tab-fit]) > .recent-picker-toggle:is(:hover, [aria-expanded="true"]) { background: var(--hover); }
+.recent-tabs-row:has(.recent-tabs[data-tab-fit]) > .recent-picker-toggle:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.recent-tabs-row:has(.recent-tabs[data-tab-fit]) > .tab-add {
+  display: grid;
+  place-items: center;
+  flex: 0 0 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--muted);
+  cursor: default;
+}
+.recent-tabs-row:has(.recent-tabs[data-tab-fit]) > .tab-add:hover { background: var(--hover); color: var(--text); }
+.recent-tabs-row:has(.recent-tabs[data-tab-fit]) > .tab-add:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.recent-tabs-row:has(.recent-tabs[data-tab-fit]) > .layout-switch {
+  margin-inline-start: auto;
+  flex: none;
+}
+.recent-tabs-row:has(.recent-tabs[data-tab-fit]) > :is(.recent-tabs, .tab-add) + .recent-toggle {
+  margin-inline-start: auto;
 }
 .recent-tabs[data-tab-fit] {
+  display: flex;
+  align-items: flex-end;
+  align-self: stretch;
+  flex: 0 1 auto;
+  min-width: 0;
   gap: 0;
   padding: 0 8px;
   overscroll-behavior-x: contain;
 }
+.recent-tabs[data-tab-fit] > .recent-label {
+  align-self: center;
+}
+.recent-tabs[data-tab-fit] > .recent-empty {
+  align-self: center;
+}
 .recent-tabs[data-tab-fit] .workspace-tab-cell {
-  height: 28px;
-  border-radius: 6px;
+  position: relative;
+  flex: 0 0 150px;
+  height: 30px;
+  border-radius: 8px 8px 0 0;
 }
 .recent-tabs[data-tab-fit] .workspace-tab-cell > :is(.recent-open, .recent-remove) { grid-area: tab; }
 .recent-tabs[data-tab-fit] .recent-open {
-  padding-inline: 8px 28px;
+  padding-inline: 8px 30px;
+  border-radius: 8px 8px 0 0;
   color: var(--muted);
   font-size: 12.5px;
   overflow: clip;
   cursor: default;
 }
-.recent-tabs[data-tab-fit] .workspace-tab-cell:hover { background: var(--hover); }
+.recent-tabs[data-tab-fit] .workspace-tab-cell:not([data-current]):hover { background: var(--hover); }
 .recent-tabs[data-tab-fit] .workspace-tab-cell[data-current] {
+  z-index: 1;
   background: var(--tab-tools-fill);
-  box-shadow: inset 0 0 0 1px var(--tab-state-edge);
+  border-radius: 8px 8px 0 0;
+  border: 1px solid var(--tab-state-edge);
+  border-block-end: 0;
+  box-shadow: none;
+}
+.recent-tabs[data-tab-fit] .workspace-tab-cell[data-current]::before,
+.recent-tabs[data-tab-fit] .workspace-tab-cell[data-current]::after {
+  content: '';
+  position: absolute;
+  bottom: 0;
+  width: 8px;
+  height: 8px;
+  pointer-events: none;
+}
+.recent-tabs[data-tab-fit] .workspace-tab-cell[data-current]::before {
+  left: -9px;
+  background: radial-gradient(circle at top left, transparent 7px, var(--tab-tools-fill) 8px);
+}
+.recent-tabs[data-tab-fit] .workspace-tab-cell[data-current]::after {
+  right: -9px;
+  background: radial-gradient(circle at top right, transparent 7px, var(--tab-tools-fill) 8px);
 }
 .recent-tabs[data-tab-fit] .workspace-tab-cell[data-current] .recent-open {
   color: var(--text);
@@ -110,38 +185,33 @@
 .recent-tabs[data-tab-fit] .recent-remove {
   justify-self: end;
   align-self: center;
-  margin-inline-end: 2px;
+  margin-inline-end: 4px;
   pointer-events: none;
 }
 .recent-tabs[data-tab-fit] .workspace-tab-cell:is(:hover, :focus-within, [data-current]) .recent-remove {
   opacity: 1;
   pointer-events: auto;
 }
-.recent-tab-label { display: grid; min-width: 0; line-height: 12px; text-align: start; }
+.recent-tab-label { display: grid; min-width: 0; line-height: 13px; text-align: start; }
 .recent-tab-label small {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 10.5px;
+  line-height: 13px;
   font-weight: 400;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-@container workspace-tab (inline-size < 110px) {
-  .recent-tabs[data-tab-fit="squeeze"] .workspace-tab-cell > .recent-open { padding-inline-end: 8px; }
-  .recent-tabs[data-tab-fit="squeeze"] .workspace-tab-cell > .recent-remove { display: none; }
-}
-@container workspace-tab (inline-size < 66px) {
-  .recent-tabs[data-tab-fit="squeeze"] .recent-tab-label { display: none; }
-}
 @media (forced-colors: active) {
   .recent-tabs[data-tab-fit] .workspace-tab-cell[data-current] {
-    border: 2px solid Highlight;
+    border-width: 2px 2px 0;
+    border-color: Highlight;
     forced-color-adjust: none;
     background: Canvas;
   }
 }
 @media (display-mode: window-controls-overlay) {
-  :root .workspace[data-wco] > .recent-tabs-row:has(.recent-tabs[data-tab-fit]) { min-height: max(32px, var(--wco-h)); }
+  :root .workspace[data-wco] > .recent-tabs-row:has(.recent-tabs[data-tab-fit]) { height: max(36px, var(--wco-h)); min-height: max(36px, var(--wco-h)); }
 }
 
 .workspace-tabs > .recent-picker-toggle {

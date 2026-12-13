@@ -13,10 +13,41 @@ export function removeRecent(list: string[], id: string): string[] {
   return list.filter(item => item !== id)
 }
 
-export function shownRecent(list: string[], panes: Pane[], archivedTabs: Record<string, ArchivedTab>, selectedId: string | undefined): Pane[] {
+export function dismissRecent(list: string[], id: string, liveIds?: { has(id: string): boolean }): string[] {
+  const kept = liveIds ? list.filter(item => item !== id && liveIds.has(item)) : list.filter(item => item !== id)
+  return [...kept, id]
+}
+
+export function undismissRecent(list: string[], id: string, liveIds?: { has(id: string): boolean }): string[] {
+  if (!list.includes(id) && (!liveIds || list.every(item => liveIds.has(item)))) return list
+  return list.filter(item => item !== id && (!liveIds || liveIds.has(item)))
+}
+
+export function shownRecent(
+  list: string[],
+  panes: Pane[],
+  archivedTabs: Record<string, ArchivedTab>,
+  selectedId: string | undefined,
+  dismissed: string[] = [],
+): Pane[] {
+  const hidden = new Set(dismissed)
   const live = new Map(panes.map(pane => [pane.id, pane]))
-  return [...new Set(list)].flatMap(id => {
+  const seen = new Set<string>()
+  const out: Pane[] = []
+  for (const id of new Set(list)) {
+    if (hidden.has(id)) continue
     const pane = live.get(id)
-    return pane && (id === selectedId || !isTabArchived(pane, archivedTabs)) ? [pane] : []
-  })
+    if (pane && (id === selectedId || !isTabArchived(pane, archivedTabs))) {
+      seen.add(id)
+      out.push(pane)
+    }
+  }
+  for (const pane of panes) {
+    if (seen.has(pane.id) || hidden.has(pane.id)) continue
+    if (pane.task && pane.id !== selectedId) continue
+    if (pane.id !== selectedId && isTabArchived(pane, archivedTabs)) continue
+    seen.add(pane.id)
+    out.push(pane)
+  }
+  return out
 }

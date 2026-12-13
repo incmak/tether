@@ -13,8 +13,8 @@ import type { Rows } from './prefsStore'
 // Sessions are keyed by their tmux id ("$6"), so a rename keeps pins and order.
 export type WaitOrder = 'oldest' | 'newest'
 export type TabFit = 'squeeze' | 'scroll'
-export type RecentMode = 'dropdown' | 'strip' | 'inline'
-export const RECENT_MODES: [RecentMode, string][] = [[ 'dropdown', 'Dropdown' ], [ 'strip', 'Strip' ], [ 'inline', 'Tab row' ]]
+export type RecentMode = 'dropdown' | 'strip' | 'inline' | 'only'
+export const RECENT_MODES: [RecentMode, string][] = [[ 'dropdown', 'Dropdown' ], [ 'strip', 'Strip' ], [ 'inline', 'Tab row' ], [ 'only', 'Strip only' ]]
 /** Choosing a mode acts at once: Strip and Tab row show the recent tabs, Dropdown hides them (B1099, B1107). */
 export const recentModeChoice = (recentMode: RecentMode) => ({ recentMode, recentStrip: recentMode !== 'dropdown' })
 export interface Prefs {
@@ -32,6 +32,8 @@ export interface Prefs {
   lastPane: Record<string, string>
   /** Pane ids in the Recent tabs strip (this device only). */
   recentTabs: string[]
+  /** Pane ids explicitly removed from Recent tabs (this device only). */
+  recentDismissed: string[]
   /** Whether the desktop strip is open (this device only). */
   recentStrip: boolean
   /** How the desktop Recent control opens on this device. */
@@ -118,7 +120,7 @@ export interface ArchivedTab { thread: string | null; dir: string }
 export interface SidePin { pane: string; note?: string }
 const KEY = 'tmux-chat.prefs.v1'
 const CLEARED_KEEP = 2 * 86400  // Match CLEARED_KEEP in server/prefs_sync.py (seconds).
-const DEFAULTS: Prefs = { autoResume: true, pinned: [], sidePins: [], order: [], collapsed: { past: true }, expanded: {}, selected: null, lastPane: {}, recentTabs: [], recentStrip: false, recentMode: 'dropdown', voiceOff: false, fridayActs: true, voiceSound: true, readAloud: false, handsFree: false, agentBubble: true, headerSwipe: true, tabFit: 'squeeze', panelSizes: {}, panelsClosed: {}, liveReplyPreview: true, theme: 'system', scheme: 'claude', textSize: 'default', showPaths: false, agyFullAuto: true, sidebarUsageHidden: [], tmuxWords: false, sort: 'smart', colors: {}, groups: [], groupOf: {}, groupBy: 'agent', attention: true, waitingOrder: 'oldest', sideMode: 'catchup', activeOnly: false, seen: {}, paneOrder: {}, drafts: {}, archived: {}, archivedTabs: {}, hideHelpers: true, shownHelpers: {}, hosts: [], layout: {}, look: DEFAULT_LOOK, myLook: null, imagePromptTuned: true, mainModel: 'auto', activity: false, activityAgents: false, uiUsage: true }
+const DEFAULTS: Prefs = { autoResume: true, pinned: [], sidePins: [], order: [], collapsed: { past: true }, expanded: {}, selected: null, lastPane: {}, recentTabs: [], recentDismissed: [], recentStrip: false, recentMode: 'dropdown', voiceOff: false, fridayActs: true, voiceSound: true, readAloud: false, handsFree: false, agentBubble: true, headerSwipe: true, tabFit: 'squeeze', panelSizes: {}, panelsClosed: {}, liveReplyPreview: true, theme: 'system', scheme: 'claude', textSize: 'default', showPaths: false, agyFullAuto: true, sidebarUsageHidden: [], tmuxWords: false, sort: 'smart', colors: {}, groups: [], groupOf: {}, groupBy: 'agent', attention: true, waitingOrder: 'oldest', sideMode: 'catchup', activeOnly: false, seen: {}, paneOrder: {}, drafts: {}, archived: {}, archivedTabs: {}, hideHelpers: true, shownHelpers: {}, hosts: [], layout: {}, look: DEFAULT_LOOK, myLook: null, imagePromptTuned: true, mainModel: 'auto', activity: false, activityAgents: false, uiUsage: true }
 
 function keptDrafts(drafts: Record<string, Draft>) {
   const now = Date.now() / 1000
@@ -145,9 +147,11 @@ function normalizePrefs(parsed: Partial<Prefs>): Prefs {
   const prefs = { ...DEFAULTS, ...parsed } as Prefs & { _at?: unknown }
   delete prefs._at
   // Devices that already showed the strip keep it through the upgrade.
-  const recentMode: RecentMode = parsed.recentMode === 'inline' ? 'inline'
+  const recentMode: RecentMode = parsed.recentMode === 'only' ? 'only'
+    : parsed.recentMode === 'inline' ? 'inline'
     : parsed.recentMode === 'strip' || (parsed.recentMode !== 'dropdown' && prefs.recentStrip === true) ? 'strip' : 'dropdown'
   return { ...prefs, recentTabs: Array.isArray(prefs.recentTabs) ? prefs.recentTabs : [],
+    recentDismissed: Array.isArray(prefs.recentDismissed) ? prefs.recentDismissed.filter((item): item is string => typeof item === 'string' && item.length > 0) : [],
     sidebarUsageHidden: Array.isArray(prefs.sidebarUsageHidden) ? prefs.sidebarUsageHidden.filter((item): item is string => typeof item === 'string' && item.length > 0) : [],
     tabFit: prefs.tabFit === 'scroll' ? 'scroll' : DEFAULTS.tabFit, recentMode }
 }

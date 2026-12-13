@@ -11,7 +11,7 @@ function load(name, deps = {}) {
   }).outputText, { exports, require: source => deps[source] })
   return exports
 }
-const { RECENT_MAX, recordRecent, removeRecent, shownRecent } = load('recentTabs', { './tabArchive': load('tabArchive') })
+const { RECENT_MAX, dismissRecent, recordRecent, removeRecent, shownRecent, undismissRecent } = load('recentTabs', { './tabArchive': load('tabArchive') })
 
 const list = ['a', 'gone', 'b']
 const live = new Set(['a', 'b', 'c'])
@@ -20,17 +20,22 @@ assert.equal(recordRecent(list, 'b', live), list, 'reopening a listed id preserv
 assert.deepEqual([...removeRecent(list, 'a')], ['gone', 'b'])
 assert.deepEqual([...removeRecent(list, 'absent')], list)
 assert.deepEqual([...removeRecent(['a', 'a'], 'a')], [])
+assert.deepEqual([...dismissRecent(['gone', 'a'], 'b', live)], ['a', 'b'], 'dismiss prunes gone ids and appends id')
+assert.deepEqual([...undismissRecent(['a', 'b'], 'a', live)], ['b'], 'undismiss removes id')
+const stableDismissed = ['a']
+assert.equal(undismissRecent(stableDismissed, 'b', live), stableDismissed, 'undismiss returns same reference when unchanged')
 assert.equal(RECENT_MAX, 30)
 const full = Array.from({ length: RECENT_MAX }, (_, index) => String(index))
 assert.deepEqual([...recordRecent(full, 'new', new Set(full))], ['new', ...full.slice(0, -1)])
 assert.deepEqual([...recordRecent([], 'first', new Set(['first']))], ['first'])
 
-const pane = id => ({ id, dir: '/fixture', thread: id })
-const panes = ['a', 'b', 'c'].map(pane)
+const pane = (id, extra = {}) => ({ id, dir: '/fixture', thread: id, ...extra })
+const panes = [pane('a'), pane('b'), pane('c'), pane('d'), pane('child', { task: 'b' })]
 const archived = { a: { dir: '/fixture', thread: 'a' }, c: { dir: '/fixture', thread: 'old' } }
 const saved = ['c', 'gone', 'a', 'b', 'c', 'a']
-const shown = selected => Array.from(shownRecent(saved, panes, archived, selected), item => item.id)
-assert.deepEqual(shown('b'), ['c', 'b'], 'skip archived and gone panes, retain a reused id and de-duplicate')
-assert.deepEqual(shown('a'), ['c', 'a', 'b'], 'keep the selected archived pane once')
-assert.deepEqual([...shownRecent(['gone'], panes, {}, undefined)], [])
+const shown = (selected, dismissed = []) => Array.from(shownRecent(saved, panes, archived, selected, dismissed), item => item.id)
+assert.deepEqual(shown('b'), ['c', 'b', 'd'], 'skip archived, gone and child task panes; include all other open panes after recent list')
+assert.deepEqual(shown('a'), ['c', 'a', 'b', 'd'], 'keep the selected archived pane once')
+assert.deepEqual(shown('b', ['d', 'c']), ['b'], 'dismissed panes stay out of recent even when open')
+assert.deepEqual(Array.from(shownRecent(['gone'], panes, archived, undefined), item => item.id), ['b', 'c', 'd'], 'all open non-archived panes show even when saved list has only gone ids')
 console.log('recent tabs helpers ok')
