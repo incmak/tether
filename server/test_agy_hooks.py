@@ -13,11 +13,14 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
+import agent_browser_setup
 import agy_hooks
 import agy_vertex
+import antigravity_catalog
 import antigravity_provider as provider
 import autonomy
 import backlog
+import browser_cdp
 import claude_hooks
 import codex_level
 import delegate
@@ -26,6 +29,7 @@ import helper_close
 import paths
 import projects
 import prompt_context
+import sleep_mcp
 import terminal_input
 import undo
 
@@ -934,6 +938,420 @@ class LaunchIntegrationTests(unittest.TestCase):
             capture_output=True, text=True, timeout=10,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+class AgyBrowserMcpTests(unittest.TestCase):
+    ENDPOINT = 'ws://127.0.0.1:29131/cdp/' + ('A' * 43)
+
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = self.tmp / 'agy-hooks'
+        self.enterContext(patch.object(paths, 'CACHE', self.tmp / 'cache'))
+        self.enterContext(patch.object(paths, 'agy_hooks', return_value=self.root))
+
+    def _fake_proxy(self, *, url=None, available=True, owner=True, stopped=False, config_path=...):
+        proxy = Mock()
+        proxy.url = self.ENDPOINT if url is None else url
+        proxy.owner = owner
+        proxy.stopped = stopped
+        proxy.config_path = (self.tmp / 'agent-browser.json') if config_path is ... else config_path
+        proxy.availability.return_value = (available, '' if available else 'Agent browser is disabled.')
+        return proxy
+
+    def test_mcp_payload_uses_tether_name_isolated_python_launcher_and_requires_abs_config(self):
+        cfg = self.tmp / 'agent-browser.json'
+        payload = agy_hooks.mcp_payload(cfg)
+        self.assertEqual(list(payload.keys()), ['mcpServers'])
+        self.assertEqual(list(payload['mcpServers'].keys()), ['tether_browser'])
+        server = payload['mcpServers']['tether_browser']
+        self.assertEqual(server['command'], paths.AGENT_PYTHON)
+        self.assertEqual(server['args'], ['-I', str(agy_hooks.BROWSER_MCP_SCRIPT), '--config', str(cfg)])
+        # CDP endpoint/token must never be written to disk or argv.
+        self.assertNotIn('env', server)
+        raw = json.dumps(payload)
+        self.assertNotIn('PLAYWRIGHT_MCP_CDP_ENDPOINT', raw)
+        self.assertNotIn('ws://', raw)
+
+        for bad_cfg in (None, '', 'relative/agent-browser.json', Path('relative/agent-browser.json')):
+            with self.subTest(config_path=bad_cfg):
+                with self.assertRaises(ValueError):
+                    agy_hooks.mcp_payload(bad_cfg)
+
+    def test_tether_browser_does_not_collide_with_global_playwright_server(self):
+        fake_home = self.tmp / 'home'
+        global_mcp = fake_home / '.gemini' / 'config' / 'mcp_config.json'
+        global_mcp.parent.mkdir(parents=True)
+        global_mcp.write_text(json.dumps({
+            'mcpServers': {
+                'playwright': {'command': 'npx', 'args': ['@playwright/mcp@latest', '--browser', 'firefox']},
+                'scrut': {'url': 'https://mcp.us.scrut.io/mcp'},
+            }
+        }), encoding='utf-8')
+        launch_dir, _, _ = agy_hooks.create_launch_dir(
+            '%49', base=self.root, include_browser_mcp=True,
+            browser_config_path=self.tmp / 'agent-browser.json',
+        )
+        launch_mcp = launch_dir / '.agents' / 'mcp_config.json'
+
+        # Global config first (matching agy's precedence where global 'playwright' blocks a duplicate 'playwright').
+        merged = {}
+        antigravity_catalog.add_mcp(merged, global_mcp, 'global')
+        antigravity_catalog.add_mcp(merged, launch_mcp, 'workspace')
+        self.assertEqual(set(merged.keys()), {'playwright', 'scrut', 'tether_browser'})
+        self.assertEqual(merged['playwright']['source'], 'global')
+        self.assertEqual(merged['tether_browser']['source'], 'workspace')
+
+    def test_shared_browser_available_tracks_live_proxy_availability_and_absolute_config_path(self):
+        with patch.object(browser_cdp, 'PROXY', None):
+            self.assertFalse(agy_hooks.shared_browser_available())
+        with patch.object(browser_cdp, 'PROXY', self._fake_proxy()):
+            self.assertTrue(agy_hooks.shared_browser_available())
+        for kw in (
+            {'available': False},
+            {'owner': False},
+            {'owner': None},
+            {'stopped': True},
+            {'config_path': None},
+            {'config_path': Path('relative/agent-browser.json')},
+            {'config_path': 'relative/agent-browser.json'},
+        ):
+            with self.subTest(**kw):
+                with patch.object(browser_cdp, 'PROXY', self._fake_proxy(**kw)):
+                    self.assertFalse(agy_hooks.shared_browser_available())
+                    self.assertEqual(agy_hooks.shared_browser_config(), (False, None))
+
+    def test_create_verify_and_cleanup_with_mcp_config_and_birth_inodes(self):
+        cfg = self.tmp / 'agent-browser.json'
+        launch_dir, nonce, birth = agy_hooks.create_launch_dir(
+            '%51', base=self.root, include_browser_mcp=True, browser_config_path=cfg,
+        )
+        mcp_file = launch_dir / '.agents' / 'mcp_config.json'
+        self.assertTrue(mcp_file.is_file())
+        mst = os.lstat(mcp_file)
+        self.assertEqual(stat.S_IMODE(mst.st_mode), 0o400)
+        self.assertEqual(mst.st_uid, os.getuid())
+        self.assertEqual((birth['mcp_dev'], birth['mcp_ino']), (mst.st_dev, mst.st_ino))
+        mcp_text = mcp_file.read_text(encoding='utf-8')
+        self.assertEqual(json.loads(mcp_text), agy_hooks.mcp_payload(cfg))
+        self.assertNotIn(self.ENDPOINT, mcp_text)
+        self.assertNotIn('PLAYWRIGHT_MCP_CDP_ENDPOINT', mcp_text)
+
+        rec = _record(nonce, birth)
+        tmux = Mock(return_value=_ok(f'%51\t1000\t{json.dumps(rec)}\t{self.tmp}'))
+        verified = agy_hooks.verify_launch(
+            launch_dir, cid='cid-mcp-1',
+            env={'TMUX': '/tmp/sock,1,0', 'TMUX_PANE': '%51'},
+            tmux=tmux, base=self.root,
+            find_agy=lambda *_: (2000, '200'), is_alive=lambda *_: True,
+        )
+        self.assertIsNotNone(verified)
+        self.assertTrue(verified['has_mcp'])
+
+        # Relaxed mode on mcp_config.json must be refused.
+        os.chmod(launch_dir / '.agents', 0o700)
+        os.chmod(mcp_file, 0o444)
+        os.chmod(launch_dir / '.agents', 0o500)
+        self.assertIsNone(agy_hooks.verify_launch(
+            launch_dir, cid='cid-mcp-1',
+            env={'TMUX': '/tmp/sock,1,0', 'TMUX_PANE': '%51'},
+            tmux=tmux, base=self.root,
+            find_agy=lambda *_: (2000, '200'), is_alive=lambda *_: True,
+        ))
+        os.chmod(launch_dir / '.agents', 0o700)
+        os.chmod(mcp_file, 0o400)
+        os.chmod(launch_dir / '.agents', 0o500)
+
+        # cleanup_stale must remove launch dirs containing mcp_config.json using birth inodes from the pane record.
+        stale_tmux = Mock(side_effect=[
+            _ok(f'%51\t1000\t{json.dumps(rec)}\n'),
+            _ok(),
+        ])
+        self.assertEqual(
+            agy_hooks.cleanup_stale(run=stale_tmux, base=self.root, is_alive=lambda *_: False),
+            1,
+        )
+        self.assertFalse(launch_dir.exists())
+
+        # Dead-process retirement in verify_launch must also cleanly remove a folder with mcp_config.json.
+        dead_dir, dead_nonce, dead_birth = agy_hooks.create_launch_dir(
+            '%55', base=self.root, include_browser_mcp=True, browser_config_path=cfg,
+        )
+        dead_rec = _record(dead_nonce, dead_birth)
+        dead_tmux = Mock(side_effect=[
+            _ok(f'%55\t1000\t{json.dumps(dead_rec)}\t{self.tmp}'),
+            _ok(),
+        ])
+        self.assertIsNone(agy_hooks.verify_launch(
+            dead_dir, cid='cid-dead',
+            env={'TMUX': '/tmp/sock,1,0', 'TMUX_PANE': '%55'},
+            tmux=dead_tmux, base=self.root,
+            find_agy=lambda *_: (2000, '200'), is_alive=lambda pid, st: pid == 1000,
+        ))
+        self.assertFalse(dead_dir.exists())
+
+        # Missing mcp_config.json when birth recorded mcp_dev/mcp_ino must be refused by verify_launch.
+        miss_dir, miss_nonce, miss_birth = agy_hooks.create_launch_dir(
+            '%56', base=self.root, include_browser_mcp=True, browser_config_path=cfg,
+        )
+        os.chmod(miss_dir, 0o700)
+        os.chmod(miss_dir / '.agents', 0o700)
+        (miss_dir / '.agents' / 'mcp_config.json').unlink()
+        os.chmod(miss_dir / '.agents', 0o500)
+        os.chmod(miss_dir, 0o500)
+        miss_rec = _record(miss_nonce, miss_birth)
+        miss_tmux = Mock(return_value=_ok(f'%56\t1000\t{json.dumps(miss_rec)}\t{self.tmp}'))
+        self.assertIsNone(agy_hooks.verify_launch(
+            miss_dir, cid='cid-miss',
+            env={'TMUX': '/tmp/sock,1,0', 'TMUX_PANE': '%56'},
+            tmux=miss_tmux, base=self.root,
+            find_agy=lambda *_: (2000, '200'), is_alive=lambda *_: True,
+        ))
+        self.assertEqual(agy_hooks.remove_pane('%56', base=self.root), 1)
+        self.assertFalse(miss_dir.exists())
+
+        # Half-populated or non-int mcp_dev/mcp_ino in @tether_agy_launch must be rejected.
+        for bad_extra in ({'mcp_dev': 1}, {'mcp_ino': 2}, {'mcp_dev': True, 'mcp_ino': 2}, {'mcp_dev': -1, 'mcp_ino': 2}):
+            bad_rec = dict(_record(nonce, {k: birth[k] for k in agy_hooks._BIRTH_KEYS}), **bad_extra)
+            self.assertIsNone(agy_hooks._parse_record(json.dumps(bad_rec)))
+
+    def test_session_start_workspace_note_announces_mcp_config_only_when_created(self):
+        work_dir = self.tmp / 'work'
+        work_dir.mkdir()
+        for include_mcp in (False, True):
+            with self.subTest(include_mcp=include_mcp):
+                pane = '%68' if include_mcp else '%67'
+                launch_dir, nonce, birth = agy_hooks.create_launch_dir(
+                    pane, base=self.root, include_browser_mcp=include_mcp,
+                    browser_config_path=(self.tmp / 'agent-browser.json' if include_mcp else None),
+                )
+                rec = _record(nonce, birth)
+                tmux = Mock(return_value=_ok(f'{pane}\t1000\t{json.dumps(rec)}\t{work_dir}'))
+                data = {
+                    'hookEventName': 'SessionStart',
+                    'conversationId': f'cid-note-{int(include_mcp)}',
+                    'workspacePaths': [str(work_dir), str(launch_dir)],
+                }
+                with patch.object(projects, 'session_project', return_value=(None, None)), \
+                        patch.object(groups, 'group_of_pane', return_value=(None, None)):
+                    out, _ = claude_hooks.agy_hook_output(
+                        data, launch_dir=launch_dir,
+                        env={'TMUX': '/tmp/sock,1,0', 'TMUX_PANE': pane},
+                        tmux=tmux, base=self.root,
+                        find_agy=lambda *_: (2000, '200'), is_alive=lambda *_: True,
+                    )
+                text = json.loads(out)['injectSteps'][0]['systemMessage']['systemMessage']
+                self.assertIn('.agents/hooks.json', text)
+                if include_mcp:
+                    self.assertIn('.agents/mcp_config.json', text)
+                else:
+                    self.assertNotIn('mcp_config.json', text)
+
+    def test_mcp_config_inode_swap_fifo_or_unexpected_file_is_refused(self):
+        # 1. Replaced inode on mcp_config.json must not be unlinked or verified.
+        cfg = self.tmp / 'agent-browser.json'
+        launch_dir, nonce, birth = agy_hooks.create_launch_dir(
+            '%52', base=self.root, include_browser_mcp=True, browser_config_path=cfg,
+        )
+        agents_dir = launch_dir / '.agents'
+        mcp_file = agents_dir / 'mcp_config.json'
+        kept = self.tmp / 'kept-mcp.json'
+        os.chmod(launch_dir, 0o700)
+        os.chmod(agents_dir, 0o700)
+        mcp_file.rename(kept)
+        mcp_file.write_text('{"mcpServers":{}}\n', encoding='utf-8')
+        os.chmod(mcp_file, 0o400)
+        os.chmod(agents_dir, 0o500)
+        os.chmod(launch_dir, 0o500)
+
+        rec = _record(nonce, birth)
+        tmux = Mock(return_value=_ok(f'%52\t1000\t{json.dumps(rec)}\t{self.tmp}'))
+        self.assertIsNone(agy_hooks.verify_launch(
+            launch_dir, cid='cid-swap',
+            env={'TMUX': '/tmp/sock,1,0', 'TMUX_PANE': '%52'},
+            tmux=tmux, base=self.root,
+            find_agy=lambda *_: (2000, '200'), is_alive=lambda *_: True,
+        ))
+        self.assertEqual(agy_hooks.remove_pane('%52', base=self.root), 0)
+        self.assertTrue(mcp_file.is_file())
+        os.chmod(launch_dir, 0o700)
+        os.chmod(agents_dir, 0o700)
+
+        # 2. Real FIFO replacing mcp_config.json must never block remove_pane or verify_launch.
+        fifo_dir, fifo_nonce, fifo_birth = agy_hooks.create_launch_dir(
+            '%57', base=self.root, include_browser_mcp=True, browser_config_path=cfg,
+        )
+        fifo_agents = fifo_dir / '.agents'
+        fifo_mcp = fifo_agents / 'mcp_config.json'
+        os.chmod(fifo_dir, 0o700)
+        os.chmod(fifo_agents, 0o700)
+        fifo_mcp.unlink()
+        os.mkfifo(fifo_mcp, 0o400)
+        os.chmod(fifo_agents, 0o500)
+        os.chmod(fifo_dir, 0o500)
+        self.assertEqual(agy_hooks.remove_pane('%57', base=self.root), 0)
+        self.assertTrue(stat.S_ISFIFO(os.lstat(fifo_mcp).st_mode))
+        fifo_rec = _record(fifo_nonce, fifo_birth)
+        fifo_tmux = Mock(return_value=_ok(f'%57\t1000\t{json.dumps(fifo_rec)}\t{self.tmp}'))
+        self.assertIsNone(agy_hooks.verify_launch(
+            fifo_dir, cid='cid-fifo-mcp',
+            env={'TMUX': '/tmp/sock,1,0', 'TMUX_PANE': '%57'},
+            tmux=fifo_tmux, base=self.root,
+            find_agy=lambda *_: (2000, '200'), is_alive=lambda *_: True,
+        ))
+        os.chmod(fifo_dir, 0o700)
+        os.chmod(fifo_agents, 0o700)
+
+        # 3. Unexpected mcp_config.json planted in a folder born without one must be refused.
+        plain_dir, plain_nonce, plain_birth = agy_hooks.create_launch_dir('%53', base=self.root)
+        plain_agents = plain_dir / '.agents'
+        os.chmod(plain_dir, 0o700)
+        os.chmod(plain_agents, 0o700)
+        (plain_agents / 'mcp_config.json').write_text('{"mcpServers":{}}\n', encoding='utf-8')
+        os.chmod(plain_agents / 'mcp_config.json', 0o400)
+        os.chmod(plain_agents, 0o500)
+        os.chmod(plain_dir, 0o500)
+
+        plain_rec = _record(plain_nonce, plain_birth)
+        plain_tmux = Mock(return_value=_ok(f'%53\t1000\t{json.dumps(plain_rec)}\t{self.tmp}'))
+        self.assertIsNone(agy_hooks.verify_launch(
+            plain_dir, cid='cid-plant',
+            env={'TMUX': '/tmp/sock,1,0', 'TMUX_PANE': '%53'},
+            tmux=plain_tmux, base=self.root,
+            find_agy=lambda *_: (2000, '200'), is_alive=lambda *_: True,
+        ))
+        self.assertEqual(agy_hooks.remove_pane('%53', base=self.root), 0)
+        os.chmod(plain_dir, 0o700)
+        os.chmod(plain_agents, 0o700)
+
+    def test_create_launch_dir_rolls_back_both_files_if_mcp_write_fails(self):
+        real_write = agy_hooks.os.write
+        calls = {'n': 0}
+
+        def fail_second_write(fd, data):
+            calls['n'] += 1
+            if calls['n'] >= 2:
+                raise OSError('disk full')
+            return real_write(fd, data)
+
+        with patch.object(agy_hooks.os, 'write', side_effect=fail_second_write):
+            with self.assertRaises(OSError):
+                agy_hooks.create_launch_dir(
+                    '%54', base=self.root, include_browser_mcp=True,
+                    browser_config_path=self.tmp / 'agent-browser.json',
+                )
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_launch_paths_wire_per_launch_tether_browser_without_token_on_disk_or_editing_gemini(self):
+        fake_home = self.tmp / 'home'
+        gemini_mcp = fake_home / '.gemini' / 'config' / 'mcp_config.json'
+        gemini_mcp.parent.mkdir(parents=True)
+        original_global = json.dumps({'mcpServers': {'scrut': {'url': 'https://mcp.us.scrut.io/mcp'}}}) + '\n'
+        gemini_mcp.write_text(original_global, encoding='utf-8')
+        work_dir = self.tmp / 'work'
+        work_dir.mkdir()
+
+        def run_for(pane):
+            def _run(argv, **kwargs):
+                if 'display-message' in argv:
+                    return _ok(f'{pane}\t1000\n')
+                return _ok()
+            return _run
+
+        cfg_path = fake_home / '.config' / 'mobile-tmux' / 'agent-browser.json'
+        with patch.object(paths, 'HOME', fake_home), \
+                patch.object(browser_cdp, 'PROXY', self._fake_proxy(config_path=cfg_path)), \
+                patch.object(agy_hooks, 'bind_launch_process', return_value=None), \
+                patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}):
+            # 1. terminal_input.start_agent
+            nonce1 = '1' * 32
+            launch1 = self.root / f'pane-60-{nonce1}'
+            typed1 = (
+                f'HOME={shlex.quote(str(fake_home))} agy --mode auto '
+                f'--settings \'{{"showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(launch1))}'
+            )
+            with patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce1), \
+                    patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', f'$ {typed1}']):
+                terminal_input.start_agent({'id': '%60', 'agent': 'shell'}, 'antigravity', run=run_for('%60'))
+            raw1 = (launch1 / '.agents' / 'mcp_config.json').read_text(encoding='utf-8')
+            self.assertEqual(json.loads(raw1), agy_hooks.mcp_payload(config_path=cfg_path))
+            self.assertNotIn(self.ENDPOINT, raw1)
+
+            # 2. delegate.start
+            nonce2 = '2' * 32
+            launch2 = self.root / f'pane-61-{nonce2}'
+            with patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce2), \
+                    patch.object(delegate, 'new_window_after', return_value='%61'), \
+                    patch.object(delegate, 'write_prompt', return_value=self.tmp / 'p1.txt'), \
+                    patch.object(delegate, '_check_launch_model'):
+                delegate.start({'id': '%1', 'agent': 'claude', 'title': 'src'},
+                               {'agent': 'antigravity', 'message': 'check browser'},
+                               str(work_dir), run=run_for('%61'))
+            self.assertEqual(
+                json.loads((launch2 / '.agents' / 'mcp_config.json').read_text(encoding='utf-8')),
+                agy_hooks.mcp_payload(config_path=cfg_path),
+            )
+
+            # 3. delegate.launch_in
+            nonce3 = '3' * 32
+            launch3 = self.root / f'pane-62-{nonce3}'
+            with patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce3), \
+                    patch.object(delegate, 'write_prompt', return_value=self.tmp / 'p2.txt'), \
+                    patch.object(delegate, '_check_launch_model'):
+                delegate.launch_in('%62', {'agent': 'antigravity', 'message': 'first task'}, run=run_for('%62'))
+            self.assertEqual(
+                json.loads((launch3 / '.agents' / 'mcp_config.json').read_text(encoding='utf-8')),
+                agy_hooks.mcp_payload(config_path=cfg_path),
+            )
+
+            # 4. When shared browser is disabled, no mcp_config.json is created.
+            nonce4 = '4' * 32
+            launch4 = self.root / f'pane-63-{nonce4}'
+            with patch.object(browser_cdp, 'PROXY', self._fake_proxy(available=False)), \
+                    patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce4), \
+                    patch.object(delegate, 'write_prompt', return_value=self.tmp / 'p3.txt'), \
+                    patch.object(delegate, '_check_launch_model'):
+                delegate.launch_in('%63', {'agent': 'antigravity', 'message': 'no browser'}, run=run_for('%63'))
+            self.assertTrue((launch4 / '.agents' / 'hooks.json').is_file())
+            self.assertFalse((launch4 / '.agents' / 'mcp_config.json').exists())
+
+            # 5. When server config_path is relative (Finding 3), omit mcp_config.json (never fall back to child env).
+            nonce5 = '5' * 32
+            launch5 = self.root / f'pane-64-{nonce5}'
+            with patch.object(browser_cdp, 'PROXY', self._fake_proxy(config_path=Path('relative/agent-browser.json'))), \
+                    patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce5), \
+                    patch.object(delegate, 'write_prompt', return_value=self.tmp / 'p4.txt'), \
+                    patch.object(delegate, '_check_launch_model'):
+                delegate.launch_in('%64', {'agent': 'antigravity', 'message': 'relative cfg'}, run=run_for('%64'))
+            self.assertTrue((launch5 / '.agents' / 'hooks.json').is_file())
+            self.assertFalse((launch5 / '.agents' / 'mcp_config.json').exists())
+
+        # Global ~/.gemini/config/mcp_config.json must never be touched.
+        self.assertEqual(gemini_mcp.read_text(encoding='utf-8'), original_global)
+
+    def test_vertex_launcher_preserves_browser_cdp_env_for_mcp_inheritance(self):
+        vertex_home = self.tmp / 'vertex-home'
+        exec_calls = []
+        clean_env = {
+            'PATH': os.defpath,
+            'TMUX': '/tmp/s,1,0',
+            'TMUX_PANE': '%9',
+            'PLAYWRIGHT_MCP_CDP_ENDPOINT': self.ENDPOINT,
+            'TETHER_CDP_URL': self.ENDPOINT,
+        }
+        with patch.object(provider, 'vertex_env', return_value={
+            'GOOGLE_APPLICATION_CREDENTIALS': str(self.tmp / 'cred.json'),
+            'GOOGLE_CLOUD_PROJECT': 'proj',
+            'GOOGLE_CLOUD_LOCATION': 'global',
+            'AGY_ADC_AUTH': '1',
+        }), patch.object(provider, 'agy_binary', return_value='/usr/bin/true'), \
+                patch.object(provider, 'VERTEX_HOME', vertex_home), \
+                patch.object(agy_vertex.os, 'execve', side_effect=lambda *a: exec_calls.append(a)), \
+                patch.dict(os.environ, clean_env, clear=True):
+            agy_vertex.main(['--mode', 'auto'])
+        self.assertEqual(len(exec_calls), 1)
+        _, _, exec_env = exec_calls[0]
+        self.assertEqual(exec_env['PLAYWRIGHT_MCP_CDP_ENDPOINT'], self.ENDPOINT)
+        self.assertEqual(exec_env['TETHER_CDP_URL'], self.ENDPOINT)
 
 
 if __name__ == '__main__':

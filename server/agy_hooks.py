@@ -1,13 +1,14 @@
-"""Per-launch Antigravity hook folders bound to one Tether agent and conversation (B1427).
+"""Per-launch Antigravity hook and MCP folders bound to one Tether agent and conversation (B1427, B1439).
 
 Antigravity CLI 1.5.30 rejects hooks in --settings, so Tether hands each agy tab
-its own read-only folder via --add-dir containing only .agents/hooks.json.
+its own read-only folder via --add-dir containing .agents/hooks.json and (when
+Tether's shared browser is available) .agents/mcp_config.json.
 Each folder lives under paths.agy_hooks() as pane-<digits>-<32hex> (dir 0500,
-.agents 0500, hooks.json 0400), records its birth inode identity at creation
-(both in @tether_agy_launch and in a private birth registry under paths.CACHE),
-binds to the launched agy process (pid + start time) at launch time (refusing
-every hook while that identity is unknown), binds to its first conversation id,
-and verifies birth inodes before any cleanup chmod or unlink.
+.agents 0500, hooks.json and mcp_config.json 0400), records its birth inode
+identity at creation (both in @tether_agy_launch and in a private birth registry
+under paths.CACHE), binds to the launched agy process (pid + start time) at launch
+time (refusing every hook while that identity is unknown), binds to its first
+conversation id, and verifies birth inodes before any cleanup chmod or unlink.
 """
 from contextlib import ExitStack, contextmanager
 import hmac
@@ -37,6 +38,9 @@ START_RE = re.compile(r'^[0-9]+(?:\.[0-9]{6})?$')
 EVENTS = ('SessionStart', 'PreInvocation')
 TIMEOUT = 5
 HOOK_SCRIPT = Path(__file__).resolve().with_name('claude_hooks.py')
+BROWSER_MCP_NAME = 'tether_browser'
+BROWSER_MCP_SCRIPT = Path(__file__).resolve().with_name('agy_browser_mcp.py')
+_UNSET = object()
 _NO_SERVER_RE = re.compile(r'^no server running(?:\s+on\s+.+)?$', re.IGNORECASE)
 _OPEN_DIR = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
 _NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
@@ -167,8 +171,22 @@ def _birth_store_path():
 
 
 def _valid_birth(birth):
-    return (isinstance(birth, dict)
-            and all(type(birth.get(key)) is int and birth[key] >= 0 for key in _BIRTH_KEYS))
+    if not isinstance(birth, dict):
+        return False
+    if not all(type(birth.get(key)) is int and birth[key] >= 0 for key in _BIRTH_KEYS):
+        return False
+    mcp_dev, mcp_ino = birth.get('mcp_dev'), birth.get('mcp_ino')
+    if mcp_dev is None and mcp_ino is None:
+        return True
+    return type(mcp_dev) is int and mcp_dev >= 0 and type(mcp_ino) is int and mcp_ino >= 0
+
+
+def _extract_birth(data):
+    birth = {key: data[key] for key in _BIRTH_KEYS}
+    if data.get('mcp_dev') is not None or data.get('mcp_ino') is not None:
+        birth['mcp_dev'] = data['mcp_dev']
+        birth['mcp_ino'] = data['mcp_ino']
+    return birth
 
 
 def _birth_key(base_st, name):
@@ -260,6 +278,83 @@ def hooks_payload(launch_dir):
     return {'tether': {event: [{'type': 'command', 'command': command, 'timeout': TIMEOUT}] for event in EVENTS}}
 
 
+def _clean_abs_path(value):
+    if not isinstance(value, (str, os.PathLike)):
+        return None
+    text = os.fspath(value)
+    if (not isinstance(text, str) or not text or not os.path.isabs(text)
+            or '\x00' in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text)):
+        return None
+    return text
+
+
+def shared_browser_config():
+    """Return (available, config_path) for Tether's live shared-browser CDP proxy.
+
+    Requires an absolute server config path so the MCP launcher never falls back to child env.
+    """
+    try:
+        import browser_cdp
+        proxy = browser_cdp.PROXY
+        if proxy is None or getattr(proxy, 'stopped', False) or getattr(proxy, 'owner', None) is not True:
+            return False, None
+        available, _ = proxy.availability()
+        if not available:
+            return False, None
+        text = _clean_abs_path(getattr(proxy, 'config_path', None))
+        if text is None:
+            return False, None
+        return True, Path(text)
+    except Exception:  # noqa: BLE001 - browser lookup must never break an agy launch
+        return False, None
+
+
+def shared_browser_available():
+    """True when Tether's shared-browser CDP proxy is running, owned by this server, and available."""
+    return shared_browser_config()[0]
+
+
+def mcp_payload(config_path):
+    """The .agents/mcp_config.json object for one per-launch folder.
+
+    Contains no credentials: agy_browser_mcp.py runs under isolated Python (-I),
+    resolves and proves Tether's live shared-browser CDP endpoint from the explicit
+    absolute server config path, strips inherited PLAYWRIGHT_MCP_* variables, and
+    injects PLAYWRIGHT_MCP_CDP_ENDPOINT only into the Playwright child environment.
+    """
+    text = _clean_abs_path(config_path)
+    if text is None:
+        raise ValueError('Invalid shared browser config path.')
+    return {
+        'mcpServers': {
+            BROWSER_MCP_NAME: {
+                'command': paths.AGENT_PYTHON,
+                'args': ['-I', str(BROWSER_MCP_SCRIPT), '--config', text],
+            }
+        }
+    }
+
+
+def _write_readonly_json(agents_fd, filename, payload, partial_birth, dev_key, ino_key):
+    raw = (json.dumps(payload, indent=2, allow_nan=False) + '\n').encode('utf-8')
+    fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=agents_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f'{filename} is not a regular file')
+        if st.st_uid != os.getuid():
+            raise PermissionError(f'{filename} not owned by current user')
+        partial_birth[dev_key] = st.st_dev
+        partial_birth[ino_key] = st.st_ino
+        view = memoryview(raw)
+        written = 0
+        while written < len(raw):
+            written += os.write(fd, view[written:])
+        os.fchmod(fd, 0o400)
+    finally:
+        os.close(fd)
+
+
 def _remove_one(base_fd, name, expected_birth=None, *, partial=False):
     """Safely remove one pane-<digits>-<nonce> folder ONLY after verifying its recorded birth identity.
 
@@ -284,11 +379,12 @@ def _remove_one(base_fd, name, expected_birth=None, *, partial=False):
         return False
     agents_fd = None
     has_hooks = False
+    has_mcp = False
     try:
         lst = _check_owned_dir(launch_fd, name)
         if (lst.st_dev, lst.st_ino) != (birth['dir_dev'], birth['dir_ino']):
             return False
-        # Verify .agents and hooks.json inodes BEFORE any chmod or unlink!
+        # Verify .agents, hooks.json, and optional mcp_config.json inodes BEFORE any chmod or unlink!
         try:
             agents_fd = os.open('.agents', _OPEN_DIR, dir_fd=launch_fd)
         except FileNotFoundError:
@@ -310,6 +406,19 @@ def _remove_one(base_fd, name, expected_birth=None, *, partial=False):
                     has_hooks = True
                 finally:
                     os.close(hooks_fd)
+            try:
+                mcp_fd = os.open('mcp_config.json', _OPEN_RO_FILE, dir_fd=agents_fd)
+            except FileNotFoundError:
+                mcp_fd = None
+            if mcp_fd is not None:
+                try:
+                    mst = os.fstat(mcp_fd)
+                    if (not stat.S_ISREG(mst.st_mode) or mst.st_uid != os.getuid()
+                            or (mst.st_dev, mst.st_ino) != (birth.get('mcp_dev'), birth.get('mcp_ino'))):
+                        return False
+                    has_mcp = True
+                finally:
+                    os.close(mcp_fd)
         elif not partial:
             return False
 
@@ -319,6 +428,11 @@ def _remove_one(base_fd, name, expected_birth=None, *, partial=False):
             if has_hooks:
                 try:
                     os.unlink('hooks.json', dir_fd=agents_fd)
+                except FileNotFoundError:
+                    pass
+            if has_mcp:
+                try:
+                    os.unlink('mcp_config.json', dir_fd=agents_fd)
                 except FileNotFoundError:
                     pass
             os.close(agents_fd)
@@ -341,9 +455,12 @@ def _remove_one(base_fd, name, expected_birth=None, *, partial=False):
     return True
 
 
-def create_launch_dir(pane, *, base=None, nonce=None):
-    """Create a read-only (0500/0400) per-launch hooks folder bound to pane + nonce.
+def create_launch_dir(pane, *, base=None, nonce=None, include_browser_mcp=False, browser_config_path=None):
+    """Create a read-only (0500/0400) per-launch folder bound to pane + nonce.
 
+    Always writes .agents/hooks.json. When include_browser_mcp is true, also writes
+    a credential-free .agents/mcp_config.json invoking agy_browser_mcp.py, which
+    resolves and proves Tether's live shared-browser endpoint at MCP startup.
     Returns (launch_path, nonce, birth) where birth holds the exact (dev, ino) captured
     from the open descriptors at creation time.
     """
@@ -354,6 +471,7 @@ def create_launch_dir(pane, *, base=None, nonce=None):
         nonce = secrets.token_hex(16)
     elif not isinstance(nonce, str) or not NONCE_RE.fullmatch(nonce):
         raise ValueError('Invalid launch nonce.')
+    mcp_data = mcp_payload(config_path=browser_config_path) if include_browser_mcp else None
     base_fd, root = _open_root(base, create=True)
     base_st = os.fstat(base_fd)
     folder_name = f'pane-{match.group(1)}-{nonce}'
@@ -372,31 +490,18 @@ def create_launch_dir(pane, *, base=None, nonce=None):
                 agents_st = _check_owned_dir(agents_fd, launch_path / '.agents')
                 partial_birth['agents_dev'] = agents_st.st_dev
                 partial_birth['agents_ino'] = agents_st.st_ino
-                raw = (json.dumps(hooks_payload(launch_path), indent=2, allow_nan=False) + '\n').encode('utf-8')
-                hooks_fd = os.open('hooks.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600,
-                                   dir_fd=agents_fd)
-                try:
-                    hooks_st = os.fstat(hooks_fd)
-                    if not stat.S_ISREG(hooks_st.st_mode):
-                        raise OSError('hooks.json is not a regular file')
-                    if hooks_st.st_uid != os.getuid():
-                        raise PermissionError('hooks.json not owned by current user')
-                    partial_birth['hooks_dev'] = hooks_st.st_dev
-                    partial_birth['hooks_ino'] = hooks_st.st_ino
-                    view = memoryview(raw)
-                    written = 0
-                    while written < len(raw):
-                        written += os.write(hooks_fd, view[written:])
-                    os.fchmod(hooks_fd, 0o400)
-                finally:
-                    os.close(hooks_fd)
+                _write_readonly_json(agents_fd, 'hooks.json', hooks_payload(launch_path),
+                                     partial_birth, 'hooks_dev', 'hooks_ino')
+                if mcp_data is not None:
+                    _write_readonly_json(agents_fd, 'mcp_config.json', mcp_data,
+                                         partial_birth, 'mcp_dev', 'mcp_ino')
                 os.fchmod(agents_fd, 0o500)
             finally:
                 os.close(agents_fd)
             os.fchmod(launch_fd, 0o500)
         finally:
             os.close(launch_fd)
-        birth = {key: partial_birth[key] for key in _BIRTH_KEYS}
+        birth = _extract_birth(partial_birth)
         _save_birth(base_st, folder_name, birth)
         return launch_path, nonce, birth
     except BaseException:
@@ -649,8 +754,8 @@ def clear_launch(pane, run=None, *, base=None, only_if_present=False):
     return removed
 
 
-def prepare_launch(pane, run=subprocess.run, *, base=None):
-    """Create a per-launch hooks folder for pane and bind its birth identity in @tether_agy_launch.
+def prepare_launch(pane, run=subprocess.run, *, base=None, include_browser_mcp=_UNSET, browser_config_path=None):
+    """Create a per-launch hooks (+ optional shared-browser MCP) folder for pane and bind its birth identity.
 
     Never raises: on any error, logs best-effort, cleans up safely, and returns None so the
     launch proceeds without hooks rather than failing the tab.
@@ -662,9 +767,20 @@ def prepare_launch(pane, run=subprocess.run, *, base=None):
     except Exception as exc:  # noqa: BLE001 - hook setup must never break a launch
         _warn(f'agy_hooks: could not read pane identity for {pane}: {exc}')
         return None
+    if include_browser_mcp is _UNSET:
+        want_mcp, detected_cfg = shared_browser_config()
+        cfg_path = detected_cfg if browser_config_path is None else browser_config_path
+    else:
+        want_mcp = bool(include_browser_mcp)
+        cfg_path = browser_config_path
+    if want_mcp and _clean_abs_path(cfg_path) is None:
+        want_mcp = False
+        cfg_path = None
     try:
         remove_pane(pane, base=base)
-        launch_path, nonce, birth = create_launch_dir(pane, base=base)
+        launch_path, nonce, birth = create_launch_dir(
+            pane, base=base, include_browser_mcp=want_mcp, browser_config_path=cfg_path,
+        )
     except Exception as exc:  # noqa: BLE001 - hook setup must never break a launch
         _warn(f'agy_hooks: could not create launch folder for {pane}: {exc}')
         return None
@@ -829,7 +945,7 @@ def cleanup_stale(run=subprocess.run, *, base=None, is_alive=None, has_launch_pr
                     active.add((pane_id, record['nonce']))
                 else:
                     key = (pane_id, record['nonce'])
-                    stale_pane_records[key] = {k: record[k] for k in _BIRTH_KEYS}
+                    stale_pane_records[key] = _extract_birth(record)
                     if record['agy_pid'] is not None:
                         dead_bound.add(key)
         else:
@@ -922,6 +1038,25 @@ def _verify_birth_files(base_fd, folder_name, raw_path, record):
                     return False
             finally:
                 os.close(hooks_fd)
+            has_mcp_birth = record.get('mcp_dev') is not None
+            try:
+                mcp_fd = os.open('mcp_config.json', _OPEN_RO_FILE, dir_fd=agents_fd)
+            except FileNotFoundError:
+                if has_mcp_birth:
+                    return False
+            else:
+                try:
+                    if not has_mcp_birth:
+                        return False
+                    mst = os.fstat(mcp_fd)
+                    if not stat.S_ISREG(mst.st_mode) or mst.st_uid != os.getuid():
+                        return False
+                    if stat.S_IMODE(mst.st_mode) != 0o400:
+                        return False
+                    if (mst.st_dev, mst.st_ino) != (record['mcp_dev'], record['mcp_ino']):
+                        return False
+                finally:
+                    os.close(mcp_fd)
         finally:
             os.close(agents_fd)
     finally:
@@ -993,7 +1128,7 @@ def verify_launch(launch_dir, *, cid, env=os.environ, tmux=None, base=None, find
                 return None
             canonical_launch = str(root / folder_name)
             try:
-                birth = {k: record[k] for k in _BIRTH_KEYS}
+                birth = _extract_birth(record)
                 if not alive_fn(record['agy_pid'], record['agy_start']):
                     # The original bound agy process exited: retire record and birth-verified folder immediately.
                     try:
@@ -1035,6 +1170,7 @@ def verify_launch(launch_dir, *, cid, env=os.environ, tmux=None, base=None, find
         'nonce': bound_nonce,
         'launch_dir': canonical_launch,
         'pane_cwd': pane_cwd,
+        'has_mcp': record.get('mcp_dev') is not None,
     }
 
 
@@ -1079,10 +1215,16 @@ def resolve_project_cwd(data, launch_dir, pane_cwd=''):
     return ''
 
 
-def hooks_workspace_note(launch_dir):
+def hooks_workspace_note(launch_dir, *, has_mcp=False):
     """Tell the model that the extra --add-dir workspace is Tether's hook folder, not a project."""
+    what = (
+        "Tether's per-session hooks (`.agents/hooks.json`) and shared-browser MCP config "
+        "(`.agents/mcp_config.json`)"
+        if has_mcp else
+        "Tether's per-session hooks (`.agents/hooks.json`)"
+    )
     return (
-        f"Tether added `{launch_dir}` to your Active Workspaces only to load Tether's per-session hooks "
-        "(`.agents/hooks.json`). It is Tether's hook folder, not a project workspace. Ignore it when choosing "
+        f"Tether added `{launch_dir}` to your Active Workspaces only to load {what}. "
+        "It is Tether's hook folder, not a project workspace. Ignore it when choosing "
         "files or workspaces and do not edit it."
     )

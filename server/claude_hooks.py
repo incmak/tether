@@ -998,7 +998,7 @@ def agy_hook_output(data, *, launch_dir, env=os.environ, tmux=None, base=None, f
     if event == 'SessionStart':
         import prompt_context
 
-        parts.append(agy_hooks.hooks_workspace_note(launch['launch_dir']))
+        parts.append(agy_hooks.hooks_workspace_note(launch['launch_dir'], has_mcp=launch.get('has_mcp', False)))
         commits.append(lambda d=hook_data: prompt_context.forget(d))
         if env.get('TETHER_CDP_URL'):
             try:
