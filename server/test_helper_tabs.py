@@ -18,6 +18,7 @@ from urllib.error import HTTPError, URLError
 import agent_tab_cli as cli
 from own_time import own_time
 import agent_tabs
+import attention
 import auth
 import caller_pane
 import delegate
@@ -25,7 +26,7 @@ import helper_tabs as helpers
 import paths
 import review_links
 import server
-from terminal_input import DraftError
+from terminal_input import DeliveryUnknown, DraftError, UnconfirmedDelivery
 
 OWNER = '0f8fad5b-d9cb-469f-a165-70867728950e'
 HELPER = '1f8fad5b-d9cb-469f-a165-70867728950e'
@@ -472,6 +473,135 @@ class HelperTests(unittest.TestCase):
             self.entries[0].update(agent='codex', codex_binding='guess')
             self.assertEqual(self.request('send')[0], 200)
             self.assertIsNone(mark.call_args.kwargs['sender_thread'])
+
+    def test_owner_send_clears_helper_reply_ask_only_after_delivery(self):
+        # B1450: an owner's delivered send clears the helper's reply ask; refused, failed or mismatched sends keep it.
+        store = attention.Attention(self.root / 'attention.json')
+        ask_reply = 'Should I merge the worktree?\n\nNext: Reply 1A to merge.\n\nNeeds you: yes'
+
+        def seed(thread=HELPER, turn=1):
+            store.asks.clear()
+            store.turns.clear()
+            store.note_reply('%13', thread, ask_reply, turn, now=1000)
+            self.assertIsNotNone(store.ask('%13', thread))
+
+        with patch.object(attention, 'STORE', store):
+            seed(HELPER, turn=1)
+            # Refused sends keep the ask.
+            self.reset_record(owner_pane='%99')
+            self.assertEqual(self.request('send')[0], 400)
+            self.assertIsNotNone(store.ask('%13', HELPER))
+
+            self.reset_record(helper_thread=OTHER)
+            self.assertEqual(self.request('send')[0], 409)
+            self.assertIsNotNone(store.ask('%13', HELPER))
+
+            self.reset_record()
+            self.link_reviewer()
+            self.assertEqual(self.request('send')[0], 400)
+            self.assertIsNotNone(store.ask('%13', HELPER))
+            review_links.remove('%12', '%13')
+
+            self.status.return_value = {'state': 'Approval'}
+            self.assertEqual(self.request('send')[0], 503)
+            self.assertIsNotNone(store.ask('%13', HELPER))
+            self.status.return_value = {'state': 'Idle'}
+
+            # Failed or unconfirmed deliveries keep the ask.
+            for failure in (RuntimeError('tmux failed'), OSError('pane gone'),
+                            UnconfirmedDelivery('unconfirmed'), DeliveryUnknown('unknown')):
+                with self.subTest(failure=type(failure).__name__):
+                    self.reset_record()
+                    self.send.side_effect = failure
+                    self.assertNotEqual(self.request('send')[0], 200)
+                    self.assertIsNotNone(store.ask('%13', HELPER))
+
+            # A send bound to HELPER does not clear an ask belonging to a different thread.
+            self.send.side_effect = None
+            self.reset_record()
+            seed(OTHER, turn=2)
+            self.assertEqual(self.request('send')[0], 200)
+            self.assertIsNotNone(store.ask('%13', OTHER))
+
+            # A delivered owner send clears the matching reply ask only after send() returns, across agents.
+            for agent, extra in (('claude', {'registry': '/fake/13.json'}),
+                                 ('codex', {'codex_binding': 'open'}),
+                                 ('antigravity', {})):
+                with self.subTest(agent=agent):
+                    self.entries[1] = dict(id='%13', agent=agent, thread=HELPER, writable=True, **extra)
+                    self.reset_record()
+                    seed(HELPER, turn=3)
+                    seen_during_send = []
+
+                    def deliver(*args, **kwargs):
+                        seen_during_send.append(store.ask('%13', HELPER) is not None)
+                        return 'submitted'
+
+                    self.send.side_effect = deliver
+                    self.assertEqual(self.request('send')[0], 200)
+                    self.assertEqual(seen_during_send, [True])
+                    self.assertIsNone(store.ask('%13', HELPER))
+                    self.assertEqual(store.waiting(), [])
+                    reloaded = attention.Attention(self.root / 'attention.json')
+                    self.assertIsNone(reloaded.ask('%13', HELPER))
+
+    def test_owner_send_keeps_ask_replaced_or_approval_added_during_delivery(self):
+        # B1450 r1: clear only the pre-send reply ask id; never erase a newer ask or dismiss an approval.
+        store = attention.Attention(self.root / 'attention.json')
+        approval_status = {'state': 'Approval', 'approval': {'text': 'Run git push?'}}
+
+        with patch.object(attention, 'STORE', store):
+            # 1. A newer reply ask that replaces the pre-send ask during delivery stays.
+            store.note_reply('%13', HELPER, 'Old?\n\nNext: Reply 1A.\n\nNeeds you: yes', 1, now=1000)
+            old_id = store.ask('%13', HELPER)['id']
+            new_ids = []
+
+            def replace_with_newer_reply(*args, **kwargs):
+                store.note_reply('%13', HELPER, 'Newer?\n\nNext: Reply 2B.\n\nNeeds you: yes', 2, now=1010)
+                new_ids.append(store.ask('%13', HELPER)['id'])
+                return 'submitted'
+
+            self.send.side_effect = replace_with_newer_reply
+            self.assertEqual(self.request('send')[0], 200)
+            self.assertEqual(len(new_ids), 1)
+            self.assertNotEqual(new_ids[0], old_id)
+            current = store.ask('%13', HELPER)
+            self.assertIsNotNone(current)
+            self.assertEqual(current['id'], new_ids[0])
+            self.assertEqual(current['next'], 'Reply 2B.')
+
+            # 2. An approval prompt replacing an earlier (Later) reply ask during delivery stays and is not dismissed.
+            store.asks.clear()
+            store.seen.clear()
+            store.quiet.clear()
+            store.turns.clear()
+            store.note_reply('%13', HELPER, 'Old?\n\nNext: Reply 1A.\n\nNeeds you: yes', 3, now=1000)
+            store.act('%13', HELPER, 'later')
+            self.reset_record()
+
+            def replace_with_approval(*args, **kwargs):
+                store.observe([self.entries[1]], lambda _: approval_status, lambda _: ('', None))
+                return 'submitted'
+
+            self.send.side_effect = replace_with_approval
+            self.assertEqual(self.request('send')[0], 200)
+            current = store.ask('%13', HELPER)
+            self.assertIsNotNone(current)
+            self.assertEqual(current['kind'], 'approval')
+            self.assertIsNone(store.seen.get('%13', {}).get('dismissed'))
+
+            # 3. An approval prompt appearing during delivery when no ask existed before stays and is not dismissed.
+            store.asks.clear()
+            store.seen.clear()
+            store.quiet.clear()
+            self.reset_record()
+            self.send.side_effect = replace_with_approval
+            self.assertEqual(self.request('send')[0], 200)
+            current = store.ask('%13', HELPER)
+            self.assertIsNotNone(current)
+            self.assertEqual(current['kind'], 'approval')
+            self.assertIsNone(store.seen.get('%13', {}).get('dismissed'))
+            self.assertNotIn('%13', store.quiet)
 
     def test_send_checks_helper_availability_and_prompts(self):
         for agent in ('claude', 'codex'):

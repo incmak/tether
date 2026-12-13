@@ -21,6 +21,7 @@ import time
 import unicodedata
 
 from antigravity_provider import GEMINI_KEY, VERTEX
+import attention
 import optimizations
 import paths
 from agents import BOUND
@@ -372,6 +373,14 @@ def _helper(entries, pane):
                  if entry['id'] == pane and entry.get('agent') in AGENTS), None)
 
 
+def reply_ask_id(pane, thread):
+    """The current reply ask's id for this pane and thread, or None."""
+    if not thread:
+        return None
+    ask = attention.STORE.ask(pane, thread)
+    return ask['id'] if ask and ask.get('kind') == 'reply' else None
+
+
 def send_message(body, caller, entries, run, status, send, last_reply, lock, before_send=None, *, answered=False):
     """answered: refuse unless the helper is Idle and has replied since the last send (a reused test tab, B1149)."""
     pane = _pane(body)
@@ -391,7 +400,8 @@ def send_message(body, caller, entries, run, status, send, last_reply, lock, bef
             if record.get('helper_thread') is None and time.time() - record['sent_at'] < START_WAIT:
                 raise RuntimeError('That helper is still starting. Try again in a moment.')
             raise ValueError('That session has ended. Select another tab.')
-        if verified_thread(helper) is None:  # no write and no delivery until its conversation is confirmed
+        thread = verified_thread(helper)
+        if thread is None:  # no write and no delivery until its conversation is confirmed
             raise RuntimeError('That helper is still starting. Try again in a moment.')
         if not helper.get('writable'):
             raise RuntimeError('Messaging is unavailable for that helper.')
@@ -411,6 +421,7 @@ def send_message(body, caller, entries, run, status, send, last_reply, lock, bef
             if before_send is not None:
                 before_send(helper)
             restore = previous  # Once delivery starts, keep the verified bindings even if it fails.
+            ask_id = reply_ask_id(pane, thread)
             delivery = send(helper, message, state)
         except BaseException:
             try:
@@ -418,6 +429,8 @@ def send_message(body, caller, entries, run, status, send, last_reply, lock, bef
             except Exception:
                 pass
             raise
+    if ask_id is not None:
+        attention.STORE.clear(pane, thread, ask_id=ask_id)
     return 200, {'sent': True, 'pane': pane, 'delivery': delivery}
 
 

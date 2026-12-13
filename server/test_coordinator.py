@@ -20,6 +20,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import agent_coordinator_cli as cli
+import attention
 import audit
 import caller_pane
 import claude_hooks
@@ -286,6 +287,102 @@ class Commands(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'waits on a prompt'):
                 self.world.act('%1', action='send', pane='%2', message='go')
         self.assertEqual(self.world.sent, [])
+
+    def test_send_clears_peer_reply_ask_only_after_delivery(self):
+        peer_thread = '1f8fad5b-d9cb-469f-a165-70867728950e'
+        other_thread = '2f8fad5b-d9cb-469f-a165-70867728950e'
+        self.world.entries[2]['thread'] = peer_thread
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        store = attention.Attention(Path(temporary) / 'attention.json')
+        ask_reply = 'Which branch?\n\nNext: Reply 1A.\n\nNeeds you: yes'
+
+        def seed(thread=peer_thread, turn=1):
+            store.asks.clear()
+            store.turns.clear()
+            store.note_reply('%3', thread, ask_reply, turn, now=1000)
+            self.assertIsNotNone(store.ask('%3', thread))
+
+        with patch.object(attention, 'STORE', store):
+            seed(peer_thread, turn=1)
+            # Refused when caller is not coordinator.
+            with self.assertRaisesRegex(ValueError, 'not the coordinator'):
+                self.world.act('%1', action='send', pane='%3', message='Go ahead.')
+            self.assertIsNotNone(store.ask('%3', peer_thread))
+
+            self.world.act('%1', action='claim')
+
+            # Refused when target waits on a prompt.
+            self.world.states['%3'] = 'Approval'
+            with self.assertRaisesRegex(RuntimeError, 'waits on a prompt'):
+                self.world.act('%1', action='send', pane='%3', message='Go ahead.')
+            self.assertIsNotNone(store.ask('%3', peer_thread))
+            self.world.states['%3'] = 'Idle'
+
+            # Failed delivery keeps the ask.
+            self.world.fail = RuntimeError('tmux failed')
+            with self.assertRaisesRegex(RuntimeError, 'tmux failed'):
+                self.world.act('%1', action='send', pane='%3', message='Go ahead.')
+            self.assertIsNotNone(store.ask('%3', peer_thread))
+            self.world.fail = None
+
+            # Mismatched thread is not cleared.
+            seed(other_thread, turn=2)
+            self.assertTrue(self.world.act('%1', action='send', pane='%3', message='Go ahead.')['sent'])
+            self.assertIsNotNone(store.ask('%3', other_thread))
+
+            # Unbound / pending target never performs a wildcard clear.
+            seed(peer_thread, turn=3)
+            self.world.entries[2]['pending_conversation'] = True
+            self.assertTrue(self.world.act('%1', action='send', pane='%3', message='Go ahead.')['sent'])
+            self.assertIsNotNone(store.ask('%3', peer_thread))
+            self.world.entries[2].pop('pending_conversation')
+
+            # Delivered coordinator send clears the matching reply ask.
+            self.assertTrue(self.world.act('%1', action='send', pane='%3', message='Go ahead.')['sent'])
+            self.assertIsNone(store.ask('%3', peer_thread))
+            self.assertEqual(store.waiting(), [])
+
+    def test_send_keeps_ask_replaced_or_approval_added_during_delivery(self):
+        peer_thread = '1f8fad5b-d9cb-469f-a165-70867728950e'
+        self.world.entries[2]['thread'] = peer_thread
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        store = attention.Attention(Path(temporary) / 'attention.json')
+        approval_status = {'state': 'Approval', 'approval': {'text': 'Run deploy?'}}
+        self.world.act('%1', action='claim')
+
+        with patch.object(attention, 'STORE', store):
+            # 1. A newer reply ask arriving during delivery is preserved.
+            store.note_reply('%3', peer_thread, 'Old?\n\nNext: Reply 1A.\n\nNeeds you: yes', 1, now=1000)
+            old_id = store.ask('%3', peer_thread)['id']
+            base_send = self.world.send
+
+            def replace_with_newer_reply(entry, message, state=None, *, sender=None):
+                store.note_reply('%3', peer_thread, 'Newer?\n\nNext: Reply 2B.\n\nNeeds you: yes', 2, now=1010)
+                return base_send(entry, message, state, sender=sender)
+
+            with patch.object(self.world, 'send', side_effect=replace_with_newer_reply):
+                self.assertTrue(self.world.act('%1', action='send', pane='%3', message='Go ahead.')['sent'])
+            current = store.ask('%3', peer_thread)
+            self.assertIsNotNone(current)
+            self.assertNotEqual(current['id'], old_id)
+            self.assertEqual(current['next'], 'Reply 2B.')
+
+            # 2. An approval prompt appearing during delivery (with no ask before) stays and is not dismissed.
+            store.asks.clear()
+            store.seen.clear()
+            store.quiet.clear()
+
+            def add_approval(entry, message, state=None, *, sender=None):
+                store.observe([self.world.entries[2]], lambda _: approval_status, lambda _: ('', None))
+                return base_send(entry, message, state, sender=sender)
+
+            with patch.object(self.world, 'send', side_effect=add_approval):
+                self.assertTrue(self.world.act('%1', action='send', pane='%3', message='Go ahead.')['sent'])
+            current = store.ask('%3', peer_thread)
+            self.assertIsNotNone(current)
+            self.assertEqual(current['kind'], 'approval')
+            self.assertIsNone(store.seen.get('%3', {}).get('dismissed'))
+            self.assertNotIn('%3', store.quiet)
 
     def test_send_refuses_a_target_that_moves_after_validation(self):
         for change in ({'tmux_session': '$1'}, {'transcript': 'new-chat.jsonl'}):

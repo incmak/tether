@@ -16,6 +16,7 @@ import agent_tab_cli as cli
 import agent_tabs
 import answer_gate
 import antigravity_provider as agy_provider
+import attention
 import audit
 import auth
 import auto_resume
@@ -440,6 +441,26 @@ class AgentTabsTests(unittest.TestCase):
                          (409, {'error': 'That test tab is no longer running on Vertex AI. Start a new test tab.'}))
         self.test_save.assert_not_called()
         self.test_send.assert_not_called()
+
+    def test_reuse_test_tab_clears_reply_ask_only_after_delivery(self):
+        self.mock_test_starts()
+        helper = self.entries[1]
+        self.mark_test_tab(helper)
+        store = attention.Attention(self.root / 'attention.json')
+        store.note_reply('%13', THREAD, 'Ready for input.\n\nNext: Send the next test.\n\nNeeds you: yes', 1, now=1000)
+        self.assertIsNotNone(store.ask('%13', THREAD))
+        with patch.object(attention, 'STORE', store):
+            self.test_send.side_effect = RuntimeError('tmux failed')
+            self.assertEqual(self.start_test_tab()[0], 503)
+            self.assertIsNotNone(store.ask('%13', THREAD))
+
+            self.test_send.side_effect = None
+            self.test_send.return_value = 'submitted'
+            self.mark_test_tab(helper)
+            self.assertEqual(self.start_test_tab(), (200, {
+                'pane': '%13', 'name': 'Reviewer', 'reused': True, 'test': True, 'delivery': 'submitted'}))
+            self.assertIsNone(store.ask('%13', THREAD))
+            self.assertEqual(store.waiting(), [])
 
     def test_start_test_starts_a_new_tab_when_no_candidate_is_free(self):
         self.mock_test_starts()

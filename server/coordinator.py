@@ -374,8 +374,12 @@ def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, 
                 raise ValueError('That tab moved or started a new chat. Run tabs again.')
             state = _send_state(target, fresh_status)
             review_links.check_agent_send(target, run, error=COORDINATOR_REVIEWER_SEND)
+            target_thread = helper_tabs._thread(target)
+            ask_id = helper_tabs.reply_ask_id(target['id'], target_thread)
             # The chat names the coordinator as the sender of a long message (B1395).
             delivery = send(target, message, state, sender=helper_tabs.visible_name(live[pane]) or pane)
+        if ask_id is not None:
+            attention.STORE.clear(target['id'], target_thread, ask_id=ask_id)
         return 200, {'sent': True, 'pane': target['id'], 'name': name_of(target), 'delivery': delivery}
     raise ValueError('Unknown action.')
 
