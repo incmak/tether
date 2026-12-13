@@ -185,7 +185,7 @@ class LaunchFolderTests(unittest.TestCase):
         run = Mock(return_value=_ok())
         nonce_fifo = 'f' * 32
         agy_fifo_dir = self.root / f'pane-19-{nonce_fifo}'
-        agy_typed = f'agy --mode auto --settings \'{{"showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(agy_fifo_dir))}'
+        agy_typed = f'HOME={shlex.quote(str(paths.HOME))} agy --mode auto --settings \'{{"showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(agy_fifo_dir))}'
         with patch.object(paths, 'agy_hooks', return_value=self.root), \
                 patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce_fifo), \
                 patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}):
@@ -718,7 +718,7 @@ class LaunchIntegrationTests(unittest.TestCase):
             with patch.object(paths, 'agy_hooks', return_value=Path('relative/bad')), \
                     patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}), \
                     patch.object(terminal_input, 'shell_prompt',
-                                 side_effect=['$', '$', '$ agy --mode auto --settings \'{"showFeedbackSurvey":false}\'']):
+                                 side_effect=['$', '$', f'$ HOME={shlex.quote(str(paths.HOME))} agy --mode auto --settings \'{{"showFeedbackSurvey":false}}\'']):
                 terminal_input.start_agent(entry, 'antigravity', run=run)
             self.assertTrue(any('send-keys' in c.args[0] and c.args[0][-1] == 'Enter' for c in run.call_args_list))
 
@@ -742,7 +742,7 @@ class LaunchIntegrationTests(unittest.TestCase):
         nonce = 'e' * 32
         hooks_dir = self.root / f'pane-7-{nonce}'
         caller_args = ('--add-dir', '/work/extra', '--settings', '{"agentMode":"plan"}')
-        expected = f'agy --add-dir {shlex.quote(str(hooks_dir))} ' + shlex.join(caller_args)
+        expected = f'HOME={shlex.quote(str(paths.HOME))} agy --add-dir {shlex.quote(str(hooks_dir))} ' + shlex.join(caller_args)
         run = Mock(return_value=_ok())
         entry = {'id': '%7', 'agent': 'shell'}
         with patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}), \
@@ -751,7 +751,7 @@ class LaunchIntegrationTests(unittest.TestCase):
             terminal_input.start_agent(entry, 'antigravity', run=run, arguments=caller_args)
         load_call = next(c for c in run.call_args_list if 'load-buffer' in c.args[0])
         argv = shlex.split(load_call.kwargs['input'].decode())
-        self.assertEqual(argv, ['agy', '--add-dir', str(hooks_dir), '--add-dir', '/work/extra',
+        self.assertEqual(argv, [f'HOME={paths.HOME}', 'agy', '--add-dir', str(hooks_dir), '--add-dir', '/work/extra',
                                 '--settings', '{"agentMode":"plan"}'])
         # Failed launch cleans up the created hooks folder and unsets @tether_agy_launch.
         import types
@@ -882,7 +882,8 @@ class LaunchIntegrationTests(unittest.TestCase):
         cmd = terminal_input.antigravity_command(provider.VERTEX, mode='auto', hooks_dir=hooks_dir)
         argv = shlex.split(cmd)
         self.assertEqual(argv[-2:], ['--add-dir', str(hooks_dir)])
-        self.assertIn('agy_vertex.py', argv[2])
+        self.assertEqual(argv[0], f'TETHER_AGY_VERTEX_HOME={provider.VERTEX_HOME}')
+        self.assertIn('agy_vertex.py', argv[3])
 
         vertex_home = self.tmp / 'vertex-home'
         exec_calls = []

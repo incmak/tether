@@ -11,6 +11,7 @@ from uuid import uuid4
 import antigravity_accounts
 import antigravity_models
 import antigravity_provider
+import antigravity_trust
 import codex_models
 import codex_provider
 import helper_close
@@ -21,6 +22,7 @@ import paths
 import review_links
 import review_scope
 import sleep_state
+import terminal_input
 from terminal_input import PROFILE_NAME, UUID, antigravity_command, new_window_after
 
 
@@ -443,7 +445,7 @@ def agy_full_auto():
 
 
 def launch_command(entry, agent, path, name, *, context=False, profile=None, model=None, effort=None, credential=None,
-                   agent_started=False, hooks_dir=None):
+                   agent_started=False, hooks_dir=None, agy_settings=None, agy_home=None, agy_mode=None):
     """agent_started: an agent or a review opened this tab. Codex then hides its rate-limit model nudge, which nobody
     would answer (B1214). tether-codex adds the same flag on a resume in this pane (project_launch.agent_started_tab)."""
     if credential is not None and agent in ('claude', 'codex'):
@@ -464,7 +466,8 @@ def launch_command(entry, agent, path, name, *, context=False, profile=None, mod
         if agent_started:
             command += ' -c notice.hide_rate_limit_model_nudge=true'
     elif agent == 'antigravity':
-        command = antigravity_command(credential, full_auto=agent_started and agy_full_auto(), hooks_dir=hooks_dir)
+        command = antigravity_command(credential, mode=agy_mode, full_auto=agent_started and agy_full_auto(),
+                                      hooks_dir=hooks_dir, extra_settings=agy_settings, home=agy_home)
         if model is not None:
             command += f' --model {shlex.quote(model)}'
         if effort is not None:
@@ -476,7 +479,7 @@ def launch_command(entry, agent, path, name, *, context=False, profile=None, mod
 
 
 def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=None, worktree=None, owner=None, group=None,
-          name=None, by_user=False, entries=None):
+          name=None, by_user=False, entries=None, worktree_handle=None):
     """recent: returns source messages when context or a new reviewer needs them. name: the tab name (auto_stacks.py).
     group: None = the source tab's group; "" = Unstacked; a group id = that group (set before the launch command).
     by_user marks the tab as user-placed so auto stacks leave it alone."""
@@ -543,10 +546,28 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         agy_hooks.clear_launch(pane, run=run)
         hooks_dir = None
     try:
+        start_head = review_scope.head(folder) if review == 'source' else None
+        agent_started = owner is not None or review == 'new'
+        agy_home = None
+        agy_mode = None
+        agy_settings = None
+        if agent == 'antigravity':
+            agy_home = antigravity_trust.agy_home(credential)
+            # Resolve sandbox mode (including retries) BEFORE checking worktree identity and reading trust.
+            agy_mode = terminal_input._sandbox_mode(credential, agent_started and agy_full_auto())
+            if worktree_handle is not None:
+                agy_settings = antigravity_trust.session_settings(worktree_handle, credential=credential, home=agy_home) or None
         command = launch_command(entry, agent, path, name, context=context, profile=profile, model=body.get('model'),
                                  effort=effort, credential=credential,
-                                 agent_started=owner is not None or review == 'new', hooks_dir=hooks_dir)
-        start_head = review_scope.head(folder) if review == 'source' else None
+                                 agent_started=agent_started, hooks_dir=hooks_dir,
+                                 **({'agy_settings': agy_settings} if agy_settings else {}),
+                                 **({'agy_home': agy_home, 'agy_mode': agy_mode} if agent == 'antigravity' else {}))
+        # Final identity re-check immediately before send-keys (after sandbox retries and all launch prep).
+        if agy_settings and not antigravity_trust.verify_worktree(worktree_handle, agy_settings['trustedWorkspaces'][0]):
+            command = launch_command(entry, agent, path, name, context=context, profile=profile,
+                                     model=body.get('model'), effort=effort, credential=credential,
+                                     agent_started=agent_started, hooks_dir=hooks_dir,
+                                     agy_home=agy_home, agy_mode=agy_mode)
         # The pty buffers input even while the new shell starts.
         run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
         run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'], check=True, capture_output=True, timeout=5)
@@ -610,7 +631,7 @@ def first_task(value, models=None):
     return task
 
 
-def launch_in(pane, task, run=subprocess.run):
+def launch_in(pane, task, run=subprocess.run, *, worktree_handle=None):
     """Start the agent of a checked first task in a fresh pane (a new session's only tab). Returns the tab name."""
     import agy_hooks
     agent = task['agent']
@@ -629,8 +650,24 @@ def launch_in(pane, task, run=subprocess.run):
         agy_hooks.clear_launch(pane, run=run)
         hooks_dir = None
     try:
+        agy_home = None
+        agy_mode = None
+        agy_settings = None
+        if agent == 'antigravity':
+            agy_home = antigravity_trust.agy_home(credential)
+            # Resolve sandbox mode BEFORE checking worktree identity and reading trust.
+            agy_mode = terminal_input._sandbox_mode(credential, False)
+            if worktree_handle is not None:
+                agy_settings = antigravity_trust.session_settings(worktree_handle, credential=credential, home=agy_home) or None
         command = launch_command(None, agent, path, name, profile=profile, model=task.get('model'),
-                                 effort=task.get('effort'), credential=credential, hooks_dir=hooks_dir)
+                                 effort=task.get('effort'), credential=credential, hooks_dir=hooks_dir,
+                                 **({'agy_settings': agy_settings} if agy_settings else {}),
+                                 **({'agy_home': agy_home, 'agy_mode': agy_mode} if agent == 'antigravity' else {}))
+        # Final identity re-check immediately before send-keys.
+        if agy_settings and not antigravity_trust.verify_worktree(worktree_handle, agy_settings['trustedWorkspaces'][0]):
+            command = launch_command(None, agent, path, name, profile=profile, model=task.get('model'),
+                                     effort=task.get('effort'), credential=credential, hooks_dir=hooks_dir,
+                                     agy_home=agy_home, agy_mode=agy_mode)
         run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
         run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'], check=True, capture_output=True, timeout=5)
         if hooks_dir is not None:

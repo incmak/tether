@@ -1,5 +1,6 @@
 """Create worktrees for new tabs, without ever removing user work."""
 from contextlib import contextmanager
+import errno
 import os
 from pathlib import Path
 import re
@@ -41,6 +42,105 @@ def info(folder):
     return {'main': str(main), 'base': str(main.parent / (main.name + '-wt'))}
 
 
+class Worktree(dict):
+    """A newly created worktree dict (`branch`, `path`, `deps`) that retains an open O_DIRECTORY fd
+    and identity metadata (`dir_fd`, `identity`, `main`) until closed by `keeping()` or `close()`."""
+
+    def __init__(self, data, *, dir_fd=None, identity=None, main=None):
+        super().__init__(data)
+        self.dir_fd = dir_fd
+        self.identity = identity
+        self.main = main
+
+    def close(self):
+        fd = self.dir_fd
+        self.dir_fd = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __del__(self):
+        self.close()
+
+
+def _create_worktree_dir(base, name):
+    """Atomically create `base/name` (refusing any pre-existing file, empty dir, or symlink).
+
+    Returns `(base_fd, wt_fd, identity)` with an open O_DIRECTORY|O_NOFOLLOW fd on the newly
+    created directory, or `(None, None, None)` when `base` itself is a symlink (atomic mkdir
+    still refuses pre-existing paths, while trust will be refused without an identity).
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+    if not os.path.lexists(base):
+        try:
+            os.mkdir(base)
+        except FileExistsError:
+            pass
+    base_fd = wt_fd = None
+    try:
+        try:
+            base_fd = os.open(base, flags)
+        except OSError as exc:
+            # Linux returns ENOTDIR (macOS returns ELOOP) for O_DIRECTORY|O_NOFOLLOW on a symlink.
+            if not os.path.islink(base):
+                raise ValueError(f'{base} is not a folder.') from exc
+            try:
+                os.mkdir(base / name)
+            except FileExistsError as exists_exc:
+                raise ValueError(f'{base / name} already exists.') from exists_exc
+            return None, None, None
+        try:
+            os.mkdir(name, dir_fd=base_fd)
+        except FileExistsError as exists_exc:
+            raise ValueError(f'{base / name} already exists.') from exists_exc
+        try:
+            wt_fd = os.open(name, flags, dir_fd=base_fd)
+            info = os.fstat(wt_fd)
+            if info.st_uid != os.geteuid() or os.listdir(wt_fd):
+                os.close(wt_fd)
+                wt_fd = None
+                return base_fd, None, None
+            return base_fd, wt_fd, (info.st_dev, info.st_ino)
+        except OSError:
+            if wt_fd is not None:
+                try:
+                    os.close(wt_fd)
+                except OSError:
+                    pass
+            return base_fd, None, None
+    except BaseException:
+        for fd in (wt_fd, base_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        raise
+
+
+def _same_worktree_dir(base_fd, name, dir_fd, identity):
+    """True only when `base_fd/name` (without following symlinks) still resolves to `dir_fd` / `identity`."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+    reopened = None
+    try:
+        held = os.fstat(dir_fd)
+        if held.st_nlink <= 0 or (held.st_dev, held.st_ino) != identity:
+            return False
+        reopened = os.open(name, flags, dir_fd=base_fd)
+        current = os.fstat(reopened)
+        return (current.st_dev, current.st_ino) == identity
+    except OSError:
+        return False
+    finally:
+        if reopened is not None:
+            try:
+                os.close(reopened)
+            except OSError:
+                pass
+
+
 def create(folder, branch):
     if not isinstance(branch, str) or not branch:
         raise ValueError('Enter a branch name for the new worktree.')
@@ -67,19 +167,42 @@ def create(folder, branch):
     head = _git(main, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}')
     if head.returncode:
         raise ValueError('The repository has no commits yet.')
+    base_fd, dir_fd, identity = _create_worktree_dir(base, name)
     try:
-        added = _git(main, 'worktree', 'add', '-b', branch, '--', str(path), head.stdout.strip(),
-                     timeout=ADD_TIMEOUT)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f'Worktree creation timed out at {path}. Check it before retrying.') from exc
-    if added.returncode:
-        lines = added.stderr.strip().splitlines()
-        raise RuntimeError('Could not create the worktree: ' + (lines[-1] if lines else 'git failed.'))
+        try:
+            added = _git(main, 'worktree', 'add', '-b', branch, '--', str(path), head.stdout.strip(),
+                         timeout=ADD_TIMEOUT)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f'Worktree creation timed out at {path}. Check it before retrying.') from exc
+        if added.returncode:
+            lines = added.stderr.strip().splitlines()
+            raise RuntimeError('Could not create the worktree: ' + (lines[-1] if lines else 'git failed.'))
+        if base_fd is not None and dir_fd is not None and identity is not None:
+            if not _same_worktree_dir(base_fd, name, dir_fd, identity):
+                try:
+                    os.close(dir_fd)
+                except OSError:
+                    pass
+                dir_fd, identity = None, None
+    except BaseException:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        if base_fd is not None:
+            try:
+                os.close(base_fd)
+            except OSError:
+                pass
     try:
         deps = worktree_deps.install(path)
     except Exception as exc:
         deps = worktree_deps.failed(exc)
-    return {'branch': branch, 'path': str(path), 'deps': deps}
+    return Worktree({'branch': branch, 'path': str(path), 'deps': deps},
+                    dir_fd=dir_fd, identity=identity, main=main)
 
 
 def from_body(body, folder):
@@ -95,3 +218,6 @@ def keeping(made):
             raise
         raise RuntimeError(f'The worktree is ready at {made["path"]} on branch {made["branch"]}, '
                            f'but the agent did not start: {exc}') from exc
+    finally:
+        if isinstance(made, Worktree):
+            made.close()

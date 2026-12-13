@@ -9,6 +9,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import antigravity_provider as provider
 
 
+def _reject_symlinks(home):
+    """Refuse symlinks on existing ancestors of `home`, `home` itself, and its agy config folders."""
+    if not home.is_absolute() or '..' in home.parts:
+        raise OSError('Vertex home must be an absolute path without ".."')
+    for candidate in (home, home / '.gemini', home / '.gemini/antigravity-cli'):
+        if candidate.is_symlink():
+            raise OSError('Vertex home path must not be a symlink')
+    probe = home
+    while not os.path.lexists(probe) and probe.parent != probe:
+        probe = probe.parent
+    nofollow = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+    fd = os.open(probe.anchor, nofollow)
+    try:
+        for index, part in enumerate(probe.parts[1:]):
+            flags = (os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_CLOEXEC', 0)
+                     if sys.platform == 'darwin' and index == 0 and part in ('tmp', 'var')
+                     else nofollow)
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def main(args):
     try:
         vertex = provider.vertex_env()
@@ -27,11 +54,14 @@ def main(args):
         env = {name: value for name, value in os.environ.items()
                if name not in ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GEMINI_BASE_URL', 'DBUS_SESSION_BUS_ADDRESS')
                and not name.startswith('AGY_')}
-        home = provider.VERTEX_HOME.resolve()
-        if (home in (provider.paths.HOME.resolve(), Path.home().resolve())
-                or not (home / '.gemini/antigravity-cli').resolve().is_relative_to(home)):
+        home = provider.VERTEX_HOME
+        _reject_symlinks(home)
+        resolved = home.resolve()
+        if (resolved in (provider.paths.HOME.resolve(), Path.home().resolve())
+                or not (home / '.gemini/antigravity-cli').resolve().is_relative_to(resolved)):
             raise OSError
         home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _reject_symlinks(home)
         env.update(vertex, HOME=str(home), AGY_CLI_DISABLE_AUTO_UPDATE='1', AGY_CLI_FORCE_FILE_TOKEN_STORAGE='1')
         # Keep Tether's non-credential context stores reachable from the Vertex home while HOME/XDG stay isolated.
         env.setdefault('MOBILE_TMUX_CONFIG', str(provider.paths.CONFIG))

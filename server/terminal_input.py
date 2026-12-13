@@ -7428,9 +7428,31 @@ AGY_FULL_AUTO_FLAGS = ' --dangerously-skip-permissions --sandbox'
 AGY_TAB_SETTINGS = {'showFeedbackSurvey': False}
 
 
-def agy_settings_arg(**settings):
-    """One ` --settings JSON` argument with the session settings of every Tether agy tab, plus settings."""
-    return f' --settings {shlex.quote(json.dumps({**settings, **AGY_TAB_SETTINGS}, separators=(",", ":")))}'
+def _merge_agy_settings_layers(*layers):
+    merged = {}
+    for layer in layers:
+        if not layer:
+            continue
+        for key, value in layer.items():
+            if key == 'trustedWorkspaces' and isinstance(value, list) and isinstance(merged.get(key), list):
+                merged[key] = list(dict.fromkeys([*merged[key], *value]))
+            else:
+                merged[key] = value
+    return merged
+
+
+def agy_session_settings(*layers, **settings):
+    """Merge Antigravity --settings layers into one dict so exactly ONE --settings reaches agy (B1366/B1427/B1428).
+
+    Every Tether agy tab keeps AGY_TAB_SETTINGS (showFeedbackSurvey: False). trustedWorkspaces lists merge
+    in order without duplicates; later layers override earlier scalar keys.
+    """
+    return _merge_agy_settings_layers(*layers, settings, AGY_TAB_SETTINGS)
+
+
+def agy_settings_arg(*layers, **settings):
+    """One ` --settings JSON` argument with the session settings of every Tether agy tab, plus layers/settings."""
+    return f' --settings {shlex.quote(json.dumps(agy_session_settings(*layers, **settings), separators=(",", ":")))}'
 
 
 def _sandbox_mode(credential, full_auto, checks=3, pause=.5):
@@ -7449,35 +7471,176 @@ def _sandbox_mode(credential, full_auto, checks=3, pause=.5):
     return status['mode']
 
 
-def antigravity_command(credential, *, mode=None, full_auto=False, settings=True, hooks_dir=None):
-    """settings=False: the caller adds its own --settings (start_agent with a user --settings), so add none."""
+_AGY_VALUE_FLAGS = frozenset({
+    '-i', '--prompt-interactive',
+    '-p', '--print', '--prompt',
+    '-r', '--resume', '--conversation',
+    '-m', '--add-dir', '--agent', '--effort', '--input-format',
+    '--json-schema', '--log-file', '--mode', '--model',
+    '--output-format', '--print-timeout', '--project',
+})
+
+
+def _split_agy_settings_args(arguments):
+    """Scan caller Antigravity CLI arguments (respecting `--` and value-taking flags).
+
+    Returns `(settings_entries, has_mode, remaining)` where each item in `settings_entries` is
+    `(raw_value, consumed_tokens)` for a caller `--settings` flag and `remaining` omits them.
+    """
+    settings_entries = []
+    has_mode = False
+    remaining = []
+    args = list(arguments)
+    i = 0
+    n = len(args)
+    while i < n:
+        arg = args[i]
+        if arg == '--':
+            remaining.extend(args[i:])
+            break
+        if arg in _AGY_VALUE_FLAGS:
+            if arg == '--mode':
+                has_mode = True
+            remaining.append(arg)
+            if i + 1 < n:
+                remaining.append(args[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if arg.startswith('--mode='):
+            has_mode = True
+            remaining.append(arg)
+            i += 1
+            continue
+        if arg == '--settings' or arg.startswith('--settings='):
+            has_mode = True
+            if arg == '--settings':
+                if i + 1 >= n:
+                    raise ValueError('Missing value for --settings.')
+                raw = args[i + 1]
+                consumed = (arg, raw)
+                i += 2
+            else:
+                raw = arg.split('=', 1)[1]
+                consumed = (arg,)
+                i += 1
+            settings_entries.append((raw, consumed))
+            continue
+        remaining.append(arg)
+        i += 1
+    return settings_entries, has_mode, tuple(remaining)
+
+
+def _load_agy_settings_object(raw):
+    """Parse an inline JSON object or a safe absolute, non-symlink, user-owned regular JSON file."""
+    if raw.lstrip().startswith('{'):
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError(f'Invalid --settings value: {exc}') from exc
+        if not isinstance(parsed, dict):
+            raise ValueError('--settings must be a JSON object.')
+        return parsed
+    if not isinstance(raw, str) or not raw or '\0' in raw or not os.path.isabs(raw):
+        raise ValueError('Settings file path must be absolute.')
+    path = Path(raw)
+    if '..' in path.parts or not path.name or path.parent == path:
+        raise ValueError('Settings file path is unsafe.')
+    import antigravity_trust
+    try:
+        dir_fd = antigravity_trust._open_dir_walk(path.parent)
+    except antigravity_trust._Unsafe as exc:
+        raise ValueError(f'Unsafe settings directory: {exc}') from exc
+    if dir_fd is None:
+        raise ValueError('Settings file directory does not exist.')
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0)
+        try:
+            fd = os.open(path.name, flags, dir_fd=dir_fd)
+        except OSError as exc:
+            raise ValueError(f'Cannot safely open settings file: {exc}') from exc
+        with os.fdopen(fd, 'rb') as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError('Settings file is not a regular file.')
+            if info.st_uid != os.geteuid():
+                raise ValueError('Settings file is not owned by the current user.')
+            raw_bytes = handle.read()
+    finally:
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+    try:
+        parsed = json.loads(raw_bytes.decode('utf-8-sig'))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f'Invalid --settings value: {exc}') from exc
+    if not isinstance(parsed, dict):
+        raise ValueError('--settings must be a JSON object.')
+    return parsed
+
+
+def _check_single_line_command(command):
+    if any(ord(char) < 32 or ord(char) == 127 for char in command):
+        # The paste must read back as one shell line; a newline or other control character would not.
+        raise ValueError('The launch command must be one line without control characters.')
+
+
+def antigravity_command(credential, *, mode=None, full_auto=False, settings=True, hooks_dir=None,
+                        extra_settings=None, home=None, worktree_handle=None):
+    """Build the Antigravity launch command bound to one explicit HOME, optional hooks --add-dir,
+    and one merged --settings flag (B1366/B1427/B1428).
+
+    `settings=False`: for Google/Vertex, the caller supplies its own --settings so Tether adds none;
+    for GEMINI_KEY, Tether still passes explicit --tether-settings <json> (modelProvider + survey + any
+    extra layers) and agy_gemini.sh merges any caller --settings flag into a single --settings.
+    """
     if mode is None:
         mode = _sandbox_mode(credential, full_auto)
     if mode not in ('auto', 'default', 'preserve'):
         raise ValueError('Choose a supported Antigravity mode.')
     add_dir = f' --add-dir {shlex.quote(str(hooks_dir))}' if hooks_dir is not None else ''
+    import antigravity_trust
+    launch_home = home if home is not None else antigravity_trust.agy_home(credential)
+    layers = [extra_settings] if extra_settings else []
+    if worktree_handle is not None:
+        trust = antigravity_trust.session_settings(worktree_handle, credential=credential, home=launch_home)
+        if trust:
+            layers.append(trust)
     if credential is None:
-        command = LAUNCHERS['antigravity']
+        command = f'HOME={shlex.quote(str(launch_home))} {LAUNCHERS["antigravity"]}'
     elif credential == antigravity_provider.VERTEX:
-        command = f'python3 -I {shlex.quote(str(antigravity_provider.VERTEX_LAUNCHER))}'
+        command = (f'TETHER_AGY_VERTEX_HOME={shlex.quote(str(launch_home))} '
+                   f'python3 -I {shlex.quote(str(antigravity_provider.VERTEX_LAUNCHER))}')
     elif credential == antigravity_provider.GEMINI_KEY:
         script = Path(__file__).with_name('agy_gemini.sh')
         import spend_guard
-        # The proxy writes the spend ledger that the cost guard counts (B1203 phase 3a).
-        prefix = 'TETHER_AGY_DEFAULT_MODE=1 ' if mode == 'default' else ''
-        command = (f'{prefix}{spend_guard.LEDGER_ENV}={shlex.quote(str(spend_guard.gemini_ledger()))} '
-                   f'sh {shlex.quote(str(script))} {shlex.quote(str(antigravity_provider.KEY_FILE))}')
+        merged = agy_session_settings(
+            *layers,
+            {'modelProvider': 'gemini'},
+            {'agentMode': ''} if mode == 'default' else None,
+        )
+        # Always bind HOME and pass merged settings as an explicit CLI argument (--tether-settings <json>)
+        # so agy_gemini.sh never reads settings from the environment.
+        command = (
+            f'HOME={shlex.quote(str(launch_home))} '
+            f'{spend_guard.LEDGER_ENV}={shlex.quote(str(spend_guard.gemini_ledger()))} '
+            f'sh {shlex.quote(str(script))} {shlex.quote(str(antigravity_provider.KEY_FILE))} '
+            f'--tether-settings {shlex.quote(json.dumps(merged, separators=(",", ":")))}'
+        )
         return f'{command} --mode auto{AGY_FULL_AUTO_FLAGS if full_auto else ""}{add_dir}' if mode == 'auto' else command + add_dir
     else:
         raise ValueError('Choose a supported Antigravity credential.')
     if mode == 'auto':
-        return f'{command} --mode auto{agy_settings_arg()}{AGY_FULL_AUTO_FLAGS if full_auto else ""}{add_dir}'
+        return f'{command} --mode auto{agy_settings_arg(*layers)}{AGY_FULL_AUTO_FLAGS if full_auto else ""}{add_dir}'
     if mode == 'default':
-        return command + agy_settings_arg(agentMode='') + add_dir
-    return (command + agy_settings_arg() if settings else command) + add_dir
+        return command + agy_settings_arg(*layers, agentMode='') + add_dir
+    return (command + agy_settings_arg(*layers) if settings else command) + add_dir
 
 
-def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(), credential=None):
+def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(), credential=None,
+                worktree_handle=None):
     """Type the agent's launch command at the pane's idle shell prompt. profile: a Codex profile (`codex -p foundry`); None = the plan."""
     import agy_hooks
     command = LAUNCHERS.get(agent)
@@ -7487,21 +7650,73 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
         if agent != 'codex' or not PROFILE_NAME.fullmatch(profile):
             raise ValueError('Choose a supported Codex provider.')
         command += ' -p ' + profile
-    has_settings = False
-    has_mode = False
+    agy_build = None
+    agy_trust_wt = None
     if agent == 'antigravity':
-        # The user's --mode or --settings wins over Tether's mode. A user --settings can be a file, so Tether adds no
-        # second one; with a user --mode only, the tab still gets the survey setting (B1362).
-        has_settings = any(arg == '--settings' or arg.startswith('--settings=') for arg in arguments)
-        has_mode = has_settings or any(arg == '--mode' or arg.startswith('--mode=') for arg in arguments)
-        command = antigravity_command(credential, mode='preserve' if has_mode else None, settings=not has_settings)
+        if credential not in (None, antigravity_provider.VERTEX, antigravity_provider.GEMINI_KEY):
+            raise ValueError('Choose a supported Antigravity credential.')
+        # The user's --mode or --settings wins over Tether's mode. Merge caller --settings (JSON or file,
+        # one or more flags) with worktree trust and Gemini provider settings through one helper so exactly
+        # ONE --settings reaches agy; a single caller --settings without worktree trust on Google/Vertex
+        # stays untouched so non-existent mock paths still pass through (B1362/B1366/B1427/B1428).
+        orig_arguments = tuple(arguments)
+        settings_entries, has_mode, stripped_args = _split_agy_settings_args(orig_arguments)
+        agy_mode = 'preserve' if has_mode else _sandbox_mode(credential, False)
+        import antigravity_trust
+        launch_home = antigravity_trust.agy_home(credential)
+        trust = (antigravity_trust.session_settings(worktree_handle, credential=credential, home=launch_home)
+                 if worktree_handle is not None else {})
+        agy_trust_wt = trust['trustedWorkspaces'][0] if trust else None
+
+        caller_extra = None
+        gemini_passthrough_args = stripped_args
+        merge_for_non_gemini = len(settings_entries) >= 2 or (len(settings_entries) == 1 and bool(trust))
+        if settings_entries and (credential == antigravity_provider.GEMINI_KEY or merge_for_non_gemini):
+            try:
+                parsed_layers = [_load_agy_settings_object(raw) for raw, _ in settings_entries]
+            except ValueError:
+                # Refuse relative, symlinked, foreign-owned, or unreadable caller settings files:
+                # launch without session trust and pass caller settings through unchanged.
+                trust = {}
+                agy_trust_wt = None
+                caller_extra = None
+                gemini_passthrough_args = orig_arguments
+            else:
+                caller_extra = _merge_agy_settings_layers(*parsed_layers)
+                gemini_passthrough_args = stripped_args
+
+        def build_agy_command(trust_layer, *, hooks_dir=None):
+            if credential == antigravity_provider.GEMINI_KEY:
+                use_settings = True
+                used_args = gemini_passthrough_args
+                combined = _merge_agy_settings_layers(caller_extra, trust_layer) or None
+            elif settings_entries and caller_extra is not None:
+                use_settings = True
+                used_args = stripped_args
+                combined = _merge_agy_settings_layers(caller_extra, trust_layer) or None
+            elif settings_entries:
+                use_settings = False
+                used_args = orig_arguments
+                combined = None
+            else:
+                use_settings = True
+                used_args = orig_arguments
+                combined = trust_layer
+            cmd = antigravity_command(
+                credential, mode=agy_mode, settings=use_settings,
+                hooks_dir=hooks_dir, extra_settings=combined, home=launch_home,
+            )
+            if used_args:
+                cmd += ' ' + shlex.join(used_args)
+            return cmd
+
+        agy_build = build_agy_command
+        command = build_agy_command(trust or None)
     elif credential is not None:
         raise ValueError('Choose a supported Antigravity credential.')
-    arg_suffix = (' ' + shlex.join(arguments)) if arguments else ''
-    command += arg_suffix
-    if any(ord(char) < 32 or ord(char) == 127 for char in command):
-        # The paste must read back as one shell line; a newline or other control character would not.
-        raise ValueError('The launch command must be one line without control characters.')
+    elif arguments:
+        command += ' ' + shlex.join(arguments)
+    _check_single_line_command(command)
     prompt = idle_shell_prompt(entry, run)
     if prompt is None:
         raise RuntimeError('There is terminal input or an unrecognized shell prompt. Clear it before starting an agent.')
@@ -7509,18 +7724,32 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
     if agent == 'antigravity':
         hooks_dir = agy_hooks.prepare_launch(entry['id'], run=run)
         if hooks_dir is not None:
-            candidate = (command[:-len(arg_suffix)] if arg_suffix else command) + f' --add-dir {shlex.quote(str(hooks_dir))}' + arg_suffix
+            trust_layer = {'trustedWorkspaces': [agy_trust_wt]} if agy_trust_wt is not None else None
+            candidate = agy_build(trust_layer, hooks_dir=hooks_dir)
             if any(ord(char) < 32 or ord(char) == 127 for char in candidate):
                 agy_hooks._warn('agy_hooks: hooks path contains control characters; launching without hooks')
                 agy_hooks.clear_launch(entry['id'], run=run)
                 hooks_dir = None
             else:
                 command = candidate
+    if agy_trust_wt is not None:
+        import antigravity_trust
+        if not antigravity_trust.verify_worktree(worktree_handle, agy_trust_wt):
+            command = agy_build(None, hooks_dir=hooks_dir)
+            _check_single_line_command(command)
+            agy_trust_wt = None
     buffer = 'tmux-mobile-launch-' + uuid.uuid4().hex
     try:
         run([paths.TMUX, 'load-buffer', '-b', buffer, '-'], input=command.encode(), check=True, capture_output=True, timeout=5)
         if shell_prompt(entry, run) != prompt:
             raise RuntimeError('The shell input changed. Try again after clearing its draft.')
+        if agy_trust_wt is not None:
+            import antigravity_trust
+            if not antigravity_trust.verify_worktree(worktree_handle, agy_trust_wt):
+                command = agy_build(None, hooks_dir=hooks_dir)
+                _check_single_line_command(command)
+                agy_trust_wt = None
+                run([paths.TMUX, 'load-buffer', '-b', buffer, '-'], input=command.encode(), check=True, capture_output=True, timeout=5)
         run([paths.TMUX, 'paste-buffer', '-p', '-d', '-b', buffer, '-t', entry['id']], check=True, capture_output=True, timeout=5)
         deadline = time.monotonic() + 2
         while True:

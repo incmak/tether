@@ -43,12 +43,21 @@ case "$token" in
 esac
 [ "${#token}" -eq 43 ] || bad_handoff
 
-# B1362: no feedback survey in Tether tabs (terminal_input.AGY_TAB_SETTINGS).
-settings='{"modelProvider":"gemini","showFeedbackSurvey":false}'
-if [ "${TETHER_AGY_DEFAULT_MODE-}" = "1" ]; then
+# B1362/B1366/B1428: one --settings flag reaches agy (terminal_input.agy_session_settings).
+# Never read settings from the environment: accept only an explicit --tether-settings <json> argument.
+if [ "${1-}" = "--tether-settings" ]; then
+    if [ "$#" -lt 2 ] || [ -z "${2-}" ]; then
+        echo 'Missing value for --tether-settings.' >&2
+        exit 1
+    fi
+    settings=$2
+    shift 2
+elif [ "${TETHER_AGY_DEFAULT_MODE-}" = "1" ]; then
     settings='{"modelProvider":"gemini","agentMode":"","showFeedbackSurvey":false}'
+else
+    settings='{"modelProvider":"gemini","showFeedbackSurvey":false}'
 fi
-unset TETHER_AGY_DEFAULT_MODE
+unset TETHER_AGY_DEFAULT_MODE TETHER_AGY_SETTINGS
 GEMINI_API_KEY=$token GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:$port
 export GEMINI_API_KEY GOOGLE_GEMINI_BASE_URL
 
@@ -63,7 +72,7 @@ for arg in "$@"; do
         --) break ;;
         --settings|--settings=*) has_settings=1; break ;;
         -i|--prompt-interactive|-p|--print|--prompt|-r|--resume|--conversation|\
-        --add-dir|--agent|--effort|--input-format|--json-schema|--log-file|\
+        -m|--add-dir|--agent|--effort|--input-format|--json-schema|--log-file|\
         --mode|--model|--output-format|--print-timeout|--project)
             skip_next=1 ;;
     esac
@@ -77,13 +86,15 @@ VALUE_FLAGS = {
     "-i", "--prompt-interactive",
     "-p", "--print", "--prompt",
     "-r", "--resume", "--conversation",
-    "--add-dir", "--agent", "--effort", "--input-format",
+    "-m", "--add-dir", "--agent", "--effort", "--input-format",
     "--json-schema", "--log-file", "--mode", "--model",
     "--output-format", "--print-timeout", "--project",
 }
 base = json.loads(sys.argv[1])
+if not isinstance(base, dict):
+    sys.exit("Error: invalid Tether settings payload")
 args = sys.argv[2:]
-merged = dict(base)
+layers = []
 rest = []
 i = 0
 while i < len(args):
@@ -118,7 +129,15 @@ while i < len(args):
         sys.exit(f"Error: invalid --settings value: {exc}")
     if not isinstance(obj, dict):
         sys.exit("Error: --settings must be a JSON object")
-    merged.update(obj)
+    layers.append(obj)
+merged = dict(base)
+for layer in layers:
+    for key, value in layer.items():
+        if key == "trustedWorkspaces" and isinstance(value, list) and isinstance(merged.get(key), list):
+            merged[key] = list(dict.fromkeys([*merged[key], *value]))
+        else:
+            merged[key] = value
 merged["modelProvider"] = "gemini"
+merged["showFeedbackSurvey"] = False
 os.execvp("agy", ["agy", "--settings", json.dumps(merged, separators=(",", ":"), allow_nan=False), *rest])
 ' "$settings" "$@"

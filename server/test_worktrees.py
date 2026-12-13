@@ -171,7 +171,7 @@ class WorktreeTests(unittest.TestCase):
         path = self.base / 'feature-fails'
         def run(args, **kwargs):
             if 'add' in args:
-                path.mkdir(parents=True)
+                path.mkdir(parents=True, exist_ok=True)
                 if timeout:
                     raise subprocess.TimeoutExpired(args, 120)
                 return subprocess.CompletedProcess(args, 1, '', 'first line\nlast error\n')

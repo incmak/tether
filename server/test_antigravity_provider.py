@@ -386,7 +386,7 @@ class AntigravityProviderTest(unittest.TestCase):
         launcher = self.folder / "script folder/it's agy.py"
         with patch.object(provider, 'VERTEX_LAUNCHER', launcher):
             command = terminal_input.antigravity_command(provider.VERTEX)
-        self.assertEqual(shlex.split(command), ['python3', '-I', str(launcher), '--settings', '{"agentMode":"","showFeedbackSurvey":false}'])
+        self.assertEqual(shlex.split(command), [f'TETHER_AGY_VERTEX_HOME={provider.VERTEX_HOME}', 'python3', '-I', str(launcher), '--settings', '{"agentMode":"","showFeedbackSurvey":false}'])
 
     def test_vertex_snapshot_has_billing_without_consumer_quota_or_banner(self):
         entry = {'id': '%1', 'agent': 'antigravity', 'thread': 'thread-1', 'process_start': '42',
@@ -422,14 +422,17 @@ class AntigravityProviderTest(unittest.TestCase):
         import spend_guard
         nonce = 'a' * 32
         hooks_dir = paths.agy_hooks() / f'pane-1-{nonce}'
-        # The proxy gets the cost guard's ledger folder in the environment (B1203 phase 3a).
-        words = ['TETHER_AGY_DEFAULT_MODE=1', f'{spend_guard.LEDGER_ENV}={spend_guard.gemini_ledger()}',
-                 'sh', str(script), str(self.key), '--add-dir', str(hooks_dir)]
-        command = shlex.join(words)
-        with patch.object(terminal_input, '__file__', str(script.with_name('terminal_input.py'))), \
-                patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce), \
-                patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', '$ ' + command]):
-            terminal_input.start_agent(entry, 'antigravity', run=run, credential='gemini-key')
+        # The proxy gets the cost guard's ledger folder and explicit HOME/settings in the environment (B1203/B1427/B1428).
+        words = [f'HOME={provider.paths.HOME}',
+                 f'{spend_guard.LEDGER_ENV}={spend_guard.gemini_ledger()}',
+                 'sh', str(script), str(self.key), '--tether-settings',
+                 '{"modelProvider":"gemini","agentMode":"","showFeedbackSurvey":false}',
+                 '--add-dir', str(hooks_dir)]
+        with patch.object(terminal_input, '__file__', str(script.with_name('terminal_input.py'))):
+            command = terminal_input.antigravity_command('gemini-key', mode='default', hooks_dir=hooks_dir)
+            with patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce), \
+                    patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', '$ ' + command]):
+                terminal_input.start_agent(entry, 'antigravity', run=run, credential='gemini-key')
         load_call = next(call for call in run.call_args_list if 'load-buffer' in call.args[0])
         typed = load_call.kwargs['input'].decode()
         self.assertEqual(shlex.split(typed), words)

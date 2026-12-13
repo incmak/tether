@@ -5373,7 +5373,9 @@ class Handler(BaseHTTPRequestHandler):
                     failed = None
                     if task:
                         try:
-                            delegate.launch_in(pane, task)
+                            delegate.launch_in(pane, task,
+                                               **({'worktree_handle': made}
+                                                  if made and task.get('agent') == 'antigravity' else {}))
                         except (OSError, ValueError, subprocess.SubprocessError) as exc:
                             failed = str(exc) or 'The first task did not start.'
                 self.respond(201, {'session': result.stdout.strip(), 'name': body['name'], **({'pane': pane} if task else {}),
@@ -5624,7 +5626,9 @@ class Handler(BaseHTTPRequestHandler):
                             place['group'] = stack['id'] if stack else body['group']
                         pane, name = delegate.start(entry, body, folder if folder and os.path.isdir(folder) else str(paths.HOME),
                                                     run=subprocess.run, recent=lambda: marked_snapshot(entry).get('messages') or [],
-                                                    by_user=True, **({'entries': entries} if body.get('agent') == 'antigravity' else {}),
+                                                    by_user=True,
+                                                    **({'entries': entries, **({'worktree_handle': made} if made else {})}
+                                                       if body.get('agent') == 'antigravity' else {}),
                                                     **place)
                     except Exception:
                         if stack:

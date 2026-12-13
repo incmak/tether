@@ -891,7 +891,7 @@ class SessionControlTests(unittest.TestCase):
         self.assertEqual(terminal.LAUNCHERS, {'codex': 'codex', 'claude': 'claude', 'antigravity': 'agy'})
         nonce = 'a' * 32
         hooks_dir = paths.agy_hooks() / f'pane-1-{nonce}'
-        agy_cmd = f'agy --settings \'{{"agentMode":"","showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(hooks_dir))}'
+        agy_cmd = terminal.antigravity_command(None, mode='default', hooks_dir=hooks_dir)
         with patch.object(terminal.antigravity_provider, 'sandbox_status',
                           return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}), \
                 patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce):
@@ -918,10 +918,10 @@ class SessionControlTests(unittest.TestCase):
         entry = {'id': '%1', 'agent': 'shell'}
         nonce = 'b' * 32
         hooks_dir = paths.agy_hooks() / f'pane-1-{nonce}'
-        agy_cmd = f'agy --settings \'{{"agentMode":"","showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(hooks_dir))}'
         def run(argv, **kwargs):
             return subprocess.CompletedProcess(argv, 0, stdout='')
         # Delayed echo: initial, pre-paste check, poll 1 (not arrived yet), poll 2 (arrived with extra spacing)
+        agy_cmd = terminal.antigravity_command(None, mode='default', hooks_dir=hooks_dir)
         with patch.object(terminal.antigravity_provider, 'sandbox_status',
                           return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}), \
              patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce), \

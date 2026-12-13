@@ -584,7 +584,9 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                                             recent=lambda: snapshot(caller).get('messages') or [],
                                             cwd=made['path'], worktree=made['branch'],
                                             owner=owner, group=group,
-                                            name=title, **({'entries': fresh} if request['agent'] == 'antigravity' else {}))
+                                            name=title,
+                                            **({'entries': fresh, 'worktree_handle': made}
+                                               if request['agent'] == 'antigravity' else {}))
         audit.record('tab.start', f"Started tab {name} ({request['agent']})", pane=pane)
         undo.record_tab_start(pane, run)
         warning = (antigravity_accounts.mismatch_warning(fresh, run=run)
