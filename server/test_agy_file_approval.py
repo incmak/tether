@@ -348,7 +348,8 @@ class FileChooserKeyTests(ChooserHarness):
                 shown = self.show(name, text)
                 self.assertFalse(shown['actionable'])
                 self.assertEqual(shown['screenKeys'], [])
-        self.assertNotIn('screenKeys', self.show('create_120'))
+        # B1415: an actionable file card offers no raw key either; its buttons answer and Open terminal does the rest.
+        self.assertEqual(self.show('create_120')['screenKeys'], [])
 
     def test_approve_presses_enter_on_the_one_time_row(self):
         for name in (*CARDS, 'command_120'):
@@ -366,10 +367,11 @@ class FileChooserKeyTests(ChooserHarness):
                 self.assertEqual(self.keys, ['Down', 'Enter'])
 
     def test_no_selected_without_tab_amend_gets_no_enter(self):
-        # The screen after Down must be the chooser agy draws; a footer without "tab Amend" is unknown.
+        # The screen after Down must be the chooser agy draws; a footer without "tab Amend" is unknown. Since B1415 r2
+        # #4 the cursor rule refuses it first: on a diff chooser the footer must match the marked row.
         shown = self.show('create_120')
         self.frames[1] = self.frames[1].replace(' · tab Amend', '', 1)
-        with self.assertRaisesRegex(RuntimeError, 'approval'):
+        with self.assertRaisesRegex(RuntimeError, r'question changed.*Antigravity CLI 1\.5\.30'):
             terminal.respond_approval(self.entry, shown['id'], choice=2, run=self.run_tmux)
         self.assertEqual(self.keys, ['Down'])
 
@@ -397,20 +399,25 @@ class FileChooserKeyTests(ChooserHarness):
         for kwargs in ({'action': 'approve'}, {'choice': 1}, {'choice': 2}):
             with self.subTest(**kwargs):
                 self.keys.clear()
-                with self.assertRaisesRegex(RuntimeError, r'Antigravity CLI 1\.5\.30 may have changed the screen'):
+                with self.assertRaisesRegex(RuntimeError, r'Tether knows this question from Antigravity CLI 1\.5\.30\.$'):
                     terminal.respond_approval(self.entry, shown['id'], run=self.run_tmux, **kwargs)
                 self.assertEqual(self.keys, [])
 
-    def test_raw_keys_need_the_whole_chooser(self):
-        for name in CARDS:
-            with self.subTest(name=name):
-                self.show(name)
-                terminal.require_antigravity_key_screen(self.entry, '1', run=self.run_tmux)
-        for change in ('unknown footer hint', 'unknown one-time row', 'no rule'):
-            with self.subTest(change=change):
-                self.show('create_120', MISMATCHES[change](screen('create_120')))
-                with self.assertRaises(terminal.AntigravityScreenUnreadable):
-                    terminal.require_antigravity_key_screen(self.entry, '1', run=self.run_tmux)
+    def test_no_raw_key_reaches_a_file_chooser(self):
+        # B1415: a raw key has no approval id, so it could answer a file the card does not show. Every file chooser,
+        # whole or changed, refuses raw keys and names the version; Open terminal reaches any row.
+        cases = [(name, None) for name in CARDS]
+        cases += [(change, MISMATCHES[change](screen('create_120')))
+                  for change in ('unknown footer hint', 'unknown one-time row', 'no rule')]
+        for name, text in cases:
+            for key in ('1', 'Enter', 'Down'):
+                with self.subTest(name=name, key=key):
+                    self.show(name if text is None else 'create_120', text)
+                    self.keys.clear()
+                    with self.assertRaisesRegex(terminal.AntigravityFileKeyRefused,
+                                                r'open the terminal\. Tether knows this question from Antigravity CLI 1\.5\.30\.$'):
+                        terminal.require_antigravity_key_screen(self.entry, key, run=self.run_tmux)
+                    self.assertEqual(self.keys, [])
 
     def test_a_known_status_in_accept_edits_mode_takes_answers(self):
         # Review r2 #2: the mode name has a hyphen. Command screens of 1.5.25 and 1.5.30 and the file choosers answer.

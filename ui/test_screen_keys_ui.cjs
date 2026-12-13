@@ -47,7 +47,7 @@ async function main() {
         await page.emulateMedia({ reducedMotion: 'reduce' })
         await page.routeWebSocket('**/*', socket => socket.close())
         const errors = [], writes = []
-        let active = permissions, shownHeads = null, agent = 'claude'
+        let active = permissions, shownHeads = null, agent = 'claude', bang = null, approval = null
         const prefs = prefsStore({ prefs: { uiUsage: false, sidePins: [{ pane: pinned.id }] } })
         page.on('pageerror', error => errors.push(error.message))
         await page.route('**/*', async route => {
@@ -66,7 +66,7 @@ async function main() {
               const pin = url.searchParams.get('session') === pinned.id
               const target = pin ? pinned : { ...pane, agent }
               const attention = pin ? { ...permissions, screenPrompt: 'pinned-prompt' } : active
-              return route.fulfill({ json: { ...target, session: target.id, messages: [], earlier: 0, busy: false, attention } })
+              return route.fulfill({ json: { ...target, session: target.id, messages: [], earlier: 0, busy: !!bang, attention, ...(pin ? {} : { bang, approval }) } })
             }
             if (endpoint === 'footer') return route.fulfill({ json: { observed: true, holdEpoch: pane.holdEpoch, heads_up: shownHeads } })
             return route.fulfill({ json: replies[endpoint] ?? {} })
@@ -130,7 +130,18 @@ async function main() {
         await openMenu()
         assert(await menu.getByRole('button', { name: /^Esc/ }).isDisabled())
         assert.equal(writes.length, 4, 'unbound controls send no key')
+        // B1415 r2 #3: Claude maps a card with no screen binding to [] keys; Ctrl+C still works there.
         await postKey(menu.getByRole('button', { name: /^Ctrl\+C/ }), { ...scope, key: 'C-c' })
+
+        // Stop on a running ! command sends Ctrl+C, also under a Claude card with no binding.
+        bang = { command: 'sleep 30', seconds: 3, output: '' }
+        await visit()
+        const stop = page.getByRole('button', { name: 'Stop this command' })
+        await stop.waitFor()
+        await fits(stop)
+        if (shots) await page.screenshot({ path: path.join(shots, `bang-stop-${width}.png`) })
+        await postKey(stop, { ...scope, key: 'C-c' })
+        bang = null
 
         active = null
         shownHeads = headsUp
@@ -152,8 +163,24 @@ async function main() {
         await visit()
         await openMenu()
         await postKey(menu.getByRole('button', { name: /^Enter/ }), { ...scope, key: 'Enter' })
+
+        // An Antigravity approval card with no keys takes no raw key, Ctrl+C neither (the server refuses each one).
+        agent = 'antigravity'
+        active = null
+        approval = { id: 'agy-run-1', text: 'Run this command?\n\nsleep 2', actionable: true, showWhole: true, screenKeys: [],
+          options: [{ id: 1, text: 'Yes, run command', selected: true }, { id: 2, text: 'No, cancel' }],
+          answers: { approve: 1, reject: 2 } }
+        const before = writes.length
+        await visit()
+        await page.getByText('Run this command?').first().waitFor()
+        await openMenu()
+        assert(await menu.getByRole('button', { name: /^Ctrl\+C/ }).isDisabled())
+        assert(await menu.getByRole('button', { name: /^Enter/ }).isDisabled())
+        await menu.getByRole('button', { name: /^Ctrl\+C/ }).dispatchEvent('click')
+        assert.equal(writes.length, before, 'no raw key reaches an agy approval card')
+        approval = null
         assert.deepEqual(errors, [])
-        console.log(`Screen keys at ${width}px: permissions, pinned reply, menu, mixed versions, heads-up and Codex passed`)
+        console.log(`Screen keys at ${width}px: permissions, pinned reply, menu, mixed versions, Claude Ctrl+C and ! Stop, heads-up, Codex and agy card passed`)
       } finally {
         await context.close()
       }

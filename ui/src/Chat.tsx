@@ -898,7 +898,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const bridge = bridgeOf(dockAttention)
   const screenCard = bridge ? null : (data?.approval as Approval | null) ?? dockAttention
   const screenKeys = screenKeysFor(activePane.agent, screenCard)
-  const allowsKey = (key: string) => key === 'C-c' || screenKeys === undefined || screenKeys.includes(key)
+  // Ctrl+C always works (Claude maps a missing binding to [], and Stop on a running ! command sends it), except on an
+  // Antigravity approval card, which takes no raw key at all: the server refuses each one there (B1415 r1 #5, r2 #3).
+  const agyApprovalNoKeys = activePane.agent === 'antigravity' && !!data?.approval && screenCard === data.approval
+    && Array.isArray(screenKeys) && !screenKeys.length
+  const allowsKey = (key: string) => (key === 'C-c' && !agyApprovalNoKeys) || screenKeys === undefined || screenKeys.includes(key)
   // Files dragged in from the desktop attach to this chat's composer (chatDrop.ts).
   const { dropping, fileDrop } = useFileDrop(activePane.id, dropRefusal({ agent: activePane.agent, writable: activePane.writable && writable }, draft, !!data), setToast)
   // The name the tab shows: the pane's own name, else the session's (a bare number is not a name).

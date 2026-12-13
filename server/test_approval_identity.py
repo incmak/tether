@@ -29,6 +29,24 @@ SCREENS = {
     'codex': 'codex_0.172.0_canary/approval-120.ansi',
     'antigravity': 'antigravity_1.5.22_working/approval_command.ansi',
 }
+
+
+def agy_note(screen):
+    """The version note of a refusal on this 1.5.25 tab. On any question with numbered rows (B1415) it names the
+    version agy reports and 1.5.30, the version Tether checked; on a screen with no question it names 1.5.29."""
+    card = terminal.approval(screen, agent='antigravity')
+    question = card or terminal.agy_question_on_screen(screen.splitlines())
+    # B1415 r2 #5: a chooser Tether knows by its words, such as one with a renamed row, takes that chooser's note on
+    # every route, as the raw key route gives it.
+    if card and card['_agy_question'] or question and terminal.agy_question_words({}, screen):
+        return r'Tether knows this question from Antigravity CLI 1\.5\.30\. This tab runs Antigravity CLI 1\.5\.25\.$'
+    if terminal.agy_question_on_screen(screen.splitlines()):
+        # B1415 r1 #6: a question Tether does not know, such as a renamed row, names 1.5.30 too, never 1.5.29.
+        return (r"This tab runs Antigravity CLI 1\.5\.25\. "
+                r"Tether checked Antigravity's questions on Antigravity CLI 1\.5\.30\.$")
+    return r'Antigravity CLI 1\.5\.25 may have changed the screen\. Tether recognizes Antigravity CLI 1\.5\.29\.$'
+
+
 ANTIGRAVITY_COMMANDS = ('antigravity_1.5.25_approval/command_120.ansi',
                         'antigravity_1.5.25_approval/command_50.ansi')
 PLAIN_APPROVAL = 'Command: echo hello\nDo you want to proceed?\n❯ 1. Yes\n  2. No'
@@ -331,7 +349,8 @@ class ApprovalIdentityTests(unittest.TestCase):
 
                 with patch.object(terminal.time, 'sleep', side_effect=AssertionError('Cursor moved immediately')):
                     terminal.respond_approval(self.entry, identifier, choice=4, run=run)  # the app's Deny row
-                self.assertEqual(trace, [0, 0, 'Down', 1, 1, 'Down', 2, 2, 'Down', 3, 3, 'Enter'])
+                # Each read is two captures: the check, then the capture after observe (B1415).
+                self.assertEqual(trace, [0, 0, 0, 0, 'Down', 1, 1, 1, 1, 'Down', 2, 2, 2, 2, 'Down', 3, 3, 3, 3, 'Enter'])
 
     def test_antigravity_command_refuses_stale_id_changed_screen_or_moved_cursor(self):
         for path in ANTIGRAVITY_COMMANDS:
@@ -348,17 +367,21 @@ class ApprovalIdentityTests(unittest.TestCase):
                         nonlocal captures
                         if command[1] == 'capture-pane':
                             captures += 1
-                            if captures == 2 and change == 'request':
+                            # Captures 1-2 are the first look; 3 is the read before Enter.
+                            if captures == 3 and change == 'request':
                                 self.screen = self.screen.replace('   sleep 2\n\nRun this command?',
                                                                   '   sleep 3\n\nRun this command?', 1)
-                            if captures == 2 and change == 'cursor':
+                            if captures == 3 and change == 'cursor':
                                 self.screen = self.screen.replace('> 1. ', '  1. ', 1).replace('  2. ', '> 2. ', 1)
                         return self.run_tmux(command, **kwargs)
 
-                    message = 'The approval changed' if change == 'id' else 'Could not confirm the selected approval choice'
+                    # B1415 r1 #4: after the first look, B1360's redraw rule refuses any other screen first.
+                    message = 'The approval changed' if change == 'id' else 'question changed while Tether answered it'
                     with self.assertRaisesRegex(RuntimeError, message):
                         terminal.respond_approval(self.entry, identifier, action='approve', run=run)
-                    self.assertEqual(captures, 1 if change == 'id' else 2)
+                    # Each read captures, observes, then captures again. A stale id refuses after the first read; a
+                    # changed screen refuses at capture 3, the first capture after the first look (B1415 r1 #4).
+                    self.assertEqual(captures, 2 if change == 'id' else 3)
                     self.assertEqual(self.keys, [])
 
     def test_antigravity_command_refuses_a_chooser_that_fails_checks_before_a_key(self):
@@ -369,7 +392,7 @@ class ApprovalIdentityTests(unittest.TestCase):
             'second selection mark': lambda screen: screen.replace('  4. No, cancel', '> 4. No, cancel', 1),
         }
         for path in ANTIGRAVITY_COMMANDS:
-            for action, last_capture in (('approve', 2), ('reject', 2), ('reject', 4)):
+            for action, last_capture in (('approve', 2), ('approve', 3), ('reject', 3), ('reject', 7)):
                 for name, change in changes.items():
                     with self.subTest(path=path, action=action, capture=last_capture, change=name):
                         self.use_antigravity_command(path)
@@ -393,8 +416,9 @@ class ApprovalIdentityTests(unittest.TestCase):
                             terminal.respond_approval(self.entry, identifier, run=run,
                                                       **({'action': 'approve'} if action == 'approve' else {'choice': 4}))
                         self.assertNotIn('Enter', self.keys)
-                        # Captures: 1 first read, 2 before Down, 3 cursor check, 4 before the second Down.
-                        self.assertEqual(self.keys, ['Down'] if last_capture == 4 else [])
+                        # Captures (B1415: each read, then a capture after observe): 1-2 first read, 3-4 before
+                        # Down, 5-6 cursor check, 7-8 before the second Down.
+                        self.assertEqual(self.keys, ['Down'] if last_capture == 7 else [])
 
     def test_antigravity_notification_deny_refuses_with_zero_keys(self):
         # B967 cut: Antigravity notifications offer Approve and Open only. A Deny from an older notification refuses
@@ -429,7 +453,7 @@ class ApprovalIdentityTests(unittest.TestCase):
                 self.screen = self.screen.replace(old, new)
                 identifier = self.identifier() if new != 'Decline' else 'shown-before-the-update'
                 self.keys.clear()
-                with self.assertRaisesRegex(RuntimeError, r'Antigravity CLI 1\.5\.25 may have changed the screen\. Tether recognizes Antigravity CLI 1\.5\.29\.$'):
+                with self.assertRaisesRegex(RuntimeError, agy_note(self.screen)):
                     terminal.respond_approval(self.entry, identifier, run=self.run_tmux,
                                               **({'action': 'approve'} if action == 'approve' else {'choice': 4}))
                 self.assertEqual(self.keys, [])
@@ -454,7 +478,7 @@ class ApprovalIdentityTests(unittest.TestCase):
                     self.assertIsNone(card['answers']['approve'])
                     self.assertIsNone(push.quick_approval(card))
                     self.keys.clear()
-                    with self.assertRaisesRegex(RuntimeError, r'Antigravity CLI 1\.5\.25 may have changed the screen\. Tether recognizes Antigravity CLI 1\.5\.29\.$'):
+                    with self.assertRaisesRegex(RuntimeError, agy_note(self.screen)):
                         terminal.respond_approval(self.entry, card['id'], action='approve', run=self.run_tmux)
                     self.assertEqual(self.keys, [])
 
@@ -496,7 +520,7 @@ class ApprovalIdentityTests(unittest.TestCase):
                         self.assertIsNone(push.quick_approval(card))
                         identifier = card['id']
                     self.keys.clear()
-                    with self.assertRaisesRegex(RuntimeError, r'Antigravity CLI 1\.5\.25 may have changed the screen\. Tether recognizes Antigravity CLI 1\.5\.29\.$'):
+                    with self.assertRaisesRegex(RuntimeError, agy_note(self.screen)):
                         terminal.respond_approval(self.entry, identifier, action='approve', run=self.run_tmux)
                     self.assertEqual(self.keys, [])
 

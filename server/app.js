@@ -138,10 +138,11 @@ document.addEventListener('keydown', event => { if (event.key === 'Escape' && !t
 const approvalAnswers = value => JSON.stringify((value?.options || []).map(option => [option.id, option.text]));
 function updateApproval(value, newEpoch = false) {
   // A new question clears the choice. So do new allowed answers (Allow drops out when its proof goes), and a new
-  // instance of agy's Run this command? or MCP chooser (showWhole): its choice must not carry into the next call.
+  // instance of any agy chooser (command, file, trust, MCP): agy draws the same card for the next call, and its
+  // choice must not carry into it (B1415 r1 #3).
   const changed = newEpoch || (pendingApproval?.text_id ?? pendingApproval?.id) !== (value?.text_id ?? value?.id)
     || approvalAnswers(pendingApproval) !== approvalAnswers(value)
-    || (!!value?.showWhole && pendingApproval?.id !== value?.id);
+    || ((!!value?.showWhole || agent === 'antigravity') && pendingApproval?.id !== value?.id);
   pendingApproval = value;
   const panel = document.querySelector('#approval');
   panel.hidden = !value;
@@ -152,10 +153,11 @@ function updateApproval(value, newEpoch = false) {
   const options = document.querySelector('#approval-options');
   options.hidden = readOnly;
   document.querySelector('#approval-submit').hidden = readOnly;
-  for (const id of ['#approval-note', '#approval-terminal']) {
-    const node = document.querySelector(id);
-    if (node) node.hidden = !readOnly;
-  }
+  const note = document.querySelector('#approval-note');
+  if (note) note.hidden = !readOnly;
+  // A card that takes no raw key (screenKeys [], every agy chooser) still offers the terminal (B1415 r1 #5).
+  const openTerminal = document.querySelector('#approval-terminal');
+  if (openTerminal) openTerminal.hidden = !readOnly && !noScreenKeys(value);
   if (changed || (value && !options.children.length)) {
     approvalChoice = null;
     options.replaceChildren();
@@ -476,7 +478,7 @@ function updateAttention(value) {
   // A question the server did not verify, or a multi-select one: a raw key would land on a row nobody checked.
   // Offer the interactive terminal instead, where the user sees the rows.
   const terminalOnly = !info && (center || !choices &&
-    (value.reason === 'menu' || claude && !loginCode && (!value.screenPrompt || !value.screenKeys?.length)));
+    (value.reason === 'menu' || noScreenKeys(value) || claude && !loginCode && (!value.screenPrompt || !value.screenKeys?.length)));
   const terminal = document.querySelector('#attention-terminal');
   terminal.hidden = !terminalOnly && !trust;
   terminal.textContent = trust ? 'Open the terminal to trust' : 'Open terminal';
@@ -529,6 +531,8 @@ function trustPaths(trust) {
   box.append(note);
   return box;
 }
+// screenKeys [] (every agy chooser): the server refuses each raw key, Ctrl+C too, so no key button may send one.
+const noScreenKeys = card => Array.isArray(card?.screenKeys) && !card.screenKeys.length;
 function screenKeyBinding(card, key) {
   return card?.screenPrompt && card.screenKeys?.includes(key) ? {screenPrompt: card.screenPrompt} : null;
 }
@@ -1229,6 +1233,9 @@ function codexCardBinding(attention, key) {
 }
 function modelKeyBinding(key) {
   if (!modelSession || modelKeys.hidden) return null;
+  // An agy approval card takes no raw key, Ctrl+C neither: the server refuses each one. Other agents keep Ctrl+C
+  // (B1415 r2 #3).
+  if (modelAgent === 'antigravity' && modelSession === selected && modelThread === thread && noScreenKeys(pendingApproval)) return null;
   if (modelAgent === 'codex' && key !== 'C-c' && modelSession === selected && modelThread === thread)
     return codexCardBinding(pendingAttention, key);
   if (modelAgent !== 'claude' || key === 'C-c') return {};

@@ -1,0 +1,35 @@
+TEXT 'please answer with only the single word ok and nothing else, this line is long enough to wrapplease answer with only the single word ok and nothing else, this line is long enough to wrap' box=(8, 10)
+|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+|> please answer with only the single word ok and nothing else, this line is long enough to wrapplease answer with only|
+|  the single word ok and nothing else, this line is long enough to wrap|
+|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+TEXT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa tail' box=(8, 10)
+|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+|> aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|  aaaaaaaaaaaaaaaaaaaaaaa tail|
+|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+TEXT 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  yy zz' box=(8, 10)
+|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+|> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|
+|  yy zz|
+|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+TEXT 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  yy zz' box=(8, 10)
+|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+|> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|
+|   yy zz|
+|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+TEXT 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx yy zz' box=(8, 10)
+|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+|> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|
+|   yy zz|
+|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+TEXT 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx yyyy zz' box=(8, 10)
+|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+|> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|
+|  yyyy zz|
+|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+TEXT 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx yyyy zz' box=(8, 10)
+|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+|> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|
+|  yyyy zz|
+|────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|

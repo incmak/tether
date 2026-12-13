@@ -123,7 +123,8 @@ class BackendTests(unittest.TestCase):
                         'holdEpoch': server.ask_bridge.pending.epoch('%12')}
                 self.assertEqual(self.request('/mobile/api/key', body), (409, {
                     'error': 'Antigravity is asking whether to trust this folder. Answer with Yes or No in the chat; '
-                             'Esc and other keys close Antigravity here.',
+                             'Esc and other keys close Antigravity here. The Antigravity CLI version of this tab is '
+                             'unknown. Tether checked this question on Antigravity CLI 1.5.25.',  # B1415 r1 #6
                 }))
                 self.assertEqual([call.args[0][1] for call in self.run.call_args_list], ['capture-pane'])
 
@@ -194,6 +195,16 @@ class BackendTests(unittest.TestCase):
                 self.assertEqual((status, [call.args[0][1] for call in self.run.call_args_list]),
                                  (409, ['capture-pane']))
 
+    def type_shows(self, before, after):
+        """The pane shows `before` until Tether sends a key, then `after`: agy drew the typed text (B1415 r2 #2: /type
+        reads the composer again right before Enter)."""
+        def run(command, **_):
+            result = self.run.return_value
+            sent = any(call.args[0][1] == 'send-keys' for call in self.run.call_args_list)
+            result.stdout = after if sent else before
+            return result
+        self.run.side_effect = run
+
     def test_antigravity_quoted_trust_question_allows_key_and_type(self):
         self.entries.return_value = [{'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}]
         self.enterContext(patch.object(terminal_input, 'verify', self.verify))
@@ -202,15 +213,22 @@ class BackendTests(unittest.TestCase):
         self.run.return_value.stdout = screen.replace(
             '\n>\n', '\n> Explain the prompt "Do you trust the contents of this project?"\n')
         body = {'session': '%12', 'thread': CHAT}
+        self.type_shows(self.run.return_value.stdout, self.run.return_value.stdout.replace('?"\n', '?"hello\n', 1))
         for route, fields, keys in (
             ('key', {'key': 'Escape', 'escape': 'key'}, [['%12', 'Escape']]),
-            ('type', {'text': 'hello', 'enter': True}, [['%12', '-l', '--', 'hello'], ['%12', 'Enter']]),
+            ('type', {'text': 'hello'}, [['%12', '-l', '--', 'hello']]),
         ):
             with self.subTest(route=route):
                 self.run.reset_mock()
                 self.assertEqual(self.request('/mobile/api/' + route, {**body, **fields}), (200, {'accepted': True}))
                 self.assertEqual([call.args[0][3:] for call in self.run.call_args_list
                                   if call.args[0][1] == 'send-keys'], keys)
+        # B1415 r3 #2: with Enter, the draft must be empty before Tether types, or Enter would send it too.
+        self.run.reset_mock()
+        status, payload = self.request('/mobile/api/type', {**body, 'text': 'hello', 'enter': True})
+        self.assertEqual((status, payload['draft']), (503, True))
+        self.assertIn('typed nothing', payload['error'])
+        self.assertFalse([call for call in self.run.call_args_list if call.args[0][1] == 'send-keys'])
 
     def test_antigravity_unknown_screen_message_names_version(self):
         entry = {'id': '%12', 'agent': 'antigravity', 'thread': CHAT, 'writable': True}
@@ -251,7 +269,8 @@ class BackendTests(unittest.TestCase):
         self.assertIn('The sign-in prompt changed', payload['error'])
         self.run.assert_not_called()
 
-        self.run.return_value.stdout = (AGY_TRUST_FIXTURES / 'after_yes_120.txt').read_text()
+        idle = (AGY_TRUST_FIXTURES / 'after_yes_120.txt').read_text()
+        self.type_shows(idle, idle.replace('\n>\n', '\n> hello\n', 1))
         self.assertEqual(self.request('/mobile/api/type', body), (200, {'accepted': True}))
         self.assertEqual([call.args[0][3:] for call in self.run.call_args_list if call.args[0][1] == 'send-keys'], [
             ['%12', '-l', '--', 'hello'], ['%12', 'Enter'],

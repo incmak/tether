@@ -1,0 +1,35 @@
+TEXT 'please answer with only the single word ok and nothing else, this line is long enough to wrap' box=(8, 10)
+|──────────────────────────────────────────────────|
+|> please answer with only the single word ok and|
+|  nothing else, this line is long enough to wrap|
+|──────────────────────────────────────────────────|
+TEXT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa tail' box=(13, 15)
+|──────────────────────────────────────────────────|
+|> aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|
+|  aaaaaaaaaaaaaaaaaaaaaaa tail|
+|──────────────────────────────────────────────────|
+TEXT 'word one two  three four five six seven eight nine ten eleven twelve thirteen fourteen' box=(13, 15)
+|──────────────────────────────────────────────────|
+|> word one two  three four five six seven eight|
+|  nine ten eleven twelve thirteen fourteen|
+|──────────────────────────────────────────────────|
+TEXT 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  yy zz' box=(13, 15)
+|──────────────────────────────────────────────────|
+|> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|
+|  yy zz|
+|──────────────────────────────────────────────────|
+TEXT 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  yy zz' box=(13, 15)
+|──────────────────────────────────────────────────|
+|> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|
+|  yy zz|
+|──────────────────────────────────────────────────|
+TEXT 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  yy zz' box=(13, 15)
+|──────────────────────────────────────────────────|
+|> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|
+|   yy zz|
+|──────────────────────────────────────────────────|
+TEXT 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx yy zz' box=(13, 15)
+|──────────────────────────────────────────────────|
+|> xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx|
+|   yy zz|
+|──────────────────────────────────────────────────|

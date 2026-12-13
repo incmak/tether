@@ -98,10 +98,15 @@ class AntigravityStopTests(unittest.TestCase):
                 self.refuses(self.ENTRY, self.IDLE)
 
     def test_stop_refuses_hidden_composer_with_version_hint(self):
-        for name in ('approval_command.ansi', 'overlay_tasks.ansi'):
+        # B1415 r1 #6: on a chooser the note names the version Tether checked agy's questions on, not 1.5.29.
+        # B1415 r3 #4: a question refuses before the working check, with its own message.
+        on_question = ('Antigravity shows a question, so Tether did not send Escape. Answer it in the terminal. '
+                       'The Antigravity CLI version of this tab is unknown. Tether checked this question on '
+                       'Antigravity CLI 1.5.30.')
+        for name, message in (('approval_command.ansi', on_question), ('overlay_tasks.ansi', self.UNKNOWN)):
             with self.subTest(fixture=name):
                 self.screen(self.WORKING / name)
-                self.refuses(self.ENTRY, self.UNKNOWN)
+                self.refuses(self.ENTRY, message)
 
     def test_stop_refuses_when_spinner_and_footer_disagree(self):
         # Review 1: one signal alone must not send Escape, and must not claim the turn finished either.
@@ -2615,9 +2620,11 @@ class AntigravityTrustKeyTests(unittest.TestCase):
         with self.assertRaises(terminal.ScreenPromptChanged):
             terminal.require_antigravity_type_screen(self.entry, run)
 
-    def test_tool_approval_allows_keys_but_refuses_type(self):
+    def test_tool_approval_refuses_raw_keys_and_type(self):
+        # B1415: a raw key on "Run this command?" has no approval id; the card's buttons answer, Open terminal does the rest.
         run = Mock(return_value=SimpleNamespace(stdout=self.tool_approval.read_text()))
-        self.assertIsNone(terminal.require_antigravity_key_screen(self.entry, 'Escape', run))
+        with self.assertRaises(terminal.AntigravityCommandKeyRefused):
+            terminal.require_antigravity_key_screen(self.entry, 'Escape', run)
         with self.assertRaises(terminal.ScreenPromptChanged):
             terminal.require_antigravity_type_screen(self.entry, run)
 
@@ -2658,7 +2665,7 @@ class AntigravityTrustKeyTests(unittest.TestCase):
                 self.assertEqual([option['text'] for option in card['options']],
                                  ['Yes, I trust this folder', 'No, exit'])
 
-    def test_live_status_omits_screen_keys_for_codex_trust_and_antigravity_tool_approval(self):
+    def test_live_status_screen_keys_for_codex_trust_and_antigravity_tool_approval(self):
         codex_trust = 'Do you trust this folder?\n› Yes, I trust this folder\n  No, exit\n'
         self.assertTrue(terminal.approval(codex_trust)['_trust'])
         for agent, screen in (('codex', codex_trust), ('antigravity', self.tool_approval.read_text())):
@@ -2666,7 +2673,10 @@ class AntigravityTrustKeyTests(unittest.TestCase):
                 run = Mock(return_value=SimpleNamespace(stdout=screen))
                 card = terminal.live_status(dict(self.entry, agent=agent), run, read_only=True)['approval']
                 self.assertTrue(card['actionable'])
-                self.assertNotIn('screenKeys', card)
+                if agent == 'codex':
+                    self.assertNotIn('screenKeys', card)
+                else:  # B1415: an empty list makes the page offer Open terminal, not raw keys
+                    self.assertEqual(card['screenKeys'], [])
 
 
 if __name__ == '__main__':

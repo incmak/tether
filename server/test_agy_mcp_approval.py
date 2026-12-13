@@ -735,8 +735,9 @@ class McpOtherRoutesTests(ChooserHarness):
             lines = text.splitlines()
             first = next(at for at, line in enumerate(lines) if re.match(r'[> ] (?:\d[.)] )?(?:Yes|No)\b', line))
             yield f'{name} scrolled', '\n'.join(lines[first:]), refusal
-        # Any other list on an agy pane: menu and picker keys never go there either.
-        yield 'a list Tether does not know', 'Pick one\n> 1. a\n  2. b\n', terminal.AntigravityListKeyRefused
+        # Any other numbered list on an agy pane with no composer below it: the question check refuses it first
+        # (B1415 r2 #1), so menu and picker keys never go there either.
+        yield 'a list Tether does not know', 'Pick one\n> 1. a\n  2. b\n', terminal.AntigravityQuestionKeyRefused
 
     def test_an_unknown_chooser_takes_no_menu_or_picker_key(self):
         items = [{'text': 'a', 'selected': True}, {'text': 'b', 'selected': False}]

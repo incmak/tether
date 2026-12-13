@@ -123,7 +123,10 @@ def fingerprints():
                                                    'antigravity_1.5.30_approval',
                                                    # B1360's agy 1.5.30 MCP tool choosers: test_agy_mcp_approval
                                                    # checks them, for Claude and Codex too.
-                                                   'antigravity_1.5.30_mcp'))
+                                                   'antigravity_1.5.30_mcp',
+                                                   # B1415's agy 1.5.30 composer wrap captures: test_agy_chooser_keys
+                                                   # checks them.
+                                                   'antigravity_1.5.30_wrap'))
     for path in fixtures:
         # B1175's composer capture postdates the baseline. test_wrapped_draft checks its cursor.
         if path.relative_to(FIXTURES).as_posix() == 'claude_2.1.337_input_draft/task-stop.ansi':

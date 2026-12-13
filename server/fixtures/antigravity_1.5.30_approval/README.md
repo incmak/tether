@@ -25,6 +25,10 @@ The terminal file links (OSC 8) are removed; their visible text stays.
   columns it also cuts the path to `/workspace/agyrun/.` with no mark. The original path row was cut at exactly 30
   columns, the pane edge; the shorter replacement folder hides that here. Tether keeps both read-only.
 - `command_120` shows "Run this command?" in 1.5.30. Its layout is the same as in 1.5.25.
+- `command_four_120` and `command_four_50` show the 4-row "Run this command?" in default mode for `sleep 2` (B1415).
+  `_row2`, `_row3` and `_row4` are the same chooser after 1, 2 and 3 Down presses. Between frames only the `> `
+  mark moves. At 50 columns the `-e` capture also pads the wrapped lines of the selected row with spaces.
+  Row 3 is the standing permission (`Persist to settings.json`); a raw Enter there must never come from Tether.
 - `command_short_120` and `command_short_50` show the same question in accept-edits mode for `curl --version`, with
   only two rows: `Yes, run command` and `No, cancel`. At 120 columns the status reads
   `accept-edits · Gemini 4 Neon · medium`; at 50 columns agy drops it. No was answered live on both.

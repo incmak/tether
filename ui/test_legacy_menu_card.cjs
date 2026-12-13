@@ -248,6 +248,67 @@ async function main() {
     await update({ ...both, id: 'mcp-same-2' })
     assert.equal(await allow.isChecked(), false, 'a new instance of the agy chooser starts with no choice')
     console.log('Legacy MCP card: [1, 4] then [4] rebuilds the radios and clears the choice; a new agy instance clears it too.')
+
+    // B1415 r1 #3: agy draws the same command, file or trust chooser for the next question. Cards from the server code:
+    // the next poll keeps the choice; the same card with a new id starts with no choice and new radios.
+    const instances = JSON.parse(execFileSync('python3', ['-c',
+      'import test_agy_chooser_keys as t; t.print_agy_instance_cards()'], { cwd: server, encoding: 'utf8' }))
+    const shots = process.env.SHOTS
+    if (shots) await fs.mkdir(shots, { recursive: true })
+    const openTerminal = page.locator('#approval-terminal')
+    const keyBar = () => page.evaluate(() => {
+      openModelPicker(selected, thread); modelKeys.querySelector('[data-key="C-c"]').hidden = false; updateModelKeys()
+    })
+    for (const width of [320, 1280]) {
+      await page.setViewportSize({ width, height: 800 })
+      agentName = 'antigravity'
+      approval = null
+      await page.goto(`${origin}/mobile/chat/?session=%2521`)
+      await page.locator('#attention').waitFor()
+      for (const [name, [card, poll, next]] of Object.entries(instances)) {
+        assert.equal(card.text_id, next.text_id, `${name}: the same question text`)
+        assert.notEqual(card.id, next.id, `${name}: a new instance`)
+        await update(card)
+        assert.equal(await openTerminal.isVisible(), true, `${name}: a card with no screen keys offers the terminal at ${width} px`)
+        assert.equal(await openTerminal.evaluate(node => node.getBoundingClientRect().right <= innerWidth), true)
+        if (shots) await page.screenshot({ path: path.join(shots, `legacy-agy-${name}-${width}.png`) })
+        const last = page.locator('#approval input[type="radio"]').last()
+        await last.check()
+        const radio = await last.elementHandle()
+        await update(poll)
+        assert.equal(await last.isChecked(), true, `${name}: the next poll keeps the choice`)
+        await update(next)
+        assert.equal(await page.locator('#approval input[type="radio"]:checked').count(), 0, `${name}: a new instance clears the choice`)
+        assert.equal(await radio.evaluate(node => node.isConnected), false, `${name}: the radios are rebuilt`)
+        assert.equal(await submit.isDisabled(), true)
+      }
+
+      // B1415 r1 #5: no raw key from the live terminal's key bar on an agy card with no screen keys, Ctrl+C included.
+      await update(instances.command[0])
+      await keyBar()
+      for (const key of ['Up', 'Down', 'Left', 'Right', 'Enter', 'Escape', 'C-c']) {
+        assert.equal(await page.locator(`#model-keys [data-key="${key}"]`).isDisabled(), true, `${key} is off on an agy chooser at ${width} px`)
+      }
+      if (shots) await page.screenshot({ path: path.join(shots, `legacy-agy-key-bar-${width}.png`) })
+      approval = null
+      await page.evaluate(() => { updateApproval(null); updateModelKeys() })
+      assert.equal(await page.locator('#model-keys [data-key="Escape"]').isDisabled(), false, 'with no card the keys work again')
+      await page.evaluate(() => document.querySelector('#model-dialog').close())
+
+      // B1415 r2 #3: the refusal is for agy cards only. A trust card the server cannot read on a Claude tab also has
+      // screenKeys []; its key bar keeps Ctrl+C (the legacy bar shows Ctrl+C on Claude tabs only).
+      agentName = 'claude'
+      await page.goto(`${origin}/mobile/chat/?session=%2521`)
+      await page.locator('#attention').waitFor()
+      await update({ id: null, text: 'Tether cannot read this trust card.', actionable: false, screenKeys: [] })
+      await keyBar()
+      const copy = page.locator('#model-keys [data-key="C-c"]')
+      assert.equal(await copy.isDisabled(), false, `Ctrl+C works on a Claude card with no screen keys at ${width} px`)
+      assert.deepEqual(await post('key', () => copy.click()), { ...target, key: 'C-c' })
+      approval = null
+      await page.evaluate(() => { updateApproval(null); document.querySelector('#model-dialog').close() })
+    }
+    console.log('Legacy agy cards (command, file, trust) at 320 and 1280 px: a new id clears the choice and rebuilds the radios; Open terminal shows; the key bar is off, Ctrl+C too; a Claude card with no keys keeps Ctrl+C.')
     assert.deepEqual(errors, [])
     console.log('Legacy card: revision-bound menu, screen-bound Down, disabled Enter, 409 text, and free Ctrl+C at 320 px and 1280 px. Sign-in, Stop and Codex retain their request contracts.')
   } finally { await browser.close() }

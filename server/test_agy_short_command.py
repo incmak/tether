@@ -636,7 +636,7 @@ class ShortCommandTests(ChooserHarness):
         shown = self.show('command_120')
         self.assertEqual(shown['answers'], {'approve': 1, 'reject': 4})
         self.assertEqual(len(shown['options']), 4)
-        self.assertNotIn('screenKeys', shown)
+        self.assertEqual(shown['screenKeys'], [])  # B1415: no raw key on an agy chooser
         self.assertNotIn('showWhole', shown)
         terminal.respond_approval(self.entry, shown['id'], action='approve', run=self.run_tmux)
         self.assertEqual(self.keys, ['Enter'])
