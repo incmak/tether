@@ -104,10 +104,10 @@ export function OptimizationSettings({ api, onOpenGroup }: { api: Api; onOpenGro
   return <section className="settings-group optimizations" aria-labelledby="optimizations-title">
     <h3 id="optimizations-title" className="visually-hidden">Agent optimizations</h3>
     <label className="switch-row optimizations-master"><span><strong>All optimizations</strong>
-      <small>Applies to every Claude Code and Codex tab that Tether starts on this server, in every project. Safety gates and rules stay as they are.</small>
+      <small>Applies to tabs that Tether starts on this server, in every project. Safety gates and rules stay as they are.</small>
       <span className="preferences-scope">This server · {data.master ? `${on} of ${all.length} on` : 'All paused'}</span></span>
       <input type="checkbox" role="switch" checked={data.master} disabled={pending} onChange={event => void change({ target: 'master', on: event.target.checked })} /></label>
-    <p className="setting-note optimizations-reach">{started ? `${started} tabs started with optimizations in the last 7 days: ${data.launches_7d.claude} Claude Code, ${data.launches_7d.codex} Codex.` : 'No tab has started with optimizations yet. They apply from the next tab that Tether starts.'} Not covered: Antigravity tabs, agents started outside Tether’s tmux sessions, and teammates’ containers.</p>
+    <p className="setting-note optimizations-reach">{started ? `${started} tabs started with launch optimizations in the last 7 days: ${data.launches_7d.claude} Claude Code, ${data.launches_7d.codex} Codex.` : 'No tab has started with launch optimizations yet. They apply from the next tab that Tether starts.'} Launch settings cover Claude Code and Codex; guidance switches also apply to Antigravity. Not covered: agents started outside Tether’s tmux sessions and teammates’ containers.</p>
     {error && !selected && <p className="error" role="alert">{error}</p>}
     {data.scan_error && <p className="setting-note optimizations-warn">Results may be out of date: {data.scan_error}</p>}
     {data.groups.map(group => <OptimizationGroup key={group.id} group={group} master={data.master} pending={pending} onChange={change} onOpen={setOpen} />)}
@@ -150,9 +150,10 @@ function OptimizationSheet({ group, opt, master, connectors, pending, error, onC
   const paused = !master ? 'The master switch is off, so this is paused.' : group.switchable && !group.on ? `${group.name} is off, so this is paused.` : ''
   const connectorItems = opt.items.some(item => item.usage)
   const effect = opt.takes_effect === 'live' ? 'A change applies at once.' : opt.takes_effect === 'new-tabs' ? 'A change applies to tabs that start or restart after it. Open tabs keep what they started with.' : ''
+  const place = switchable(opt) ? (opt.takes_effect === 'new-tabs' ? 'New tabs' : 'At once') : KIND_LABEL[opt.kind]
   return <dialog {...modal} className="sheet helper-sheet optimization-sheet" aria-labelledby={`${id}-title`} aria-describedby={`${id}-summary`}>
     <div className="sheet-heading"><h2 id={`${id}-title`}>{opt.name}</h2><button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X /></button></div>
-    <p className="optimization-place">{group.name} · {KIND_LABEL[opt.kind]}{opt.source ? ` · ${opt.source}` : ''}</p>
+    <p className="optimization-place">{group.name} · {place}{opt.source ? ` · ${opt.source}` : ''}</p>
     <p id={`${id}-summary`} className="helper-purpose">{opt.description}</p>
     {switchable(opt) && <div className="optimization-switch">
       <label className="switch-row"><span><strong>Use {opt.name}</strong><small>{paused || effect}</small></span>
