@@ -75,6 +75,9 @@ button.backlog-grip:not(:disabled):hover { background: var(--hover); color: var(
 }
 .backlog-target > svg { flex: none; margin-top: 2.5px; color: var(--accent-ink); }
 .backlog-target-label { font-weight: 600; color: var(--accent-ink); }
+.backlog-github > svg { color: var(--muted); }
+.backlog-github .backlog-github-label { font-weight: 600; }
+.backlog-github a { overflow-wrap: anywhere; color: inherit; text-decoration: underline; text-underline-offset: 2px; }
 .backlog-row.done .backlog-target > svg,
 .backlog-row.done .backlog-target-label { color: var(--muted); }
 .backlog-actions { display: inline-flex; flex: none; align-items: center; gap: 2px; margin-left: auto; }
@@ -286,6 +289,9 @@ button.backlog-detail-back { display: inline-flex; align-items: center; gap: 2px
 .backlog-detail-target h4 { align-items: center; gap: 5px; color: var(--accent-ink); }
 .backlog-detail-needs h4 { align-items: center; gap: 5px; }
 .backlog-detail-needs h4 svg { flex: none; }
+.backlog-detail-github h4 { align-items: center; gap: 5px; }
+.backlog-detail-github h4 svg { flex: none; }
+.backlog-detail-github a { overflow-wrap: anywhere; text-decoration: underline; text-underline-offset: 2px; }
 .backlog-detail-target h4 svg { flex: none; }
 .backlog-detail.done .backlog-detail-target h4 { color: var(--muted); }
 .backlog-detail .backlog-details { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }

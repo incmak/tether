@@ -8,6 +8,8 @@ paths.TETHER/backlog/
   DONE.md      finished items moved out of BACKLOG.md when it grows near its limit, in file order, under their section
   ops.json     outbox intents, receipts and discards, written under .lock
   saves.json   recent backlog save keys, written under .lock
+  github.json  items linked to a GitHub issue or pull request, and what was synced (backlog_github.py)
+  github.lock  held while one sync talks to GitHub
 
 Codex's sandbox gets write access to this folder only, so it holds nothing else. Agents change the list through
 agent_backlog_cli.py. A saved version check catches anything that edits the file another way.

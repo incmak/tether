@@ -2,7 +2,7 @@ import { VoiceField } from './VoiceField'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent, KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode, RefObject } from 'react'
 import type { LucideIcon } from 'lucide-react'
-import { ArrowDownUp, Check, ChevronLeft, ChevronRight, CircleCheck, ClipboardList, FileText, GripVertical, Hash, Hourglass, Inbox, Layers, ListChecks, Maximize2, Minimize2, Pencil, Plus, Search, Send, SquareTerminal, StickyNote, Target, Timer, Trash2, UserRound, X } from 'lucide-react'
+import { ArrowDownUp, Check, ChevronLeft, ChevronRight, CircleCheck, ClipboardList, FileText, GripVertical, Hash, Hourglass, Inbox, Layers, Link2, ListChecks, Maximize2, Minimize2, Pencil, Plus, Search, Send, SquareTerminal, StickyNote, Target, Timer, Trash2, UserRound, X } from 'lucide-react'
 import { PersonalNotes } from './PersonalNotes'
 import { ApiError, errorText } from './api'
 import type { Api, Pane } from './api'
@@ -167,6 +167,10 @@ function ItemRow({ item, actions, links, sending, locked, editing, setEditing, t
           <Target size={13} aria-hidden="true" />
           <span><strong className="backlog-target-label">Target:</strong> {highlight(item.target, query).map(([piece, hit], at) => hit ? <mark key={at}>{piece}</mark> : piece)}</span>
         </div>}
+        {item.github && <div className="backlog-target backlog-github">
+          <Link2 size={13} aria-hidden="true" />
+          <span><strong className="backlog-github-label">GitHub:</strong> <a href={`https://github.com/${item.github.repo}/issues/${item.github.number}`} target="_blank" rel="noreferrer">{item.github.repo}#{item.github.number}</a></span>
+        </div>}
         {visible.length > 0 && <ul className="backlog-details">{visible.map(detail => <li key={detail.line}>
           {detail.done === undefined ? <span>{highlight(detail.text, query, false).map(([piece, hit], at) => hit ? <mark key={at}>{piece}</mark> : piece)}</span>
             : <label className={`backlog-sub${detail.done ? ' done' : ''}`}><input type="checkbox" checked={detail.done} disabled={locked} onChange={event => actions.onDone(detail.raw, detail.line, event.target.checked)} /><span>{detail.text}</span></label>}
@@ -270,6 +274,10 @@ function ItemDetail({ item, project, actions, links, locked, sending, feedback, 
         : `${item.waiting.join(', ')}. Agents start this item only after ${item.waiting.length === 1 ? 'it is' : 'they are'} done.`
           + (item.needs.length > item.waiting.length ? ` Done already: ${item.needs.filter(ref => !item.waiting!.includes(ref)).join(', ')}.` : '')}</p>
     </section>}
+    {item.github && <section className="backlog-detail-part backlog-detail-github" aria-labelledby="backlog-detail-github">
+      <h4 id="backlog-detail-github"><Link2 size={13} aria-hidden="true" />Synced with GitHub</h4>
+      <p className="backlog-detail-note"><a href={`https://github.com/${item.github.repo}/issues/${item.github.number}`} target="_blank" rel="noreferrer">{item.github.repo}#{item.github.number}</a>. New notes and the done result post there as comments within a minute, also when you edit here. Comments from the repository’s people, and a close or merge, come back within 5 minutes.</p>
+    </section>}
     {item.target && <section className="backlog-detail-part backlog-detail-target" aria-labelledby="backlog-detail-target">
       <h4 id="backlog-detail-target"><Target size={13} aria-hidden="true" />Target</h4>
       <p className="backlog-detail-note">{item.target}</p>
@@ -283,7 +291,7 @@ function ItemDetail({ item, project, actions, links, locked, sending, feedback, 
       <h4 id="backlog-detail-notes">Notes</h4>
       {notes.map(note => <p key={note.line} className="backlog-detail-note">{note.text}</p>)}
     </section>}
-    {!item.target && !item.needs?.length && !steps.length && !notes.length && <p className="backlog-detail-none">No notes yet. Agents add the why and the files under the item.</p>}
+    {!item.target && !item.github && !item.needs?.length && !steps.length && !notes.length && <p className="backlog-detail-none">No notes yet. Agents add the why and the files under the item.</p>}
     {!editing && <div className="backlog-detail-actions">
       {!item.done && actions.onSend && <button type="button" className="secondary" disabled={locked || !item.ref || !!item.waiting?.length} onClick={() => actions.onSend!(item)}><Send size={14} aria-hidden="true" />Send to an agent</button>}
       {!item.done && <button type="button" className="secondary" disabled={locked} onClick={reword}><Pencil size={14} aria-hidden="true" />Reword</button>}

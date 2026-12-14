@@ -86,6 +86,7 @@ import prefs_sync
 import tether_zone
 import tab_brief
 import backlog
+import backlog_github
 import backlog_release
 import outcomes
 import outcomes_api
@@ -6635,6 +6636,7 @@ if __name__ == '__main__':
     threading.Thread(target=auto_stacks.watch, kwargs={'restoring': auto_resume.restoring}, daemon=True).start()  # empty and root-only auto stacks go
     threading.Thread(target=window_size.watch, daemon=True).start()
     threading.Thread(target=backlog.watch, daemon=True).start()
+    threading.Thread(target=backlog_github.watch, daemon=True).start()  # linked items sync with GitHub (B1459)
     threading.Thread(target=teams_replies.watch, args=(urgent_ping._config, teams_answer), daemon=True).start()
     _start_calls()
     backgrounds.upgrade_soon()  # small copies for photos saved before they existed

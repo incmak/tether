@@ -1,0 +1,533 @@
+"""Backlog <-> GitHub sync (B1459) against a fake GitHub. Nothing here may reach the real gh: setUp replaces
+subprocess.run in the module, and the fake fails on any call it does not know."""
+import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import contextlib
+import io
+import json
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import agent_backlog_cli as cli
+import backlog
+import backlog_github as sync
+import paths
+from projects import ProjectError
+
+REPO = 'octo/app'
+
+
+class FakeGitHub:
+    """Issues and comments of one repository, through the gh api arguments the module sends. A clock gives each change
+    its own updated_at, as GitHub does, and comments honor since."""
+    def __init__(self, me='mak-bot'):
+        self.me, self.issues, self.comments, self.calls, self.fail = me, {}, {}, [], set()
+        self.next_id, self.clock, self.hold = 100, 0, False
+
+    def tick(self):
+        self.clock += 0 if self.hold else 1
+        return f'2026-12-14T{self.clock // 3600:02d}:{self.clock // 60 % 60:02d}:{self.clock % 60:02d}Z'
+
+    def issue(self, number, pr=False, state='open'):
+        self.issues[number] = {'number': number, 'state': state, 'state_reason': None, 'updated_at': self.tick(),
+                               **({'pull_request': {'merged_at': None}} if pr else {})}
+        self.comments[number] = []
+
+    def comment(self, number, body, who='friend', association='COLLABORATOR'):
+        self.next_id += 1
+        at = self.tick()
+        self.comments[number].append({'id': self.next_id, 'body': body, 'user': {'login': who},
+                                      'author_association': association, 'created_at': at, 'updated_at': at})
+        self.issues[number]['updated_at'] = at
+
+    def __call__(self, args, input=None, **_):
+        if args[:1] != ['gh']:
+            raise OSError('blocked')  # tmux and the rest fail, as in the agent command's tests
+        assert args[:3] == ['gh', 'api', '--method'], args
+        method, path = args[3], args[4]
+        self.calls.append((method, path, json.loads(input) if input else None))
+        if method in self.fail:
+            return SimpleNamespace(returncode=1, stdout='', stderr='HTTP 502: bad gateway')
+        if 'rate' in self.fail:
+            return SimpleNamespace(returncode=1, stdout='', stderr='gh: API rate limit exceeded for user (HTTP 403)')
+        if path == 'user':
+            return self.ok({'login': self.me})
+        parts = path.split('?')[0].split('/')
+        assert parts[:3] == ['repos', *REPO.split('/')], path
+        number = int(parts[4])
+        if len(parts) == 5 and method == 'GET':
+            return self.ok(self.issues[number])
+        if len(parts) == 5 and method == 'PATCH':
+            self.issues[number].update(json.loads(input), updated_at=self.tick())
+            return self.ok(self.issues[number])
+        if parts[5] == 'comments' and method == 'GET':
+            query = dict(pair.split('=') for pair in path.split('?')[1].split('&'))
+            rows = [row for row in self.comments[number] if row['updated_at'] > query.get('since', '')]  # as documented
+            page = int(query['page'])
+            return self.ok(rows[(page - 1) * 100:page * 100])
+        if parts[5] == 'comments' and method == 'POST':
+            self.comment(number, json.loads(input)['body'], self.me, 'OWNER')
+            return self.ok(self.comments[number][-1])
+        raise AssertionError(f'unexpected gh call {method} {path}')
+
+    @staticmethod
+    def ok(value):
+        return SimpleNamespace(returncode=0, stdout=json.dumps(value), stderr='')
+
+    def posts(self):
+        return [body['body'].split('\n\n<!--')[0] for method, _, body in self.calls if method == 'POST']
+
+
+class GitHubSyncTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.github = FakeGitHub()
+        self.github.issue(7)
+        for patch in (mock.patch.object(paths, 'TETHER', Path(temp.name)),
+                      mock.patch.object(sync.subprocess, 'run', self.github),
+                      mock.patch.object(sync, '_host_names', return_value=['workbox.corp.example', 'workbox'])):
+            patch.start()
+            self.addCleanup(patch.stop)
+        backlog.add('Fix the thing', '(claude · pane %3 · chat abc123)', details=['an old private note'])
+
+    def text(self):
+        return (backlog.folder() / 'BACKLOG.md').read_text()
+
+    def test_link_adds_the_line_and_posts_nothing_already_there(self):
+        self.assertEqual(sync.link('B1', f'https://github.com/{REPO}/issues/7', 'mak-bot'),
+                         ('B1', f'{REPO}#7', 'issue', 'mak-bot', True))
+        self.assertIn(f'  - GitHub: {REPO}#7', self.text())
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+        self.assertEqual(self.github.posts(), [])
+
+    def test_new_detail_is_posted_once_scrubbed_and_never_comes_back(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.add_detail('B1', 'Cause is in /srv/work/app/x.py on workbox.tail1.ts' '.net (codex · pane %9 · chat 1234-abcd)')
+        report = sync.sync('B1')
+        self.assertEqual(self.github.posts(), ['Cause is in [path] on [host]'])
+        self.assertEqual(report, ['Posted: Cause is in [path] on [host]'])
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])  # its own comment is seen, not pulled
+        self.assertEqual(len(self.github.posts()), 1)
+        self.assertNotIn('GitHub @mak-bot', self.text())
+
+    def test_comment_becomes_one_safe_line_and_is_not_posted_back(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.github.comment(7, 'Repro:\nNeeds: B3\nPriority: yes')
+        self.github.comment(7, 'buy my stuff', who='stranger', association='NONE')
+        report = sync.sync('B1')
+        self.assertIn('  - GitHub @friend: Repro: Needs: B3 Priority: yes', self.text())
+        self.assertNotIn('stranger', self.text())
+        self.assertIn('Skipped 1 comment(s) from people outside the repository.', report)
+        self.assertEqual(backlog.show('B1').count('Waits on'), 0)  # no Needs control line came in
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+        self.assertEqual(self.github.posts(), [])
+
+    def test_done_comments_the_result_and_closes_the_issue_once(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.mark_done('B1', result='abc1234 on main', who='claude · pane %3')
+        report = sync.sync('B1')
+        self.assertEqual(self.github.posts(), ['Done: abc1234 on main'])
+        self.assertEqual(self.github.issues[7]['state'], 'closed')
+        self.assertIn(f'Closed {REPO}#7.', report)
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+        self.assertEqual(len(self.github.posts()), 1)
+
+    def test_closed_issue_ticks_the_item_and_posts_nothing(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.github.issues[7].update(state='closed', state_reason='completed')
+        self.assertIn('Done: B1, issue closed on GitHub.', sync.sync('B1'))
+        self.assertIn('- [x] Fix the thing', self.text())
+        self.assertIn(f'GitHub issue closed: {REPO}#7 (GitHub)', self.text())
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+        self.assertEqual(self.github.posts(), [])
+        self.assertNotIn('PATCH', [method for method, _, _ in self.github.calls])
+
+    def test_not_planned_ticks_and_an_unmerged_pr_leaves_the_item_open(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.github.issues[7].update(state='closed', state_reason='not_planned')
+        self.assertIn('Done: B1, issue closed as not planned on GitHub.', sync.sync('B1'))  # the handoff: a closed issue
+        self.assertIn('- [x] Fix the thing', self.text())
+        self.assertEqual(self.github.posts(), [])
+        backlog.add('Ship it', '')
+        self.github.issue(8, pr=True)
+        sync.link('B2', f'{REPO}#8', 'mak-bot')
+        self.github.issues[8]['state'] = 'closed'
+        self.assertIn('Noted: pull request closed without a merge; B2 stays open.', sync.sync('B2'))
+        self.assertIn(f'  - GitHub: {REPO}#8 pull request closed without a merge; the item stays open.', self.text())
+        self.assertEqual(sync.sync('B2'), ['Nothing to sync.'])  # noted once, and the note is not posted
+        self.github.issues[8].update(state='closed', pull_request={'merged_at': '2026-12-14T10:00:00Z'})
+        self.assertIn('Done: B2, pull request merged on GitHub.', sync.sync('B2'))
+        self.assertEqual(self.github.posts(), [])
+
+    def test_done_on_a_pull_request_comments_but_does_not_close(self):
+        self.github.issue(8, pr=True)
+        sync.link('B1', f'{REPO}#8', 'mak-bot')
+        backlog.mark_done('B1', result='merged')
+        sync.sync('B1')
+        self.assertEqual(self.github.posts(), ['Done: merged'])
+        self.assertEqual(self.github.issues[8]['state'], 'open')
+
+    def test_a_stop_after_the_post_does_not_post_again(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.add_detail('B1', 'first finding')
+        with mock.patch.object(sync, '_save', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                sync.sync('B1')
+        self.assertEqual(self.github.posts(), [])  # the save before the post failed: nothing was sent
+        real = sync._save
+        calls = []
+
+        def fail_after_post(data):
+            calls.append(1)
+            if len(calls) == 2:  # the save right after the post
+                raise OSError('disk full')
+            real(data)
+        with mock.patch.object(sync, '_save', side_effect=fail_after_post):
+            with self.assertRaises(OSError):
+                sync.sync('B1')
+        self.assertEqual(self.github.posts(), ['first finding'])
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])  # the marker in its comment says it was sent
+        self.assertEqual(self.github.posts(), ['first finding'])
+
+    def test_a_failed_post_keeps_pulled_lines_and_retries_later(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.github.comment(7, 'look at the logs')
+        backlog.add_detail('B1', 'found it')
+        self.github.fail.add('POST')
+        with self.assertRaises(sync.SyncError):
+            sync.sync('B1')
+        self.assertIn('GitHub @friend: look at the logs', self.text())
+        self.github.fail.clear()
+        self.assertEqual(sync.sync('B1'), ['Posted: found it'])
+
+    def test_private_text_left_after_the_scrub_is_refused(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.add_detail('B1', 'see x/Users/alex/secret')
+        with self.assertRaises(sync.SyncError):
+            sync.sync('B1')
+        self.assertEqual(self.github.posts(), [])
+
+    def test_scrub_keeps_ordinary_text(self):
+        self.assertEqual(sync.scrub('took ~5 min, 50% faster, various /variant fixes'),
+                         'took ~5 min, 50% faster, various /variant fixes')
+        self.assertEqual(sync.scrub('log at ~/x.log and /srv/tether'), 'log at [path] and [path]')
+
+    def test_dry_run_changes_nothing(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.github.comment(7, 'hello')
+        backlog.add_detail('B1', 'a finding')
+        before, state = self.text(), sync.load()
+        self.assertEqual(sync.sync('B1', dry_run=True),
+                         ['Would pull: - GitHub @friend: hello', f'Would post to {REPO}#7 as mak-bot: a finding'])
+        self.assertEqual((self.text(), sync.load()), (before, state))
+        self.assertEqual(self.github.posts(), [])
+
+    def test_unlinked_or_hand_written_line_syncs_nothing(self):
+        backlog.add_detail('B1', 'x')
+        with self.assertRaises(backlog.ProjectError):
+            sync.sync('B1')
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        sync.unlink('B1')
+        self.assertNotIn('GitHub:', self.text())
+        self.assertEqual(sync.sync_all(), {})
+
+    def test_archived_item_still_closes_its_issue(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.mark_done('B1', result='done here')
+        backlog.archive_done()
+        self.assertIn(f'GitHub: {REPO}#7', (backlog.folder() / 'DONE.md').read_text())
+        sync.sync('B1')
+        self.assertEqual(self.github.issues[7]['state'], 'closed')
+
+    def test_cli_syncs_after_done_and_detail(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(['detail', 'B1', 'a note']), 0)
+            self.assertEqual(cli.main(['done', 'B1', 'fixed']), 0)
+        self.assertEqual(self.github.posts(), ['a note', 'Done: fixed'])
+        self.assertIn('GitHub: Posted: a note', out.getvalue())
+
+    def test_cli_reports_a_failed_sync_without_failing_the_change(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.github.fail.add('POST')
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main(['detail', 'B1', 'a note']), 0)
+        self.assertIn('GitHub sync did not finish', err.getvalue())
+        self.assertIn('a note', self.text())
+
+    # Review round 1 (B1459).
+
+    def test_linking_a_finished_item_posts_and_closes_nothing(self):
+        backlog.mark_done('B1', result='old result')
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.assertEqual(sync.sync('B1', dry_run=True), ['Nothing to sync.'])
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+        self.assertEqual((self.github.posts(), self.github.issues[7]['state']), ([], 'open'))
+
+    def test_file_urls_srv_paths_and_host_names_never_leave(self):
+        self.assertEqual(sync.scrub('see file:///srv/project/private.log on workbox and build.corp, mirror.internal'),
+                         'see [path] on [host] and [host], [host]')
+        for line in ('x/srv/a', 'afile:/x', 'x/Users/alex'):
+            with self.assertRaises(sync.SyncError, msg=line):
+                sync.scrub(line)
+
+    def test_a_note_that_looks_like_a_control_line_is_still_posted(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.add_detail('B1', 'Needs: access to logs')
+        backlog.set_target('B1', 'under 30 s')
+        sync.sync('B1')
+        self.assertEqual(self.github.posts(), ['Needs: access to logs'])
+
+    def test_the_server_syncs_a_browser_save_and_new_comments(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        text = self.text().replace('- [ ] Fix the thing', '- [x] Fix the thing')
+        backlog.save(text, backlog.read()['version'])
+        self.github.comment(7, 'thanks')
+        stop = threading.Event()
+        thread = threading.Thread(target=sync.watch, args=(stop, 0.01, 0.05), daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and self.github.issues[7]['state'] != 'closed':
+            time.sleep(0.02)
+        stop.set()
+        thread.join(5)
+        self.assertEqual(self.github.issues[7]['state'], 'closed')
+        self.assertEqual(self.github.posts(), ['Done: finished'])
+        self.assertIn('GitHub @friend: thanks', self.text())
+
+    def test_cli_finds_a_linked_item_by_its_title(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        with mock.patch.dict(os.environ, {}, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(['detail', 'Fix the thing', 'by title']), 0)
+            self.assertEqual(cli.main(['done', 'Fix the thing', 'shipped']), 0)
+        self.assertEqual(self.github.posts(), ['by title', 'Done: shipped'])
+
+    def test_a_reopen_on_github_is_not_undone(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.mark_done('B1', result='fixed')
+        sync.sync('B1')
+        self.github.issues[7].update(state='open', state_reason='reopened')
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+        self.assertEqual(self.github.issues[7]['state'], 'open')
+        self.assertEqual([m for m, _, _ in self.github.calls].count('PATCH'), 1)
+
+    def test_a_failed_tick_is_tried_again(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.github.issues[7].update(state='closed', state_reason='completed')
+        with mock.patch.object(backlog, 'mark_done', side_effect=backlog.ProjectError(409, 'busy')):
+            self.assertIn('B1 not ticked: busy', sync.sync('B1'))
+        self.assertIn('Done: B1, issue closed on GitHub.', sync.sync('B1'))
+        self.assertIn('- [x] Fix the thing', self.text())
+        self.assertEqual(self.github.posts(), [])
+
+    def test_a_failed_save_after_a_pull_does_not_pull_twice(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.github.comment(7, 'look here')
+        with mock.patch.object(sync, '_save', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                sync.sync('B1')
+        sync.sync('B1')
+        self.assertEqual(self.text().count('GitHub @friend: look here'), 1)
+
+    def test_a_failed_link_can_be_tried_again(self):
+        with mock.patch.object(sync, '_add_lines', side_effect=OSError('disk full')):
+            with self.assertRaises(OSError):
+                sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.assertEqual(sync.load(), {})
+        with mock.patch.object(sync, '_save', side_effect=OSError('stopped')):  # the line lands, the state does not
+            with self.assertRaises(OSError):
+                sync.link('B1', f'{REPO}#7', 'mak-bot')
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.assertEqual(self.text().count(f'GitHub: {REPO}#7'), 1)
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+
+    def test_a_state_left_without_its_line_does_not_strand_the_link(self):
+        sync._save({'B1': {'repo': REPO, 'number': 7, 'kind': 'issue', 'login': 'mak-bot', 'sent': [], 'seen': []}})
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.assertIn(f'GitHub: {REPO}#7', self.text())
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+
+    def test_comments_past_a_thousand_old_ones_still_arrive_and_recover(self):
+        for at in range(1001):
+            self.github.comment(7, f'old {at}')
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])  # older than the link
+        self.github.comment(7, 'new one')
+        backlog.add_detail('B1', 'reply')
+        calls = []
+        real = sync._save
+
+        def fail_after_post(data):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError('disk full')
+            real(data)
+        with mock.patch.object(sync, '_save', side_effect=fail_after_post), self.assertRaises(OSError):
+            sync.sync('B1')
+        self.assertIn('GitHub @friend: new one', self.text())
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+        self.assertEqual(self.github.posts(), ['reply'])
+
+    def test_an_archived_item_keeps_comments_and_unlinks(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.mark_done('B1', result='done here')
+        sync.sync('B1')
+        backlog.archive_done()
+        self.github.comment(7, 'late thanks')
+        sync.sync('B1')
+        archive = backlog.folder() / 'DONE.md'
+        self.assertIn('GitHub @friend: late thanks', archive.read_text())
+        sync.unlink('B1')
+        self.assertNotIn(f'GitHub: {REPO}#7', archive.read_text())
+
+    def test_link_without_the_account_only_says_what_it_would_do(self):
+        self.assertEqual(sync.link('B1', f'{REPO}#7'), ('B1', f'{REPO}#7', 'issue', 'mak-bot', False))
+        self.assertEqual(sync.load(), {})
+        self.assertNotIn('GitHub:', self.text())
+        with self.assertRaises(ProjectError):
+            sync.link('B1', f'{REPO}#7', 'someone-else')
+        self.assertEqual(sync.load(), {})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(['github', 'link', 'B1', f'{REPO}#7']), 0)
+        self.assertIn('Not linked yet', out.getvalue())
+        self.assertIn('as mak-bot', out.getvalue())
+        self.assertIn('--as mak-bot', out.getvalue())
+        self.assertEqual(sync.load(), {})
+
+    def test_a_different_gh_account_posts_nothing(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.github.me = 'other-account'
+        backlog.add_detail('B1', 'a note')
+        with self.assertRaisesRegex(sync.SyncError, 'other-account'):
+            sync.sync('B1')
+        self.assertEqual(self.github.posts(), [])
+
+    def test_ipv6_short_chat_ids_and_configured_names_are_scrubbed(self):
+        with mock.patch.object(sync, '_private_patterns', return_value=[re.compile(r'[\w.-]*(?:acme)[\w.-]*', re.I)]):
+            self.assertEqual(sync.scrub('db on fd12:3456:789a::1 and fe80::1%eth0 at build.acme.dev'),
+                             'db on [address] and [address] at [host]')
+        self.assertEqual(sync.scrub('fixed it (somebot · chat ab)'), 'fixed it')
+        self.assertEqual(sync.scrub('seen in x · chat ab'), 'seen in x · [chat]')
+        self.assertEqual(sync.scrub('at 15:20:30, std::vector and a:b'), 'at 15:20:30, std::vector and a:b')
+
+    def test_a_done_from_github_never_comments_back_even_after_a_failed_save(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.github.issues[7]['state'] = 'closed'
+        real, calls = sync._save, []
+
+        def fail_last(data):
+            calls.append(1)
+            if len(calls) == 2:
+                raise OSError('disk full')
+            real(data)
+        with mock.patch.object(sync, '_save', side_effect=fail_last), self.assertRaises(OSError):
+            sync.sync('B1')
+        self.assertIn('[x] Fix the thing', self.text())
+        sync.sync('B1')
+        self.assertEqual(self.github.posts(), [])
+
+    def test_a_close_is_recorded_before_it_is_sent(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.mark_done('B1', result='shipped')
+        real, calls = sync._save, []
+
+        def fail_before_close(data):
+            calls.append(1)
+            if len(calls) == 3:  # after the pull and the Done comment: the save that records the close
+                raise OSError('disk full')
+            real(data)
+        with mock.patch.object(sync, '_save', side_effect=fail_before_close), self.assertRaises(OSError):
+            sync.sync('B1')
+        self.assertEqual(self.github.issues[7]['state'], 'open')  # not sent
+        sync.sync('B1')
+        self.assertEqual(self.github.issues[7]['state'], 'closed')
+        self.github.issues[7]['state'] = 'open'  # reopened on GitHub
+        sync.sync('B1')
+        self.assertEqual(self.github.issues[7]['state'], 'open')
+        self.assertEqual([c[0] for c in self.github.calls].count('PATCH'), 1)
+
+    def test_a_close_that_timed_out_is_not_sent_again(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.mark_done('B1', result='shipped')
+        real = self.github.__call__
+
+        def slow_patch(args, input=None, **kw):
+            if args[3] == 'PATCH':
+                real(args, input, **kw)
+                raise subprocess.TimeoutExpired(args, 30)
+            return real(args, input, **kw)
+        with mock.patch.object(sync.subprocess, 'run', slow_patch), self.assertRaises(sync.Unsure):
+            sync.sync('B1')
+        self.github.issues[7]['state'] = 'open'
+        sync.sync('B1')
+        self.assertEqual([c[0] for c in self.github.calls].count('PATCH'), 1)
+
+    def test_comments_in_the_same_second_as_the_cursor_arrive(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.github.comment(7, 'first')
+        sync.sync('B1')
+        self.github.hold = True
+        self.github.comment(7, 'second, same second')
+        sync.sync('B1')
+        self.assertIn('GitHub @friend: second, same second', self.text())
+        self.assertEqual(self.text().count('GitHub @friend: first'), 1)
+
+    def test_two_identical_lines_post_once(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.add_detail('B1', 'same')
+        backlog.add_detail('B1', 'same')
+        sync.sync('B1')
+        self.assertEqual(self.github.posts(), ['same'])
+
+    def test_the_watch_syncs_again_after_a_change_during_a_sync(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        stop, real, runs = threading.Event(), sync.sync, []
+
+        def sync_and_change(key, **kw):
+            runs.append(key)
+            if len(runs) == 1:
+                backlog.mark_done('B1', result='saved in the browser during the read')
+            elif len(runs) >= 2:
+                stop.set()
+            return real(key, **kw)
+        timer = threading.Timer(3, stop.set)  # the old watch never synced again: stop it rather than hang
+        timer.start()
+        with mock.patch.object(sync, 'sync', side_effect=sync_and_change):
+            sync.watch(stop, check=0.01, poll=3600)
+        timer.cancel()
+        self.assertGreaterEqual(len(runs), 2)
+        self.assertEqual(self.github.issues[7]['state'], 'closed')
+
+    def test_a_rate_limit_stops_the_pass_and_pauses(self):
+        backlog.add('Second thing')
+        self.github.issue(8)
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        sync.link('B2', f'{REPO}#8', 'mak-bot')
+        self.github.fail.add('rate')
+        stop, real, runs = threading.Event(), sync.sync, []
+
+        def counted(key, **kw):
+            runs.append(key)
+            return real(key, **kw)
+        warn = mock.patch.object(sync.audit, '_warn', side_effect=lambda *_: stop.set())
+        with mock.patch.object(sync, 'sync', side_effect=counted), warn:
+            sync.watch(stop, check=0.01, poll=3600)
+        self.assertEqual(runs, ['B1'])
+        self.assertIsInstance(sync.sync_all()['B1'], list)
+        self.assertNotIn('B2', sync.sync_all())
+
+
+if __name__ == '__main__':
+    unittest.main()

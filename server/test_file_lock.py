@@ -434,6 +434,7 @@ class NoRawFlock(unittest.TestCase):
     ALLOWED = {
         'server/audit.py': 2,  # B463: its own writer lock and the legacy lock with a spool
         'server/backlog.py': 3,  # ~/.tether/backlog is writable to Codex tabs (--add-dir); .backlog-seen.lock is 0200
+        'server/backlog_github.py': 1,  # github.lock in the same Codex-writable backlog folder, 0200 as above (B1459)
         'server/reminders.py': 2,  # ~/.tether/reminders: writable to Codex tabs (B933)
         'server/work_items.py': 1,  # ~/.tether/items: writable to Codex tabs (B933)
         'server/work_triage.py': 1,  # the old archive script's lock on the data file, in the Codex-writable items folder

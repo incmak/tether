@@ -11,6 +11,7 @@ from urllib.error import HTTPError
 
 import agent_tab_cli
 import backlog
+import backlog_github
 import paths
 from projects import ProjectError
 
@@ -199,6 +200,20 @@ def main(argv=None):
     done.add_argument('item', help='the item ID, like B12, or part of the item text')
     done.add_argument('result', nargs='?', default='', help='what was done: the commit, PR, or outcome')
     done.add_argument('--agent', choices=sorted(CHAT_ENV))
+    github_help = ('sync an item with a GitHub issue or pull request (B1459). Posting speaks as the gh account: '
+                   'link only when the user asks')
+    github = commands.add_parser('github', help=github_help, description=github_help)
+    github_commands = github.add_subparsers(dest='github_command', required=True)
+    github_link = github_commands.add_parser('link', help='link an item; lines already on it are not posted')
+    github_link.add_argument('item', help='the item ID, like B12')
+    github_link.add_argument('issue', help='owner/repo#34, or the issue or pull request URL')
+    github_link.add_argument('--as', dest='account', metavar='LOGIN',
+                             help='the gh account that will post; without it, only shows what linking would do')
+    github_unlink = github_commands.add_parser('unlink', help='stop syncing; nothing on GitHub changes')
+    github_unlink.add_argument('item', help='the item ID, like B12')
+    github_sync = github_commands.add_parser('sync', help='pull new comments and state, push new detail lines and done')
+    github_sync.add_argument('item', nargs='?', help='the item ID, like B12; every linked item when left out')
+    github_sync.add_argument('--dry-run', action='store_true', help='read GitHub, change nothing, show what would be posted')
     for command in (shown, add, next_item):
         command.add_argument('--project', help="the project, by its repository folder name; this tab's project when left out")
     raw_argv = sys.argv[1:] if argv is None else list(argv)
@@ -212,6 +227,7 @@ def main(argv=None):
         print(f'Backlog error: the title is over {TITLE} characters. Write a short title; put the rest in '
               + ('--detail "..."' if args.command == 'add' else 'detail B12 "..."') + '.', file=sys.stderr)
         return 1
+    linked = _linked_item(args.item, project) if args.command in ('detail', 'done') else None
     try:
         if args.command == 'list':
             print(backlog.list_open(project) if args.details else backlog.list_brief(project))
@@ -271,6 +287,25 @@ def main(argv=None):
                       f'If the start fails, keep this reservation and ask the user; run release {ref} if the handoff is dropped.')
             else:
                 print(f'Released: {backlog.brief(backlog.release(args.item, pane, chat, project, free=_free(args.item, pane, chat)))}')
+        elif args.command == 'github':
+            if args.github_command == 'link':
+                ref, issue, kind, login, done = backlog_github.link(args.item, args.issue, args.account)
+                what = 'pull request' if kind == 'pr' else 'issue'
+                scope = (f'its new notes and its done result post to {issue} as {login}, from the CLI and from the '
+                         f'browser{", and done closes the issue" if kind == "issue" else ""}; what it holds now does not')
+                if done:
+                    print(f'Linked {ref} to {issue} ({what}). From now on {scope}. '
+                          f'Run github sync {ref} --dry-run to see what a sync would do.')
+                else:
+                    print(f'Not linked yet. Once {ref} is linked to {issue} ({what}), {scope}. '
+                          f'To link, run: github link {ref} {issue} --as {login}')
+            elif args.github_command == 'unlink':
+                print(f'Unlinked from {backlog_github.unlink(args.item)}.')
+            elif args.item:
+                print('\n'.join(backlog_github.sync(args.item, dry_run=args.dry_run)))
+            else:
+                for ref, lines in backlog_github.sync_all(dry_run=args.dry_run).items():
+                    print('\n'.join(f'{ref}: {line}' for line in lines))
         elif args.command == 'archive':
             count, before, after = backlog.archive_done(args.dry_run)
             verb = 'Would move' if args.dry_run else 'Moved'
@@ -282,10 +317,34 @@ def main(argv=None):
             print(f'Done: {backlog.brief(line)}')
             if ready:
                 print('Ready now, nothing else to wait on:\n' + '\n'.join(f'- {item}' for item in ready))
-    except (ProjectError, OSError) as exc:
+    except (ProjectError, OSError, backlog_github.SyncError) as exc:
         print(f'Backlog error: {exc}', file=sys.stderr)
         return 1
+    if linked:
+        _sync_linked(linked)
     return 0
+
+
+def _linked_item(query, project):
+    """The ID of the linked item a detail or done names, found before the change: done takes it off the open items
+    that a title matches. None when it is not linked or matches nothing."""
+    try:
+        lines = backlog._lines(backlog.read()['text'])
+        ident = backlog.ID.search(lines[backlog._match(lines, query, project, need_open=False)])
+    except (ProjectError, OSError):
+        return None  # an archived item, or no match: the server's sync still reaches a linked one
+    return f'B{ident[1]}' if ident and backlog_github.linked(f'B{ident[1]}') else None
+
+
+def _sync_linked(item):
+    """After a change to a linked item, sync it. A failure only prints a note: the change stays, and the next sync
+    (here or the server's) sends it."""
+    try:
+        lines = backlog_github.sync(item)
+    except (ProjectError, OSError, backlog_github.SyncError) as exc:
+        print(f'GitHub sync did not finish ({exc}). Run github sync {item} again.', file=sys.stderr)
+        return
+    print('\n'.join(f'GitHub: {line}' for line in lines))
 
 
 if __name__ == '__main__':

@@ -10,7 +10,7 @@ export interface Status { kind: 'doing' | 'done'; text: string; source?: Source;
 /** ref: the item's ID, like B12, that agents and people use to name it. needs: the items it waits on (a "Needs:" line,
  * server: backlog.py set_needs); waiting: those not done yet. Only a ticked item, in the list or in DONE.md (the
  * server's archived_done), frees it; an open or deleted one holds it, as on the server (_waits_on). */
-export interface Item { kind: 'item'; id: string; line: number; raw: string; done: boolean; text: string; ref?: string; source?: Source; status?: Status; target?: string; needs?: string[]; waiting?: string[]; details: Detail[] }
+export interface Item { kind: 'item'; id: string; line: number; raw: string; done: boolean; text: string; ref?: string; source?: Source; status?: Status; target?: string; github?: { repo: string; number: number }; needs?: string[]; waiting?: string[]; details: Detail[] }
 export interface Note { kind: 'note'; id: string; line: number; raw: string; text: string; heading: boolean }
 export type Row = Item | Note
 /** A change to the text. null: the line it needs is gone. */
@@ -31,6 +31,8 @@ const STATUS = /^\s+- (Doing|Done): (.*)$/
 const TARGET = /^\s+- Target:(?: (.*))?$/
 // Only the exact record, "  - Needs: B3, B4", is a wait (B1458). A note like "Needs: access to B1 logs" stays a note.
 const NEEDS = /^\s+- Needs: (B[0-9]+(?:, B[0-9]+)*)$/
+/** A synced GitHub issue or pull request (server: backlog_github.py LINK). */
+const GITHUB = /^ {2}- GitHub: ([A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100})#([0-9]{1,9})$/
 const DONE_STAMP = /^(\d{4}-\d{2}-\d{2})(?:[ T](\d{1,2}:\d{2})(?: ([+-]\d{2}:?\d{2})(?=$|\s))?)?/
 const indented = (line: string | undefined) => !!line && line.trim() !== '' && /^\s/.test(line)
 
@@ -125,6 +127,11 @@ export function parseBacklog(text: string, archivedDone: readonly string[] = [])
       const needs = NEEDS.exec(raw)
       if (needs) {
         item.needs = [...new Set([...needs[1].matchAll(/B([0-9]+)/g)].map(found => `B${Number(found[1])}`))]
+        return
+      }
+      const github = GITHUB.exec(raw)
+      if (github) {
+        item.github = { repo: github[1], number: Number(github[2]) }
         return
       }
       const target = TARGET.exec(raw)
