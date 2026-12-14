@@ -654,8 +654,22 @@ class GitHubSyncTests(unittest.TestCase):
 
     def test_no_gh_sign_in_refuses_without_quoting_its_output(self):
         self.github.me = None
-        with self.assertRaisesRegex(sync.SyncError, 'not signed in'):
+        with self.assertRaises(sync.SyncError) as ctx:
             sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.assertIn('not signed in', str(ctx.exception))
+        self.assertNotIn('no oauth token found for github.com', str(ctx.exception))
+        secret_out, secret_err = 'DISTINCTIVE_GH_STDOUT_VALUE', 'DISTINCTIVE_GH_STDERR_VALUE'
+        for result in (
+            SimpleNamespace(returncode=1, stdout=secret_out, stderr=secret_err),
+            SimpleNamespace(returncode=0, stdout=f'{secret_out} extra', stderr=secret_err),
+        ):
+            with mock.patch.object(sync.subprocess, 'run', return_value=result):
+                with self.assertRaises(sync.SyncError) as ctx:
+                    sync.link('B1', f'{REPO}#7', 'mak-bot')
+            message = str(ctx.exception)
+            self.assertIn('not signed in', message)
+            self.assertNotIn(secret_out, message)
+            self.assertNotIn(secret_err, message)
         self.assertEqual(sync.load(), {})
 
     def test_short_chat_ids_and_private_hosts_on_any_domain_are_scrubbed(self):
@@ -1013,6 +1027,7 @@ class GitHubSyncTests(unittest.TestCase):
         # Push events onto page 3 so recovery reads page 3 (tail) and then fetches older page 2.
         for _ in range(101):
             self.github.event(7, 'labeled')
+        checked = self.github.next_id
         injected = []
 
         def land_while_reading_older_page(args, input=None, **kw):
@@ -1028,7 +1043,7 @@ class GitHubSyncTests(unittest.TestCase):
         self.assertTrue(any('Deferred closing' in line for line in report), report)
         self.assertEqual(len(self.patches()), 0)
         self.assertEqual(self.github.issues[7]['state'], 'open')
-        self.assertEqual(sync.load()['B1']['closing'], mark)  # pending mark preserved for the next sync
+        self.assertEqual(sync.load()['B1']['closing'], checked)  # newest fully checked event ID persisted on deferral
         # Next sync sees the delayed close on the tail, clears pending, and leaves the reopen standing.
         self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
         self.assertEqual(len(self.patches()), 0)
@@ -1164,6 +1179,267 @@ class GitHubSyncTests(unittest.TestCase):
             self.assertNotIn('buildhost.corp.test.', asked)
             self.assertEqual(sync.scrub('contact alice@example.com: see notes'),
                              'contact alice@example.com: see notes')
+
+    # B1498: leftovers from B1497 Codex round 3 (findings 2, 3, 4).
+
+    def test_deferred_close_persists_checked_event_id_and_recovers_past_limit(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        for _ in range(50):
+            self.github.event(7, 'labeled')
+        mark = self.github.next_id
+        backlog.mark_done('B1', result='shipped')
+        real = self.github.__call__
+
+        def lost_patch(args, input=None, **kw):
+            if args[5:6] == ['PATCH']:
+                raise subprocess.TimeoutExpired(args, 30)
+            return real(args, input, **kw)
+        with mock.patch.object(sync.subprocess, 'run', lost_patch), self.assertRaises(sync.Unsure):
+            sync.sync('B1')
+        self.assertEqual(sync.load()['B1']['closing'], mark)
+        # Exactly 5,000 events above mark (50 older + 5,000 newer = 5,050 events across 51 pages).
+        for _ in range(5000):
+            self.github.event(7, 'labeled')
+        checked = self.github.next_id
+        injected = []
+
+        def add_label_during_older_page(args, input=None, **kw):
+            done = real(args, input, **kw)
+            if args[5:6] == ['GET'] and 'events?per_page=100&page=50' in args[6] and not injected:
+                injected.append(1)
+                self.github.event(7, 'labeled')  # 5,001st event above original mark
+            return done
+        with mock.patch.object(sync.subprocess, 'run', add_label_during_older_page):
+            report = sync.sync('B1')
+        self.assertTrue(any('Deferred closing' in line for line in report), report)
+        self.assertEqual(len(self.patches()), 0)
+        self.assertEqual(sync.load()['B1']['closing'], checked)
+        # Next recovery starts from checked (only 1 event above it) and closes instead of refusing at 5,001.
+        self.assertEqual(sync.sync('B1'), [f'Closed {REPO}#7.'])
+        self.assertEqual(self.github.issues[7]['state'], 'closed')
+        self.assertNotIn('closing', sync.load()['B1'])
+
+    def test_comment_growth_guard_counts_real_additions(self):
+        def add_comments(number, count, who='friend', association='COLLABORATOR'):
+            at = self.github.tick()
+            for _ in range(count):
+                self.github.next_id += 1
+                self.github.comments[number].append({
+                    'id': self.github.next_id, 'body': 'x', 'user': {'login': who},
+                    'author_association': association, 'created_at': at, 'updated_at': at,
+                })
+            self.github.issues[number]['updated_at'] = at
+
+        def link_with_growth(item_id, issue_num, existing, added, deleted=0):
+            self.github.issue(issue_num)
+            if existing:
+                add_comments(issue_num, existing)
+            real, grew = self.github.__call__, []
+
+            def grow_after_issue(args, input=None, **kw):
+                done = real(args, input, **kw)
+                if args[5:7] == ['GET', f'repos/{REPO}/issues/{issue_num}'] and not grew:
+                    grew.append(1)
+                    if deleted:
+                        del self.github.comments[issue_num][:deleted]
+                    add_comments(issue_num, added)
+                return done
+            with mock.patch.object(sync.subprocess, 'run', grow_after_issue):
+                return sync.link(item_id, f'{REPO}#{issue_num}', 'mak-bot')
+
+        # 0 existing + 5,000 added during linking passes and the next sync succeeds without refusing.
+        link_with_growth('B1', 7, 0, 5000)
+        self.assertEqual(sync.load()['B1']['after'], self.github.next_id)
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+        self.github.comment(7, 'after zero-base link')
+        self.assertEqual(sync.sync('B1'), ['Pulled: - GitHub @friend: after zero-base link'])
+        # 100 existing + 4,900 added during linking passes and syncs cleanly.
+        backlog.add('Second')
+        link_with_growth('B2', 8, 100, 4900)
+        self.assertEqual(sync.load()['B2']['after'], self.github.next_id)
+        self.assertEqual(sync.sync('B2'), ['Nothing to sync.'])
+        # 100 existing + 5,000 added during linking passes, syncs cleanly, and pulls later comments.
+        backlog.add('Third')
+        link_with_growth('B3', 9, 100, 5000)
+        self.assertEqual(sync.load()['B3']['after'], self.github.next_id)
+        self.assertEqual(sync.sync('B3'), ['Nothing to sync.'])
+        self.github.comment(9, 'after hundred-base link')
+        self.assertEqual(sync.sync('B3'), ['Pulled: - GitHub @friend: after hundred-base link'])
+        # 100 existing + 5,001 added during linking exceeds the limit and refuses.
+        backlog.add('Fourth')
+        with self.assertRaisesRegex(sync.SyncError, 'got more than 5000 comments.*Nothing was linked'):
+            link_with_growth('B4', 10, 100, 5001)
+        self.assertNotIn('B4', sync.load())
+        # Partial initial page: 50 existing + 5,000 added passes and syncs; 50 existing + 5,001 added refuses.
+        backlog.add('Fifth')
+        link_with_growth('B5', 11, 50, 5000)
+        self.assertEqual(sync.load()['B5']['after'], self.github.next_id)
+        self.assertEqual(sync.sync('B5'), ['Nothing to sync.'])
+        backlog.add('Sixth')
+        with self.assertRaisesRegex(sync.SyncError, 'got more than 5000 comments.*Nothing was linked'):
+            link_with_growth('B6', 12, 50, 5001)
+        self.assertNotIn('B6', sync.load())
+        # Net-growth limit (B1498): deleting 1 and adding 5,001 has net growth 5,000 (passes); adding 5,002 refuses.
+        backlog.add('Seventh')
+        link_with_growth('B7', 13, 100, 5001, deleted=1)
+        self.assertEqual(sync.load()['B7']['after'], self.github.next_id)
+        self.assertEqual(sync.sync('B7'), ['Nothing to sync.'])
+        backlog.add('Eighth')
+        with self.assertRaisesRegex(sync.SyncError, 'got more than 5000 comments.*Nothing was linked'):
+            link_with_growth('B8', 14, 100, 5002, deleted=1)
+        self.assertNotIn('B8', sync.load())
+        # Post-link _comments growth boundary with pre-link comments present: 5,000 new passes, 5,001 refuses.
+        backlog.add('Ninth')
+        link_with_growth('B9', 15, 100, 5000)
+        add_comments(15, 5000, who='stranger', association='NONE')
+        self.assertEqual(sync.sync('B9'), ['Skipped 5000 comment(s) from people outside the repository.'])
+        backlog.add('Tenth')
+        link_with_growth('B10', 16, 100, 5000)
+        add_comments(16, 5001, who='stranger', association='NONE')
+        with self.assertRaisesRegex(sync.SyncError, 'has more than 5000 new comments.*Nothing was synced'):
+            sync.sync('B10')
+
+    # B1498 review round 2.
+
+    def test_second_retry_after_deferral_rechecks_tail_and_keeps_reopen(self):
+        for issue_num, item_id, existing, added, defer_page in (
+            (7, 'B1', 150, 101, 2),
+            (8, 'B2', 50, 5000, 50),
+        ):
+            with self.subTest(added=added):
+                if issue_num != 7:
+                    backlog.add(f'Item {issue_num}')
+                    self.github.issue(issue_num)
+                sync.link(item_id, f'{REPO}#{issue_num}', 'mak-bot')
+                for _ in range(existing):
+                    self.github.event(issue_num, 'labeled')
+                backlog.mark_done(item_id, result='shipped')
+                real = self.github.__call__
+
+                def lost_patch(args, input=None, **kw):
+                    if args[5:6] == ['PATCH']:
+                        raise subprocess.TimeoutExpired(args, 30)  # delayed in flight
+                    return real(args, input, **kw)
+                with mock.patch.object(sync.subprocess, 'run', lost_patch), self.assertRaises(sync.Unsure):
+                    sync.sync(item_id)
+                for _ in range(added):
+                    self.github.event(issue_num, 'labeled')
+                checked = self.github.next_id
+                first_injected = []
+
+                def label_during_older_page(args, input=None, **kw):
+                    done = real(args, input, **kw)
+                    if (args[5:6] == ['GET']
+                            and f'/issues/{issue_num}/events?per_page=100&page={defer_page}' in args[6]
+                            and not first_injected):
+                        first_injected.append(1)
+                        self.github.event(issue_num, 'labeled')
+                    return done
+                with mock.patch.object(sync.subprocess, 'run', label_during_older_page):
+                    report = sync.sync(item_id)
+                self.assertTrue(any('Deferred closing' in line for line in report), report)
+                self.assertEqual(sync.load()[item_id]['closing'], checked)
+                # Second retry: mark is now on the newest page, so no older pages are fetched.
+                # Delayed close + reopen land during the tail read; recovery must still recheck and defer.
+                last_page = -(-len(self.github.events[issue_num]) // 100)
+                after_label = self.github.next_id
+                second_injected = []
+
+                def close_and_reopen_during_tail_read(args, input=None, **kw):
+                    done = real(args, input, **kw)
+                    if (args[5:6] == ['GET']
+                            and f'/issues/{issue_num}/events?per_page=100&page={last_page}' in args[6]
+                            and not second_injected):
+                        second_injected.append(1)
+                        self.github.event(issue_num, 'closed', 'mak-bot')
+                        self.github.event(issue_num, 'reopened', 'friend')
+                        self.github.issues[issue_num].update(
+                            state='open', state_reason='reopened', updated_at=self.github.tick())
+                    return done
+                patches_before = len(self.patches())
+                with mock.patch.object(sync.subprocess, 'run', close_and_reopen_during_tail_read):
+                    report = sync.sync(item_id)
+                self.assertTrue(any('Deferred closing' in line for line in report), report)
+                self.assertEqual(len(self.patches()), patches_before)
+                self.assertEqual(self.github.issues[issue_num]['state'], 'open')
+                self.assertEqual(sync.load()[item_id]['closing'], after_label)
+                # Third retry sees the delayed close on the tail, clears pending, and keeps the reopen.
+                self.assertEqual(sync.sync(item_id), ['Nothing to sync.'])
+                self.assertEqual(len(self.patches()), patches_before)
+                self.assertEqual(self.github.issues[issue_num]['state'], 'open')
+                self.assertNotIn('closing', sync.load()[item_id])
+
+    # B1498 final polish (Codex round 2 findings).
+
+    def test_retry_after_timed_out_close_ignores_seen_comments_in_overlap(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        at = self.github.tick()
+        for _ in range(5000):
+            self.github.next_id += 1
+            self.github.comments[7].append({
+                'id': self.github.next_id, 'body': 'x', 'user': {'login': 'stranger'},
+                'author_association': 'NONE', 'created_at': at, 'updated_at': at,
+            })
+        self.github.issues[7]['updated_at'] = at
+        backlog.mark_done('B1', result='shipped')
+        real = self.github.__call__
+
+        def lost_patch(args, input=None, **kw):
+            if args[5:6] == ['PATCH']:
+                raise subprocess.TimeoutExpired(args, 30)
+            return real(args, input, **kw)
+        with mock.patch.object(sync.subprocess, 'run', lost_patch), self.assertRaises(sync.Unsure):
+            sync.sync('B1')
+        self.assertIn('closing', sync.load()['B1'])
+        self.assertEqual(len(self.github.comments[7]), 5001)  # 5,000 post-link comments + Done comment
+        # Retry sees all 5,001 comments in the 60 s overlap; all are already in seen, so recovery must close.
+        self.assertEqual(sync.sync('B1'), [f'Closed {REPO}#7.'])
+        self.assertEqual(self.github.issues[7]['state'], 'closed')
+        self.assertNotIn('closing', sync.load()['B1'])
+        # Malformed comment rows still count toward the growth limit even when seen/after are provided.
+        bad_run = mock.Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps([{'bad': 1}] * 100), stderr=''))
+        with self.assertRaisesRegex(sync.SyncError, 'has more than 5000 new comments.*Nothing was synced'):
+            sync._comments(REPO, 7, None, bad_run, token='tok-mak-bot', after=999999, seen={1, 2})
+
+    def test_step_back_from_empty_comment_page_preserves_deletion_credit(self):
+        def add_comments(number, count):
+            at = self.github.tick()
+            for _ in range(count):
+                self.github.next_id += 1
+                self.github.comments[number].append({
+                    'id': self.github.next_id, 'body': 'x', 'user': {'login': 'friend'},
+                    'author_association': 'COLLABORATOR', 'created_at': at, 'updated_at': at,
+                })
+            self.github.issues[number]['updated_at'] = at
+
+        def link_after_step_back(item_id, issue_num, added):
+            self.github.issue(issue_num)
+            add_comments(issue_num, 101)
+            real, deleted, grew = self.github.__call__, [], []
+
+            def mutate(args, input=None, **kw):
+                done = real(args, input, **kw)
+                if args[5:7] == ['GET', f'repos/{REPO}/issues/{issue_num}'] and not deleted:
+                    deleted.append(1)
+                    self.github.comments[issue_num].pop(0)  # page 2 becomes empty -> step back to page 1
+                elif (args[5:6] == ['GET']
+                      and f'/issues/{issue_num}/comments?per_page=100&page=1' in args[6]
+                      and deleted and not grew):
+                    grew.append(1)
+                    add_comments(issue_num, added)
+                return done
+            with mock.patch.object(sync.subprocess, 'run', mutate):
+                return sync.link(item_id, f'{REPO}#{issue_num}', 'mak-bot')
+
+        # 101 existing, delete 1, empty page 2 -> step back to page 1, then add 5,001 -> net growth 5,000 passes.
+        link_after_step_back('B1', 7, 5001)
+        self.assertEqual(sync.load()['B1']['after'], self.github.next_id)
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+        # Same setup with 5,002 added -> net growth 5,001 refuses.
+        backlog.add('Second')
+        with self.assertRaisesRegex(sync.SyncError, 'got more than 5000 comments.*Nothing was linked'):
+            link_after_step_back('B2', 8, 5002)
+        self.assertNotIn('B2', sync.load())
 
 
 if __name__ == '__main__':

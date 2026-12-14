@@ -721,7 +721,11 @@ def linked(query):
 def _newest_comment(repo, number, count, run, token):
     """The highest comment ID on the issue, from its last page: GitHub lists comments by ID, and the issue gives their
     count. Steps back while a page is empty (a comment deleted since the count), and reads on while pages are full
-    (comments added since)."""
+    (comments added since).
+
+    Limit (B1498): GitHub's issue response gives only the comment count, not a baseline comment ID, and offset
+    pagination shifts when older comments are deleted, so the PAGES * 100 guard bounds net growth above count (for
+    example, deleting 1 comment and adding 5,001 has net growth 5,000 and passes; adding 5,002 refuses)."""
     page = max(1, -(-count // 100)) if isinstance(count, int) and count > 0 else 1
 
     def read(page):
@@ -734,28 +738,38 @@ def _newest_comment(repo, number, count, run, token):
         page -= 1
         rows, ids = read(page)
     newest = max([0] + ids)
-    for _ in range(PAGES):
-        if len(rows) < 100:
-            return newest
+    expected = max(0, count - (page - 1) * 100) if isinstance(count, int) and count >= 0 else len(rows)
+    added = len(rows) - expected
+    while len(rows) >= 100:
         page += 1
         rows, ids = read(page)
+        added += len(rows)
+        if added > PAGES * 100:
+            raise SyncError(f'{repo}#{number} got more than {PAGES * 100} comments while it was linked. Nothing was linked.')
         newest = max([newest] + ids)
-    raise SyncError(f'{repo}#{number} got more than {PAGES * 100} comments while it was linked. Nothing was linked.')
+    return newest
 
 
-def _comments(repo, number, since, run, token=None):
+def _comments(repo, number, since, run, token=None, after=None, seen=()):
     """The comments written or edited since `since` (all, without it), oldest first. GitHub lists comments by ID, so a
-    plain page cap would drop the newest; since keeps each read small. Refuses rather than read part of them."""
+    plain page cap would drop the newest; since keeps each read small. Excludes pre-link comments at or below `after`
+    and already-seen comment IDs from the PAGES * 100 limit and reads until a short page rather than reading part."""
     query = f'&since={_earlier(since)}' if since else ''
-    out = []
-    for page in range(1, PAGES + 1):
+    known = seen if isinstance(seen, (set, frozenset)) else set(seen or ())
+    out, page, added = [], 0, 0
+    while True:
+        page += 1
         rows = gh('GET', f'repos/{repo}/issues/{number}/comments?per_page=100{query}&page={page}', run=run, token=token)
         if not isinstance(rows, list):
             raise SyncError('GitHub gave comments that were not a list.')
-        out += [row for row in rows if isinstance(row, dict) and isinstance(row.get('id'), int)]
+        valid = [row for row in rows if isinstance(row, dict) and isinstance(row.get('id'), int)]
+        skip = sum(1 for row in valid if row['id'] in known or (isinstance(after, int) and row['id'] <= after))
+        added += len(rows) - skip
+        if added > PAGES * 100:
+            raise SyncError(f'{repo}#{number} has more than {PAGES * 100} new comments. Nothing was synced.')
+        out += valid
         if len(rows) < 100:
             return out
-    raise SyncError(f'{repo}#{number} has more than {PAGES * 100} new comments. Nothing was synced.')
 
 
 def _events(repo, number, run, token):
@@ -780,12 +794,12 @@ def _events(repo, number, run, token):
         if added > PAGES * 100:
             raise SyncError(f'{repo}#{number} got more than {PAGES * 100} events while it was read. The close remains pending.')
         tail.append(extra)
+    multi = page > 1
     pages = [*reversed(tail), *(first if n == 1 else None for n in range(last - 1, 0, -1))]
     for n, rows in zip([*range(page, last - 1, -1), *range(last - 1, 0, -1)], pages):
-        older = rows is None
-        if older:
+        if rows is None:
             rows = read(n)[0]
-        yield [row for row in rows if isinstance(row, dict) and isinstance(row.get('id'), int)], older
+        yield [row for row in rows if isinstance(row, dict) and isinstance(row.get('id'), int)], multi
 
 
 def _newest_event(repo, number, run, token):
@@ -798,8 +812,8 @@ def _newest_event(repo, number, run, token):
 
 def _closed_after(repo, number, mark, login, run, token):
     """Check events above mark for a close by login (the linked account): returns (status, newest) where status is
-    'closed' (a close by login was found), 'open' (no such close and the tail stayed stable), or 'changed' (older
-    pages were fetched and the event tail moved while reading them, so retry should defer to the next sync).
+    'closed' (a close by login was found), 'open' (no such close and the tail stayed stable), or 'changed' (a
+    multi-page read saw the event tail move before returning, so retry should defer to the next sync).
     Counts actual events above mark (ignoring empty tail pages) and refuses only when more than PAGES * 100 events
     exist above mark.
 
@@ -807,10 +821,10 @@ def _closed_after(repo, number, mark, login, run, token):
     in the window between taking the mark and the next sync. If the linked account manually closes and reopens the
     issue in that window while our PATCH was lost, this treats the close as settled rather than resending a close over
     a deliberate reopen."""
-    limit, above, newest, fetched_older = PAGES * 100, 0, 0, False
-    for rows, older in _events(repo, number, run, token):
-        if older:
-            fetched_older = True
+    limit, above, newest, multi = PAGES * 100, 0, 0, False
+    for rows, is_multi in _events(repo, number, run, token):
+        if is_multi:
+            multi = True
         if not rows:
             continue
         newest = max(newest, max(row['id'] for row in rows))
@@ -823,7 +837,7 @@ def _closed_after(repo, number, mark, login, run, token):
             raise SyncError(f'{repo}#{number} has more than {limit} events since the close. The close remains pending.')
         if len(newer) < len(rows):
             break
-    if fetched_older and _newest_event(repo, number, run, token) != newest:
+    if multi and _newest_event(repo, number, run, token) != newest:
         return 'changed', newest
     return 'open', newest
 
@@ -874,22 +888,22 @@ def sync(query, *, dry_run=False, run=None):
         if login.lower() != str(entry.get('login') or '').lower():
             raise SyncError(f'{key} was linked to post as {entry.get("login") or "nobody"}, but gh is signed in as '
                             f'{login}. Nothing was synced. Sign in as {entry.get("login")}, or unlink and link again.')
-        rows = _comments(repo, issue_number, entry.get('since'), run, pinned)
+        after = entry.get('after')
+        rows = _comments(repo, issue_number, entry.get('since'), run, pinned,
+                         after=after if isinstance(after, int) else None, seen=seen)
         since = max([str(entry.get('since') or '')] + [str(row.get('updated_at') or '') for row in rows]) or None
 
         # 1. Pull. Our own marked comments are only recorded: that recovers a sync that stopped between post and save.
         new_lines, skipped, report = [], 0, []
         for comment in rows:
-            if comment['id'] in seen:
+            if comment['id'] in seen or (isinstance(after, int) and comment['id'] <= after):
                 continue
             seen.add(comment['id'])
             marked = MARKER.search(str(comment.get('body') or ''))
             if marked and (comment.get('user') or {}).get('login') == login:
                 sent.add(marked[2])
                 continue
-            after = entry.get('after')
-            if (comment['id'] <= after if isinstance(after, int)
-                    else str(comment.get('created_at') or '') <= str(entry.get('linked') or '')):
+            if not isinstance(after, int) and str(comment.get('created_at') or '') <= str(entry.get('linked') or ''):
                 continue  # written before the link, or edited since: not part of the sync
             if comment.get('author_association') not in TRUSTED:
                 skipped += 1
@@ -1000,6 +1014,9 @@ def sync(query, *, dry_run=False, run=None):
                     save()
                     close = False
                 elif status == 'changed':
+                    if mark > pending:
+                        entry['closing'] = mark
+                        save()
                     report.append(f'Deferred closing {repo}#{issue_number}: new events arrived during recovery.')
                     close = False
             else:
