@@ -51,6 +51,10 @@ class FakeGitHub:
                                       'author_association': association, 'created_at': at, 'updated_at': at})
         self.issues[number]['updated_at'] = at
 
+    def event(self, number, kind):
+        self.next_id += 1
+        self.events[number].append({'id': self.next_id, 'event': kind, 'created_at': self.issues[number]['updated_at']})
+
     def __call__(self, args, input=None, env=None, **_):
         if args[:1] != ['gh']:
             raise OSError('blocked')  # tmux and the rest fail, as in the agent command's tests
@@ -59,10 +63,10 @@ class FakeGitHub:
             if self.me is None:  # gh's answer when no account is signed in
                 return SimpleNamespace(returncode=1, stdout='', stderr='no oauth token found for github.com')
             return SimpleNamespace(returncode=0, stdout=f'tok-{self.me}\n', stderr='')
-        assert args[:3] == ['gh', 'api', '--method'], args
+        assert args[:5] == ['gh', 'api', '--hostname', 'github.com', '--method'], args  # never GH_HOST's host
         assert (env or {}).get('GH_TOKEN', '').startswith('tok-'), 'every api call sends the pinned token'
         who = env['GH_TOKEN'][4:]
-        method, path = args[3], args[4]
+        method, path = args[5], args[6]
         self.calls.append((method, path, json.loads(input) if input else None))
         if method in self.fail:
             return SimpleNamespace(returncode=1, stdout='', stderr='HTTP 502: bad gateway')
@@ -74,11 +78,11 @@ class FakeGitHub:
         assert parts[:3] == ['repos', *REPO.split('/')], path
         number = int(parts[4])
         if len(parts) == 5 and method == 'GET':
-            return self.ok(self.issues[number])
+            return self.ok({**self.issues[number], 'comments': len(self.comments[number])})
         if len(parts) == 5 and method == 'PATCH':
             self.issues[number].update(json.loads(input), updated_at=self.tick())
             if self.issues[number]['state'] == 'closed':
-                self.events[number].append({'event': 'closed', 'created_at': self.issues[number]['updated_at']})
+                self.event(number, 'closed')
             return self.ok(self.issues[number])
         if parts[5] == 'events' and method == 'GET':
             page = int(dict(pair.split('=') for pair in path.split('?')[1].split('&'))['page'])
@@ -113,7 +117,7 @@ class GitHubSyncTests(unittest.TestCase):
                       mock.patch.object(sync, '_host_names', return_value=['workbox.corp.example', 'workbox']),
                       mock.patch.object(sync, '_search_domains', return_value=[]),
                       mock.patch.object(sync, '_addresses', side_effect=lambda name: self.dns.get(name, [])),
-                      mock.patch.dict(sync._NAMES, clear=True)):
+                      ):
             patch.start()
             self.addCleanup(patch.stop)
         backlog.add('Fix the thing', '(claude · pane %3 · chat abc123)', details=['an old private note'])
@@ -484,7 +488,7 @@ class GitHubSyncTests(unittest.TestCase):
         real = self.github.__call__
 
         def slow_patch(args, input=None, **kw):
-            if args[3] == 'PATCH':
+            if args[5:6] == ['PATCH']:
                 real(args, input, **kw)
                 raise subprocess.TimeoutExpired(args, 30)
             return real(args, input, **kw)
@@ -556,7 +560,7 @@ class GitHubSyncTests(unittest.TestCase):
         real = self.github.__call__
 
         def patch(args, input=None, **kw):
-            if args[:4] == ['gh', 'api', '--method', 'PATCH']:
+            if args[5:6] == ['PATCH']:
                 if applied:
                     real(args, input, **kw)
                 return SimpleNamespace(returncode=1, stdout='', stderr='HTTP 502: bad gateway')
@@ -572,7 +576,7 @@ class GitHubSyncTests(unittest.TestCase):
         real = self.github.__call__
 
         def lost_patch(args, input=None, **kw):
-            if args[:4] == ['gh', 'api', '--method', 'PATCH']:
+            if args[5:6] == ['PATCH']:
                 raise subprocess.TimeoutExpired(args, 30)  # never reached GitHub
             return real(args, input, **kw)
         with mock.patch.object(sync.subprocess, 'run', lost_patch), self.assertRaises(sync.Unsure):
@@ -613,7 +617,7 @@ class GitHubSyncTests(unittest.TestCase):
 
         def switch(args, input=None, **kw):
             done = real(args, input, **kw)
-            if args[:4] == ['gh', 'api', '--method', 'POST']:
+            if args[5:6] == ['POST']:
                 posts.append(1)
                 self.github.me = 'other-account'  # gh auth switch between two posts
             return done
@@ -646,12 +650,56 @@ class GitHubSyncTests(unittest.TestCase):
                                return_value=[re.compile(r'(?<![\w-])(?:[\w-]+\.)*acme\.lan2\.io(?![\w-])', re.I)]):
             self.assertEqual(sync.scrub('on db1.acme.lan2.io'), 'on [host]')
 
-    def test_a_host_dns_does_not_answer_in_time_is_scrubbed(self):
+    def test_a_host_dns_does_not_answer_in_time_refuses_the_post(self):
         stop = threading.Event()
         self.addCleanup(stop.set)
         with mock.patch.object(sync, 'DNS_WAIT', 0.2), \
                 mock.patch.object(sync, '_addresses', side_effect=lambda name: stop.wait(5) and []):
-            self.assertEqual(sync.scrub('on slow.mycorp.dev'), 'on [host]')
+            with self.assertRaisesRegex(sync.Unsure, 'Nothing was posted'):
+                sync.scrub('on slow.mycorp.dev')
+
+    # B1496 round 1 of its review.
+
+    def test_long_chat_ids_go_whole(self):
+        long_id = 'a1b2' * 30
+        self.assertEqual(sync.scrub(f'tab · chat {long_id}xyz and chat {long_id}x'), 'tab · [chat] and [chat]')
+
+    def test_names_are_looked_up_each_time_after_user_at_and_with_one_label(self):
+        self.dns['build.mycorp.dev'] = ['93.184.215.14']
+        self.assertEqual(sync.scrub('on build.mycorp.dev'), 'on build.mycorp.dev')
+        self.dns['build.mycorp.dev'] = ['10.0.3.4']  # moved to a private address: no stale public answer
+        self.assertEqual(sync.scrub('on build.mycorp.dev'), 'on [host]')
+        self.dns.update({'ip-10-0-0-5': ['10.0.0.5'], 'devhost': ['192.168.1.9']})
+        self.assertEqual(sync.scrub('ssh me@devhost or ip-10-0-0-5, see B1496 and 0x10'),
+                         'ssh me@[host] or [host], see B1496 and 0x10')
+
+    def test_a_close_and_reopen_before_a_lost_close_does_not_settle_it(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.github.hold = True  # all in one second
+        self.github.issues[7].update(state='closed', updated_at=self.github.tick())
+        self.github.event(7, 'closed')
+        self.github.issues[7].update(state='open', state_reason='reopened')
+        self.github.event(7, 'reopened')
+        backlog.mark_done('B1', result='shipped')
+        real = self.github.__call__
+
+        def lost_patch(args, input=None, **kw):
+            if args[5:6] == ['PATCH']:
+                raise subprocess.TimeoutExpired(args, 30)  # never reached GitHub
+            return real(args, input, **kw)
+        with mock.patch.object(sync.subprocess, 'run', lost_patch), self.assertRaises(sync.Unsure):
+            sync.sync('B1')
+        self.assertEqual(sync.sync('B1'), [f'Closed {REPO}#7.'])
+        self.assertEqual(self.github.issues[7]['state'], 'closed')
+
+    def test_a_link_reads_only_the_last_comment_page(self):
+        for _ in range(5001):
+            self.github.next_id += 1
+            self.github.comments[7].append({'id': self.github.next_id, 'body': 'x', 'user': {'login': 'friend'},
+                                            'author_association': 'COLLABORATOR', 'created_at': 'a', 'updated_at': 'a'})
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.assertEqual(sync.load()['B1']['after'], self.github.next_id)
+        self.assertEqual([c[1].split('&page=')[1] for c in self.github.calls if 'comments' in c[1]], ['51'])
 
     def test_search_domains_come_from_resolv_conf(self):
         conf = '# x\nsearch ap-south-1.compute.internal tailx.ts' '.net\nnameserver 127.0.0.53\ndomain acme.lan2.io\n'
