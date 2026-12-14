@@ -1353,6 +1353,345 @@ class AgyBrowserMcpTests(unittest.TestCase):
         self.assertEqual(exec_env['PLAYWRIGHT_MCP_CDP_ENDPOINT'], self.ENDPOINT)
         self.assertEqual(exec_env['TETHER_CDP_URL'], self.ENDPOINT)
 
+    def test_has_matching_global_browser_mcp_strict_gate_and_path_override(self):
+        cfg_path = self.tmp / 'agent-browser.json'
+        expected = agy_hooks.mcp_payload(cfg_path)['mcpServers'][agy_hooks.BROWSER_MCP_NAME]
+        global_cfg = self.tmp / 'global-mcp.json'
+
+        # Missing file -> False
+        self.assertFalse(agy_hooks.has_matching_global_browser_mcp(cfg_path, global_mcp_config=global_cfg))
+
+        def write_global(obj):
+            raw = json.dumps(obj, indent=2) + '\n'
+            global_cfg.write_text(raw, encoding='utf-8')
+            return raw
+
+        # Matching entry alongside another MCP server -> True, and file untouched
+        original = write_global({
+            'mcpServers': {
+                'other': {'command': 'npx', 'args': ['-y', 'other-mcp']},
+                agy_hooks.BROWSER_MCP_NAME: dict(expected),
+            }
+        })
+        self.assertTrue(agy_hooks.has_matching_global_browser_mcp(cfg_path, global_mcp_config=global_cfg))
+        self.assertEqual(global_cfg.read_text(encoding='utf-8'), original)
+
+        # Every non-matching or unsafe variant must return False (fail-closed)
+        bad_payloads = [
+            {'mcpServers': {'other': {'command': 'npx', 'args': []}}},
+            {'mcpServers': {agy_hooks.BROWSER_MCP_NAME: {**expected, 'command': 'python3'}}},
+            {'mcpServers': {agy_hooks.BROWSER_MCP_NAME: {**expected, 'args': expected['args'][1:]}}},
+            {'mcpServers': {agy_hooks.BROWSER_MCP_NAME: {**expected, 'args': [*expected['args'], '--extra']}}},
+            {'mcpServers': {agy_hooks.BROWSER_MCP_NAME: {**expected, 'args': ['-I', str(agy_hooks.BROWSER_MCP_SCRIPT), '--config', str(self.tmp / 'other.json')]}}},
+            {'mcpServers': {agy_hooks.BROWSER_MCP_NAME: {**expected, 'disabled': False}}},
+            {'mcpServers': {agy_hooks.BROWSER_MCP_NAME: {**expected, 'disabled': True}}},
+            {'mcpServers': {agy_hooks.BROWSER_MCP_NAME: {**expected, 'env': {}}}},
+            {'mcpServers': {agy_hooks.BROWSER_MCP_NAME: {**expected, 'url': 'http://127.0.0.1:9999'}}},
+            {'mcpServers': {agy_hooks.BROWSER_MCP_NAME: {**expected, 'serverUrl': 'http://127.0.0.1:9999'}}},
+            {'mcpServers': {agy_hooks.BROWSER_MCP_NAME: {**expected, 'env': {'PATH': '/tmp'}}}},
+            {'mcpServers': {agy_hooks.BROWSER_MCP_NAME: {**expected, 'cwd': '/tmp'}}},
+            {'mcpServers': 'not-a-dict'},
+            ['not-a-dict'],
+        ]
+        for payload in bad_payloads:
+            write_global(payload)
+            with self.subTest(payload=payload):
+                self.assertFalse(agy_hooks.has_matching_global_browser_mcp(cfg_path, global_mcp_config=global_cfg))
+
+        # Relative config_path or oversized file must return False
+        real_cfg = self.tmp / 'real-mcp.json'
+        real_cfg.write_text(original, encoding='utf-8')
+        self.assertFalse(agy_hooks.has_matching_global_browser_mcp(Path('relative.json'), global_mcp_config=real_cfg))
+        with patch.object(agy_hooks, '_MAX_GLOBAL_MCP_BYTES', 16):
+            self.assertFalse(agy_hooks.has_matching_global_browser_mcp(cfg_path, global_mcp_config=real_cfg))
+
+    def _prepare_with_global(self, pane, home, cfg_path, nonce):
+        def _run(argv, **kwargs):
+            if 'display-message' in argv:
+                return _ok(f'{pane}\t1000\n')
+            return _ok()
+        with patch.object(browser_cdp, 'PROXY', self._fake_proxy(config_path=cfg_path)), \
+                patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce):
+            return agy_hooks.prepare_launch(pane, run=_run, base=self.root, home=home)
+
+    def test_r1_finding1_and_rule1_symlink_traversal_on_home_gemini_config_or_file_keeps_per_launch_mcp(self):
+        cfg_path = self.tmp / 'agent-browser.json'
+        expected = agy_hooks.mcp_payload(cfg_path)['mcpServers'][agy_hooks.BROWSER_MCP_NAME]
+        valid_raw = json.dumps({'mcpServers': {agy_hooks.BROWSER_MCP_NAME: expected}}) + '\n'
+
+        real_home = self.tmp / 'real-home'
+        real_mcp = real_home / '.gemini' / 'config' / 'mcp_config.json'
+        real_mcp.parent.mkdir(parents=True)
+        real_mcp.write_text(valid_raw, encoding='utf-8')
+        self.assertTrue(agy_hooks.has_matching_global_browser_mcp(cfg_path, home=real_home))
+
+        # 1. Symlinked <VERTEX_HOME>/.gemini redirecting outside launch home (r1 Finding 1)
+        vertex_home = self.tmp / 'vertex-symlink-gemini'
+        vertex_home.mkdir()
+        (vertex_home / '.gemini').symlink_to(real_home / '.gemini')
+        self.assertFalse(agy_hooks.has_matching_global_browser_mcp(cfg_path, home=vertex_home))
+        launch1 = self._prepare_with_global('%81', vertex_home, cfg_path, '1' * 32)
+        self.assertTrue((launch1 / '.agents' / 'mcp_config.json').is_file())
+
+        # 2. Symlinked <home>/.gemini/config directory
+        sym_config_home = self.tmp / 'home-symlink-config'
+        (sym_config_home / '.gemini').mkdir(parents=True)
+        (sym_config_home / '.gemini' / 'config').symlink_to(real_home / '.gemini' / 'config')
+        self.assertFalse(agy_hooks.has_matching_global_browser_mcp(cfg_path, home=sym_config_home))
+        launch2 = self._prepare_with_global('%82', sym_config_home, cfg_path, '2' * 32)
+        self.assertTrue((launch2 / '.agents' / 'mcp_config.json').is_file())
+
+        # 3. Symlinked launch home itself
+        sym_home = self.tmp / 'home-symlink-root'
+        sym_home.symlink_to(real_home)
+        self.assertFalse(agy_hooks.has_matching_global_browser_mcp(cfg_path, home=sym_home))
+
+        # 4. Symlinked mcp_config.json file
+        sym_file_home = self.tmp / 'home-symlink-file'
+        (sym_file_home / '.gemini' / 'config').mkdir(parents=True)
+        (sym_file_home / '.gemini' / 'config' / 'mcp_config.json').symlink_to(real_mcp)
+        self.assertFalse(agy_hooks.has_matching_global_browser_mcp(cfg_path, home=sym_file_home))
+
+        # 5. Symlinked intermediate directory in global_mcp_config override and '..' traversal
+        sym_dir = self.tmp / 'sym-override-dir'
+        sym_dir.symlink_to(real_mcp.parent)
+        self.assertFalse(agy_hooks.has_matching_global_browser_mcp(cfg_path, global_mcp_config=sym_dir / 'mcp_config.json'))
+        self.assertFalse(agy_hooks.has_matching_global_browser_mcp(cfg_path, home=Path(f'{real_home}/../real-home')))
+
+    def test_r1_finding2_and_rule3_exact_case_sensitive_keys_rejects_case_variants_and_extra_keys(self):
+        cfg_path = self.tmp / 'agent-browser.json'
+        expected = agy_hooks.mcp_payload(cfg_path)['mcpServers'][agy_hooks.BROWSER_MCP_NAME]
+        home = self.tmp / 'home-r1-f2'
+        mcp_file = home / '.gemini' / 'config' / 'mcp_config.json'
+        mcp_file.parent.mkdir(parents=True)
+
+        variants = [
+            {**expected, 'Disabled': True},
+            {**expected, 'Disabled': False},
+            {**expected, 'disabled': False},
+            {**expected, 'Command': '/usr/bin/false'},
+            {**expected, 'Args': ['-I', '/tmp/other.py']},
+            {'Command': expected['command'], 'args': expected['args']},
+            {'command': expected['command'], 'Args': expected['args']},
+            {**expected, 'env': {}},
+            {**expected, 'timeout': 30},
+            {'command': expected['command']},
+            {'args': expected['args']},
+        ]
+        for idx, entry in enumerate(variants):
+            mcp_file.write_text(json.dumps({'mcpServers': {agy_hooks.BROWSER_MCP_NAME: entry}}) + '\n', encoding='utf-8')
+            with self.subTest(entry=entry):
+                self.assertFalse(agy_hooks.has_matching_global_browser_mcp(cfg_path, home=home))
+                launch = self._prepare_with_global(f'%{90 + idx}', home, cfg_path, f'{idx:032x}')
+                self.assertTrue((launch / '.agents' / 'mcp_config.json').is_file())
+
+    def test_r1_finding3_invalid_server_fields_keeps_per_launch_mcp(self):
+        cfg_path = self.tmp / 'agent-browser.json'
+        expected = agy_hooks.mcp_payload(cfg_path)['mcpServers'][agy_hooks.BROWSER_MCP_NAME]
+        home = self.tmp / 'home-r1-f3'
+        mcp_file = home / '.gemini' / 'config' / 'mcp_config.json'
+        mcp_file.parent.mkdir(parents=True)
+
+        for idx, extra in enumerate([
+            {'disabledTools': 'browser_click'},
+            {'disabledTools': ['browser_click']},
+            {'headers': 'bad-headers'},
+            {'headers': {'X-Test': '1'}},
+        ]):
+            mcp_file.write_text(
+                json.dumps({'mcpServers': {agy_hooks.BROWSER_MCP_NAME: {**expected, **extra}}}) + '\n',
+                encoding='utf-8',
+            )
+            with self.subTest(extra=extra):
+                self.assertFalse(agy_hooks.has_matching_global_browser_mcp(cfg_path, home=home))
+                launch = self._prepare_with_global(f'%{110 + idx}', home, cfg_path, f'a{idx:031x}')
+                self.assertTrue((launch / '.agents' / 'mcp_config.json').is_file())
+
+    def test_r1_finding4_and_rule2_strict_json_rejects_nan_infinity_and_duplicate_keys_at_every_level(self):
+        cfg_path = self.tmp / 'agent-browser.json'
+        expected = agy_hooks.mcp_payload(cfg_path)['mcpServers'][agy_hooks.BROWSER_MCP_NAME]
+        expected_json = json.dumps(expected)
+        home = self.tmp / 'home-r1-f4'
+        mcp_file = home / '.gemini' / 'config' / 'mcp_config.json'
+        mcp_file.parent.mkdir(parents=True)
+
+        bad_json_docs = [
+            # Non-finite JSON constants at top level and nested (r1 Finding 4)
+            f'{{"metric": NaN, "mcpServers": {{"{agy_hooks.BROWSER_MCP_NAME}": {expected_json}}}}}',
+            f'{{"metric": Infinity, "mcpServers": {{"{agy_hooks.BROWSER_MCP_NAME}": {expected_json}}}}}',
+            f'{{"metric": -Infinity, "mcpServers": {{"{agy_hooks.BROWSER_MCP_NAME}": {expected_json}}}}}',
+            f'{{"metric": 1e400, "mcpServers": {{"{agy_hooks.BROWSER_MCP_NAME}": {expected_json}}}}}',
+            f'{{"metric": -1e400, "mcpServers": {{"{agy_hooks.BROWSER_MCP_NAME}": {expected_json}}}}}',
+            f'{{"mcpServers": {{"other": {{"timeout": NaN}}, "{agy_hooks.BROWSER_MCP_NAME}": {expected_json}}}}}',
+            # Duplicate keys at every level (Rule 2)
+            f'{{"mcpServers": {{}}, "mcpServers": {{"{agy_hooks.BROWSER_MCP_NAME}": {expected_json}}}}}',
+            f'{{"McpServers": {{}}, "mcpServers": {{"{agy_hooks.BROWSER_MCP_NAME}": {expected_json}}}}}',
+            f'{{"mcpServers": {{"{agy_hooks.BROWSER_MCP_NAME}": {{"command": "bad", "args": []}}, "{agy_hooks.BROWSER_MCP_NAME}": {expected_json}}}}}',
+            f'{{"mcpServers": {{"{agy_hooks.BROWSER_MCP_NAME}": {{"command": "bad", "command": {json.dumps(expected["command"])}, "args": {json.dumps(expected["args"])}}}}}}}',
+            f'{{"mcpServers": {{"other": {{"k": 1, "k": 2}}, "{agy_hooks.BROWSER_MCP_NAME}": {expected_json}}}}}',
+            '{broken json',
+        ]
+        for idx, raw in enumerate(bad_json_docs):
+            mcp_file.write_text(raw, encoding='utf-8')
+            with self.subTest(idx=idx, raw=raw[:80]):
+                self.assertFalse(agy_hooks.has_matching_global_browser_mcp(cfg_path, home=home))
+                launch = self._prepare_with_global(f'%{120 + idx}', home, cfg_path, f'b{idx:031x}')
+                self.assertTrue((launch / '.agents' / 'mcp_config.json').is_file())
+
+    def test_rule4_case_insensitive_mcpservers_name_collision_keeps_per_launch_mcp(self):
+        cfg_path = self.tmp / 'agent-browser.json'
+        expected = agy_hooks.mcp_payload(cfg_path)['mcpServers'][agy_hooks.BROWSER_MCP_NAME]
+        home = self.tmp / 'home-rule4'
+        mcp_file = home / '.gemini' / 'config' / 'mcp_config.json'
+        mcp_file.parent.mkdir(parents=True)
+
+        collisions = [
+            {agy_hooks.BROWSER_MCP_NAME: expected, 'Tether_Browser': expected},
+            {agy_hooks.BROWSER_MCP_NAME: expected, 'TETHER_BROWSER': {'command': '/bin/false', 'args': []}},
+            {agy_hooks.BROWSER_MCP_NAME: expected, 'tether_brow\u017fer': expected},
+            {'Tether_Browser': expected},
+        ]
+        for idx, servers in enumerate(collisions):
+            mcp_file.write_text(json.dumps({'mcpServers': servers}) + '\n', encoding='utf-8')
+            with self.subTest(keys=list(servers)):
+                self.assertFalse(agy_hooks.has_matching_global_browser_mcp(cfg_path, home=home))
+                launch = self._prepare_with_global(f'%{140 + idx}', home, cfg_path, f'c{idx:031x}')
+                self.assertTrue((launch / '.agents' / 'mcp_config.json').is_file())
+
+    def test_rule5_any_doubt_falls_back_to_per_launch_mcp(self):
+        cfg_path = self.tmp / 'agent-browser.json'
+        expected = agy_hooks.mcp_payload(cfg_path)['mcpServers'][agy_hooks.BROWSER_MCP_NAME]
+        home = self.tmp / 'home-rule5'
+        mcp_file = home / '.gemini' / 'config' / 'mcp_config.json'
+        mcp_file.parent.mkdir(parents=True)
+
+        # Non-dict sibling entry in mcpServers breaks Go unmarshaling -> fail closed and keep per-launch entry
+        mcp_file.write_text(
+            json.dumps({'mcpServers': {'broken': 'not-an-object', agy_hooks.BROWSER_MCP_NAME: expected}}) + '\n',
+            encoding='utf-8',
+        )
+        self.assertFalse(agy_hooks.has_matching_global_browser_mcp(cfg_path, home=home))
+        launch1 = self._prepare_with_global('%150', home, cfg_path, 'd' * 32)
+        self.assertTrue((launch1 / '.agents' / 'mcp_config.json').is_file())
+
+        # Invalid UTF-8 bytes -> fail closed and keep per-launch entry
+        mcp_file.write_bytes(b'\xff\xfe{"mcpServers":{}}')
+        self.assertFalse(agy_hooks.has_matching_global_browser_mcp(cfg_path, home=home))
+        launch2 = self._prepare_with_global('%151', home, cfg_path, 'e' * 32)
+        self.assertTrue((launch2 / '.agents' / 'mcp_config.json').is_file())
+
+    def test_launch_paths_skip_duplicate_per_launch_mcp_when_global_entry_matches(self):
+        fake_home = self.tmp / 'home-global'
+        vertex_home = self.tmp / 'vertex-home'
+        vertex_home.mkdir()
+        cfg_path = fake_home / '.config' / 'mobile-tmux' / 'agent-browser.json'
+        gemini_mcp = fake_home / '.gemini' / 'config' / 'mcp_config.json'
+        gemini_mcp.parent.mkdir(parents=True)
+        expected = agy_hooks.mcp_payload(cfg_path)['mcpServers'][agy_hooks.BROWSER_MCP_NAME]
+        original_global = json.dumps({
+            'mcpServers': {
+                'other': {'command': 'npx', 'args': ['-y', 'other-mcp']},
+                agy_hooks.BROWSER_MCP_NAME: expected,
+            }
+        }, indent=2) + '\n'
+        gemini_mcp.write_text(original_global, encoding='utf-8')
+        work_dir = self.tmp / 'work-global'
+        work_dir.mkdir()
+
+        def run_for(pane):
+            def _run(argv, **kwargs):
+                if 'display-message' in argv:
+                    return _ok(f'{pane}\t1000\n')
+                return _ok()
+            return _run
+
+        with patch.object(paths, 'HOME', fake_home), \
+                patch.object(provider, 'VERTEX_HOME', vertex_home), \
+                patch.object(browser_cdp, 'PROXY', self._fake_proxy(config_path=cfg_path)), \
+                patch.object(agy_hooks, 'bind_launch_process', return_value=None), \
+                patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}):
+            # 1. terminal_input.start_agent omits duplicate per-launch mcp_config.json
+            nonce1 = 'a' * 32
+            launch1 = self.root / f'pane-70-{nonce1}'
+            typed1 = (
+                f'HOME={shlex.quote(str(fake_home))} agy --mode auto '
+                f'--settings \'{{"showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(launch1))}'
+            )
+            with patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce1), \
+                    patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', f'$ {typed1}']):
+                terminal_input.start_agent({'id': '%70', 'agent': 'shell'}, 'antigravity', run=run_for('%70'))
+            self.assertTrue((launch1 / '.agents' / 'hooks.json').is_file())
+            self.assertFalse((launch1 / '.agents' / 'mcp_config.json').exists())
+
+            # 2. delegate.start omits duplicate per-launch mcp_config.json
+            nonce2 = 'b' * 32
+            launch2 = self.root / f'pane-71-{nonce2}'
+            with patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce2), \
+                    patch.object(delegate, 'new_window_after', return_value='%71'), \
+                    patch.object(delegate, 'write_prompt', return_value=self.tmp / 'p1.txt'), \
+                    patch.object(delegate, '_check_launch_model'):
+                delegate.start({'id': '%1', 'agent': 'claude', 'title': 'src'},
+                               {'agent': 'antigravity', 'message': 'check browser'},
+                               str(work_dir), run=run_for('%71'))
+            self.assertTrue((launch2 / '.agents' / 'hooks.json').is_file())
+            self.assertFalse((launch2 / '.agents' / 'mcp_config.json').exists())
+
+            # 3. delegate.launch_in omits duplicate per-launch mcp_config.json
+            nonce3 = 'c' * 32
+            launch3 = self.root / f'pane-72-{nonce3}'
+            with patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce3), \
+                    patch.object(delegate, 'write_prompt', return_value=self.tmp / 'p2.txt'), \
+                    patch.object(delegate, '_check_launch_model'):
+                delegate.launch_in('%72', {'agent': 'antigravity', 'message': 'first task'}, run=run_for('%72'))
+            self.assertTrue((launch3 / '.agents' / 'hooks.json').is_file())
+            self.assertFalse((launch3 / '.agents' / 'mcp_config.json').exists())
+
+            # 4. Vertex launch uses VERTEX_HOME (no global entry there), so it STILL writes per-launch mcp_config.json
+            nonce4 = 'd' * 32
+            launch4 = self.root / f'pane-73-{nonce4}'
+            with patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce4), \
+                    patch.object(delegate, 'new_window_after', return_value='%73'), \
+                    patch.object(delegate, 'write_prompt', return_value=self.tmp / 'p3.txt'), \
+                    patch.object(delegate, '_launch_credential', return_value=provider.VERTEX), \
+                    patch.object(delegate, '_check_launch_model'):
+                delegate.start({'id': '%1', 'agent': 'claude', 'title': 'src'},
+                               {'agent': 'antigravity', 'message': 'vertex browser'},
+                               str(work_dir), run=run_for('%73'))
+            self.assertEqual(
+                json.loads((launch4 / '.agents' / 'mcp_config.json').read_text(encoding='utf-8')),
+                agy_hooks.mcp_payload(config_path=cfg_path),
+            )
+
+            # 5. Explicit include_browser_mcp=True still writes per-launch mcp_config.json
+            nonce5 = 'e' * 32
+            launch5 = self.root / f'pane-74-{nonce5}'
+            with patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce5):
+                created = agy_hooks.prepare_launch(
+                    '%74', run=run_for('%74'), base=self.root,
+                    include_browser_mcp=True, browser_config_path=cfg_path, home=fake_home,
+                )
+            self.assertEqual(created, launch5)
+            self.assertTrue((launch5 / '.agents' / 'mcp_config.json').is_file())
+
+            # 6. Mismatched global entry falls back to writing per-launch mcp_config.json
+            mismatched = json.dumps({
+                'mcpServers': {
+                    agy_hooks.BROWSER_MCP_NAME: {**expected, 'args': ['-I', str(agy_hooks.BROWSER_MCP_SCRIPT), '--config', str(self.tmp / 'stale.json')]},
+                }
+            }) + '\n'
+            gemini_mcp.write_text(mismatched, encoding='utf-8')
+            nonce6 = 'f' * 32
+            launch6 = self.root / f'pane-75-{nonce6}'
+            with patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce6), \
+                    patch.object(delegate, 'write_prompt', return_value=self.tmp / 'p4.txt'), \
+                    patch.object(delegate, '_check_launch_model'):
+                delegate.launch_in('%75', {'agent': 'antigravity', 'message': 'fallback'}, run=run_for('%75'))
+            self.assertEqual(
+                json.loads((launch6 / '.agents' / 'mcp_config.json').read_text(encoding='utf-8')),
+                agy_hooks.mcp_payload(config_path=cfg_path),
+            )
+            self.assertEqual(gemini_mcp.read_text(encoding='utf-8'), mismatched)
+
 
 if __name__ == '__main__':
     unittest.main()

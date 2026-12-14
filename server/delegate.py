@@ -542,7 +542,8 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
                                                or agent == 'antigravity' and body.get('model') is None):
         effort = REVIEW_EFFORT
     import agy_hooks
-    hooks_dir = agy_hooks.prepare_launch(pane, run=run) if agent == 'antigravity' else None
+    agy_home = antigravity_trust.agy_home(credential) if agent == 'antigravity' else None
+    hooks_dir = agy_hooks.prepare_launch(pane, run=run, home=agy_home) if agent == 'antigravity' else None
     if hooks_dir is not None and any(ord(char) < 32 or ord(char) == 127 for char in str(hooks_dir)):
         agy_hooks._warn('agy_hooks: hooks path contains control characters; launching without hooks')
         agy_hooks.clear_launch(pane, run=run)
@@ -550,12 +551,10 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
     try:
         start_head = review_scope.head(folder) if review == 'source' else None
         agent_started = owner is not None or review == 'new'
-        agy_home = None
         agy_mode = None
         agy_settings = None
         agy_binary = None
         if agent == 'antigravity':
-            agy_home = antigravity_trust.agy_home(credential)
             # Resolve sandbox mode (including retries) BEFORE checking worktree identity and reading trust.
             agy_mode = terminal_input._sandbox_mode(credential, agent_started and agy_full_auto())
             if worktree_handle is not None:
@@ -649,18 +648,17 @@ def launch_in(pane, task, run=subprocess.run, *, worktree_handle=None):
          'set-option', '-p', '-t', pane, '@chat_name_at', str(int(time.time() * 1000))],
         check=True, capture_output=True, timeout=5)
     path = write_prompt(task['message'].strip())
-    hooks_dir = agy_hooks.prepare_launch(pane, run=run) if agent == 'antigravity' else None
+    agy_home = antigravity_trust.agy_home(credential) if agent == 'antigravity' else None
+    hooks_dir = agy_hooks.prepare_launch(pane, run=run, home=agy_home) if agent == 'antigravity' else None
     if hooks_dir is not None and any(ord(char) < 32 or ord(char) == 127 for char in str(hooks_dir)):
         agy_hooks._warn('agy_hooks: hooks path contains control characters; launching without hooks')
         agy_hooks.clear_launch(pane, run=run)
         hooks_dir = None
     try:
-        agy_home = None
         agy_mode = None
         agy_settings = None
         agy_binary = None
         if agent == 'antigravity':
-            agy_home = antigravity_trust.agy_home(credential)
             # Resolve sandbox mode BEFORE checking worktree identity and reading trust.
             agy_mode = terminal_input._sandbox_mode(credential, False)
             if worktree_handle is not None:

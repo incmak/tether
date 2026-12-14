@@ -7740,7 +7740,7 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
         raise RuntimeError('There is terminal input or an unrecognized shell prompt. Clear it before starting an agent.')
     hooks_dir = None
     if agent == 'antigravity':
-        hooks_dir = agy_hooks.prepare_launch(entry['id'], run=run)
+        hooks_dir = agy_hooks.prepare_launch(entry['id'], run=run, home=launch_home)
         if hooks_dir is not None:
             trust_layer = {'trustedWorkspaces': [agy_trust_wt]} if agy_trust_wt is not None else None
             candidate = agy_build(trust_layer, hooks_dir=hooks_dir)

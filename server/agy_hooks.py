@@ -1,8 +1,9 @@
-"""Per-launch Antigravity hook and MCP folders bound to one Tether agent and conversation (B1427, B1439).
+"""Per-launch Antigravity hook and MCP folders bound to one Tether agent and conversation (B1427, B1439, B1446).
 
 Antigravity CLI 1.5.30 rejects hooks in --settings, so Tether hands each agy tab
 its own read-only folder via --add-dir containing .agents/hooks.json and (when
-Tether's shared browser is available) .agents/mcp_config.json.
+Tether's shared browser is available and not already configured with the matching
+entry in <launch home>/.gemini/config/mcp_config.json) .agents/mcp_config.json.
 Each folder lives under paths.agy_hooks() as pane-<digits>-<32hex> (dir 0500,
 .agents 0500, hooks.json and mcp_config.json 0400), records its birth inode
 identity at creation (both in @tether_agy_launch and in a private birth registry
@@ -13,6 +14,7 @@ conversation id, and verifies birth inodes before any cleanup chmod or unlink.
 from contextlib import ExitStack, contextmanager
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -40,6 +42,9 @@ TIMEOUT = 5
 HOOK_SCRIPT = Path(__file__).resolve().with_name('claude_hooks.py')
 BROWSER_MCP_NAME = 'tether_browser'
 BROWSER_MCP_SCRIPT = Path(__file__).resolve().with_name('agy_browser_mcp.py')
+_GLOBAL_MCP_TAIL = ('.gemini', 'config', 'mcp_config.json')
+_MAX_GLOBAL_MCP_BYTES = 1024 * 1024
+_EXACT_BROWSER_MCP_KEYS = frozenset({'command', 'args'})
 _UNSET = object()
 _NO_SERVER_RE = re.compile(r'^no server running(?:\s+on\s+.+)?$', re.IGNORECASE)
 _OPEN_DIR = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
@@ -333,6 +338,172 @@ def mcp_payload(config_path):
             }
         }
     }
+
+
+def global_mcp_config_path(home=None):
+    """Path to Antigravity's global MCP config for one launch HOME (never written by Tether)."""
+    base = paths.HOME if home is None else Path(home)
+    return base.joinpath(*_GLOBAL_MCP_TAIL)
+
+
+def _no_duplicate_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f'Duplicate JSON key: {key}')
+        obj[key] = value
+    return obj
+
+
+def _reject_json_constant(token):
+    raise ValueError(f'Invalid JSON constant: {token}')
+
+
+def _parse_finite_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f'Non-finite JSON number: {token}')
+    return value
+
+
+def _open_global_mcp_file(path, *, owned_from=None):
+    """Open path read-only walking every component from '/' with O_NOFOLLOW via dir_fd.
+
+    Rejects relative paths, '.'/'..' components, control characters, and any symlink
+    along the launch home, .gemini, config, or mcp_config.json itself. Returns an open
+    regular file descriptor owned by the current user, or None on any refusal.
+    """
+    text = _clean_abs_path(path)
+    if text is None:
+        return None
+    raw_parts = [part for part in text.split('/') if part]
+    if not raw_parts or any(part in ('.', '..') for part in raw_parts):
+        return None
+    parts = list(raw_parts)
+    min_owned = owned_from
+    if sys.platform == 'darwin' and parts[0] in ('tmp', 'var'):
+        parts.insert(0, 'private')
+        if min_owned is not None:
+            min_owned += 1
+    dir_parts, filename = parts[:-1], parts[-1]
+    uid = os.getuid()
+    top_uids = (0, uid, 65534)
+    ancestor_uids = (0, uid)
+    fd = -1
+    try:
+        fd = os.open('/', _OPEN_DIR)
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            return None
+        for index, part in enumerate(dir_parts):
+            next_fd = os.open(part, _OPEN_DIR, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode):
+                return None
+            if min_owned is not None and index >= min_owned:
+                allowed = (uid,)
+            elif index == 0:
+                allowed = top_uids
+            else:
+                allowed = ancestor_uids
+            if st.st_uid not in allowed:
+                return None
+            if index == 0 and st.st_uid == 65534 and (st.st_mode & 0o002) and not (st.st_mode & stat.S_ISVTX):
+                return None
+        file_fd = os.open(filename, _OPEN_RO_FILE, dir_fd=fd)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_size > _MAX_GLOBAL_MCP_BYTES:
+            os.close(file_fd)
+            return None
+        return file_fd
+    except OSError:
+        os.close(file_fd)
+        return None
+
+
+def _read_global_mcp_config(path, *, owned_from=None):
+    fd = _open_global_mcp_file(path, owned_from=owned_from)
+    if fd is None:
+        return None
+    try:
+        with os.fdopen(fd, 'rb') as stream:
+            fd = -1
+            raw = stream.read(_MAX_GLOBAL_MCP_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > _MAX_GLOBAL_MCP_BYTES:
+        return None
+    try:
+        data = json.loads(
+            raw.decode('utf-8'),
+            object_pairs_hook=_no_duplicate_keys,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_float,
+        )
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def has_matching_global_browser_mcp(config_path, *, home=None, global_mcp_config=None):
+    """True iff Antigravity's global mcp_config.json is certain to load the exact expected
+    tether_browser server (B1446). Read-only and strictly fail-closed:
+    - Walks every path component with O_NOFOLLOW via dir_fd (no symlinked home/.gemini/config/file).
+    - Strict JSON rejecting NaN/Infinity and duplicate keys at every level.
+    - Exact 'mcpServers' key (no case-insensitive duplicate) with all object entries.
+    - Exact 'tether_browser' key with no other key in mcpServers matching case-insensitively.
+    - The 'tether_browser' entry has ONLY the exact case-sensitive keys 'command' and 'args',
+      matching mcp_payload(config_path) identically.
+    """
+    try:
+        expected = mcp_payload(config_path)['mcpServers'][BROWSER_MCP_NAME]
+    except ValueError:
+        return False
+    if global_mcp_config is None:
+        base = paths.HOME if home is None else Path(home)
+        base_text = _clean_abs_path(base)
+        if base_text is None:
+            return False
+        base_parts = [part for part in base_text.split('/') if part]
+        if not base_parts or any(part in ('.', '..') for part in base_parts):
+            return False
+        target = Path(base_text).joinpath(*_GLOBAL_MCP_TAIL)
+        owned_from = len(base_parts) - 1
+    else:
+        target = global_mcp_config
+        owned_from = None
+    data = _read_global_mcp_config(target, owned_from=owned_from)
+    if data is None:
+        return False
+    if [key for key in data if key.casefold() == 'mcpservers'] != ['mcpServers']:
+        return False
+    servers = data.get('mcpServers')
+    if not isinstance(servers, dict):
+        return False
+    if not all(isinstance(val, dict) for val in servers.values()):
+        return False
+    if [key for key in servers if key.casefold() == BROWSER_MCP_NAME.casefold()] != [BROWSER_MCP_NAME]:
+        return False
+    entry = servers[BROWSER_MCP_NAME]
+    if set(entry.keys()) != _EXACT_BROWSER_MCP_KEYS:
+        return False
+    command = entry['command']
+    args = entry['args']
+    if type(command) is not str or command != expected['command']:
+        return False
+    if type(args) is not list or not all(type(item) is str for item in args):
+        return False
+    return args == expected['args']
 
 
 def _write_readonly_json(agents_fd, filename, payload, partial_birth, dev_key, ino_key):
@@ -754,9 +925,12 @@ def clear_launch(pane, run=None, *, base=None, only_if_present=False):
     return removed
 
 
-def prepare_launch(pane, run=subprocess.run, *, base=None, include_browser_mcp=_UNSET, browser_config_path=None):
+def prepare_launch(pane, run=subprocess.run, *, base=None, include_browser_mcp=_UNSET, browser_config_path=None,
+                   home=None, global_mcp_config=None):
     """Create a per-launch hooks (+ optional shared-browser MCP) folder for pane and bind its birth identity.
 
+    When include_browser_mcp is omitted and <home>/.gemini/config/mcp_config.json already defines
+    a matching enabled tether_browser entry (B1446), omits the duplicate per-launch mcp_config.json.
     Never raises: on any error, logs best-effort, cleans up safely, and returns None so the
     launch proceeds without hooks rather than failing the tab.
     """
@@ -770,6 +944,10 @@ def prepare_launch(pane, run=subprocess.run, *, base=None, include_browser_mcp=_
     if include_browser_mcp is _UNSET:
         want_mcp, detected_cfg = shared_browser_config()
         cfg_path = detected_cfg if browser_config_path is None else browser_config_path
+        if want_mcp and _clean_abs_path(cfg_path) is not None:
+            if has_matching_global_browser_mcp(cfg_path, home=home, global_mcp_config=global_mcp_config):
+                want_mcp = False
+                cfg_path = None
     else:
         want_mcp = bool(include_browser_mcp)
         cfg_path = browser_config_path
