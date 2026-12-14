@@ -11,6 +11,7 @@ import subprocess
 import time
 
 import choice_state
+import claude_hints
 import detection_rules
 import paths
 
@@ -268,7 +269,7 @@ def _footer(rows):
 
 def _task_footer(found):
     """The task manager has its own reader for these action footers."""
-    return any(hint['text'] in ('x to stop', 'Enter/Space to close', 'Esc/Enter/Space to close') for hint in found)
+    return any(claude_hints.earlier_case(hint['text']) in ('x to stop', 'Enter/Space to close', 'Esc/Enter/Space to close') for hint in found)
 
 
 def _item(row, tone, column, cursor):

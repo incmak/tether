@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/work
+
+
+❯ Run a background wait
+
+  Ran 1 shell command
+
+● Example
+
+✻ Cogitated for 0s · done 2:04 PM
+
+❯ Run another background wait
+
+  Ran 1 shell command
+
+● Example
+
+✻ Brewed for 0s · done 2:04 PM · 2 shells still
+  running
+
+
+
+
+
+
+
+
+
+
+
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Background
+  2 shells
+
+  ❯ ● mkdir -p out2 && sleep 121   running
+    ● mkdir -p out1 && sleep 120   running
+
+      Earlier in this session (0)
+
+  x to stop · enter to view · esc to close

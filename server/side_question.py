@@ -13,6 +13,7 @@ import threading
 import time
 
 from ask_bridge import ScreenReplyBlocked, identity, screen_reply
+import claude_hints
 import detection_rules
 import paths
 
@@ -51,7 +52,7 @@ def detect(screen, styled=None):
     start = len(lines)
     while start > rule + 1 and lines[start - 1].strip() and len(lines) - start < 4:
         start -= 1
-    footer = ' '.join(' '.join(lines[start:]).split())
+    footer = claude_hints.earlier_case(' '.join(' '.join(lines[start:]).split()))
     if not FOOTER.search(footer):
         return None
     body = lines[rule + 1:start]

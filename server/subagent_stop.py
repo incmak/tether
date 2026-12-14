@@ -8,6 +8,7 @@ import subprocess
 import time
 
 from model_picker import press, visible
+import claude_hints
 import paths
 import subagents
 import task_process
@@ -19,10 +20,13 @@ class StopError(RuntimeError):
 
 
 def has_action(screen, action):
-    """Match a whole footer action, including when its text wraps across lines."""
+    """Match a whole footer action, including when its text wraps across lines. A 2.1.346 lower-case footer counts in
+    the earlier case only in the block below the last blank row, so answer text above it is never changed (B1485)."""
     label = r'\s+'.join(re.escape(word) for word in action.split())
-    return re.search(rf'(?:^|[·\n])\s*{label}\s*(?:[·\n]|$)',
-                     '\n'.join(screen.splitlines()[-14:])) is not None
+    pattern = rf'(?:^|[·\n])\s*{label}\s*(?:[·\n]|$)'
+    tail = screen.splitlines()[-14:]
+    block = '\n'.join(claude_hints.footer_block(tail))
+    return any(re.search(pattern, text) for text in ('\n'.join(tail), claude_hints.earlier_case(block)))
 
 
 def list_navigation(screen):
@@ -489,6 +493,9 @@ def tasks_panel_open(screen):
     if len(sections) < 2 or not sections[-1].strip():
         return False
     footer = sections[-1].rstrip().splitlines()[-1]
+    block = ' '.join(claude_hints.footer_block(sections[-1].splitlines()))
+    if (case := claude_hints.earlier_case(block)) != block:
+        footer = case  # 2.1.346: lower case, and a narrow pane wraps it ("enter/space to" | "close · esc to close")
     actions = tuple(action for action in map(_norm, footer.split('·')) if action != 'f to foreground')
     return actions in (
         ('↑/↓ to navigate', 'x to stop', 'Enter to view', 'Esc to close'),

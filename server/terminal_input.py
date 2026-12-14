@@ -29,6 +29,7 @@ from approval_labels import APPROVAL_ONCE, APPROVAL_REJECT, one_time_index, reje
 import ask_bridge
 from quota_notices import capture as capture_quota_notices
 from codex_provider import PROFILE_NAME
+import claude_hints
 import codex_efforts
 import codex_wrap
 from codex_wrap import _codex_minimum_cells
@@ -616,13 +617,12 @@ CLAUDE_PERMISSION_QUESTION = re.compile(r'Do you want to proceed\?|Run this comm
 CLAUDE_APPROVAL_FOOTER = {
     'Enter to confirm', 'Esc to cancel', 'Tab to amend', 'ctrl+x r to report unwanted prompt',
 }
-CLAUDE_HINT_KEY = re.compile(r'^(enter|esc|tab) to ')  # lower-case key hint of Claude Code 2.1.346
 
 
 def _known_claude_hints(row):
-    """The footer row with 2.1.346 lower-case hints in the earlier case, only when every hint is a known approval hint."""
-    parts = [CLAUDE_HINT_KEY.sub(lambda m: m[1].capitalize() + ' to ', part) for part in row.split(' · ')]
-    return ' · '.join(parts) if all(part in CLAUDE_APPROVAL_FOOTER for part in parts) else row
+    """The footer row in the earlier case when every hint is a known approval hint, else None."""
+    known = claude_hints.key_case(row)
+    return known if all(part in CLAUDE_APPROVAL_FOOTER for part in known.split(' · ')) else None
 CLAUDE_CLOSING_RULE = re.compile(r'─{10,}(?: \S(?:.*\S)? ─{1,3})?')
 APPROVAL_CHOICE_ROW = re.compile(r'^\s*([>❯›]?)\s*(\d+)\.\s+(.+)')
 TRUST_CHOICE_ROW = re.compile(r'^\s*([>❯›]?)\s*((?:Yes|No|Trust|Don.t trust|Do not trust|Exit)\b[^?]*)$')
@@ -1228,11 +1228,12 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
         if len(footer) > 1 and CLAUDE_CLOSING_RULE.fullmatch(footer[-1]):
             # A named session closes the dialog with a rule that carries the name ("──── my-task ─", Claude Code 2.1.337).
             footer = '\n'.join(footer[:-1]).strip().splitlines()
-        # Claude Code 2.1.346 writes the key hints in lower case ("enter to confirm · esc to cancel"). A row whose every
-        # hint is a known approval hint is read in the case earlier versions used; any other row stays as it is, so a
-        # cut or foreign lower-case footer is still refused below.
-        footer = [_known_claude_hints(row) for row in footer]
-        if footer and (not footer[0].startswith(('Enter to ', 'Esc to ', 'ctrl+g to edit in Vim'))
+        # Claude Code 2.1.346 writes the key hints in lower case and may lead with Tab ("tab to amend · esc to cancel").
+        # A row whose every hint is a known approval hint is read in the case earlier versions used; any other row stays
+        # as it is, so a cut or foreign lower-case footer is still refused below.
+        footer = [_known_claude_hints(row) or row for row in footer]
+        if footer and (not (footer[0].startswith(('Enter to ', 'Esc to ', 'ctrl+g to edit in Vim'))
+                            or footer[0] == 'Tab to amend · Esc to cancel')
                        or any(not row.startswith('· ') for row in footer[1:])):
             complete = False  # Newer content is not part of the chooser's single footer block.
     # Only a complete, known one-time label can back the legacy "approve once"
@@ -1246,6 +1247,8 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     # trust option. The question names files the agent chose, so its words alone never decide this.
     trust_card = bool(trust and (claude or not any(NUMBERED_ITEM.match(lines[c[0]]) for c in choices)) and any(
         re.match(r'(?:Yes, I trust this folder|Trust)\b', c[2]) for c in choices))
+    if trust_card and claude and footer and footer[0] == 'Tab to amend · Esc to cancel':
+        complete = False  # 2.1.346 leads only a permission footer with Tab; the trust card has "enter to confirm"
     # On an Antigravity pane only a chooser in AGY_CHOOSERS takes keys; the trust card goes to the terminal
     # (require_antigravity_key_screen).
     if agent == 'antigravity' and not agy_chooser and not trust_card:
@@ -2026,7 +2029,7 @@ def screen_key_prompt(entry, styled, run=subprocess.run, *, heads_up=False, pars
         return 'picker', picker_binding(entry, picker)
     if dialog := dialog or claude_dialog.read(entry, styled, run, parse_screen=parse):
         return 'dialog', screen_binding(entry, 'dialog', dialog, sorted(claude_dialog.allowed(dialog)))
-    hint = next((line.strip() for line in reversed(screen.splitlines()) if line.strip()), '')
+    hint = claude_hints.earlier_case(next((line.strip() for line in reversed(screen.splitlines()) if line.strip()), ''))
     login = screen if login_screen is None else login_screen
     link = parse(_screen_login_link, login, 'claude')
     if not link and login_screen is None and hint == 'Esc to cancel':
@@ -2137,7 +2140,7 @@ def permissions_keys(dialog):
     if (tab not in permissions_dialog.TAB_NAMES or tab not in tabs
             or set(tabs) - permissions_dialog.TAB_NAMES or len(set(tabs)) != len(tabs)):
         return []
-    hints = set(dialog['hint'].split(' · '))
+    hints = set(claude_hints.earlier_case(dialog['hint']).split(' · '))
     keys = []
     if hints.intersection({'Esc to cancel', 'Esc to close', 'Esc to apply', 'Esc to close and apply'}):
         keys.append('Escape')

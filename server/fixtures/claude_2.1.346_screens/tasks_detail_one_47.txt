@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/work
+
+
+❯ Run a background wait
+
+  Ran 1 shell command
+
+● Example
+
+✻ Cogitated for 0s · done 2:04 PM · 1 shell
+  still running
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Wait
+  shell
+
+  Status:   running
+  Runtime:  5s
+  Command:  mkdir -p out1 && sleep 120
+
+  Output
+  No output yet
+
+  ← to go back · x to stop · enter/space to
+  close · esc to close

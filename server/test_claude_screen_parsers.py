@@ -329,3 +329,125 @@ class ClaudeOtherScreenKeysTests(unittest.TestCase):
                 shown = frame(name + '.ansi')
                 self.assertNotIn('Enter', terminal.screen_key_prompt(ENTRY, shown)[1].get('screenKeys', []))
                 self.assertEqual(terminal.claude_screen_working(terminal.prompt_actions.plain(shown)), working)
+
+
+class Claude346LowerCaseHintTests(unittest.TestCase):
+    """Claude Code 2.1.346 writes key names in lower case and reorders some footers (B1485). Captured offline with a
+    fake API at 120 and 47 columns."""
+
+    FOLDER = 'claude_2.1.346_screens'
+    ENTRY = {'id': '%346', 'agent': 'claude', 'thread': 'parser-fixture'}
+
+    def read(self, name):
+        def no_run(*args, **kwargs):
+            raise AssertionError('the parser must not touch the terminal')
+        return terminal.screen_key_prompt(self.ENTRY, frame(name, self.FOLDER), no_run)
+
+    def test_cards_read_in_both_capture_formats(self):
+        expected = {
+            'bash_permission_120': ('approval', MOVEMENT + ['Escape']),
+            'bash_permission_47': ('approval', MOVEMENT + ['Escape']),
+            'permissions_allow_120': ('permissions', ['Escape', 'Left', 'Right', 'Down']),
+            'permissions_ask_selected_120': ('permissions', ['Escape', 'Left', 'Right', 'Down', 'Enter']),
+            'btw_answer_120': ('side', ['Escape', 'f']),
+            'btw_answer_47': ('side', ['Escape', 'f']),
+        }
+        for name, (kind, keys) in expected.items():
+            # The permissions tabs are told apart by colour, so only the styled capture proves the selected tab.
+            for suffix in ('.ansi',) if kind == 'permissions' else ('.txt', '.ansi'):
+                with self.subTest(name=name + suffix):
+                    found, binding = self.read(name + suffix)
+                    self.assertEqual((found, binding['screenKeys']), (kind, keys))
+
+    def test_task_manager_is_left_to_its_own_reader(self):
+        import subagent_stop
+        for name in ('tasks_list_two_120', 'tasks_list_two_47', 'tasks_detail_one_120', 'tasks_detail_one_47'):
+            with self.subTest(name=name):
+                self.assertEqual(self.read(name + '.ansi'), (None, {}))
+                self.assertTrue(subagent_stop.dialog_open(frame(name + '.txt', self.FOLDER)))
+        wide = frame('tasks_list_two_120.txt', self.FOLDER)
+        self.assertTrue(subagent_stop.list_navigation(wide) and subagent_stop.has_action(wide, 'Enter to view'))
+        self.assertFalse(subagent_stop.detail_open(wide))
+        self.assertEqual(len(subagent_stop.rows(wide)), 2)
+        for name in ('tasks_detail_one_120', 'tasks_detail_one_47'):  # 47: "enter/space to" | "close" wraps
+            with self.subTest(name=name):
+                self.assertTrue(subagent_stop.detail_open(frame(name + '.txt', self.FOLDER)))
+
+    def test_cut_foreign_or_reordered_unknown_footers_stay_read_only(self):
+        base = frame('bash_permission_120.txt', self.FOLDER)
+        self.assertIn(' tab to amend · esc to cancel', base)
+        for footer in ('tab to amend · foreign', 'tab to am', 'tab to amend · esc to canc', 'tab to amend · Esc to quit'):
+            with self.subTest(footer=footer):
+                card = approval(base.replace('tab to amend · esc to cancel', footer))
+                self.assertFalse(card['actionable'])
+                self.assertEqual(terminal.approval_keys(card), [])
+
+    def test_only_named_keys_change_case(self):
+        import claude_hints
+        self.assertEqual(claude_hints.earlier_case('↑/↓ to navigate · x to stop · enter to view · esc to close'),
+                         '↑/↓ to navigate · x to stop · Enter to view · Esc to close')
+        self.assertEqual(claude_hints.earlier_case('← to go back · enter/space to\n  close · esc to close'),
+                         '← to go back · Enter/Space to\n  close · Esc to close')
+        for text in ('c to copy · f to fork', 'press enter to go', 'entering to', 'escape to', 'tab amend'):
+            with self.subTest(text=text):
+                self.assertEqual(claude_hints.earlier_case(text), text)
+
+    def test_sign_in_lower_case_esc_keeps_its_escape_key(self):
+        from test_login_card import SIGN_IN
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append(argv)
+            return terminal.subprocess.CompletedProcess(argv, 0, SIGN_IN.replace('Esc to cancel', 'esc to cancel'), '')
+        for screen in (SIGN_IN, SIGN_IN.replace('Esc to cancel', 'esc to cancel')):
+            with self.subTest(lower=screen != SIGN_IN):
+                kind, binding = terminal.screen_key_prompt(self.ENTRY, screen, run, login_screen=screen)
+                self.assertEqual((kind, binding['screenKeys']), ('prompt', ['Escape']))
+
+    def test_text_that_only_looks_like_a_footer_adds_no_key(self):
+        """Codex review r1 of B1485: output or answer text must not pass for a 2.1.346 footer."""
+        import side_question
+        import subagent_stop
+        detail = frame('tasks_detail_one_120.txt', self.FOLDER)
+        # Output that reads "x to stop" still counts, as on every earlier version (single-letter hints never change
+        # case): filed as a backlog item for footer-scoped actions in subagent_stop.
+        self.assertTrue(subagent_stop.detail_open(detail))
+        answer = frame('btw_answer_120.txt', self.FOLDER)
+        self.assertFalse(subagent_stop.detail_open(answer.replace('Example', 'enter/space to close')))
+        rows = answer.rstrip().splitlines()
+        self.assertEqual(rows[-1].strip(), 'c to copy · f to fork · esc to close')
+        forged = '\n'.join(rows[:-1] + ['  Press c to copy · f to fork · esc to close']) + '\n'
+        self.assertIsNone(side_question.detect(forged))
+        bash = frame('bash_permission_120.txt', self.FOLDER)
+        cut = approval(bash.replace('tab to amend · esc to cancel', 'tab to amend'))
+        self.assertEqual(terminal.approval_keys(cut), [])
+
+    def test_prose_permissions_footer_adds_no_enter(self):
+        styled = frame('permissions-recently-blocked.ansi', SCREEN_KEYS)
+        plain = terminal.prompt_actions.plain(styled)
+        dialog = permissions_dialog.parse(plain, styled)
+        self.assertIsNotNone(dialog)
+        forged = dict(dialog, hint='Press esc to close · enter to confirm')
+        self.assertNotIn('Enter', terminal.permissions_keys(forged))
+
+    def test_wrapped_47_column_detail_is_the_tasks_panel(self):
+        import subagent_stop
+        self.assertTrue(subagent_stop.tasks_panel_open(frame('tasks_detail_one_47.txt', self.FOLDER)))
+        self.assertTrue(subagent_stop.tasks_panel_open(frame('tasks_detail_one_120.txt', self.FOLDER)))
+
+    def test_codex_round_2_screens(self):
+        import side_question
+        import subagent_stop
+        # 2.1.330: the bar's hints sit above a blank row, the selected agent below it.
+        for name in ('agent_selected.txt', 'narrow_agent_selected.txt'):
+            with self.subTest(name=name):
+                bar = frame(name, 'claude_2.1.330_agent_bar')
+                self.assertTrue(subagent_stop.has_action(bar, 'x to stop'))
+        trust = frame('tether_tab_120.txt', 'claude_2.1.346_trust').replace('enter to confirm', 'tab to amend')
+        card = approval(trust)
+        self.assertFalse(card['actionable'])
+        self.assertEqual(terminal.approval_keys(card), [])
+        answer = frame('btw_answer_120.txt', self.FOLDER).replace(
+            'c to copy · f to fork · esc to close', 'ctrl+c to copy · ctrl+f to fork · esc to close')
+        side = side_question.detect(answer)
+        self.assertTrue(side is None or not (side['done'] or side['fork']))
