@@ -53,9 +53,10 @@ class FakeGitHub:
                                       'author_association': association, 'created_at': at, 'updated_at': at})
         self.issues[number]['updated_at'] = at
 
-    def event(self, number, kind):
+    def event(self, number, kind, who='friend'):
         self.next_id += 1
-        self.events[number].append({'id': self.next_id, 'event': kind, 'created_at': self.issues[number]['updated_at']})
+        self.events[number].append({'id': self.next_id, 'event': kind, 'actor': {'login': who},
+                                    'created_at': self.issues[number]['updated_at']})
 
     def __call__(self, args, input=None, env=None, **_):
         if args[:1] != ['gh']:
@@ -84,7 +85,7 @@ class FakeGitHub:
         if len(parts) == 5 and method == 'PATCH':
             self.issues[number].update(json.loads(input), updated_at=self.tick())
             if self.issues[number]['state'] == 'closed':
-                self.event(number, 'closed')
+                self.event(number, 'closed', who)
             return self.ok(self.issues[number])
         if parts[5] == 'events' and method == 'GET':
             page = int(dict(pair.split('=') for pair in path.split('?')[1].split('&'))['page'])
@@ -768,7 +769,7 @@ class GitHubSyncTests(unittest.TestCase):
         self.assertEqual(sync.sync('B1'), [f'Closed {REPO}#7.'])
         self.assertEqual(self.github.issues[7]['state'], 'closed')
         pages = [c[1].split('&page=')[1] for c in self.github.calls if '/events' in c[1]]
-        self.assertLessEqual(len(pages), 6)  # page 1 for the Link header and the last page, per read
+        self.assertLessEqual(len(pages), 9)  # page 1 for the Link header, the last page and one past it, per read
         self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
 
     def test_a_long_event_history_keeps_a_reopen_after_a_close_that_landed(self):
@@ -782,6 +783,46 @@ class GitHubSyncTests(unittest.TestCase):
         self.github.event(7, 'reopened')
         self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
         self.assertEqual(len(self.patches()), 1)
+
+    # B1496 round 3 of its review.
+
+    def test_ssh_targets_are_checked(self):
+        self.search = ['corp.test']
+        self.dns['buildhost.corp.test'] = ['10.0.0.9']
+        self.assertEqual(sync.scrub('reproduce with ssh buildhost, then scp -P 22 buildhost:x .'),
+                         'reproduce with ssh [host], then scp -P 22 [host]:x .')
+        self.assertEqual(sync.scrub('the buildhost word alone is prose'), 'the buildhost word alone is prose')
+
+    def test_a_close_by_someone_else_after_the_mark_does_not_settle_a_lost_close(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        for _ in range(99):
+            self.github.event(7, 'labeled')
+        backlog.mark_done('B1', result='shipped')
+        real = self.github.__call__
+
+        def lost_patch(args, input=None, **kw):
+            if args[5:6] == ['PATCH']:  # someone closes and reopens, filling a new page, and our close is lost
+                self.github.event(7, 'closed', 'friend')
+                self.github.event(7, 'reopened', 'friend')
+                raise subprocess.TimeoutExpired(args, 30)
+            return real(args, input, **kw)
+        with mock.patch.object(sync.subprocess, 'run', lost_patch), self.assertRaises(sync.Unsure):
+            sync.sync('B1')
+        self.assertEqual(sync.sync('B1'), [f'Closed {REPO}#7.'])
+        self.assertEqual(self.github.issues[7]['state'], 'closed')
+
+    def test_events_added_after_the_last_page_was_named_are_read(self):
+        for _ in range(100):
+            self.github.event(7, 'labeled')
+        real = self.github.__call__
+
+        def grow(args, input=None, **kw):
+            done = real(args, input, **kw)
+            if '--include' in args:
+                self.github.event(7, 'labeled')  # page 2 appears after page 1 named page 1 the last
+            return done
+        with mock.patch.object(sync.subprocess, 'run', grow):
+            self.assertEqual(sync._newest_event(REPO, 7, None, 'tok-mak-bot'), self.github.next_id)
 
     def test_search_domains_come_from_resolv_conf(self):
         conf = '# x\nsearch ap-south-1.compute.internal tailx.ts' '.net\nnameserver 127.0.0.53\ndomain acme.lan2.io\n'

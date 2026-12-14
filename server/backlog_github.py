@@ -95,6 +95,7 @@ PRIVATE = re.compile(rf'/{ROOTS}/|~/|file:/|%[0-9]|\btmux \$|\.{HOSTS}\b|· chat
 # A name DNS may know, in any script: dotted or one label. Only host-shaped ones are looked up (_candidates).
 LABEL = r'[^\W_](?:(?:[^\W_]|-){0,61}[^\W_])?'
 NAME = re.compile(rf'(?<![\w.-]){LABEL}(?:\.{LABEL})*(?![\w-])')
+REMOTE = re.compile(r'\b(?:ssh|scp|sftp|mosh|rsync)\b([^,;:()\n]{0,80})', re.I)  # the clause after the command
 NEGATIVE = {getattr(socket, code) for code in ('EAI_NONAME', 'EAI_NODATA') if hasattr(socket, code)}
 RATE = re.compile(r'rate limit|HTTP 429|abuse detection', re.I)
 
@@ -224,13 +225,15 @@ def _addresses(name):
 
 
 def _candidates(text):
-    """The host-shaped names in text: dotted, holding a digit (ip-10-0-0-5), or after user@. Plain words stay off
-    the network: a resolver may forward each query upstream, even when the post is refused."""
+    """The host-shaped names in text: dotted, holding a digit (ip-10-0-0-5), after user@, or the target of ssh, scp,
+    sftp, mosh or rsync (the words up to the end of that clause). Other prose stays off the network: a resolver may
+    forward each query upstream, even when the post is refused."""
+    targets = {found.start() for clause in REMOTE.finditer(text) for found in NAME.finditer(text, *clause.span(1))}
     out = set()
     for found in NAME.finditer(text):
         name = found.group(0).lower()
-        if ('.' in name or any(c.isdigit() for c in name) or text[found.start() - 1:found.start()] == '@') \
-                and not _numeric(name):
+        if ('.' in name or any(c.isdigit() for c in name) or text[found.start() - 1:found.start()] == '@'
+                or found.start() in targets) and not _numeric(name):
             out.add(name)
     return sorted(out)
 
@@ -571,14 +574,26 @@ def _events(repo, number, run, token):
     """The issue's event pages, newest page first, each a list of events with IDs. The Link header of the first page
     names the last; long histories are read from the end, so only the newest pages are read."""
     path = f'repos/{repo}/issues/{number}/events?per_page=100&page='
-    rows, headers = gh('GET', path + '1', run=run, token=token, include=True)
-    found = re.search(r'[?&]page=([0-9]+)>; rel="last"', headers)
-    last = int(found[1]) if found else 1
-    for page in range(last, 0, -1):
-        if page != 1:
-            rows = gh('GET', path + str(page), run=run, token=token)
+    def read(page, include=False):
+        rows, headers = gh('GET', path + str(page), run=run, token=token, include=True) if include else \
+            (gh('GET', path + str(page), run=run, token=token), '')
         if not isinstance(rows, list):
             raise SyncError('GitHub gave issue events that were not a list.')
+        return rows, headers
+    first, headers = read(1, include=True)
+    found = re.search(r'[?&]page=([0-9]+)>; rel="last"', headers)
+    last = int(found[1]) if found else 1
+    # The tail: the last page, and on while pages are full (events added since GitHub named the last page).
+    tail, page = [first if last == 1 else read(last)[0]], last
+    while len(tail[-1]) >= 100:
+        if len(tail) > PAGES:
+            raise SyncError(f'{repo}#{number} got more than {PAGES * 100} events while it was read. Nothing was synced.')
+        page += 1
+        tail.append(read(page)[0])
+    pages = [*reversed(tail), *(first if n == 1 else None for n in range(last - 1, 0, -1))]
+    for n, rows in zip([*range(page, last - 1, -1), *range(last - 1, 0, -1)], pages):
+        if rows is None:
+            rows = read(n)[0]
         yield [row for row in rows if isinstance(row, dict) and isinstance(row.get('id'), int)]
 
 
@@ -590,10 +605,12 @@ def _newest_event(repo, number, run, token):
     return 0
 
 
-def _closed_after(repo, number, mark, run, token):
-    """Whether the issue has a close event with an ID above mark. Reads back from the newest page to the mark."""
+def _closed_after(repo, number, mark, login, run, token):
+    """Whether the issue has a close by login (the linked account) with an event ID above mark. Another person's close
+    and reopen between the mark and the send is not ours. Reads back from the newest page to the mark."""
     for read, rows in enumerate(_events(repo, number, run, token), 1):
-        if any(row.get('event') == 'closed' and row['id'] > mark for row in rows):
+        if any(row.get('event') == 'closed' and row['id'] > mark
+               and str((row.get('actor') or {}).get('login') or '').lower() == login.lower() for row in rows):
             return True
         if any(row['id'] <= mark for row in rows):
             return False
@@ -678,7 +695,7 @@ def sync(query, *, dry_run=False, run=None):
         state = issue.get('state')
         if entry.get('closing') is not None:
             mark = entry['closing'] if isinstance(entry['closing'], int) else 0
-            closed = state == 'closed' or _closed_after(repo, issue_number, mark, run, pinned)
+            closed = state == 'closed' or _closed_after(repo, issue_number, mark, entry['login'], run, pinned)
             if not dry_run:
                 del entry['closing']
 
