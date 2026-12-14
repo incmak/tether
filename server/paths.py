@@ -107,6 +107,15 @@ CODEX_HOOKS = Path(os.environ.get('MOBILE_TMUX_CODEX_HOOKS') or
 ANTIGRAVITY = HOME / '.gemini/antigravity-cli'
 
 
+def acp_runtime():
+    """The 0700 folder for Antigravity ACP host sockets (agy_acp_host.py). Short, because a socket path has 107 bytes."""
+    override = os.environ.get('TETHER_ACP_RUNTIME')
+    if override:
+        return Path(override)
+    runtime = os.environ.get('XDG_RUNTIME_DIR')
+    return Path(runtime) / 'tether-acp' if runtime else CACHE / 'acp'
+
+
 def claude_mcp_paths(cwd):
     config = Path(os.environ.get('CLAUDE_CONFIG_DIR') or CLAUDE)
     user = config / '.claude.json' if os.environ.get('CLAUDE_CONFIG_DIR') else CLAUDE_JSON

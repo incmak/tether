@@ -1,0 +1,95 @@
+{
+ "jsonrpc": "2.0",
+ "result": {
+  "configOptions": [
+   {
+    "id": "model",
+    "name": "Model",
+    "category": "model",
+    "type": "select",
+    "currentValue": "gemini-4-neon",
+    "options": [
+     {
+      "value": "gemini-4-neon",
+      "name": "Gemini 4 Neon"
+     },
+     {
+      "value": "gemini-4-carbon",
+      "name": "Gemini 4 Carbon"
+     },
+     {
+      "value": "gemini-4-hydrogen",
+      "name": "Gemini 4 Hydrogen"
+     },
+     {
+      "value": "gemini-pro-orchestrator-neon",
+      "name": "Orchestrator (Neon)"
+     },
+     {
+      "value": "gemini-pro-orchestrator",
+      "name": "Orchestrator (Carbon)"
+     },
+     {
+      "value": "gemini-pro-orchestrator-argon",
+      "name": "Orchestrator (Argon)"
+     }
+    ]
+   },
+   {
+    "id": "thought_level",
+    "name": "Thinking Level",
+    "category": "thought_level",
+    "type": "select",
+    "currentValue": "low",
+    "options": [
+     {
+      "value": "low",
+      "name": "Low"
+     },
+     {
+      "value": "medium",
+      "name": "Medium"
+     },
+     {
+      "value": "high",
+      "name": "High"
+     },
+     {
+      "value": "xhigh",
+      "name": "Extra"
+     }
+    ]
+   },
+   {
+    "id": "mode",
+    "name": "Mode",
+    "category": "mode",
+    "type": "select",
+    "currentValue": "default",
+    "options": [
+     {
+      "value": "default",
+      "name": "Default",
+      "description": "Ask before edits and commands, per your permission settings."
+     },
+     {
+      "value": "accept-edits",
+      "name": "Accept edits",
+      "description": "Approve file edits in the workspace without asking."
+     },
+     {
+      "value": "auto",
+      "name": "Auto",
+      "description": "Approve edits and safe commands; ask before irreversible actions."
+     },
+     {
+      "value": "plan",
+      "name": "Plan",
+      "description": "Plan carefully before executing a task."
+     }
+    ]
+   }
+  ]
+ },
+ "id": 3
+}

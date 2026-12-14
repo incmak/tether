@@ -1,0 +1,50 @@
+{
+ "jsonrpc": "2.0",
+ "method": "session/request_permission",
+ "params": {
+  "sessionId": "6305a687-8e0e-45cc-b644-091e2248ed7e",
+  "toolCall": {
+   "sessionUpdate": "tool_call",
+   "toolCallId": "call_8885428394921919844",
+   "name": "write_file",
+   "args": {
+    "Content": "ALPHA=1",
+    "Overwrite": true,
+    "Path": "/tmp/agy-acp-fixture/.env"
+   },
+   "status": "pending",
+   "kind": "edit",
+   "title": "File .env",
+   "locations": [
+    {
+     "path": "/tmp/agy-acp-fixture/.env"
+    }
+   ],
+   "rawInput": {
+    "Content": "ALPHA=1",
+    "Overwrite": true,
+    "Path": "/tmp/agy-acp-fixture/.env"
+   },
+   "content": [
+    {
+     "type": "diff",
+     "path": "/tmp/agy-acp-fixture/.env",
+     "newText": "ALPHA=1"
+    }
+   ]
+  },
+  "options": [
+   {
+    "optionId": "allow",
+    "name": "Allow",
+    "kind": "allow_once"
+   },
+   {
+    "optionId": "deny",
+    "name": "Deny",
+    "kind": "reject_once"
+   }
+  ]
+ },
+ "id": "1"
+}

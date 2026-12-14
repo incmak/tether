@@ -578,6 +578,32 @@ def tcp_socket_inode(local_port, remote_port, uid, proc=Path('/proc'), *, read=r
     return None
 
 
+def listen_socket_inodes(local_port, uid, proc=Path('/proc'), *, read=read_text):
+    """Every LISTEN socket of this uid on local_port, as (table, local address hex, inode), from tcp and tcp6.
+
+    A table that cannot be read raises OSError: the caller must not treat a missing table as "no listener".
+    """
+    found = []
+    for table in ('tcp', 'tcp6'):
+        try:
+            rows = read(f'{proc}/net/{table}').splitlines()[1:]
+        except FileNotFoundError:
+            continue  # no IPv6 in this kernel
+        for row in rows:
+            fields = row.split()
+            if len(fields) > 9 and fields[3] == '0A':
+                local_host, local = fields[1].rsplit(':', 1)
+                if int(local, 16) == local_port and int(fields[7]) == uid:
+                    found.append((table, local_host, fields[9]))
+    return found
+
+
+def tcp_address_hex(host, table):
+    """The /proc/net/<table> spelling of one IP address, or None when the table cannot hold it."""
+    pair = _tcp_addresses((host,), table)
+    return pair[0] if pair else None
+
+
 def pid_with_socket(inode, uid, proc=Path('/proc'), *, candidates=None, ls=list_dir, link=read_link,
                     owner=uid_of, check=lambda: None):
     if candidates is None:

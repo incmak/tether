@@ -1,0 +1,38 @@
+{
+ "jsonrpc": "2.0",
+ "method": "session/request_permission",
+ "params": {
+  "sessionId": "71f490ab-65c0-4a76-a553-60f147f84aa3",
+  "toolCall": {
+   "sessionUpdate": "tool_call",
+   "toolCallId": "call_16743801598416991464",
+   "name": "run_command",
+   "args": {
+    "CommandLine": "sleep 1; echo a > p8_a.txt",
+    "WaitMsBeforeAsync": 5000,
+    "toolSummary": "Sleep and write to p8_a.txt"
+   },
+   "status": "pending",
+   "kind": "execute",
+   "title": "sleep 1; echo a > p8_a.txt",
+   "rawInput": {
+    "CommandLine": "sleep 1; echo a > p8_a.txt",
+    "WaitMsBeforeAsync": 5000,
+    "toolSummary": "Sleep and write to p8_a.txt"
+   }
+  },
+  "options": [
+   {
+    "optionId": "allow",
+    "name": "Allow",
+    "kind": "allow_once"
+   },
+   {
+    "optionId": "deny",
+    "name": "Deny",
+    "kind": "reject_once"
+   }
+  ]
+ },
+ "id": "1"
+}
