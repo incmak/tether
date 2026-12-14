@@ -1104,6 +1104,7 @@ def start(query, who, project='', notes=None, pane='', chat=''):
     def change(lines):
         at = _match(lines, query, project)
         _lose(lines, at, pane, chat)
+        _regain(lines, at, pane, chat)
         _drop_status(lines, at)
         if notes is not None:
             notes.extend(line for line in lines[at + 1:_item_end(lines, at)]
@@ -1133,20 +1134,26 @@ def _lose(lines, at, pane, chat):
     if doing is None or HANDOFF in doing or _names(doing, pane, chat):
         return
     owner = _doing_owner(doing.split(':', 1)[1].strip())
-    if PANE_REF.search(owner) or CHAT_REF.search(owner):
+    if PANE_REF.search(owner) or owner_chats(doing):
         lines.insert(at + 1, f'  {LOST} {owner}')
 
 
+def _regain(lines, at, pane, chat):
+    """start: this tab claims the item again, so its own records of a lost claim go."""
+    if pane or chat:
+        end = _item_end(lines, at)
+        lines[at + 1:end] = [line for line in lines[at + 1:end]
+                             if not (line.lstrip().startswith(LOST) and _names(line, pane, chat))]
+
+
 def _fence(lines, at, pane, chat):
-    """Refuse a tab whose claim on this item another tab took (_lose), unless it claimed the item again."""
+    """Refuse a tab whose claim on this item another tab took (_lose). Only start claims the item again (_regain)."""
     if not pane and not chat:
         return
     details = lines[at + 1:_item_end(lines, at)]
     if not any(line.lstrip().startswith(LOST) and _names(line, pane, chat) for line in details):
         return
     doing = _last_status(details, '- Doing:')
-    if doing and _names(doing, pane, chat):
-        return
     number = ID.search(lines[at])
     now = f' It is in progress by {_worker(doing.split(":", 1)[1].strip())} now.' if doing else ''
     raise invalid(f'{"B" + number[1] if number else "This item"}: another tab took this item over and this tab lost its '
@@ -1184,6 +1191,7 @@ def hand(ref, who, pane, chat, project='', note='', free=None):
     def change(lines):
         at = _by_id(lines, number, need_open=True)
         end = _item_end(lines, at)
+        _fence(lines, at, pane, chat)
         doing = _last_status(lines[at + 1:end], '- Doing:')
         if doing and not _names(doing, pane, chat) and doing != free:
             worker = _worker(doing.split(':', 1)[1].strip())
@@ -1226,8 +1234,6 @@ def mark_done(query, project='', result='', who='', pane='', chat=''):
         _fence(lines, at, pane, chat)
         lines[at] = lines[at].replace('[ ]', '[x]', 1)
         _drop_status(lines, at)
-        end = _item_end(lines, at)  # a finished item needs no record of lost claims
-        lines[at + 1:end] = [line for line in lines[at + 1:end] if not line.lstrip().startswith(LOST)]
         lines.insert(_item_end(lines, at), _done_line(result, who))
         return lines[at]
     return _change(change)
@@ -1410,15 +1416,24 @@ CHAT_REF = re.compile(r'\bchat ([0-9A-Za-z-]{4,})\b')
 DOING_CHAT = re.compile(rf' · chat ({CHAT_ID})(?= · |$)')
 
 
+def owner_chats(text):
+    """The chat ids a Doing or Claim lost line names. A CLI chat ID can contain underscores or have fewer than four
+    characters (DOING_CHAT); other text uses CHAT_REF."""
+    if text.lstrip().startswith('- Doing:'):
+        text = _doing_owner(text)
+    elif text.lstrip().startswith(LOST):
+        text = text.split(':', 1)[1]
+    else:
+        return CHAT_REF.findall(text)
+    return DOING_CHAT.findall(text) or CHAT_REF.findall(text)
+
+
 def _names(text, pane, chat):
     """True when a record of who did it ("claude · tmux $3 · pane %12 · chat 019a…") names this tab. A record with a
     chat id must name this chat; a pane id alone counts only when the record has no chat id (tmux reuses pane ids)."""
-    if text.lstrip().startswith('- Doing:'):
-        text = _doing_owner(text)
-        # A CLI chat ID can contain underscores or have fewer than four characters.
-        chats = DOING_CHAT.findall(text) or CHAT_REF.findall(text)
-    else:
-        chats = CHAT_REF.findall(text)
+    chats = owner_chats(text)
+    if text.lstrip().startswith(('- Doing:', LOST)):
+        text = _doing_owner(text) if text.lstrip().startswith('- Doing:') else text.split(':', 1)[1]
     if chats:
         return bool(chat) and chat in chats
     return bool(pane) and pane in PANE_REF.findall(text)

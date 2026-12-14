@@ -505,9 +505,14 @@ def _gone_claims(lines, entries, run):
     if listed is None or listed.returncode != 0:
         raise ValueError('Tether could not list the tmux panes.')
     panes = dict.fromkeys(line for line in listed.stdout.split() if helper_tabs.PANE.fullmatch(line))
+    chats = set()
     for entry in entries:
-        panes[entry['id']] = helper_tabs.verified_thread(entry)
-    chats = {chat for chat in panes.values() if chat}
+        thread = helper_tabs.verified_thread(entry)
+        chats.add(thread)
+        # A resume binding is a startup argument that goes stale after /clear (agents.STRENGTH): it keeps its chat
+        # held, but does not prove which chat the pane runs now.
+        panes[entry['id']] = None if entry.get('codex_binding') == 'resume' else thread
+    chats.discard(None)
     waiting = auto_resume.waiting_threads()
     return [backlog_release.gone(line, panes, chats, waiting) for line in lines]
 

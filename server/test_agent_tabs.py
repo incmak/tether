@@ -44,6 +44,21 @@ class GoneClaimsTests(unittest.TestCase):
         with patch.object(auto_resume, 'waiting_threads', return_value={'asleep'}):
             self.assertEqual(agent_tabs._gone_claims(self.lines, entries, self.run_tmux()), [True, True, False, False])
 
+    def test_a_resume_binding_keeps_its_chat_but_proves_no_pane(self):
+        stale = '  - Doing: codex · pane %2 · chat 00000000-0000-0000-0000-000000000009'
+        entries = [{'id': '%2', 'agent': 'codex', 'thread': '00000000-0000-0000-0000-000000000002', 'codex_binding': 'resume'}]
+        with patch.object(auto_resume, 'waiting_threads', return_value=set()):
+            self.assertEqual(agent_tabs._gone_claims([stale], entries, self.run_tmux()), [False])
+            entries[0]['codex_binding'] = 'open'
+            self.assertEqual(agent_tabs._gone_claims([stale], entries, self.run_tmux()), [True])
+
+    def test_unreadable_auto_resume_state_answers_nothing(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(auto_resume, '_path', return_value=Path(folder) / 'open-tabs.json'):
+            self.assertEqual(auto_resume.waiting_threads(), set())  # no file: nothing waits
+            (Path(folder) / 'open-tabs.json').write_text('{broken')
+            with self.assertRaisesRegex(ValueError, 'could not read the auto-resume state'):
+                agent_tabs._gone_claims(self.lines, [], self.run_tmux())
+
     def test_refuses_bad_input_and_a_tmux_failure(self):
         for lines in (None, 'x', [1], ['x'] * (agent_tabs.CLAIM_LINES + 1)):
             with self.assertRaisesRegex(ValueError, 'Send up to'):

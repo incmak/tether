@@ -52,7 +52,8 @@ class BacklogReleaseTests(unittest.TestCase):
             f'- [ ] Last status wins #B8\n{self.doing}\n  - Doing: {self.other}\n'
             f'- [ ] A mention in a detail is insufficient #B9\n  - Note: {self.who}\n'
             f'- [ ] Ambiguous pane #B10\n{self.doing} · pane %20\n'
-            f'- [ ] Ambiguous chat #B11\n{self.doing} · chat another-chat\n')
+            f'- [ ] Ambiguous chat #B11\n{self.doing} · chat another-chat\n'
+            f'- [ ] A short CLI chat ID with an underscore #B12\n  - Doing: claude · pane {self.pane} · chat a_b\n')
         # B1453: an Antigravity tab writes no chat; its line is owned by the pane alone, as in backlog._names.
         chatless = {'id': 'B4', 'doing': f'  - Doing: claude · pane {self.pane}'}
         self.assertEqual(self.capture(), [self.claim('B1'), chatless])
@@ -77,6 +78,7 @@ class BacklogReleaseTests(unittest.TestCase):
                       'codex', 'Mak', 'claude · pane %9 · pane %8', 'claude · pane %9 · chat aaaa · chat bbbb'):
             self.assertFalse(gone(alive), alive)
         self.assertFalse(backlog_release.gone('  - Note: claude · pane %9', panes, chats, waiting))
+        self.assertTrue(gone('claude · pane %2 · chat a_b'))  # a CLI chat ID with an underscore
 
     def test_release_preserves_new_claims_and_items_added_to_the_capture_set_later(self):
         self.file.write_text(f'- [ ] Taken over #B1\n{self.doing}\n'

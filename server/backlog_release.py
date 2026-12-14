@@ -69,7 +69,7 @@ def capture(pane, chat):
         for ref, at, end in _open_items(lines):
             doing = backlog._last_status(lines[at + 1:end], '- Doing:')
             if (doing and HANDOFF not in doing and backlog.PANE_REF.findall(doing) == [pane]
-                    and backlog.CHAT_REF.findall(doing) in ([chat] if chat else [], [])):
+                    and backlog.owner_chats(doing) in ([chat] if chat else [], [])):
                 claims.append({'id': ref, 'doing': doing})
         return claims
 
@@ -141,7 +141,7 @@ def gone(doing, panes, chats, waiting):
         return False
     owner = backlog._doing_owner(doing.split(':', 1)[1].strip())
     found_panes = backlog.PANE_REF.findall(owner)
-    found_chats = backlog.DOING_CHAT.findall(owner) or backlog.CHAT_REF.findall(owner)
+    found_chats = backlog.owner_chats(doing)
     if len(found_panes) != 1 or len(found_chats) > 1:
         return False
     pane, chat = found_panes[0], (found_chats or [None])[0]

@@ -609,16 +609,26 @@ class BacklogTests(unittest.TestCase):
         backlog.add_detail('B1', 'from the user')
         backlog.start('B1', 'claude · pane %4 · chat chat-a', '', None, *old)  # claims it again
         self.assertIn('Claim lost: codex · pane %5 · chat chat-b', self.text())
+        self.assertNotIn('Claim lost: claude', self.text())
         backlog.add_detail('B1', 'back on it', '', *old)
         with self.assertRaisesRegex(projects.ProjectError, 'another tab took this item over'):
             backlog.mark_done('B1', '', 'x', 'codex', *new)
         backlog.mark_done('B1', '', 'fixed', 'claude', *old)
-        self.assertNotIn('Claim lost', self.text().split('#B2')[0])
+        with self.assertRaisesRegex(projects.ProjectError, 'another tab took this item over'):  # also once it is done
+            backlog.add_detail('B1', 'late', '', *new)
+        # A fenced tab cannot win the item back with hand once the new tab is gone: only start.
+        backlog.add('Third')
+        backlog.start('B3', 'claude · pane %4 · chat a_b', '', None, '%4', 'a_b')
+        backlog.start('B3', 'codex · pane %5 · chat chat-b', '', None, *new)
+        self.assertIn('  - Claim lost: claude · pane %4 · chat a_b\n', self.text())
+        with self.assertRaisesRegex(projects.ProjectError, 'another tab took this item over'):
+            backlog.hand('B3', 'claude · pane %9 · chat a_b', '%9', 'a_b',  # the chat moved panes
+                         free='  - Doing: codex · pane %5 · chat chat-b')
         # A handoff is a planned move: the handing tab keeps adding details.
         backlog.hand('B2', 'claude · pane %4 · chat chat-a', *old)
         backlog.start('B2', 'codex · pane %5 · chat chat-b', '', None, *new)
         backlog.add_detail('B2', 'context from the owner', '', *old)
-        self.assertNotIn('Claim lost', self.text())
+        self.assertNotIn('Claim lost', self.text().split('#B2')[1].split('#B3')[0])
 
     def test_hand_and_release_take_a_claim_only_when_its_tab_is_gone(self):
         backlog.save('- [ ] One\n- [ ] Two\n', backlog.read()['version'])
@@ -656,7 +666,7 @@ class BacklogTests(unittest.TestCase):
         self.assertEqual(backlog.list_open(), 'Inbox:\n- [ ] Fix login (codex · chat a) #B1\n  - Doing: claude · pane %5 · chat y\n'
                          '  - Claim lost: claude · pane %4 · chat x\n  - why')
         backlog.mark_done('B1', result='fixed in 1234abc', who='claude · chat y')
-        self.assertRegex(self.text(), r'^- \[x\] Fix login \(codex · chat a\) #B1\n  - why\n  - Done: \d{4}-\d\d-\d\d \d\d:\d\d [+-]\d{4} · fixed in 1234abc \(claude · chat y\)\n$')
+        self.assertRegex(self.text(), r'^- \[x\] Fix login \(codex · chat a\) #B1\n  - Claim lost: claude · pane %4 · chat x\n  - why\n  - Done: \d{4}-\d\d-\d\d \d\d:\d\d [+-]\d{4} · fixed in 1234abc \(claude · chat y\)\n$')
         with self.assertRaises(projects.ProjectError):
             backlog.start('B1', 'claude')
 
