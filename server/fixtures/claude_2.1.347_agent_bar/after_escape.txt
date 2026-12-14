@@ -1,0 +1,40 @@
+  subagent_type general-purpose, model haiku, and run_in_background true. Its prompt must be: "Run Bash sleep 601 with
+  run_in_background true and timeout 600000. Wait for that shell to finish before you reply. Then reply done.". Use
+  that quoted text verbatim as the Agent prompt. The subagent must not start any other tools. Use Bash with command
+  "sleep 600", run_in_background true and timeout 600000. Use Monitor with description "Stop canary monitor", command
+  "sleep 599" and timeout_ms 600000. Do not substitute tools or commands. After starting the three tasks, reply without
+  waiting.
+
+● Agent(Stop canary agent)
+  ⎿  Backgrounded agent (↓ to manage · ctrl+o to expand)
+
+  Ran 1 shell command
+
+● Monitor(Stop canary monitor)
+  ⎿  Monitor started · task b7y79o5p5 · timeout 10m
+
+● I started the three background tasks for the Stop test, and I'm not waiting on them:
+
+  1. Stop canary agent (general-purpose, haiku, background). Its prompt was the exact text you specified.
+  2. Bash sleep 600 (background, timeout 600000).
+  3. Stop canary monitor (Monitor, sleep 599, timeout_ms 600000).
+
+  Each will report back when it finishes.
+
+✻ Waiting for 1 background agent to finish
+
+● Agent "Stop canary agent" is waiting on its own background work · 3s
+
+● The Stop canary agent has returned an interim result. It's waiting on its own 601-second background sleep, so it may
+  report again when that finishes. The Bash sleep 600 and the Monitor are still running, and I'll report when their
+  completion notifications arrive.
+
+✻ Churned for 7s · done 1:30 AM · 1 shell, 1 monitor still running
+                  tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and reattach for focus tracking
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ don't ask on · 1 shell, 1 monitor · ↓ to resume subagent
+
+  ● main
+  ◯ general-purpose  Stop canary agent                                                   stopped · 8s · ↓ 11.3k tokens
