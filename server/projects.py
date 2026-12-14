@@ -820,8 +820,12 @@ def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=
     fixed = ['\n## Tab icon\nOnce the task is clear, run `tmux set-option -p -t "$TMUX_PANE" @chat_icon NAME`. NAME: a lucide.dev '
              f'icon name, or svg-X after you write a 24x24 stroke SVG to {paths.TETHER}/icons/X.svg. Skip it if @chat_icon_by is "user" or "tether".\n']
     tab_cli = paths.agent_cli('agent_tab_cli.py')
-    if optimizations.enabled(optimizations.SIMPLE_AND_RIGHT):
-        fixed.append('\n## How to work\n' + '\n'.join(optimizations.SIMPLE_AND_RIGHT_LINES) + '\n')
+    how_to_work = [
+        *(optimizations.SIMPLE_AND_RIGHT_LINES if optimizations.enabled(optimizations.SIMPLE_AND_RIGHT) else ()),
+        *(optimizations.AMBITION_LINES if optimizations.enabled(optimizations.AMBITION) else ()),
+    ]
+    if how_to_work:
+        fixed.append('\n## How to work\n' + '\n'.join(how_to_work) + '\n')
     fixed.append('\n## Naming tabs\nWrite a tab\'s name in backticks exactly as tab command `name --pane %N` prints it, '
                  'not from memory, a title or a pane id. If none prints, describe the tab.\n')
     fixed.append('\n## Claims of absence\nRead the exact version’s source, official docs or config before you say something is absent, cannot work or has no fix. '

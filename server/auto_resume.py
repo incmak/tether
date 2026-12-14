@@ -109,7 +109,8 @@ def _valid_tab(thread, tab):
                 for key, allowed in (('options', OPTIONS), ('session_options', SESSION_OPTIONS))))
 
 
-def _read():
+def _read(strict=False):
+    """strict: raise ValueError when the file exists but cannot be read, instead of reading it as empty."""
     try:
         with _path().open(encoding='utf-8') as stream:
             saved = json.load(stream)
@@ -117,6 +118,8 @@ def _read():
                 and isinstance(saved.get('tabs'), dict)
                 and (saved.get('server') is None or isinstance(saved['server'], str)
                      and re.fullmatch(r'\d+:\d+', saved['server']))):
+            if strict:
+                raise ValueError('Tether could not read the auto-resume state.')
             return _empty()
         tabs = {thread: tab for thread, tab in saved['tabs'].items() if _valid_tab(thread, tab)}
         for tab in tabs.values():
@@ -127,7 +130,11 @@ def _read():
                     if re.fullmatch(r'[0-9a-f]{32}', nonce) and isinstance(thread, str) and UUID.fullmatch(thread)
                     } if isinstance(restores, dict) else {}
         return dict(version=1, server=saved.get('server'), tabs=tabs, restores=restores)
-    except (OSError, ValueError, UnicodeError, RecursionError):
+    except FileNotFoundError:
+        return _empty()
+    except (OSError, ValueError, UnicodeError, RecursionError) as exc:
+        if strict:
+            raise ValueError('Tether could not read the auto-resume state.') from exc
         return _empty()
 
 
@@ -174,6 +181,14 @@ def pending_for_pane(pane, server):
         saved = _read()
         return saved['server'] == server and any(
             tab['pane'] == pane and tab['state'] in ('pending', 'resuming') for tab in saved['tabs'].values())
+
+
+def waiting_threads():
+    """Chats auto-resume may still bring back in a new pane: pending, resuming, deferred, or asleep. Raises
+    ValueError when the state cannot be read: then no claim counts as gone (B1457)."""
+    with _lock:
+        return {thread for thread, tab in _read(strict=True)['tabs'].items()
+                if tab['state'] in ('pending', 'resuming', 'deferred') or 'sleep' in tab}
 
 
 def sleeping_names():

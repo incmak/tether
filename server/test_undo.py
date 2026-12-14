@@ -842,6 +842,17 @@ class CloseAndStartTests(TmuxBase):
         self.assertEqual(self.redo(confirmed=True)['status'], 'done')
         self.assertNotIn('- Doing:', backlog.read()['text'])
 
+    def test_closing_an_antigravity_tab_releases_its_chatless_claim(self):
+        """B1453: an Antigravity tab writes its claim with no chat. Closing the tab must still release it."""
+        backlog.add('Work 1')
+        backlog.start('B1', f'claude · pane {self.a2}')
+        entry = {'id': self.a2, 'thread': '1a55f52e-1a2a-4675-90cd-7c8d68b8a34d', 'agent': 'antigravity'}
+        with mock.patch.object(auto_resume, 'saved_tab', return_value=None):
+            tab = undo.capture(self.a2, self.run_tmux, entry)
+        self.assertEqual([claim['id'] for claim in tab['claims']], ['B1'])
+        undo.close_tab(self.a2, self.run_tmux, tab, 'Work')
+        self.assertNotIn('- Doing:', backlog.read()['text'])
+
     def test_close_with_a_codex_resume_binding_keeps_the_claim(self):
         entry = dict(self.claim(self.a2, 1), codex_binding='resume')
         tab = undo.capture(self.a2, self.run_tmux, entry)

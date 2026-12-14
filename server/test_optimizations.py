@@ -104,16 +104,27 @@ class OptimizationTests(unittest.TestCase):
                     self.assertTrue(opt['effective'])
                     self.assertIsNone(opt['switch'])
         self.assertFalse(opts.enabled('quiet-test-tabs'))
+        self.assertFalse(opts.enabled(opts.AMBITION))
         body = self.post('master', True)
         self.assertTrue(opts.enabled('quiet-test-tabs'))
         self.assertFalse(opts.enabled('reuse-test-tabs'))
+        self.assertFalse(opts.enabled(opts.AMBITION))
         self.assertFalse(optimization(body, 'effort-ceiling')['effective'])
+        self.assertFalse(optimization(body, opts.AMBITION)['effective'])
+        body = self.post('group', True, 'effort')
+        self.assertTrue(opts.enabled(opts.AMBITION))
+        self.assertTrue(opts.enabled(opts.SIMPLE_AND_RIGHT))
+        body = self.post('optimization', False, opts.AMBITION)
+        self.assertFalse(opts.enabled(opts.AMBITION))
+        self.assertFalse(optimization(body, opts.AMBITION)['effective'])
+        self.assertTrue(opts.enabled(opts.SIMPLE_AND_RIGHT))
+        self.assertTrue(optimization(body, opts.SIMPLE_AND_RIGHT)['effective'])
         first, second = optimization(body, 'early-trim')['items']
         self.assertEqual((first['switch'], first['effective'], second['switch'], second['effective']),
                          (False, False, True, True))
-        self.audit.assert_called_with('setting.optimizations', 'Agent optimizations', False, True)
+        self.audit.assert_called_with('setting.optimizations', 'Agent optimizations', True, False)
         events = audit.query(limit=20)['entries']
-        self.assertEqual(len(events), 5)
+        self.assertEqual(len(events), 7)
         self.assertTrue(all(event['kind'] == 'setting.optimizations' for event in events))
 
     def test_invalid_and_protected_requests_do_not_write(self):

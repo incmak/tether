@@ -30,6 +30,45 @@ import terminal_input
 THREAD = '0f8fad5b-d9cb-469f-a165-70867728950e'
 
 
+class GoneClaimsTests(unittest.TestCase):
+    """B1457: the server answers which backlog claims belong to a gone tab, from tmux and discovery."""
+    lines = ['  - Doing: claude · pane %9', '  - Doing: codex · pane %2 · chat old-chat',
+             '  - Doing: claude · pane %3 · chat 00000000-0000-0000-0000-000000000005', '  - Doing: claude · pane %1 · chat asleep']
+
+    def run_tmux(self, returncode=0):
+        return Mock(return_value=subprocess.CompletedProcess([], returncode, '%1\n%2\n%3\n', ''))
+
+    def test_tmux_panes_discovery_and_auto_resume_decide(self):
+        entries = [{'id': '%2', 'agent': 'codex', 'thread': '00000000-0000-0000-0000-000000000002', 'codex_binding': 'open'},
+                   {'id': '%5', 'agent': 'claude', 'thread': '00000000-0000-0000-0000-000000000005', 'registry': True}]
+        with patch.object(auto_resume, 'waiting_threads', return_value={'asleep'}):
+            self.assertEqual(agent_tabs._gone_claims(self.lines, entries, self.run_tmux()), [True, True, False, False])
+
+    def test_a_resume_binding_keeps_its_chat_but_proves_no_pane(self):
+        stale = '  - Doing: codex · pane %2 · chat 00000000-0000-0000-0000-000000000009'
+        entries = [{'id': '%2', 'agent': 'codex', 'thread': '00000000-0000-0000-0000-000000000002', 'codex_binding': 'resume'}]
+        with patch.object(auto_resume, 'waiting_threads', return_value=set()):
+            self.assertEqual(agent_tabs._gone_claims([stale], entries, self.run_tmux()), [False])
+            entries[0]['codex_binding'] = 'open'
+            self.assertEqual(agent_tabs._gone_claims([stale], entries, self.run_tmux()), [True])
+
+    def test_unreadable_auto_resume_state_answers_nothing(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(auto_resume, '_path', return_value=Path(folder) / 'open-tabs.json'):
+            self.assertEqual(auto_resume.waiting_threads(), set())  # no file: nothing waits
+            (Path(folder) / 'open-tabs.json').write_text('{broken')
+            with self.assertRaisesRegex(ValueError, 'could not read the auto-resume state'):
+                agent_tabs._gone_claims(self.lines, [], self.run_tmux())
+
+    def test_refuses_bad_input_and_a_tmux_failure(self):
+        for lines in (None, 'x', [1], ['x'] * (agent_tabs.CLAIM_LINES + 1)):
+            with self.assertRaisesRegex(ValueError, 'Send up to'):
+                agent_tabs._gone_claims(lines, [], self.run_tmux())
+        with self.assertRaisesRegex(ValueError, 'could not list the tmux panes'):
+            agent_tabs._gone_claims(self.lines, [], self.run_tmux(1))
+        with self.assertRaisesRegex(ValueError, 'could not list the tmux panes'):
+            agent_tabs._gone_claims(self.lines, [], Mock(side_effect=subprocess.TimeoutExpired('tmux', 5)))
+
+
 class LinkTargetTests(unittest.TestCase):
     def test_resolves_names_and_ids_without_using_labels_or_the_caller(self):
         caller = dict(id='%11', tmux_session='$1', pane_name='Caller')

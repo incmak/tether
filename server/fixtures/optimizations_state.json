@@ -945,6 +945,27 @@
      "launches_7d": null
     },
     {
+     "id": "ambition",
+     "name": "Ambition",
+     "kind": "server",
+     "summary": "Every new tab plans deeper work, frames product jobs as verbs with real fields, and sets a target.",
+     "description": "Helps agents go deeper without building more. Each new tab, in every project, starts with these lines: Go deeper, not bigger: before non-trivial work, name in one short block what a top expert would do, the rawest data to start from, the methods and tools, and what outside check besides you and the user proves it right. For product, writing or growth work, restate the job as a verb, not a deliverable, and run the fields it needs as concrete jobs, never role play; consider an advisor or helper tab when an outside field helps. State a measurable target before you start when the item has none, and check it before done.",
+     "source": null,
+     "settings_group": null,
+     "not_covered": [
+      "Tabs that are already open keep their start text."
+     ],
+     "items": [],
+     "metrics": [],
+     "default_on": true,
+     "takes_effect": "new-tabs",
+     "switch": true,
+     "effective": true,
+     "since": null,
+     "note": null,
+     "launches_7d": null
+    },
+    {
      "id": "model-by-job",
      "name": "Model by Job",
      "kind": "rule",

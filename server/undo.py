@@ -328,9 +328,8 @@ def capture(pane, run=subprocess.run, entry=None):
                         tab['agent'] = 'shell'
                     else:
                         tab['agent'] = 'antigravity' if agent in ('agy', 'exe') else agent
-    if chat := claim_chat(entry):
-        if claims := backlog_release.capture(pane, chat):
-            tab['claims'] = claims
+    if claims := backlog_release.capture(pane, claim_chat(entry)):
+        tab['claims'] = claims
     if reviews := review_links.capture_close(pane):
         tab['reviews'] = reviews
     label = options.get('@group')

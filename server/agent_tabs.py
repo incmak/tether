@@ -12,6 +12,7 @@ import audit
 import auth
 import auto_resume
 import auto_stacks
+import backlog_release
 import caller_pane
 import codex_provider
 import delegate
@@ -489,6 +490,33 @@ def _reuse_test_tab(handler, body, caller, entries, *, run, status, send, last_r
     return True, stale_panes
 
 
+CLAIM_LINES = 500
+
+
+def _gone_claims(lines, entries, run):
+    """For each backlog Doing line: True when Tether finds its tab gone (backlog_release.gone). Read-only."""
+    if (not isinstance(lines, list) or len(lines) > CLAIM_LINES
+            or not all(isinstance(line, str) and len(line) <= 4000 for line in lines)):
+        raise ValueError(f'Send up to {CLAIM_LINES} Doing lines.')
+    try:
+        listed = run([paths.TMUX, 'list-panes', '-a', '-F', '#{pane_id}'], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        listed = None
+    if listed is None or listed.returncode != 0:
+        raise ValueError('Tether could not list the tmux panes.')
+    panes = dict.fromkeys(line for line in listed.stdout.split() if helper_tabs.PANE.fullmatch(line))
+    chats = set()
+    for entry in entries:
+        thread = helper_tabs.verified_thread(entry)
+        chats.add(thread)
+        # A resume binding is a startup argument that goes stale after /clear (agents.STRENGTH): it keeps its chat
+        # held, but does not prove which chat the pane runs now.
+        panes[entry['id']] = None if entry.get('codex_binding') == 'resume' else thread
+    chats.discard(None)
+    waiting = auto_resume.waiting_threads()
+    return [backlog_release.gone(line, panes, chats, waiting) for line in lines]
+
+
 def _working_tabs(caller, entries, status):
     session = caller.get('tmux_session')
     working, unknown = [], []
@@ -593,6 +621,9 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                    if request['agent'] == 'antigravity' and _expected_agy_credential(request) is None else None)
         handler.respond(201, {'pane': pane, 'name': name, 'worktree': made,
                               **({'warning': warning} if warning else {})})
+        return
+    if body.get('action') == 'claims':
+        handler.respond(200, {'gone': _gone_claims(body.get('lines'), (fresh or sessions)(), run)})
         return
     if body.get('action') in ('working', 'name'):
         # Read-only: discovery and a miss in the shared status cache can wait on tmux. Do not take the pane write lock.

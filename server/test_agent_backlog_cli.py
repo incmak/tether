@@ -167,6 +167,43 @@ class BacklogCliTests(unittest.TestCase):
                 '- B1 Candidate\n', ''))
         connection.assert_called_with({'action': 'working', 'session': '%12'})
 
+    def test_release_and_next_free_a_claim_only_when_tether_finds_its_tab_gone(self):
+        backlog.add('Stuck', project='tether')
+        backlog.start('B1', 'claude · pane %2094')
+        replies = []
+
+        def ask(body, what):
+            self.assertEqual(body, {'action': 'claims', 'lines': ['  - Doing: claude · pane %2094']})
+            reply = replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+        with mock.patch.object(cli, '_ask', side_effect=ask), \
+                mock.patch.object(cli, '_working_tabs', return_value=([], [])):
+            replies[:] = [ValueError('503'), {'gone': [False]}, {'gone': 'bad'}]
+            for _ in range(3):
+                code, out, err = self.run_cli('release', 'B1')
+                self.assertEqual((code, out), (1, ''))
+                self.assertIn('Only that tab can release it', err)
+            replies[:] = [{'gone': [True]}]
+            self.assertEqual(self.run_cli('next')[1], 'pick: 0 other agent tabs are working in this session (limit 5). '
+                             'Pick the open item you judge most valuable, not simply the oldest. Skip items that need a '
+                             'product, business or safety decision from the user.\n- B1 Stuck (its last tab is gone)\n')
+            replies[:] = [{'gone': [True]}]
+            self.assertEqual(self.run_cli('release', 'B1'), (0, 'Released: B1 Stuck\n', ''))
+        self.assertIn('  - Claim lost: claude · pane %2094\n', self.text())
+
+    def test_done_and_detail_refuse_a_tab_that_lost_its_claim(self):
+        backlog.add('Item')
+        backlog.start('B1', 'codex · pane %12 · chat codex-thread', '', None, '%12', 'codex-thread')
+        backlog.start('B1', 'codex · pane %40 · chat other', '', None, '%40', 'other')
+        for args in (('done', 'B1', 'x'), ('detail', 'B1', 'late')):
+            code, out, err = self.run_cli(*args)
+            self.assertEqual((code, out), (1, ''))
+            self.assertIn('B1: another tab took this item over and this tab lost its claim. It is in progress by codex · pane %40', err)
+        self.assertEqual(self.run_cli('start', 'B1')[0], 0)
+        self.assertEqual(self.run_cli('done', 'B1', 'fixed'), (0, 'Done: B1 Item\n', ''))
+
     def test_archive_reports_a_dry_run_then_moves_the_finished_items(self):
         self.assertEqual(self.run_cli('add', 'Keep')[0], 0)
         self.assertEqual(self.run_cli('add', 'Finish')[0], 0)

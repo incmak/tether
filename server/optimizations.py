@@ -25,6 +25,14 @@ SIMPLE_AND_RIGHT_LINES = (
     'Make it as simple as possible, but not simpler. Prefer the smallest change that fully solves the problem; '
     'do not add layers, options or abstractions the task does not need.',
     'Aim for the best result, not the quickest: find the real cause and verify it.')
+AMBITION = 'ambition'
+# B1467, B1468, B1466 (2026-12-14): every new tab gets these lines unless the switch is off.
+AMBITION_LINES = (
+    'Go deeper, not bigger: before non-trivial work, name in one short block what a top expert would do, '
+    'the rawest data to start from, the methods and tools, and what outside check besides you and the user proves it right.',
+    'For product, writing or growth work, restate the job as a verb, not a deliverable, and run the fields it needs '
+    'as concrete jobs, never role play; consider an advisor or helper tab when an outside field helps.',
+    'State a measurable target before you start when the item has none, and check it before done.')
 _LOCK = threading.Lock()
 
 MEASURED = {
@@ -100,6 +108,13 @@ CATALOG = (
                'Every new tab is told to keep the work simple and to aim for the best result.',
                'Agents tend to build more than the job needs. Each new tab, in every project, starts with these '
                'lines: ' + ' '.join(SIMPLE_AND_RIGHT_LINES),
+               not_covered=('Tabs that are already open keep their start text.',),
+               takes_effect='new-tabs'),
+           _optimization(
+               AMBITION, 'Ambition', 'server',
+               'Every new tab plans deeper work, frames product jobs as verbs with real fields, and sets a target.',
+               'Helps agents go deeper without building more. Each new tab, in every project, starts with these '
+               'lines: ' + ' '.join(AMBITION_LINES),
                not_covered=('Tabs that are already open keep their start text.',),
                takes_effect='new-tabs'),
            _optimization(

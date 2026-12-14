@@ -97,7 +97,13 @@ class ProjectTests(unittest.TestCase):
         real = text.replace(str(paths.TETHER), '/srv/user/.tether')
         real = real.replace(code, '/srv/user/apps/tether')
         real = real.replace(paths.AGENT_PYTHON, '/usr/bin/python3')
-        self.assertLess(len(real), projects.BUDGET_MAX // 2)  # Keep the built-in guidance below half of the prompt cap.
+        # Keep built-in guidance below half of the prompt cap, and default text (with switchable How to work
+        # optimizations on) within BUDGET_MAX - BUDGET so the default 4,000-char project budget stays whole.
+        self.assertLessEqual(len(real), projects.BUDGET_MAX - projects.BUDGET)
+        with mock.patch.object(optimizations, 'enabled', return_value=False):
+            builtin = (projects.render(PID).replace(str(paths.TETHER), '/srv/user/.tether')
+                       .replace(code, '/srv/user/apps/tether').replace(paths.AGENT_PYTHON, '/usr/bin/python3'))
+        self.assertLess(len(builtin), projects.BUDGET_MAX // 2)
         self.assertIn('tether watch add --name N', text)
         self.assertIn('Monitor: under 30 min', text)
         self.assertLess(text.index('## Claims of absence'), text.index('## Watchers'))
@@ -313,15 +319,48 @@ class ProjectTests(unittest.TestCase):
             '## New tabs and reviewers', '## Backlog', '## Tether tools',
         ])
 
-    def test_simple_and_right_lines_follow_their_switch(self):
+    def test_how_to_work_lines_follow_their_switches(self):
+        self.assertEqual(len(optimizations.AMBITION_LINES), 3)
+        for agent in ('claude', 'codex', 'antigravity'):
+            text = projects.render(PID, agent)
+            self.assertIn('## How to work\n', text)
+            for line in (*optimizations.SIMPLE_AND_RIGHT_LINES, *optimizations.AMBITION_LINES):
+                self.assertIn(line, text)
+        for off, kept, dropped, has_heading in [
+            ({optimizations.SIMPLE_AND_RIGHT}, optimizations.AMBITION_LINES, optimizations.SIMPLE_AND_RIGHT_LINES, True),
+            ({optimizations.AMBITION}, optimizations.SIMPLE_AND_RIGHT_LINES, optimizations.AMBITION_LINES, True),
+            ({optimizations.SIMPLE_AND_RIGHT, optimizations.AMBITION}, (),
+             (*optimizations.SIMPLE_AND_RIGHT_LINES, *optimizations.AMBITION_LINES), False),
+        ]:
+            with self.subTest(off=sorted(off)):
+                with mock.patch.object(optimizations, 'enabled', side_effect=lambda id, off=off: id not in off):
+                    text = projects.render(PID)
+                self.assertEqual('## How to work' in text, has_heading)
+                for line in kept:
+                    self.assertIn(line, text)
+                for line in dropped:
+                    self.assertNotIn(line, text)
+
+    def test_ambition_toggle_persists_to_fresh_renders_for_all_agents(self):
+        def post_opt(on):
+            payload = json.dumps({'target': 'optimization', 'id': optimizations.AMBITION, 'on': on}).encode()
+            handler = mock.Mock(headers={'Content-Length': str(len(payload))}, rfile=io.BytesIO(payload))
+            with mock.patch('codex_level._record_setting'):
+                optimizations.post(handler)
+            self.assertEqual(handler.respond.call_args.args[0], 200)
+
+        post_opt(False)
         for agent in ('claude', 'codex', 'antigravity'):
             text = projects.render(PID, agent)
             for line in optimizations.SIMPLE_AND_RIGHT_LINES:
                 self.assertIn(line, text)
-        with mock.patch.object(optimizations, 'enabled', side_effect=lambda id: id != optimizations.SIMPLE_AND_RIGHT):
-            text = projects.render(PID)
-        self.assertNotIn('## How to work', text)
-        self.assertNotIn(optimizations.SIMPLE_AND_RIGHT_LINES[0], text)
+            for line in optimizations.AMBITION_LINES:
+                self.assertNotIn(line, text)
+        post_opt(True)
+        for agent in ('claude', 'codex', 'antigravity'):
+            text = projects.render(PID, agent)
+            for line in (*optimizations.SIMPLE_AND_RIGHT_LINES, *optimizations.AMBITION_LINES):
+                self.assertIn(line, text)
 
     def test_state_reports_the_usable_maximum_without_rewriting_the_budget(self):
         for saved in (4000, 8000):
