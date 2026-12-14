@@ -224,8 +224,8 @@ def _sync_watch_link(watch_store, old_watch_id, new_watch_id, outcome_id, owner=
             pass
 
 
-def _reconcile_attach_failure(store, watch_store, prev_record, *, new_watch_id, before_wids,
-                              owner, remove_old, adopt, actor):
+def _reconcile_attach_failure(store, watch_store, prev_record, *, new_watch_id, created_wid,
+                              owner, remove_old, adopt, enable, restore_cwd, actor):
     """Restore or finish a two-store attach after a pre- or post-replace write failure."""
     oid = prev_record['id']
     old_watch_id = prev_record.get('watch_id')
@@ -235,14 +235,13 @@ def _reconcile_attach_failure(store, watch_store, prev_record, *, new_watch_id, 
         LOG.exception('Could not inspect outcome %s after failed attach', oid)
         return
     persisted_wid = current_outcome.get('watch_id') if current_outcome else None
-    created_wids = ([row['id'] for row in watch_store.list() if row['id'] not in before_wids]
-                    if before_wids is not None else [])
-    if new_watch_id is None and len(created_wids) == 1:
-        new_watch_id = created_wids[0]
+    if new_watch_id is None and created_wid is not None:
+        new_watch_id = created_wid
     new_watch = _watch_by_id(watch_store, new_watch_id) if new_watch_id else None
     new_watch_linked = (
         new_watch is not None
         and new_watch.get('outcome_id') == oid
+        and (not enable or bool(new_watch.get('enabled')))
         and (not adopt or (owner is not None and watches._owned(new_watch, owner)))
     )
 
@@ -251,7 +250,11 @@ def _reconcile_attach_failure(store, watch_store, prev_record, *, new_watch_id, 
 
     if new_watch_id and persisted_wid == new_watch_id and not new_watch_linked:
         try:
-            store.restore(prev_record)
+            store.revert_watch(
+                oid, expected_watch_id=new_watch_id, watch_id=old_watch_id,
+                cwd=prev_record.get('cwd') if restore_cwd else None,
+                agent=prev_record.get('agent'),
+            )
             persisted_wid = old_watch_id
         except Exception:
             LOG.exception('Could not restore outcome %s after failed attach', oid)
@@ -264,17 +267,17 @@ def _reconcile_attach_failure(store, watch_store, prev_record, *, new_watch_id, 
             if persisted_wid == new_watch_id:
                 try:
                     watch_store.link_outcome(new_watch_id, oid, owner=owner, adopt=adopt,
-                                             remove_old_id=old_watch_id if remove_old else None, actor=actor)
+                                             remove_old_id=old_watch_id if remove_old else None,
+                                             enable=enable, actor=actor)
                 except Exception:
                     LOG.exception('Could not reconcile watch %s with outcome %s', new_watch_id, oid)
                 return
 
-    for wid in created_wids:
-        if wid != persisted_wid:
-            try:
-                _release_watch(watch_store, wid, oid, keep_watch=False, actor=actor)
-            except Exception:
-                LOG.exception('Could not remove uncommitted watch %s after failed attach to %s', wid, oid)
+    if created_wid and created_wid != persisted_wid and _watch_by_id(watch_store, created_wid) is not None:
+        try:
+            _release_watch(watch_store, created_wid, oid, keep_watch=False, actor=actor)
+        except Exception:
+            LOG.exception('Could not remove uncommitted watch %s after failed attach to %s', created_wid, oid)
 
 
 def _release_watch(watch_store, watch_id, outcome_id, *, keep_watch, actor=None):
@@ -485,51 +488,51 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
                     if 'min_gap' in body:
                         watch_body['min_gap'] = body['min_gap']
                     watches._check_add(watch_body, create_body.get('cwd') or cwd(entry))
-                before_oids = {row['id'] for row in store.list()}
-                before_wids = {row['id'] for row in watch_store.list()}
+                created_oids = []
+                created_wids = []
                 create_body.pop('watch_id', None)
                 record = None
                 try:
-                    record = store.add(create_body, now(), actor=actor)
+                    record = store.add(create_body, now(), actor=actor, created=created_oids)
                     if watch_cmd:
                         watch = watch_store.add(watch_body, owner, create_body.get('cwd') or cwd(entry),
-                                                now(), actor=actor, outcome_id=None)
+                                                now(), actor=actor, outcome_id=None, enabled=False,
+                                                created=created_wids)
                         record = store.set_watch(record['id'], watch['id'], now(), actor=actor)
-                        watch_store.link_outcome(watch['id'], record['id'], owner=owner, actor=actor)
+                        watch_store.link_outcome(watch['id'], record['id'], owner=owner, enable=True, actor=actor)
                     elif existing_watch_id:
                         record = store.set_watch(record['id'], existing_watch_id, now(), actor=actor)
                         watch_store.link_outcome(existing_watch_id, record['id'], owner=owner, actor=actor)
                 except Exception:
-                    new_oids = [row['id'] for row in store.list() if row['id'] not in before_oids]
-                    target_oid = record['id'] if record else (new_oids[0] if len(new_oids) == 1 else None)
-                    new_wids = [row['id'] for row in watch_store.list() if row['id'] not in before_wids]
+                    target_oid = record['id'] if record else (created_oids[0] if created_oids else None)
+                    created_wid = created_wids[0] if created_wids else None
                     if target_oid:
                         if existing_watch_id:
                             try:
                                 watch_store.set_outcome(existing_watch_id, None, expected_outcome=target_oid)
                             except Exception:
                                 LOG.exception('Could not roll back watch %s link after failed outcome add', existing_watch_id)
-                        for wid in new_wids:
+                        if created_wid and _watch_by_id(watch_store, created_wid) is not None:
                             try:
-                                _release_watch(watch_store, wid, target_oid, keep_watch=False, actor=actor)
+                                _release_watch(watch_store, created_wid, target_oid, keep_watch=False, actor=actor)
                             except Exception:
-                                LOG.exception('Could not roll back watch %s after failed outcome add', wid)
+                                LOG.exception('Could not roll back watch %s after failed outcome add', created_wid)
                         still_linked = (
                             (existing_watch_id
                              and (_watch_by_id(watch_store, existing_watch_id) or {}).get('outcome_id') == target_oid)
-                            or any((_watch_by_id(watch_store, wid) or {}).get('outcome_id') == target_oid for wid in new_wids)
+                            or (created_wid
+                                and (_watch_by_id(watch_store, created_wid) or {}).get('outcome_id') == target_oid)
                         )
                         if not still_linked and store.get(target_oid) is not None:
                             try:
                                 store.remove(target_oid)
                             except Exception:
                                 LOG.exception('Could not roll back outcome %s after failed add', target_oid)
-                    else:
-                        for wid in new_wids:
-                            try:
-                                watch_store.act({'id': wid}, 'remove', None, actor=actor)
-                            except Exception:
-                                LOG.exception('Could not roll back watch %s after failed outcome add', wid)
+                    elif created_wid and _watch_by_id(watch_store, created_wid) is not None:
+                        try:
+                            watch_store.act({'id': created_wid}, 'remove', None, actor=actor)
+                        except Exception:
+                            LOG.exception('Could not roll back watch %s after failed outcome add', created_wid)
                     raise
             watch_map = {row['id']: row for row in watch_store.list()}
             return handler.respond(200, _enrich(record, watch_map, live, current_tmux))
@@ -560,19 +563,22 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
                     if 'min_gap' in body:
                         watch_body['min_gap'] = body['min_gap']
                     watches._check_add(watch_body, cwd(entry))
-                    before_wids = {row['id'] for row in watch_store.list()}
+                    created_wids = []
                     new_watch_id = None
                     try:
-                        watch = watch_store.add(watch_body, owner, cwd(entry), now(), actor=actor, outcome_id=None)
+                        watch = watch_store.add(watch_body, owner, cwd(entry), now(), actor=actor,
+                                                outcome_id=None, enabled=False, created=created_wids)
                         new_watch_id = watch['id']
                         record = store.set_watch(oid, new_watch_id, now(), actor=actor,
                                                  cwd=body.get('cwd') or cwd(entry), agent=entry['agent'])
                         watch_store.link_outcome(new_watch_id, oid, owner=owner,
-                                                 remove_old_id=old_watch_id, actor=actor)
+                                                 remove_old_id=old_watch_id, enable=True, actor=actor)
                     except Exception:
                         _reconcile_attach_failure(
                             store, watch_store, prev_record, new_watch_id=new_watch_id,
-                            before_wids=before_wids, owner=owner, remove_old=True, adopt=False, actor=actor)
+                            created_wid=created_wids[0] if created_wids else None,
+                            owner=owner, remove_old=True, adopt=False, enable=True,
+                            restore_cwd=True, actor=actor)
                         raise
                 elif target_watch_id:
                     existing = _watch_by_id(watch_store, target_watch_id)
@@ -587,7 +593,8 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
                     except Exception:
                         _reconcile_attach_failure(
                             store, watch_store, prev_record, new_watch_id=target_watch_id,
-                            before_wids=None, owner=owner, remove_old=False, adopt=True, actor=actor)
+                            created_wid=None, owner=owner, remove_old=False, adopt=True,
+                            enable=False, restore_cwd=False, actor=actor)
                         raise
                 else:
                     if not old_watch_id:
@@ -604,7 +611,8 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
                     except Exception:
                         _reconcile_attach_failure(
                             store, watch_store, prev_record, new_watch_id=old_watch_id,
-                            before_wids=None, owner=owner, remove_old=False, adopt=True, actor=actor)
+                            created_wid=None, owner=owner, remove_old=False, adopt=True,
+                            enable=False, restore_cwd=False, actor=actor)
                         raise
             watch_map = {row['id']: row for row in watch_store.list()}
             return handler.respond(200, _enrich(record, watch_map, live, current_tmux))

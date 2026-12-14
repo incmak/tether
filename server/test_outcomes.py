@@ -551,6 +551,37 @@ class OutcomeWatchIntegrationTests(unittest.TestCase):
         self.assertEqual(final['status_summary'], 'Healthy')
         self.assertEqual(final['watch_id'], w2['id'])
 
+    def test_new_watch_cannot_miss_first_break_before_linking(self):
+        outcome = self.outcome_store.add({
+            'project': PID, 'title': 'Agent updates', 'goal': 'Test screens.',
+        }, now=self.now)
+        # Matches outcomes_api: create uncommitted watch disabled+unlinked, then link+enable atomically.
+        watch = self.watch_store.add(
+            {'name': 'Agent updates', 'cmd': 'echo event', 'min_gap': 60},
+            watches._owner(self.entry, self.tmux), str(self.root), self.now,
+            outcome_id=None, enabled=False)
+        self.outcome_store.set_watch(outcome['id'], watch['id'], now=self.now)
+
+        runner = self.make_runner()
+        self.assertTrue(runner.claim())
+        # Runner tick before link_outcome must NOT launch or drain the disabled uncommitted watch.
+        runner.tick()
+        self.assertNotIn(watch['id'], runner.child)
+        self.assertEqual(self.outcome_store.get('O1')['status'], 'unknown')
+
+        # Atomically link and enable, then emit the first break.
+        self.watch_store.link_outcome(watch['id'], outcome['id'],
+                                      owner=watches._owner(self.entry, self.tmux), enable=True)
+        runner.tick()
+        child = runner.child[watch['id']][0]
+        child.lines = ['first-break-line']
+        runner.tick()
+        final = self.outcome_store.get('O1')
+        self.assertEqual(final['status'], 'broken')
+        self.assertIn('first-break-line', final['status_summary'])
+        w_row = next(w for w in self.watch_store.list() if w['id'] == watch['id'])
+        self.assertEqual((w_row['written'], w_row['delivered']), (1, 1))
+
 
 class OutcomeApiTests(unittest.TestCase):
     def setUp(self):
@@ -888,6 +919,88 @@ class OutcomeApiTests(unittest.TestCase):
             st, _ = self.request('POST', {'action': 'start-tab', 'id': 'O1', 'session': '$1'})
         self.assertEqual(st, 503)
         start_mock.assert_not_called()
+
+    def test_rollback_never_deletes_unrelated_concurrent_outcome_or_watch(self):
+        # 1a. Failed CLI add must not delete an outcome concurrently created by a browser request.
+        orig_add = outcomes.Store.add
+
+        def fail_after_concurrent_browser_add(self_store, body, now_val=None, **kw):
+            orig_add(self_store, {'project': PID, 'scope': 'project', 'title': 'Browser O', 'goal': 'Stay'}, now=now_val)
+            raise OSError('cli add failed before write')
+
+        with patch.object(outcomes.Store, 'add', fail_after_concurrent_browser_add):
+            st, _ = self.request('POST', {
+                'action': 'add', 'scope': 'project', 'title': 'CLI O', 'goal': 'Fail',
+            }, cli=True)
+        self.assertEqual(st, 500)
+        browser_o = outcomes.Store().get('O1')
+        self.assertIsNotNone(browser_o)
+        self.assertEqual(browser_o['title'], 'Browser O')
+
+        # 1b. Failed attach must not delete an unrelated standalone watch registered concurrently.
+        st, o1 = self.request('POST', {
+            'action': 'attach', 'id': 'O1', 'watch_cmd': 'echo one', 'cwd': str(self.root),
+        }, cli=True)
+        self.assertEqual((st, o1['watch']['id']), (200, 'W1'))
+
+        created_separate = {}
+
+        def register_other_watch_then_fail(*args, **kwargs):
+            w_other = watches.Store().add(
+                {'name': 'Separate', 'cmd': 'echo separate', 'min_gap': 60},
+                watches._owner(self.entry, '7:8'), str(self.root), 1000)
+            created_separate['id'] = w_other['id']
+            raise OSError('disk full on outcomes')
+
+        with patch.object(outcomes.Store, 'set_watch', side_effect=register_other_watch_then_fail):
+            fail_st, _ = self.request('POST', {
+                'action': 'attach', 'id': 'O1', 'watch_cmd': 'echo two', 'cwd': str(self.root),
+            }, cli=True)
+        self.assertEqual(fail_st, 500)
+        remaining_ids = {w['id'] for w in watches.Store().list()}
+        self.assertIn('W1', remaining_ids)
+        self.assertIn(created_separate['id'], remaining_ids)
+        self.assertTrue((watches.Store().directory(created_separate['id']) / 'state').is_dir())
+        # Only the failed attach's own uncommitted watch (W2) was removed.
+        self.assertEqual(remaining_ids, {'W1', created_separate['id']})
+
+    def test_failed_attach_rollback_preserves_newer_report_and_does_not_reap_old_watch(self):
+        st, o1 = self.request('POST', {
+            'action': 'add', 'scope': 'project', 'title': 'First',
+            'goal': 'Goal.', 'watch_cmd': 'echo one', 'cwd': str(self.root),
+        }, cli=True)
+        self.assertEqual((st, o1['watch']['id']), (200, 'W1'))
+        outcomes.Store().report('O1', 'holding', 'All good', now=1000)
+
+        # Write a live proc.json for W1 so we can verify failed replacement does NOT reap W1.
+        w1_proc = watches.Store().directory('W1') / 'proc.json'
+        w1_proc.write_text(json.dumps({'pid': 999999, 'pgid': 999999, 'start': '1'}), encoding='utf-8')
+
+        orig_save = watches.Store.save
+        save_calls = {'n': 0}
+
+        def report_then_fail_link_save(self_store, data):
+            save_calls['n'] += 1
+            if save_calls['n'] == 2:
+                # Concurrent broken report lands right before link_outcome fails to save watches.json.
+                outcomes.Store().report('O1', 'broken', 'Fresh failure', now=1050)
+                raise OSError('watches write failed before replace')
+            return orig_save(self_store, data)
+
+        terminated = []
+        with patch.object(watches.Store, 'save', report_then_fail_link_save), \
+                patch.object(watches, '_terminate', side_effect=lambda recs: terminated.extend(recs)):
+            fail_st, _ = self.request('POST', {
+                'action': 'attach', 'id': 'O1', 'watch_cmd': 'echo two', 'cwd': str(self.root),
+            }, cli=True)
+        self.assertEqual(fail_st, 500)
+        self.assertEqual(terminated, [])
+        self.assertTrue(w1_proc.is_file())
+        final_o1 = outcomes.Store().get('O1')
+        self.assertEqual(final_o1['watch_id'], 'W1')
+        self.assertEqual(final_o1['status'], 'broken')
+        self.assertEqual(final_o1['status_summary'], 'Fresh failure')
+        self.assertEqual([w['id'] for w in watches.Store().list() if w.get('outcome_id') == 'O1'], ['W1'])
 
     def test_stale_wake_reuses_live_watch_owner_pane_instead_of_launching_second_tab(self):
         status, o1 = self.request('POST', {

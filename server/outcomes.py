@@ -226,7 +226,7 @@ class Store:
             found = data['outcomes'].get(outcome_id)
             return dict(found) if found is not None else None
 
-    def add(self, body, now=None, *, actor=None):
+    def add(self, body, now=None, *, actor=None, created=None):
         now = time.time() if now is None else now
         project = _valid_project(body.get('project'))
         scope = _valid_scope(body.get('scope'))
@@ -265,6 +265,8 @@ class Store:
                 'updated': now,
             }
             data['outcomes'][oid] = record
+            if created is not None:
+                created.append(oid)
             self.save(data)
         _audit('add', record, actor)
         return dict(record)
@@ -347,13 +349,19 @@ class Store:
         _audit('report', updated, actor)
         return updated
 
-    def restore(self, record):
-        """Restore a prior outcome record snapshot after a failed multi-store update."""
-        oid = record.get('id') if isinstance(record, dict) else None
-        if not isinstance(oid, str) or not OUTCOME_ID.fullmatch(oid):
+    def revert_watch(self, outcome_id, *, expected_watch_id, watch_id, cwd=None, agent=None):
+        """Revert only the watch-attachment fields written by a failed attach, preserving newer reports."""
+        if not isinstance(outcome_id, str) or not OUTCOME_ID.fullmatch(outcome_id):
             return None
         with self.locked() as data:
-            data['outcomes'][oid] = dict(record)
+            record = data['outcomes'].get(outcome_id)
+            if record is None or record.get('watch_id') != expected_watch_id:
+                return dict(record) if record is not None else None
+            record['watch_id'] = watch_id
+            if cwd is not None:
+                record['cwd'] = cwd
+            if agent is not None:
+                record['agent'] = agent
             self.save(data)
             return dict(record)
 

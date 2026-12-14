@@ -157,7 +157,7 @@ class Store:
             return [self.public(w) for w in data['watches'].values()
                     if owner is None or _owned(w, owner)]
 
-    def add(self, body, owner, cwd, now, *, actor=None, outcome_id=None):
+    def add(self, body, owner, cwd, now, *, actor=None, outcome_id=None, enabled=True, created=None):
         fields = _check_add(body, cwd)
         if outcome_id is not None and (not isinstance(outcome_id, str) or OUTCOME_ID.fullmatch(outcome_id) is None):
             raise Refused('Use an outcome ID such as O1.')
@@ -168,12 +168,15 @@ class Store:
             with _open_events(path):
                 pass
             _private_dir(path / 'state')
-            watch = dict(fields, **owner, id=watch_id, enabled=True, created=now, state='backoff',
+            watch = dict(fields, **owner, id=watch_id, enabled=bool(enabled), created=now,
+                         state='backoff' if enabled else 'off',
                          last_event_at=None, last_wake_at=None, delivered=0, written=0, restarts=0,
                          last_error='', offset=0, previous_offset=None, size=0, generation=0,
                          outcome_id=outcome_id)
             data['next'] += 1
             data['watches'][watch_id] = watch
+            if created is not None:
+                created.append(watch_id)
             self.save(data)
             _audit_action('add', watch, actor)
             return self.public(watch)
@@ -201,8 +204,9 @@ class Store:
             self.save(data)
             return self.public(watch)
 
-    def link_outcome(self, watch_id, outcome_id, *, owner=None, adopt=False, remove_old_id=None, actor=None):
-        """Atomically link (and optionally adopt) a watch to an outcome while releasing any prior watches for it."""
+    def link_outcome(self, watch_id, outcome_id, *, owner=None, adopt=False, remove_old_id=None,
+                     enable=False, actor=None):
+        """Atomically link (and optionally adopt/enable) a watch to an outcome while releasing any prior watches."""
         if not isinstance(watch_id, str) or WATCH_ID.fullmatch(watch_id) is None:
             raise Refused('Use a watch ID such as W3.')
         if not isinstance(outcome_id, str) or OUTCOME_ID.fullmatch(outcome_id) is None:
@@ -228,6 +232,8 @@ class Store:
                 if watch['state'] == 'parked':
                     watch['state'] = ('failed' if watch.get('failed') else
                                       'running' if (directory / 'proc.json').exists() else 'backoff')
+            if enable and not watch['enabled']:
+                watch.update(enabled=True, state='backoff', restarts=0, last_error='')
             if current != outcome_id:
                 watch.pop('outcome_pending', None)
             watch['outcome_id'] = outcome_id
@@ -236,7 +242,6 @@ class Store:
                     continue
                 if other_id == remove_old_id and other.get('outcome_id') in (None, outcome_id):
                     removed_dir = self.directory(other_id)
-                    _reap(removed_dir)
                     other.update(enabled=False, state='off', generation=other['generation'] + 1)
                     removed_watch = dict(other)
                     del data['watches'][other_id]
@@ -246,10 +251,12 @@ class Store:
             try:
                 self.save(data)
             finally:
-                if removed_dir is not None and removed_dir.exists():
+                if removed_dir is not None:
                     persisted = _read_json(self.root / 'watches.json', {'watches': {}})
                     if remove_old_id not in (persisted.get('watches') or {}):
-                        shutil.rmtree(removed_dir, ignore_errors=True)
+                        _reap(removed_dir)
+                        if removed_dir.exists():
+                            shutil.rmtree(removed_dir, ignore_errors=True)
             if adopt:
                 _audit_action('adopt', watch, actor)
             if removed_watch is not None:
