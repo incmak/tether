@@ -67,7 +67,7 @@
 }
 .pnote-card:hover { border-color: color-mix(in srgb, var(--text) 22%, var(--line)); }
 .pnote-card.pinned { border-color: color-mix(in srgb, var(--accent) 38%, var(--line)); }
-.pnote-card.done, .pnote-card.deleted { opacity: .72; background: transparent; }
+.pnote-card.done, .pnote-card.deleted { background: transparent; border-style: dashed; }
 .pnote-card.editing { padding: 12px; border-color: var(--accent); background: var(--surface); }
 .pnote-card.editing form { display: grid; gap: 8px; }
 .pnote-edit-title {

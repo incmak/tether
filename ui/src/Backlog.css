@@ -50,7 +50,7 @@
   border-color: color-mix(in srgb, var(--accent) 34%, var(--line));
   box-shadow: inset 3px 0 0 var(--accent);
 }
-.backlog-row.done { background: transparent; opacity: .72; }
+.backlog-row.done { background: transparent; border-style: dashed; }
 .backlog-row.dragged { opacity: .45; }
 .backlog-row.drop-before::before, .backlog-row.drop-after::after { content: ''; position: absolute; inset-inline: 8px; height: 2px; background: var(--accent); border-radius: 1px; pointer-events: none; }
 .backlog-row.drop-before::before { top: -5px; }

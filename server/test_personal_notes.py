@@ -78,6 +78,25 @@ class PersonalNotesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             personal_notes.add('Valid', kind='unknown')
 
+    def test_size_limit_preserves_existing_notes_and_edit_conflict(self):
+        first = personal_notes.add('Keep me', body='Important', kind='note', now=3000)['item']
+        with mock.patch.object(personal_notes, 'MAX_FILE_BYTES', 300):
+            with self.assertRaises(personal_notes.ProjectError) as ctx:
+                personal_notes.add('Too big', body='x' * 400, kind='note', now=3001)
+            self.assertEqual(ctx.exception.status, 413)
+        # Existing notes stay readable and deletable after a refused save.
+        listed = personal_notes.listing(now=3002)
+        self.assertEqual([i['id'] for i in listed['items']], [first['id']])
+
+        # Stale expected_updated_at returns 409 without overwriting newer details.
+        personal_notes.edit(first['id'], {'body': 'Newer details'}, now=3005)
+        with self.assertRaises(personal_notes.ProjectError) as ctx:
+            personal_notes.edit(first['id'], {'title': 'Stale title', 'expected_updated_at': 3000}, now=3006)
+        self.assertEqual(ctx.exception.status, 409)
+        after = personal_notes.listing(now=3007)['items'][0]
+        self.assertEqual(after['title'], 'Keep me')
+        self.assertEqual(after['body'], 'Newer details')
+
     def test_api_routes(self):
         get_handler = FakeHandler('/mobile/api/projects/personal-notes')
         projects_api.get(get_handler)

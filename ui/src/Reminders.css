@@ -96,7 +96,7 @@
   border-color: color-mix(in srgb, var(--attention) 36%, var(--line));
   box-shadow: inset 3px 0 0 var(--attention);
 }
-.reminder-row:is(.done, .deleted) { background: transparent; opacity: .72; }
+.reminder-row:is(.done, .deleted) { background: transparent; border-style: dashed; }
 .reminder-row:is(.done, .deleted) .reminder-text { color: var(--muted); font-weight: 400; text-decoration: line-through; }
 .reminder-row.editing { display: block; padding: 12px; border-color: var(--accent); background: var(--surface); }
 .reminder-row.editing form { display: grid; gap: 8px; }

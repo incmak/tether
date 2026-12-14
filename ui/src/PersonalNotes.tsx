@@ -3,7 +3,7 @@ import type { FormEvent } from 'react'
 import { Check, ChevronRight, Clock, FileText, Pencil, Pin, Plus, Search, Send, SquareTerminal, StickyNote, Trash2, Undo2, X } from 'lucide-react'
 import type { Api, Pane } from './api'
 import { errorText } from './api'
-import { agentTabs, sendToTab, startTab } from './backlogSend'
+import { agentTabs, startTab } from './backlogSend'
 import { usePanelPoll } from './panelProps'
 import { Bone } from './Skeleton'
 import { VoiceField } from './VoiceField'
@@ -76,19 +76,61 @@ function linkedPane(link: NoteLink | null, panes: Pane[]): Pane | undefined {
   return panes.find(pane => pane.id === link.pane)
 }
 
-function StartTabPanel({ item, api, panes, onStarted, onClose }: {
+const KINDS: readonly NoteKind[] = ['todo', 'later', 'note']
+
+function KindRadioGroup({ value, onChange, label }: { value: NoteKind; onChange: (kind: NoteKind) => void; label: string }) {
+  const groupRef = useRef<HTMLDivElement>(null)
+  const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const step = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1
+      : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 0
+    if (!step) return
+    event.preventDefault()
+    const next = KINDS[(KINDS.indexOf(value) + step + KINDS.length) % KINDS.length]
+    onChange(next)
+    groupRef.current?.querySelector<HTMLButtonElement>(`[data-kind="${next}"]`)?.focus()
+  }
+  return <div ref={groupRef} className="pnote-kind-row" role="radiogroup" aria-label={label} onKeyDown={onKeyDown}>
+    {KINDS.map(k => (
+      <button key={k} type="button" role="radio" data-kind={k} aria-checked={value === k} tabIndex={value === k ? 0 : -1}
+        className={`pnote-kind-chip${value === k ? ' active' : ''}`}
+        onClick={() => onChange(k)}>
+        {k === 'todo' && <Check size={12} aria-hidden="true" />}
+        {k === 'later' && <Clock size={12} aria-hidden="true" />}
+        {k === 'note' && <StickyNote size={12} aria-hidden="true" />}
+        {KIND_META[k].label}
+      </button>
+    ))}
+  </div>
+}
+
+/** Send directly to the conversation thread shown in the picker; the server rejects a changed thread (409). */
+async function sendBoundToTab(api: Api, pane: Pane, message: string) {
+  if (!pane.thread) throw new Error('This tab has no active conversation yet.')
+  await api('message', { session: pane.id, thread: pane.thread, message })
+  return pane.thread
+}
+
+function StartTabPanel({ item, api, panes, pendingKey, onPendingChange, onStarted, onClose }: {
   item: PersonalNote; api: Api; panes: Pane[]
-  onStarted: (link: NoteLink, label: string, pane: Pane | null) => void
+  pendingKey: string
+  onPendingChange: (key: string) => void
+  onStarted: (link: NoteLink, label: string, pane: Pane | null) => Promise<void>
   onClose: () => void
 }) {
-  const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const tabs = agentTabs(panes)
   const message = notePrompt(item)
 
   const run = async (key: string, work: () => Promise<void>) => {
-    setBusy(key); setError('')
-    try { await work() } catch (failure) { setError(errorText(failure)); setBusy('') }
+    if (pendingKey) return
+    onPendingChange(key); setError('')
+    try {
+      await work()
+    } catch (failure) {
+      setError(errorText(failure))
+    } finally {
+      onPendingChange('')
+    }
   }
 
   return <div className="pnote-start" role="group" aria-label={`Start a tab for ${item.title}`}
@@ -104,74 +146,81 @@ function StartTabPanel({ item, api, panes, onStarted, onClose }: {
             <strong>{tabName(pane)}</strong>
             <span>{pane.agent} · {folderName(pane.dir)}</span>
           </span>
-          <button type="button" className="secondary" disabled={!!busy} autoFocus={pane === tabs[0]}
+          <button type="button" className="secondary" disabled={!!pendingKey || !pane.thread} autoFocus={pane === tabs[0]}
+            title={pane.thread ? `Send to ${tabName(pane)}` : 'This tab has no chat yet'}
             onClick={() => void run(`send ${pane.id}`, async () => {
-              const thread = await sendToTab(api, pane, message)
-              onStarted({ pane: pane.id, name: tabName(pane), agent: pane.agent, thread: thread ?? pane.thread ?? undefined }, `Sent to ${tabName(pane)}`, pane)
+              const thread = await sendBoundToTab(api, pane, message)
+              await onStarted({ pane: pane.id, name: tabName(pane), agent: pane.agent, thread }, `Sent to ${tabName(pane)}`, pane)
             })}>
-            <Send size={13} aria-hidden="true" />{busy === `send ${pane.id}` ? 'Sending…' : 'Send'}
+            <Send size={13} aria-hidden="true" />{pendingKey === `send ${pane.id}` ? 'Sending…' : 'Send'}
           </button>
-          <button type="button" className="secondary" disabled={!!busy || !pane.thread}
+          <button type="button" className="secondary" disabled={!!pendingKey || !pane.thread}
             title={pane.thread ? `Start a new ${pane.agent} tab in ${folderName(pane.dir)}` : 'This tab has no chat yet'}
             onClick={() => void run(`new ${pane.id}`, async () => {
               const made = await startTab(api, pane, message)
-              onStarted({ pane: made.pane, name: made.name, agent: pane.agent }, `Started ${made.name}`, null)
+              await onStarted({ pane: made.pane, name: made.name, agent: pane.agent }, `Started ${made.name}`, null)
             })}>
-            <Plus size={13} aria-hidden="true" />{busy === `new ${pane.id}` ? 'Starting…' : 'New tab'}
+            <Plus size={13} aria-hidden="true" />{pendingKey === `new ${pane.id}` ? 'Starting…' : 'New tab'}
           </button>
         </li>)}</ul>}
     {error && <p className="error" role="alert">{error}</p>}
   </div>
 }
 
-function NoteCard({ item, now, panes, api, busy, starting, onStartToggle, onOpenPane, onToggle, onPin, onEdit, onDelete, onTabLinked }: {
+function NoteCard({ item, now, panes, api, busy, starting, pendingLaunch, onPendingLaunch, onStartToggle, onOpenPane, onToggle, onPin, onEdit, onEditingChange, onDelete, onTabLinked }: {
   item: PersonalNote; now: number; panes: Pane[]; api: Api; busy: boolean
-  starting: boolean; onStartToggle: () => void; onOpenPane?: (pane: Pane) => void
+  starting: boolean; pendingLaunch: string; onPendingLaunch: (key: string) => void
+  onStartToggle: () => void; onOpenPane?: (pane: Pane) => void
   onToggle: (done: boolean) => void; onPin: (pinned: boolean) => void
-  onEdit: (patch: { title: string; body: string; kind: NoteKind }) => Promise<boolean>
+  onEdit: (patch: { title: string; body: string; kind: NoteKind; expected_updated_at: number }) => Promise<string | null>
+  onEditingChange: (dirty: boolean) => void
   onDelete: () => void
-  onTabLinked: (link: NoteLink, label: string, pane: Pane | null) => void
+  onTabLinked: (link: NoteLink, label: string, pane: Pane | null) => Promise<void>
 }) {
   const [editing, setEditing] = useState(false)
   const [expanded, setExpanded] = useState(false)
   const [title, setTitle] = useState(item.title)
   const [body, setBody] = useState(item.body)
   const [kind, setKind] = useState<NoteKind>(item.kind)
+  const [baseUpdated, setBaseUpdated] = useState(item.updated_at)
+  const [editError, setEditError] = useState('')
   const [saving, setSaving] = useState(false)
   const formId = useId()
+
+  useEffect(() => {
+    const dirty = editing && (title.trim() !== item.title || body.trim() !== item.body || kind !== item.kind)
+    onEditingChange(dirty)
+    return () => onEditingChange(false)
+  }, [editing, title, body, kind, item.title, item.body, item.kind, onEditingChange])
 
   const pane = linkedPane(item.link, panes)
   const longBody = item.body.length > 180 || item.body.split('\n').length > 3
 
   const beginEdit = () => {
-    setTitle(item.title); setBody(item.body); setKind(item.kind); setEditing(true)
+    setTitle(item.title); setBody(item.body); setKind(item.kind); setBaseUpdated(item.updated_at); setEditError(''); setEditing(true)
   }
 
   const saveEdit = async (event: FormEvent) => {
     event.preventDefault()
     if (!title.trim() || saving) return
-    setSaving(true)
-    const ok = await onEdit({ title: title.trim(), body: body.trim(), kind })
+    setSaving(true); setEditError('')
+    const problem = await onEdit({ title: title.trim(), body: body.trim(), kind, expected_updated_at: baseUpdated })
     setSaving(false)
-    if (ok) setEditing(false)
+    if (!problem) setEditing(false)
+    else setEditError(problem)
   }
 
   if (editing) {
     return <li className="pnote-card editing">
       <form onSubmit={saveEdit} aria-label={`Edit note: ${item.title}`}>
-        <div className="pnote-kind-row" role="radiogroup" aria-label="Item type">
-          {(['todo', 'later', 'note'] as const).map(k => (
-            <button key={k} type="button" role="radio" aria-checked={kind === k}
-              className={`pnote-kind-chip${kind === k ? ' active' : ''}`}
-              onClick={() => setKind(k)}>{KIND_META[k].label}</button>
-          ))}
-        </div>
+        <KindRadioGroup value={kind} onChange={setKind} label="Item type" />
         <label className="visually-hidden" htmlFor={`${formId}-title`}>Title</label>
         <input id={`${formId}-title`} type="text" className="pnote-edit-title" value={title} maxLength={500}
           onChange={e => setTitle(e.target.value)} autoFocus placeholder="Title" />
         <label className="visually-hidden" htmlFor={`${formId}-body`}>Details</label>
         <textarea id={`${formId}-body`} className="pnote-edit-body" rows={3} value={body} maxLength={10000}
           onChange={e => setBody(e.target.value)} placeholder="Notes, links, context…" />
+        {editError && <p className="error pnotes-error" role="alert">{editError}</p>}
         <div className="sheet-buttons">
           <button type="button" className="secondary" disabled={saving} onClick={() => setEditing(false)}>Cancel</button>
           <button type="submit" className="primary" disabled={saving || !title.trim()}>{saving ? 'Saving…' : 'Save'}</button>
@@ -246,15 +295,16 @@ function NoteCard({ item, now, panes, api, busy, starting, onStartToggle, onOpen
       </div>
     </div>
     {starting && !item.done && (
-      <StartTabPanel item={item} api={api} panes={panes} onClose={onStartToggle} onStarted={onTabLinked} />
+      <StartTabPanel item={item} api={api} panes={panes} pendingKey={pendingLaunch} onPendingChange={onPendingLaunch} onClose={onStartToggle} onStarted={onTabLinked} />
     )}
   </li>
 }
 
-export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCountChange }: {
+export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCountChange, onDirtyChange }: {
   api: Api; panes?: Pane[]; active?: boolean
   onOpenPane?: (pane: Pane) => void
   onCountChange?: (openCount: number) => void
+  onDirtyChange?: (dirty: boolean) => void
 }) {
   const [data, setData] = useState<PersonalNotesData | null>(null)
   const [error, setError] = useState('')
@@ -267,12 +317,21 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
   const [filter, setFilter] = useState<'all' | NoteKind>('all')
   const [query, setQuery] = useState('')
   const [startFor, setStartFor] = useState<string | null>(null)
+  const [pendingLaunches, setPendingLaunches] = useState<Record<string, string>>({})
+  const [dirtyCards, setDirtyCards] = useState<Record<string, boolean>>({})
   const [showDone, setShowDone] = useState(false)
   const [showDeleted, setShowDeleted] = useState(false)
   const [undo, setUndo] = useState<null | { label: string; back: () => Promise<void> }>(null)
-  const [sent, setSent] = useState<null | { label: string; pane: Pane | null }>(null)
+  const [sent, setSent] = useState<null | { label: string; pane: Pane | null; retryLink?: { id: string; link: NoteLink } }>(null)
   const [now, setNow] = useState(() => Date.now() / 1000)
   const addRef = useRef<HTMLInputElement>(null)
+
+  const hasDirtyCard = Object.values(dirtyCards).some(Boolean)
+  const hasPendingLaunch = Object.values(pendingLaunches).some(Boolean)
+  useEffect(() => {
+    onDirtyChange?.(!!title.trim() || !!body.trim() || hasDirtyCard || hasPendingLaunch)
+  }, [title, body, hasDirtyCard, hasPendingLaunch, onDirtyChange])
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange])
 
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now() / 1000), 30000)
@@ -307,15 +366,16 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
     if (data && onCountChange) onCountChange(openItems.length)
   }, [data, openItems.length, onCountChange])
 
-  const post = async (payload: Record<string, unknown>) => {
-    setBusy(true); setError('')
+  const post = async (payload: Record<string, unknown>, quiet = false) => {
+    setBusy(true); if (!quiet) setError('')
     try {
       const next = await api<PersonalNotesData & { cleared_ids?: string[] }>(PATH, payload)
       setData({ items: next.items, deleted: next.deleted, version: next.version })
-      return next
+      return { ok: true as const, data: next }
     } catch (failure) {
-      setError(errorText(failure))
-      return null
+      const msg = errorText(failure)
+      if (!quiet) setError(msg)
+      return { ok: false as const, error: msg }
     } finally {
       setBusy(false)
     }
@@ -324,8 +384,8 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
   const add = async (event: FormEvent) => {
     event.preventDefault()
     if (!title.trim() || voiceBusy || busy) return
-    const ok = await post({ action: 'add', title: title.trim(), body: body.trim(), kind })
-    if (ok) {
+    const res = await post({ action: 'add', title: title.trim(), body: body.trim(), kind })
+    if (res.ok) {
       setTitle(''); setBody(''); setShowBody(false)
       addRef.current?.focus()
     }
@@ -359,24 +419,40 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
       api={api}
       busy={busy}
       starting={startFor === item.id}
+      pendingLaunch={pendingLaunches[item.id] ?? ''}
+      onPendingLaunch={key => setPendingLaunches(cur => {
+        if (key) return { ...cur, [item.id]: key }
+        const next = { ...cur }
+        delete next[item.id]
+        return next
+      })}
       onStartToggle={() => { setSent(null); setStartFor(cur => cur === item.id ? null : item.id) }}
       onOpenPane={onOpenPane}
       onToggle={done => {
-        void post({ action: 'toggle', id: item.id, done }).then(ok => {
-          if (ok) setUndo({ label: done ? `Done: ${item.title}` : `Reopened: ${item.title}`, back: async () => { await post({ action: 'toggle', id: item.id, done: !done }) } })
+        void post({ action: 'toggle', id: item.id, done }).then(res => {
+          if (res.ok) setUndo({ label: done ? `Done: ${item.title}` : `Reopened: ${item.title}`, back: async () => { await post({ action: 'toggle', id: item.id, done: !done }) } })
         })
       }}
       onPin={pinned => void post({ action: 'edit', id: item.id, pinned })}
-      onEdit={async patch => !!(await post({ action: 'edit', id: item.id, ...patch }))}
+      onEdit={async patch => {
+        const res = await post({ action: 'edit', id: item.id, ...patch }, true)
+        if (!res.ok) { void load(); return res.error }
+        return null
+      }}
+      onEditingChange={dirty => setDirtyCards(cur => cur[item.id] === dirty ? cur : { ...cur, [item.id]: dirty })}
       onDelete={() => {
-        void post({ action: 'delete', id: item.id }).then(ok => {
-          if (ok) setUndo({ label: `Deleted: ${item.title}`, back: async () => { await post({ action: 'restore', id: item.id }) } })
+        void post({ action: 'delete', id: item.id }).then(res => {
+          if (res.ok) setUndo({ label: `Deleted: ${item.title}`, back: async () => { await post({ action: 'restore', id: item.id }) } })
         })
       }}
-      onTabLinked={(link, label, pane) => {
+      onTabLinked={async (link, label, pane) => {
         setStartFor(null)
-        setSent({ label, pane })
-        void post({ action: 'edit', id: item.id, link })
+        const res = await post({ action: 'edit', id: item.id, link }, true)
+        if (res.ok) {
+          setSent({ label, pane })
+        } else {
+          setSent({ label: `${label}, but could not save link: ${res.error}`, pane, retryLink: { id: item.id, link } })
+        }
       }}
     />
   )
@@ -389,18 +465,7 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
         <button type="submit" className="primary pnotes-add-btn" disabled={busy || voiceBusy || !title.trim()}>Add</button>
       </div>
       <div className="pnotes-composer-bar">
-        <div className="pnote-kind-row" role="radiogroup" aria-label="Note type">
-          {(['todo', 'later', 'note'] as const).map(k => (
-            <button key={k} type="button" role="radio" aria-checked={kind === k}
-              className={`pnote-kind-chip${kind === k ? ' active' : ''}`}
-              onClick={() => setKind(k)}>
-              {k === 'todo' && <Check size={12} aria-hidden="true" />}
-              {k === 'later' && <Clock size={12} aria-hidden="true" />}
-              {k === 'note' && <StickyNote size={12} aria-hidden="true" />}
-              {KIND_META[k].label}
-            </button>
-          ))}
-        </div>
+        <KindRadioGroup value={kind} onChange={setKind} label="Note type" />
         <button type="button" className={`pnotes-details-toggle${showBody ? ' active' : ''}`}
           aria-expanded={showBody} onClick={() => setShowBody(!showBody)}>
           <FileText size={13} aria-hidden="true" />{showBody ? 'Hide details' : 'Details'}
@@ -514,6 +579,15 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
     {sent && !undo && (
       <div className="backlog-undo" role="status">
         <span>{sent.label}</span>
+        {sent.retryLink && (
+          <button type="button" className="link-button" disabled={busy} onClick={() => {
+            const retry = sent.retryLink!
+            void post({ action: 'edit', id: retry.id, link: retry.link }, true).then(res => {
+              if (res.ok) setSent({ label: `Linked ${retry.link.name || retry.link.pane}.`, pane: sent.pane })
+              else setSent({ ...sent, label: `Could not save link: ${res.error}` })
+            })
+          }}>Retry link</button>
+        )}
         {sent.pane && onOpenPane && <button type="button" className="link-button" onClick={() => onOpenPane(sent.pane!)}>Open</button>}
         <button type="button" className="icon-button" aria-label="Dismiss" onClick={() => setSent(null)}><X size={14} /></button>
       </div>

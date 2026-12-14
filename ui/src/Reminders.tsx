@@ -504,7 +504,7 @@ export function RemindersSheet({ api, polled, panes, tabsReady = true, current, 
     onOpenNew={onOpenNew && ((id, note) => { onClose(); onOpenNew(id, note) })} />
   const list: Listing | undefined = data
   const activeCount = groups.due.length + groups.upcoming.length
-  const showComposerBody = composerOpen || !!text.trim() || !!when.text.trim() || repeat.pick !== 'never' || linkTab || (list !== undefined && activeCount === 0)
+  const showComposerBody = composerOpen || !!text.trim() || !!when.text.trim() || (list !== undefined && activeCount === 0)
   return <dialog {...modal} className="sheet settings-sheet reminders-sheet" aria-labelledby={`${ids}-title`}>
     <div className="sheet-heading">
       <div className="reminders-title-wrap">
@@ -531,7 +531,7 @@ export function RemindersSheet({ api, polled, panes, tabsReady = true, current, 
       <div className="reminder-add-head">
         <label htmlFor={`${ids}-text`} className={showComposerBody ? '' : 'visually-hidden'}>Remind me to</label>
         {showComposerBody && activeCount > 0 && !text.trim() && !when.text.trim() && (
-          <button type="button" className="reminder-collapse-btn" onClick={() => setComposerOpen(false)} aria-label="Collapse new reminder">
+          <button type="button" className="reminder-collapse-btn" onClick={() => { setComposerOpen(false); setRepeat(NO_REPEAT); setLinkTab(false) }} aria-label="Collapse new reminder">
             <ChevronDown size={14} aria-hidden="true" />Hide
           </button>
         )}
