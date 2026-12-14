@@ -7,7 +7,7 @@ import { errorText } from './api'
 import type { Api } from './api'
 import { withApproval } from './approval'
 import { useAutonomy } from './Autonomy'
-import type { Learning, Lesson } from './Autonomy'
+import type { Learning, Lesson, VerifiedWin } from './Autonomy'
 import { LessonsReview } from './LessonsReview'
 import { reviewReason } from './lessonsReview'
 import { fmtDate, useTetherZone } from './zone'
@@ -31,6 +31,26 @@ function meta(lesson: Lesson, where?: string) {
   if (AGENT[lesson.agent]) parts.push(`written by ${AGENT[lesson.agent]}`)
   parts.push(lesson.hits > 1 ? `${lesson.hits} times, last ${when(lesson.last_hit)}` : when(lesson.created))
   return parts.join(' · ')
+}
+
+function winMeta(win: VerifiedWin, showProject = false) {
+  const parts: string[] = []
+  if (showProject && win.project_name) parts.push(win.project_name)
+  if (win.tab) parts.push(`in ${win.tab}`)
+  if (AGENT[win.agent]) parts.push(`written by ${AGENT[win.agent]}`)
+  parts.push(when(win.created))
+  return parts.join(' · ')
+}
+
+export function WinText({ win, showProject }: { win: VerifiedWin; showProject?: boolean }) {
+  useTetherZone()
+  return <span className="lesson-text">
+    <span className="lesson-tags"><span className="lesson-kind lesson-keep">Verified win</span>
+      {win.disputed && <span className="lesson-flag lesson-stuck">Questioned</span>}</span>
+    <strong>{win.text}</strong>
+    <small className="lesson-quote">Verified: {win.proof}</small>
+    <small>{winMeta(win, showProject)}</small>
+  </span>
 }
 
 /** Over a soft limit (B1394) a list still takes new lessons; this line asks the person to prune it. The status
@@ -82,17 +102,23 @@ export function LearningSettings({ api }: { api: Api }) {
         <LessonText lesson={lesson} now={now} />
         <div className="lesson-actions"><button type="button" className="icon-button" aria-label={`Remove the lesson: ${lesson.text}`} disabled={!!busy} onClick={() => void send(lesson.id, { remove_global: lesson.id })}><Trash2 size={16} aria-hidden="true" /></button></div>
       </li>)}</ul> : <p className="hint">None yet. In a project, choose “Use in all projects” on a lesson to add it here.</p>}
+      <h4 className="helper-group-title" id="wins-global">Verified wins for all projects</h4>
+      {learning.global_wins?.length ? <ul className="lesson-list" aria-labelledby="wins-global">{learning.global_wins.map(win => <li key={win.id} className="lesson">
+        <WinText win={win} showProject />
+        <div className="lesson-actions"><button type="button" className="icon-button" aria-label={`Remove the verified win: ${win.text}`} disabled={!!busy} onClick={() => void send(win.id, { remove_global_win: win.id })}><Trash2 size={16} aria-hidden="true" /></button></div>
+      </li>)}</ul> : <p className="hint">None yet. In a project, choose “Use in all projects” on a proposed win to share it in new tabs.</p>}
     </>}
   </section>
 }
 
-export function LessonText({ lesson, now, where }: { lesson: Lesson; now: number; where?: string }) {
+export function LessonText({ lesson, now, where, showProposed }: { lesson: Lesson; now: number; where?: string; showProposed?: boolean }) {
   useTetherZone()
   const fresh = now - lesson.created < DAY
   const trial = lesson.status === 'trial'
   return <span className="lesson-text">
     <span className="lesson-tags"><span className={`lesson-kind lesson-${lesson.kind}`}>{lesson.kind === 'avoid' ? 'Avoid' : 'Keep doing'}</span>
       {trial && <span className="lesson-flag" title="Counts less until it repeats or you keep it">Seen once</span>}
+      {showProposed && lesson.proposed_global && <span className="lesson-flag">Proposed for all</span>}
       {fresh && <span className="lesson-flag">New</span>}
       {lesson.disputed && <span className="lesson-flag lesson-stuck">Questioned</span>}
       {lesson.stuck && <span className="lesson-flag lesson-stuck">Did not stick</span>}</span>
@@ -109,6 +135,7 @@ export function ProjectLessons({ api, project, learning, onChange }: { api: Api;
   const [error, setError] = useState('')
   const [editing, setEditing] = useState<{ id: string; text: string } | null>(null)
   const lessons = learning.lessons ?? []
+  const wins = learning.wins ?? []
   const [now] = useState(() => Date.now() / 1000)
   async function send(id: string, body: Record<string, unknown>, approval = false) {
     setBusy(id); setError('')
@@ -130,7 +157,7 @@ export function ProjectLessons({ api, project, learning, onChange }: { api: Api;
         <small className="hint">Start with “When”. One line, up to 200 characters.</small>
         <div className="lesson-edit-actions"><button type="button" onClick={() => setEditing(null)}>Cancel</button><button type="submit" className="primary" disabled={!!busy || !editing.text.trim()}>Save</button></div>
       </form> : <>
-        <LessonText lesson={lesson} now={now} />
+        <LessonText lesson={lesson} now={now} showProposed />
         <div className="lesson-actions">
           <button type="button" className="icon-button" aria-label={`Edit the lesson: ${lesson.text}`} disabled={!!busy} onClick={() => setEditing({ id: lesson.id, text: lesson.text })}><Pencil size={16} aria-hidden="true" /></button>
           {(lesson.status === 'trial' || lesson.disputed) && <button type="button" className="icon-button" aria-label={`Keep the lesson: ${lesson.text}`} title="Keep: it still holds" disabled={!!busy} onClick={() => void send(lesson.id, { project, keep: lesson.id })}><Check size={16} aria-hidden="true" /></button>}
@@ -139,5 +166,13 @@ export function ProjectLessons({ api, project, learning, onChange }: { api: Api;
         </div>
       </>}
     </li>)}</ul> : <p className="hint">No lessons yet. When you correct an agent here, or confirm a choice it made, it saves a lesson.</p>}
+    <h4 className="helper-group-title" id="project-wins">Proposed verified wins</h4>
+    {wins.length ? <ul className="lesson-list" aria-labelledby="project-wins">{wins.map(win => <li key={win.id} className="lesson">
+      <WinText win={win} />
+      <div className="lesson-actions">
+        <button type="button" className="icon-button" aria-label={`Use in all projects: ${win.text}`} title={win.disputed ? 'A questioned win cannot be shared' : 'Use in all projects'} disabled={!!busy || !!win.disputed} onClick={() => void send(win.id, { project, promote_win: win.id }, true)}><Globe size={16} aria-hidden="true" /></button>
+        <button type="button" className="icon-button" aria-label={`Remove the verified win: ${win.text}`} disabled={!!busy} onClick={() => void send(win.id, { project, remove_win: win.id })}><Trash2 size={16} aria-hidden="true" /></button>
+      </div>
+    </li>)}</ul> : <p className="hint">None yet. Agents propose short verified wins here; approve one with your passkey to share it in new tabs.</p>}
   </section>
 }

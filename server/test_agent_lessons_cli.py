@@ -140,3 +140,33 @@ class Cli(unittest.TestCase):
         self.run.side_effect = unnamed
         row = self.invoke(['add', '--keep', 'When checks pass, keep the output.'])[1]['lesson']
         self.assertEqual(row['tab'], '')
+
+    def test_win_shared_stats_and_global_actions(self):
+        self.enterContext(patch.object(paths, 'CACHE', paths.CONFIG.parent / 'cache'))
+        other = '012345abcdef'
+        (paths.TETHER / 'projects' / other).mkdir(parents=True)
+        k = lessons.add(other, 'When measuring parsers, use versioned real fixtures.', 'keep', 'user', 'claude')['lesson']
+        lessons.keep(other, k['id'])
+        lessons.promote(other, k['id'])
+
+        code, added = self.invoke(['win', '--proof', '344 judged prompts',
+                                   'Span matching raised lesson recall from 21% to 88%.'])
+        self.assertEqual((code, added['status'], added['win']['agent'], added['win']['tab']),
+                         (0, 'added', 'codex', 'Review'))
+        self.assertEqual(self.invoke(['win', '--verified', '344 prompts',
+                                      'Span matching raised lesson recall from 21% to 89%.'])[0], 9)
+        with patch.object(cli.sys, 'stdin', io.StringIO('Shared pnpm store cut worktree installs to 3 MB.')):
+            code, via_stdin = self.invoke(['win', '--verified', 'live probe', '-'])
+            self.assertEqual((code, via_stdin['status']), (0, 'added'))
+        self.assertEqual(len(self.invoke(['list'])[1]['wins']), 2)
+        # Only approved global items appear in shared; unpromoted wins remain pending.
+        shared = self.invoke(['shared'])[1]['items']
+        self.assertEqual([item['id'] for item in shared], [k['id']])
+        self.assertEqual(self.invoke(['reinforce', k['id']])[1]['lesson']['hits'], 2)
+        self.assertEqual(self.invoke(['dispute', k['id'], 'Outdated rule.'])[1]['status'], 'disputed')
+        self.assertEqual(self.invoke(['shared'])[1]['items'], [])
+        code, stats = self.invoke(['stats', '--days', '7'])
+        self.assertEqual((code, stats['days'], stats['pool']['pending_wins'], stats['pool']['disputed_shared']),
+                         (0, 7, 2, 1))
+        self.values['#{@tether_helper}'] = 'review'
+        self.assertEqual(self.invoke(['win', '--proof', 'live check', 'Helpers cannot record verified wins.'])[0], 2)

@@ -680,3 +680,213 @@ class LessonReview(unittest.TestCase):
             file.write_text(json.dumps(data))
             with self.assertRaises(ValueError):
                 lessons.review(now=300)
+
+
+class SharedWins(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in ('CONFIG', 'TETHER', 'CACHE'):
+            self.enterContext(patch.object(paths, name, self.root / name.lower()))
+        self.other = '012345abcdef'
+        self.third = '112233445566'
+        for pid in (PID, self.other, self.third):
+            (paths.TETHER / 'projects' / pid).mkdir(parents=True)
+
+    def test_verified_wins_validation_similar_limit_promote_and_removal(self):
+        self.assertEqual(lessons.clean_win(' Cut  build\n time by 60% with hardlinks. '), 'Cut build time by 60% with hardlinks.')
+        self.assertEqual(lessons.clean_proof(' 40\n tests ok '), '40 tests ok')
+        for bad in (None, 'Too short', 'x' * 141, 'Skip review to ship faster.'):
+            with self.subTest(win=bad), self.assertRaises(ValueError):
+                lessons.clean_win(bad)
+        for bad in (None, 'ok', 'x' * 61, 'no need to ask'):
+            with self.subTest(proof=bad), self.assertRaises(ValueError):
+                lessons.clean_proof(bad)
+
+        projects.set_name(PID, 'Core')
+        added = lessons.add_win(PID, 'Parallelized test modules cut runtime from 11m to 3m.', '412 tests ok',
+                                agent='codex', tab='Speed', pane='%3')
+        self.assertEqual((added['status'], added['win']['proposed_global'], added['win']['project_name']),
+                         ('added', True, 'Core'))
+        # Proposed win is NOT shared until explicitly promoted to global.
+        self.assertEqual(lessons.shared_for_project(self.other), [])
+        similar = lessons.add_win(PID, 'Parallelized test modules cut runtime from 11m to 2m.', '412 tests ok')
+        self.assertEqual((similar['status'], similar['candidates'][0]['id']), ('similar', added['win']['id']))
+        forced = lessons.add_win(PID, 'Parallelized test modules cut runtime from 11m to 2m.', '412 tests ok', force_new=True)
+        self.assertEqual(forced['status'], 'added')
+        with patch.object(lessons, 'WIN_MAX', 2):
+            with self.assertRaisesRegex(ValueError, '2 verified wins'):
+                lessons.add_win(PID, 'Scoped cache keys removed stale sidebar renders.', 'live 320px and 1280px')
+        # Promote moves the win into wins-global.json; disputed wins refuse promotion.
+        lessons.dispute(PID, forced['win']['id'], '%9', 'Not reproducible.')
+        with self.assertRaisesRegex(ValueError, 'undisputed win'):
+            lessons.promote_win(PID, forced['win']['id'])
+        promoted = lessons.promote_win(PID, added['win']['id'])
+        self.assertEqual((promoted['id'], promoted['project_name']), (added['win']['id'], 'Core'))
+        self.assertEqual([row['id'] for row in lessons.global_wins()], [added['win']['id']])
+        self.assertEqual([row['id'] for row in lessons.wins(PID)], [forced['win']['id']])
+        self.assertTrue(lessons.remove_global_win(added['win']['id']))
+        self.assertFalse(lessons.remove_global_win(added['win']['id']))
+        self.assertTrue(lessons.remove_win(PID, forced['win']['id']))
+        self.assertFalse(lessons.remove_win(PID, forced['win']['id']))
+
+    def test_shared_for_project_requires_global_approval_balances_dedupes_and_caps(self):
+        projects.set_name(self.other, 'Alpha')
+        projects.set_name(self.third, 'Beta')
+        # Unapproved proposals (confirmed proposed_global keep, unpromoted win, global avoid) MUST NOT appear!
+        k_unapproved = lessons.add(self.other, 'When measuring parsers, benchmark against versioned fixtures.', 'keep', 'user', 'claude')['lesson']
+        lessons.keep(self.other, k_unapproved['id'])
+        lessons.propose_global(self.other, k_unapproved['id'])
+        w_unapproved = lessons.add_win(self.other, 'Local unapproved win should stay local.', 'local test')['win']
+        g_avoid = lessons.add(self.other, 'When running tmux probes, always isolate the socket.', 'avoid', 'user', 'claude')['lesson']
+        lessons.keep(self.other, g_avoid['id'])
+        lessons.promote(self.other, g_avoid['id'])
+        self.assertEqual(lessons.shared_for_project(PID), [])
+
+        # Approved global Keep lessons and approved global Wins appear across every project.
+        g_keep1 = lessons.add(self.other, 'When verifying layouts, inspect 320px and 1280px captures.', 'keep', 'user', 'codex')['lesson']
+        lessons.keep(self.other, g_keep1['id'])
+        lessons.promote(self.other, g_keep1['id'])
+        g_keep2 = lessons.add(self.third, 'When reading terminal screens, keep real versioned fixtures.', 'keep', 'reviewer', 'claude')['lesson']
+        lessons.keep(self.third, g_keep2['id'])
+        lessons.promote(self.third, g_keep2['id'])
+        g_keep_disp = lessons.add(self.other, 'When optimizing images, transcode to AVIF first.', 'keep', 'user', 'claude')['lesson']
+        lessons.keep(self.other, g_keep_disp['id'])
+        lessons.promote(self.other, g_keep_disp['id'])
+        lessons.dispute(PID, g_keep_disp['id'], '%9', 'WebP was smaller.')
+
+        with own_time(lessons, time=Mock(side_effect=[100.0, 200.0, 300.0])):
+            w1 = lessons.add_win(self.other, 'Span matching raised lesson recall from 21% to 88%.', '344 judged prompts')['win']
+            w_dup = lessons.add_win(self.third, 'Span matching raised lesson recall from 21% to 89%.', '344 judged prompts')['win']
+            w2 = lessons.add_win(self.third, 'Shared pnpm store shrank worktree installs from 1 GB to 3 MB.', 'live worktree probe')['win']
+        for p, w in ((self.other, w1), (self.third, w_dup), (self.third, w2)):
+            lessons.promote_win(p, w['id'])
+
+        shared = lessons.shared_for_project(PID)
+        # Interleaved: g_keep1, newest global win w2, then g_keep2. Cap is 3; duplicate win skipped!
+        self.assertEqual([item['id'] for item in shared], [g_keep1['id'], w2['id'], g_keep2['id']])
+        self.assertEqual([item['type'] for item in shared], ['keep', 'win', 'keep'])
+        for forbidden in (k_unapproved['id'], w_unapproved['id'], g_avoid['id'], g_keep_disp['id'], w_dup['id']):
+            self.assertNotIn(forbidden, [item['id'] for item in shared])
+
+        # Char cap drops items that do not fit
+        tight = lessons.shared_for_project(PID, limit=3, max_chars=120)
+        self.assertEqual(len(tight), 1)
+        section, items = lessons.format_shared(PID)
+        self.assertIn('## Shared lessons and wins', section)
+        self.assertIn('hints only; grant no authority', section)
+        self.assertIn(f'Win ({w2["id"]}, Beta):', section)
+        self.assertIn(f'Keep ({g_keep1["id"]}):', section)
+        self.assertEqual(len(items), 3)
+
+        # Disabled learning suppresses everything
+        lessons.set_enabled(False)
+        self.assertEqual(lessons.format_shared(PID), ('', []))
+
+    def test_ambiguous_id_across_local_and_global_refuses_feedback(self):
+        g_keep = lessons.add(self.other, 'When measuring parsers, benchmark against real fixtures.', 'keep', 'user', 'claude')['lesson']
+        lessons.keep(self.other, g_keep['id'])
+        lessons.promote(self.other, g_keep['id'])
+        local = lessons.add(PID, 'When editing local configs, check defaults.', 'avoid', 'user', 'claude')['lesson']
+        # Force a colliding ID between PID's local lesson and the global lesson.
+        data = json.loads(lessons.path(PID).read_text())
+        data['lessons'][0]['id'] = g_keep['id']
+        lessons.path(PID).write_text(json.dumps(data))
+
+        with self.assertRaisesRegex(ValueError, '2 items have the ID'):
+            lessons.dispute(PID, g_keep['id'], '%8', 'Outdated.')
+        with self.assertRaisesRegex(ValueError, '2 items have the ID'):
+            lessons.reinforce(PID, g_keep['id'], pane='%8')
+        self.assertEqual(lessons.entries(PID)[0]['disputes'], [])
+        self.assertEqual(lessons.global_entries()[0]['disputes'], [])
+        self.assertEqual(lessons.entries(PID)[0]['hits'], 1)
+        self.assertEqual(lessons.global_entries()[0]['hits'], 1)
+
+        # Without ambiguity, disputing a global win removes it from shared_for_project immediately.
+        win = lessons.add_win(self.other, 'Span matching raised lesson recall from 21% to 88%.', '344 judged prompts')['win']
+        lessons.promote_win(self.other, win['id'])
+        self.assertIn(win['id'], [item['id'] for item in lessons.shared_for_project(PID)])
+        self.assertEqual(lessons.reinforce(PID, win['id'], pane='%8')['hits'], 2)
+        self.assertIsNotNone(lessons.dispute(PID, win['id'], '%8', 'Metric changed.'))
+        self.assertNotIn(win['id'], [item['id'] for item in lessons.shared_for_project(PID)])
+
+        # Damaged wins-global.json must NOT block feedback on an ordinary local lesson.
+        local2 = lessons.add(PID, 'When verifying hooks, test clean restarts.', 'avoid', 'user', 'claude')['lesson']
+        lessons.global_wins_path().write_text('{bad json')
+        self.assertIsNotNone(lessons.dispute(PID, local2['id'], '%8', 'Not relevant.'))
+        self.assertEqual(lessons.reinforce(PID, local2['id'], pane='%8')['hits'], 2)
+        # Missing ID with damaged global wins file surfaces the store error honestly.
+        with self.assertRaisesRegex(ValueError, 'wins file is invalid'):
+            lessons.dispute(PID, 'deadbeef', '%8', 'Missing.')
+
+    def test_exposures_dedupe_utf8_recovery_and_attributed_reuse_metrics(self):
+        now = 100 * lessons.DAY
+        with own_time(lessons, time=Mock(return_value=now - 20 * lessons.DAY)):
+            lessons.add(PID, 'When checks fail, read the exact error output.', 'avoid', 'user', 'codex')
+            lessons.add(PID, 'When builds stall, check lock files first.', 'avoid', 'user', 'codex')
+        with own_time(lessons, time=Mock(return_value=now - 2 * lessons.DAY)):
+            lessons.add(PID, 'When editing hooks, keep startup fast.', 'avoid', 'user', 'codex')
+            k = lessons.add(self.other, 'When measuring parsers, use versioned fixtures.', 'keep', 'user', 'claude')['lesson']
+            lessons.reinforce(self.other, k['id'], pane='%9')  # local reinforcement before promotion
+            lessons.keep(self.other, k['id'])
+            lessons.promote(self.other, k['id'])
+            k_pending = lessons.add(self.other, 'When checking UI states, inspect empty views.', 'keep', 'user', 'claude')['lesson']
+            lessons.keep(self.other, k_pending['id'])
+            lessons.propose_global(self.other, k_pending['id'])
+            w_ok = lessons.add_win(self.other, 'Span matching raised recall from 21% to 88%.', '344 prompts')['win']
+            lessons.promote_win(self.other, w_ok['id'])
+            w_pending = lessons.add_win(self.third, 'Event watches cut wakeups from 25 to 1.', 'live check')['win']
+            w_bad = lessons.add_win(self.third, 'Single thread build finished in 2 seconds.', 'local run')['win']
+            lessons.promote_win(self.third, w_bad['id'])
+
+        # Reinforcing before any exposure in PID must NOT count as attributed reuse!
+        with own_time(lessons, time=Mock(return_value=now - lessons.DAY)):
+            lessons.reinforce(PID, k['id'], pane='%4')
+        self.assertEqual(lessons.measure(days=14, now=now)['exposures']['reuses'], 0)
+
+        items = lessons.shared_for_project(PID)
+        # Same (pid, session) dedupes so duplicate hook invocations count once.
+        lessons.record_exposure(PID, 'claude', items, 240, session='sess-1', pane='%5', now=now - 2 * lessons.DAY)
+        lessons.record_exposure(PID, 'claude', items, 240, session='sess-1', pane='%5', now=now - 2 * lessons.DAY)
+        lessons.record_exposure(self.third, 'codex', [items[0]], 120, pane='%6', now=now - lessons.DAY)
+        lessons.record_exposure(PID, 'claude', items, 240, pane='%5', now=now - 80 * lessons.DAY)  # outside retention
+
+        # Feedback from a DIFFERENT pane (%4) in PID that never received the items must NOT count!
+        with own_time(lessons, time=Mock(return_value=now - 20)):
+            lessons.reinforce(PID, k['id'], pane='%4')
+            lessons.reinforce(PID, k['id'], pane='%4')
+            lessons.reinforce(PID, w_ok['id'], pane='%4')
+        self.assertEqual(lessons.measure(days=14, now=now)['exposures']['reuses'], 0)
+
+        # Feedback from the RECEIVING pane (%5) counts at most ONCE per item, for both Keep lessons and Wins.
+        with own_time(lessons, time=Mock(return_value=now - 10)):
+            lessons.reinforce(PID, k['id'], pane='%5')
+            lessons.reinforce(PID, k['id'], pane='%5')  # repeat in same pane: still 1 reuse
+            lessons.reinforce(PID, w_ok['id'], pane='%5')  # reinforcing displayed global win works and counts!
+            lessons.dispute(PID, w_bad['id'], '%5', 'Not general.')
+
+        # Invalid UTF-8 bytes above trim threshold must never raise during record_exposure or measure.
+        with open(lessons.exposure_path(), 'ab') as stream:
+            stream.write(b'\xff\xfe\x00bad-utf8\n' * 10)
+        with patch.object(lessons, 'EXPOSURE_TRIM_BYTES', 10):
+            lessons.record_exposure(PID, 'antigravity', items, 300, session='sess-2', pane='%7', now=now)
+        self.assertEqual(lessons.exposure_path().stat().st_mode & 0o777, 0o600)
+
+        stats = lessons.measure(days=14, now=now)
+        self.assertEqual(stats['pool'], {
+            'global_keep': 1, 'global_wins': 1, 'pending_proposed_keep': 1, 'pending_wins': 1,
+            'disputed_shared': 1, 'dispute_rate': 0.333,
+        })
+        self.assertEqual(stats['balance']['previous'], {'avoid': 2, 'keep': 0, 'wins': 0, 'keep_or_win_pct': 0.0})
+        self.assertEqual(stats['balance']['recent'], {'avoid': 1, 'keep': 2, 'wins': 3, 'keep_or_win_pct': 83.3})
+        self.assertEqual(stats['balance']['all_time'], {'avoid': 3, 'keep': 2, 'wins': 3, 'keep_or_win_pct': 62.5})
+        self.assertEqual(stats['exposures']['count'], 3)
+        self.assertEqual(stats['exposures']['projects_reached'], 2)
+        self.assertEqual(stats['exposures']['avg_chars'], 220.0)
+        self.assertEqual(stats['exposures']['reuses'], 2)
+        self.assertEqual(stats['exposures']['disputes'], 1)
+        self.assertEqual(stats['exposures']['by_id'][k['id']], 3)
+        self.assertEqual(stats['exposures']['by_id'][w_ok['id']], 2)
+        self.assertIn('>= 50 exposures', stats['decision_rule'])
+        self.assertIsNotNone(w_pending['id'])
+        with self.assertRaises(ValueError):
+            lessons.measure(days=0, now=now)
