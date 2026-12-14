@@ -63,6 +63,26 @@ async function checkMenu(menu, selector, minHeight = 44) {
   await menu.evaluate(node => { node.scrollTop = 0; node.querySelector('ul')?.scrollTo(0, 0) })
 }
 
+test('Strip only fills the tablet row even with one recent tab', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const { page, context } = await fixture(browser, {
+    readable: false, onlyPrimary: true, titles: ['Recent tabs'],
+    prefsOverrides: { recentMode: 'only' },
+  })
+  try {
+    for (const open of [false, true]) {
+      if (open) await panelButton(page).tap()
+      const row = await page.locator('.recent-tabs-row').boundingBox()
+      const strip = await page.locator('.recent-tabs').boundingBox()
+      const add = await page.locator('.recent-tabs-row > .tab-add').boundingBox()
+      assert.ok(strip.width >= row.width - 80 && add.x + add.width >= row.x + row.width - 10)
+    }
+  } finally {
+    await context.close()
+  }
+})
+
 test('Strip only keeps the tablet chat below a swipeable recent row', async t => {
   const browser = await getBrowser()
   t.after(() => browser.close())
@@ -74,6 +94,7 @@ test('Strip only keeps the tablet chat below a swipeable recent row', async t =>
     const chat = page.locator('.chat-panel')
     const row = await strip.boundingBox()
     assert.ok(row.x + row.width <= page.viewportSize().width)
+    assert.ok(row.width >= (await chat.boundingBox()).width - 80)
     await strip.locator('[data-recent-pane="%2"]').tap()
     await show(strip.locator('[data-recent-pane="%2"][aria-current="true"]'))
     const panel = await chat.boundingBox()

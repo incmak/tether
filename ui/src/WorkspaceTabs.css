@@ -371,6 +371,7 @@ html:has(.tablet-shell), body:has(.tablet-shell) { overflow: clip; }
 .tablet-shell .sheet.popover .sheet-heading h2 { white-space: normal; overflow-wrap: anywhere; }
 
 .tablet-shell .recent-tabs-row:has(.recent-tabs[data-tab-fit]) { height: 40px; padding-inline: 4px max(6px, env(safe-area-inset-right)); }
+.tablet-shell .recent-tabs-row[data-top-only] > .recent-tabs { flex: 1 1 0; }
 .tablet-shell .recent-tabs[data-tab-fit] .workspace-tab-cell { height: 34px; }
 .tablet-shell .recent-picker .recent-pick { min-height: 44px; }
 .tablet-shell .recent-picker .recent-pick-remove { opacity: 1; }
