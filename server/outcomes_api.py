@@ -38,15 +38,23 @@ def _live_panes(entries, tmux, current_tmux):
     return {row['id']: row for row in entries}
 
 
+def _live_watch_owner(watch, live_panes, current_tmux):
+    if not watch or not current_tmux or watch.get('tmux') != current_tmux or watch.get('state') == 'parked':
+        return None
+    entry = live_panes.get(watch.get('pane'))
+    if entry is None or entry.get('sleeping') or entry.get('dead'):
+        return None
+    return entry
+
+
 def _enrich(outcome, watch_map, live_panes, current_tmux):
     row = dict(outcome)
     wid = outcome.get('watch_id')
     watch = watch_map.get(wid) if wid else None
     if watch is not None:
         pane = watch.get('pane')
-        alive = (watch.get('tmux') == current_tmux and pane in live_panes
-                 and watch.get('state') != 'parked')
-        entry = live_panes.get(pane) if alive else None
+        entry = _live_watch_owner(watch, live_panes, current_tmux)
+        alive = entry is not None
         pane_name = ''
         if entry:
             pane_name = entry.get('pane_name') or entry.get('agent_name') or entry.get('label') or ''
@@ -213,6 +221,15 @@ def _sync_watch_link(watch_store, old_watch_id, new_watch_id, outcome_id, owner=
             pass
 
 
+def _unlink_other_watches(watch_store, outcome_id, *, keep_watch_id):
+    for row in watch_store.list():
+        if row['id'] != keep_watch_id and row.get('outcome_id') == outcome_id:
+            try:
+                watch_store.set_outcome(row['id'], None, expected_outcome=outcome_id)
+            except watches.Refused:
+                pass
+
+
 def _release_watch(watch_store, watch_id, outcome_id, *, keep_watch, actor=None):
     if not watch_id:
         return False
@@ -300,15 +317,33 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
                     record = store.get(oid)
                     if record is None:
                         raise outcomes.OutcomeError('Outcome not found.', 404)
+                    place = find_place(record['project'], run=run)
+                    if place is None:
+                        raise outcomes.OutcomeError('No live tmux session holds this outcome.', 404)
+                    if expected_place is not None and place != expected_place:
+                        raise outcomes.OutcomeError('That project or stack moved. Reload and try again.', 409)
                     watch = _watch_by_id(watch_store, record.get('watch_id'))
+                    tmux_now = tmux_id()
+                    live_entries = entries()
+                    live_now = _live_panes(live_entries, tmux_now, tmux_now)
+                    owner_entry = _live_watch_owner(watch, live_now, tmux_now)
+                    if owner_entry is not None:
+                        owner_name = (owner_entry.get('pane_name') or owner_entry.get('agent_name')
+                                      or owner_entry.get('label') or '')
+                        owner_agent = (owner_entry.get('agent') if owner_entry.get('agent') in AGENTS
+                                       else (watch.get('agent') or owner_entry.get('agent') or ''))
+                        return handler.respond(200, {
+                            'id': oid, 'pane': owner_entry['id'], 'name': owner_name,
+                            'agent': owner_agent, 'reused': True,
+                        })
                     new_pane, name, agent = _start_tab_for_outcome(
-                        record, expected_place=expected_place, entries_fn=entries,
+                        record, expected_place=expected_place, entries_fn=lambda: live_entries,
                         folder_of=cwd, run=run, lock=None, watch=watch, adopted=bool(watch),
                         by_user=True, detached=False, agent_override=body.get('agent') or None, changed=None)
-                    if watch and current_tmux:
+                    if watch and tmux_now:
                         try:
                             watch_store.act({'id': watch['id']}, 'adopt',
-                                            {'pane': new_pane, 'tmux': current_tmux, 'agent': agent, 'thread': None},
+                                            {'pane': new_pane, 'tmux': tmux_now, 'agent': agent, 'thread': None},
                                             actor=actor)
                         except watches.Refused:
                             pass
@@ -388,6 +423,8 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
                         raise outcomes.OutcomeError(
                             f"Watch {existing_watch_id} is already linked to outcome {existing['outcome_id']}.", 409)
                 record = store.add(create_body, now(), actor=actor)
+                created_watch_id = None
+                linked_existing = False
                 try:
                     if watch_cmd:
                         watch_name = body.get('watch_name') or record['title'][:60]
@@ -398,11 +435,26 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
                             watch_body['min_gap'] = body['min_gap']
                         watch = watch_store.add(watch_body, owner, create_body.get('cwd') or cwd(entry),
                                                 now(), actor=actor, outcome_id=record['id'])
+                        created_watch_id = watch['id']
                         record = store.set_watch(record['id'], watch['id'], now(), actor=actor)
                     elif existing_watch_id:
                         watch_store.set_outcome(existing_watch_id, record['id'], owner=owner)
-                except (watches.Refused, outcomes.OutcomeError):
-                    store.remove(record['id'])
+                        linked_existing = True
+                except Exception:
+                    if created_watch_id:
+                        try:
+                            _release_watch(watch_store, created_watch_id, record['id'], keep_watch=False, actor=actor)
+                        except Exception:
+                            LOG.exception('Could not roll back watch %s after failed outcome add', created_watch_id)
+                    elif linked_existing:
+                        try:
+                            watch_store.set_outcome(existing_watch_id, None, expected_outcome=record['id'])
+                        except Exception:
+                            LOG.exception('Could not roll back watch %s link after failed outcome add', existing_watch_id)
+                    try:
+                        store.remove(record['id'])
+                    except Exception:
+                        LOG.exception('Could not roll back outcome %s after failed add', record['id'])
                     raise
             watch_map = {row['id']: row for row in watch_store.list()}
             return handler.respond(200, _enrich(record, watch_map, live, current_tmux))
@@ -435,11 +487,15 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
                     try:
                         record = store.set_watch(oid, watch['id'], now(), actor=actor,
                                                  cwd=body.get('cwd') or cwd(entry), agent=entry['agent'])
-                    except outcomes.OutcomeError:
-                        _release_watch(watch_store, watch['id'], oid, keep_watch=False, actor=actor)
+                    except Exception:
+                        try:
+                            _release_watch(watch_store, watch['id'], oid, keep_watch=False, actor=actor)
+                        except Exception:
+                            LOG.exception('Could not roll back watch %s after failed attach to %s', watch['id'], oid)
                         raise
                     if old_watch_id and old_watch_id != watch['id']:
                         _release_watch(watch_store, old_watch_id, oid, keep_watch=False, actor=actor)
+                    _unlink_other_watches(watch_store, oid, keep_watch_id=watch['id'])
                 elif target_watch_id:
                     existing = _watch_by_id(watch_store, target_watch_id)
                     if existing is None:
@@ -447,15 +503,21 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
                     if existing.get('outcome_id') not in (None, oid):
                         raise outcomes.OutcomeError(
                             f"Watch {target_watch_id} is already linked to outcome {existing['outcome_id']}.", 409)
+                    prev_outcome = existing.get('outcome_id')
                     watch_store.act({'id': target_watch_id}, 'adopt', owner, actor=actor)
                     watch_store.set_outcome(target_watch_id, oid, owner=owner)
                     try:
                         record = store.set_watch(oid, target_watch_id, now(), actor=actor, agent=entry['agent'])
-                    except outcomes.OutcomeError:
-                        watch_store.set_outcome(target_watch_id, None, expected_outcome=oid)
+                    except Exception:
+                        if prev_outcome is None:
+                            try:
+                                watch_store.set_outcome(target_watch_id, None, expected_outcome=oid)
+                            except Exception:
+                                LOG.exception('Could not roll back watch %s link to %s', target_watch_id, oid)
                         raise
                     if old_watch_id and old_watch_id != target_watch_id:
                         _sync_watch_link(watch_store, old_watch_id, None, oid)
+                    _unlink_other_watches(watch_store, oid, keep_watch_id=target_watch_id)
                 else:
                     if not old_watch_id:
                         raise outcomes.OutcomeError('This outcome has no watch yet. Pass --watch-cmd or --watch.')
@@ -497,10 +559,11 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
 
 def on_watch_event(store):
     """Callback for watches.Runner: mark the linked outcome broken when new or recovered events arrive."""
-    def handle(watch, lines, now, reconcile=False):
+    def handle(watch, lines, now, reconcile=False, event_at=None):
         oid = watch.get('outcome_id')
         if oid and lines:
-            store.mark_broken(oid, lines[-1], now=now, event_at=watch.get('last_event_at') or now, reconcile=reconcile)
+            when = event_at if event_at is not None else (watch.get('last_event_at') or now)
+            store.mark_broken(oid, lines[-1], now=now, event_at=when, reconcile=reconcile)
     return handle
 
 

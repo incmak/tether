@@ -195,6 +195,8 @@ class Store:
                     raise Refused(f'Watch {watch_id} is already linked to outcome {current}.', 409)
             elif expected_outcome is not None and current != expected_outcome:
                 return self.public(watch)
+            if current != outcome_id:
+                watch.pop('outcome_pending', None)
             watch['outcome_id'] = outcome_id
             self.save(data)
             return self.public(watch)
@@ -698,7 +700,7 @@ class Runner:
                     except Exception:
                         LOG.exception('Outcome event callback failed for watch %s', watch_id)
                     else:
-                        self._clear_outcome_pending(watch_id, event_notice[1][-1], event_notice[2])
+                        self._clear_outcome_pending(watch_id, event_notice[1][-1], event_notice[4])
                 if entry and self.status(entry).get('state') == 'Idle':
                     self._wake(watch_id)
                 elif parked_due and self.on_parked_wake is not None:
@@ -766,13 +768,20 @@ class Runner:
                     msg = f"Watch {watch['id']} stopped after 5 crashes: {watch['last_error']}"
                     watch['outcome_pending'] = {'summary': msg, 'event_at': now, 'reconcile': False}
                 elif not watch.get('outcome_pending') and (watch['written'] > watch['delivered'] or watch.get('crash_alert')):
-                    latest = list(_tail(directory / 'events.log', 1)) or list(_tail(directory / 'events.1.log', 1))
+                    if watch['written'] > watch['delivered']:
+                        latest = list(_tail(directory / 'events.log', 1)) or list(_tail(directory / 'events.1.log', 1))
+                        event_at = watch.get('last_event_at')
+                    else:
+                        latest = []
+                        event_at = None
                     if watch.get('crash_alert') and not latest:
                         latest = [f"Watch {watch['id']} stopped after 5 crashes: {watch['last_error']}"]
+                        event_at = (watch.get('exits') or [None])[-1]
                     if latest:
-                        watch['outcome_pending'] = {'summary': latest[-1], 'event_at': watch.get('last_event_at') or now, 'reconcile': True}
+                        watch['outcome_pending'] = {'summary': latest[-1], 'event_at': event_at or now, 'reconcile': True}
                 if pending := watch.get('outcome_pending'):
-                    event_notice = (self.store.public(watch), [pending['summary']], pending['event_at'], pending.get('reconcile', False))
+                    event_notice = (self.store.public(watch), [pending['summary']], now,
+                                    pending.get('reconcile', False), pending['event_at'])
             if watch != before:
                 save()
             entry = entries[watch['pane']] if present and self._due(watch, now) else None

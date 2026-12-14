@@ -352,22 +352,29 @@ class Store:
         if not isinstance(outcome_id, str) or not OUTCOME_ID.fullmatch(outcome_id):
             return None
         now = time.time() if now is None else now
+        event_time = event_at if event_at is not None else now
         text = shorten(clean_line(summary or ''), SUMMARY_LIMIT)
         with self.locked() as data:
             record = data['outcomes'].get(outcome_id)
             if record is None:
                 return None
-            if reconcile:
-                if record.get('status') == 'broken':
+            last_check = record.get('last_check_at')
+            if last_check is not None:
+                if reconcile and last_check >= event_time:
                     return dict(record)
-                last_check = record.get('last_check_at')
-                if last_check is not None and event_at is not None and last_check >= event_at:
+                if not reconcile and last_check > event_time:
                     return dict(record)
+            if reconcile and record.get('status') == 'broken':
+                return dict(record)
+            last_broken = record.get('last_broken_at')
+            if last_broken is not None and last_broken > event_time:
+                return dict(record)
             record['status'] = 'broken'
             if text:
                 record['status_summary'] = text
-            record['last_broken_at'] = event_at if event_at is not None else now
-            record['updated'] = now
+            record['last_broken_at'] = event_time
+            prev_updated = record.get('updated')
+            record['updated'] = max(now, prev_updated) if isinstance(prev_updated, (int, float)) else now
             self.save(data)
             return dict(record)
 
