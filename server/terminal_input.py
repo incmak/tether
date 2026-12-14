@@ -616,6 +616,13 @@ CLAUDE_PERMISSION_QUESTION = re.compile(r'Do you want to proceed\?|Run this comm
 CLAUDE_APPROVAL_FOOTER = {
     'Enter to confirm', 'Esc to cancel', 'Tab to amend', 'ctrl+x r to report unwanted prompt',
 }
+CLAUDE_HINT_KEY = re.compile(r'^(enter|esc|tab) to ')  # lower-case key hint of Claude Code 2.1.346
+
+
+def _known_claude_hints(row):
+    """The footer row with 2.1.346 lower-case hints in the earlier case, only when every hint is a known approval hint."""
+    parts = [CLAUDE_HINT_KEY.sub(lambda m: m[1].capitalize() + ' to ', part) for part in row.split(' · ')]
+    return ' · '.join(parts) if all(part in CLAUDE_APPROVAL_FOOTER for part in parts) else row
 CLAUDE_CLOSING_RULE = re.compile(r'─{10,}(?: \S(?:.*\S)? ─{1,3})?')
 APPROVAL_CHOICE_ROW = re.compile(r'^\s*([>❯›]?)\s*(\d+)\.\s+(.+)')
 TRUST_CHOICE_ROW = re.compile(r'^\s*([>❯›]?)\s*((?:Yes|No|Trust|Don.t trust|Do not trust|Exit)\b[^?]*)$')
@@ -1221,6 +1228,10 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
         if len(footer) > 1 and CLAUDE_CLOSING_RULE.fullmatch(footer[-1]):
             # A named session closes the dialog with a rule that carries the name ("──── my-task ─", Claude Code 2.1.337).
             footer = '\n'.join(footer[:-1]).strip().splitlines()
+        # Claude Code 2.1.346 writes the key hints in lower case ("enter to confirm · esc to cancel"). A row whose every
+        # hint is a known approval hint is read in the case earlier versions used; any other row stays as it is, so a
+        # cut or foreign lower-case footer is still refused below.
+        footer = [_known_claude_hints(row) for row in footer]
         if footer and (not footer[0].startswith(('Enter to ', 'Esc to ', 'ctrl+g to edit in Vim'))
                        or any(not row.startswith('· ') for row in footer[1:])):
             complete = False  # Newer content is not part of the chooser's single footer block.

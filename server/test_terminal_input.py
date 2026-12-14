@@ -2690,3 +2690,52 @@ class AntigravityTrustKeyTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ClaudeLowerCaseFooterTests(unittest.TestCase):
+    """Claude Code 2.1.346 writes its dialog key hints in lower case ("enter to confirm · esc to cancel")."""
+    FIXTURES = Path(__file__).resolve().parent / 'fixtures'
+
+    def card(self, screen):
+        card = terminal.approval(screen, claude=True, agent='claude')
+        self.assertIsNotNone(card)
+        return card
+
+    def test_2_1_346_trust_card_takes_keys(self):
+        for suffix in ('txt', 'ansi'):
+            with self.subTest(suffix=suffix):
+                screen = (self.FIXTURES / 'claude_2.1.346_trust' / f'tether_tab_120.{suffix}').read_text()
+                card = self.card(screen)
+                self.assertTrue(card['_trust'])
+                self.assertTrue(card['actionable'])
+                self.assertEqual(card['_footer'], 'Enter to confirm · Esc to cancel')
+                self.assertEqual([o['text'] for o in card['options']], ['No, exit', 'Yes, I trust this folder'])
+                self.assertEqual(terminal.approval_keys(card), ['Up', 'Down', 'Enter', 'Escape'])
+
+    def test_2_1_337_trust_card_is_unchanged(self):
+        screen = (self.FIXTURES / 'claude_2.1.337_trust' / 'trust_80.txt').read_text()
+        card = self.card(screen)
+        self.assertTrue(card['actionable'])
+        self.assertEqual(terminal.approval_keys(card), ['Up', 'Down', 'Enter', 'Escape'])
+
+    def test_lower_case_permission_footer_matches_upper_case(self):
+        upper = (self.FIXTURES / 'claude_2.1.337_screen_keys' / 'approval-bash-rule.txt').read_text()
+        lower = upper.replace('Esc to cancel · Tab to amend', 'esc to cancel · tab to amend')
+        self.assertNotEqual(upper, lower)
+        a, b = self.card(upper), self.card(lower)
+        self.assertTrue(a['actionable'])
+        self.assertEqual((b['actionable'], b['_footer'], b['id']), (a['actionable'], a['_footer'], a['id']))
+        self.assertEqual(terminal.approval_keys(b), terminal.approval_keys(a))
+
+    def test_unknown_lower_case_footer_still_refuses(self):
+        screen = (self.FIXTURES / 'claude_2.1.346_trust' / 'tether_tab_120.txt').read_text()
+        screen = screen.replace('enter to confirm · esc to cancel', 'press any key to continue')
+        self.assertFalse(self.card(screen)['actionable'])
+
+    def test_cut_or_foreign_lower_case_footer_stays_read_only(self):
+        base = (self.FIXTURES / 'claude_2.1.346_trust' / 'tether_tab_120.txt').read_text()
+        for footer in ('enter to conf', 'esc to close', 'enter to confirm · foreign text', 'enter to select · esc to cancel'):
+            with self.subTest(footer=footer):
+                card = self.card(base.replace('enter to confirm · esc to cancel', footer))
+                self.assertFalse(card['actionable'])
+                self.assertEqual(terminal.approval_keys(card), [])
