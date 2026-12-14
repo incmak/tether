@@ -29,6 +29,8 @@ BODY_LIMIT = 10000
 MAX_ITEMS = 2000
 DELETED_AGE = 30 * 86400
 MAX_FILE_BYTES = 8 * 1024 * 1024
+# Reserve 64 KiB below MAX_FILE_BYTES so delete/clear_done can always add deleted_at without hitting 413.
+SOFT_FILE_BYTES = MAX_FILE_BYTES - 65536
 
 
 def folder():
@@ -83,11 +85,17 @@ def _load():
     return {'next_id': next_id, 'items': items, 'deleted': deleted}
 
 
-def _save(data):
+def _save(data, *, allow_shrink=False):
     path = _path()
     folder().mkdir(mode=0o700, parents=True, exist_ok=True)
+    limit = MAX_FILE_BYTES if allow_shrink else min(SOFT_FILE_BYTES, MAX_FILE_BYTES)
     payload = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    if len(payload) > MAX_FILE_BYTES:
+    if allow_shrink and len(payload) > limit:
+        # Drop oldest deleted entries so deleting active notes always succeeds at the cap.
+        while data['deleted'] and len(payload) > limit:
+            data['deleted'].pop()
+            payload = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    if len(payload) > limit:
         raise ProjectError(413, 'Personal notes file is too large. Delete some notes first.')
     fd, tmp = tempfile.mkstemp(dir=folder(), prefix='.notes-', suffix='.tmp')
     try:
@@ -193,6 +201,7 @@ def add(title, body='', kind='todo', pinned=False, now=None):
         data['next_id'] += 1
         item = {
             'id': item_id,
+            'rev': 1,
             'title': clean_title,
             'body': clean_body,
             'kind': clean_kind,
@@ -218,7 +227,10 @@ def edit(item_id, fields, now=None):
         target = next((item for item in data['items'] if item.get('id') == item_id), None)
         if target is None:
             raise ProjectError(404, 'That note is gone.')
-        if 'expected_updated_at' in fields and fields['expected_updated_at'] is not None:
+        if 'expected_rev' in fields and fields['expected_rev'] is not None:
+            if target.get('rev', 1) != fields['expected_rev']:
+                raise ProjectError(409, 'This note was changed elsewhere. Reload and try again.')
+        elif 'expected_updated_at' in fields and fields['expected_updated_at'] is not None:
             if target.get('updated_at') != fields['expected_updated_at']:
                 raise ProjectError(409, 'This note was changed elsewhere. Reload and try again.')
         if 'title' in fields:
@@ -231,6 +243,7 @@ def edit(item_id, fields, now=None):
             target['pinned'] = bool(fields['pinned'])
         if 'link' in fields:
             target['link'] = _clean_link(fields['link'])
+        target['rev'] = int(target.get('rev', 1)) + 1
         target['updated_at'] = int(now)
         _save(data)
         return _reply(data, {'item': target})
@@ -249,6 +262,7 @@ def toggle(item_id, done, now=None):
         flag = bool(done)
         target['done'] = flag
         target['done_at'] = int(now) if flag else None
+        target['rev'] = int(target.get('rev', 1)) + 1
         target['updated_at'] = int(now)
         _save(data)
         return _reply(data, {'item': target})
@@ -267,7 +281,7 @@ def delete(item_id, now=None):
         removed = dict(data['items'].pop(idx))
         removed['deleted_at'] = int(now)
         data['deleted'].insert(0, removed)
-        _save(data)
+        _save(data, allow_shrink=True)
         return _reply(data, {'deleted_item': removed})
 
 
@@ -283,6 +297,7 @@ def restore(item_id, now=None):
             raise ProjectError(404, 'That deleted note is gone.')
         restored = dict(data['deleted'].pop(idx))
         restored.pop('deleted_at', None)
+        restored['rev'] = int(restored.get('rev', 1)) + 1
         restored['updated_at'] = int(now)
         data['items'].insert(0, restored)
         _save(data)
@@ -306,7 +321,7 @@ def clear_done(now=None):
                 kept.append(item)
         data['items'] = kept
         if cleared_ids:
-            _save(data)
+            _save(data, allow_shrink=True)
         return _reply(data, {'cleared_ids': cleared_ids})
 
 

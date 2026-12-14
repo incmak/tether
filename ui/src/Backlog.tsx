@@ -1099,7 +1099,12 @@ export function BacklogSheet({ api, onClose, panes, onOpenPane, page = false, qu
       <Backlog api={api} guard={guard} active={sheetTab === 'backlog'} panes={panes} layout={page ? 'page' : 'sheet'} initialQuery={query} onHold={onHold} onCountChange={setBacklogCount} onOpenPane={onOpenPane && (pane => { guard.current(leave); onOpenPane(pane) })} />
     </div>
     <div role="tabpanel" id={`${tabIds}-panel-notes`} aria-labelledby={`${tabIds}-tab-notes`} hidden={sheetTab !== 'notes'} className="backlog-tab-panel">
-      <PersonalNotes api={api} active={sheetTab === 'notes'} panes={panes} onCountChange={setNotesCount} onDirtyChange={setNotesDirty} onOpenPane={onOpenPane && (pane => { guard.current(leave); onOpenPane(pane) })} />
+      <PersonalNotes api={api} active={sheetTab === 'notes'} panes={panes} onCountChange={setNotesCount} onDirtyChange={setNotesDirty}
+        onOpenPane={onOpenPane && (pane => {
+          const open = () => { leave(); onOpenPane(pane) }
+          if (notesDirty.current) { setAsking(() => open); return }
+          guard.current(open, () => setAsking(() => open))
+        })} />
     </div>
     {asking && <div className="confirm-box backlog-leave" role="alertdialog" aria-labelledby="backlog-leave">
       <p id="backlog-leave"><strong>Some text is not saved.</strong> Leave and lose it?</p>

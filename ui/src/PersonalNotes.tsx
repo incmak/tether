@@ -20,6 +20,7 @@ export interface NoteLink {
 
 export interface PersonalNote {
   id: string
+  rev?: number
   title: string
   body: string
   kind: NoteKind
@@ -167,63 +168,67 @@ function StartTabPanel({ item, api, panes, pendingKey, onPendingChange, onStarte
   </div>
 }
 
-function NoteCard({ item, now, panes, api, busy, starting, pendingLaunch, onPendingLaunch, onStartToggle, onOpenPane, onToggle, onPin, onEdit, onEditingChange, onDelete, onTabLinked }: {
+interface EditDraft {
+  id: string
+  title: string
+  body: string
+  kind: NoteKind
+  baseRev: number
+  error: string
+}
+
+interface UnlinkedLaunch {
+  link: NoteLink
+  label: string
+  error: string
+}
+
+function NoteCard({ item, now, panes, api, busy, starting, pendingLaunch, unlinkedLaunch, editDraft, onStartEdit, onChangeEdit, onCancelEdit, onSaveEdit, onPendingLaunch, onRetryLink, onDismissUnlinked, onStartToggle, onOpenPane, onToggle, onPin, onDelete, onTabLinked }: {
   item: PersonalNote; now: number; panes: Pane[]; api: Api; busy: boolean
-  starting: boolean; pendingLaunch: string; onPendingLaunch: (key: string) => void
+  starting: boolean; pendingLaunch: string; unlinkedLaunch?: UnlinkedLaunch
+  editDraft: EditDraft | null
+  onStartEdit: () => void
+  onChangeEdit: (patch: Partial<EditDraft>) => void
+  onCancelEdit: () => void
+  onSaveEdit: () => Promise<void>
+  onPendingLaunch: (key: string) => void
+  onRetryLink: () => void
+  onDismissUnlinked: () => void
   onStartToggle: () => void; onOpenPane?: (pane: Pane) => void
   onToggle: (done: boolean) => void; onPin: (pinned: boolean) => void
-  onEdit: (patch: { title: string; body: string; kind: NoteKind; expected_updated_at: number }) => Promise<string | null>
-  onEditingChange: (dirty: boolean) => void
   onDelete: () => void
   onTabLinked: (link: NoteLink, label: string, pane: Pane | null) => Promise<void>
 }) {
-  const [editing, setEditing] = useState(false)
   const [expanded, setExpanded] = useState(false)
-  const [title, setTitle] = useState(item.title)
-  const [body, setBody] = useState(item.body)
-  const [kind, setKind] = useState<NoteKind>(item.kind)
-  const [baseUpdated, setBaseUpdated] = useState(item.updated_at)
-  const [editError, setEditError] = useState('')
   const [saving, setSaving] = useState(false)
   const formId = useId()
 
-  useEffect(() => {
-    const dirty = editing && (title.trim() !== item.title || body.trim() !== item.body || kind !== item.kind)
-    onEditingChange(dirty)
-    return () => onEditingChange(false)
-  }, [editing, title, body, kind, item.title, item.body, item.kind, onEditingChange])
-
   const pane = linkedPane(item.link, panes)
+  const unlinkedPane = unlinkedLaunch ? linkedPane(unlinkedLaunch.link, panes) : undefined
   const longBody = item.body.length > 180 || item.body.split('\n').length > 3
-
-  const beginEdit = () => {
-    setTitle(item.title); setBody(item.body); setKind(item.kind); setBaseUpdated(item.updated_at); setEditError(''); setEditing(true)
-  }
 
   const saveEdit = async (event: FormEvent) => {
     event.preventDefault()
-    if (!title.trim() || saving) return
-    setSaving(true); setEditError('')
-    const problem = await onEdit({ title: title.trim(), body: body.trim(), kind, expected_updated_at: baseUpdated })
+    if (!editDraft || !editDraft.title.trim() || saving) return
+    setSaving(true)
+    await onSaveEdit()
     setSaving(false)
-    if (!problem) setEditing(false)
-    else setEditError(problem)
   }
 
-  if (editing) {
+  if (editDraft) {
     return <li className="pnote-card editing">
       <form onSubmit={saveEdit} aria-label={`Edit note: ${item.title}`}>
-        <KindRadioGroup value={kind} onChange={setKind} label="Item type" />
+        <KindRadioGroup value={editDraft.kind} onChange={kind => onChangeEdit({ kind })} label="Item type" />
         <label className="visually-hidden" htmlFor={`${formId}-title`}>Title</label>
-        <input id={`${formId}-title`} type="text" className="pnote-edit-title" value={title} maxLength={500}
-          onChange={e => setTitle(e.target.value)} autoFocus placeholder="Title" />
+        <input id={`${formId}-title`} type="text" className="pnote-edit-title" value={editDraft.title} maxLength={500}
+          onChange={e => onChangeEdit({ title: e.target.value })} autoFocus placeholder="Title" />
         <label className="visually-hidden" htmlFor={`${formId}-body`}>Details</label>
-        <textarea id={`${formId}-body`} className="pnote-edit-body" rows={3} value={body} maxLength={10000}
-          onChange={e => setBody(e.target.value)} placeholder="Notes, links, context…" />
-        {editError && <p className="error pnotes-error" role="alert">{editError}</p>}
+        <textarea id={`${formId}-body`} className="pnote-edit-body" rows={3} value={editDraft.body} maxLength={10000}
+          onChange={e => onChangeEdit({ body: e.target.value })} placeholder="Notes, links, context…" />
+        {editDraft.error && <p className="error pnotes-error" role="alert">{editDraft.error}</p>}
         <div className="sheet-buttons">
-          <button type="button" className="secondary" disabled={saving} onClick={() => setEditing(false)}>Cancel</button>
-          <button type="submit" className="primary" disabled={saving || !title.trim()}>{saving ? 'Saving…' : 'Save'}</button>
+          <button type="button" className="secondary" disabled={saving} onClick={onCancelEdit}>Cancel</button>
+          <button type="submit" className="primary" disabled={saving || !editDraft.title.trim()}>{saving ? 'Saving…' : 'Save'}</button>
         </div>
       </form>
     </li>
@@ -235,7 +240,7 @@ function NoteCard({ item, now, panes, api, busy, starting, pendingLaunch, onPend
         aria-label={item.title} onChange={e => onToggle(e.target.checked)} />
       <div className="pnote-content">
         <div className="pnote-title-line">
-          <span className="pnote-title" onDoubleClick={() => { if (!item.done) beginEdit() }}>{item.title}</span>
+          <span className="pnote-title" onDoubleClick={() => { if (!item.done) onStartEdit() }}>{item.title}</span>
           {item.pinned && !item.done && <Pin size={12} className="pnote-pin-mark" aria-label="Pinned" />}
         </div>
         {item.body && (
@@ -270,8 +275,9 @@ function NoteCard({ item, now, panes, api, busy, starting, pendingLaunch, onPend
       <div className="pnote-actions">
         {!item.done && (
           <button type="button" className={`pnote-start-btn${starting ? ' active' : ''}`}
-            aria-expanded={starting} aria-label={`Start a tab for ${item.title}`} title="Send or start in a tab"
-            disabled={busy} onClick={onStartToggle}>
+            aria-expanded={starting} aria-label={`Start a tab for ${item.title}`}
+            title={unlinkedLaunch ? 'Finish linking the started tab first' : 'Send or start in a tab'}
+            disabled={busy || !!unlinkedLaunch} onClick={onStartToggle}>
             <Send size={13} aria-hidden="true" /><span>Tab</span>
           </button>
         )}
@@ -284,7 +290,7 @@ function NoteCard({ item, now, panes, api, busy, starting, pendingLaunch, onPend
         )}
         {!item.done && (
           <button type="button" className="icon-button" aria-label={`Edit ${item.title}`} title="Edit"
-            disabled={busy} onClick={beginEdit}>
+            disabled={busy} onClick={onStartEdit}>
             <Pencil size={14} />
           </button>
         )}
@@ -294,7 +300,15 @@ function NoteCard({ item, now, panes, api, busy, starting, pendingLaunch, onPend
         </button>
       </div>
     </div>
-    {starting && !item.done && (
+    {unlinkedLaunch && (
+      <div className="backlog-undo" role="status">
+        <span>{unlinkedLaunch.label} — link not saved ({unlinkedLaunch.error})</span>
+        <button type="button" className="link-button" disabled={busy} onClick={onRetryLink}>Retry link</button>
+        {unlinkedPane && onOpenPane && <button type="button" className="link-button" onClick={() => onOpenPane(unlinkedPane)}>Open</button>}
+        <button type="button" className="icon-button" aria-label="Dismiss" onClick={onDismissUnlinked}><X size={14} /></button>
+      </div>
+    )}
+    {starting && !item.done && !unlinkedLaunch && (
       <StartTabPanel item={item} api={api} panes={panes} pendingKey={pendingLaunch} onPendingChange={onPendingLaunch} onClose={onStartToggle} onStarted={onTabLinked} />
     )}
   </li>
@@ -318,19 +332,21 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
   const [query, setQuery] = useState('')
   const [startFor, setStartFor] = useState<string | null>(null)
   const [pendingLaunches, setPendingLaunches] = useState<Record<string, string>>({})
-  const [dirtyCards, setDirtyCards] = useState<Record<string, boolean>>({})
+  const [unlinkedLaunches, setUnlinkedLaunches] = useState<Record<string, UnlinkedLaunch>>({})
+  const [editDraft, setEditDraft] = useState<EditDraft | null>(null)
   const [showDone, setShowDone] = useState(false)
   const [showDeleted, setShowDeleted] = useState(false)
   const [undo, setUndo] = useState<null | { label: string; back: () => Promise<void> }>(null)
-  const [sent, setSent] = useState<null | { label: string; pane: Pane | null; retryLink?: { id: string; link: NoteLink } }>(null)
+  const [sent, setSent] = useState<null | { label: string; link: NoteLink }>(null)
   const [now, setNow] = useState(() => Date.now() / 1000)
   const addRef = useRef<HTMLInputElement>(null)
 
-  const hasDirtyCard = Object.values(dirtyCards).some(Boolean)
-  const hasPendingLaunch = Object.values(pendingLaunches).some(Boolean)
+  const editingItem = editDraft ? data?.items.find(item => item.id === editDraft.id) : undefined
+  const hasDirtyEdit = !!editDraft && (!editingItem || editDraft.title.trim() !== editingItem.title || editDraft.body.trim() !== editingItem.body || editDraft.kind !== editingItem.kind)
+  const hasPendingLaunch = Object.values(pendingLaunches).some(Boolean) || Object.keys(unlinkedLaunches).length > 0
   useEffect(() => {
-    onDirtyChange?.(!!title.trim() || !!body.trim() || hasDirtyCard || hasPendingLaunch)
-  }, [title, body, hasDirtyCard, hasPendingLaunch, onDirtyChange])
+    onDirtyChange?.(!!title.trim() || !!body.trim() || hasDirtyEdit || hasPendingLaunch)
+  }, [title, body, hasDirtyEdit, hasPendingLaunch, onDirtyChange])
   useEffect(() => () => onDirtyChange?.(false), [onDirtyChange])
 
   useEffect(() => {
@@ -420,12 +436,40 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
       busy={busy}
       starting={startFor === item.id}
       pendingLaunch={pendingLaunches[item.id] ?? ''}
+      unlinkedLaunch={unlinkedLaunches[item.id]}
+      editDraft={editDraft?.id === item.id ? editDraft : null}
+      onStartEdit={() => setEditDraft({ id: item.id, title: item.title, body: item.body, kind: item.kind, baseRev: item.rev ?? 1, error: '' })}
+      onChangeEdit={patch => setEditDraft(cur => cur && cur.id === item.id ? { ...cur, ...patch } : cur)}
+      onCancelEdit={() => setEditDraft(cur => cur?.id === item.id ? null : cur)}
+      onSaveEdit={async () => {
+        if (!editDraft || editDraft.id !== item.id) return
+        const res = await post({
+          action: 'edit', id: item.id,
+          title: editDraft.title.trim(), body: editDraft.body.trim(), kind: editDraft.kind,
+          expected_rev: editDraft.baseRev,
+        }, true)
+        if (res.ok) setEditDraft(null)
+        else { void load(); setEditDraft(cur => cur && cur.id === item.id ? { ...cur, error: res.error } : cur) }
+      }}
       onPendingLaunch={key => setPendingLaunches(cur => {
         if (key) return { ...cur, [item.id]: key }
         const next = { ...cur }
         delete next[item.id]
         return next
       })}
+      onRetryLink={() => {
+        const pending = unlinkedLaunches[item.id]
+        if (!pending) return
+        void post({ action: 'edit', id: item.id, link: pending.link }, true).then(res => {
+          if (res.ok) {
+            setUnlinkedLaunches(cur => { const next = { ...cur }; delete next[item.id]; return next })
+            setSent({ label: pending.label, link: pending.link })
+          } else {
+            setUnlinkedLaunches(cur => ({ ...cur, [item.id]: { ...pending, error: res.error } }))
+          }
+        })
+      }}
+      onDismissUnlinked={() => setUnlinkedLaunches(cur => { const next = { ...cur }; delete next[item.id]; return next })}
       onStartToggle={() => { setSent(null); setStartFor(cur => cur === item.id ? null : item.id) }}
       onOpenPane={onOpenPane}
       onToggle={done => {
@@ -434,24 +478,19 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
         })
       }}
       onPin={pinned => void post({ action: 'edit', id: item.id, pinned })}
-      onEdit={async patch => {
-        const res = await post({ action: 'edit', id: item.id, ...patch }, true)
-        if (!res.ok) { void load(); return res.error }
-        return null
-      }}
-      onEditingChange={dirty => setDirtyCards(cur => cur[item.id] === dirty ? cur : { ...cur, [item.id]: dirty })}
       onDelete={() => {
         void post({ action: 'delete', id: item.id }).then(res => {
           if (res.ok) setUndo({ label: `Deleted: ${item.title}`, back: async () => { await post({ action: 'restore', id: item.id }) } })
         })
       }}
-      onTabLinked={async (link, label, pane) => {
+      onTabLinked={async (link, label) => {
         setStartFor(null)
         const res = await post({ action: 'edit', id: item.id, link }, true)
         if (res.ok) {
-          setSent({ label, pane })
+          setUnlinkedLaunches(cur => { const next = { ...cur }; delete next[item.id]; return next })
+          setSent({ label, link })
         } else {
-          setSent({ label: `${label}, but could not save link: ${res.error}`, pane, retryLink: { id: item.id, link } })
+          setUnlinkedLaunches(cur => ({ ...cur, [item.id]: { link, label, error: res.error } }))
         }
       }}
     />
@@ -576,22 +615,14 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
       )}
     </div>
 
-    {sent && !undo && (
-      <div className="backlog-undo" role="status">
+    {sent && !undo && (() => {
+      const targetPane = linkedPane(sent.link, panes)
+      return <div className="backlog-undo" role="status">
         <span>{sent.label}</span>
-        {sent.retryLink && (
-          <button type="button" className="link-button" disabled={busy} onClick={() => {
-            const retry = sent.retryLink!
-            void post({ action: 'edit', id: retry.id, link: retry.link }, true).then(res => {
-              if (res.ok) setSent({ label: `Linked ${retry.link.name || retry.link.pane}.`, pane: sent.pane })
-              else setSent({ ...sent, label: `Could not save link: ${res.error}` })
-            })
-          }}>Retry link</button>
-        )}
-        {sent.pane && onOpenPane && <button type="button" className="link-button" onClick={() => onOpenPane(sent.pane!)}>Open</button>}
+        {targetPane && onOpenPane && <button type="button" className="link-button" onClick={() => onOpenPane(targetPane)}>Open</button>}
         <button type="button" className="icon-button" aria-label="Dismiss" onClick={() => setSent(null)}><X size={14} /></button>
       </div>
-    )}
+    })()}
     {undo && (
       <div className="backlog-undo" role="status">
         <span>{undo.label}</span>
