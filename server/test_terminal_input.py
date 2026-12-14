@@ -2731,3 +2731,11 @@ class ClaudeLowerCaseFooterTests(unittest.TestCase):
         screen = (self.FIXTURES / 'claude_2.1.346_trust' / 'tether_tab_120.txt').read_text()
         screen = screen.replace('enter to confirm · esc to cancel', 'press any key to continue')
         self.assertFalse(self.card(screen)['actionable'])
+
+    def test_cut_or_foreign_lower_case_footer_stays_read_only(self):
+        base = (self.FIXTURES / 'claude_2.1.346_trust' / 'tether_tab_120.txt').read_text()
+        for footer in ('enter to conf', 'esc to close', 'enter to confirm · foreign text', 'enter to select · esc to cancel'):
+            with self.subTest(footer=footer):
+                card = self.card(base.replace('enter to confirm · esc to cancel', footer))
+                self.assertFalse(card['actionable'])
+                self.assertEqual(terminal.approval_keys(card), [])
