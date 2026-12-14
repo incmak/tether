@@ -14,10 +14,14 @@ A sync does, in order:
 3. Push: each new note becomes a comment, scrubbed of paths, host names, panes and chat IDs. A line that still holds
    one after the scrub is refused, and nothing is posted.
 4. Done: a ticked item comments its result and closes the issue at most once (a pull request only gets the comment).
-   The close is recorded before it is sent, so a close undone on GitHub stays undone until the item is opened and
-   ticked again here; a sync that stops just before the PATCH leaves the issue open.
+   The close is recorded as pending before it is sent. When gh does not confirm it (a timeout, a 502), the next sync
+   reads the issue's events: a close at or after the pending mark means it landed, and a reopen since then stands;
+   no such close means it did not land, and the close is sent again.
 5. State: a closed issue or a merged pull request ticks the item. A pull request closed without a merge only adds a
    note: done would free the items that wait on it (B1458).
+
+Account: each sync and link reads one token with `gh auth token`, checks that it is the linked account, and sends every
+call with that token (GH_TOKEN), so switching gh accounts during a sync cannot post as the new account.
 
 When: the CLI syncs after `detail` and `done` on a linked item, and the server (watch) syncs an item within CHECK
 seconds of a change to it in the browser, and every item every POLL seconds for comments and state. A rate limit
@@ -27,6 +31,7 @@ No echo: github.json keeps the hashes of lines already sent and the IDs of comme
 carries a hidden marker with its line's hash, so a sync that stopped between the post and the save finds its own
 comment on the next run and does not post it again. Pulled lines that are already there are not added twice. The
 comment read overlaps the last one by OVERLAP seconds (GitHub's since is whole seconds); seen IDs drop the repeats.
+The link records the highest comment ID it found: only comments with a higher ID are pulled (IDs only grow).
 
 The network runs outside the backlog lock. Local changes re-find the item by its ID under the lock. A separate lock,
 github.lock, keeps two syncs from posting the same line twice."""
@@ -34,6 +39,7 @@ import calendar
 import contextlib
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -55,6 +61,7 @@ TRUSTED = {'OWNER', 'MEMBER', 'COLLABORATOR'}
 PULL_CHARS = 500  # a pulled comment becomes one line of at most this many characters
 PAGES = 50  # comment pages read per sync, 100 each; more new comments than this refuse the sync
 GH_TIMEOUT = 30
+DNS_WAIT = 3  # seconds for all host name lookups of one scrub; a name with no answer by then is scrubbed
 OVERLAP = 60  # seconds the comment read reaches back before the newest change already seen
 CHECK = 15  # seconds between the server's looks for changed linked items
 POLL = 300  # seconds between syncs of every linked item, for comments and state. 3 calls each: far under 5000 an hour
@@ -71,14 +78,18 @@ SCRUB = [
     (re.compile(rf'(?<![\w.~/])(?:~(?=/)|/{ROOTS}\b)(?:/[^\s`\'")\]]*)?'), '[path]'),
     (re.compile(r'\bpane %[0-9]+\b|(?<![\w%])%[0-9]+\b'), '[pane]'),
     (re.compile(r'\btmux \$[0-9]+\b'), '[tmux]'),
-    (re.compile(r'\bchat [0-9A-Za-z_-]{4,80}\b|(?<=· )chat [0-9A-Za-z_-]{1,80}'), '[chat]'),
+    # Chat IDs are UUIDs or hold a digit or dash (B1496: 934 of 935 in the backlog are UUIDs, the other ghost-N-N).
+    # Any word of 4 or more after "chat" goes too; a short plain word ("chat app") is English and stays.
+    (re.compile(r'\bchat (?:[0-9A-Za-z_-]{4,80}|(?=[0-9A-Za-z_-]*[0-9_-])[0-9A-Za-z_-]{1,3})(?![\w-])'
+                r'|(?<=· )chat [0-9A-Za-z_-]{1,80}'), '[chat]'),
     (re.compile(r'\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b'), '[id]'),
     (re.compile(rf'\b[\w-]+(?:\.[\w-]+)*\.{HOSTS}\b', re.I), '[host]'),
     (re.compile(r'\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?::[0-9]+)?\b'), '[address]'),
     (re.compile(IPV6), '[address]'),
 ]
-PRIVATE = re.compile(rf'/{ROOTS}/|~/|file:/|%[0-9]|\btmux \$|\.{HOSTS}\b|· chat |{IPV6}|'
+PRIVATE = re.compile(rf'/{ROOTS}/|~/|file:/|%[0-9]|\btmux \$|\.{HOSTS}\b|· chat |\bchat [\w-]*[0-9_-]|{IPV6}|'
                      r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', re.I)
+DOMAIN = re.compile(r'(?<![\w.@-])(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z][A-Za-z0-9-]{0,62}(?![\w-])')  # a name DNS may know
 RATE = re.compile(r'rate limit|HTTP 429|abuse detection', re.I)
 
 
@@ -96,9 +107,32 @@ class RateLimited(SyncError):
 
 # GitHub through the gh command line: its sign-in, no prompts, a time limit. run is injectable for tests.
 
-def gh(method, path, body=None, run=None):
-    run = run or subprocess.run  # looked up per call, so a test's patch of subprocess.run holds
+def _env(token=None):
     env = {**os.environ, 'GH_PROMPT_DISABLED': '1', 'GH_NO_UPDATE_NOTIFIER': '1', 'NO_COLOR': '1'}
+    if token:
+        env['GH_TOKEN'] = token
+    return env
+
+
+def token(run=None):
+    """gh's token for github.com, read once per sync. Every call of that sync sends it: they all act as one account."""
+    run = run or subprocess.run
+    try:
+        done = run(['gh', 'auth', 'token', '--hostname', 'github.com'], capture_output=True, text=True,
+                   timeout=GH_TIMEOUT, env=_env())
+    except FileNotFoundError:
+        raise SyncError('The GitHub command line (gh) is not installed. Install it and run: gh auth login') from None
+    except (OSError, subprocess.TimeoutExpired):
+        raise SyncError('gh did not give its sign-in. Run: gh auth status') from None
+    value = (done.stdout or '').strip()
+    if done.returncode or not value or any(c.isspace() for c in value):
+        raise SyncError('gh is not signed in to github.com. Run: gh auth login')  # never quote the output: a token
+    return value
+
+
+def gh(method, path, body=None, run=None, token=None):
+    run = run or subprocess.run  # looked up per call, so a test's patch of subprocess.run holds
+    env = _env(token)
     args = ['gh', 'api', '--method', method, path]
     if body is not None:
         args += ['--input', '-']  # the body goes on stdin as JSON; never -F, which reads @file
@@ -130,8 +164,7 @@ def parse_ref(text):
 
 def _host_names():
     """This machine's names, the names in /etc/hosts and the hosts in ~/.ssh/config, at least 3 characters: none may
-    reach GitHub. A private host that none of these, nor HOSTS or _private_patterns, names cannot be told apart from a
-    public one, so it is posted."""
+    reach GitHub. Names under the DNS search domains and names that resolve to a private address go too (scrub)."""
     names = {socket.gethostname(), socket.getfqdn()}
     for path, pick in (('/etc/hosts', lambda words: words[1:]),
                        (os.path.expanduser('~/.ssh/config'),
@@ -144,6 +177,57 @@ def _host_names():
     parts = {part for name in names for part in [name, name.split('.')[0]]}
     return sorted((name for name in parts if len(name) >= 3 and not name.lower().startswith(('localhost', 'ip6-'))
                    and name.lower() not in ('localdomain', 'broadcasthost')), key=len, reverse=True)
+
+
+def _search_domains():
+    """The DNS search domains of this machine (/etc/resolv.conf): names under them are private hosts, on any domain."""
+    try:
+        text = _read('/etc/resolv.conf', 64 * 1024)
+    except OSError:
+        return []
+    out = set()
+    for line in text.splitlines():
+        words = line.split('#')[0].split()
+        if words[:1] in (['search'], ['domain']):
+            out.update(word.strip('.').lower() for word in words[1:] if '.' in word.strip('.'))
+    return [re.compile(rf'(?<![\w-])(?:[\w-]+\.)*{re.escape(name)}(?![\w-])', re.I) for name in sorted(out)]
+
+
+_NAMES = {}  # host name: True when it resolves to an address that is not public. Only sure answers are kept.
+
+
+def _addresses(name):
+    """The addresses DNS gives for a name, or [] when it has none."""
+    try:
+        return [row[4][0] for row in socket.getaddrinfo(name, None)]
+    except (OSError, UnicodeError):
+        return []
+
+
+def _private_names(text):
+    """The dotted names in text that resolve to an address that is not public (a VPN, a LAN, a cloud network), or
+    that DNS did not answer for within DNS_WAIT: a private host under a custom domain that no list names."""
+    names = {found.group(0).lower() for found in DOMAIN.finditer(text)} - set(_NAMES)
+    answers = {}
+
+    def look(name):
+        answers[name] = _addresses(name)
+    threads = [threading.Thread(target=look, args=(name,), daemon=True) for name in sorted(names)[:50]]
+    for thread in threads:
+        thread.start()
+    end = time.monotonic() + DNS_WAIT
+    for thread in threads:
+        thread.join(max(0.0, end - time.monotonic()))
+    if len(_NAMES) > 2048:
+        _NAMES.clear()
+    for name, found in list(answers.items()):
+        try:
+            _NAMES[name] = any(not ipaddress.ip_address(address.split('%')[0]).is_global for address in found)
+        except ValueError:
+            _NAMES[name] = True
+    unsure = {found.group(0).lower() for found in DOMAIN.finditer(text)} - set(_NAMES)
+    return sorted({name for name, private in _NAMES.items() if private and name in text.lower()} | unsure,
+                  key=len, reverse=True)
 
 
 def _private_patterns():
@@ -168,9 +252,11 @@ def scrub(text):
     for pattern, place in SCRUB:
         text = pattern.sub(place, text)
     hosts = [re.compile(rf'(?<![\w-]){re.escape(name)}(?![\w-])', re.I) for name in _host_names()]
-    hosts += _private_patterns()
+    hosts += _private_patterns() + _search_domains()
     for host in hosts:
         text = host.sub('[host]', text)
+    for name in _private_names(text):
+        text = re.sub(rf'(?<![\w.-]){re.escape(name)}(?![\w-])', '[host]', text, flags=re.I)
     text = text.strip()
     if PRIVATE.search(text) or any(host.search(text) for host in hosts):
         raise SyncError('A line still holds a private path, host, pane or chat ID after the scrub. Nothing was posted.')
@@ -303,8 +389,8 @@ def _add_lines(number, new):
     _edit(number, change)
 
 
-def _login(run):
-    me = gh('GET', 'user', run=run)
+def _login(run, token=None):
+    me = gh('GET', 'user', run=run, token=token)
     login = me.get('login') if isinstance(me, dict) else None
     if not isinstance(login, str) or not login:
         raise SyncError('GitHub did not say which account gh is signed in as. Run: gh auth status')
@@ -318,13 +404,16 @@ def link(query, ref, account=None, run=None):
     number = _ref(query)
     key = f'B{number}'
     repo, issue_number = parse_ref(ref)
-    issue = gh('GET', f'repos/{repo}/issues/{issue_number}', run=run)
+    pinned = token(run)
+    issue = gh('GET', f'repos/{repo}/issues/{issue_number}', run=run, token=pinned)
     if not isinstance(issue, dict) or issue.get('number') != issue_number:
         raise SyncError(f'GitHub has no issue or pull request {repo}#{issue_number}.')
-    login = _login(run)
+    login = _login(run, pinned)
     kind = 'pr' if issue.get('pull_request') else 'issue'
     if account is not None and account.lower() != login.lower():
         raise invalid(f'gh is signed in as {login}, not {account}. Nothing was linked.')
+    # The newest comment now: only later ones are pulled. IDs, not times: a comment in the link's second still counts.
+    after = max([0] + [row['id'] for row in _comments(repo, issue_number, None, run, pinned)]) if account else 0
     with _sync_lock():
         data = load()
         block, _ = _block(number)
@@ -344,7 +433,8 @@ def link(query, ref, account=None, run=None):
             _add_lines(number, [f'  - GitHub: {repo}#{issue_number}'])
         data[key] = {'repo': repo, 'number': issue_number, 'kind': kind, 'closed': finished, 'noted': '', 'login': login,
                      'sent': sorted({h for h, _ in _outgoing(block)} | ({_done_hash(number)} if finished else set())),
-                     'seen': [], 'linked': str(issue.get('updated_at') or ''), 'since': str(issue.get('updated_at') or '')}
+                     'seen': [], 'after': after, 'linked': str(issue.get('updated_at') or ''),
+                     'since': str(issue.get('updated_at') or '')}
         _save(data)
     return key, f'{repo}#{issue_number}', kind, login, True
 
@@ -376,19 +466,34 @@ def linked(query):
         return None
 
 
-def _comments(repo, number, since, run):
+def _comments(repo, number, since, run, token=None):
     """The comments written or edited since `since` (all, without it), oldest first. GitHub lists comments by ID, so a
     plain page cap would drop the newest; since keeps each read small. Refuses rather than read part of them."""
     query = f'&since={_earlier(since)}' if since else ''
     out = []
     for page in range(1, PAGES + 1):
-        rows = gh('GET', f'repos/{repo}/issues/{number}/comments?per_page=100{query}&page={page}', run=run)
+        rows = gh('GET', f'repos/{repo}/issues/{number}/comments?per_page=100{query}&page={page}', run=run, token=token)
         if not isinstance(rows, list):
             raise SyncError('GitHub gave comments that were not a list.')
         out += [row for row in rows if isinstance(row, dict) and isinstance(row.get('id'), int)]
         if len(rows) < 100:
             return out
     raise SyncError(f'{repo}#{number} has more than {PAGES * 100} new comments. Nothing was synced.')
+
+
+def _closed_since(repo, number, mark, run, token):
+    """Whether the issue's events hold a close at or after mark (GitHub's updated_at read before a close was sent).
+    Refuses rather than read part of them."""
+    for page in range(1, PAGES + 1):
+        rows = gh('GET', f'repos/{repo}/issues/{number}/events?per_page=100&page={page}', run=run, token=token)
+        if not isinstance(rows, list):
+            raise SyncError('GitHub gave issue events that were not a list.')
+        if any(isinstance(row, dict) and row.get('event') == 'closed' and str(row.get('created_at') or '') >= mark
+               for row in rows):
+            return True
+        if len(rows) < 100:
+            return False
+    raise SyncError(f'{repo}#{number} has more than {PAGES * 100} events. Nothing was synced.')
 
 
 def _earlier(stamp):
@@ -429,14 +534,15 @@ def sync(query, *, dry_run=False, run=None):
         if _link_of(block) != (repo, issue_number):
             raise invalid(f'{key} has no "GitHub: {repo}#{issue_number}" line. Run github unlink {key}, or put the line back.')
         sent, seen, closed = set(entry.get('sent', [])), set(entry.get('seen', [])), bool(entry.get('closed'))
-        issue = gh('GET', f'repos/{repo}/issues/{issue_number}', run=run)
+        pinned = token(run)
+        issue = gh('GET', f'repos/{repo}/issues/{issue_number}', run=run, token=pinned)
         if not isinstance(issue, dict):
             raise SyncError('GitHub gave an issue that was not an object.')
-        login = _login(run)
+        login = _login(run, pinned)
         if login.lower() != str(entry.get('login') or '').lower():
             raise SyncError(f'{key} was linked to post as {entry.get("login") or "nobody"}, but gh is signed in as '
                             f'{login}. Nothing was synced. Sign in as {entry.get("login")}, or unlink and link again.')
-        rows = _comments(repo, issue_number, entry.get('since'), run)
+        rows = _comments(repo, issue_number, entry.get('since'), run, pinned)
         since = max([str(entry.get('since') or '')] + [str(row.get('updated_at') or '') for row in rows]) or None
 
         # 1. Pull. Our own marked comments are only recorded: that recovers a sync that stopped between post and save.
@@ -449,7 +555,9 @@ def sync(query, *, dry_run=False, run=None):
             if marked and (comment.get('user') or {}).get('login') == login:
                 sent.add(marked[2])
                 continue
-            if str(comment.get('created_at') or '') <= str(entry.get('linked') or ''):
+            after = entry.get('after')
+            if (comment['id'] <= after if isinstance(after, int)
+                    else str(comment.get('created_at') or '') <= str(entry.get('linked') or '')):
                 continue  # written before the link, or edited since: not part of the sync
             if comment.get('author_association') not in TRUSTED:
                 skipped += 1
@@ -457,6 +565,14 @@ def sync(query, *, dry_run=False, run=None):
             line = _pulled_line(comment)
             if line:
                 new_lines.append(line)
+
+        # A close that gh did not confirm: it landed if the issue was closed since the mark (a reopen since then
+        # stands). Otherwise it did not land, and it is sent again below.
+        state = issue.get('state')
+        if entry.get('closing') is not None:
+            closed = state == 'closed' or _closed_since(repo, issue_number, str(entry['closing']), run, pinned)
+            if not dry_run:
+                del entry['closing']
 
         # 2. Done state. An item opened again here gets a new comment and close when it is ticked again. A done that
         # came from GitHub (step 5) sends nothing back, even if the sync stopped before it saved.
@@ -479,7 +595,7 @@ def sync(query, *, dry_run=False, run=None):
                     raise SyncError(f'{key}: {exc} The line: {text[:80]}') from None
         if finished and done_hash not in sent:
             posts.append((done_hash, f'Done: {scrub(_done_result(block))}'))
-        state, reason = issue.get('state'), issue.get('state_reason')
+        reason = issue.get('state_reason')
         close = finished and kind == 'issue' and state == 'open' and not closed
         merged = bool((issue.get('pull_request') or {}).get('merged_at'))
         noted = f'{state}:{reason}:{merged}'
@@ -517,23 +633,23 @@ def sync(query, *, dry_run=False, run=None):
         # 5. Push, saving after each post.
         for hashed, body in posts:
             marker = f'<!-- tether-backlog {key} {hashed} -->'
-            made = gh('POST', f'repos/{repo}/issues/{issue_number}/comments', {'body': f'{body}\n\n{marker}'}, run=run)
+            made = gh('POST', f'repos/{repo}/issues/{issue_number}/comments', {'body': f'{body}\n\n{marker}'}, run=run,
+                      token=pinned)
             if isinstance(made, dict) and isinstance(made.get('id'), int):
                 seen.add(made['id'])
             sent.add(hashed)
             save()
             report.append(f'Posted: {body}')
         if close:
-            closed = True
-            save()  # at most once: a stop after the PATCH must not close the issue again after a reopen
-            try:
-                gh('PATCH', f'repos/{repo}/issues/{issue_number}', {'state': 'closed', 'state_reason': 'completed'}, run=run)
-            except Unsure:
-                raise  # it may have closed: never send it twice
-            except SyncError:
-                closed = False  # GitHub refused it: try again at the next sync
-                save()
-                raise
+            # Pending until gh confirms it. Any failure leaves it pending: a timeout or a 502 may have closed it, and
+            # the next sync reads the events to tell. Never sent twice for one done, and never left recorded as closed
+            # when it did not land.
+            closed, entry['closing'] = True, str(issue.get('updated_at') or '')
+            save()
+            gh('PATCH', f'repos/{repo}/issues/{issue_number}', {'state': 'closed', 'state_reason': 'completed'},
+               run=run, token=pinned)
+            del entry['closing']
+            save()
             report.append(f'Closed {repo}#{issue_number}.')
 
         # 6. GitHub's state, read before the push. Recorded only once acted on, so a failed tick is tried again.
