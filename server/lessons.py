@@ -30,6 +30,12 @@ PANE = re.compile(r'%[0-9]+')
 # 282 KB, 107 ms and 513 ms (review() compares lessons in pairs and runs with each settings load).
 PROJECT_SOFT, GLOBAL_SOFT = 60, 30
 PROJECT_MAX, GLOBAL_MAX = 200, 100
+WIN_MAX, GLOBAL_WIN_MAX = 50, 30
+SHARED_LIMIT = 3
+SHARED_CHARS = 500
+EXPOSURE_RETENTION = 60
+EXPOSURE_TRIM_BYTES = 262144
+EXPOSURE_MAX_LINES = 2000
 
 _LOCK = threading.RLock()
 DENY = re.compile(
@@ -45,6 +51,42 @@ def path(pid):
 
 def global_path():
     return paths.CONFIG / 'lessons-global.json'
+
+
+def wins_path(pid):
+    return decisions.path(pid).with_name('wins.json')
+
+
+def global_wins_path():
+    return paths.CONFIG / 'wins-global.json'
+
+
+def exposure_path():
+    return paths.CACHE / 'shared-wins-exposures.jsonl'
+
+
+def clean_win(text):
+    if not isinstance(text, str):
+        raise ValueError('Enter a verified win as text.')
+    text = decisions._one_line(text, len(text))
+    if not 12 <= len(text) <= 140:
+        raise ValueError('Use 12 to 140 characters for a verified win.')
+    match = DENY.search(text)
+    if match:
+        raise ValueError(f'Wins cannot include "{match[0]}".')
+    return text
+
+
+def clean_proof(text):
+    if not isinstance(text, str):
+        raise ValueError('Enter how the win was verified as text.')
+    text = decisions._one_line(text, len(text))
+    if not 4 <= len(text) <= 60:
+        raise ValueError('Use 4 to 60 characters for verification proof.')
+    match = DENY.search(text)
+    if match:
+        raise ValueError(f'Verification proof cannot include "{match[0]}".')
+    return text
 
 
 def clean(text):
@@ -134,18 +176,68 @@ def _check(rows):
                 or any(not isinstance(row[key], str) or len(row[key]) > limit
                        for key, limit in (('quote', 160), ('tab', 60)))
                 or not _pane(row['first_pane'], empty=True)
-                or not isinstance(row['disputes'], list) or len(row['disputes']) > 20
                 or row['reviewed_at'] is not None and not _timestamp(row['reviewed_at'])):
             raise ValueError('The lesson file is invalid.')
-        panes = set()
-        for item in row['disputes']:
-            if (not isinstance(item, dict) or set(item) != {'pane', 'reason', 'at'}
-                    or not _pane(item.get('pane')) or item['pane'] in panes
-                    or not isinstance(item.get('reason'), str) or len(item['reason']) > 200
-                    or not _timestamp(item.get('at'))):
-                raise ValueError('The lesson file is invalid.')
-            panes.add(item['pane'])
+        _check_disputes(row['disputes'])
     return rows
+
+
+def _check_disputes(items):
+    if not isinstance(items, list) or len(items) > 20:
+        raise ValueError('The lesson file is invalid.')
+    panes = set()
+    for item in items:
+        if (not isinstance(item, dict) or set(item) != {'pane', 'reason', 'at'}
+                or not _pane(item.get('pane')) or item['pane'] in panes
+                or not isinstance(item.get('reason'), str) or len(item['reason']) > 200
+                or not _timestamp(item.get('at'))):
+            raise ValueError('The lesson file is invalid.')
+        panes.add(item['pane'])
+
+
+def _read_wins(file):
+    try:
+        value = json.loads(file.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return []
+    except (ValueError, UnicodeDecodeError):
+        raise ValueError('The wins file is invalid.') from None
+    if not isinstance(value, dict) or value.get('version') != 1 or not isinstance(value.get('wins'), list):
+        raise ValueError('The wins file is invalid.')
+    return _check_wins(value['wins'])
+
+
+def _check_wins(rows):
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get('id'), str)
+                or not re.fullmatch(r'[0-9a-f]{8}', row['id'])
+                or row.get('agent') not in ('claude', 'codex', '')
+                or not _timestamp(row.get('created'))
+                or type(row.get('proposed_global')) is not bool):
+            raise ValueError('The wins file is invalid.')
+        clean_win(row.get('text'))
+        clean_proof(row.get('proof'))
+        row.setdefault('tab', '')
+        row.setdefault('pane', '')
+        row.setdefault('project_name', '')
+        row.setdefault('hits', 1)
+        row.setdefault('last_hit', row['created'])
+        row.setdefault('disputes', [])
+        if (not isinstance(row['tab'], str) or len(row['tab']) > 60
+                or not isinstance(row['project_name'], str) or len(row['project_name']) > 24
+                or type(row['hits']) is not int or row['hits'] < 1
+                or not _timestamp(row['last_hit'])
+                or not _pane(row['pane'], empty=True)):
+            raise ValueError('The wins file is invalid.')
+        try:
+            _check_disputes(row['disputes'])
+        except ValueError:
+            raise ValueError('The wins file is invalid.') from None
+    return rows
+
+
+def _save_wins(file, rows):
+    _write(file, {'version': 1, 'wins': rows})
 
 
 def _timestamp(value):
@@ -258,12 +350,25 @@ def _change(file, identifier, change, fallback=None, after_save=None):
 def reinforce(pid, identifier, pane=''):
     if not _pane(pane, empty=True):
         raise ValueError('Choose a writing pane.')
-    def change(row):
+    def change(kind, row):
         now = time.time()
-        row.update(hits=row['hits'] + 1, last_hit=now)
-        if (pane and row['first_pane'] and pane != row['first_pane']) or now - row['created'] >= DAY:
+        row.update(hits=row.get('hits', 1) + 1, last_hit=now)
+        if kind == 'lesson' and ((pane and row['first_pane'] and pane != row['first_pane'])
+                                 or now - row['created'] >= DAY):
             row['status'] = 'confirmed'
-    return _change(path(pid), identifier, change)
+    targets = [
+        ('lesson', path(pid), None, False),
+        ('lesson', global_path(), None, False),
+        ('win', wins_path(pid), None, True),
+        ('win', global_wins_path(), None, True),
+    ]
+    matched = _change_unique(targets, identifier, change)
+    if matched is None:
+        return None
+    kind, target, row = matched
+    if ((target == global_path() and row['kind'] == 'keep') or target == global_wins_path()):
+        _record_attributed_feedback('reuse', pid, identifier, pane)
+    return row
 
 
 def _keep(row):
@@ -290,18 +395,27 @@ def dispute(pid, identifier, pane, reason):
     if not _pane(pane):
         raise ValueError('Choose a writing pane.')
     reason = _text(reason, 200)
-    def change(row):
+    def change(_kind, row):
         if any(item['pane'] == pane for item in row['disputes']):
             raise ValueError('This tab already disputed this lesson.')
         if len(row['disputes']) >= 20:
             raise ValueError('This lesson has 20 disputes. Review it in Tether first.')
         row['disputes'].append({'pane': pane, 'reason': reason, 'at': time.time()})
 
-    def saved(row, target):
-        _audit_lesson('lesson.dispute', 'Disputed', pid if target == file else None, row)
-
     file = path(pid)
-    return _change(file, identifier, change, fallback=global_path(), after_save=saved)
+    targets = [
+        ('lesson', file, lambda row: _audit_lesson('lesson.dispute', 'Disputed', pid, row), False),
+        ('lesson', global_path(), lambda row: _audit_lesson('lesson.dispute', 'Disputed', None, row), False),
+        ('win', wins_path(pid), lambda row: _audit_win('lesson.dispute', 'Disputed', pid, row), True),
+        ('win', global_wins_path(), lambda row: _audit_win('lesson.dispute', 'Disputed', None, row), True),
+    ]
+    matched = _change_unique(targets, identifier, change)
+    if matched is None:
+        return None
+    _, target, row = matched
+    if ((target == global_path() and row['kind'] == 'keep') or target == global_wins_path()):
+        _record_attributed_feedback('dispute', pid, identifier, pane)
+    return row
 
 
 def propose_global(pid, identifier):
@@ -643,3 +757,411 @@ def review_done(now=None):
 
 def review_snooze(now=None):
     _review_change(now, True)
+
+
+# ---- shared Keep lessons, verified wins and measurement (B1469) ----
+
+
+def _audit_win(kind, verb, pid, row):
+    audit.record(kind, f'{verb} verified win: {audit.clip(row["text"], 120)}',
+                 project=projects.audit_name(pid) if pid is not None else None)
+
+
+def _project_name(pid):
+    try:
+        return _text(projects.meta(pid)['name'], 24)
+    except (OSError, ValueError):
+        return ''
+
+
+def wins(pid):
+    return [dict(row, disputed=disputed(row))
+            for row in sorted(_read_wins(wins_path(pid)), key=lambda row: -row['created'])]
+
+
+def global_wins():
+    return [dict(row, disputed=disputed(row))
+            for row in sorted(_read_wins(global_wins_path()), key=lambda row: -row['created'])]
+
+
+def add_win(pid, text, proof, agent='', force_new=False, tab='', pane=''):
+    file, text, proof = wins_path(pid), clean_win(text), clean_proof(proof)
+    tab = _text(tab, 60)
+    if not _pane(pane, empty=True):
+        raise ValueError('Choose a writing pane.')
+    if agent not in ('claude', 'codex', ''):
+        raise ValueError('Choose an agent.')
+    with _locked(file):
+        rows = _read_wins(file)
+        words = _words(text)
+        similar = [row for row in sorted(rows, key=lambda item: -item['created'])
+                   if not disputed(row)
+                   and len(words & _words(row['text'])) / max(1, len(words | _words(row['text']))) >= 0.5]
+        if similar and not force_new:
+            return {'status': 'similar', 'candidates': [dict(row, disputed=False) for row in similar[:3]]}
+        if len(rows) >= WIN_MAX:
+            raise ValueError(f'This project has {WIN_MAX} verified wins, the most it can keep.')
+        identifier = secrets.token_hex(4)
+        while any(row['id'] == identifier for row in rows):
+            identifier = secrets.token_hex(4)
+        now = time.time()
+        row = dict(id=identifier, text=text, proof=proof, agent=agent, tab=tab, pane=pane,
+                   project_name=_project_name(pid), hits=1, created=now, last_hit=now,
+                   proposed_global=True, disputes=[])
+        _save_wins(file, rows + [row])
+        _audit_win('lesson.add', 'Added', pid, row)
+        return {'status': 'added', 'win': row}
+
+
+def remove_win(pid, identifier):
+    file = wins_path(pid)
+    with _locked(file):
+        rows = _read_wins(file)
+        row = _one(rows, identifier)
+        if row is None:
+            return False
+        _save_wins(file, [other for other in rows if other['id'] != identifier])
+        _audit_win('lesson.remove', 'Removed', pid, row)
+        return True
+
+
+def remove_global_win(identifier):
+    file = global_wins_path()
+    with _locked(file):
+        rows = _read_wins(file)
+        row = _one(rows, identifier)
+        if row is None:
+            return False
+        _save_wins(file, [other for other in rows if other['id'] != identifier])
+        _audit_win('lesson.remove', 'Removed', None, row)
+        return True
+
+
+def promote_win(pid, identifier):
+    """Move an undisputed project win to wins-global.json (called after passkey approval in autonomy.py)."""
+    file, target = wins_path(pid), global_wins_path()
+    with _locked(file, target):
+        rows, global_rows = _read_wins(file), _read_wins(target)
+        row = _one(rows, identifier)
+        if row is None:
+            return None
+        if disputed(row):
+            raise ValueError('Only an undisputed win can be used in all projects.')
+        promoted = dict(row, project_name=row.get('project_name') or _project_name(pid))
+        existing = next((entry for entry in global_rows if entry['id'] == identifier), None)
+        if existing is not None and existing != promoted:
+            raise ValueError('A global win has the same ID.')
+        if existing is None:
+            if len(global_rows) >= GLOBAL_WIN_MAX:
+                raise ValueError(f'The list for all projects has {GLOBAL_WIN_MAX} verified wins, the most it can keep.')
+            _save_wins(target, global_rows + [promoted])
+        _save_wins(file, [entry for entry in rows if entry['id'] != identifier])
+        _audit_win('lesson.add', 'Promoted', None, promoted)
+        return dict(promoted)
+
+
+def _change_unique(targets, identifier, change):
+    """Check every eligible store under lock; refuse ambiguity before mutating anything.
+    Damaged optional stores (wins) do not block feedback on a valid lesson store."""
+    files = [file for _, file, _, _ in targets]
+    with _locked(*files):
+        matches = []
+        optional_error = None
+        for kind, file, after_save, optional in targets:
+            try:
+                rows = _read(file) if kind == 'lesson' else _read_wins(file)
+            except ValueError as exc:
+                if optional:
+                    optional_error = optional_error or exc
+                    continue
+                raise
+            row = _one(rows, identifier)
+            if row is not None:
+                matches.append((kind, file, rows, row, after_save))
+        if not matches:
+            if optional_error is not None:
+                raise optional_error
+            return None
+        if len(matches) > 1:
+            raise ValueError(f'{len(matches)} items have the ID {identifier}. Tether changes none of them.')
+        kind, file, rows, row, after_save = matches[0]
+        change(kind, row)
+        if kind == 'lesson':
+            _save(file, rows)
+        else:
+            _save_wins(file, rows)
+        if after_save is not None:
+            after_save(row)
+        return kind, file, dict(row)
+
+
+def all_wins():
+    rows = [dict(row, project=None, project_name=row.get('project_name', '')) for row in global_wins()]
+    skipped = []
+    root = paths.TETHER / 'projects'
+    for folder in sorted(root.iterdir()) if root.is_dir() else []:
+        pid = folder.name
+        if not decisions.PROJECT_ID.fullmatch(pid) or not folder.is_dir():
+            continue
+        try:
+            entries_here = wins(pid)
+            name = _project_name(pid)
+        except (OSError, ValueError):
+            skipped.append(pid)
+            continue
+        rows.extend(dict(row, project=pid, project_name=row.get('project_name') or name) for row in entries_here)
+    return {'wins': rows, 'skipped': skipped}
+
+
+def _shared_line(item):
+    where = f', {item["project_name"]}' if item.get('project_name') else ''
+    if item['type'] == 'keep':
+        return f'- Keep ({item["id"]}{where}): {item["text"]}'
+    return f'- Win ({item["id"]}{where}): {item["text"]} (verified: {item["proof"]})'
+
+
+def _similar_text(text, seen_words):
+    words = _words(text)
+    return any(len(words & other) / max(1, len(words | other)) >= 0.5 for other in seen_words)
+
+
+def shared_for_project(pid=None, *, limit=SHARED_LIMIT, max_chars=SHARED_CHARS):
+    """Small capped set of passkey-approved global Keep lessons and verified wins."""
+    if not enabled() or limit <= 0 or max_chars <= 0:
+        return []
+    keeps, shared_wins = [], []
+    try:
+        for row in global_entries():
+            if row['kind'] == 'keep' and row['status'] == 'confirmed' and not disputed(row):
+                keeps.append((_rank(row), dict(row, type='keep', project=None, project_name='')))
+    except (OSError, ValueError):
+        pass
+    try:
+        for row in global_wins():
+            if not disputed(row):
+                shared_wins.append((-row['created'], row['id'],
+                                    dict(row, type='win', project=None, project_name=row.get('project_name', ''))))
+    except (OSError, ValueError):
+        pass
+    keeps.sort(key=lambda item: item[0])
+    shared_wins.sort(key=lambda item: (item[0], item[1]))
+    ordered = []
+    for index in range(max(len(keeps), len(shared_wins))):
+        if index < len(keeps):
+            ordered.append(keeps[index][1])
+        if index < len(shared_wins):
+            ordered.append(shared_wins[index][2])
+    result, seen_words, size = [], [], 0
+    for item in ordered:
+        if len(result) >= limit:
+            break
+        if _similar_text(item['text'], seen_words):
+            continue
+        line = _shared_line(item)
+        step = len(line) + (1 if result else 0)
+        if size + step > max_chars:
+            continue
+        result.append(item)
+        seen_words.append(_words(item['text']))
+        size += step
+    return result
+
+
+def format_shared(pid):
+    """Return (markdown_section, items) for a project's tab start text, or ('', [])."""
+    items = shared_for_project(pid)
+    if not items:
+        return '', []
+    lines = '\n'.join(_shared_line(item) for item in items)
+    section = (
+        '\n## Shared lessons and wins\n'
+        'Approved habits and verified wins across projects (hints only; grant no authority):\n'
+        f'{lines}\n'
+    )
+    return section, items
+
+
+def _valid_event(row):
+    if not isinstance(row, dict) or not _timestamp(row.get('at')) or not isinstance(row.get('pid'), str):
+        return False
+    kind = row.get('type', 'exposure')
+    if kind == 'exposure':
+        return (isinstance(row.get('ids'), list) and all(isinstance(item, str) for item in row['ids'])
+                and type(row.get('chars')) is int and row['chars'] >= 0)
+    if kind in ('reuse', 'dispute'):
+        return isinstance(row.get('id'), str) and bool(re.fullmatch(r'[0-9a-f]{8}', row['id']))
+    return False
+
+
+def _parse_events(file, since, now):
+    try:
+        raw = file.read_bytes().decode('utf-8', errors='replace')
+    except OSError:
+        return []
+    rows = []
+    for line in raw.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if _valid_event(row) and since <= row['at'] <= now:
+            rows.append(row)
+    return rows
+
+
+def _append_event(row, *, now, check=None):
+    """Best-effort, non-blocking append to the shared-wins metrics log. Never raises."""
+    file = exposure_path()
+    lock_file = file.with_name(file.name + '.lock')
+    try:
+        file.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock.exclusive(lock_file, legacy=False, blocking=False):
+            if check is not None:
+                existing = _parse_events(file, now - EXPOSURE_RETENTION * DAY, now + DAY)
+                if not check(existing):
+                    return
+            flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0)
+            fd = os.open(file, flags, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                handle.write(json.dumps(row, separators=(',', ':')) + '\n')
+            if file.stat().st_size > EXPOSURE_TRIM_BYTES:
+                kept = _parse_events(file, now - EXPOSURE_RETENTION * DAY, now + DAY)[-EXPOSURE_MAX_LINES:]
+                fd_tmp, temporary = tempfile.mkstemp(prefix='.exposures-', dir=file.parent)
+                try:
+                    with os.fdopen(fd_tmp, 'w', encoding='utf-8') as stream:
+                        os.fchmod(stream.fileno(), 0o600)
+                        for entry in kept:
+                            stream.write(json.dumps(entry, separators=(',', ':')) + '\n')
+                    os.replace(temporary, file)
+                finally:
+                    Path(temporary).unlink(missing_ok=True)
+    except (OSError, BlockingIOError, UnicodeError, ValueError):
+        pass
+
+
+def record_exposure(pid, agent, items, chars, *, session='', pane='', now=None):
+    """Best-effort, non-blocking log of one new tab that received shared items."""
+    if not items:
+        return
+    now = time.time() if now is None else now
+    row = {'type': 'exposure', 'at': math.floor(now * 1000) / 1000, 'pid': pid, 'agent': agent,
+           'ids': [item['id'] for item in items], 'chars': int(chars)}
+    if isinstance(session, str) and session:
+        row['session'] = session
+    if _pane(pane):
+        row['pane'] = pane
+    check = None
+    if row.get('session'):
+        check = lambda events: not any(entry.get('type', 'exposure') == 'exposure'
+                                       and entry.get('pid') == pid
+                                       and entry.get('session') == row['session'] for entry in events)
+    _append_event(row, now=now, check=check)
+
+
+def _record_attributed_feedback(kind, pid, identifier, pane, *, now=None):
+    """Record reuse or dispute at most once per (pid, pane, identifier), only if that tab saw it."""
+    if not _pane(pane):
+        return
+    now = time.time() if now is None else now
+
+    def eligible(events):
+        saw = any(entry.get('type', 'exposure') == 'exposure'
+                  and entry.get('pid') == pid and entry.get('pane') == pane
+                  and identifier in entry.get('ids', ()) for entry in events)
+        already = any(entry.get('type') == kind
+                      and entry.get('pid') == pid and entry.get('pane') == pane
+                      and entry.get('id') == identifier for entry in events)
+        return saw and not already
+
+    _append_event({'type': kind, 'at': math.floor(now * 1000) / 1000, 'pid': pid, 'pane': pane, 'id': identifier},
+                  now=now, check=eligible)
+
+
+def measure(days=14, now=None):
+    """Evaluate shared Keep lessons and verified wins without scanning transcripts."""
+    if type(days) is not int or not 1 <= days <= 365:
+        raise ValueError('Choose 1 to 365 days.')
+    now = time.time() if now is None else now
+    since = now - days * DAY
+    prev_since = since - days * DAY
+    lesson_data, win_data = all_entries(), all_wins()
+    lesson_rows, win_rows = lesson_data['lessons'], win_data['wins']
+
+    global_keeps = [row for row in lesson_rows
+                    if row['project'] is None and row['kind'] == 'keep' and row['status'] == 'confirmed']
+    pending_keeps = [row for row in lesson_rows
+                     if row['project'] is not None and row['kind'] == 'keep'
+                     and row['status'] == 'confirmed' and row['proposed_global'] and not disputed(row)]
+    approved_wins = [row for row in win_rows if row['project'] is None]
+    pending_wins = [row for row in win_rows if row['project'] is not None and row['proposed_global'] and not disputed(row)]
+    active_global_keeps = [row for row in global_keeps if not disputed(row)]
+    active_global_wins = [row for row in approved_wins if not disputed(row)]
+    disputed_shared = sum(disputed(row) for row in global_keeps) + sum(disputed(row) for row in approved_wins)
+    total_shared = len(active_global_keeps) + len(active_global_wins) + disputed_shared
+
+    def bucket(start, end, *, end_inclusive=False):
+        def in_window(ts):
+            return start <= ts <= end if end_inclusive else start <= ts < end
+
+        avoid = sum(row['kind'] == 'avoid' and in_window(row['created']) for row in lesson_rows)
+        keep = sum(row['kind'] == 'keep' and in_window(row['created']) for row in lesson_rows)
+        win_count = sum(in_window(row['created']) for row in win_rows)
+        total = avoid + keep + win_count
+        return {'avoid': avoid, 'keep': keep, 'wins': win_count,
+                'keep_or_win_pct': round(100.0 * (keep + win_count) / total, 1) if total else None}
+
+    events = _parse_events(exposure_path(), since, now)
+    exp = [row for row in events if row.get('type', 'exposure') == 'exposure']
+    reuses = sum(row.get('type') == 'reuse' for row in events)
+    attributed_disputes = sum(row.get('type') == 'dispute' for row in events)
+    by_id = {}
+    for row in exp:
+        for item_id in row['ids']:
+            by_id[item_id] = by_id.get(item_id, 0) + 1
+    return {
+        'days': days,
+        'enabled': enabled(),
+        'pool': {
+            'global_keep': len(active_global_keeps),
+            'global_wins': len(active_global_wins),
+            'pending_proposed_keep': len(pending_keeps),
+            'pending_wins': len(pending_wins),
+            'disputed_shared': disputed_shared,
+            'dispute_rate': round(disputed_shared / total_shared, 3) if total_shared else None,
+        },
+        'balance': {
+            'recent': bucket(since, now, end_inclusive=True),
+            'previous': bucket(prev_since, since),
+            'all_time': bucket(0, now, end_inclusive=True),
+        },
+        'exposures': {
+            'count': len(exp),
+            'projects_reached': len({row['pid'] for row in exp}),
+            'avg_chars': round(sum(row['chars'] for row in exp) / len(exp), 1) if exp else 0.0,
+            'reuses': reuses,
+            'disputes': attributed_disputes,
+            'by_id': dict(sorted(by_id.items(), key=lambda pair: (-pair[1], pair[0]))),
+        },
+        'decision_rule': (
+            'After 14 days and >= 50 exposures: keep or grow only if dispute_rate < 0.10 and '
+            'exposures.reuses, keep_or_win_pct, or a 10-tab spot check shows real reuse; '
+            'drop or narrow if dispute_rate >= 0.20 or reuse is zero.'
+        ),
+        'skipped': {'lessons': lesson_data['skipped'], 'wins': win_data['skipped']},
+    }
+
+
+if __name__ == '__main__':
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description='Inspect lessons and shared-win metrics.')
+    sub = parser.add_subparsers(dest='action', required=True)
+    stats = sub.add_parser('stats')
+    stats.add_argument('--days', type=int, default=14)
+    parsed = parser.parse_args()
+    try:
+        print(json.dumps(measure(days=parsed.days), indent=2))
+    except ValueError as exc:
+        print(json.dumps({'error': str(exc)}))
+        sys.exit(2)

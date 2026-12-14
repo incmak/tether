@@ -737,11 +737,11 @@ def _instruction_config(options, cwd, args):
     return config
 
 
-def codex_args(pid, args, group=None, cwd=None):
+def codex_args(pid, args, group=None, cwd=None, *, on_shared=None):
     options = args[:args.index('--')] if '--' in args else args
     if any(arg in CODEX_PLAIN for arg in options):
         return args
-    result = _codex_project_args(pid, args, options, group, cwd)
+    result = _codex_project_args(pid, args, options, group, cwd, on_shared=on_shared)
     try:
         import optimizations
         result, applied = optimizations.optimization_args('codex', result) or (result, [])
@@ -782,7 +782,24 @@ def agent_started_tab():
     return helper_tabs._record(raw) is not None
 
 
-def _codex_project_args(pid, args, options, group, cwd):
+def _codex_is_resume(args):
+    """True when Codex starts an existing thread (resume or fork), not a brand-new tab."""
+    positional = images = False
+    tokens = iter(args)
+    for arg in tokens:
+        if not positional and arg.startswith('-') and arg != '-':
+            if arg == '--':
+                return False
+            flag = arg.partition('=')[0] if arg.startswith('--') else arg[:2]
+            if arg == flag and flag in (CODEX_SESSION_VALUE_FLAGS | {'-C', '--cd'}):
+                next(tokens, None)
+            images = flag in ('-i', '--image')
+        elif not images:
+            return arg in ('resume', 'fork')
+    return False
+
+
+def _codex_project_args(pid, args, options, group, cwd, *, on_shared=None):
     import autonomy
     import codex_level
     # Children inherit the root developer_instructions, and Codex rebuilds them after compaction. Do not set
@@ -813,7 +830,12 @@ def _codex_project_args(pid, args, options, group, cwd):
         import projects
         folder = _instruction_cwd(options, cwd)
         project = backlog.project_name(folder) if folder else ''
-        parts.append(projects.render(pid, 'codex', group=group, backlog_project=project))
+        is_new_tab = not _codex_is_resume(args)
+        pane = os.environ.get('TMUX_PANE', '')
+        pane = pane if re.fullmatch(r'%[0-9]+', pane) else ''
+        parts.append(projects.render(pid, 'codex', group=group, backlog_project=project,
+                                     include_shared=is_new_tab, record_shared=False,
+                                     pane=pane, on_shared=on_shared if is_new_tab else None))
         record_revision(pid, group)
     browser_args = []
     if os.environ.get('TETHER_CDP_URL'):
@@ -877,18 +899,25 @@ def launch(agent, args):
     if not real:
         sys.exit(f'tether-{agent}: {agent} is not on PATH.')
     final = args
+    deferred_shared = []
     if not os.environ.get(GUARD):
         try:
             sys.path.insert(0, str(HERE))
             pid = current_project()
             if pid or agent == 'codex':
                 group = current_group() if pid else None
-                final = (claude_args if agent == 'claude' else codex_args)(pid, list(args), group)
+                if agent == 'claude':
+                    final = claude_args(pid, list(args), group)
+                else:
+                    final = codex_args(pid, list(args), group, on_shared=deferred_shared.append)
             else:
                 final = claude_plain_args(list(args))
         except Exception as exc:  # noqa: BLE001 - any failure: start the plain agent
             print(f'tether-{agent}: project not loaded ({exc.__class__.__name__}). Starting plain {agent}.', file=sys.stderr)
             final = args
+            deferred_shared.clear()
+    for log_shared in deferred_shared:
+        log_shared()
     os.environ[GUARD] = '1'
     os.execv(real, [agent, *final])
 
@@ -920,9 +949,20 @@ def live_project(pid):
 
 
 def hook(pid):
+    raw = ''
     try:
-        sys.stdin.read()
+        raw = sys.stdin.read()
     except OSError:
+        pass
+    source = session_id = ''
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+        if isinstance(payload, dict):
+            if isinstance(payload.get('source'), str):
+                source = payload['source']
+            if isinstance(payload.get('session_id'), str):
+                session_id = payload['session_id']
+    except ValueError:
         pass
     try:
         sys.path.insert(0, str(HERE))
@@ -930,7 +970,12 @@ def hook(pid):
         import projects
         live = live_project(pid)
         group = current_group()
-        text = projects.render(live, 'claude', group=group, backlog_project=backlog.project_name())
+        is_new_tab = (source == 'startup')
+        pane = os.environ.get('TMUX_PANE', '')
+        pane = pane if re.fullmatch(r'%[0-9]+', pane) else ''
+        text = projects.render(live, 'claude', group=group, backlog_project=backlog.project_name(),
+                               include_shared=is_new_tab, record_shared=is_new_tab,
+                               session=session_id, pane=pane)
         # File access holds the folders granted at start (claude_args). Record the new revision only when the start
         # granted every folder the tab needs now; else the stale mark stays (projects.marks) until a restart (B631).
         started = started_mark() if live == pid else None

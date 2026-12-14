@@ -923,7 +923,7 @@ def _ensure_server_path():
         sys.path.insert(0, here)  # python -I omits the script's folder.
 
 
-def _agy_project_context(pane, project_cwd, tmux):
+def _agy_project_context(pane, project_cwd, tmux, *, session='', on_shared=None):
     """(rendered project text, deferred commit callback or None) for an agy SessionStart."""
     import backlog
     import groups
@@ -955,7 +955,9 @@ def _agy_project_context(pane, project_cwd, tmux):
             backlog_project = backlog.project_name(project_cwd)
         except Exception:  # noqa: BLE001 - backlog lookup failure never drops project context
             backlog_project = None
-    text, mark = projects.render_with_revision(pid, 'antigravity', group=group, backlog_project=backlog_project)
+    text, mark = projects.render_with_revision(pid, 'antigravity', group=group, backlog_project=backlog_project,
+                                               include_shared=True, record_shared=False,
+                                               session=session, pane=pane, on_shared=on_shared)
     if not text:
         return '', None
 
@@ -1009,7 +1011,8 @@ def agy_hook_output(data, *, launch_dir, env=os.environ, tmux=None, base=None, f
             except Exception:  # noqa: BLE001 - fail open per builder
                 pass
         try:
-            proj_text, rev_commit = _agy_project_context(launch['pane'], project_cwd, tmux)
+            proj_text, rev_commit = _agy_project_context(launch['pane'], project_cwd, tmux,
+                                                         session=cid, on_shared=commits.append)
             if proj_text:
                 parts.append(proj_text)
                 if rev_commit is not None:
