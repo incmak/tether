@@ -15,6 +15,7 @@ This module owns:
 from copy import deepcopy
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -473,6 +474,8 @@ class HostSession:
             elif kind == 'turn_ended':
                 if (self._snapshot.get('turn') or {}).get('token') == event.get('turn'):
                     self._snapshot['turn'] = None
+                self._snapshot['last_turn'] = {'token': event.get('turn'), 'stop_reason': event.get('stop_reason'),
+                                               'error': event.get('error'), 'ended_at': time.time()}
                 self._working_text = ''
             elif kind == 'pending_added' and isinstance(event.get('request'), dict):
                 req = event['request']
@@ -1214,6 +1217,23 @@ def live_status(entry, *, fresh=True, pool=None, run=None):
     if sess is None:
         return {'state': 'Unavailable', 'approval': None}
     return build_status(sess.snapshot(fresh=fresh))
+
+
+def finished_at(entry, *, pool=None):
+    """When the last turn of this ACP tab ended cleanly (agy's stopReason "end_turn", no error), with the host idle and
+    nothing pending; else None. The coordinator closes a finished tab only on this (B1477): an ACP tab has no terminal
+    screen to read, and agy's transcript has no end-of-turn record."""
+    pool = pool or POOL
+    sess = pool.connect(entry['id'], expected_instance=entry.get('acp_instance'))
+    if sess is None:
+        return None
+    snap = sess.snapshot(fresh=True)
+    ended = snap.get('last_turn')
+    if (snap.get('state') != 'idle' or snap.get('turn') or snap.get('pending') or not isinstance(ended, dict)
+            or ended.get('stop_reason') != 'end_turn' or ended.get('error')):
+        return None
+    at = ended.get('ended_at')
+    return at if type(at) in (int, float) and math.isfinite(at) else None
 
 
 def active_mode(entry, *, pool=None):

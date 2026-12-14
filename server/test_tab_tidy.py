@@ -1049,3 +1049,83 @@ class VersionTests(unittest.TestCase):
         with patch.object(terminal_input.os, 'readlink', side_effect=FileNotFoundError):
             self.assertIsNone(terminal_input._agent_version(entry))
         self.assertEqual(terminal_input._agent_version(dict(entry, agent_version='2.1.330')), '2.1.330')
+
+
+class AcpCloseTests(unittest.TestCase):
+    """B1477: an ACP agy tab has no terminal composer and no end-of-turn transcript record."""
+
+    def setUp(self):
+        self.target = dict(id='%9', agent='antigravity', agent_channel='acp', tmux_session='$1', thread=TARGET_THREAD)
+        self.options = self.enterContext(patch.object(helper_tabs, 'read_panes', return_value={}))
+        self.enterContext(patch.object(helper_tabs, 'verified_thread', return_value=TARGET_THREAD))
+
+    def finished(self, ended, reply='Done.\nNeeds you: no', user_at=5, info=None):
+        import agy_acp
+        with patch.object(agy_acp, 'finished_at', return_value=ended) as host:
+            result = tab_tidy._finished(self.target, info or {'state': 'Idle'}, Mock(),
+                                        Mock(return_value={}), Mock(return_value=reply), Mock(return_value=user_at))
+        return result, host
+
+    def test_no_terminal_draft_is_read(self):
+        draft = self.enterContext(patch.object(terminal_input, '_captured_draft', side_effect=AssertionError('screen')))
+        self.assertEqual(tab_tidy._drafts(self.target, 'idle', 'frame', Mock(), Mock(return_value='web'), '1.5.30'),
+                         ('', 'web'))
+        draft.assert_not_called()
+
+    def test_finished_comes_from_the_host(self):
+        self.assertEqual(self.finished(10)[0], True)
+        for reason, kwargs in (('no clean end', dict(ended=None)), ('prompt after the end', dict(ended=4)),
+                               ('question in the reply', dict(ended=10, reply='Which one?\nNeeds you: yes')),
+                               ('no reply', dict(ended=10, reply=''))):
+            with self.subTest(reason=reason):
+                self.assertFalse(self.finished(**kwargs)[0])
+
+    def test_a_terminal_tab_does_not_ask_the_host(self):
+        self.target = dict(self.target, agent_channel=None)
+        result, host = self.finished(10)
+        host.assert_not_called()
+        self.assertFalse(result)  # no timeline finish in this test
+
+
+class AcpLastTurnTests(unittest.TestCase):
+    def test_final_reply_counts_after_a_clean_host_end(self):
+        import agy_acp
+        entry = {'id': '%9', 'agent': 'antigravity', 'agent_channel': 'acp', 'thread': TARGET_THREAD}
+        messages = [{'role': 'user', 'text': 'Check it'}, {'role': 'assistant', 'text': 'Checked.\nNeeds you: no'}]
+        with patch.object(helper_tabs, 'verified_thread', return_value=TARGET_THREAD), \
+                patch.object(server, 'snapshot', return_value={'thread': TARGET_THREAD, 'messages': messages}):
+            for ended, expected in ((10.0, 'Checked.\nNeeds you: no'), (None, '')):
+                with self.subTest(ended=ended), patch.object(agy_acp, 'finished_at', return_value=ended):
+                    self.assertEqual(server.last_turn(entry), expected)
+
+
+class AcpFinishedAtTests(unittest.TestCase):
+    def test_only_a_clean_idle_end_counts(self):
+        import agy_acp
+        clean = {'state': 'idle', 'turn': None, 'pending': [],
+                 'last_turn': {'token': 't', 'stop_reason': 'end_turn', 'error': None, 'ended_at': 12.5}}
+        cases = (('clean', clean, 12.5), ('working', dict(clean, state='working'), None),
+                 ('open turn', dict(clean, turn={'token': 'u'}), None),
+                 ('pending request', dict(clean, pending=[{'request_id': 1}]), None),
+                 ('cancelled', dict(clean, last_turn=dict(clean['last_turn'], stop_reason='cancelled')), None),
+                 ('error', dict(clean, last_turn=dict(clean['last_turn'], error='agy stopped')), None),
+                 ('older host', dict(clean, last_turn=None), None),
+                 ('bad time', dict(clean, last_turn=dict(clean['last_turn'], ended_at=float('nan'))), None))
+        for name, snap, expected in cases:
+            with self.subTest(name=name):
+                session = Mock()
+                session.snapshot.return_value = snap
+                pool = Mock()
+                pool.connect.return_value = session
+                self.assertEqual(agy_acp.finished_at({'id': '%9'}, pool=pool), expected)
+        pool = Mock()
+        pool.connect.return_value = None
+        self.assertIsNone(agy_acp.finished_at({'id': '%9'}, pool=pool))
+
+
+class AcpReviewTests(AcpCloseTests):
+    def test_a_stale_done_mark_falls_back_to_the_host(self):
+        self.options.return_value = {'%9': helper_tabs.PaneOptions(record=None, done=TARGET_THREAD, done_at='1')}
+        self.assertTrue(self.finished(10, user_at=5)[0])   # mark older than the prompt; the host proves the end
+        self.assertFalse(self.finished(None, user_at=5)[0])
+        self.assertTrue(self.finished(None, user_at=0)[0])  # a valid mark still counts

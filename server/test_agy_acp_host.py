@@ -2348,6 +2348,11 @@ class SettleFirstTest(unittest.TestCase):
         [ended] = events(host, 'turn_ended')
         self.assertEqual((ended['stop_reason'], ended['error']), ('end_turn', None))
         self.assertEqual(removed(host), [('1', 'turn_ended')])
+        last = host.snapshot()['last_turn']  # B1477: the coordinator's close reads how the turn ended
+        self.assertEqual((last['token'], last['stop_reason'], last['error']), (ended['turn'], 'end_turn', None))
+        self.assertIsInstance(last['ended_at'], float)
+        host.emit({'type': 'turn_ended', 'turn': 'big', 'stop_reason': None, 'error': 'x' * 6_000_000})
+        self.assertEqual(len(host.snapshot()['last_turn']['error']), 200)
 
     def test_an_early_config_answer_is_read_before_the_setting_goes_out(self):
         """The answer is in agy's pipe before the request's first byte: the host reads it first. Rebuild r3: it cannot

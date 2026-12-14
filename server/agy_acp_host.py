@@ -746,6 +746,7 @@ class Host:
         self.modes = None
         self.turn = None  # {'token', 'started_at', 'sent', 'cancelling'}
         self.pending = {}  # request id -> entry; each entry names the turn it belongs to
+        self.last_turn = None  # how the last turn ended: {'token', 'stop_reason', 'error', 'ended_at'} (B1477)
         self.poisoned = set()  # (type, id) of request ids that agy sent twice in this turn
         self.tool_titles = {}
         self.ended_tools = set()  # toolCallIds that completed or failed in this turn; never evicted
@@ -842,6 +843,10 @@ class Host:
 
     # events --------------------------------------------------------------------------------------------------------
     def emit(self, event):
+        if event.get('type') == 'turn_ended':
+            error = event.get('error')  # kept short: the snapshot must fit one socket message
+            self.last_turn = {'token': event.get('turn'), 'stop_reason': event.get('stop_reason'),
+                              'error': error[:200] if isinstance(error, str) else error, 'ended_at': time.time()}
         self.seq += 1
         item = {'seq': self.seq, 'event': event}
         size = _size(item)
@@ -879,7 +884,7 @@ class Host:
             'turn': {key: self.turn[key] for key in ('token', 'started_at', 'sent', 'cancelling')} if self.turn else None,
             'config_options': self.config_options,
             'modes': self.modes, 'pending': [self.public_pending(e) for e in self.pending.values()],
-            'seq': self.seq,
+            'seq': self.seq, 'last_turn': dict(self.last_turn) if self.last_turn else None,
         }
 
     # the loop ------------------------------------------------------------------------------------------------------

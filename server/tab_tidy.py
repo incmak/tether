@@ -10,6 +10,7 @@ from threading import Lock
 import time
 
 import agents
+import agy_acp
 import attention
 import audit
 import auto_resume
@@ -217,7 +218,8 @@ def _finished(target, info, run, timeline, last_turn, user_prompt_at):
             done_at = float(options.done_at)
             if math.isfinite(done_at) and user_at <= done_at:
                 return True
-        finished = timeline(pane).get('finished')
+        # agy's transcript has no end-of-turn record; an ACP host knows how the last turn ended (B1477).
+        finished = agy_acp.finished_at(target) if target.get('agent_channel') == 'acp' else timeline(pane).get('finished')
         if type(finished) not in (int, float) or not (math.isfinite(finished) and user_at <= finished):
             return False
         reply = last_turn(target)
@@ -257,8 +259,9 @@ def _read_web_draft(pane, web_draft, **kwargs):
 def _drafts(target, case, styled, run, web_draft, version, pane_width=None):
     try:
         # pane_width comes from the same capture, so a Codex frame binds this screen (B1323).
+        # An ACP tab has no terminal composer: its only draft is the Tether message box (B1477).
         rows = (terminal_input._captured_draft(target, run, styled, read_only=True, exact=True, pane_width=pane_width)
-                if case == 'idle' else [])
+                if case == 'idle' and target.get('agent_channel') != 'acp' else [])
     except terminal_input.DraftError as exc:
         raise RuntimeError('That tab has an unsent terminal draft that Tether cannot copy exactly, '
                            'so the tab stays open.') from exc

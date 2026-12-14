@@ -2634,8 +2634,11 @@ def last_turn(entry):
         final = next((message for message in messages if not (
             message.get('kind') == 'notice' and message.get('title') in agents.SYSTEM_NOTICES.values())), {})
         text = final.get('text')
+        # agy's transcript has no end record; an ACP host reports a clean end of the last turn instead (B1477).
+        ended = ('worked_ms' in final or entry.get('agent_channel') == agy_acp.CHANNEL
+                 and agy_acp.finished_at(entry) is not None)
         if (final.get('role') == 'assistant' and not final.get('kind')
-                and 'worked_ms' in final and not final.get('turn_error')
+                and ended and not final.get('turn_error')
                 and isinstance(text, str) and text.strip()):
             if any(message.get('role') == 'user' for message in messages):
                 return text
