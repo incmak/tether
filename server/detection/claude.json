@@ -96,12 +96,12 @@
       "comment": "Find the key hints that end the /btw overlay."
     },
     "SIDE_COPY": {
-      "regex": "(?:^|· )c to copy\\b|\\bCopied to clipboard\\b",
+      "regex": "(?:^|· )c to copy(?: · |$)|\\bCopied to clipboard\\b",
       "flags": [],
       "comment": "A finished /btw answer offers the copy key."
     },
     "SIDE_FORK": {
-      "regex": "(?:^|· )f to fork\\b",
+      "regex": "(?:^|· )f to fork(?: · |$)",
       "flags": [],
       "comment": "A finished /btw answer offers the fork key."
     },

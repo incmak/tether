@@ -42,6 +42,8 @@ def fingerprints():
                                                    'claude_2.1.337_model_picker',
                                                    # B1485's 2.1.346 captures: test_claude_screen_parsers checks them.
                                                    'claude_2.1.346_screens',
+                                                   # B1485's 2.1.346 question captures: test_native_ask checks them.
+                                                   'claude_2.1.346_asks',
                                                    # B670's live captures: test_elicitation_screens checks them.
                                                    'claude_2.1.337_elicitation',
                                                    # B691's live captures: test_claude_dialog checks them.

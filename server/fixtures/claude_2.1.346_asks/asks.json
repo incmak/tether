@@ -1,0 +1,105 @@
+{
+ "single": {
+  "questions": [
+   {
+    "header": "Size",
+    "question": "Which pill size?",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "Small",
+      "description": "Compact pills."
+     },
+     {
+      "label": "Medium",
+      "description": "Default pills."
+     },
+     {
+      "label": "Large",
+      "description": "Big pills."
+     }
+    ]
+   }
+  ]
+ },
+ "multi": {
+  "questions": [
+   {
+    "header": "Parts",
+    "question": "Which parts should change?",
+    "multiSelect": true,
+    "options": [
+     {
+      "label": "Header",
+      "description": "Top bar."
+     },
+     {
+      "label": "Footer",
+      "description": "Bottom bar."
+     },
+     {
+      "label": "Sidebar",
+      "description": "Left rail."
+     }
+    ]
+   }
+  ]
+ },
+ "long": {
+  "questions": [
+   {
+    "header": "Rollout",
+    "question": "The deploy touches the login flow, the session store and the shared browser proxy at once; should we ship all three together this afternoon or split them into separate deploys?",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "Ship together",
+      "description": "One restart."
+     },
+     {
+      "label": "Split",
+      "description": "Three restarts, smaller risk each."
+     }
+    ]
+   }
+  ]
+ },
+ "two": {
+  "questions": [
+   {
+    "header": "Size",
+    "question": "Which pill size?",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "Small",
+      "description": "Compact pills."
+     },
+     {
+      "label": "Medium",
+      "description": "Default pills."
+     },
+     {
+      "label": "Large",
+      "description": "Big pills."
+     }
+    ]
+   },
+   {
+    "header": "Color",
+    "question": "Which color?",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "Blue",
+      "description": "Cool."
+     },
+     {
+      "label": "Red",
+      "description": "Warm."
+     }
+    ]
+   }
+  ]
+ }
+}

@@ -543,6 +543,113 @@ def _codex_rate_nudge(header, items):
     return {'question': f'{title}. {question}', 'options': items, 'dialog': 'rate-nudge'}
 
 
+# Claude Code 2.1.346 question screen (fixtures/claude_2.1.346_asks, B1485): a rule, then "Ask · Size" for one
+# question or "Ask  Size ✔   Color   Submit" for several (the current tab is bold and reversed), the question, numbered
+# options with a last "Type something else" row, a "Submit" row under a multi-select list, and one row of key hints.
+# There is no "Chat about this" row. A narrow pane drops "↑/↓ to navigate" from the hints.
+ASK_346_HINTS = {'↑/↓ to navigate', '←/→ to switch', 'Enter to select', 'Enter to submit', 'Enter to confirm',
+                 'Space to toggle', 'ctrl+g to edit in Vim', 'Esc to cancel'}
+ASK_346_FREE = 'Type something else'
+ASK_346_ACTIONS = {'Enter to select', 'Enter to submit', 'Enter to confirm', 'Space to toggle'}
+
+
+def _ask_346(rows, include_hints):
+    import claude_hints
+    end = len(rows)
+    while end and not rows[end - 1][0].strip():
+        end -= 1
+    start = end
+    while start and rows[start - 1][0].strip():
+        start -= 1  # the key hints: the rows below the last blank row (a narrow pane wraps them)
+    if end < 6 or not 1 <= end - start <= 2 or any(not text.startswith('  ') for text, _ in rows[start:end]):
+        return None
+    hints = claude_hints.earlier_case(' '.join(text.strip() for text, _ in rows[start:end])).split(' · ')
+    if hints[-1] != 'Esc to cancel' or not set(hints) <= ASK_346_HINTS:
+        return None
+    rule = next((i for i in range(start - 1, -1, -1) if re.fullmatch(r'─{3,}', rows[i][0])), None)
+    if rule is None:
+        return None
+    body = [row for row in rows[rule + 1:start] if row[0].strip()]  # Claude puts blank rows between the parts
+    if len(body) < 4:
+        return None
+    head, head_styles = body[0]
+    if single := re.fullmatch(r'  Ask · (\S.*)', head):
+        tabs = [{'label': single[1], 'active': True, 'answered': False}]
+    elif re.match(r'  Ask  \S', head):
+        tabs = []
+        for match in re.finditer(r'\S+(?: \S+)*', head[5:]):
+            start, stop = match.start() + 5, match.end() + 5
+            # The current tab is drawn with one space of padding on each side inside its reversed block.
+            active = _emphasis(head_styles[start:stop]) and len(head_styles) >= stop and all(
+                s['reverse'] for s in head_styles[start:stop])
+            label = match[0]
+            answered = label.endswith(' ✔')
+            tabs.append({'label': label[:-2] if answered else label, 'active': active, 'answered': answered})
+        if not tabs or tabs[-1]['label'] != 'Submit' or tabs[-1]['answered']:
+            return None
+        if tabs.pop()['active'] or not 2 <= len(tabs) <= 4:
+            return None  # the Submit tab is the review screen, not a question
+    else:
+        return None
+    active = [i for i, tab in enumerate(tabs) if tab['active']]
+    if len(active) != 1 or any(not tab['label'] or '…' in tab['label'] for tab in tabs):
+        return None
+    item_row = re.compile(r'  (?P<cursor>❯ |  )(?P<id>[1-9]\d*)\. (?:(?P<box>\[[ ✔]\]) )?(?P<label>\S.*)')
+    first = next((i for i in range(1, len(body)) if item_row.fullmatch(body[i][0])), None)
+    if first is None or first == 1:
+        return None
+    if any(not text.startswith('  ') for text, _ in body[1:first]):
+        return None  # a chat row ("● ...") is not question text
+    lines = [text[2:] for text, _ in body[1:first]]
+    if all(line.startswith('│ ') for line in lines):
+        lines = [line[2:] for line in lines]
+    if any(not line.strip() or line != line.strip() or line.startswith(('│', '❯')) for line in lines):
+        return None
+    question = ' '.join(lines)
+    options, control = [], None
+    for text, styles in body[first:]:
+        if match := item_row.fullmatch(text):
+            if control:
+                return None
+            option = {'id': int(match['id']), 'label': match['label'], 'text': match['label'], 'description': '',
+                      'selected': match['cursor'] == '❯ ', 'kind': 'option'}
+            if match['box']:
+                option['checked'] = match['box'] == '[✔]'
+            options.append(option)
+        elif match := re.fullmatch(r'  (❯ |  )   (Submit|Next)', text):
+            if control or not options or 'checked' not in options[-1]:
+                return None
+            control = {'kind': match[2].lower(), 'selected': match[1] == '❯ '}
+        elif options and not control and re.fullmatch(r' {7,}\S.*', text) and text.strip() == text[7 + 4 * ('checked' in options[-1]):].strip():
+            options[-1]['description'] = ' '.join(filter(None, (options[-1]['description'], text.strip())))
+        else:
+            return None
+    multi = bool(options) and 'checked' in options[0]
+    if (len(options) < 2 or options[-1]['label'] != ASK_346_FREE or options[-1]['description']
+            or [o['id'] for o in options] != list(range(1, len(options) + 1))
+            or any(('checked' in o) != multi for o in options)
+            or multi != (control is not None)
+            or sum(o['selected'] for o in options) + bool(control and control['selected']) != 1):
+        return None
+    options[-1]['kind'] = 'free'
+    # The hints name the one action for the cursor row; a missing or contradictory action is refused.
+    cursor = next((o for o in options if o['selected']), None)
+    action = ('Enter to confirm' if cursor is None else 'Space to toggle' if multi
+              else 'Enter to submit' if cursor['kind'] == 'free' else 'Enter to select')
+    if [hint for hint in hints if hint in ASK_346_ACTIONS] != [action]:
+        return None
+    index = active[0]
+    if control and control['kind'] != ('next' if index + 1 < len(tabs) and len(tabs) > 1 else 'submit'):
+        return None
+    numbered = options[:-1]
+    visible_text = [question, *(tab['label'] for tab in tabs), *(o[f] for o in numbered for f in ('label', 'description'))]
+    return {'index': index, 'total': len(tabs), 'header': tabs[index]['label'],
+            'question': question, 'multi': multi, 'options': options, 'tabs': tabs, 'control': control,
+            **({'hints': hints} if include_hints else {}), 'layout': '2.1.346',
+            'ellipsis': any('…' in value or '...' in value for value in visible_text),
+            'keys': [str(o['id']) for o in numbered] + ['Up', 'Down', 'Left', 'Right', 'Tab', 'Enter', 'Escape']}
+
+
 def ask_current(frame, include_hints=False):
     """Claude's native question from a structurally complete frame.
 
@@ -551,6 +658,8 @@ def ask_current(frame, include_hints=False):
     cursor means focused, and [✔] means checked. Submit is not a question.
     """
     rows = _rows(frame)
+    if (current := _ask_346(rows, include_hints)) is not None:
+        return current
     footer = _footer(rows)
     if footer is None:
         return None

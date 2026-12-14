@@ -2313,7 +2313,8 @@ def verified_numbered_menu(entry, frame, *, parse_screen=None, dialog=None):
     options = [{'id': item['id'], 'text': item['label'], 'detail': item['description'],
                 'selected': item['selected'], 'kind': item['kind'],
                 **({'checked': item['checked']} if 'checked' in item else {}),
-                **({'free': True} if item['kind'] == 'free' else {})}
+                **({'free': True, 'placeholder': choice_state.ASK_346_FREE if current.get('layout') == '2.1.346'
+                    else 'Type something.'} if item['kind'] == 'free' else {})}
                for item in current['options']]
     normalize = lambda text: ' '.join(text.split())
     headers = [normalize(item['header']) for item in ask['questions']]
@@ -2337,7 +2338,7 @@ def verified_numbered_menu(entry, frame, *, parse_screen=None, dialog=None):
                 != [normalize(item['text']) for item in options[:-1]]):
             return None
     elif ([(normalize(item['label']), normalize(item['description'])) for item in expected['options']]
-          != [(item['text'], item['detail']) for item in options[:-2]]):
+          != [(item['text'], item['detail']) for item in options if item['kind'] == 'option']):
         return None
     for item, source in zip(options, expected['options']):
         item.update(text=source['label'], detail=source['description'])
@@ -2561,9 +2562,9 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
         if digest is not None:
             for option in menu['options']:
                 if option.get('free'):
-                    answer_text = typed if option['id'] == choice and typed is not None else 'Type something.'
                     current = ' '.join((option['text'] + ' ' + option['detail']).split())
-                    if current != answer_text:
+                    if (current != typed if option['id'] == choice and typed is not None
+                            else current != option.get('placeholder', 'Type something.')):
                         raise DraftError('The free-answer field has different text. Open the helper to check its draft.')
         return menu['options'], content
 
@@ -2589,6 +2590,9 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
         raise ValueError('Type your answer in the message box, then send it.')
     if answer is not None and not free:
         raise ValueError('This option takes no text.')
+    if answer is not None and options[target].get('placeholder') == choice_state.ASK_346_FREE:
+        # Claude Code 2.1.346 redrew the own-answer row; how it takes typed text is not verified (B1485).
+        raise ValueError('Type this answer in the terminal: Tether cannot type into a Claude 2.1.346 question yet.')
     if label is not None and not free and options[target]['text'] != label:
         raise MenuChanged(menu_refusal(entry))
     for _ in range(len(options) * 2 + 2):

@@ -1010,3 +1010,132 @@ class PreviewAskTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Claude346AskTests(unittest.TestCase):
+    """Claude Code 2.1.346 redrew the question screen (fixtures/claude_2.1.346_asks, B1485)."""
+    DIR = Path(__file__).parent / 'fixtures/claude_2.1.346_asks'
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.asks = json.loads((self.DIR / 'asks.json').read_text())
+
+    def frame(self, name):
+        return (self.DIR / name).read_text()
+
+    def entry(self, name):
+        transcript = Path(self.temp.name) / f'{name}.jsonl'
+        record = {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+            {'type': 'tool_use', 'id': f'tool-{name}', 'name': 'AskUserQuestion', 'input': self.asks[name]}]}}
+        transcript.write_text(json.dumps(record) + '\n')
+        return {'id': '%346', 'agent': 'claude', 'transcript': str(transcript)}
+
+    def test_every_question_state_reads_at_both_widths(self):
+        # name: (index, total, multi, cursor row id or 'submit', checked ids)
+        cases = {'ask_single': (0, 1, False, 1, set()), 'ask_single_cursor2': (0, 1, False, 2, set()),
+                 'ask_single_cursor_free': (0, 1, False, 4, set()), 'ask_long': (0, 1, False, 1, set()),
+                 'ask_multi': (0, 1, True, 1, set()), 'ask_multi_checked1_cursor2': (0, 1, True, 2, {1}),
+                 'ask_multi_cursor_submit': (0, 1, True, 'submit', {1}),
+                 'ask_two': (0, 2, False, 1, set()), 'ask_two_q2': (1, 2, False, 1, set())}
+        for name, (index, total, multi, cursor, checked) in cases.items():
+            for width in (120, 47):
+                # Several questions: only colour shows the current tab, so only the styled capture is read.
+                for suffix in ('.ansi',) if total > 1 else ('.ansi', '.txt'):
+                    with self.subTest(name=f'{name}_{width}{suffix}'):
+                        current = choice_state.ask_current(self.frame(f'{name}_{width}{suffix}'))
+                        if name == 'ask_single_cursor_free' and width == 47:
+                            self.assertIsNotNone(current)  # the hints wrap to two rows
+                        self.assertEqual((current['index'], current['total'], current['multi']), (index, total, multi))
+                        selected = [o['id'] for o in current['options'] if o['selected']]
+                        self.assertEqual(selected or ['submit'], [cursor] if cursor != 'submit' else ['submit'])
+                        self.assertEqual({o['id'] for o in current['options'] if o.get('checked')}, checked)
+                        self.assertEqual(current['options'][-1]['kind'], 'free')
+                        self.assertNotIn('chat', [o['kind'] for o in current['options']])
+
+    def test_review_tab_and_plain_multi_question_frames_are_refused(self):
+        for name in ('ask_two_review_120.ansi', 'ask_two_review_47.ansi', 'ask_two_review_120.txt', 'ask_two_120.txt'):
+            with self.subTest(name=name):
+                self.assertIsNone(choice_state.ask_current(self.frame(name)))
+
+    def test_changed_rows_are_refused(self):
+        base = self.frame('ask_single_120.txt')
+        for reason, changed in (
+                ('no own-answer row', base.replace('4. Type something else', '4. Something else')),
+                ('typed answer', base.replace('Type something else', 'my own words')),
+                ('foreign hint', base.replace('enter to select', 'enter to sel')),
+                ('no esc hint', base.replace(' · esc to cancel', '')),
+                ('two cursors', base.replace('    2. Medium', '  ❯ 2. Medium')),
+                ('gap in ids', base.replace('3. Large', '5. Large')),
+                ('chat row', base.replace('    4. Type something else', '    4. Type something else\n    5. Chat about this')),
+                ('cut label', base.replace('Ask · Size', 'Ask · Si…')),
+        ):
+            with self.subTest(reason=reason):
+                self.assertNotEqual(changed, base)
+                current = choice_state.ask_current(changed)
+                self.assertTrue(current is None or current['ellipsis'], reason)
+
+    def test_verified_menu_matches_the_transcript(self):
+        for name, frame in (('single', 'ask_single_120.ansi'), ('single', 'ask_single_47.txt'),
+                            ('long', 'ask_long_47.ansi'), ('two', 'ask_two_120.ansi'), ('two', 'ask_two_q2_47.ansi')):
+            with self.subTest(frame=frame):
+                menu = terminal.verified_numbered_menu(self.entry(name), self.frame(frame))
+                self.assertIsNotNone(menu)
+                index = 1 if 'q2' in frame else 0
+                expected = self.asks[name]['questions'][index]
+                self.assertEqual(menu['question'], expected['question'])
+                self.assertEqual([o['text'] for o in menu['options'][:-1]], [o['label'] for o in expected['options']])
+                self.assertTrue(menu['options'][-1]['free'])
+        wrong = dict(self.asks['single'], questions=[dict(self.asks['single']['questions'][0], question='Which size?')])
+        self.asks['wrong'] = wrong
+        self.assertIsNone(terminal.verified_numbered_menu(self.entry('wrong'), self.frame('ask_single_120.ansi')))
+
+    def test_menu_choose_moves_to_the_option_then_enters(self):
+        entry = self.entry('single')
+        frames = [self.frame('ask_single_120.ansi'), self.frame('ask_single_cursor2_120.ansi')]
+        revision = terminal.menu_digest(terminal.verified_numbered_menu(entry, frames[0]))
+        sent = []
+
+        def run(argv, **kwargs):
+            if argv[1] == 'send-keys':
+                sent.extend(argv[4:])
+            return subprocess.CompletedProcess(argv, 0, frames[min(sent.count('Down'), 1)])
+        with patch.object(terminal, 'verify'):
+            terminal.menu_choose(entry, 2, label='Medium', run=run, sleep=lambda _: None, revision=revision)
+        self.assertEqual(sent, ['Down', 'Enter'])
+
+    def test_typed_answer_is_refused_before_any_key(self):
+        entry = self.entry('single')
+        frame = self.frame('ask_single_cursor_free_120.ansi')
+        revision = terminal.menu_digest(terminal.verified_numbered_menu(entry, frame))
+        sent = []
+
+        def run(argv, **kwargs):
+            if argv[1] in ('send-keys', 'paste-buffer', 'load-buffer'):
+                sent.append(argv)
+            return subprocess.CompletedProcess(argv, 0, frame)
+        with patch.object(terminal, 'verify'), self.assertRaisesRegex(ValueError, 'in the terminal'):
+            terminal.menu_choose(entry, 4, answer='Tiny', run=run, sleep=lambda _: None, revision=revision)
+        self.assertEqual(sent, [])
+
+    def test_codex_round_1_screens_are_refused(self):
+        single = self.frame('ask_single_120.txt')
+        narrow = self.frame('ask_single_47.txt')
+        for reason, changed in (
+                ('chat row as question', single.replace('  Which pill size?', '● Which pill size?')),
+                ('only esc hint', narrow.replace('  enter to select · esc to cancel', '  esc to cancel')),
+                ('toggle hint on a single list', narrow.replace('  enter to select · esc to cancel', '  space to toggle · esc to cancel')),
+                ('leading zero', single.replace('❯ 1. Small', '❯ 01. Small'))):
+            with self.subTest(reason=reason):
+                self.assertNotEqual(changed, single if 'narrow' not in reason else narrow)
+                self.assertIsNone(choice_state.ask_current(changed))
+
+    def test_older_draft_that_reads_like_the_new_placeholder_is_still_a_draft(self):
+        older = Path(__file__).parent / 'fixtures/claude_2.1.335_ask_free/cursor1-120.ansi'
+        if not older.exists():
+            self.skipTest('no 2.1.335 free-row capture')
+        frame = older.read_text()
+        self.assertIn('Type something.', frame)
+        menu = choice_state.ask_current(frame.replace('Type something.', 'Type something else'))
+        if menu is not None:
+            self.assertNotEqual(menu.get('layout'), '2.1.346')

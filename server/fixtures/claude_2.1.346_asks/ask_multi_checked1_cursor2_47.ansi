@@ -1,0 +1,45 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.346[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mOpus 5.5 · API Usage Billing[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m~/work[39m
+
+
+[38;5;246m[48;5;237m❯ [38;5;231mShow test question[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[49m───────────────────────────────────────────────
+  [1mAsk[0m[38;5;246m · [39mParts
+
+  Which parts should change?
+    [38;5;246m1.[39m [38;5;114m[✔][39m Header
+           [38;5;246mTop bar.[39m
+  [38;5;153m❯[39m [38;5;246m2.[39m [ ] [38;5;153mFooter[39m
+           [38;5;246mBottom bar.[39m
+    [38;5;246m3.[39m [ ] Sidebar
+           [38;5;246mLeft rail.[39m
+    [38;5;246m4. [39m[ ] [38;5;246mType something else[39m
+       [1mSubmit[0m
+
+  [38;5;246mspace to toggle · esc to cancel[39m

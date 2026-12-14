@@ -1,0 +1,45 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;246mv2.1.346[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;246mOpus 5.5 · API Usage Billing[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;246m~/work[39m
+
+
+[38;5;246m[48;5;237m❯ [38;5;231mShow test question[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[49m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [1mAsk[0m[38;5;246m · [39mRollout
+
+  [2m│[0m The deploy touches the login flow, the session store and the shared browser proxy at once; should we ship all
+  [2m│[0m three together this afternoon or split them into separate deploys?
+  [38;5;153m❯[39m [38;5;246m1.[39m [38;5;153mShip together[39m
+       [38;5;246mOne restart.[39m
+    [38;5;246m2.[39m Split
+       [38;5;246mThree restarts, smaller risk each.[39m
+    [38;5;246m3. Type something else[39m
+
+  [38;5;246m↑/↓ to navigate · enter to select · esc to cancel[39m

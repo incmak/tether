@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/work
+
+
+❯ Show test question
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+───────────────────────────────────────────────
+  Ask  Size ✔   Color ✔   Submit
+
+  Size:   Small
+  Color:  Red
+
+  ❯ 1. Submit answers
+    2. Cancel
+
+  enter to select · esc to cancel
+
+
+

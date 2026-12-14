@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/work
+
+
+❯ Show test question
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Size
+
+  Which pill size?
+  ❯ 1. Small
+       Compact pills.
+    2. Medium
+       Default pills.
+    3. Large
+       Big pills.
+    4. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel

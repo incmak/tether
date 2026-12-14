@@ -1,0 +1,45 @@
+
+ ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   ~/work
+
+
+❯ Show test question
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+───────────────────────────────────────────────
+  Ask · Parts
+
+  Which parts should change?
+    1. [✔] Header
+           Top bar.
+    2. [ ] Footer
+           Bottom bar.
+    3. [ ] Sidebar
+           Left rail.
+    4. [ ] Type something else
+  ❯    Submit
+
+  enter to confirm · esc to cancel
