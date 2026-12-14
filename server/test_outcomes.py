@@ -311,6 +311,55 @@ class OutcomeWatchIntegrationTests(unittest.TestCase):
         self.assertEqual(updated['status'], 'broken')
         self.assertIn('0.178.0', updated['status_summary'])
 
+    def test_failed_mark_broken_is_retried_even_after_wake_advances_delivered(self):
+        outcome = self.outcome_store.add({
+            'project': PID, 'title': 'Agent updates', 'goal': 'Test screens.',
+        }, now=self.now)
+        watch = self.watch_store.add(
+            {'name': 'Agent updates', 'cmd': 'echo event', 'min_gap': 60},
+            watches._owner(self.entry, self.tmux), str(self.root), self.now, outcome_id=outcome['id'])
+        self.outcome_store.set_watch(outcome['id'], watch['id'], now=self.now)
+        self.outcome_store.report(outcome['id'], 'holding', 'All good', now=self.now)
+
+        calls = {'n': 0}
+        real_cb = outcomes_api.on_watch_event(self.outcome_store)
+
+        def flaky_cb(*args):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                raise OSError('temporary disk error')
+            return real_cb(*args)
+
+        runner = watches.Runner(
+            self.watch_store,
+            entries=lambda: self.entries,
+            fresh=lambda: self.entries,
+            tmux_id=lambda: self.tmux,
+            status=lambda _: {'state': self.state},
+            fresh_status=lambda _: {'state': self.state},
+            lock=threading.Lock(),
+            submit_locked=self.submit,
+            track=self.tracked,
+            send_gap=6,
+            clock=lambda: self.now,
+            launch=self.launch,
+            on_event=flaky_cb,
+        )
+        self.addCleanup(runner.stop)
+        self.assertTrue(runner.claim())
+        runner.tick()
+        child = runner.child[watch['id']][0]
+        child.lines = ['agent-update agent=claude from=2.1.346 to=2.1.347']
+        runner.tick()
+        # Tick 1: mark_broken failed, wake still delivered and advanced delivered == written.
+        self.assertEqual(self.outcome_store.get('O1')['status'], 'holding')
+        w_after_1 = next(w for w in self.watch_store.list() if w['id'] == 'W1')
+        self.assertEqual((w_after_1['written'], w_after_1['delivered']), (1, 1))
+        # Tick 2: pending reconciliation retries and succeeds even with delivered == written.
+        runner.tick()
+        self.assertEqual(self.outcome_store.get('O1')['status'], 'broken')
+        self.assertIn('2.1.347', self.outcome_store.get('O1')['status_summary'])
+
 
 class OutcomeApiTests(unittest.TestCase):
     def setUp(self):
@@ -434,21 +483,61 @@ class OutcomeApiTests(unittest.TestCase):
             self.assertEqual(moved_status, 409)
             start_mock.assert_not_called()
 
-        # Matching destination launches, invalidates session cache, and adopts watch.
+        # Matching destination holds SEND_LOCK continuously across launch and adopt, and invalidates session cache.
+        lock_states = []
+        orig_act = watches.Store.act
+
+        def checking_start(*args, **kwargs):
+            lock_states.append(('start', server.SEND_LOCK.locked()))
+            return ('%44', 'O1 Agent updates')
+
+        def checking_act(self_store, body, action, *args, **kwargs):
+            if action == 'adopt':
+                lock_states.append(('adopt', server.SEND_LOCK.locked()))
+            return orig_act(self_store, body, action, *args, **kwargs)
+
         with patch.object(outcomes_api, 'find_place', return_value=('$1', '')), \
                 patch.object(outcomes_api.delegate, 'validate'), \
-                patch.object(outcomes_api.delegate, 'start', return_value=('%44', 'O1 Agent updates')) as start_mock, \
+                patch.object(outcomes_api.delegate, 'start', side_effect=checking_start) as start_mock, \
+                patch.object(watches.Store, 'act', checking_act), \
                 patch.object(outcomes_api.undo, 'record_tab_start'), \
                 patch.object(server, 'forget_sessions') as forget_mock, \
                 patch.object(outcomes_api.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='', stderr='')):
             status, started = self.request('POST', {'action': 'start-tab', 'id': 'O1', 'session': '$1'})
         self.assertEqual(status, 201)
         self.assertEqual(started['pane'], '%44')
+        self.assertEqual(lock_states, [('start', True), ('adopt', True)])
+        self.assertFalse(server.SEND_LOCK.locked())
         start_mock.assert_called_once()
         forget_mock.assert_called_once()
         watch = watches.Store().list()[0]
         self.assertEqual(watch['pane'], '%44')
         self.assertEqual(outcomes.Store().get('O1')['status'], 'checking')
+
+    def test_concurrent_attach_replacements_leave_only_one_watch_linked(self):
+        status, o1 = self.request('POST', {
+            'action': 'add', 'scope': 'project', 'title': 'First',
+            'goal': 'Goal one.', 'watch_cmd': 'echo one', 'cwd': str(self.root),
+        }, cli=True)
+        self.assertEqual(status, 200)
+        results = []
+
+        def replace(cmd):
+            results.append(self.request('POST', {
+                'action': 'attach', 'id': o1['id'], 'watch_cmd': cmd, 'cwd': str(self.root),
+            }, cli=True))
+
+        t1 = threading.Thread(target=replace, args=('echo two',))
+        t2 = threading.Thread(target=replace, args=('echo three',))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        self.assertEqual([st for st, _ in results], [200, 200])
+        final_o1 = outcomes.Store().get(o1['id'])
+        linked = [w for w in watches.Store().list() if w.get('outcome_id') == o1['id']]
+        self.assertEqual(len(linked), 1)
+        self.assertEqual(linked[0]['id'], final_o1['watch_id'])
 
     def test_single_watch_owner_across_add_attach_and_remove(self):
         status, o1 = self.request('POST', {

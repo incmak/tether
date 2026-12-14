@@ -69,9 +69,10 @@ class AgentScreenWatchTests(unittest.TestCase):
     def test_status_report_compares_installed_against_fixtures(self):
         with tempfile.TemporaryDirectory() as tmp:
             fixtures = Path(tmp)
-            (fixtures / 'claude_2.1.337_idle').mkdir()
-            (fixtures / 'codex_0.177.3_model').mkdir()
-            (fixtures / 'antigravity_1.5.30_acp').mkdir()
+            for d in ('claude_2.1.337_idle', 'codex_0.177.3_model', 'antigravity_1.5.30_acp'):
+                folder = fixtures / d
+                folder.mkdir()
+                (folder / 'frame.txt').write_text('screen\n')
             runner = FakeRunner({
                 ('claude', '--version'): SimpleNamespace(returncode=0, stdout='2.1.346 (Claude Code)\n', stderr=''),
                 ('codex', '--version'): SimpleNamespace(returncode=0, stdout='codex-cli 0.177.3\n', stderr=''),
@@ -88,7 +89,9 @@ class AgentScreenWatchTests(unittest.TestCase):
     def test_status_does_not_report_up_to_date_when_only_newer_fixture_exists(self):
         with tempfile.TemporaryDirectory() as tmp:
             fixtures = Path(tmp)
-            (fixtures / 'claude_2.1.347_idle').mkdir()
+            newer = fixtures / 'claude_2.1.347_idle'
+            newer.mkdir()
+            (newer / 'frame.txt').write_text('screen\n')
             runner = FakeRunner({
                 ('claude', '--version'): SimpleNamespace(returncode=0, stdout='2.1.346 (Claude Code)\n', stderr=''),
                 ('codex', '--version'): SimpleNamespace(returncode=1, stdout='', stderr=''),
@@ -98,6 +101,30 @@ class AgentScreenWatchTests(unittest.TestCase):
             self.assertEqual(report['agents']['claude']['state'], 'missing_installed_version')
             self.assertFalse(report['agents']['claude']['has_installed_fixture'])
             self.assertEqual(report['agents']['claude']['latest_fixture'], '2.1.347')
+
+    def test_empty_fixture_dir_does_not_count_and_prerelease_capture_matches_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixtures = Path(tmp)
+            # Empty directory must NOT count as coverage.
+            (fixtures / 'claude_2.1.347_idle').mkdir()
+            # Prerelease capture produced by capture_pane must be discovered accurately.
+            cap_runner = FakeRunner({
+                ('tmux', 'capture-pane', '-p', '-t', '%5'): SimpleNamespace(returncode=0, stdout='ready\n', stderr=''),
+                ('tmux', 'capture-pane', '-p', '-e', '-t', '%5'): SimpleNamespace(returncode=0, stdout='ready\n', stderr=''),
+            })
+            mod.capture_pane('%5', agent='codex', kind='idle', version='0.177.3-alpha.2',
+                             fixtures_dir=fixtures, run=cap_runner)
+            ver_runner = FakeRunner({
+                ('claude', '--version'): SimpleNamespace(returncode=0, stdout='2.1.347 (Claude Code)\n', stderr=''),
+                ('codex', '--version'): SimpleNamespace(returncode=0, stdout='codex-cli 0.177.3-alpha.2\n', stderr=''),
+                ('agy', '--version'): SimpleNamespace(returncode=1, stdout='', stderr=''),
+            })
+            report = mod.status_report(fixtures_dir=fixtures, run=ver_runner)
+            self.assertEqual(report['agents']['claude']['state'], 'needs_fixtures')
+            self.assertFalse(report['agents']['claude']['has_installed_fixture'])
+            self.assertEqual(report['agents']['codex']['state'], 'up_to_date')
+            self.assertTrue(report['agents']['codex']['has_installed_fixture'])
+            self.assertEqual(report['agents']['codex']['latest_fixture'], '0.177.3-alpha.2')
 
     def test_capture_scrubs_home_username_and_extra_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:

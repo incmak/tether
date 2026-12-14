@@ -24,7 +24,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_FIXTURES = ROOT / 'server' / 'fixtures'
-VERSION_RE = re.compile(r'(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)')
+VERSION_RE = re.compile(r'(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)')
 SAFE_PART = re.compile(r'^[A-Za-z0-9._-]{1,60}$')
 
 AGENT_COMMANDS = {
@@ -91,12 +91,13 @@ def parse_version(text):
 def version_key(text):
     if not text:
         return ()
-    core = text.split('-', 1)[0].split('+', 1)[0]
-    parts = core.split('.')
+    core = text.split('+', 1)[0]
+    base, has_pre, pre = core.partition('-')
     try:
-        return tuple(int(p) for p in parts)
+        nums = tuple(int(p) for p in base.split('.'))
     except ValueError:
         return ()
+    return (*nums, 0 if has_pre else 1, pre)
 
 
 def detect_version(agent, run=subprocess.run):
@@ -164,16 +165,24 @@ def check_once(state_file, *, run=subprocess.run, emit_baseline=False):
     return events
 
 
+def _has_capture_content(entry):
+    if entry.is_file():
+        return entry.stat().st_size > 0
+    if entry.is_dir():
+        return any(child.is_file() and child.stat().st_size > 0 for child in entry.rglob('*'))
+    return False
+
+
 def fixture_versions(fixtures_dir=DEFAULT_FIXTURES):
-    """Collect all captured fixture versions per agent in server/fixtures/."""
+    """Collect all captured fixture versions per agent in server/fixtures/ with real capture files."""
     found = {agent: set() for agent in AGENT_COMMANDS}
     if not fixtures_dir.is_dir():
         return {agent: [] for agent in AGENT_COMMANDS}
     for entry in fixtures_dir.iterdir():
-        name = entry.name
+        stem = entry.stem if entry.is_file() else entry.name
         for agent in AGENT_COMMANDS:
-            match = re.match(rf'^{re.escape(agent)}_(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)', name)
-            if match:
+            match = re.match(rf'^{re.escape(agent)}_(\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.-]+)?)(?:_|$)', stem)
+            if match and _has_capture_content(entry):
                 found[agent].add(match.group(1))
     return {
         agent: sorted(versions, key=version_key)

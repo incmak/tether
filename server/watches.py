@@ -697,12 +697,22 @@ class Runner:
                         self.on_event(*event_notice)
                     except Exception:
                         LOG.exception('Outcome event callback failed for watch %s', watch_id)
+                    else:
+                        self._clear_outcome_pending(watch_id, event_notice[1][-1], event_notice[2])
                 if entry and self.status(entry).get('state') == 'Idle':
                     self._wake(watch_id)
                 elif parked_due and self.on_parked_wake is not None:
                     self._wake_parked(watch_id)
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 LOG.exception('Watch %s could not advance', watch_id)
+
+    def _clear_outcome_pending(self, watch_id, summary, event_at):
+        with self.store.locked() as data:
+            watch = data['watches'].get(watch_id)
+            pending = watch.get('outcome_pending') if watch else None
+            if pending and pending.get('summary') == summary and pending.get('event_at') == event_at:
+                watch.pop('outcome_pending', None)
+                self.store.save(data)
 
     def _observe(self, watch_id, tmux, entries):
         with self.store.locked() as data:
@@ -748,21 +758,23 @@ class Runner:
             parked = now - watch.get('missing_since', now) >= PARK_AFTER
             watch['state'] = ('parked' if parked else 'failed' if watch.get('failed') else
                               'running' if watch_id in self.child else 'backoff')
-            if watch != before:
-                save()
             event_notice = None
             if watch.get('outcome_id'):
                 if new_lines:
-                    event_notice = (self.store.public(watch), new_lines, now, False)
+                    watch['outcome_pending'] = {'summary': new_lines[-1], 'event_at': now, 'reconcile': False}
                 elif watch.get('crash_alert') and not before.get('crash_alert'):
                     msg = f"Watch {watch['id']} stopped after 5 crashes: {watch['last_error']}"
-                    event_notice = (self.store.public(watch), [msg], now, False)
-                elif watch['written'] > watch['delivered'] or watch.get('crash_alert'):
+                    watch['outcome_pending'] = {'summary': msg, 'event_at': now, 'reconcile': False}
+                elif not watch.get('outcome_pending') and (watch['written'] > watch['delivered'] or watch.get('crash_alert')):
                     latest = list(_tail(directory / 'events.log', 1)) or list(_tail(directory / 'events.1.log', 1))
                     if watch.get('crash_alert') and not latest:
                         latest = [f"Watch {watch['id']} stopped after 5 crashes: {watch['last_error']}"]
                     if latest:
-                        event_notice = (self.store.public(watch), latest, watch.get('last_event_at') or now, True)
+                        watch['outcome_pending'] = {'summary': latest[-1], 'event_at': watch.get('last_event_at') or now, 'reconcile': True}
+                if pending := watch.get('outcome_pending'):
+                    event_notice = (self.store.public(watch), [pending['summary']], pending['event_at'], pending.get('reconcile', False))
+            if watch != before:
+                save()
             entry = entries[watch['pane']] if present and self._due(watch, now) else None
             parked_due = (not present and bool(watch.get('outcome_id')) and self._parked_due(watch, now))
             return entry, event_notice, parked_due

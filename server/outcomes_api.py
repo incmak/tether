@@ -268,9 +268,10 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
                 return handler.respond(200, _enrich(record, watch_map, live, current_tmux))
             if action == 'remove':
                 oid = body.get('id')
-                removed = store.remove(oid, actor=actor)
-                watch_removed = _release_watch(watch_store, removed.get('watch_id'), oid,
-                                               keep_watch=bool(body.get('keep_watch')), actor=actor)
+                with lock:
+                    removed = store.remove(oid, actor=actor)
+                    watch_removed = _release_watch(watch_store, removed.get('watch_id'), oid,
+                                                   keep_watch=bool(body.get('keep_watch')), actor=actor)
                 return handler.respond(200, {'id': oid, 'removed': True, 'watch_removed': watch_removed})
             if action == 'watch':
                 oid = body.get('id')
@@ -288,9 +289,6 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
                 return handler.respond(200, _enrich(record, watch_map, live, current_tmux))
             if action == 'start-tab':
                 oid = body.get('id')
-                record = store.get(oid)
-                if record is None:
-                    raise outcomes.OutcomeError('Outcome not found.', 404)
                 expected_place = None
                 if body.get('session') is not None:
                     req_session = body.get('session')
@@ -298,20 +296,25 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
                     if not isinstance(req_session, str) or not isinstance(req_group, str):
                         raise outcomes.OutcomeError('Choose a valid session and stack.')
                     expected_place = (req_session, req_group)
-                watch = _watch_by_id(watch_store, record.get('watch_id'))
-                new_pane, name, agent = _start_tab_for_outcome(
-                    record, expected_place=expected_place, entries_fn=entries,
-                    folder_of=cwd, run=run, lock=lock, watch=watch, adopted=bool(watch),
-                    by_user=True, detached=False, agent_override=body.get('agent') or None, changed=changed)
-                if watch and current_tmux:
-                    with lock:
+                with lock:
+                    record = store.get(oid)
+                    if record is None:
+                        raise outcomes.OutcomeError('Outcome not found.', 404)
+                    watch = _watch_by_id(watch_store, record.get('watch_id'))
+                    new_pane, name, agent = _start_tab_for_outcome(
+                        record, expected_place=expected_place, entries_fn=entries,
+                        folder_of=cwd, run=run, lock=None, watch=watch, adopted=bool(watch),
+                        by_user=True, detached=False, agent_override=body.get('agent') or None, changed=None)
+                    if watch and current_tmux:
                         try:
                             watch_store.act({'id': watch['id']}, 'adopt',
                                             {'pane': new_pane, 'tmux': current_tmux, 'agent': agent, 'thread': None},
                                             actor=actor)
                         except watches.Refused:
                             pass
-                store.mark_spawned(oid, now())
+                    store.mark_spawned(oid, now())
+                if changed is not None:
+                    changed()
                 undo.record_tab_start(new_pane, run)
                 audit.record('outcome.start', f"Started outcome tab {name} for {oid}", actor=actor,
                              outcome_id=oid, pane=new_pane)
@@ -374,32 +377,33 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
             existing_watch_id = body.get('watch_id')
             if watch_cmd and existing_watch_id:
                 raise outcomes.OutcomeError('Give either --watch-cmd or --watch, not both.')
-            if existing_watch_id:
-                existing = _watch_by_id(watch_store, existing_watch_id)
-                if existing is None:
-                    raise outcomes.OutcomeError('Watch not found.', 404)
-                if not watches._owned(existing, owner):
-                    raise outcomes.OutcomeError('This watch belongs to another tab. Adopt it first.', 403)
-                if existing.get('outcome_id') is not None:
-                    raise outcomes.OutcomeError(
-                        f"Watch {existing_watch_id} is already linked to outcome {existing['outcome_id']}.", 409)
-            record = store.add(create_body, now(), actor=actor)
-            try:
-                if watch_cmd:
-                    watch_name = body.get('watch_name') or record['title'][:60]
-                    watch_body = {'name': watch_name, 'cmd': watch_cmd}
-                    if 'cwd' in body:
-                        watch_body['cwd'] = body['cwd']
-                    if 'min_gap' in body:
-                        watch_body['min_gap'] = body['min_gap']
-                    watch = watch_store.add(watch_body, owner, create_body.get('cwd') or cwd(entry),
-                                            now(), actor=actor, outcome_id=record['id'])
-                    record = store.set_watch(record['id'], watch['id'], now(), actor=actor)
-                elif existing_watch_id:
-                    watch_store.set_outcome(existing_watch_id, record['id'], owner=owner)
-            except (watches.Refused, outcomes.OutcomeError):
-                store.remove(record['id'])
-                raise
+            with lock:
+                if existing_watch_id:
+                    existing = _watch_by_id(watch_store, existing_watch_id)
+                    if existing is None:
+                        raise outcomes.OutcomeError('Watch not found.', 404)
+                    if not watches._owned(existing, owner):
+                        raise outcomes.OutcomeError('This watch belongs to another tab. Adopt it first.', 403)
+                    if existing.get('outcome_id') is not None:
+                        raise outcomes.OutcomeError(
+                            f"Watch {existing_watch_id} is already linked to outcome {existing['outcome_id']}.", 409)
+                record = store.add(create_body, now(), actor=actor)
+                try:
+                    if watch_cmd:
+                        watch_name = body.get('watch_name') or record['title'][:60]
+                        watch_body = {'name': watch_name, 'cmd': watch_cmd}
+                        if 'cwd' in body:
+                            watch_body['cwd'] = body['cwd']
+                        if 'min_gap' in body:
+                            watch_body['min_gap'] = body['min_gap']
+                        watch = watch_store.add(watch_body, owner, create_body.get('cwd') or cwd(entry),
+                                                now(), actor=actor, outcome_id=record['id'])
+                        record = store.set_watch(record['id'], watch['id'], now(), actor=actor)
+                    elif existing_watch_id:
+                        watch_store.set_outcome(existing_watch_id, record['id'], owner=owner)
+                except (watches.Refused, outcomes.OutcomeError):
+                    store.remove(record['id'])
+                    raise
             watch_map = {row['id']: row for row in watch_store.list()}
             return handler.respond(200, _enrich(record, watch_map, live, current_tmux))
 
@@ -411,60 +415,59 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
 
         if action == 'attach':
             oid = body.get('id')
-            record = store.get(oid)
-            if record is None:
-                raise outcomes.OutcomeError('Outcome not found.', 404)
             watch_cmd = body.get('watch_cmd')
             target_watch_id = body.get('watch_id')
-            old_watch_id = record.get('watch_id')
             if watch_cmd and target_watch_id:
                 raise outcomes.OutcomeError('Give either --watch-cmd or --watch, not both.')
-            if watch_cmd:
-                watch_name = body.get('watch_name') or record['title'][:60]
-                watch_body = {'name': watch_name, 'cmd': watch_cmd}
-                if 'cwd' in body:
-                    watch_body['cwd'] = body['cwd']
-                if 'min_gap' in body:
-                    watch_body['min_gap'] = body['min_gap']
-                watch = watch_store.add(watch_body, owner, cwd(entry), now(), actor=actor, outcome_id=oid)
-                try:
-                    record = store.set_watch(oid, watch['id'], now(), actor=actor,
-                                             cwd=body.get('cwd') or cwd(entry), agent=entry['agent'])
-                except outcomes.OutcomeError:
-                    _release_watch(watch_store, watch['id'], oid, keep_watch=False, actor=actor)
-                    raise
-                if old_watch_id and old_watch_id != watch['id']:
-                    _release_watch(watch_store, old_watch_id, oid, keep_watch=False, actor=actor)
-            elif target_watch_id:
-                existing = _watch_by_id(watch_store, target_watch_id)
-                if existing is None:
-                    raise outcomes.OutcomeError('Watch not found.', 404)
-                if existing.get('outcome_id') not in (None, oid):
-                    raise outcomes.OutcomeError(
-                        f"Watch {target_watch_id} is already linked to outcome {existing['outcome_id']}.", 409)
-                with lock:
+            with lock:
+                record = store.get(oid)
+                if record is None:
+                    raise outcomes.OutcomeError('Outcome not found.', 404)
+                old_watch_id = record.get('watch_id')
+                if watch_cmd:
+                    watch_name = body.get('watch_name') or record['title'][:60]
+                    watch_body = {'name': watch_name, 'cmd': watch_cmd}
+                    if 'cwd' in body:
+                        watch_body['cwd'] = body['cwd']
+                    if 'min_gap' in body:
+                        watch_body['min_gap'] = body['min_gap']
+                    watch = watch_store.add(watch_body, owner, cwd(entry), now(), actor=actor, outcome_id=oid)
+                    try:
+                        record = store.set_watch(oid, watch['id'], now(), actor=actor,
+                                                 cwd=body.get('cwd') or cwd(entry), agent=entry['agent'])
+                    except outcomes.OutcomeError:
+                        _release_watch(watch_store, watch['id'], oid, keep_watch=False, actor=actor)
+                        raise
+                    if old_watch_id and old_watch_id != watch['id']:
+                        _release_watch(watch_store, old_watch_id, oid, keep_watch=False, actor=actor)
+                elif target_watch_id:
+                    existing = _watch_by_id(watch_store, target_watch_id)
+                    if existing is None:
+                        raise outcomes.OutcomeError('Watch not found.', 404)
+                    if existing.get('outcome_id') not in (None, oid):
+                        raise outcomes.OutcomeError(
+                            f"Watch {target_watch_id} is already linked to outcome {existing['outcome_id']}.", 409)
                     watch_store.act({'id': target_watch_id}, 'adopt', owner, actor=actor)
                     watch_store.set_outcome(target_watch_id, oid, owner=owner)
-                try:
-                    record = store.set_watch(oid, target_watch_id, now(), actor=actor, agent=entry['agent'])
-                except outcomes.OutcomeError:
-                    watch_store.set_outcome(target_watch_id, None, expected_outcome=oid)
-                    raise
-                if old_watch_id and old_watch_id != target_watch_id:
-                    _sync_watch_link(watch_store, old_watch_id, None, oid)
-            else:
-                if not old_watch_id:
-                    raise outcomes.OutcomeError('This outcome has no watch yet. Pass --watch-cmd or --watch.')
-                existing = _watch_by_id(watch_store, old_watch_id)
-                if existing is None:
-                    raise outcomes.OutcomeError('Linked watch no longer exists. Pass --watch-cmd to create a new one.', 404)
-                if existing.get('outcome_id') not in (None, oid):
-                    raise outcomes.OutcomeError(
-                        f"Watch {old_watch_id} is linked to outcome {existing['outcome_id']}.", 409)
-                with lock:
+                    try:
+                        record = store.set_watch(oid, target_watch_id, now(), actor=actor, agent=entry['agent'])
+                    except outcomes.OutcomeError:
+                        watch_store.set_outcome(target_watch_id, None, expected_outcome=oid)
+                        raise
+                    if old_watch_id and old_watch_id != target_watch_id:
+                        _sync_watch_link(watch_store, old_watch_id, None, oid)
+                else:
+                    if not old_watch_id:
+                        raise outcomes.OutcomeError('This outcome has no watch yet. Pass --watch-cmd or --watch.')
+                    existing = _watch_by_id(watch_store, old_watch_id)
+                    if existing is None:
+                        raise outcomes.OutcomeError('Linked watch no longer exists. Pass --watch-cmd to create a new one.', 404)
+                    if existing.get('outcome_id') not in (None, oid):
+                        raise outcomes.OutcomeError(
+                            f"Watch {old_watch_id} is linked to outcome {existing['outcome_id']}.", 409)
                     watch_store.act({'id': old_watch_id}, 'adopt', owner, actor=actor)
                     watch_store.set_outcome(old_watch_id, oid, owner=owner)
-                record = store.set_watch(oid, old_watch_id, now(), actor=actor, agent=entry['agent'])
+                    record = store.set_watch(oid, old_watch_id, now(), actor=actor, agent=entry['agent'])
             watch_map = {row['id']: row for row in watch_store.list()}
             return handler.respond(200, _enrich(record, watch_map, live, current_tmux))
 
@@ -476,9 +479,10 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
 
         if action == 'remove':
             oid = body.get('id')
-            removed = store.remove(oid, actor=actor)
-            watch_removed = _release_watch(watch_store, removed.get('watch_id'), oid,
-                                           keep_watch=bool(body.get('keep_watch')), actor=actor)
+            with lock:
+                removed = store.remove(oid, actor=actor)
+                watch_removed = _release_watch(watch_store, removed.get('watch_id'), oid,
+                                               keep_watch=bool(body.get('keep_watch')), actor=actor)
             return handler.respond(200, {'id': oid, 'removed': True, 'watch_removed': watch_removed})
 
         raise outcomes.OutcomeError('Unknown outcome action.')
