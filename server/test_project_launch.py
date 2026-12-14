@@ -936,6 +936,42 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(data['hookEventName'], 'SessionStart')
         self.assertIn('Use pnpm.', data['additionalContext'])
 
+    def test_hook_and_codex_deliver_and_count_only_new_tab_shared_exposures(self):
+        import lessons
+        self.enterContext(mock.patch.object(paths, 'CACHE', self.temp / 'cache'))
+        other = '012345abcdef'
+        (self.temp / 'tether/projects' / other).mkdir(parents=True)
+        win = lessons.add_win(other, 'Span matching raised recall from 21% to 88%.', '344 prompts')['win']
+        lessons.promote_win(other, win['id'])
+
+        env = dict(os.environ, TETHER_HOME=str(self.temp / 'tether'),
+                   MOBILE_TMUX_CONFIG=str(paths.CONFIG), MOBILE_TMUX_CACHE=str(paths.CACHE),
+                   TMUX_PANE='%11')
+        for source, expect_shared in (('startup', True), ('resume', False), ('compact', False),
+                                      ('clear', False), ('startup', True)):
+            payload = json.dumps({'source': source, 'session_id': 'claude-sess-1'})
+            out = subprocess.run([sys.executable, str(HERE / 'project_launch.py'), 'hook', PID],
+                                 input=payload, capture_output=True, text=True, env=env, timeout=10)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            ctx = json.loads(out.stdout)['hookSpecificOutput']['additionalContext']
+            self.assertEqual('## Shared lessons and wins' in ctx, expect_shared, source)
+        # Delivery matches exposure 1:1; duplicate startup for same session_id counts once.
+        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 1)
+
+        # Codex resume/fork omits the shared section and logs no exposure.
+        for argv in (['resume', '--last'], ['fork', '--last']):
+            args = project_launch.codex_args(PID, argv)
+            self.assertNotIn('## Shared lessons and wins', tomllib.loads(args[1])['developer_instructions'])
+        # Bare codex_args() builds the shared section without logging an exposure before exec.
+        callbacks = []
+        args = project_launch.codex_args(PID, [], on_shared=callbacks.append)
+        self.assertIn('## Shared lessons and wins', tomllib.loads(args[1])['developer_instructions'])
+        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 1)
+        self.assertEqual(len(callbacks), 1)
+        # Firing the deferred callback right before exec records the exposure.
+        callbacks[0]()
+        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 2)
+
     def test_codex_browser_note_with_and_without_project(self):
         for pid in (None, PID):
             for enabled in (False, True):

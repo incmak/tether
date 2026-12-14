@@ -744,6 +744,16 @@ def _note_parts(pid, level, repository=None):
     return parts
 
 
+def _shared_parts(pid):
+    """Small capped block of confirmed Keep lessons and verified wins from other projects."""
+    import lessons  # lessons imports this module
+    try:
+        section, items = lessons.format_shared(pid)
+    except (OSError, ValueError):
+        return [], []
+    return ([((3, 1), section)], items) if section else ([], [])
+
+
 def _group_parts(group, home):
     """A stack's identity and guidance, its separate notes block in reading order, and its rendered revision."""
     gpid, name = group['pid'], group['name']
@@ -767,30 +777,38 @@ def _settings_snapshot(pid, home):
     return _read_settings(pid, lambda data: (data, _read(bundle(pid) / 'INSTRUCTIONS.md'), _pins(pid, home)))
 
 
-def render_with_revision(pid, agent='claude', home=None, group=None, backlog_project=None):
+def render_with_revision(pid, agent='claude', home=None, group=None, backlog_project=None, *,
+                         include_shared=True, record_shared=False, session='', pane='', on_shared=None):
     """Return (rendered prompt, '@project_rev' mark captured from the exact rendered snapshot(s))."""
     settings = _settings_snapshot(pid, home)
     group_rev = [None]
-    prompt, _ = _render(pid, settings, home, group, backlog_project, group_rev=group_rev)
+    prompt, _ = _render(pid, settings, home, group, backlog_project, group_rev=group_rev,
+                        agent=agent, include_shared=include_shared, record_shared=record_shared,
+                        session=session, pane=pane, on_shared=on_shared)
     mark = f'{pid}:{settings[0]["revision"]}'
     if group and group_rev[0] is not None:
         mark += f'+{group["pid"]}:{group_rev[0]}'
     return prompt, mark
 
 
-def render(pid, agent='claude', home=None, group=None, backlog_project=None):
+def render(pid, agent='claude', home=None, group=None, backlog_project=None, *,
+           include_shared=True, record_shared=False, session='', pane='', on_shared=None):
     """The text an agent gets. Reading never makes the bundle folder.
     group: {'pid', 'name'} for a tab in a group (groups.py). Stack notes follow the project notes.
     Tether's rules are always whole. The budget goes to the rest by priority: the project name and stack identity,
-    then user instructions and pins, then the open backlog, then the newest excerpts across project and stack,
-    then other note titles. With a repository, excerpt only matching and explicitly shared project notes. Output keeps its reading order.
+    then user instructions and pins, then the open backlog, then shared wins and Keep lessons from other projects,
+    then the newest excerpts across project and stack, then other note titles. With a repository, excerpt only
+    matching and explicitly shared project notes. Output keeps its reading order.
     backlog_project: the agent's repository name (backlog.project_name). With it, the open backlog items for the inbox
     and that project are listed. The project preview has no tab, so it passes none."""
-    prompt, _ = _render(pid, _settings_snapshot(pid, home), home, group, backlog_project)
+    prompt, _ = _render(pid, _settings_snapshot(pid, home), home, group, backlog_project,
+                        agent=agent, include_shared=include_shared, record_shared=record_shared,
+                        session=session, pane=pane, on_shared=on_shared)
     return prompt
 
 
-def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=None):
+def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=None,
+            agent='claude', include_shared=True, record_shared=False, session='', pane='', on_shared=None):
     """Build the prompt and count the characters that do not use the project budget."""
     data, instructions_text, pinned = settings
     text = instructions_text.strip()
@@ -874,19 +892,32 @@ def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=
             shown = ''.join(f'- {item}\n' for item in items)  # backlog.summary bounds each line
             more = f'{count - len(items)} more: run `list`.\n' if count > len(items) else ''
             waiting.append(((3, 0), f'\n### Open backlog items ({count})\n{shown}{more}'))
+    shared, shared_items = _shared_parts(pid) if include_shared else ([], [])
     project_notes = _note_parts(pid, 'Project', backlog_project)
     rules = ''.join(fixed)
     fixed_chars = len(heading) + len(intro) + len(rules) + len(tools)
     limit = min(data['budget'], BUDGET_MAX - fixed_chars)
-    fitted = _fit(content + waiting + project_notes + stack_notes, limit)
+    fitted = _fit(content + waiting + shared + project_notes + stack_notes, limit)
     # Keep the project name on the heading line and the backlog list under its own heading.
     title = ''.join(fitted[:1])
     main_end = len(content)
     backlog_end = main_end + len(waiting)
+    shared_end = backlog_end + len(shared)
     main = ''.join(fitted[1:main_end])
     open_items = ''.join(fitted[main_end:backlog_end])
-    extra = ''.join(fitted[backlog_end:])
-    prompt = heading + title + intro + main + rules + open_items + tools + extra
+    shared_text = ''.join(fitted[backlog_end:shared_end])
+    extra = ''.join(fitted[shared_end:])
+    if (record_shared or on_shared is not None) and shared_items and shared_text:
+        shown_items = [item for item in shared_items if f'({item["id"]}' in shared_text]
+        if shown_items:
+            def log_shared(p=pid, a=agent, items=shown_items, size=len(shared_text), s=session, pn=pane):
+                import lessons  # lessons imports this module
+                lessons.record_exposure(p, a, items, size, session=s, pane=pn)
+            if on_shared is not None:
+                on_shared(log_shared)
+            else:
+                log_shared()
+    prompt = heading + title + intro + main + rules + open_items + tools + shared_text + extra
     return prompt, fixed_chars
 
 

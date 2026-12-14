@@ -863,6 +863,8 @@ class Learning(Base):
             for level in range(6):
                 text = autonomy.rules({'level': level, 'source': 'project'}, PID, agent, prompt='wrong again?')
                 self.assertIn('Learn from feedback.', text)
+                self.assertIn('propose-global ID', text)
+                self.assertIn('win --proof', text)
                 self.assertNotIn(avoid['id'], text, 'the lessons are not part of the standing rules')
                 self.assertEqual('Do this as well as your own memory.' in text, agent == 'claude')
                 needles = [autonomy.RULES[level], 'Learn from feedback.', 'This message may correct',
@@ -922,9 +924,11 @@ class Learning(Base):
     def test_api_learning_keys_and_all_user_actions(self):
         review = {'due': False, 'reason': None, 'new': 0, 'disputed': 0, 'total': 0}
         limits = {'project': 60, 'global': 30}
-        self.assertEqual(autonomy.state()['learning'], {'enabled': True, 'global': [], 'review': review, 'limits': limits})
-        self.assertEqual(autonomy.state(PID)['learning'], {'enabled': True, 'global': [], 'review': review, 'limits': limits,
-                                                          'lessons': [], 'path': str(lessons.path(PID))})
+        self.assertEqual(autonomy.state()['learning'], {'enabled': True, 'global': [], 'global_wins': [],
+                                                        'review': review, 'limits': limits})
+        self.assertEqual(autonomy.state(PID)['learning'], {'enabled': True, 'global': [], 'global_wins': [],
+                                                           'review': review, 'limits': limits,
+                                                           'lessons': [], 'wins': [], 'path': str(lessons.path(PID))})
         row = self.add()
         route = autonomy.PATH + '/lessons'
         self.assertTrue(autonomy.handles(route))
@@ -954,6 +958,13 @@ class Learning(Base):
         handler = Handler(route, {'remove_global': row['id']})
         autonomy.post(handler)
         self.assertEqual((handler.status, handler.body['learning']['global']), (200, []))
+        win = lessons.add_win(PID, 'Span matching raised recall from 21% to 88%.', '344 prompts')['win']
+        handler = Handler(route, {'project': PID, 'remove_win': win['id']})
+        autonomy.post(handler)
+        self.assertEqual((handler.status, handler.body['learning']['wins']), (200, []))
+        handler = Handler(route, {'project': PID, 'promote_win': win['id']})
+        autonomy.post(handler)
+        self.assertEqual((handler.status, handler.body['error']), (404, 'That verified win is gone.'))
 
     def test_prompt_sections_ids_disputes_and_quote_stays_private(self):
         row = lessons.add(PID, 'When tests fail, inspect each error.', 'avoid', 'user', 'codex',
@@ -1132,6 +1143,22 @@ class LessonApproval(PasskeyCase):
             self.assertEqual(handler.status, 200, handler.body)
             self.assertEqual(lessons.global_entries()[0]['source'], 'reviewer')
             self.assertEqual(lessons.entries(PID), [])
+
+            win = lessons.add_win(PID, 'Span matching raised recall from 21% to 88%.', '344 prompts')['win']
+            win_payload = {'project': PID, 'promote_win': win['id']}
+            handler = PasskeyHandler(route, win_payload)
+            autonomy.post(handler)
+            self.assertEqual((handler.status, handler.body['approval']), (403, 'required'))
+            self.assertEqual(lessons.global_wins(), [])
+            win_proof = self.assertion('lesson-promote', win_payload)
+            handler = PasskeyHandler(route, dict(win_payload, approval=win_proof))
+            autonomy.post(handler)
+            self.assertEqual(handler.status, 200, handler.body)
+            self.assertEqual([item['id'] for item in lessons.global_wins()], [win['id']])
+            self.assertEqual(lessons.wins(PID), [])
+            handler = PasskeyHandler(route, {'remove_global_win': win['id']})
+            autonomy.post(handler)
+            self.assertEqual((handler.status, lessons.global_wins()), (200, []))
 
 
 if __name__ == '__main__':

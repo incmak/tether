@@ -834,5 +834,61 @@ class ProjectTests(unittest.TestCase):
         projects_api.get(listed, Run())
         self.assertEqual((listed.status, [row['id'] for row in listed.body['entries']]), (200, [entry['id']]))
 
+    def test_shared_keeps_and_wins_appear_capped_and_respect_budget_and_preview(self):
+        import lessons
+        self.enterContext(mock.patch.object(paths, 'CONFIG', self.home.parent / 'config'))
+        self.enterContext(mock.patch.object(paths, 'CACHE', self.home.parent / 'cache'))
+        other = '012345abcdef'
+        (paths.TETHER / 'projects' / other).mkdir(parents=True)
+        projects.set_name(other, 'OtherProj')
+        keep = lessons.add(other, 'When measuring parsers, use versioned real fixtures.', 'keep', 'user', 'claude')['lesson']
+        lessons.keep(other, keep['id'])
+        lessons.promote(other, keep['id'])
+        win = lessons.add_win(other, 'Span matching raised recall from 21% to 88%.', '344 prompts')['win']
+        lessons.promote_win(other, win['id'])
+
+        # Project preview and plain render() show the section without logging a tab exposure or creating PID's folder.
+        preview = projects.state(PID, self.home)['preview']
+        self.assertIn('\n## Shared lessons and wins\n', preview)
+        self.assertIn(f'- Keep ({keep["id"]}): {keep["text"]}', preview)
+        self.assertIn(f'- Win ({win["id"]}, OtherProj): {win["text"]} (verified: {win["proof"]})', preview)
+        self.assertFalse(projects.bundle(PID).exists())
+        self.assertIn(win['id'], projects.render(PID, 'claude', home=self.home))
+        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 0)
+
+        # New-tab renders (record_shared=True) log exposures and survive many project notes (priority 3 vs 4).
+        for at in range(10):
+            projects.write_note(PID, f'n{at}.md', f'# Note {at}\n' + f'body {at} ' * 120)
+        for index, agent in enumerate(('claude', 'codex', 'antigravity')):
+            rendered = projects.render(PID, agent, home=self.home, record_shared=True, session=f's-{index}')
+            self.assertIn('## Shared lessons and wins', rendered)
+            self.assertIn(win['id'], rendered)
+            self.assertLess(rendered.index('## Tether tools'), rendered.index('## Shared lessons and wins'))
+            self.assertLess(rendered.index('## Shared lessons and wins'), rendered.index('### Project notes'))
+        _, mark = projects.render_with_revision(PID, 'antigravity', home=self.home, record_shared=True, session='s-3')
+        self.assertTrue(mark.startswith(f'{PID}:'))
+        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 4)
+
+        # Damaged UTF-8 in exposure log above trim threshold must never break render().
+        lessons.exposure_path().write_bytes(b'\xff\xfe\x00corrupt\n' * 10)
+        with mock.patch.object(lessons, 'EXPOSURE_TRIM_BYTES', 10):
+            recovered = projects.render(PID, 'claude', home=self.home, record_shared=True, session='s-4')
+        self.assertIn('## Shared lessons and wins', recovered)
+        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 1)
+
+        # Tight budget with large instructions drops shared items and logs no exposure for them.
+        projects.set_budget(PID, 1000, projects.meta(PID)['revision'])
+        projects.set_instructions(PID, 'Use pnpm.\n' * 300, projects.meta(PID)['revision'])
+        tight = projects.render(PID, 'claude', home=self.home, record_shared=True, session='s-5')
+        self.assertNotIn(win['id'], tight)
+        self.assertNotIn(keep['id'], tight)
+        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 1)
+
+        # Turning learning off removes the shared section completely.
+        projects.set_budget(PID, 4000, projects.meta(PID)['revision'])
+        projects.set_instructions(PID, 'Short.', projects.meta(PID)['revision'])
+        lessons.set_enabled(False)
+        self.assertNotIn('## Shared lessons and wins', projects.render(PID, 'claude', home=self.home))
+
 if __name__ == '__main__':
     unittest.main()

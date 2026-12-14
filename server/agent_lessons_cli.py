@@ -38,7 +38,14 @@ def arguments(argv):
     dispute = actions.add_parser('dispute')
     dispute.add_argument('id')
     dispute.add_argument('reason')
+    win = actions.add_parser('win')
+    win.add_argument('--proof', '--verified', dest='proof', required=True)
+    win.add_argument('--new', dest='force_new', action='store_true')
+    win.add_argument('text')
     actions.add_parser('list')
+    actions.add_parser('shared')
+    stats = actions.add_parser('stats')
+    stats.add_argument('--days', type=int, default=14)
     return parser.parse_args(argv)
 
 
@@ -73,7 +80,14 @@ def main(argv=None):
             print(json.dumps({'status': 'off'}))
             return 8
         if args.action == 'list':
-            result = {'lessons': lessons.entries(pid)}
+            result = {'lessons': lessons.entries(pid), 'wins': lessons.wins(pid)}
+        elif args.action == 'shared':
+            result = {'items': lessons.shared_for_project(pid)}
+        elif args.action == 'stats':
+            result = lessons.measure(days=args.days)
+        elif args.action == 'win':
+            text = sys.stdin.read() if args.text == '-' else args.text
+            result = lessons.add_win(pid, text, args.proof, agent, args.force_new, tab=tab, pane=pane)
         elif args.action == 'propose':
             text = sys.stdin.read() if args.text == '-' else args.text
             result = lesson_candidates.propose(pid, text, args.kind, agent, quote=args.quote, tab=tab, pane=pane)
