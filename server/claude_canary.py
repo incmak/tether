@@ -516,7 +516,12 @@ def _finish(state, result, directory, now, *, cleanup_pending=False, only=None, 
         if count < ATTEMPTS:
             _save(state, profile)
             return
-    targets = {version, tested} if tested and status != 'inconclusive' else {version}
+    mismatch = bool(result.get('screens_version') and result.get('tab_version')
+                    and result['screens_version'] != result['tab_version'])
+    if status == 'refused' and mismatch and tested:
+        targets = {tested}
+    else:
+        targets = {version, tested} if tested and status != 'inconclusive' else {version}
     owner = tested if tested in targets else version
     checked = state['checked']
     prior_items = {target: checked.get(target, {}).get('item') for target in targets}
@@ -527,7 +532,8 @@ def _finish(state, result, directory, now, *, cleanup_pending=False, only=None, 
                 open_items.add(ref)
         except (OSError, backlog.ProjectError):
             open_items.add(ref)  # Keep the old item when the backlog cannot be read: no duplicate item.
-    item = next((prior_items[target] for target in (owner, version) if prior_items[target] in open_items), None)
+    item = next((prior_items[target] for target in (owner, version)
+                 if target in prior_items and prior_items[target] in open_items), None)
     for target in targets:
         record = dict(at=now, result=status, dir=result['dir'])
         if prior_items[target] in open_items:
@@ -1185,11 +1191,16 @@ class Trial:
                 record = _registry(self.pane, thread, self.work)
                 tested = version_of(entry.get('agent_version')) or version_of(record.get('version'))
                 if tested and chat.get('thread') == thread:
-                    self.result['tested_version'] = tested
-                    return thread, agents.claude_transcript(record.get('cwd', str(self.work)), thread), chat
+                    return thread, agents.claude_transcript(record.get('cwd', str(self.work)), thread), chat, tested
 
         try:
-            self.thread, self.transcript, chat = self.poll(90, claude, 'Claude did not register a writable conversation and version')
+            self.thread, self.transcript, chat, tested = self.poll(
+                90, claude, 'Claude did not register a writable conversation and version')
+            screens_version = self.result.get('screens_version')
+            if screens_version and screens_version != tested:
+                self.result['tab_version'] = tested
+                raise CanaryError(f'Claude version changed between screen check ({screens_version}) and tab ({tested})')
+            self.result['tested_version'] = tested
             if not self.idle(chat):
                 raise CanaryError('Claude did not open its normal input box')
             terminal_input.empty_prompt(dict(id=self.pane, agent='claude'), run=self.run, read_only=True)
@@ -1637,10 +1648,15 @@ class Trial:
 
     def exercise(self, only):
         if self.result.get('screens'):
-            self.screen_check(self.result['screens'], self.result['version'], self.directory, parent=self.work)
-            found = next(iter(self.result['screens'].values())).get('version')
-            if found and found != self.result['version'] and not self.result['tested_version']:
-                self.result['tested_version'] = found  # the question trial sets it again from its tab
+            try:
+                self.screen_check(self.result['screens'], self.result['version'], self.directory, parent=self.work)
+            finally:
+                found = next((version_of(row.get('version')) for row in self.result['screens'].values()
+                              if version_of(row.get('version'))), None)
+                if found:
+                    self.result['screens_version'] = found
+                    if not self.result['tested_version']:
+                        self.result['tested_version'] = found
         if only == 'screens':
             return
         self.start()
@@ -1680,6 +1696,10 @@ def _run(profile, version, *, run, request, clock, wait, now, observed, only=Non
                     raise CanaryError('A canary is already running')
                 if only and not running.get('only'):
                     raise CanaryError('A normal canary needs recovery before starting a developer check')
+                if only == 'screens' and running.get('only') != 'screens':
+                    raise CanaryError(
+                        f'An interrupted canary tab needs recovery: run --version {version} --only model first, '
+                        'then retry screens')
                 _interrupted(state, now(), run=run, profile=profile)
                 if state['running']:
                     raise CanaryError('could not remove canary pane')

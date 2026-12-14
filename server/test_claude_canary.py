@@ -1651,3 +1651,145 @@ class CanaryTest(unittest.TestCase):
         result, _ = self.run_canary(only='model')
         self.assertEqual(result['screens'], {})
         self.screen_check.assert_not_called()
+
+    def test_only_screens_does_not_recover_an_interrupted_model_run(self):  # B1494
+        tmux = Mock(side_effect=AssertionError('real tmux'))
+        self.kill.side_effect = ProcessLookupError
+        with canary._state() as state:
+            interrupted = dict(version=VERSION, pid=1, started=0, process_start='gone', only='model',
+                               session='tether-canary-model', server_pid=SERVER_PID,
+                               work=str(self.root / 'nowork'),
+                               directory=canary._result_dir(VERSION, self.clock()).name,
+                               result=canary.CLAUDE.result(VERSION, self.root, only='model'))
+            state['running'] = interrupted
+            canary._save(state)
+        with patch.object(canary, '_connection', side_effect=AssertionError('Tether server')), \
+                self.assertRaises(canary.CanaryError) as raised:
+            canary.run(VERSION, run=tmux, clock=self.clock, wait=lambda _: None, now=self.clock, only='screens')
+        self.assertIn(f'run --version {VERSION} --only model', str(raised.exception))
+        self.assertIn('retry screens', str(raised.exception))
+        tmux.assert_not_called()
+        self.assertEqual(self.state()['running'], interrupted)
+
+        # An interrupted screens run is still recovered by --only screens without touching real tmux.
+        with canary._state() as state:
+            state['running'] = dict(interrupted, only='screens',
+                                    result=canary.CLAUDE.result(VERSION, self.root, only='screens'))
+            canary._save(state)
+        with patch.object(canary, '_connection', side_effect=AssertionError('Tether server')):
+            result = canary.run(VERSION, run=tmux, clock=self.clock, wait=lambda _: None, now=self.clock,
+                                only='screens')
+        self.assertEqual(result['result'], 'pass')
+        tmux.assert_not_called()
+
+    def test_full_run_keeps_screen_version_when_tab_version_differs(self):  # B1494
+        for name, screen_ver, tab_ver, refuse in (
+            ('screen newer than tab', '2.1.345', VERSION, False),
+            ('tab newer than screen', VERSION, '2.1.345', False),
+            ('screen refused before tab changed', '2.1.345', VERSION, True),
+        ):
+            with self.subTest(name), patch.object(paths, 'CACHE', self.root / name.replace(' ', '-')):
+                self.items.clear()
+                canary.backlog.add.reset_mock()
+
+                def check_screens(rows, version, directory, parent=None, sv=screen_ver, do_refuse=refuse):
+                    _screens_pass(rows, version, directory)
+                    for row in rows.values():
+                        row['version'] = sv
+                    if do_refuse:
+                        rows['trust-47'].update(status='refused', reason='Tether reads the trust card as read-only')
+                    return rows
+
+                self.screen_check.side_effect = check_screens
+                result, _ = self.run_canary(version=tab_ver)
+                self.assertEqual(result['result'], 'refused' if refuse else 'inconclusive')
+                self.assertEqual(result['screens_version'], screen_ver)
+                self.assertEqual(result['tab_version'], tab_ver)
+                self.assertEqual(result['tested_version'], screen_ver)
+                self.assertEqual({row['version'] for row in result['screens'].values()}, {screen_ver})
+                self.assertTrue(any(screen_ver in issue and tab_ver in issue for issue in result['issues']))
+                if refuse:
+                    self.assertIn(f'Claude Code {screen_ver} changed the permission or trust card',
+                                  canary.backlog.add.call_args.args[0])
+                    checked = self.state()['checked']
+                    self.assertEqual(set(checked), {screen_ver})
+                    self.assertEqual(checked[screen_ver]['versions'], [screen_ver])
+                else:
+                    self.assertEqual(self.state()['checked'], {})
+
+        # Matching versions across screen check and tab still pass and record both requested and tested versions.
+        with self.subTest('matching versions'), patch.object(paths, 'CACHE', self.root / 'matching'):
+            def check_same(rows, version, directory, parent=None):
+                _screens_pass(rows, version, directory)
+                for row in rows.values():
+                    row['version'] = '2.1.345'
+                return rows
+
+            self.screen_check.side_effect = check_same
+            result, _ = self.run_canary(version='2.1.345')
+            self.assertEqual(result['result'], 'pass')
+            self.assertEqual(result['screens_version'], '2.1.345')
+            self.assertEqual(result['tested_version'], '2.1.345')
+            self.assertNotIn('tab_version', result)
+            self.assertEqual(set(self.state()['checked']), {VERSION, '2.1.345'})
+
+    def test_mismatched_screen_refusal_keeps_tab_version_retryable_and_ignores_tab_item(self):  # B1494 r1 #1
+        def refuse_screens(rows, version, directory, parent=None):
+            _screens_pass(rows, version, directory)
+            for row in rows.values():
+                row['version'] = '2.1.345'
+            rows['trust-47'].update(status='refused', reason='Tether reads the trust card as read-only')
+            return rows
+
+        self.screen_check.side_effect = refuse_screens
+        with self.subTest('observer retries tab version'), patch.object(paths, 'CACHE', self.root / 'retry-tab'):
+            self.items.clear()
+            canary.backlog.add.reset_mock()
+            self.spawn.reset_mock()
+            canary.main(['enable'])
+            result, _ = self.run_canary(version=VERSION)
+            self.assertEqual(result['result'], 'refused')
+            self.assertEqual(set(self.state()['checked']), {'2.1.345'})
+            self.observe(dict(id='%9', agent='claude', agent_version=VERSION))
+            self.spawn.assert_called_once()
+            self.assertEqual(self.spawn.call_args.args[0][-2:], ['--version', VERSION])
+
+        with self.subTest('open tab item does not suppress screen alert'), \
+                patch.object(paths, 'CACHE', self.root / 'prior-tab-item'):
+            self.items = ['B900']
+            canary.backlog.add.reset_mock()
+            prior = dict(at=1, result='refused', dir='earlier', item='B900')
+            with canary._state() as state:
+                state['checked'][VERSION] = prior
+                canary._save(state)
+            result, _ = self.run_canary(version=VERSION)
+            self.assertEqual(result['result'], 'refused')
+            checked = self.state()['checked']
+            self.assertEqual(checked[VERSION], prior)
+            self.assertEqual(checked['2.1.345']['result'], 'refused')
+            self.assertNotEqual(checked['2.1.345']['item'], 'B900')
+            self.assertEqual(checked['2.1.345']['versions'], ['2.1.345'])
+            self.assertEqual(checked['2.1.345']['fix'], {'state': 'pending'})
+            canary.backlog.add.assert_called_once()
+            self.assertIn('Claude Code 2.1.345 changed the permission or trust card',
+                          canary.backlog.add.call_args.args[0])
+
+    def test_sigterm_during_screen_check_keeps_screen_version_for_alert_and_fix(self):  # B1494 r1 #2
+        def interrupted_refusal(rows, version, directory, parent=None):
+            for row in rows.values():
+                row['version'] = '2.1.346'
+            rows['permission-120'].update(status='refused', reason='Tether reads the permission card as read-only')
+            raise canary.claude_screen_canary.Terminated('SIGTERM')
+
+        self.screen_check.side_effect = interrupted_refusal
+        with self.assertRaises(canary.claude_screen_canary.Terminated):
+            self.run_canary()
+        last = self.state()['last']
+        self.assertEqual(last['result'], 'refused')
+        self.assertEqual(last['screens_version'], '2.1.346')
+        self.assertEqual(last['tested_version'], '2.1.346')
+        canary.backlog.add.assert_called_once()
+        self.assertIn('Claude Code 2.1.346 changed the permission or trust card',
+                      canary.backlog.add.call_args.args[0])
+        self.assertEqual(self.state()['checked']['2.1.346']['fix'], {'state': 'pending'})
+        self.assertNotIn('fix', self.state()['checked'].get(VERSION, {}))
