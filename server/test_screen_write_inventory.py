@@ -9,6 +9,8 @@ WRITES = {
     'codex_queue:_logical_line_starts.move': ('A', '/unqueue on a Codex pane, inside pull_back.'),
     'codex_queue:pull_back': ('A', '/unqueue on a Codex pane. Runs under SEND_LOCK and screen_write.'),
     'claude_dialog:act.press': ('A', '/dialog'),
+    'claude_screen_canary:_card': ('C', 'The screen canary types its prompt into its own Claude on its own tmux socket, '
+                                   'with a throwaway HOME and a local fake API. It never answers a card (B1482).'),
     'claude_dialog:act.type_text': ('A', '/dialog'),
     'continuations:start': ('C', 'Starts a continuation in a new shell pane.'),
     'delegate:launch_in': ('C', 'Launches an agent in a verified shell pane.'),

@@ -12,3 +12,7 @@ with Tab ("tab to amend · esc to cancel").
 - `btw_answer_*`: `/btw test` with a finished answer.
 - `tasks_list_two_*`: `/tasks` with two background shells. At 47 columns Claude drops the "↑/↓ to navigate" hint.
 - `tasks_detail_one_*`: `/tasks` detail of one shell. At 47 columns "enter/space to close" wraps.
+- `trust_*`: the folder-trust card at first start in a new folder (B1482, from `claude_screen_canary.py`). The folder
+  sat inside a folder with a `.git` entry, so the card names "the repository". `/srv/user` replaces the home folder
+  (same length, so the wrap is unchanged).
+- `canary_permission_*`: the Bash permission card the screen canary opens (`mkdir -p canary-out && true`), same scrub.

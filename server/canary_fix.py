@@ -63,7 +63,7 @@ def result_path(directory):
 
 
 def refused_rows(result):
-    return {case: row for group in ('asks', 'model', 'cases') for case, row in result.get(group, {}).items()
+    return {case: row for group in ('asks', 'model', 'screens', 'cases') for case, row in result.get(group, {}).items()
             if row['status'] == 'refused'}
 
 

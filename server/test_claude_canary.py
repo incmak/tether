@@ -17,6 +17,7 @@ from uuid import uuid4
 
 import agents
 from backlog import is_open as backlog_item_is_open
+import canary_fix
 import claude_canary as canary
 import paths
 import push
@@ -449,6 +450,12 @@ class World:
         return {'accepted': True}
 
 
+def _screens_pass(rows, version, directory, parent=None):
+    for row in rows.values():
+        row.update(status='pass', reason='')
+    return rows
+
+
 class CanaryTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -459,6 +466,7 @@ class CanaryTest(unittest.TestCase):
         self.enterContext(patch.object(agents, 'HOME', home))
         self.enterContext(patch.object(paths, 'SCOPE_TMUX', False))
         self.bridge_enabled = self.enterContext(patch.object(canary.ask_bridge, 'enabled', return_value=False))
+        self.screen_check = self.enterContext(patch.object(canary.Trial, 'screen_check', side_effect=_screens_pass))
         self.clock = Clock()
         self.items = []
         self.enterContext(patch.object(canary.backlog, 'add', side_effect=self.add))
@@ -632,8 +640,9 @@ class CanaryTest(unittest.TestCase):
             result['asks'] = dict(first=dict(status='pass', path='hook'), second=dict(status='pass', path='screen'),
                                   retry=dict(status='skipped', path='hook'))
             result['model']['model-120']['status'] = 'pass'
+            _screens_pass(result['screens'], VERSION, directory)
             canary._finish(state, result, directory, self.clock())
-        self.assertIn('2 cards passed (hook 1, screen 1), 1 model checks passed, 2 skipped',
+        self.assertIn('2 cards passed (hook 1, screen 1), 1 model checks passed, 4 screen checks passed, 2 skipped',
                       (canary._store() / 'log.txt').read_text())
 
     def test_interrupted_runner_reclaims_only_owned_panes_and_safe_work(self):
@@ -730,7 +739,7 @@ class CanaryTest(unittest.TestCase):
             self.assertEqual(result['model'][f'model-{width}'],
                              {'status': 'pass', 'reason': '', 'seconds': 1, 'from': 'Haiku', 'to': 'Sonnet',
                               'to_confirm': False, 'back_confirm': False})
-        self.assertIn(f'{VERSION} pass 15 cards passed (screen path), 1 model checks passed, 2 skipped',
+        self.assertIn(f'{VERSION} pass 15 cards passed (screen path), 1 model checks passed, 4 screen checks passed, 2 skipped',
                       (canary._store() / 'log.txt').read_text())
         self.assertEqual(world.model, '1')
         self.assertEqual(len([cmd for cmd in world.commands if cmd[-1].startswith('kill-pane -t ')]), 3)
@@ -1123,7 +1132,7 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(answers[0]['answers'], {plain['question']: plain['options'][0]['label'],
                                                 multi['question']: [multi['options'][0]['label']]})
         self.assertTrue({'key', 'menu', 'pick'}.isdisjoint(endpoint for _, endpoint, _ in world.writes))
-        self.assertIn('16 cards passed (hook path), 1 model checks passed, 1 skipped',
+        self.assertIn('16 cards passed (hook path), 1 model checks passed, 4 screen checks passed, 1 skipped',
                       (canary._store() / 'log.txt').read_text())
 
     def test_rejected_previews_retry_on_both_paths_and_count_as_skipped(self):
@@ -1154,7 +1163,7 @@ class CanaryTest(unittest.TestCase):
                 self.assertEqual(labels.count(label), 1)
                 self.assertEqual(self.items, [])
                 self.assertNotIn('alert', self.state()['checked'][version])
-                self.assertIn(f'{VERSION} pass 12 cards passed ({path} path), 1 model checks passed, 5 skipped',
+                self.assertIn(f'{VERSION} pass 12 cards passed ({path} path), 1 model checks passed, 4 screen checks passed, 5 skipped',
                               (canary._store() / 'log.txt').read_text().splitlines()[-1])
 
     def test_previews_dropped_after_an_earlier_rejection_are_skipped(self):
@@ -1567,3 +1576,78 @@ class CanaryTest(unittest.TestCase):
         self.assertEqual(rows, ['x' * 112 + '~', '界' + 'x' * (116 - len(home)) + '~/work'])
         self.assertNotIn(home[8:], saved)
         self.assertNotIn(str(world.work)[len(home) + 2:], saved)
+
+    # B1482: a read-only permission or trust card makes the canary refuse, and files an item.
+    def test_a_refused_card_refuses_the_canary(self):
+        canary.main(['enable'])
+
+        def refuse(rows, version, directory, parent=None):
+            _screens_pass(rows, version, directory)
+            rows['trust-47'].update(status='refused', reason='Tether reads the trust card as read-only')
+            return rows
+        self.screen_check.side_effect = refuse
+        result, _ = self.run_canary()
+        self.assertEqual(result['result'], 'refused')
+        self.assertIn('Tether reads the trust card as read-only', json.dumps(self.state()))
+
+    def test_only_screens_starts_no_tab(self):
+        result, world = self.run_canary(only='screens')
+        self.assertEqual((result['asks'], result['model']), ({}, {}))
+        self.assertEqual({row['status'] for row in result['screens'].values()}, {'pass'})
+        self.assertEqual(self.screen_check.call_count, 1)
+
+    def test_only_screens_needs_no_tether_server_or_tmux(self):  # r1 #5
+        tmux = Mock(side_effect=AssertionError('real tmux'))
+        with patch.object(canary, '_connection', side_effect=AssertionError('Tether server')):
+            result = canary.run(VERSION, run=tmux, clock=self.clock, wait=lambda _: None, now=self.clock,
+                                only='screens')
+        self.assertEqual(result['result'], 'pass')
+        tmux.assert_not_called()
+
+    def test_only_screens_touches_no_tmux_when_the_work_folder_fails(self):  # r2 #4
+        tmux = Mock(side_effect=AssertionError('real tmux'))
+        canary.paths.TETHER.parent.mkdir(parents=True, exist_ok=True)
+        canary.paths.TETHER.write_text('')  # a file: the work folder cannot be made
+        with patch.object(canary, '_connection', side_effect=AssertionError('Tether server')):
+            result = canary.run(VERSION, run=tmux, clock=self.clock, wait=lambda _: None, now=self.clock,
+                                only='screens')
+        self.assertNotEqual(result['result'], 'pass')
+        tmux.assert_not_called()
+
+    def test_an_interrupted_screens_run_is_recovered_without_tmux(self):  # r2 #4
+        tmux = Mock(side_effect=AssertionError('real tmux'))
+        with canary._state() as state:
+            state['running'] = dict(version=VERSION, pid=1, started=0, process_start='gone', only='screens',
+                                    session='tether-canary-x', work=str(self.root / 'nowork'),
+                                    directory=canary._result_dir(VERSION, self.clock()).name,
+                                    result=canary.CLAUDE.result(VERSION, self.root, only='screens'))
+            canary._save(state)
+            canary._interrupted(state, self.clock(), run=tmux)
+            self.assertIsNone(state['running'])
+        tmux.assert_not_called()
+
+    def test_only_screens_records_another_installed_version(self):  # r2 #6
+        def found(rows, version, directory, parent=None):
+            _screens_pass(rows, version, directory)
+            for row in rows.values():
+                row['version'] = '2.1.347'
+            return rows
+        self.screen_check.side_effect = found
+        result, _ = self.run_canary(only='screens')
+        self.assertEqual(result['tested_version'], '2.1.347')
+
+    def test_a_screen_refusal_alert_names_the_card(self):  # r1 #6
+        result = canary.CLAUDE.result(VERSION, self.root, only='screens')
+        _screens_pass(result['screens'], VERSION, self.root)
+        result['screens']['trust-47'].update(status='refused', reason='read-only', capture='screen-trust-47.ansi')
+        result.update(changelog=[])
+        alert = canary._alert(VERSION, result, ['trust-47: read-only'])
+        self.assertIn('permission or trust card', alert['title'])
+        self.assertEqual(alert['body'], 'trust-47: read-only')
+        self.assertTrue(any('claude_2.1.336_screens' in line for line in alert['details']))
+        self.assertIn('trust-47', canary_fix.refused_rows(result))
+
+    def test_only_model_runs_no_screen_check(self):
+        result, _ = self.run_canary(only='model')
+        self.assertEqual(result['screens'], {})
+        self.screen_check.assert_not_called()

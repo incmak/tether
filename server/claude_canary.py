@@ -46,6 +46,7 @@ from uuid import uuid4
 
 import agents
 import ask_bridge
+import claude_screen_canary
 import auth
 import backlog
 import paths
@@ -144,7 +145,7 @@ class Profile:
         return _rows(result)
 
     def counts(self, result):
-        return (('asks', 'cards'), ('model', 'model checks'))
+        return (('asks', 'cards'), ('model', 'model checks'), ('screens', 'screen checks'))
 
     def changelog(self, version):
         return _changelog(version)
@@ -353,12 +354,16 @@ def _result(version, directory, *, only=None, bridge):
     model = {key: {'status': 'skipped' if key in SKIP else 'not run', 'reason': SKIP.get(key, ''),
                    'seconds': 0, 'from': None, 'to': None}
              for key in (f'model-{width}' for width in WIDTHS)}
+    # B1482: the permission and folder-trust cards, read offline (claude_screen_canary.py).
+    screens = {} if only == 'model' else claude_screen_canary.empty()
+    if only == 'screens':
+        asks, model = {}, {}
     return dict(version=version, tested_version=None, dir=_home(str(directory)), issues=[], asks=asks, model=model,
-                bridge=bridge)
+                screens=screens, bridge=bridge)
 
 
 def _rows(result):
-    return [*result['asks'].values(), *result.get('model', {}).values()]
+    return [*result['asks'].values(), *result.get('model', {}).values(), *result.get('screens', {}).values()]
 
 
 def _short(text):
@@ -392,8 +397,13 @@ def _alert(version, result, reasons):
     ask_refused = [f'{case}: {row["reason"]}' for case, row in result['asks'].items() if row['status'] == 'refused']
     hook_refused = [f'{case}: {row["reason"]}' for case, row in result['asks'].items() if row['status'] == 'refused'
                     and (row.get('path') == 'hook' or row['reason'].startswith(HOOK_MISSING))]
-    refused = model_refused + ask_refused
-    if hook_refused or (ask_refused and not model_refused):
+    screen_refused = [f'{case}: {row["reason"]}' for case, row in result.get('screens', {}).items()
+                      if row['status'] == 'refused']
+    refused = model_refused + ask_refused + screen_refused
+    if screen_refused and not (ask_refused or model_refused):
+        title = (f'Claude Code {version} changed the permission or trust card: '
+                 f'Tether refused {len(screen_refused)} of {len(result["screens"])} screen checks')
+    elif hook_refused or (ask_refused and not model_refused):
         count = sum(row['status'] in ('pass', 'refused') for row in result['asks'].values())
         path = 'hook' if hook_refused else 'screen'
         title = (f'Claude Code {version} changed the question {path}: '
@@ -419,9 +429,12 @@ def _alert(version, result, reasons):
     elif model_refused:
         details.append(f'Fix: use the model captures as fixtures under server/fixtures/claude_{version}_model_switch/ '
                        'and check the model picker against them.')
-    elif ask_refused or result['asks']:
+    elif ask_refused or (result['asks'] and not screen_refused):
         details.append(f'Fix: add the captures as fixtures under server/fixtures/claude_{version}_ask_preview/ '
                        'and teach the parser the layout (B776 shows how).')
+    if screen_refused:
+        details.append(f'Fix: add the screen-*.ansi captures as fixtures under server/fixtures/claude_{version}_screens/ '
+                       'and teach terminal_input._claude_approval the card (B1485 shows how).')
     return dict(version=version, title=title, body=body, details=details)
 
 
@@ -569,7 +582,7 @@ def _interrupted(state, now, *, run=subprocess.run, profile=CLAUDE):
     result = record.get('result')
     only = record.get('only')
     finished = record.get('finished')
-    reclaimed = _reclaim(run, record)
+    reclaimed = only == 'screens' or _reclaim(run, record)  # a screens-only run starts no tab on this tmux
     cleanup_pending = False
     issues = []
     if not reclaimed:
@@ -993,6 +1006,7 @@ def _redact_card(value, redact):
 
 class Trial:
     profile = CLAUDE
+    screen_check = staticmethod(claude_screen_canary.check)  # the tests replace it: it starts a real Claude
 
     def __init__(self, result, directory, work, name, run, request, clock, wait):
         self.result, self.directory, self.work = result, directory, work
@@ -1601,6 +1615,8 @@ class Trial:
                   hold_epoch=epoch)
 
     def close(self):
+        if self.screens_only:
+            return True  # no tab was started; the screen check cleans up its own tmux server
         with _state(profile=self.profile) as state:
             record = state['running']
         if self.pane is None or record.get('split_pending'):
@@ -1617,7 +1633,16 @@ class Trial:
                 closed = False
         return closed
 
+    screens_only = False
+
     def exercise(self, only):
+        if self.result.get('screens'):
+            self.screen_check(self.result['screens'], self.result['version'], self.directory, parent=self.work)
+            found = next(iter(self.result['screens'].values())).get('version')
+            if found and found != self.result['version'] and not self.result['tested_version']:
+                self.result['tested_version'] = found  # the question trial sets it again from its tab
+        if only == 'screens':
+            return
         self.start()
         if only == 'model':
             self.prime_model()
@@ -1671,11 +1696,12 @@ def _run(profile, version, *, run, request, clock, wait, now, observed, only=Non
         _save(state, profile)
 
     trial = profile.trial(result, directory, work, name, run, request, clock, wait)
+    trial.screens_only = only == 'screens'  # set before any step can fail: close() then touches no tmux
     created = False
     try:
         work.mkdir(mode=0o700, parents=True)
         created = True
-        if trial.request is None:
+        if trial.request is None and only != 'screens':  # the screen check talks to no Tether server
             trial.request = _connection(profile)
         trial.exercise(only)
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, RuntimeError) as exc:
@@ -1714,7 +1740,7 @@ def _main(argv, profile, run_trial, description):
     runner = commands.add_parser('run')
     runner.add_argument('--version', required=True)
     if profile is CLAUDE:
-        runner.add_argument('--only', choices=('model',))
+        runner.add_argument('--only', choices=('model', 'screens'))
     else:
         runner.set_defaults(only=None)
     for command in ('status', 'enable', 'disable'):
