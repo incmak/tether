@@ -301,5 +301,87 @@ class BacklogCliTests(unittest.TestCase):
             self.assertIn('Backlog error', err)
 
 
+    def test_needs_makes_an_item_wait_until_every_item_it_needs_is_done(self):
+        """B1458: like Vercel Board's tasks --needs. next and start give out only ready items."""
+        self.run_cli('add', 'Schema')
+        self.run_cli('add', 'API')
+        self.assertEqual(self.run_cli('add', 'Ship it', '--needs', 'B1', '--needs', 'b2', '--detail', 'why')[1],
+                         'Added: B3 Ship it (needs B1, B2)\n')
+        self.assertIn('- [ ] Ship it (codex · tmux $7 · pane %12 · chat codex-thread) #B3\n  - Needs: B1, B2\n  - why\n',
+                      self.text())
+        self.assertIn('- B3 Ship it [waits on B1, B2] [1 detail line]', self.run_cli('list')[1])
+        self.assertTrue(self.run_cli('show', 'B3')[1].endswith('Waits on B1, B2.\n'))
+        code, _, err = self.run_cli('start', 'B3')
+        self.assertEqual(code, 1)
+        self.assertIn('B3 waits on B1, B2, which are not done.', err)
+        code, _, err = self.run_cli('hand', 'B3')
+        self.assertEqual(code, 1)
+        self.assertIn('B3 waits on B1, B2', err)
+        self.assertNotIn('Doing', self.run_cli('show', 'B3')[1])
+        # done names the items it readied: only once every item they need is done
+        self.assertEqual(self.run_cli('done', 'B1'), (0, 'Done: B1 Schema\n', ''))
+        self.assertIn('[waits on B2]', self.run_cli('list')[1])
+        self.assertEqual(self.run_cli('done', 'B2'),
+                         (0, 'Done: B2 API\nReady now, nothing else to wait on:\n- B3 Ship it\n', ''))
+        self.assertTrue(self.run_cli('show', 'B3')[1].endswith('Ready: every item it needs is done.\n'))
+        self.assertEqual(self.run_cli('start', 'B3')[0], 0)
+
+    def test_needs_command_replaces_and_clears_and_refuses_typos_cycles_and_held_items(self):
+        for title in ('One', 'Two', 'Three'):
+            self.run_cli('add', title)
+        self.assertEqual(self.run_cli('needs', 'B3', 'B1', 'B2'), (0, 'Waits on B1, B2: B3 Three\n', ''))
+        self.assertEqual(self.run_cli('needs', 'B3', 'B2'), (0, 'Waits on B2: B3 Three\n', ''))
+        self.assertIn('  - Needs: B2\n', self.text())
+        self.assertEqual(self.text().count('Needs:'), 1)
+        for bad, why in ((('needs', 'B3', 'B9'), 'No item B9'), (('needs', 'B3', 'B3'), 'cannot wait on itself'),
+                         (('needs', 'B2', 'B3'), 'B2 -> B3 -> B2'), (('needs', 'B3', 'banana'), 'not an item ID'),
+                         (('needs', 'B3'), '--none'), (('add', 'Four', '--needs', 'B77'), 'No item B77')):
+            code, _, err = self.run_cli(*bad)
+            self.assertEqual(code, 1, bad)
+            self.assertIn(why, err, bad)
+        self.assertNotIn('Four', self.text())
+        # a detail that reads like a Needs line stays a plain detail
+        self.run_cli('detail', 'B1', 'Needs: B2')
+        self.assertIn('  * Needs: B2\n', self.text())
+        self.assertNotIn('waits on', self.run_cli('list')[1].split('B1 One')[1].split('\n')[0])
+        # another tab's claim freezes the list; this tab's own claim does not
+        backlog.start('B2', 'codex · pane %99', 'tether', pane='%99')
+        code, _, err = self.run_cli('needs', 'B2', 'B1')
+        self.assertEqual(code, 1)
+        self.assertIn('in progress by codex · pane %99', err)
+        self.assertEqual(self.run_cli('needs', 'B3', '--none'), (0, 'Waits on nothing: B3 Three\n', ''))
+        self.assertNotIn('- Needs:', self.text())
+        # a finished item cannot change what it waits on; an archived item can be needed and counts as done
+        self.run_cli('done', 'B1')
+        self.assertEqual(self.run_cli('needs', 'B1', 'B3')[0], 1)
+        backlog.archive_done()
+        self.assertEqual(self.run_cli('needs', 'B3', 'B1'), (0, 'Ready (every item it needs is done): B3 Three\n', ''))
+
+    def test_next_skips_waiting_items_and_reopening_a_needed_item_holds_its_dependents_again(self):
+        backlog.add('Base', project='tether')
+        backlog.add('Top', project='tether', needs=['B1'])
+        backlog.add('Urgent top', project='tether', details=['Priority: yes'], needs=['B1'])
+        opener = mock.MagicMock()
+        read = opener.open.return_value.__enter__.return_value.read
+        read.return_value = json.dumps(dict(session='$7', working=[], unknown=[])).encode()
+        with mock.patch.object(cli.agent_tab_cli, 'connection', return_value=(opener, mock.sentinel.request)):
+            code, out, _ = self.run_cli('next')
+            self.assertTrue(out.startswith('pick:'), out)
+            self.assertIn('- B1 Base\n', out)
+            self.assertNotIn('Top', out)
+            backlog.start('B1', 'codex · pane %99', 'tether', pane='%99')
+            self.assertEqual(self.run_cli('next')[:2], (0, 'none: no ready item is left in tether. 2 wait on items that '
+                                                       'are not done. Stop.\n- B2 Top (waits on B1)\n'
+                                                       '- B3 Urgent top (waits on B1)\n'))
+            backlog.mark_done('B1')
+            self.assertTrue(self.run_cli('next')[1].startswith('priority: 1 open priority item(s).'))
+            # reopened (as the work board does): its dependents wait again
+            backlog.set_stage('B1', 'ready', next(c for c in backlog.board_items() if c['id'] == 'B1')['version'])
+            out = self.run_cli('next')[1]
+            self.assertTrue(out.startswith('pick:'), out)
+            self.assertNotIn('Top', out)
+        self.assertIn('[waits on B1]', backlog.summary('tether')[0][0])
+
+
 if __name__ == '__main__':
     unittest.main()

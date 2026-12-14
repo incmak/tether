@@ -2,7 +2,7 @@ import { VoiceField } from './VoiceField'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent, KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode, RefObject } from 'react'
 import type { LucideIcon } from 'lucide-react'
-import { ArrowDownUp, Check, ChevronLeft, ChevronRight, CircleCheck, ClipboardList, FileText, GripVertical, Hash, Inbox, Layers, ListChecks, Maximize2, Minimize2, Pencil, Plus, Search, Send, SquareTerminal, StickyNote, Target, Timer, Trash2, UserRound, X } from 'lucide-react'
+import { ArrowDownUp, Check, ChevronLeft, ChevronRight, CircleCheck, ClipboardList, FileText, GripVertical, Hash, Hourglass, Inbox, Layers, ListChecks, Maximize2, Minimize2, Pencil, Plus, Search, Send, SquareTerminal, StickyNote, Target, Timer, Trash2, UserRound, X } from 'lucide-react'
 import { PersonalNotes } from './PersonalNotes'
 import { ApiError, errorText } from './api'
 import type { Api, Pane } from './api'
@@ -66,6 +66,12 @@ function StatusLine({ status, links }: { status: Status; links: Links }) {
     {status.text && <span className="backlog-result">{status.text}</span>}
     {status.source && <SourceTag source={status.source} links={links} verb={status.kind === 'doing' ? 'In progress in' : 'Done by'} />}
   </div>
+}
+
+/** The open items this one waits on. Agents' next and start skip it until they are done (backlog.py set_needs). */
+function WaitsOn({ refs }: { refs: string[] }) {
+  return <span className="backlog-waits" title="Agents start this item only after these are done">
+    <Hourglass size={12} aria-hidden="true" />Waits on {refs.join(', ')}</span>
 }
 
 const folderName = (dir: string) => dir.replace(/\/+$/, '').split('/').pop() || dir
@@ -140,7 +146,7 @@ function ItemRow({ item, actions, links, sending, locked, editing, setEditing, t
   const visible = notesOpen ? item.details : item.details.filter(detail => detail.done !== undefined)
   const title = highlight(item.text, query).map(([piece, hit], at) => hit ? <mark key={at}>{piece}</mark> : piece)
   const reword = () => { if (!locked && !item.done) { setWording(item.text); setEditing(item.id) } }
-  const hasMeta = !!(item.ref || item.source || (item.status && (item.status.kind === 'done' ? item.done : !item.done)) || notes.length > 0)
+  const hasMeta = !!(item.ref || item.source || item.waiting?.length || (item.status && (item.status.kind === 'done' ? item.done : !item.done)) || notes.length > 0)
   return <li data-backlog-row={item.done ? undefined : item.id} data-backlog-key={itemKey(item)} className={['backlog-row', item.done && 'done', !item.done && item.status?.kind === 'doing' && 'is-doing', !reorder && !item.done && 'fixed', drop && `drop-${drop}`, dragged && 'dragged', selected && 'selected'].filter(Boolean).join(' ')}
     style={dragged ? { opacity: 1, zIndex: 1, background: 'var(--surface)', boxShadow: '0 6px 20px rgb(0 0 0 / .2)' } : undefined}>
     <div className="backlog-row-main">
@@ -170,6 +176,7 @@ function ItemRow({ item, actions, links, sending, locked, editing, setEditing, t
     {(hasMeta || !editing) && <div className="backlog-row-foot">
       <div className="backlog-meta-strip">
         {item.ref && <span className="backlog-ref" title="The ID agents use for this item">{item.ref}</span>}
+        {!!item.waiting?.length && <WaitsOn refs={item.waiting} />}
         {item.status && (item.status.kind === 'done' ? item.done : !item.done) && <StatusLine status={item.status} links={links} />}
         {/* The Doing tag above already names the same chat. */}
         {item.source && !(!item.done && item.status?.kind === 'doing' && item.status.source?.chat && item.status.source.chat === item.source.chat) && <SourceTag source={item.source} links={links} />}
@@ -256,6 +263,13 @@ function ItemDetail({ item, project, actions, links, locked, sending, feedback, 
     <label className="backlog-detail-done"><input type="checkbox" className="backlog-box" checked={item.done} disabled={locked} onChange={event => actions.onDone(item.raw, item.line, event.target.checked)} />Done</label>
     {item.status && (item.status.kind === 'done' ? item.done : !item.done) && <StatusLine status={item.status} links={links} />}
     <div className="backlog-detail-field"><span>Added by</span>{item.source ? <SourceTag source={item.source} links={links} /> : <span>You</span>}</div>
+    {!!item.needs?.length && <section className="backlog-detail-part backlog-detail-needs" aria-labelledby="backlog-detail-needs">
+      <h4 id="backlog-detail-needs"><Hourglass size={13} aria-hidden="true" />{item.waiting?.length ? 'Waits on' : 'Needed'}</h4>
+      <p className="backlog-detail-note">{item.done || !item.waiting?.length
+        ? `${item.needs.join(', ')}: done or gone, so nothing holds it.`
+        : `${item.waiting.join(', ')}. Agents start this item only after ${item.waiting.length === 1 ? 'it is' : 'they are'} done.`
+          + (item.needs.length > item.waiting.length ? ` Done already: ${item.needs.filter(ref => !item.waiting!.includes(ref)).join(', ')}.` : '')}</p>
+    </section>}
     {item.target && <section className="backlog-detail-part backlog-detail-target" aria-labelledby="backlog-detail-target">
       <h4 id="backlog-detail-target"><Target size={13} aria-hidden="true" />Target</h4>
       <p className="backlog-detail-note">{item.target}</p>
@@ -269,7 +283,7 @@ function ItemDetail({ item, project, actions, links, locked, sending, feedback, 
       <h4 id="backlog-detail-notes">Notes</h4>
       {notes.map(note => <p key={note.line} className="backlog-detail-note">{note.text}</p>)}
     </section>}
-    {!item.target && !steps.length && !notes.length && <p className="backlog-detail-none">No notes yet. Agents add the why and the files under the item.</p>}
+    {!item.target && !item.needs?.length && !steps.length && !notes.length && <p className="backlog-detail-none">No notes yet. Agents add the why and the files under the item.</p>}
     {!editing && <div className="backlog-detail-actions">
       {!item.done && actions.onSend && <button type="button" className="secondary" disabled={locked || !item.ref} onClick={() => actions.onSend!(item)}><Send size={14} aria-hidden="true" />Send to an agent</button>}
       {!item.done && <button type="button" className="secondary" disabled={locked} onClick={reword}><Pencil size={14} aria-hidden="true" />Reword</button>}

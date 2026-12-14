@@ -875,7 +875,7 @@ def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=
                  f'Coordinate tabs: `{paths.agent_cli("agent_coordinator_cli.py")} claim`.\n')
     backlog = paths.agent_cli('agent_backlog_cli.py')
     fixed.append(f'\n## Backlog\nOne backlog serves all sessions. Change it only with `{backlog}`, never edit its file. '
-                 'Commands: `list`, `add "title" --detail "why"`, `detail B12 "text"`, `start B12`, `done B12 "result"`, `move B12 PROJECT`. '
+                 'Commands: `list`, `add "title" --detail "why"`, `detail B12 "text"`, `start B12`, `done B12 "result"`, `move B12 PROJECT`, `needs B12 B3` (B12 waits until B3 is done). '
                  '`--project NAME` files elsewhere. `list`: the inbox and this project\'s open items. `show B12`: its details.\n'
                  '- Add an item, without asking, for real work outside your task over about 5 minutes. No style nits or steps of your task.\n'
                  '- Work on an item when the user asks, or when your autonomy level tells you to work the backlog. '

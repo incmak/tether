@@ -120,13 +120,19 @@ def _working_tabs():
 
 
 def _next(project):
-    priority, candidates = backlog.next_items(project, free=_gone(backlog.claims(project)))
+    waiting = []
+    priority, candidates = backlog.next_items(project, free=_gone(backlog.claims(project)), waiting=waiting)
     if priority:
         print(f'priority: {len(priority)} open priority item(s). Take one of these first:')
         print('\n'.join(f'- {item}' for item in priority))
         return
     if not candidates:
-        print(f'none: no open item is left in {project or "this project"}. Stop.')
+        if waiting:
+            print(f'none: no ready item is left in {project or "this project"}. '
+                  f'{len(waiting)} wait on items that are not done. Stop.')
+            print('\n'.join(f'- {item}' for item in waiting))
+        else:
+            print(f'none: no open item is left in {project or "this project"}. Stop.')
         return
     try:
         working, unknown = _working_tabs()
@@ -156,6 +162,8 @@ def main(argv=None):
     add.add_argument('--agent', choices=sorted(CHAT_ENV), help='who adds it; found from the tab when left out')
     add.add_argument('--detail', action='append', default=[], help='a line under the item: the why, the files, the case; repeat for more')
     add.add_argument('--target', help='measurable target for this item, checked before done')
+    add.add_argument('--needs', action='append', default=[], metavar='B12',
+                     help='an item this one waits on; next and start skip it until that item is done. Repeat for more')
     add.add_argument('text', help=f'a short title, {TITLE} characters at most')
     reword = commands.add_parser('reword', help="change an item's title; its ID stays")
     reword.add_argument('item', help='the item ID, like B12, or part of the item text')
@@ -167,6 +175,10 @@ def main(argv=None):
     detail.add_argument('item', help='the item ID, like B12, or part of the item text')
     detail.add_argument('text', nargs='?', default=None, help='detail line to add under the item')
     detail.add_argument('--target', help='set or replace the measurable target for this item')
+    needs = commands.add_parser('needs', help='set the items an open item waits on; --none clears the list')
+    needs.add_argument('item', help='the item ID, like B12, or part of the item text')
+    needs.add_argument('ids', nargs='*', metavar='B3', help='the items it waits on; this replaces the list')
+    needs.add_argument('--none', action='store_true', help='it waits on nothing')
     priority_help = 'mark an open item as priority, or clear it with --off; run it only when the user asks'
     priority = commands.add_parser('priority', help=priority_help, description=priority_help)
     priority.add_argument('item', help='the item ID, like B12, or part of the item text')
@@ -206,7 +218,10 @@ def main(argv=None):
         elif args.command == 'show':
             print(backlog.show(args.item, project))
         elif args.command == 'add':
-            print(f'Added: {backlog.brief(backlog.add(args.text, source(args.agent or guess_agent()), project, args.detail, target=args.target))}')
+            line = backlog.add(args.text, source(args.agent or guess_agent()), project, args.detail, target=args.target,
+                               needs=args.needs)
+            waits = ', '.join(f'B{number}' for number in backlog._needs_numbers(args.needs))
+            print(f'Added: {backlog.brief(line)}' + (f' (needs {waits})' if waits else ''))
         elif args.command == 'reword':
             print(f'Reworded: {backlog.brief(backlog.reword(args.item, args.text, project))}')
         elif args.command == 'move':
@@ -219,6 +234,16 @@ def main(argv=None):
                 print('Set the target.')
             else:
                 print('Added the detail.')
+        elif args.command == 'needs':
+            if bool(args.ids) == args.none:
+                raise backlog.invalid('Write the IDs it waits on, like needs B12 B3 B4, or needs B12 --none.')
+            line, waiting = backlog.set_needs(args.item, args.ids, project, *tab_identity(guess_agent()))
+            if args.none:
+                print(f'Waits on nothing: {backlog.brief(line)}')
+            elif waiting:
+                print(f'Waits on {", ".join(waiting)}: {backlog.brief(line)}')
+            else:
+                print(f'Ready (every item it needs is done): {backlog.brief(line)}')
         elif args.command == 'priority':
             line = backlog.set_priority(args.item, not args.off, project)
             print(f'Priority {"off" if args.off else "on"}: {backlog.brief(line)}')
@@ -254,6 +279,10 @@ def main(argv=None):
             agent = args.agent or guess_agent()
             line = backlog.mark_done(args.item, project, args.result, source(agent), *tab_identity(agent))
             print(f'Done: {backlog.brief(line)}')
+            number = backlog.ID.search(line)
+            ready = backlog.ready_after(f'B{number[1]}') if number else []
+            if ready:
+                print('Ready now, nothing else to wait on:\n' + '\n'.join(f'- {item}' for item in ready))
     except (ProjectError, OSError) as exc:
         print(f'Backlog error: {exc}', file=sys.stderr)
         return 1

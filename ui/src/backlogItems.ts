@@ -7,8 +7,10 @@ export interface Source { agent: 'claude' | 'codex'; tmux?: string; pane?: strin
 export interface Detail { line: number; text: string; done?: boolean; raw: string }
 /** Who works on an item now ("Doing"), or what came of it ("Done"). Agents write these lines (server: backlog.py). */
 export interface Status { kind: 'doing' | 'done'; text: string; source?: Source; line: number; raw: string; stamp?: { day: string; time?: string; offset?: string } }
-/** ref: the item's ID, like B12, that agents and people use to name it. */
-export interface Item { kind: 'item'; id: string; line: number; raw: string; done: boolean; text: string; ref?: string; source?: Source; status?: Status; target?: string; details: Detail[] }
+/** ref: the item's ID, like B12, that agents and people use to name it. needs: the items it waits on (a "Needs:" line,
+ * server: backlog.py set_needs); waiting: those still open in the list. An item that is ticked, archived or deleted no
+ * longer holds it, as on the server (_waits_on). */
+export interface Item { kind: 'item'; id: string; line: number; raw: string; done: boolean; text: string; ref?: string; source?: Source; status?: Status; target?: string; needs?: string[]; waiting?: string[]; details: Detail[] }
 export interface Note { kind: 'note'; id: string; line: number; raw: string; text: string; heading: boolean }
 export type Row = Item | Note
 /** A change to the text. null: the line it needs is gone. */
@@ -27,6 +29,7 @@ const ID = /\s+#B([0-9]+)\s*$/
 const TOP = /^[-*] \[[ xX]\] /
 const STATUS = /^\s+- (Doing|Done): (.*)$/
 const TARGET = /^\s+- Target:(?: (.*))?$/
+const NEEDS = /^\s+- Needs:(?: (.*))?$/
 const DONE_STAMP = /^(\d{4}-\d{2}-\d{2})(?:[ T](\d{1,2}:\d{2})(?: ([+-]\d{2}:?\d{2})(?=$|\s))?)?/
 const indented = (line: string | undefined) => !!line && line.trim() !== '' && /^\s/.test(line)
 
@@ -116,6 +119,11 @@ export function parseBacklog(text: string): Row[] {
     if (item && indented(raw)) {
       const status = parseStatus(raw, line)
       if (status) { item.status = status; return }
+      const needs = NEEDS.exec(raw)
+      if (needs) {
+        item.needs = [...new Set([...(needs[1] ?? '').matchAll(/\bB([0-9]+)\b/g)].map(found => `B${Number(found[1])}`))]
+        return
+      }
       const target = TARGET.exec(raw)
       if (target) {
         const text = target[1]?.trim()
@@ -136,6 +144,8 @@ export function parseBacklog(text: string): Row[] {
       rows.push({ kind: 'note', id, line, raw, text: raw.trim().replace(HEADING, ''), heading: HEADING.test(raw) })
     }
   })
+  const open = new Set(rows.flatMap(row => row.kind === 'item' && !row.done && row.ref ? [row.ref] : []))
+  for (const row of rows) if (row.kind === 'item' && row.needs?.length && !row.done) row.waiting = row.needs.filter(ref => open.has(ref))
   return rows
 }
 

@@ -640,6 +640,7 @@ def seed(root, pane, pane_pid, session):
     inbox = backlog.add('Fix the flaky share test', source='codex', project='tether',
                         details=['The teardown races the HTTP worker'], target='Passes 50 runs in a row under 30 s')
     done = backlog.add('Add backlog search', source='claude', project='tether')
+    backlog.add('Ship the share sheet', source='claude', project='tether', needs=[inbox.rsplit('#', 1)[1]])
     backlog.add('Draw the new icon set with a very long title that must wrap on a narrow phone screen without a sideways scroll', project='design')
     backlog.mark_done('Add backlog search', project='tether', result='Search added')
     inbox_id, done_id = (line.rsplit('#', 1)[1] for line in (inbox, done))

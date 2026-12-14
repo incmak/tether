@@ -166,6 +166,11 @@ button.backlog-resize:focus-visible { outline: 2px solid var(--accent); outline-
   flex: none; padding: 1px 6px; border-radius: 5px; background: var(--hover);
   color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 18px;
 }
+.backlog-waits {
+  display: inline-flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; padding: 1px 7px; border-radius: 9px;
+  background: var(--hover); color: var(--muted); font-size: 11px; font-weight: 600; line-height: 18px; font-variant-numeric: tabular-nums;
+}
+.backlog-waits > svg { flex: none; }
 .backlog-state { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; font-size: 12.5px; }
 .backlog-pill { display: inline-flex; align-items: center; gap: 5px; flex: none; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; line-height: 18px; }
 .backlog-state.doing .backlog-pill { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent-ink); }
@@ -279,6 +284,8 @@ button.backlog-detail-back { display: inline-flex; align-items: center; gap: 2px
 .backlog-detail-part { display: grid; gap: 6px; padding-top: 12px; border-top: 1px solid var(--line); }
 .backlog-detail-part h4 { display: flex; align-items: baseline; gap: 8px; margin: 0; color: var(--muted); font-size: 12px; font-weight: 600; }
 .backlog-detail-target h4 { align-items: center; gap: 5px; color: var(--accent-ink); }
+.backlog-detail-needs h4 { align-items: center; gap: 5px; }
+.backlog-detail-needs h4 svg { flex: none; }
 .backlog-detail-target h4 svg { flex: none; }
 .backlog-detail.done .backlog-detail-target h4 { color: var(--muted); }
 .backlog-detail .backlog-details { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }

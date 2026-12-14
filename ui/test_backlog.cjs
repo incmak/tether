@@ -108,3 +108,15 @@ assert.equal(
   'itemPrompt includes the target',
 )
 console.log('Backlog: parsing, add, tick, reword, delete, undo, move, groups, IDs, status and target passed')
+
+test('A Needs line lists what an item waits on; only open items in the list hold it (B1458)', () => {
+  const text = '- [ ] Base #B1\n- [x] Done one #B2\n- [ ] Top #B3\n  - Needs: B1, B2, B9\n  - why\n  * Needs: B1\n- [x] Old top #B4\n  - Needs: B1\n'
+  const rows = plain(b.parseBacklog(text))
+  const top = rows.find(row => row.ref === 'B3')
+  assert.deepEqual(top.needs, ['B1', 'B2', 'B9'])
+  assert.deepEqual(top.waiting, ['B1'], 'a ticked item (B2) or one not in the list (B9: archived or deleted) does not hold it')
+  assert.deepEqual(top.details.map(detail => detail.text), ['why', 'Needs: B1'], 'an escaped star line stays a detail')
+  assert.equal(rows.find(row => row.ref === 'B4').waiting, undefined, 'a finished item waits on nothing')
+  const ready = plain(b.parseBacklog(text.replace('- [ ] Base #B1', '- [x] Base #B1')))
+  assert.deepEqual(ready.find(row => row.ref === 'B3').waiting, [])
+})

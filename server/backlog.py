@@ -56,6 +56,7 @@ ID_QUERY = re.compile(r'#?[Bb]([0-9]+)')
 STATUS = re.compile(r'\s+- (?:Doing|Done):')
 PRIORITY = re.compile(r'  - Priority: yes *')
 TARGET = re.compile(r'\s+- Target:(?: (.*))?$')
+NEEDS = re.compile(r'\s+- Needs:(?: (.*))?$')  # the items this one waits on (B1458): "  - Needs: B3, B4"
 HANDOFF = 'handoff to a new tab'
 LOST = '- Claim lost:'  # a claim another tab took over (_lose); its tab cannot finish the item (_fence)
 CHAT_ID = r'[A-Za-z0-9_-]{1,80}'
@@ -716,10 +717,12 @@ def add_reply(line):
 
 def _detail_line(text):
     """Ordinary detail text uses `- `, or `* ` when it would otherwise look like an explicit Target line."""
-    return f'  * {text}' if TARGET.fullmatch(f'  - {text}') else f'  - {text}'
+    plain = f'  - {text}'
+    return f'  * {text}' if TARGET.fullmatch(plain) or NEEDS.fullmatch(plain) else plain
 
 
-def _add_locked(item, source, project, details, *, target=None, literal=False, before_write=None, op=None, records=None, now=None):
+def _add_locked(item, source, project, details, *, target=None, literal=False, before_write=None, op=None, records=None, now=None,
+                needs=None):
     item = _one_line(item)
     if not item:
         raise invalid('Write the item text.')
@@ -727,9 +730,12 @@ def _add_locked(item, source, project, details, *, target=None, literal=False, b
         target = _one_line(target)
         if not target:
             raise invalid('Write the target text.')
-    below = ([f'  - Target: {target}'] if target else []) + [_detail_line(text) for text in map(_one_line, details) if text]
     current = read()['text']
     lines = _lines(current)
+    numbers = _needs_numbers(needs or ())
+    _known(lines, numbers, None)  # a new item: nothing waits on it yet, so it closes no cycle
+    below = ([f'  - Target: {target}'] if target else []) + ([_needs_line(numbers)] if numbers else []) \
+        + [_detail_line(text) for text in map(_one_line, details) if text]
     title = f'- [ ] {item}{f" ({source})" if source else ""}'
     # Task-source titles are data. A trailing #B12 in one cannot pick the item's ID.
     if literal and ID.search(title):
@@ -749,10 +755,11 @@ def _add_locked(item, source, project, details, *, target=None, literal=False, b
     return response if op else line
 
 
-def add(item, source='', project='', details=(), *, target=None, literal=False, before_write=None):
-    """Add to a project or the inbox."""
+def add(item, source='', project='', details=(), *, target=None, literal=False, before_write=None, needs=None):
+    """Add to a project or the inbox. needs: IDs of items it waits on (set_needs)."""
     with _locked():
-        return _add_locked(item, source, project, details, target=target, literal=literal, before_write=before_write)
+        return _add_locked(item, source, project, details, target=target, literal=literal, before_write=before_write,
+                           needs=needs)
 
 
 def add_queued(op, prepare):
@@ -1093,6 +1100,138 @@ def set_priority(query, on, project=''):
     return _change(change, audit_action=False)
 
 
+def _needs(details):
+    """The IDs an item's last Needs line names, like ['B3', 'B4'], in order."""
+    found = _last_needs(details)
+    return [f'B{number}' for number in dict.fromkeys(int(n) for n in re.findall(r'\bB([0-9]+)\b', found or ''))]
+
+
+def _last_needs(details):
+    return next((match[1] or '' for line in reversed(details) if (match := NEEDS.fullmatch(line))), None)
+
+
+def _open_numbers(lines):
+    """The IDs of the open items in the list. An item waits only on these: a needed item that is ticked, moved to
+    DONE.md or deleted no longer holds it (B1458). Reopening it holds it again."""
+    return {int(number[1]) for line in lines if (found := ITEM.fullmatch(line)) and found[1] == ' '
+            and (number := ID.search(line))}
+
+
+def _waits_on(lines, at, open_numbers=None):
+    """The open items this item still waits on: [] when it is ready."""
+    found = _needs(lines[at + 1:_item_end(lines, at)])
+    if not found:
+        return []
+    open_numbers = _open_numbers(lines) if open_numbers is None else open_numbers
+    return [ref for ref in found if int(ref[1:]) in open_numbers]
+
+
+def _waiting_error(lines, at, waiting, what):
+    number = ID.search(lines[at])
+    name = f'B{number[1]}' if number else 'This item'
+    return invalid(f'{name} waits on {", ".join(waiting)}, which {"is" if len(waiting) == 1 else "are"} not done. '
+                   f'{what} Run "needs {name} --none" only if the user says it no longer waits.')
+
+
+def _needs_numbers(refs):
+    numbers = []
+    for ref in refs:
+        for part in filter(None, re.split(r'[\s,]+', ref or '')):
+            found = ID_QUERY.fullmatch(part)
+            if not found:
+                raise invalid(f'"{part}" is not an item ID. Write IDs like B12.')
+            numbers.append(int(found[1]))
+    return list(dict.fromkeys(numbers))
+
+
+def _needs_line(numbers):
+    return '  - Needs: ' + ', '.join(f'B{number}' for number in numbers)
+
+
+def _known(lines, numbers, own):
+    """Refuse IDs that name no item, so a typo cannot make an item wait on nothing, and an item that waits on itself."""
+    if own in numbers:
+        raise invalid(f'B{own} cannot wait on itself.')
+    unknown = set(numbers) - set(_ids('\n'.join(lines)))
+    if unknown:
+        archive = _read_archive()
+        unknown -= set(_ids(_file_text(archive))) if archive is not None else set()
+    if unknown:
+        raise invalid(f'No item {", ".join(f"B{n}" for n in sorted(unknown))}. Run list or show to check the IDs.')
+
+
+def _cycle(lines, own, numbers):
+    """The chain that would wait on itself if item own waited on numbers, like [12, 3, 12], or None."""
+    graph = {}
+    for at, line in enumerate(lines):
+        if ITEM.fullmatch(line) and (number := ID.search(line)):
+            graph[int(number[1])] = [int(ref[1:]) for ref in _needs(lines[at + 1:_item_end(lines, at)])]
+    graph[own] = list(numbers)
+    stack, seen = [(own, [own])], set()
+    while stack:
+        node, path = stack.pop()
+        for after in graph.get(node, ()):
+            if after == own:
+                return path + [own]
+            if after not in seen:
+                seen.add(after)
+                stack.append((after, path + [after]))
+    return None
+
+
+def set_needs(query, refs, project='', pane='', chat=''):
+    """Replace the list of items this open item waits on; an empty list clears it. Like Vercel Board's tasks needs:
+    only an open item that no other tab holds, every ID must name an item, and no chain may wait on itself.
+    Returns (item line, the IDs it still waits on)."""
+    numbers = _needs_numbers(refs)
+
+    def change(lines):
+        at = _match(lines, query, project)
+        _fence(lines, at, pane, chat)
+        own = ID.search(lines[at])
+        if not own:
+            raise invalid('This item has no ID yet. Try again.')
+        own = int(own[1])
+        doing = _last_status(lines[at + 1:_item_end(lines, at)], '- Doing:')
+        if doing and not _names(doing, pane, chat):
+            raise invalid(f'B{own} is in progress by {_worker(doing.split(":", 1)[1].strip())}. '
+                          'Change what it waits on only while no other tab holds it.')
+        _known(lines, numbers, own)
+        loop = _cycle(lines, own, numbers)
+        if loop:
+            raise invalid('That would make items wait on each other: ' + ' -> '.join(f'B{n}' for n in loop) + '.')
+        end = _item_end(lines, at)
+        kept = [line for line in lines[at + 1:end] if not NEEDS.fullmatch(line)]
+        lines[at + 1:end] = kept
+        if numbers:
+            pos = at + 1
+            while pos < at + 1 + len(kept) and (
+                    PRIORITY.fullmatch(lines[pos]) or TARGET.fullmatch(lines[pos])
+                    or lines[pos].lstrip().startswith(('- Doing:', LOST))):
+                pos += 1
+            lines.insert(pos, _needs_line(numbers))
+        return lines[at], _waits_on(lines, at)
+    return _change(change, audit_action=False)
+
+
+def ready_after(ref):
+    """The open items that waited on ref and wait on nothing now (done prints them)."""
+    found = ID_QUERY.fullmatch(_one_line(ref))
+    if not found:
+        return []
+    lines = _lines(read()['text'])
+    open_numbers = _open_numbers(lines)
+    if int(found[1]) in open_numbers:
+        return []
+    out = []
+    for at, line in enumerate(lines):
+        item = ITEM.fullmatch(line)
+        if item and item[1] == ' ' and f'B{found[1]}' in _needs(lines[at + 1:_item_end(lines, at)]) \
+                and not _waits_on(lines, at, open_numbers):
+            out.append(brief(line))
+    return out
+
+
 def reword(query, text, project=''):
     """Give an item new words. Its ID and the record of who added it stay."""
     text = _one_line(text)
@@ -1153,6 +1292,9 @@ def start(query, who, project='', notes=None, pane='', chat=''):
     another tab held is recorded as lost (_lose)."""
     def change(lines):
         at = _match(lines, query, project)
+        waiting = _waits_on(lines, at)
+        if waiting:
+            raise _waiting_error(lines, at, waiting, 'Take another item, or wait until those are done.')
         _lose(lines, at, pane, chat)
         _regain(lines, at, pane, chat)
         _drop_status(lines, at)
@@ -1242,6 +1384,9 @@ def hand(ref, who, pane, chat, project='', note='', free=None):
         at = _by_id(lines, number, need_open=True)
         end = _item_end(lines, at)
         _fence(lines, at, pane, chat)
+        waiting = _waits_on(lines, at)
+        if waiting:
+            raise _waiting_error(lines, at, waiting, 'Hand off another item.')
         doing = _last_status(lines[at + 1:end], '- Doing:')
         if doing and not _names(doing, pane, chat) and doing != free:
             worker = _worker(doing.split(':', 1)[1].strip())
@@ -1348,13 +1493,15 @@ def _worker(who):
 def _brief_block(lines, start, end):
     """One line for each open item in these lines: its ID and title, who works on it, and how many detail lines it has."""
     priority, others = [], []
+    open_numbers = _open_numbers(lines)
     for at in range(start, end):
         found = ITEM.fullmatch(lines[at])
         if not found or found[1] != ' ':
             continue
         marked, doing, more = False, '', 0
+        waiting = _waits_on(lines, at, open_numbers)
         for row in lines[at + 1:min(_item_end(lines, at), end)]:
-            if not row.strip():
+            if not row.strip() or NEEDS.fullmatch(row):
                 continue
             if PRIORITY.fullmatch(row):
                 marked = True
@@ -1364,6 +1511,7 @@ def _brief_block(lines, start, end):
                 more += 1
         (priority if marked else others).append(
             f'- {brief(lines[at])}' + (' [priority]' if marked else '') + (f' [doing: {doing}]' if doing else '')
+            + (f' [waits on {", ".join(waiting)}]' if waiting else '')
             + (f' [{more} detail line{"s" if more > 1 else ""}]' if more else ''))
     return priority + others
 
@@ -1392,18 +1540,29 @@ def show(query, project=''):
     """One item with all its lines, as the file has them. An ID finds a finished item too."""
     lines = _lines(numbered()['text'])
     at = _match(lines, query, project, need_open=False)
-    return '\n'.join(line for line in lines[at:_item_end(lines, at)] if line.strip())
+    shown = '\n'.join(line for line in lines[at:_item_end(lines, at)] if line.strip())
+    if ITEM.fullmatch(lines[at])[1] == ' ' and _needs(lines[at + 1:_item_end(lines, at)]):
+        waiting = _waits_on(lines, at)
+        shown += f'\nWaits on {", ".join(waiting)}.' if waiting else '\nReady: every item it needs is done.'
+    return shown
 
 
-def next_items(project='', free=()):
-    """Open, unclaimed items in this project's section, split by priority. numbered(): hand needs each item's ID.
-    free: Doing lines whose tab Tether found gone; their items count as unclaimed."""
+def next_items(project='', free=(), waiting=None):
+    """Open, unclaimed items in this project's section that wait on no open item (B1458), split by priority.
+    numbered(): hand needs each item's ID.
+    free: Doing lines whose tab Tether found gone; their items count as unclaimed. waiting: a list that gets the
+    unclaimed items that wait, like "B5 Ship it (waits on B3)"."""
     lines = _lines(numbered()['text'])
     priority, candidates = [], []
+    open_numbers = _open_numbers(lines)
     for at, _ in _open_items(lines, project, include_inbox=False):
         details = lines[at + 1:_item_end(lines, at)]
         doing = _last_status(details, '- Doing:')
-        if not doing or doing in free:
+        blocked = _waits_on(lines, at, open_numbers)
+        if (not doing or doing in free) and blocked:
+            if waiting is not None:
+                waiting.append(f'{brief(lines[at])} (waits on {", ".join(blocked)})')
+        elif not doing or doing in free:
             item = brief(lines[at]) + (' (its last tab is gone)' if doing else '')
             target = _target(details)
             if target:
@@ -1422,6 +1581,7 @@ def summary(project, limit=5):
     except (ProjectError, OSError):
         return [], 0
     priority, others = [], []
+    open_numbers = _open_numbers(lines)
     for at, text in _open_items(lines, project):
         found = ID.search(lines[at])
         item = f'{"B" + found[1] + " " if found else ""}{text.strip()}'[:SUMMARY_TITLE]
@@ -1432,6 +1592,9 @@ def summary(project, limit=5):
         doing = _last_status(details, '- Doing:')
         if doing:  # after the cut, so a long title never hides it
             item += f' [doing: {_worker(doing.split(":", 1)[1].strip())[:SUMMARY_WORKER]}]'
+        waiting = _waits_on(lines, at, open_numbers)
+        if waiting:
+            item += f' [waits on {", ".join(waiting)}]'
         (priority if marked else others).append(item)
     return (priority + others)[:limit], len(priority) + len(others)
 
