@@ -52,7 +52,7 @@ ALLOWED = {
         # The catalog's `claude -p` probe is refused by the program allowlist; the catalog then lists files only.
         'subagents', 'catalog',
         # Sidebar and workspace state from the fixture stores. Usage is cached-only.
-        'work/board', 'projects/marks', 'projects/project', 'projects/backlog', 'undo', 'autonomy/review', 'usage',
+        'work/board', 'projects/marks', 'projects/project', 'projects/backlog', 'projects/personal-notes', 'undo', 'autonomy/review', 'usage',
         # Settings and local capability summaries. Update checks are seeded off; the browser never starts.
         'update', 'prefs', 'layouts', 'app-identity', 'push/config', 'shortcuts',
         'browser/agents', 'browser/signed/access', 'ui-usage',
@@ -61,8 +61,8 @@ ALLOWED = {
         # Saved layouts (B1211) live in the fixture cache.
         'saved-layouts',
     },
-    # Edits to the fixture's preferences, backlog, Factory history, UI usage log, command history and saved layouts.
-    'POST': {'prefs', 'projects/backlog', 'factory/history', 'ui-usage', 'command-history/count', 'command-history/delete',
+    # Edits to the fixture's preferences, backlog, personal notes, Factory history, UI usage log, command history and saved layouts.
+    'POST': {'prefs', 'projects/backlog', 'projects/personal-notes', 'factory/history', 'ui-usage', 'command-history/count', 'command-history/delete',
              'saved-layouts/save', 'saved-layouts/rename', 'saved-layouts/update', 'saved-layouts/delete',
              'saved-layouts/restore', 'saved-layouts/opened'},
 }

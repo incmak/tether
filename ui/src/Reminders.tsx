@@ -1,6 +1,6 @@
 import { useEffect, useEffectEvent, useId, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import { AlarmClock, BellRing, Check, ChevronRight, ClipboardList, Pencil, Plus, Repeat as RepeatIcon, RotateCcw, SquareTerminal, Trash2, Undo2, X } from 'lucide-react'
+import { AlarmClock, BellRing, Check, ChevronDown, ChevronRight, ClipboardList, Clock, Pencil, Plus, Repeat as RepeatIcon, RotateCcw, SquareTerminal, Trash2, Undo2, X } from 'lucide-react'
 import type { Api } from './api'
 import { CLOCK_CHANGED, errorText, noResponse, serverNow } from './api'
 import type { Pane } from './api'
@@ -320,40 +320,45 @@ function Row({ item, now, zone, zoneName, reference, panes, tabsReady, api, focu
   const closedKnown = tabsReady && tab.known
   return <li ref={rowRef} tabIndex={-1} className={`reminder-row ${item.state}${focus ? ' focused' : ''}`} aria-current={focus ? 'true' : undefined}>
     <div className="reminder-main">
-      <p className="reminder-text">{item.text}</p>
-      <p className="reminder-meta">
-        <ReminderTime item={item} now={now} reference={reference} />
-        {label && <span className="reminder-repeat" title={`Repeats: ${label}`}><RepeatIcon size={12} aria-hidden="true" /><span className="visually-hidden">Repeats: </span>{label}</span>}
+      <div className="reminder-meta">
+        <span className={`reminder-time-pill${item.state === 'due' ? ' due' : ''}`}>
+          <Clock size={11} aria-hidden="true" />
+          <ReminderTime item={item} now={now} reference={reference} />
+        </span>
+        {label && <span className="reminder-repeat" title={`Repeats: ${label}`}><RepeatIcon size={11} aria-hidden="true" /><span className="visually-hidden">Repeats: </span>{label}</span>}
         {item.state === 'due' && item.late && <span className="reminder-late">Sent late</span>}
-        {item.snoozes > 0 && !done && <span>Snoozed {item.snoozes}×</span>}
-        {who && <span>{who}</span>}
-        {item.source?.label && <span>From {item.source.label}</span>}
-      </p>
-      {(closedKnown || !!openTab || canStart || item.link?.item || item.link?.project) && <p className="reminder-links">
-        {openTab
-          ? <button type="button" className="link-button" onClick={openTab} title={onOpenWith ? 'Open this tab with the reminder in its message box' : undefined}>
-            <SquareTerminal size={13} aria-hidden="true" />{chatTitle(pane)}</button>
-          : closedKnown && <span title={tab.linked ? 'No open tab shows this conversation' : 'The tab that set this reminder is closed'}>
-            <SquareTerminal size={13} aria-hidden="true" />{tab.linked ? 'Conversation closed' : 'Its tab is closed'}</span>}
-        {canStart && <button type="button" className="link-button" aria-expanded={starting} onClick={() => setStarting(!starting)}>
-          <Plus size={13} aria-hidden="true" />Start a tab</button>}
-        {item.link?.item && (onOpenItem
-          ? <button type="button" className="link-button" onClick={() => onOpenItem(item.link!.item!)}><ClipboardList size={13} aria-hidden="true" />{item.link.item}</button>
-          : <span>{item.link.item}</span>)}
-        {item.link?.project && <span className="reminder-project">{item.link.project}</span>}
-      </p>}
+        {item.snoozes > 0 && !done && <span className="reminder-chip">Snoozed {item.snoozes}×</span>}
+        {who && <span className="reminder-who">{who}</span>}
+        {item.source?.label && <span className="reminder-who">From {item.source.label}</span>}
+      </div>
+      <p className="reminder-text">{item.text}</p>
     </div>
-    <div className="reminder-actions">
-      {done
-        ? <button type="button" className="icon-button" aria-label={`Reopen: ${item.text}`} title="Reopen" disabled={busy} onClick={() => void run(() => act(api, 'reopen', { id: item.id }, item.text))}><RotateCcw size={16} /></button>
-        : <>
-          <button type="button" className="icon-button reminder-done" aria-label={`Done: ${item.text}`} title="Done" disabled={busy} onClick={() => void run(() => act(api, 'done', { id: item.id, occ: item.occ }, item.text))}><Check size={17} /></button>
-          <SelectMenu value="" label="Snooze" triggerLabel="" triggerTitle={item.text} className="icon-button reminder-snooze" minWidth={180} disabled={busy}
-            icon={<AlarmClock size={16} aria-hidden="true" />} onChange={snooze}
-            options={snoozes.map((pick, index) => ({ value: String(index), label: pick.label }))} />
-          <button type="button" className="icon-button" aria-label={`Edit: ${item.text}`} title="Edit" disabled={busy} onClick={() => { setText(item.text); setWhen(EMPTY); setRepeatDraft(null); setEditing(true) }}><Pencil size={15} /></button>
-        </>}
-      <button type="button" className="icon-button" aria-label={`Delete: ${item.text}`} title="Delete" disabled={busy} onClick={() => onDelete(item)}><Trash2 size={15} /></button>
+    <div className="reminder-foot">
+      <div className="reminder-links">
+        {openTab
+          ? <button type="button" className="reminder-link-chip open" onClick={openTab} title={onOpenWith ? 'Open this tab with the reminder in its message box' : undefined}>
+            <SquareTerminal size={12} aria-hidden="true" /><span>{chatTitle(pane)}</span></button>
+          : closedKnown && <span className="reminder-link-closed" title={tab.linked ? 'No open tab shows this conversation' : 'The tab that set this reminder is closed'}>
+            <SquareTerminal size={12} aria-hidden="true" /><span>{tab.linked ? 'Conversation closed' : 'Its tab is closed'}</span></span>}
+        {canStart && <button type="button" className="reminder-link-chip start" aria-expanded={starting} onClick={() => setStarting(!starting)}>
+          <Plus size={12} aria-hidden="true" /><span>Start a tab</span></button>}
+        {item.link?.item && (onOpenItem
+          ? <button type="button" className="reminder-link-chip" onClick={() => onOpenItem(item.link!.item!)}><ClipboardList size={12} aria-hidden="true" /><span>{item.link.item}</span></button>
+          : <span className="reminder-link-chip">{item.link.item}</span>)}
+        {item.link?.project && <span className="reminder-project">{item.link.project}</span>}
+      </div>
+      <div className="reminder-actions">
+        {done
+          ? <button type="button" className="icon-button" aria-label={`Reopen: ${item.text}`} title="Reopen" disabled={busy} onClick={() => void run(() => act(api, 'reopen', { id: item.id }, item.text))}><RotateCcw size={15} /></button>
+          : <>
+            <button type="button" className="icon-button reminder-done" aria-label={`Done: ${item.text}`} title="Done" disabled={busy} onClick={() => void run(() => act(api, 'done', { id: item.id, occ: item.occ }, item.text))}><Check size={16} /></button>
+            <SelectMenu value="" label="Snooze" triggerLabel="" triggerTitle={item.text} className="icon-button reminder-snooze" minWidth={180} disabled={busy}
+              icon={<AlarmClock size={15} aria-hidden="true" />} onChange={snooze}
+              options={snoozes.map((pick, index) => ({ value: String(index), label: pick.label }))} />
+            <button type="button" className="icon-button" aria-label={`Edit: ${item.text}`} title="Edit" disabled={busy} onClick={() => { setText(item.text); setWhen(EMPTY); setRepeatDraft(null); setEditing(true) }}><Pencil size={14} /></button>
+          </>}
+        <button type="button" className="icon-button" aria-label={`Delete: ${item.text}`} title="Delete" disabled={busy} onClick={() => onDelete(item)}><Trash2 size={14} /></button>
+      </div>
     </div>
     {canStart && starting && <StartPanel item={item} api={api} panes={panes} onClose={() => setStarting(false)}
       onStarted={(id, note) => { setStarting(false); onOpenNew!(id, note) }} />}
@@ -406,6 +411,7 @@ export function RemindersSheet({ api, polled, panes, tabsReady = true, current, 
   const [when, setWhen] = useState<When>(EMPTY)
   const [repeat, setRepeat] = useState<RepeatChoice>(NO_REPEAT)
   const [linkTab, setLinkTab] = useState(false)
+  const [composerOpen, setComposerOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const [savedCount, setSavedCount] = useState(0)
   const refocusAfterSave = useRef(false)
@@ -497,9 +503,14 @@ export function RemindersSheet({ api, polled, panes, tabsReady = true, current, 
     onOpenWith={onOpenWith && ((pane, context) => { onClose(); onOpenWith(pane, context) })}
     onOpenNew={onOpenNew && ((id, note) => { onClose(); onOpenNew(id, note) })} />
   const list: Listing | undefined = data
+  const activeCount = groups.due.length + groups.upcoming.length
+  const showComposerBody = composerOpen || !!text.trim() || !!when.text.trim() || (list !== undefined && activeCount === 0)
   return <dialog {...modal} className="sheet settings-sheet reminders-sheet" aria-labelledby={`${ids}-title`}>
     <div className="sheet-heading">
-      <h2 id={`${ids}-title`}>Reminders</h2>
+      <div className="reminders-title-wrap">
+        <h2 id={`${ids}-title`}>Reminders</h2>
+        <span className="reminders-tz-pill" title={`Times are in ${zoneName}${zoneName === zone ? '' : ` (${zone})`}`}>{zoneName}</span>
+      </div>
       <button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X /></button>
     </div>
     <div className="agent-tabs reminders-tabs" role="tablist" aria-label="Reminders and todos" ref={strip} onKeyDown={event => {
@@ -509,27 +520,47 @@ export function RemindersSheet({ api, polled, panes, tabsReady = true, current, 
       setTab(next)
       strip.current?.querySelector<HTMLButtonElement>(`[data-tab="${next}"]`)?.focus()
     }}>
-      {([['reminders', 'Reminders', groups.due.length + groups.upcoming.length], ['todos', 'Todos', todoCount]] as const).map(([key, label, count]) =>
+      {([['reminders', 'Reminders', activeCount], ['todos', 'Todos', todoCount]] as const).map(([key, label, count]) =>
         <button key={key} type="button" role="tab" data-tab={key} id={`${ids}-tab-${key}`} aria-selected={tab === key} aria-controls={`${ids}-panel`} tabIndex={tab === key ? 0 : -1} onClick={() => setTab(key)}>
-          {label}{count !== null && <span className="agent-tab-count">{count}</span>}
+          {label}{count !== null && <span className={`agent-tab-count${key === 'reminders' && groups.due.length > 0 ? ' attention' : ''}`}>{count}</span>}
         </button>)}
     </div>
     <div role="tabpanel" id={`${ids}-panel`} aria-labelledby={`${ids}-tab-${tab}`} tabIndex={0} className="reminders-panel">
     {tab === 'todos' ? <TodosPanel api={api} polled={tasks} onOpenItem={onOpenItem && (ref => { onClose(); onOpenItem(ref) })} /> : <>
-    <p className="sheet-sub sheet-note">Tether notifies you at the time, like an urgent ask. Times are in {zoneName}{zoneName === zone ? '' : ` (${zone})`}.</p>
-    <form className="reminder-add" onSubmit={add} aria-label="New reminder">
-      <label htmlFor={`${ids}-text`}>Remind me to</label>
-      <textarea id={`${ids}-text`} ref={textRef} rows={2} maxLength={TEXT_LIMIT} value={text} disabled={saving} placeholder="Check the deploy"
-        onChange={event => setText(event.target.value)}
-        onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) void add(event) }} />
-      <WhenField id={`${ids}-when`} when={when} disabled={saving} onChange={next => {
-        setNow(nowSeconds())
-        setWhen(next)
-      }} schedule={schedule} now={now} label={zoneName} picks={quickPicks(now, zone, reference)} />
-      <RepeatField id={`${ids}-repeat`} value={repeat} disabled={saving} at={schedule.previewTime?.due ?? null} local={schedule.time?.due_local} onChange={setRepeat} />
-      {current && <label className="reminder-link-tab"><input type="checkbox" checked={linkTab} disabled={saving} onChange={event => setLinkTab(event.target.checked)} />
-        <span>Link to this tab: {chatTitle(current)}</span></label>}
-      <button type="submit" className="primary reminder-submit" disabled={!ready || saving}><BellRing size={15} aria-hidden="true" />{saving ? 'Adding…' : 'Add reminder'}</button>
+    <form className={`reminder-add${showComposerBody ? ' expanded' : ' compact'}`} onSubmit={add} aria-label="New reminder">
+      <div className="reminder-add-head">
+        <label htmlFor={`${ids}-text`} className={showComposerBody ? '' : 'visually-hidden'}>Remind me to</label>
+        {showComposerBody && activeCount > 0 && !text.trim() && !when.text.trim() && (
+          <button type="button" className="reminder-collapse-btn" onClick={() => { setComposerOpen(false); setRepeat(NO_REPEAT); setLinkTab(false) }} aria-label="Collapse new reminder">
+            <ChevronDown size={14} aria-hidden="true" />Hide
+          </button>
+        )}
+      </div>
+      <div className="reminder-input-wrap">
+        <textarea id={`${ids}-text`} ref={textRef} rows={showComposerBody ? 2 : 1} maxLength={TEXT_LIMIT} value={text} disabled={saving}
+          placeholder={showComposerBody ? 'Check the deploy' : 'Remind me to…'}
+          onFocus={() => setComposerOpen(true)}
+          onChange={event => { setText(event.target.value); if (!composerOpen) setComposerOpen(true) }}
+          onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) void add(event) }} />
+        {!showComposerBody && (
+          <button type="button" className="secondary sm reminder-expand-btn" onClick={() => { setComposerOpen(true); textRef.current?.focus() }}>
+            <Plus size={14} aria-hidden="true" />New
+          </button>
+        )}
+      </div>
+      {showComposerBody && <div className="reminder-add-body">
+        <WhenField id={`${ids}-when`} when={when} disabled={saving} onChange={next => {
+          setNow(nowSeconds())
+          setWhen(next)
+        }} schedule={schedule} now={now} label={zoneName} picks={quickPicks(now, zone, reference)} />
+        <RepeatField id={`${ids}-repeat`} value={repeat} disabled={saving} at={schedule.previewTime?.due ?? null} local={schedule.time?.due_local} onChange={setRepeat} />
+        {current && <label className="reminder-link-tab"><input type="checkbox" checked={linkTab} disabled={saving} onChange={event => setLinkTab(event.target.checked)} />
+          <span>Link to this tab: {chatTitle(current)}</span></label>}
+        <div className="reminder-submit-row">
+          <button type="submit" className="primary reminder-submit" disabled={!ready || saving}><BellRing size={15} aria-hidden="true" />{saving ? 'Adding…' : 'Add reminder'}</button>
+          <span className="reminder-tz-note">{zoneName}{zoneName === zone ? '' : ` · ${zone}`}</span>
+        </div>
+      </div>}
     </form>
     {problem && <p className="error reminder-error" role="alert">{problem}</p>}
     <p className="reminder-stale outbox-notice" role="status">{notice}</p>
@@ -561,9 +592,13 @@ export function RemindersSheet({ api, polled, panes, tabsReady = true, current, 
 function DeletedRow({ item, now, reference, focus, onRestore }: { item: Reminder; now: number; reference?: WallOffset | null; focus?: number; onRestore: (item: Reminder) => void }) {
   const rowRef = useFocusRow(focus)
   return <li ref={rowRef} tabIndex={-1} className={`reminder-row deleted${focus ? ' focused' : ''}`} aria-current={focus ? 'true' : undefined}>
-    <div className="reminder-main"><p className="reminder-text">{item.text}</p>
-      <p className="reminder-meta"><ReminderTime item={item} now={now} reference={reference} /></p></div>
-    <div className="reminder-actions"><button type="button" className="icon-button" aria-label={`Restore: ${item.text}`} title="Restore" onClick={() => onRestore(item)}><Undo2 size={16} /></button></div>
+    <div className="reminder-deleted-inner">
+      <div className="reminder-main">
+        <p className="reminder-text">{item.text}</p>
+        <p className="reminder-meta"><ReminderTime item={item} now={now} reference={reference} /></p>
+      </div>
+      <div className="reminder-actions"><button type="button" className="icon-button" aria-label={`Restore: ${item.text}`} title="Restore" onClick={() => onRestore(item)}><Undo2 size={15} /></button></div>
+    </div>
   </li>
 }
 

@@ -336,6 +336,8 @@ COMPUTED_ROUTES = {
     ('Live.tsx', 'POST', 'api', '`${BACKLOG_PATH}-add`'): ('projects/backlog-add',),
     ('Live.tsx', 'POST', 'api', '`${BACKLOG_PATH}-start`'): ('projects/backlog-start',),
     ('MacPairing.tsx', 'GET', 'reach', 'EXTENSION_ZIP'): ('browser/extension/download',),
+    ('PersonalNotes.tsx', 'GET', 'api', 'PATH'): ('projects/personal-notes',),
+    ('PersonalNotes.tsx', 'POST', 'api', 'PATH'): ('projects/personal-notes',),
     ('Share.tsx', 'GET', 'fetch', 'rawUrl(file.id)'): ('share/raw/{}',),
     ('backlogNews.ts', 'GET', 'api', 'BACKLOG_PATH'): ('projects/backlog',),
     ('fridayNotes.ts', 'GET', 'api', 'PATH'): ('friday-notes',),

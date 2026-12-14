@@ -82,6 +82,8 @@ POST_ROUTES = {
             'push/subscribe', 'push/unsubscribe', 'push/mute', 'push/level', 'push/settings', 'feedback',
             'friday-notes/draft-send', 'outbox/discard', 'auto-resume', 'task-tree/done', 'undo', 'activity',
             'activity/publish'),
+    **_rows(MAK, "Mak's personal notes, todos, and later action items (agents do not edit personal notes)",
+            'projects/personal-notes'),
     # --- agent-allowed ---
     **_rows(AGENT, "an agent tool route: it proves the caller's pane itself (agent_tab_cli, agent_coordinator_cli, "
                    'agent_watch_cli, agent_outcome_cli)',

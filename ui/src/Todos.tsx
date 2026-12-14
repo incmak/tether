@@ -38,19 +38,21 @@ function TaskRow({ task, now, overdue, api, onOpenItem, onChanged, onError }: {
   return <li className="reminder-row todo-row">
     <div className="reminder-main">
       <p className="reminder-text">{task.importance === 'high' && <Star className="todo-star" size={13} aria-label="Important" />}{task.title}</p>
-      <p className="reminder-meta">
-        {task.due && <span className={overdue ? 'todo-overdue' : ''}>{dueLabel(task.due, now)}{task.timeUncertain && task.due.at !== null ? ' (time zone unclear)' : ''}</span>}
-        <span>{LABEL[task.source] ?? task.source}{task.list ? ` · ${task.list}` : ''}</span>
-        {task.reminder && <span className="todo-reminder" title={`Tether reminds you: ${task.reminder}`}><BellRing size={12} aria-hidden="true" />{task.reminder}</span>}
-      </p>
     </div>
-    <div className="reminder-actions">
-      {task.backlog
-        ? (onOpenItem
-          ? <button type="button" ref={itemRef as React.RefObject<HTMLButtonElement>} className="link-button todo-backlog" title="In the backlog" onClick={() => onOpenItem(task.backlog!)}><ClipboardList size={13} aria-hidden="true" />{task.backlog}</button>
-          : <span ref={itemRef as React.RefObject<HTMLSpanElement>} tabIndex={-1} className="todo-backlog" title="In the backlog"><ClipboardList size={13} aria-hidden="true" />{task.backlog}</span>)
-        : <button type="button" ref={askRef} className="icon-button" aria-label={`Add to backlog: ${task.title}`} aria-expanded={confirming} title="Add to backlog Inbox" onClick={() => { if (busy) return; if (confirming) cancel(); else ask() }}><ListPlus size={16} /></button>}
-      {task.link && <a className="icon-button" href={task.link} target="_blank" rel="noopener noreferrer" aria-label={`Open in ${app}: ${task.title}`} title={`Open in ${app}`}><ExternalLink size={15} /></a>}
+    <div className="reminder-foot">
+      <p className="reminder-meta">
+        {task.due && <span className={`reminder-time-pill${overdue ? ' due' : ''}`}>{dueLabel(task.due, now)}{task.timeUncertain && task.due.at !== null ? ' (time zone unclear)' : ''}</span>}
+        <span className="reminder-who">{LABEL[task.source] ?? task.source}{task.list ? ` · ${task.list}` : ''}</span>
+        {task.reminder && <span className="todo-reminder" title={`Tether reminds you: ${task.reminder}`}><BellRing size={11} aria-hidden="true" />{task.reminder}</span>}
+      </p>
+      <div className="reminder-actions">
+        {task.backlog
+          ? (onOpenItem
+            ? <button type="button" ref={itemRef as React.RefObject<HTMLButtonElement>} className="reminder-link-chip open todo-backlog" title="In the backlog" onClick={() => onOpenItem(task.backlog!)}><ClipboardList size={12} aria-hidden="true" /><span>{task.backlog}</span></button>
+            : <span ref={itemRef as React.RefObject<HTMLSpanElement>} tabIndex={-1} className="reminder-link-chip todo-backlog" title="In the backlog"><ClipboardList size={12} aria-hidden="true" /><span>{task.backlog}</span></span>)
+          : <button type="button" ref={askRef} className="icon-button" aria-label={`Add to backlog: ${task.title}`} aria-expanded={confirming} title="Add to backlog Inbox" onClick={() => { if (busy) return; if (confirming) cancel(); else ask() }}><ListPlus size={15} /></button>}
+        {task.link && <a className="icon-button" href={task.link} target="_blank" rel="noopener noreferrer" aria-label={`Open in ${app}: ${task.title}`} title={`Open in ${app}`}><ExternalLink size={14} /></a>}
+      </div>
     </div>
     {confirming && !task.backlog && <div className="todo-confirm" role="group" aria-label={`Add to backlog: ${task.title}`}>
       <p>Add to the backlog Inbox? Every agent sees Inbox items.</p>
