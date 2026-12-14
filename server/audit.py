@@ -50,6 +50,9 @@ KINDS = {
     'auto.stale_ask': 'automation', 'auto.undo': 'automation',
     'watch.add': 'automation', 'watch.on': 'automation', 'watch.off': 'automation',
     'watch.remove': 'automation', 'watch.adopt': 'automation',
+    'outcome.add': 'automation', 'outcome.edit': 'automation', 'outcome.attach': 'automation',
+    'outcome.report': 'automation', 'outcome.remove': 'automation',
+    'outcome.start': 'automation', 'outcome.wake': 'automation',
     'resource.action': 'resources',
 }
 MISSING = object()

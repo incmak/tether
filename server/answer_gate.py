@@ -84,8 +84,8 @@ POST_ROUTES = {
             'activity/publish'),
     # --- agent-allowed ---
     **_rows(AGENT, "an agent tool route: it proves the caller's pane itself (agent_tab_cli, agent_coordinator_cli, "
-                   'agent_watch_cli)',
-            'agent-tab', 'coordinator', 'watches'),
+                   'agent_watch_cli, agent_outcome_cli)',
+            'agent-tab', 'coordinator', 'watches', 'outcomes'),
     **_rows(AGENT, 'an agent hook: the hook credential or HMAC proves it, and it only reports to Tether',
             'ask-hook', 'command-history/friday', 'friday-think/friday-ticket', 'friday-ask/ask'),
     **_rows(AGENT, "an ordinary message to a tab (tether broadcast sends them); shell mode and the Mak's-reply cap "
