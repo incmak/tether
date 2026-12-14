@@ -106,6 +106,8 @@ FIXTURES = {
     'tasks': lambda _pane: {'sources': [], 'tasks': []},
     # No watch runs in the fixture. A recipe stubs the listing to show watches.
     'watches': lambda _pane: {'watches': []},
+    # No standing outcome runs in the fixture. A recipe stubs the listing to show outcomes.
+    'outcomes': lambda _pane: {'outcomes': []},
     'factory': factory_fixture,
     'friday-think': thinking_fixture,
 }
@@ -168,8 +170,8 @@ REFUSED = {
         'push/test', 'push/unsubscribe', 'transcribe', 'tts', 'update', 'upkeep/ops', 'upkeep/prune',
         # Urgent calls can place a phone call and set the call PIN.
         'urgent-calls',
-        # Watches start and stop host scripts. A recipe stubs the listing to show watches.
-        'watches',
+        # Watches and outcomes start/stop host scripts or tabs. A recipe stubs the listing.
+        'watches', 'outcomes',
         # These act on files, uploads, or generated assets with no fixture.
         'app-identity', 'app-identity/generate', 'app-identity/upload', 'backgrounds/delete',
         'backgrounds/generate', 'backgrounds/upload', 'file-check', 'files/copy', 'files/delete',
@@ -635,7 +637,8 @@ def seed(root, pane, pane_pid, session):
                                  'timestamp': '2026-01-05T09:11:00.000Z',
                                  'message': {'role': 'user', 'content': delivery}}) + '\n')
     backlog.add('Write the release notes')
-    inbox = backlog.add('Fix the flaky share test', source='codex', project='tether', details=['The teardown races the HTTP worker'])
+    inbox = backlog.add('Fix the flaky share test', source='codex', project='tether',
+                        details=['The teardown races the HTTP worker'], target='Passes 50 runs in a row under 30 s')
     done = backlog.add('Add backlog search', source='claude', project='tether')
     backlog.add('Draw the new icon set with a very long title that must wrap on a narrow phone screen without a sideways scroll', project='design')
     backlog.mark_done('Add backlog search', project='tether', result='Search added')

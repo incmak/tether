@@ -245,6 +245,61 @@ class BacklogCliTests(unittest.TestCase):
         self.assertIn('Backlog error', err)
         self.assertFalse((backlog.folder() / 'BACKLOG.md').exists())
 
+    def test_target_flag_on_add_detail_show_and_next(self):
+        self.assertEqual(
+            self.run_cli('add', '--agent', 'claude', 'Check 3G stall', '--target', 'chat opens under 1 s on 3G', '--detail', 'Check HTTP/2'),
+            (0, 'Added: B1 Check 3G stall\n', ''),
+        )
+        self.assertEqual(self.run_cli('add', '--agent', 'claude', 'Plain item'), (0, 'Added: B2 Plain item\n', ''))
+        self.assertIn('  - Target: chat opens under 1 s on 3G\n', self.run_cli('show', 'B1')[1])
+        self.assertEqual(self.run_cli('detail', 'B2', '--target', 'zero flakes in 50 runs'), (0, 'Set the target.\n', ''))
+        self.assertIn('  - Target: zero flakes in 50 runs\n', self.run_cli('show', 'B2')[1])
+        self.assertEqual(
+            self.run_cli('detail', 'B2', 'Reproduced on Linux', '--target', 'zero flakes in 100 runs'),
+            (0, 'Added the detail and set the target.\n', ''),
+        )
+        # Flag before positional detail text also works.
+        self.assertEqual(
+            self.run_cli('detail', 'B1', '--target', 'under 700 ms', 'Measure over 3G'),
+            (0, 'Added the detail and set the target.\n', ''),
+        )
+        self.assertIn('  - Target: under 700 ms\n', self.run_cli('show', 'B1')[1])
+        self.assertIn('  - Measure over 3G\n', self.run_cli('show', 'B1')[1])
+        # Ordinary --detail "Target: ..." does not override --target and survives replacement.
+        self.assertEqual(
+            self.run_cli('add', '--agent', 'claude', 'Check host', '--target', 'under 1 s', '--detail', 'Target: Linux test host'),
+            (0, 'Added: B3 Check host\n', ''),
+        )
+        self.assertEqual(self.run_cli('detail', 'B3', '--target', 'under 500 ms'), (0, 'Set the target.\n', ''))
+        shown_b3 = self.run_cli('show', 'B3')[1]
+        self.assertIn('  - Target: under 500 ms\n', shown_b3)
+        self.assertIn('  * Target: Linux test host\n', shown_b3)
+        shown = self.run_cli('show', 'B2')[1]
+        self.assertIn('  - Target: zero flakes in 100 runs\n', shown)
+        self.assertNotIn('50 runs', shown)
+        self.assertIn('  - Reproduced on Linux\n', shown)
+        # next prints the target for both pick and priority outputs.
+        opener = mock.MagicMock()
+        read = opener.open.return_value.__enter__.return_value.read
+        read.return_value = json.dumps(dict(session='$7', working=[], unknown=[])).encode()
+        with mock.patch.object(cli.agent_tab_cli, 'connection', return_value=(opener, mock.sentinel.request)):
+            code, out, err = self.run_cli('next')
+        self.assertEqual((code, err), (0, ''))
+        self.assertIn('- B1 Check 3G stall [target: under 700 ms]\n', out)
+        self.assertIn('- B2 Plain item [target: zero flakes in 100 runs]\n', out)
+        self.assertIn('- B3 Check host [target: under 500 ms]\n', out)
+        self.run_cli('priority', 'B1')
+        self.assertEqual(
+            self.run_cli('next'),
+            (0, 'priority: 1 open priority item(s). Take one of these first:\n'
+                '- B1 Check 3G stall [target: under 700 ms]\n', ''),
+        )
+        # Empty target or missing detail+target fails cleanly.
+        for bad in (('add', 'No target', '--target', '  '), ('detail', 'B1'), ('detail', 'B1', '--target', '  ')):
+            code, _, err = self.run_cli(*bad)
+            self.assertEqual(code, 1, bad)
+            self.assertIn('Backlog error', err)
+
 
 if __name__ == '__main__':
     unittest.main()

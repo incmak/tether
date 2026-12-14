@@ -2,7 +2,7 @@ import { VoiceField } from './VoiceField'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent, KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode, RefObject } from 'react'
 import type { LucideIcon } from 'lucide-react'
-import { ArrowDownUp, Check, ChevronLeft, ChevronRight, CircleCheck, ClipboardList, FileText, GripVertical, Hash, Inbox, Layers, ListChecks, Maximize2, Minimize2, Pencil, Plus, Search, Send, SquareTerminal, StickyNote, Timer, Trash2, UserRound, X } from 'lucide-react'
+import { ArrowDownUp, Check, ChevronLeft, ChevronRight, CircleCheck, ClipboardList, FileText, GripVertical, Hash, Inbox, Layers, ListChecks, Maximize2, Minimize2, Pencil, Plus, Search, Send, SquareTerminal, StickyNote, Target, Timer, Trash2, UserRound, X } from 'lucide-react'
 import { PersonalNotes } from './PersonalNotes'
 import { ApiError, errorText } from './api'
 import type { Api, Pane } from './api'
@@ -157,6 +157,10 @@ function ItemRow({ item, actions, links, sending, locked, editing, setEditing, t
             // The full page: the title opens the detail pane. Arrow keys move between titles (Backlog's onKeyDown).
             ? <button type="button" className="backlog-text-line backlog-open" aria-current={selected || undefined} aria-controls={selected ? 'backlog-detail' : undefined} title="Open details" onClick={() => onOpen(item)} onDoubleClick={reword}>{title}</button>
             : <span className="backlog-text-line" onDoubleClick={reword}>{title}</span>}
+        {item.target && <div className="backlog-target">
+          <Target size={13} aria-hidden="true" />
+          <span><strong className="backlog-target-label">Target:</strong> {highlight(item.target, query).map(([piece, hit], at) => hit ? <mark key={at}>{piece}</mark> : piece)}</span>
+        </div>}
         {visible.length > 0 && <ul className="backlog-details">{visible.map(detail => <li key={detail.line}>
           {detail.done === undefined ? <span>{highlight(detail.text, query, false).map(([piece, hit], at) => hit ? <mark key={at}>{piece}</mark> : piece)}</span>
             : <label className={`backlog-sub${detail.done ? ' done' : ''}`}><input type="checkbox" checked={detail.done} disabled={locked} onChange={event => actions.onDone(detail.raw, detail.line, event.target.checked)} /><span>{detail.text}</span></label>}
@@ -252,6 +256,10 @@ function ItemDetail({ item, project, actions, links, locked, sending, feedback, 
     <label className="backlog-detail-done"><input type="checkbox" className="backlog-box" checked={item.done} disabled={locked} onChange={event => actions.onDone(item.raw, item.line, event.target.checked)} />Done</label>
     {item.status && (item.status.kind === 'done' ? item.done : !item.done) && <StatusLine status={item.status} links={links} />}
     <div className="backlog-detail-field"><span>Added by</span>{item.source ? <SourceTag source={item.source} links={links} /> : <span>You</span>}</div>
+    {item.target && <section className="backlog-detail-part backlog-detail-target" aria-labelledby="backlog-detail-target">
+      <h4 id="backlog-detail-target"><Target size={13} aria-hidden="true" />Target</h4>
+      <p className="backlog-detail-note">{item.target}</p>
+    </section>}
     {steps.length > 0 && <section className="backlog-detail-part" aria-labelledby="backlog-detail-steps">
       <h4 id="backlog-detail-steps">Steps <span className="backlog-count">{finished} of {steps.length}</span></h4>
       <ul className="backlog-details">{steps.map(step => <li key={step.line}><label className={`backlog-sub${step.done ? ' done' : ''}`}>
@@ -261,7 +269,7 @@ function ItemDetail({ item, project, actions, links, locked, sending, feedback, 
       <h4 id="backlog-detail-notes">Notes</h4>
       {notes.map(note => <p key={note.line} className="backlog-detail-note">{note.text}</p>)}
     </section>}
-    {!steps.length && !notes.length && <p className="backlog-detail-none">No notes yet. Agents add the why and the files under the item.</p>}
+    {!item.target && !steps.length && !notes.length && <p className="backlog-detail-none">No notes yet. Agents add the why and the files under the item.</p>}
     {!editing && <div className="backlog-detail-actions">
       {!item.done && actions.onSend && <button type="button" className="secondary" disabled={locked || !item.ref} onClick={() => actions.onSend!(item)}><Send size={14} aria-hidden="true" />Send to an agent</button>}
       {!item.done && <button type="button" className="secondary" disabled={locked} onClick={reword}><Pencil size={14} aria-hidden="true" />Reword</button>}
