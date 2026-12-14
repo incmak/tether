@@ -1,7 +1,7 @@
 import { Fragment, useState } from 'react'
 import { Check } from 'lucide-react'
 import { ASK_NO_LONGER_WAITING, bridgePromptText } from './api'
-import type { AskAnswer, AskBridge, ChoiceState } from './api'
+import type { AskAnswer, AskBridge, ChoiceState, StructuredAnswer } from './api'
 import { MAX_ANSWER, pythonJsonLength } from './askAnswerSize'
 import { rovingRows, useRovingStop } from './rovingRows'
 import { pickRowKey } from './pickKeys'
@@ -92,18 +92,26 @@ export function AskForm({ ask, disabled, busy, onAnswer }: {
 }) {
   const [picked, setPicked] = useState<Record<number, string[]>>({})
   const [other, setOther] = useState<Record<number, string>>({})
-  const answerOf = (at: number) => {
-    const typed = other[at]?.trim()
+  const answerOf = (at: number): string | string[] | StructuredAnswer => {
+    const typed = other[at]?.trim() ?? ''
     const labels = picked[at] ?? []
-    if (ask.questions[at].multiSelect) return typed ? [...labels, typed].join(', ') : labels
-    return typed || labels[0] || ''
+    if (ask.questions[at].multiSelect) return typed ? { selected: labels, other: typed } : labels
+    // Single-select custom text travels in its own `other` field so it is never matched against option labels.
+    return typed ? { other: typed } : labels[0] || ''
   }
   const values = ask.questions.map((_, at) => answerOf(at))
   const missing = values.findIndex(value => {
+    if (typeof value === 'object' && !Array.isArray(value)) {
+      const typed = value.other ?? ''
+      // eslint-disable-next-line no-control-regex -- Python str.strip also strips U+001C through U+001F.
+      const hasOther = typed !== '(notes only)' && /[^\p{White_Space}\x1c-\x1f]/u.test(typed)
+      return (value.selected?.length ?? 0) === 0 && !hasOther
+    }
     const text = Array.isArray(value) ? value.join(', ') : value
     // eslint-disable-next-line no-control-regex -- Python str.strip also strips U+001C through U+001F.
     return text === '(notes only)' || !/[^\p{White_Space}\x1c-\x1f]/u.test(text)
   })
+  const allowHandoff = ask.choices.some(choice => choice.id === 'handoff')
   const answers = Object.fromEntries(ask.questions.map((item, at) => [item.question, values[at]]))
   const tooLong = missing === -1 && pythonJsonLength(answers) > MAX_ANSWER
   const ready = missing === -1 && !tooLong
@@ -141,26 +149,27 @@ export function AskForm({ ask, disabled, busy, onAnswer }: {
     <div className="ask-form-actions">
       <button type="submit" className="primary" disabled={off || !ready}>{busy === 'answer' ? 'Sending…' : ask.questions.length > 1 ? 'Send answers' : 'Send answer'}</button>
       <button type="button" disabled={off} onClick={() => onAnswer({ choice: 'deny' })}>{busy === 'deny' ? 'Sending…' : 'Chat about this'}</button>
-      <button type="button" disabled={off} onClick={() => onAnswer({ choice: 'handoff' })}>{busy === 'handoff' ? 'Sending…' : 'Answer in the terminal'}</button>
+      {allowHandoff && <button type="button" disabled={off} onClick={() => onAnswer({ choice: 'handoff' })}>{busy === 'handoff' ? 'Sending…' : 'Answer in the terminal'}</button>}
     </div>
     {hint && <p className="ask-form-hint">{hint}</p>}
   </form>
 }
 
 // The native prompt stays open in the terminal while Tether offers the same request in chat.
-export function AskBar({ ask, disabled, onOpen, onTerminal }: {
-  ask: AskBridge; disabled: boolean; onOpen: () => void; onTerminal: () => Promise<string | null>
+export function AskBar({ ask, agent, disabled, onOpen, onTerminal }: {
+  ask: AskBridge; agent?: string; disabled: boolean; onOpen: () => void; onTerminal: () => Promise<string | null>
 }) {
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState('')
+  const allowHandoff = ask.choices.some(choice => choice.id === 'handoff')
   return <div className="ask-bar">
-    <p role="status">{bridgePromptText(ask)}</p>
+    <p role="status">{bridgePromptText(ask, agent)}</p>
     <div className="ask-form-actions">
       <button type="button" className="primary" disabled={busy} onClick={onOpen}>{ask.kind === 'ask' ? 'Answer in chat' : 'Review in chat'}</button>
-      <button type="button" disabled={disabled || busy || failed === ASK_NO_LONGER_WAITING} onClick={() => {
+      {allowHandoff && <button type="button" disabled={disabled || busy || failed === ASK_NO_LONGER_WAITING} onClick={() => {
         setBusy(true); setFailed('')
         void onTerminal().then(error => setFailed(error ?? '')).finally(() => setBusy(false))
-      }}>{busy ? 'Sending…' : 'Answer in the terminal'}</button>
+      }}>{busy ? 'Sending…' : 'Answer in the terminal'}</button>}
     </div>
     {failed && <p className="info-error" role="alert">{failed}</p>}
   </div>

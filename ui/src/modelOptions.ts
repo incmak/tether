@@ -1,8 +1,10 @@
-import type { ModelOptions } from './api'
+import type { ModelOptions, Pane } from './api'
 import type { Anchor } from './hooks'
 
 // The model list comes from the agent's own /model picker, which Tether opens, reads and closes in the terminal.
-// Keep the last list per agent so the popover opens at once; Refresh reads it again.
+// Keep the last list per agent (for ACP tabs, strictly per pane + session so ACP tabs never share current-model state).
+export const modelCacheKey = (pane: Pick<Pane, 'id' | 'agent' | 'agent_channel'>, thread?: string | null) =>
+  pane.agent_channel === 'acp' ? `${pane.agent}:acp:${pane.id}:${thread ?? ''}` : pane.agent
 const cacheKey = (agent: string) => `tether.models.${agent}`
 function cached(agent: string): ModelOptions | null {
   try { return JSON.parse(localStorage.getItem(cacheKey(agent)) ?? 'null') as ModelOptions | null } catch { return null }
@@ -11,12 +13,20 @@ export function store(agent: string, options: ModelOptions) {
   try { localStorage.setItem(cacheKey(agent), JSON.stringify(options)) } catch { /* private mode */ }
 }
 // The footer names the live model. Match a row by its whole label, else by its name without the note
-// ("GPT-6-Sol (current)" → "GPT-6-Sol"). Never by a part of the name: "Opus 5.5" is not "Opus 5.5 with 1M context".
+// ("GPT-6-Sol (current)" → "GPT-6-Sol", or ACP "Gemini 4 Neon (High)" → "Gemini 4 Neon").
+// Never by a part of the name: "Opus 5.5" is not "Opus 5.5 with 1M context".
 export function find(options: ModelOptions, label?: string) {
   const name = label?.trim().toLowerCase()
   if (!name) return undefined
-  return options.models.find(item => item.label.toLowerCase() === name)
+  const direct = options.models.find(item => item.label.toLowerCase() === name)
     ?? options.models.find(item => splitLabel(item.label).name.toLowerCase() === name)
+  if (direct) return direct
+  const base = splitLabel(name).name
+  if (base === name) return undefined
+  const exactBase = options.models.find(item => item.label.toLowerCase() === base)
+  if (exactBase) return exactBase
+  const noteMatches = options.models.filter(item => splitLabel(item.label).name.toLowerCase() === base)
+  return noteMatches.length === 1 ? noteMatches[0] : undefined
 }
 // The status line knows the live model and effort; a cached "current" flag can be old. When the live model is not
 // in the list, no row is current: an effort pick then refuses instead of sending another model's id.

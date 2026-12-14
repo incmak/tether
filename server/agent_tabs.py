@@ -4,6 +4,7 @@ from functools import partial
 import hmac
 import os
 import re
+import time
 import subprocess
 
 import antigravity_accounts
@@ -388,6 +389,13 @@ def _start_request(body, caller):
             raise ValueError(antigravity_provider.VERTEX_TEST_ONLY)
     elif request['agent'] not in ('claude', 'codex'):
         raise ValueError('Choose Claude, Codex or Antigravity for the new task.')
+    channel = body.get('channel')
+    if channel is not None:
+        if channel not in ('tui', 'acp'):
+            raise ValueError('Choose tui or acp for --channel.')
+        if channel == 'acp' and request['agent'] != 'antigravity':
+            raise ValueError('--channel acp is only supported with --agent antigravity.')
+        request['channel'] = channel
     return request
 
 
@@ -419,6 +427,8 @@ def _test_mark(request, body):
     if 'signin' in request:
         # Only when given: test tabs started before 2c have no sign-in in their mark and stay reusable.
         mark['signin'] = request['signin']
+    if request.get('channel') == 'acp':
+        mark['channel'] = 'acp'
     return mark
 
 
@@ -461,6 +471,8 @@ def _reuse_test_tab(handler, body, caller, entries, *, run, status, send, last_r
         if record['test'] != mark:
             continue
         if entry['agent'] == 'antigravity' and entry.get('agy_credential') != expected_agy:
+            continue
+        if entry['agent'] == 'antigravity' and (entry.get('agent_channel') == 'acp') != (request.get('channel') == 'acp'):
             continue
         thread = helper_tabs.verified_thread(entry)
         if thread is None:
@@ -539,6 +551,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
     # lock guards this request once (server.py passes a bound pane_write). send_lock is the Lock behind it: work that
     # outlives the request, such as close --self, takes it later with acquire(). Without one, lock is that Lock.
     send_lock = lock if send_lock is None else send_lock
+    arrived = time.monotonic()
     action = body.get('action')
     if tab_tidy.handles(body):
         tidy = dict(fresh=fresh or sessions, run=run, status=fresh_status or status, timeline=timeline,
@@ -605,6 +618,12 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
         directory = directory if directory and os.path.isdir(directory) else str(paths.HOME)
         made = worktrees.from_body(body, body.get('cwd', directory))
         with lock, worktrees.keeping(made):
+            acp_deadline = None
+            if request['agent'] == 'antigravity' and request.get('channel') == 'acp':
+                import agy_acp
+                acp_deadline = arrived + agy_acp.START_WORKTREE_TOTAL_TIMEOUT
+                if acp_deadline - time.monotonic() <= 0:
+                    raise agy_acp.HostError('Antigravity ACP start timed out waiting for the write lock.')
             fresh = sessions()
             caller = delegate.validate(request, fresh)
             with _start_group(body, caller, run, fresh, branch=made['branch']) as (group, title, owner):
@@ -613,6 +632,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                                             cwd=made['path'], worktree=made['branch'],
                                             owner=owner, group=group,
                                             name=title,
+                                            **({'deadline': acp_deadline} if acp_deadline is not None else {}),
                                             **({'entries': fresh, 'worktree_handle': made}
                                                if request['agent'] == 'antigravity' else {}))
         audit.record('tab.start', f"Started tab {name} ({request['agent']})", pane=pane)
@@ -649,6 +669,12 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
         elif action == 'start':
             request = _start_request(body, caller)
             delegate.validate(request, entries)
+            acp_deadline = None
+            if request['agent'] == 'antigravity' and request.get('channel') == 'acp':
+                import agy_acp
+                acp_deadline = arrived + agy_acp.START_TOTAL_TIMEOUT
+                if acp_deadline - time.monotonic() <= 0:
+                    raise agy_acp.HostError('Antigravity ACP start timed out waiting for the write lock.')
             if 'cwd' in body and (not isinstance(body['cwd'], str) or not os.path.isabs(body['cwd'])
                                   or not os.path.isdir(body['cwd'])):
                 raise ValueError('Choose an absolute path to an existing directory.')  # before a stack is made
@@ -661,6 +687,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                                             run=run, recent=lambda: snapshot(caller).get('messages') or [],
                                             cwd=body.get('cwd'), owner=owner,
                                             group=group, name=title,
+                                            **({'deadline': acp_deadline} if acp_deadline is not None else {}),
                                             **({'entries': entries} if request['agent'] == 'antigravity' else {}))
             audit.record('tab.start', f"Started tab {name} ({request['agent']})", pane=pane)
             undo.record_tab_start(pane, run)

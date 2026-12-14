@@ -30,8 +30,8 @@ let tabSignature = '', loadingTabs = false, lastDraft = '';
 let preferredSession = null;
 const shellModes = new Set();
 try { for (const id of JSON.parse(localStorage.getItem('shell-modes') || '[]')) shellModes.add(id); } catch {}
-let pendingApproval = null, pendingAttention = null, approvalChoice = null, refreshing = false;
-let hookCard = null, hookNotice = null, holdEpoch;
+let pendingApproval = null, pendingAttention = null, approvalChoice = null, approvalSubmitPressed = null, refreshing = false;
+let hookCard = null, hookNotice = null, holdEpoch, acpTurn = null;
 const pendingMessages = new Map();
 const MAX_PENDING = 10, PENDING_LIFETIME = 30 * 60000, SHRINK_AFTER = 20000;
 const newestId = () => { let best = -1; for (const id of rendered.keys()) best = Math.max(best, parseFloat(id) || -1); return best; };
@@ -51,7 +51,8 @@ stopButton.addEventListener('click', async () => {
   stopButton.disabled = true;
   try {
     const response = await fetch('/mobile/api/key', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({session: selected, thread, holdEpoch, key: 'Escape', stop: agent === 'claude' || agent === 'antigravity'})});
+      body: JSON.stringify({session: selected, thread, holdEpoch, key: 'Escape', stop: agent === 'claude' || agent === 'antigravity',
+        ...(acpTurn ? {turn: acpTurn} : {})})});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Could not stop.');
     if (data.restored) {
@@ -135,14 +136,13 @@ tabs.addEventListener('click', event => { if (event.target.closest('[role="tab"]
 document.addEventListener('click', event => { if (!tabs.hidden && !event.target.closest('#tabs, #switcher')) setPanel(false); });
 document.addEventListener('keydown', event => { if (event.key === 'Escape' && !tabs.hidden) { setPanel(false); switcher.focus(); } });
 // The answers a card allows, as the server sent them: a change rebuilds the radios (B1360 r3 #5).
-const approvalAnswers = value => JSON.stringify((value?.options || []).map(option => [option.id, option.text]));
+const approvalAnswers = value => JSON.stringify((value?.options || []).map(option => [option.id, option.text, option.detail || '']));
 function updateApproval(value, newEpoch = false) {
-  // A new question clears the choice. So do new allowed answers (Allow drops out when its proof goes), and a new
-  // instance of any agy chooser (command, file, trust, MCP): agy draws the same card for the next call, and its
-  // choice must not carry into it (B1415 r1 #3).
-  const changed = newEpoch || (pendingApproval?.text_id ?? pendingApproval?.id) !== (value?.text_id ?? value?.id)
-    || approvalAnswers(pendingApproval) !== approvalAnswers(value)
-    || ((!!value?.showWhole || agent === 'antigravity') && pendingApproval?.id !== value?.id);
+  // A new question clears the choice. Always rebuild when approval.id changes so a held key or pointer press on
+  // request A can never authorize request B (for both ACP and TUI approvals).
+  const changed = newEpoch || pendingApproval?.id !== value?.id
+    || (pendingApproval?.text_id ?? pendingApproval?.id) !== (value?.text_id ?? value?.id)
+    || approvalAnswers(pendingApproval) !== approvalAnswers(value);
   pendingApproval = value;
   const panel = document.querySelector('#approval');
   panel.hidden = !value;
@@ -160,13 +160,25 @@ function updateApproval(value, newEpoch = false) {
   if (openTerminal) openTerminal.hidden = !readOnly && !noScreenKeys(value);
   if (changed || (value && !options.children.length)) {
     approvalChoice = null;
+    approvalSubmitPressed = null;
     options.replaceChildren();
     const legend = document.createElement('legend'); legend.textContent = 'Choose an option'; options.append(legend);
+    const rendered = value ? {approvalId: value.id, session: selected, thread, holdEpoch} : null;
     for (const option of value?.options || []) {
       const label = document.createElement('label');
       const radio = document.createElement('input'); radio.type = 'radio'; radio.name = 'approval-choice'; radio.value = option.id;
       const text = document.createElement('span'); text.textContent = option.id + '. ' + option.text;
-      radio.addEventListener('change', () => { approvalChoice = option.id; updateApproval(pendingApproval); });
+      if (option.detail) {
+        const detail = document.createElement('small');
+        detail.className = 'approval-option-detail';
+        detail.textContent = option.detail;
+        text.append(' ', detail);
+      }
+      radio.addEventListener('change', () => {
+        if (!rendered || rendered.approvalId !== pendingApproval?.id) return;
+        approvalChoice = {...rendered, choice: option.id};
+        updateApproval(pendingApproval);
+      });
       label.append(radio, text); options.append(label);
     }
   }
@@ -273,8 +285,9 @@ function addHookQuestion(add, form, question, index, count) {
   return () => {
     const typed = other.value.trim();
     const labels = [...picked].map(input => input.value);
-    if (multi) return typed ? [...labels, typed].join(', ') : labels;
-    return typed || labels[0] || '';
+    if (multi) return typed ? {selected: labels, other: typed} : labels;
+    // Custom text travels in its own `other` field so it is never matched against option labels.
+    return typed ? {other: typed} : labels[0] || '';
   };
 }
 
@@ -286,13 +299,23 @@ function pythonJsonLength(answers) {
     // Each remaining non-ASCII UTF-16 code unit becomes a six-byte escape.
     return quoted.length + 5 * (quoted.match(/[^\x20-\x7e]/g)?.length ?? 0);
   };
+  const valueLength = value => {
+    if (typeof value === 'string') return stringLength(value);
+    if (Array.isArray(value)) {
+      return 2 + 2 * Math.max(0, value.length - 1) + value.reduce((sum, item) => sum + stringLength(item), 0);
+    }
+    const fields = [];
+    if (value.selected !== undefined) fields.push(['selected', value.selected]);
+    if (value.other !== undefined) fields.push(['other', value.other]);
+    let size = 2 + 2 * Math.max(0, fields.length - 1);
+    for (const [k, v] of fields) size += stringLength(k) + 2 + valueLength(v);
+    return size;
+  };
   const entries = Object.entries(answers);
   let length = 2 + 2 * Math.max(0, entries.length - 1); // braces and comma-space separators
   for (const [question, value] of entries) {
     length += stringLength(question) + 2; // colon-space
-    length += Array.isArray(value)
-      ? 2 + 2 * Math.max(0, value.length - 1) + value.reduce((sum, item) => sum + stringLength(item), 0)
-      : stringLength(value);
+    length += valueLength(value);
   }
   return length;
 }
@@ -310,6 +333,12 @@ function addHookAnswerForm(add, card, questions) {
   card.updateAnswerForm = disabled => {
     const values = read.map(answer => answer());
     const missing = values.findIndex(value => {
+      if (value && typeof value === 'object' && !Array.isArray(value)) {
+        const typed = value.other ?? '';
+        // Python str.strip also treats U+001C through U+001F as whitespace.
+        const hasOther = typed !== '(notes only)' && /[^\p{White_Space}\x1c-\x1f]/u.test(typed);
+        return (value.selected?.length ?? 0) === 0 && !hasOther;
+      }
       const text = Array.isArray(value) ? value.join(', ') : value;
       // Python str.strip also treats U+001C through U+001F as whitespace.
       return text === '(notes only)' || !/[^\p{White_Space}\x1c-\x1f]/u.test(text);
@@ -421,7 +450,7 @@ async function answerHookCard(card, choice, answers) {
         if (hookCard === card) await refresh();
         if ((deny || revise) && selected === session && thread === conversation
             && (hookCard ? hookCard === card : !pendingApproval && !pendingAttention)) {
-          showNotice(deny ? 'Deny sent. Tell Claude what to do instead.' : 'Sent. Tell Claude what to change in the plan.', true);
+          showNotice(deny ? 'Deny sent. Tell ' + (agentNames[agent] || 'the agent') + ' what to do instead.' : 'Sent. Tell ' + (agentNames[agent] || 'the agent') + ' what to change in the plan.', true);
           hookNotice = card;
           input.focus({preventScroll: true});
         }
@@ -500,18 +529,35 @@ function updateAttention(value) {
   if (!choices) return;
   card.querySelector('.q').textContent = trust ? 'Codex asks to trust this folder' : value.question || 'Choose an option';
   const list = card.querySelector('.opts');
-  list.dataset.revision = value.menu_verified;
-  const signature = JSON.stringify([answers.map(option => [option.id, option.text, option.detail]), trust || null, selected]);
+  // Key button rebuilds by question id, revision, thread, and holdEpoch so consecutive questions with identical
+  // labels never reuse buttons or carry a held Space/pointer press onto the next question.
+  const signature = JSON.stringify([
+    answers.map(option => [option.id, option.text, option.detail]),
+    trust || null, selected, thread || null, holdEpoch || null,
+    value.id || null, value.menu_verified || null,
+  ]);
   if (list.dataset.signature !== signature) {
     list.dataset.signature = signature;
+    const captured = {session: selected, thread, holdEpoch, revision: value.menu_verified, id: value.id};
     list.replaceChildren(...(trust ? [trustPaths(trust)] : []), ...answers.map(option => {
       const button = document.createElement('button'); button.type = 'button';
       const number = document.createElement('b'); number.textContent = option.id;
       const label = document.createElement('span'); label.textContent = option.text;
       if (option.detail) { const detail = document.createElement('small'); detail.textContent = option.detail; label.append(detail); }
       button.append(number, label);
-      button.addEventListener('click', () => sendTerminalInput('/mobile/api/menu',
-        {choice: option.id, label: option.text, revision: list.dataset.revision}));
+      let pressedRev = null;
+      const markPress = () => { pressedRev = captured.revision; };
+      button.addEventListener('pointerdown', markPress);
+      button.addEventListener('keydown', event => { if (event.key === ' ' || event.key === 'Enter') markPress(); });
+      button.addEventListener('click', () => {
+        const started = pressedRev;
+        pressedRev = null;
+        if (started !== null && started !== captured.revision) return;
+        sendTerminalInput('/mobile/api/menu', {
+          session: captured.session, thread: captured.thread, holdEpoch: captured.holdEpoch,
+          choice: option.id, label: option.text, revision: captured.revision,
+        });
+      });
       return button;
     }));
   }
@@ -859,6 +905,7 @@ async function refresh(pushed) {
       : data.approval || data.attention || data.plan)) showNotice('');
     const newEpoch = holdEpoch !== data.holdEpoch;
     holdEpoch = data.holdEpoch;
+    acpTurn = data.acp && typeof data.acp.turn === 'string' ? data.acp.turn : null;
     updateApproval(bridge ? null : data.approval, newEpoch);
     updateAttention(bridge ? null : data.attention);
     updateHookCard(bridge, data.attention?.text);
@@ -957,6 +1004,10 @@ async function refresh(pushed) {
     document.querySelector('#messaging-note')?.remove();
     if (data.messaging_note) {
       const paragraph = document.createElement('p'); paragraph.id = 'messaging-note'; paragraph.textContent = data.messaging_note; chat.append(paragraph);
+    }
+    document.querySelector('#acp-note')?.remove();
+    if (data.acp_note) {
+      const paragraph = document.createElement('p'); paragraph.id = 'acp-note'; paragraph.textContent = data.acp_note; chat.append(paragraph);
     }
     status.textContent = data.busy || data.state === 'Working' ? (agentNames[agent] || agent) + ' is working' : writable ? 'Connected' : 'Messaging unavailable';
     setState(selected, data.state || (data.busy ? 'Working' : 'Idle'));
@@ -1351,7 +1402,7 @@ msApply.addEventListener('click', async () => {
       effort: effortChoice && effortChoice !== modelBase.effort && !modelsWithoutEffort.has(modelChoice) ? effortChoice : null});
     const feedback = [data.message || 'Model changed.', data.note].filter(Boolean).join(' · ');
     modelSheet.close(); showNotice(feedback, true); refresh();
-  } catch (error) { msNote.textContent = error.message; paintModelSheet(); }
+  } catch (error) { msNote.textContent = error.message; paintModelSheet(); void refresh(); }
 });
 document.querySelector('#ms-close').addEventListener('click', () => modelSheet.close());
 modelSheet.addEventListener('click', event => {  // a tap on the dimmed area closes it
@@ -1536,14 +1587,24 @@ input.addEventListener('keydown', event => {
     event.preventDefault(); document.querySelector('#compose').requestSubmit();
   }
 });
-document.querySelector('#approval-submit').addEventListener('click', async () => {
+const approvalSubmit = document.querySelector('#approval-submit');
+const markApprovalPress = () => { approvalSubmitPressed = pendingApproval?.id ?? null; };
+approvalSubmit.addEventListener('pointerdown', markApprovalPress);
+approvalSubmit.addEventListener('keydown', event => { if (event.key === ' ' || event.key === 'Enter') markApprovalPress(); });
+approvalSubmit.addEventListener('click', async () => {
+  const started = approvalSubmitPressed;
+  approvalSubmitPressed = null;
   if (!pendingApproval || approvalChoice === null || sending) return;
+  if (approvalChoice.approvalId !== pendingApproval.id) return;
+  if (started !== null && started !== approvalChoice.approvalId) return;
+  const captured = approvalChoice;
   sending = true;
   updateApproval(pendingApproval);
   for (const tab of tabs.querySelectorAll('button')) tab.disabled = true;
   try {
     const response = await fetch('/mobile/api/approval', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({session: selected, thread, holdEpoch, approval: pendingApproval.id, choice: approvalChoice})});
+      body: JSON.stringify({session: captured.session, thread: captured.thread, holdEpoch: captured.holdEpoch,
+        approval: captured.approvalId, choice: captured.choice})});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Approval response failed.');
     showNotice('Approval response submitted', true); await refresh();

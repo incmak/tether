@@ -366,7 +366,10 @@ def quick_approval(approval):
     answers = approval.get('answers') if isinstance(approval.get('answers'), dict) else {}
     label = {option.get('id'): str(option.get('text', '')) for option in options}
     once = answers.get('approve') in label
-    deny = re.match(r'No\b', label.get(answers.get('reject'), ''), re.I) is not None  # Deny never picks Cancel or Exit.
+    reject_opt = next((o for o in options if o.get('id') == answers.get('reject')), None)
+    deny = (re.match(r'No\b', label.get(answers.get('reject'), ''), re.I) is not None
+            or (isinstance(reject_opt, dict) and reject_opt.get('kind') == 'reject_once'
+                and isinstance(approval.get('acp'), dict)))  # Deny never picks Cancel or Exit.
     special = any(re.search(r'keep planning|trust|auto mode|manually approve', text, re.I) for text in texts)
     summary = ' '.join(re.sub(r'[\u2500-\u257f]', ' ', str(approval.get('text') or '')).split())
     # Risky or long requests are approved in the app, where the whole request is on screen.
@@ -493,7 +496,7 @@ class Notifier:
         if quick:
             # The service worker answers with this request instance's id.
             payload.update(approval=quick, thread=entry.get('thread'))
-            if entry.get('agent') == 'antigravity':
+            if entry.get('agent') == 'antigravity' and entry.get('agent_channel') != 'acp':
                 payload['deny'] = False  # Approve and Open only: a quick Deny is not bound to the verified chooser (B967).
             if 'holdEpoch' in status:
                 payload['holdEpoch'] = status['holdEpoch']

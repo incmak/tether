@@ -63,6 +63,9 @@ def _normalize_mode(value):
 
 def active_mode(entry, *, metrics=None):
     """The live execution mode reported by Antigravity (cycle_mode), falling back to the explicit launch mode."""
+    if entry.get('agent_channel') == 'acp':
+        import agy_acp
+        return agy_acp.active_mode(entry)
     report = current_report(entry, metrics=metrics)
     if 'cycle_mode' in report:
         reported = _normalize_mode(report.get('cycle_mode'))
@@ -99,6 +102,8 @@ def _screen_notices(screen):
 
 def capture_notices(entry, screen, *, parse_screen=None):
     """Capture native quota warnings omitted from the exported transcript."""
+    if entry.get('agent_channel') == 'acp':
+        return
     if entry.get('agy_credential') == VERTEX:
         return  # These warnings describe the consumer quota.
     found = parse_screen(_screen_notices, screen) if parse_screen else _screen_notices(screen)
@@ -933,6 +938,21 @@ def snapshot(entry, clean, read_records, normalize_usage):
         timeline.append((position if position is not None else next_position, notice))
     timeline.extend((position, extra) for (position, _), (_, extras) in steps.items() for extra in extras)
     timeline.sort(key=lambda item: item[0])
+
+    if entry.get('agent_channel') == 'acp':
+        import agy_acp
+        sess = agy_acp.POOL.connect(entry['id'], expected_instance=entry.get('acp_instance'))
+        snap = sess.snapshot() if sess is not None else None
+        busy = bool(snap and (snap.get('state') == 'working' or snap.get('turn') is not None))
+        usage = snapshot_usage(entry, {}, normalize_usage)
+        model_label = agy_acp.current_model_label(snap) if snap else ''
+        if model_label:
+            usage['model'] = model_label
+        mode = agy_acp.current_mode(snap) if snap else entry.get('agy_mode')
+        return {'messages': group_actions(merge_activity([message for _, message in timeline])), 'busy': busy,
+                'usage': usage, 'thread': entry['thread'], 'agent': 'antigravity', 'agent_channel': agy_acp.CHANNEL,
+                'acp_note': agy_acp.FILE_EDITS_LABEL, 'session': entry['id'], 'writable': entry['writable'],
+                'pending_thread': entry.get('pending_thread'), **({'mode': mode} if mode else {}), 'messaging_note': ''}
 
     metrics = {}
     try:

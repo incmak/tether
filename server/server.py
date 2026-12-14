@@ -40,6 +40,7 @@ import injected_prompts
 import pane_icons
 import parser_store
 import antigravity
+import agy_acp
 import antigravity_accounts
 import antigravity_models
 import antigravity_provider
@@ -1679,6 +1680,8 @@ def session_row(entry):
         context = None if codex_fresh else session_context_percent(entry)
     thread = sleep_state.identity(entry)[1]
     return dict({key: entry.get(key) for key in ('id', 'tmux_session', 'label', 'agent', 'thread', 'writable', 'pane_name', 'tmux_pane_name', 'pane_icon', 'agent_name', 'codex_profile', 'worktree', 'group', 'role')},
+                **({'agent_channel': entry['agent_channel'], 'acp_note': entry.get('acp_note') or agy_acp.FILE_EDITS_LABEL}
+                   if entry.get('agent_channel') == agy_acp.CHANNEL else {}),
                 **({'agy_mode': antigravity.active_mode(entry)} if entry.get('agent') == 'antigravity' and antigravity.active_mode(entry) else {}),
                 **({'agy_credential': entry['agy_credential']} if entry.get('agent') == 'antigravity' and entry.get('agy_credential') else {}),
                 **({'coordinator': entry['coordinator']} if entry.get('coordinator') in coordinator.MODES else {}),
@@ -2530,7 +2533,7 @@ def snapshot(config=None):
         data = dict(data, messages=terminal_replies.merge(config, data['messages']))
         return dict(data, thread=config['thread'], agent='claude', writable=config['writable'], session=config['id'])
     if config.get('agent') == 'antigravity' and config.get('transcript'):
-        if config.get('agy_credential') != antigravity_provider.VERTEX:
+        if config.get('agy_credential') != antigravity_provider.VERTEX and config.get('agent_channel') != agy_acp.CHANNEL:
             terminal_replies.capture_banner(config, capture)
         data = antigravity_snapshot(config, display_text, records, usage)
         shown = antigravity_model(config, data.get('usage'))
@@ -2546,10 +2549,12 @@ def snapshot(config=None):
         mode = antigravity.active_mode(config) if config.get('agent') == 'antigravity' else None
         return {'messages': [], 'thread': None, 'agent': config['agent'], 'busy': False,
                 'writable': False, 'session': config['id'], 'usage': metrics,
+                **({'agent_channel': config['agent_channel'], 'acp_note': config.get('acp_note') or agy_acp.FILE_EDITS_LABEL}
+                   if config.get('agent_channel') == agy_acp.CHANNEL else {}),
                 **({'mode': mode} if mode else {}),
                 'unsupported': ('Multiple Codex sessions share this directory; their conversation mapping is ambiguous. Use Termius until each is mapped explicitly.'
                                 if config.get('ambiguous') else ''
-                                if config.get('agent') == 'shell' else 'This session does not expose a supported chat transcript. Use Termius for this session.')}
+                                if config.get('agent') == 'shell' or config.get('agent_channel') == agy_acp.CHANNEL else 'This session does not expose a supported chat transcript. Use Termius for this session.')}
     terminal_replies.capture_banner(config, capture)
     path = Path(config['transcript'])
     metrics = usage()
@@ -3634,6 +3639,7 @@ def _settled_input_draft(config, state, run, *, now=None):
     # A Tether send pastes, checks and presses Enter under SEND_LOCK: skip a read that overlaps one. The poll never
     # takes the lock itself, so a slow capture cannot delay a send.
     if (config.get('sleeping') or not config.get('writable') or config['agent'] not in INPUT_DRAFT_AGENTS
+            or config.get('agent_channel') == agy_acp.CHANNEL
             or not _draft_idle(state) or SEND_LOCK.locked()):
         _forget_input_draft(pane)
         return None
@@ -3661,6 +3667,8 @@ def _settled_input_draft(config, state, run, *, now=None):
 
 def input_draft_action(config, action, token, run=subprocess.run):
     """Read and act on a draft inside SEND_LOCK and screen_write."""
+    if config.get('agent_channel') == agy_acp.CHANNEL:
+        return 409, {'error': agy_acp.SCREEN_WRITE_REFUSED}
     name = INPUT_DRAFT_AGENTS.get(config['agent'])
     if not config.get('writable') or name is None:
         return 409, {'error': 'This session has no writable agent input box.'}
@@ -3822,7 +3830,14 @@ def change_signature(config):
             parts.append(None)
     # sample_epoch also applies a release that is due, so an open stream sends the new epoch without a status read.
     epoch = ask_bridge.pending.sample_epoch(config) if config.get('agent') == 'claude' and not asleep else None
-    return (*parts, injected_prompts.revision(config), epoch, asleep)
+    acp_sig = None
+    if config.get('agent_channel') == agy_acp.CHANNEL and not asleep:
+        sess = agy_acp.POOL.connect(config['id'], expected_instance=config.get('acp_instance'))
+        if sess is not None:
+            snap = sess.snapshot()
+            acp_sig = (snap.get('instance'), snap.get('state'), snap.get('seq'),
+                       tuple(p.get('approval_id') for p in snap.get('pending', [])))
+    return (*parts, injected_prompts.revision(config), epoch, asleep, acp_sig)
 
 
 CHAT_UI_ROOT = Path(os.environ.get('TMUX_CHAT_DIST', str(Path(__file__).resolve().parent.parent / 'ui' / 'dist')))
@@ -4465,16 +4480,19 @@ class Handler(BaseHTTPRequestHandler):
                 screen = capture(config, styled=True) if config['agent'] == 'claude' else ''
                 result = footer.parse(screen) if config['agent'] == 'claude' else {}
                 if config['agent'] == 'antigravity':
-                    mode = None
-                    if config.get('writable'):
-                        try:
-                            screen_mode = footer.antigravity_mode_screen(capture(config, styled=True))
-                            if screen_mode.get('observed') and screen_mode.get('mode'):
-                                mode = screen_mode['mode']
-                        except (RuntimeError, OSError, subprocess.SubprocessError):
-                            pass
-                    mode = mode or antigravity.active_mode(config)
-                    result = {'mode': mode} if mode else {}
+                    if config.get('agent_channel') == agy_acp.CHANNEL:
+                        result = agy_acp.footer_info(config)
+                    else:
+                        mode = None
+                        if config.get('writable'):
+                            try:
+                                screen_mode = footer.antigravity_mode_screen(capture(config, styled=True))
+                                if screen_mode.get('observed') and screen_mode.get('mode'):
+                                    mode = screen_mode['mode']
+                            except (RuntimeError, OSError, subprocess.SubprocessError):
+                                pass
+                        mode = mode or antigravity.active_mode(config)
+                        result = {'mode': mode} if mode else {}
                 if config['agent'] == 'codex' and not config.get('ambiguous'):
                     state = history.read(config['transcript'], codex_state, codex_consume, with_offset=True)
                     result = codex_footer(config, codex_metrics(config, state['usage'], state['model'], state.get('effort', ''),
@@ -5182,7 +5200,35 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == ask_bridge.ANSWER_PATH:
                 with pane_write(bind='thread' in body):
-                    ask_bridge.serve(self, body, choose)
+                    session_id = body.get('session')
+                    target, target_err, resolved = None, None, False
+                    if isinstance(session_id, str):
+                        try:
+                            target = choose(session_id, allow_stale=False)
+                        except Exception as exc:  # noqa: BLE001 - non-ACP errors handled by ask_bridge.serve
+                            target_err = exc
+                        resolved = True
+                    if target is not None and target.get('agent_channel') == agy_acp.CHANNEL:
+                        if agy_acp.is_agent_cli_request(self.headers):
+                            self.respond(403, {'error': 'Only a browser request can answer an Antigravity ACP question.'})
+                            return
+                        _check_tab_write(target, body.get('thread'))
+                        if body.get('thread') != target.get('thread'):
+                            self.respond(409, {'error': SEND_CONVERSATION_CHANGED})
+                            return
+                        result = agy_acp.answer_question(target, body)
+                        attention.STORE.clear(target['id'], target.get('thread'))
+                        self.respond(200, result)
+                        return
+
+                    def _reuse_choose(pane_id, allow_stale=False):
+                        if resolved and pane_id == session_id and allow_stale is False:
+                            if target_err is not None:
+                                raise target_err
+                            return target
+                        return choose(pane_id, allow_stale=allow_stale)
+
+                    ask_bridge.serve(self, body, _reuse_choose)
                 return
             if attention.handles(self.path):
                 with pane_write(bind=True):
@@ -5603,6 +5649,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.respond(200, moved)
                 return
             if self.path == '/mobile/api/delegate':
+                arrived = time.monotonic()
                 generation = SESSIONS_GENERATION[0]
                 entries = current_sessions()
                 delegate.check_place(body)
@@ -5610,9 +5657,13 @@ class Handler(BaseHTTPRequestHandler):
                 folder = agent_folder(entry)
                 chosen = chat_folder(body['cwd']) if 'cwd' in body else None
                 made = worktrees.from_body(body, folder if folder and os.path.isdir(folder) else str(paths.HOME))
+                acp_deadline = (arrived + (agy_acp.START_WORKTREE_TOTAL_TIMEOUT if made else agy_acp.START_TOTAL_TIMEOUT)
+                                if body.get('agent') == 'antigravity' and body.get('channel') == agy_acp.CHANNEL else None)
                 # stack: a new stack for the new tab (New stack with a first task). It goes away again when the start fails.
                 stack = None
                 with worktrees.keeping(made), pane_write():
+                    if acp_deadline is not None and acp_deadline - time.monotonic() <= 0:
+                        raise agy_acp.HostError('Antigravity ACP start timed out waiting for the write lock.')
                     if made or generation != SESSIONS_GENERATION[0]:
                         entries = current_sessions()
                         entry = delegate.validate(body, entries)
@@ -5627,6 +5678,7 @@ class Handler(BaseHTTPRequestHandler):
                         pane, name = delegate.start(entry, body, folder if folder and os.path.isdir(folder) else str(paths.HOME),
                                                     run=subprocess.run, recent=lambda: marked_snapshot(entry).get('messages') or [],
                                                     by_user=True,
+                                                    **({'deadline': acp_deadline} if acp_deadline is not None else {}),
                                                     **({'entries': entries, **({'worktree_handle': made} if made else {})}
                                                        if body.get('agent') == 'antigravity' else {}),
                                                     **place)
@@ -5790,6 +5842,7 @@ class Handler(BaseHTTPRequestHandler):
                         # The current action cache can still predate a conversation change.
                         config = choose(session, allow_stale=False, refresh=True)
             if starting or shell_mode:
+                arrived = time.monotonic()
                 agent = body.get('agent') if starting else None
                 profile = codex_provider.launch_profile() if agent == 'codex' else None
                 credential = antigravity_provider.launch(config) if agent == 'antigravity' else None
@@ -5802,6 +5855,42 @@ class Handler(BaseHTTPRequestHandler):
                         self.respond(409, {'error': SEND_CONVERSATION_CHANGED})
                         return
                     if starting:
+                        if agent == 'antigravity' and body.get('channel') == agy_acp.CHANNEL:
+                            if config['agent'] != 'shell':
+                                raise ValueError('Choose an empty shell tab to start Antigravity.')
+                            folder = config.get('cwd') or str(paths.HOME)
+                            if credential not in (None, antigravity_provider.VERTEX):
+                                raise ValueError(agy_acp.UNSUPPORTED_CREDENTIAL)
+                            agy_acp.require_trusted(folder, credential=credential)
+                            import terminal_input
+                            if terminal_input.idle_shell_prompt(config, subprocess.run) is None:
+                                raise RuntimeError('There is terminal input or an unrecognized shell prompt. Clear it before starting an agent.')
+                            deadline = arrived + agy_acp.START_READY_TIMEOUT
+                            if deadline - time.monotonic() <= 0:
+                                raise agy_acp.HostError('Antigravity ACP start timed out waiting for the write lock.')
+                            cmd = agy_acp.host_command(folder, pane=config['id'], credential=credential)
+                            subprocess.run([paths.TMUX, 'set-option', '-p', '-t', config['id'],
+                                            '@agent_channel', agy_acp.CHANNEL],
+                                           check=True, capture_output=True, timeout=5)
+                            try:
+                                agy_acp.record_project_revision(config['id'], run=subprocess.run)
+                                subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], '-l', cmd],
+                                               check=True, capture_output=True, timeout=5)
+                                subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], 'Enter'],
+                                               check=True, capture_output=True, timeout=5)
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    raise agy_acp.HostError('Antigravity ACP start timed out while waiting for readiness.')
+                                agy_acp.wait_ready(config['id'], timeout=remaining, run=subprocess.run)
+                            except Exception:
+                                agy_acp.close_host(config['id'], run=subprocess.run)
+                                agy_acp.clear_pane_markers(config['id'], run=subprocess.run)
+                                raise
+                            self.respond(200, {'accepted': True, 'channel': agy_acp.CHANNEL,
+                                               'acp_note': agy_acp.FILE_EDITS_LABEL})
+                            return
+                        if config.get('agent_channel') == agy_acp.CHANNEL:
+                            agy_acp.clear_pane_markers(config['id'], run=subprocess.run)
                         start_agent(config, agent, profile=profile, credential=credential)
                         self.respond(200, {'accepted': True})
                         return
@@ -5856,6 +5945,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('Modes are for Claude and Antigravity sessions.')
                 with SEND_LOCK, screen_write(config, body):
                     pane_transition.check(config['id'])
+                    if config.get('agent_channel') == agy_acp.CHANNEL:
+                        result = agy_acp.set_mode(config, body.get('mode'))
+                        self.respond(200, result)
+                        return
                     verify(config)
                     press_btab = lambda: subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], 'BTab'],
                                                         check=True, capture_output=True, timeout=5)
@@ -5909,7 +6002,13 @@ class Handler(BaseHTTPRequestHandler):
                                 escape_sent(config)
                     elif config['agent'] == 'antigravity' and key == 'Escape' and body.get('stop') is True:
                         from terminal_input import stop_antigravity
-                        stop_antigravity(config)
+                        if config.get('agent_channel') == agy_acp.CHANNEL:
+                            stop_antigravity(config, turn=body.get('turn'))
+                        else:
+                            stop_antigravity(config)
+                    elif config.get('agent_channel') == agy_acp.CHANNEL:
+                        self.respond(409, {'error': agy_acp.SCREEN_WRITE_REFUSED})
+                        return
                     elif config['agent'] == 'antigravity' and key == 'Escape' and body.get('escape') != 'key':
                         # B911: a page from before the Stop check sends Stop as a bare Escape. Pages now mark an
                         # intended Escape key, so refuse an unmarked one until the page reloads.
@@ -5972,6 +6071,9 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     with SEND_LOCK, screen_write(config, body):
                         pane_transition.check(config['id'])
+                        if config.get('agent_channel') == agy_acp.CHANNEL and agy_acp.is_agent_cli_request(self.headers):
+                            self.respond(403, {'error': 'Only a browser request can answer an Antigravity ACP question.'})
+                            return
                         if revision is None:
                             raise MenuChanged(menu_refusal(config))
                         menu_choose(config, choice, label=label, answer=answer, revision=revision)
@@ -6045,6 +6147,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/mobile/api/approval':
                 with SEND_LOCK, screen_write(config, body):
                     pane_transition.check(config['id'])
+                    if config.get('agent_channel') == agy_acp.CHANNEL and agy_acp.is_agent_cli_request(self.headers):
+                        self.respond(403, {'error': 'Only a browser request can answer an Antigravity ACP approval.'})
+                        return
                     if config['agent'] == 'claude' and not body.get('approval'):
                         raise ScreenPromptChanged(config)
                     tab = delegate.source_title(config, fallback=config['id'])
@@ -6054,8 +6159,14 @@ class Handler(BaseHTTPRequestHandler):
                         summary = 'Approved' if action == 'approve' else 'Denied'
                         audit.record(kind, f'{summary} a permission prompt in {tab}', tab=tab, action=action)
 
+                    extra_acp = ({
+                        'option_id': body.get('option_id'),
+                        'request_id': body.get('request_id'),
+                        'tool_call_id': body.get('tool_call_id'),
+                        'instance': body.get('instance'),
+                    } if config.get('agent_channel') == agy_acp.CHANNEL else {})
                     respond_approval(config, body.get('approval'), body.get('action'), choice=body.get('choice'),
-                                     feedback=body.get('feedback'), on_answer=answer_record)
+                                     feedback=body.get('feedback'), on_answer=answer_record, **extra_acp)
                     if body.get('feedback') is not None:
                         task_user_delivery(config)
                 attention.STORE.clear(config['id'], config.get('thread'))
@@ -6086,6 +6197,8 @@ class Handler(BaseHTTPRequestHandler):
             task_tree_api.interrupted_response(self, exc)
         except ask_bridge.HoldConflict as exc:
             self.respond(409, exc.response())
+        except agy_acp.HostStale as exc:
+            self.respond(409, {'error': str(exc)})
         except ScreenPromptChanged as exc:
             self.respond(409, {'error': str(exc)})
         except OpenTabToAnswer as exc:
@@ -6093,7 +6206,7 @@ class Handler(BaseHTTPRequestHandler):
         except TrustCardOpen as exc:  # a Codex folder trust card is on screen: nothing was sent (B1170)
             self.respond(409, {'error': str(exc)})
         except (ValueError, UnicodeError) as exc:
-            self.respond(400, {'error': str(exc) if self.path in (*quick_tab.PATHS, coordinator.PATH, '/mobile/api/history/hide', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/broadcast', '/mobile/api/merge', '/mobile/api/model', '/mobile/api/shell', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/mode', '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') else 'Invalid message.'})
+            self.respond(400, {'error': str(exc) if self.path in (*quick_tab.PATHS, coordinator.PATH, ask_bridge.ANSWER_PATH, '/mobile/api/start', '/mobile/api/approval', '/mobile/api/history/hide', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/broadcast', '/mobile/api/merge', '/mobile/api/model', '/mobile/api/shell', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/mode', '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') else 'Invalid message.'})
         except (OSError, RuntimeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
             # The journal keeps why a send was refused; the access log shows only "503".
             print(f'{self.path} refused: {type(exc).__name__}: {str(exc)[:200]}', file=sys.stderr, flush=True)
@@ -6438,6 +6551,7 @@ if __name__ == '__main__':
     os.environ['SHELL'] = shell_log.login_shell()
     host = os.environ.get('MOBILE_TMUX_HOST', '127.0.0.1')
     port = int(os.environ.get('MOBILE_TMUX_PORT', '7683'))
+    agy_acp.configure(host=host, port=port, server_script=str(Path(__file__).resolve()))
     auth.check_startup(host)
     ask_bridge.pending.attach(paths.ASK_RESERVATIONS)  # before the first request: a live hook keeps its pane reserved
     http = ThreadingHTTPServer((host, port), Handler)

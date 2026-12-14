@@ -221,6 +221,8 @@ RETRY = 30
 
 def capture_banner(entry, read):
     """Keep the start-up banner as the first chat notice of this agent process, once; it is on the terminal only."""
+    if entry.get('agent_channel') == 'acp':
+        return
     if entry.get('agent') not in ('codex', 'antigravity', 'claude') or not entry.get('process_start'):
         return
     if time.monotonic() - MISSED.get(key(entry), -RETRY) < RETRY or any(n['id'] == 'terminal:banner' for n in saved(entry)):

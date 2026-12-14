@@ -305,29 +305,40 @@ def capture(pane, run=subprocess.run, entry=None):
     elif entry is not None:
         thread = entry.get('thread')
         tab['agent'] = entry.get('agent') or ''
+        if entry.get('agent_channel'):
+            tab['channel'] = entry['agent_channel']
         if isinstance(thread, str) and UUID.fullmatch(thread) and not entry.get('pending_conversation'):
             tab.update(thread=thread, profile=entry.get('codex_profile'), transcript=entry.get('transcript') or '',
                        folder=entry.get('thread_cwd') or folder)
-    if not tab['agent']:
+    if not tab['agent'] or (tab['agent'] == 'antigravity' and 'channel' not in tab):
         import agents
+        import agy_acp
         import procinfo
 
-        pid = _show(run, pane, '#{pane_pid}')
-        if pid and pid[0].isdigit():
+        shown = _show(run, pane, '#{pane_pid}\t#{@agent_channel}')
+        pid = shown[0] if shown else ''
+        pane_channel = shown[1] if shown and len(shown) > 1 else ''
+        if pid.isdigit():
             try:
-                pane_pid = int(pid[0])
+                pane_pid = int(pid)
                 processes = procinfo.table(fresh=True)
             except (OSError, subprocess.SubprocessError, ValueError):
                 pass
             else:
                 if pane_pid in processes:
                     tree = agents.descendants(pane_pid, processes)
-                    registered = agents._pane_registries(agents.claude_registries(processes), pane, tree)
-                    owner, agent = agents._pane_agent(pane_pid, processes, tree, registered)
-                    if owner is None:
-                        tab['agent'] = 'shell'
-                    else:
-                        tab['agent'] = 'antigravity' if agent in ('agy', 'exe') else agent
+                    host_pid, _acp_agy_pid = agy_acp.find_host_in_tree(pane_pid, processes, tree)
+                    ready_pids = agy_acp.ready_pids_in_tree(pane, tree) if host_pid is not None else set()
+                    if host_pid is not None and (pane_channel == agy_acp.CHANNEL or host_pid in ready_pids):
+                        tab['agent'] = 'antigravity'
+                        tab['channel'] = agy_acp.CHANNEL
+                    elif not tab['agent']:
+                        registered = agents._pane_registries(agents.claude_registries(processes), pane, tree)
+                        owner, agent = agents._pane_agent(pane_pid, processes, tree, registered)
+                        if owner is None:
+                            tab['agent'] = 'shell'
+                        else:
+                            tab['agent'] = 'antigravity' if agent in ('agy', 'exe') else agent
     if claims := backlog_release.capture(pane, claim_chat(entry)):
         tab['claims'] = claims
     if reviews := review_links.capture_close(pane):

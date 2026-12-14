@@ -298,6 +298,65 @@ async function main() {
         await picker.waitFor({ state: 'detached' })
       }
     }
+
+    // Antigravity (TUI and ACP): freshly fetched live options win over stale chat usage, so clicking the stale
+    // usage model still sends a model change instead of being ignored as already current (#24).
+    const agyOptions = {
+      agent: 'antigravity',
+      efforts: ['low', 'high'],
+      current_effort: 'low',
+      models: [
+        { id: 'gemini-4-neon', label: 'Gemini 4 Neon', current: false, effort: true },
+        { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', current: true, effort: true },
+      ],
+    }
+    for (const channel of ['tui', 'acp']) {
+      owner.agent = 'antigravity'
+      owner.agent_channel = channel === 'acp' ? 'acp' : undefined
+      fixture.chat = {
+        ...fixture.chat,
+        agent: 'antigravity',
+        agent_channel: channel === 'acp' ? 'acp' : undefined,
+        footer: undefined,
+        usage: { model: channel === 'acp' ? 'Gemini 4 Neon (High)' : 'Gemini 4 Neon' },
+      }
+      fixture.footer = channel === 'acp'
+        ? { mode: 'default', model: 'Gemini 4 Neon (High)' }
+        : { mode: 'default' }
+      fixture['model-options'] = channel === 'acp' ? { ...agyOptions, channel: 'acp' } : agyOptions
+      for (const width of [320, 1280]) {
+        await page.setViewportSize({ width, height: 800 })
+        await page.evaluate(() => {
+          for (const key of Object.keys(localStorage)) {
+            if (key.startsWith('tether.models.')) localStorage.removeItem(key)
+          }
+        })
+        await page.goto(`${origin}/chat/?session=%251`, { waitUntil: 'load' })
+        if (!(await pill.isVisible())) await page.locator('.composer textarea').first().click()
+        await page.waitForFunction(() => new Promise(done => { const top = () => document.querySelector('form.composer').getBoundingClientRect().top; const a = top(); requestAnimationFrame(() => requestAnimationFrame(() => done(top() === a && !document.getAnimations().some(item => item.playState === 'running')))) }))
+        await pill.click()
+        await picker.locator('.model-rows').waitFor()
+        check(`antigravity ${channel} ${width}: fetched Carbon wins over stale usage Neon`,
+          await row('Gemini 4 Carbon').getAttribute('aria-current') === 'true'
+          && await row('Gemini 4 Neon').getAttribute('aria-current') !== 'true')
+        const beforeApply = applied.length
+        nextApply = { json: { message: 'Model changed to Gemini 4 Neon.' } }
+        await row('Gemini 4 Neon').click()
+        await picker.getByText('Model changed to Gemini 4 Neon.').waitFor()
+        check(`antigravity ${channel} ${width}: clicking Neon sends model change`,
+          applied.length === beforeApply + 1
+          && applied.at(-1).model === 'gemini-4-neon'
+          && applied.at(-1).label === 'Gemini 4 Neon'
+          && applied.at(-1).active === false,
+          JSON.stringify(applied.at(-1)))
+        if (width === 1280) {
+          await close()
+        } else {
+          await picker.getByRole('button', { name: 'Close' }).click()
+          await picker.waitFor({ state: 'detached' })
+        }
+      }
+    }
     check('no page errors', pageErrors.length === 0, pageErrors.join('\n'))
   } catch (error) {
     failed++; console.log(`FAIL ${error.stack}`)

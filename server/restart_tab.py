@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import subprocess
+import sys
 from threading import Lock
 import time
 from time import monotonic, monotonic_ns
@@ -143,7 +144,8 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
         raise Refused(404, 'That tab has closed.')
     sleep_state.check_thread(entry, thread)
     agent = entry['agent']
-    if agent not in ('claude', 'codex'):
+    acp = agent == 'antigravity' and entry.get('agent_channel') == 'acp'
+    if agent not in ('claude', 'codex') and not acp:
         raise Refused(409, 'Only Claude and Codex tabs can restart.')
     if entry.get('thread') != thread or entry.get('pending_conversation'):
         raise Refused(409, 'That tab now holds another chat. Reload and try again.')
@@ -226,6 +228,53 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
         folder = _pane_format(run, pane, '#{pane_current_path}')
     if not folder:
         raise RuntimeError('Tether could not find the tab folder.')
+    if acp:
+        import agy_acp
+        try:
+            agy_acp.require_trusted(folder, credential=entry.get('agy_credential'))
+        except ValueError as exc:
+            raise Refused(409, str(exc)) from exc
+        allowed_before = agy_acp.pane_tree_pids(pane, run=run)
+        sess = (agy_acp.POOL.connect(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed_before)
+                if allowed_before else None)
+        snap = sess.snapshot(fresh=True) if sess is not None else {}
+        opts = snap.get('config_options') or []
+        cur_model = next((o.get('currentValue') for o in opts if isinstance(o, dict) and o.get('id') == 'model'), None)
+        cur_effort = next((o.get('currentValue') for o in opts if isinstance(o, dict) and o.get('id') == 'thought_level'), None)
+        cur_mode = agy_acp.current_mode(snap)
+        command = agy_acp.host_command(folder, pane=pane, resume=thread, model=cur_model, effort=cur_effort,
+                                       mode=cur_mode, credential=entry.get('agy_credential'))
+        shell = default_shell(run, pane)
+        title = delegate.source_title(entry, fallback=pane)
+        audit.record('tab.restart', f'Restarted tab {title} (acp)', pane=pane, channel=agy_acp.CHANNEL)
+        agy_acp.close_host(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed_before, run=run)
+        reply = {'pane': pane, 'thread': thread, 'agent': agent, 'channel': agy_acp.CHANNEL, 'started': False}
+        if not respawn_resume(run, pane, folder, shell, thread, command, sleep):
+            reply['warning'] = 'The tab restarted, but its shell did not start. Open the tab to check.'
+            return reply
+        run([paths.TMUX, 'set-option', '-p', '-t', pane, '@agent_channel', agy_acp.CHANNEL],
+            check=False, capture_output=True, timeout=5)
+        agy_acp.record_project_revision(pane, run=run)
+        python_names = ('python3', f'python{sys.version_info.major}.{sys.version_info.minor}')
+        ready_sess = []
+
+        def host_ready():
+            allowed_after = agy_acp.pane_tree_pids(pane, run=run)
+            if not allowed_after:
+                return False
+            found = agy_acp.POOL.connect(pane, allowed_pids=allowed_after, timeout=1.0)
+            if found is not None and found.snapshot().get('session_id') == thread:
+                ready_sess.append(found)
+                return True
+            return False
+
+        reply['started'] = _started(run, pane, python_names, sleep, timeout=30, ready=host_ready)
+        if reply['started'] and ready_sess:
+            run([paths.TMUX, 'set-option', '-p', '-t', pane, '@acp_socket', ready_sess[-1].socket_path],
+                check=False, capture_output=True, timeout=5)
+        else:
+            reply['warning'] = 'The tab restarted, but Antigravity ACP did not become ready yet. Open the tab to check.'
+        return reply
     profile = None
     if agent == 'codex':
         saved = auto_resume.saved_tab(pane) or {}

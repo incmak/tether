@@ -13,6 +13,7 @@ from datetime import datetime
 from antigravity import live_entry as antigravity_entry, process_start
 from quota_notices import error_message, merge as merge_quota_notices
 import antigravity_provider
+import agy_acp
 import codex_provider
 import tool_details
 import activity
@@ -816,7 +817,7 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
     pane_filter = ['-f', '#{==:#{pane_id},' + pane_id + '}'] if pane_id else []
     result = run([paths.TMUX, 'list-panes', '-a', *pane_filter, '-F',
                   '#{pane_id}\t#{session_id}\t#{session_name}\t#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_path}\t#{@chat_name_at}\t#{@chat_name}\t#{@chat_icon}\t#{@worktree}\t#{@group}\t#{@zoom_for}\t#{@tether_role}\t#{pane_dead}'
-                  '\t@tether_sleep:\t#{?@tether_sleep,1,0}\t#{==:#{@tether_keep_awake},1}'],
+                  '\t@tether_sleep:\t#{?@tether_sleep,1,0}\t#{==:#{@tether_keep_awake},1}\t#{@agent_channel}'],
                  capture_output=True, text=True, timeout=5)
     if result.returncode:
         if pane_id:
@@ -827,7 +828,8 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
     for line in result.stdout.splitlines():
         prefix, sep, suffix = line.rpartition('\t@tether_sleep:\t')
         marked, _, options = suffix.partition('\t')
-        keep_awake, _, _ = options.partition('\t')
+        keep_awake, _, extra_opts = options.partition('\t')
+        agent_channel = extra_opts.partition('\t')[0].strip() if sep else ''
         if sep:
             line = prefix
         fields = line.split('\t')
@@ -842,14 +844,14 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
         if zoom_for:
             positions[(fields[1], zoom_for)] = fields[3]
             continue  # @zoom_for identifies the placeholder, never a chat.
-        panes.append((fields, role, marked, keep_awake, dead))
+        panes.append((fields, role, marked, keep_awake, dead, agent_channel))
     processes = procinfo.table(run, fresh=True, strict=True) if pane_id else procinfo.table(run)
     claude = claude_registries(processes)
     children = _process_children(processes)
     connection = codex_database()
     entries = []
     try:
-        for fields, role, marked, keep_awake, dead in panes:
+        for fields, role, marked, keep_awake, dead, agent_channel in panes:
             group = fields.pop() if len(fields) > 10 else ''  # @group (groups.py); older callers send no such field
             worktree = fields.pop() if len(fields) > 9 else ''
             pane, tmux_session, label, position, pid = fields[:5]
@@ -874,6 +876,9 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 if current_pid is not None and (marker := sleep_state.parse(raw)):
                     pane_pid, dead = current_pid, current_dead
             pane_start, owner, agent = None, None, None
+            tree = set()
+            acp_host_pid, acp_agy_pid = None, None
+            acp_ready_pids = set()
             if not dead:
                 try:
                     pane_start = process_start(pane_pid)
@@ -884,6 +889,13 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                     tree = _descendants(pane_pid, children)
                     registered = _pane_registries(claude, pane, tree)
                     owner, agent = _pane_agent(pane_pid, processes, tree, registered)
+                    acp_host_pid, acp_agy_pid = agy_acp.find_host_in_tree(pane_pid, processes, tree)
+                    if acp_host_pid is not None:
+                        acp_ready_pids = agy_acp.ready_pids_in_tree(pane, tree)
+            is_acp_pane = (
+                acp_host_pid is not None
+                and (agent_channel == agy_acp.CHANNEL or acp_host_pid in acp_ready_pids)
+            )
             if agent in ('claude', 'codex'):
                 try:
                     started = process_start(owner)
@@ -941,6 +953,21 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 entry['codex_profile'] = codex_provider.pane_profile(owner)  # 'foundry' for `codex -p foundry`; None = the plan
                 # bind_codex (below) chooses the conversation once every pane is known: one pane's evidence can rule out another's guess.
                 entry.update(agent='codex', writable=True, cwd=cwd, owner_pid=owner, process_start=started)
+            elif is_acp_pane:
+                acp_owner = acp_agy_pid or acp_host_pid
+                try:
+                    acp_started = process_start(acp_owner)
+                except (FileNotFoundError, ProcessLookupError):
+                    acp_started = None
+                agy_root = antigravity_provider.pane_root(acp_owner)
+                entry['agent'] = 'antigravity'
+                entry['agent_channel'] = agy_acp.CHANNEL
+                entry['owner_pid'] = acp_owner
+                if acp_started is not None:
+                    entry['process_start'] = acp_started
+                entry['agy_credential'] = antigravity_provider.pane_credential(acp_owner)
+                entry['agy_root'] = str(agy_root)
+                entry.update(agy_acp.discover_pane(pane, allowed_pids=tree, agy_root=agy_root))
             elif agent in ANTIGRAVITY_PROCESS_NAMES:
                 entry['agent'] = 'antigravity'
                 entry['agy_credential'] = antigravity_provider.pane_credential(owner)

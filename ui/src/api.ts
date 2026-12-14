@@ -97,6 +97,8 @@ export interface Pane {
   codex_profile?: string | null  // a Codex pane started with `codex -p foundry`: 'foundry'. null = the ChatGPT plan
   agy_mode?: 'auto' | 'accept-edits' | 'plan' | 'default'  // Antigravity active or launch mode (B1285)
   agy_credential?: 'vertex' | 'gemini-key' | null  // Antigravity credential route from the live process
+  agent_channel?: 'acp' | 'tui'  // Antigravity structured ACP channel (B1363)
+  acp_note?: string  // Antigravity ACP file-edit behavior notice (B1363)
   since?: number | null
   finished?: number | null
   context_percent?: number | null
@@ -314,6 +316,9 @@ export interface ChatData {
   thread: string | null
   pending_thread?: string | null  // Antigravity's process-bound identity before the first conversation.
   agent: Agent
+  agent_channel?: 'acp' | 'tui'
+  acp_note?: string
+  acp?: { instance?: string; session_id?: string; turn?: string | null; pending_count?: number; note?: string }
   writable: boolean
   session: string
   earlier: number
@@ -327,7 +332,7 @@ export interface ChatData {
   attention?: Attention | null
   footer?: Footer
   mode?: 'auto' | 'accept-edits' | 'plan' | 'default'
-  usage?: { billing?: 'Gemini API key' | 'Vertex AI · Friday Google Cloud project' }
+  usage?: { billing?: 'Gemini API key' | 'Vertex AI · Friday Google Cloud project'; model?: string }
   scheduled?: Record<string, ScheduledRun>
   // Prompts waiting in Claude's input queue or Codex's pending input preview, from any sender.
   queued?: QueueEntry[]
@@ -365,7 +370,9 @@ export type AskBridge = AskBridgeBase & (
       flags?: { text: string; tone?: 'danger' }[]
     } }
 )
-export interface AskAnswer { choice: string; answers?: Record<string, string | string[]>; message?: string }
+export interface StructuredAnswer { selected?: string[]; other?: string }
+export type StructuredMultiAnswer = StructuredAnswer
+export interface AskAnswer { choice: string; answers?: Record<string, string | string[] | StructuredAnswer>; message?: string }
 export const ASK_NO_LONGER_WAITING = 'This request is no longer waiting.'
 export const BRIDGE_UPDATE_TEXT = 'Tether is updating. Wait a minute, then reload this page to answer.'
 
@@ -435,15 +442,15 @@ export function bridgeOf(attention: Attention | null | undefined) {
   return ask === 'mismatch' ? undefined : ask
 }
 
-export function bridgePromptText(ask: AskBridge) {
-  if (ask.kind === 'ask') return 'Claude has questions for you.'
-  if (ask.kind === 'plan') return 'Claude has a plan for you to review.'
-  return `Claude needs your permission: ${ask.detail.title}.`
+export function bridgePromptText(ask: AskBridge, agentName = 'Claude') {
+  if (ask.kind === 'ask') return `${agentName} has questions for you.`
+  if (ask.kind === 'plan') return `${agentName} has a plan for you to review.`
+  return `${agentName} needs your permission: ${ask.detail.title}.`
 }
 
-export function bridgeReplyNotice(ask: AskBridge, answer: AskAnswer) {
-  if (ask.kind === 'permission' && !ask.agent && answer.choice === 'deny') return 'Deny sent. Tell Claude what to do instead.'
-  if (ask.kind === 'plan' && answer.choice === 'revise') return 'Sent. Tell Claude what to change in the plan.'
+export function bridgeReplyNotice(ask: AskBridge, answer: AskAnswer, agentName = 'Claude') {
+  if (ask.kind === 'permission' && !ask.agent && answer.choice === 'deny') return `Deny sent. Tell ${agentName} what to do instead.`
+  if (ask.kind === 'plan' && answer.choice === 'revise') return `Sent. Tell ${agentName} what to change in the plan.`
   return ''
 }
 

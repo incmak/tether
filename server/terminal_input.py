@@ -1845,7 +1845,21 @@ class AntigravityPanelKeyRefused(ScreenPromptChanged):
         RuntimeError.__init__(self, 'This Antigravity panel does not offer that key. Open the terminal to use it.')
 
 
+class AcpScreenWriteRefused(ScreenPromptChanged):
+    """An ACP tab refused a screen write or a stale ACP state transition (maps to HTTP 409)."""
+
+    def __init__(self, message):
+        RuntimeError.__init__(self, message)
+
+
+def _refuse_acp_screen_write(entry):
+    if isinstance(entry, dict) and entry.get('agent_channel') == 'acp':
+        import agy_acp
+        raise AcpScreenWriteRefused(agy_acp.SCREEN_WRITE_REFUSED)
+
+
 def require_antigravity_key_screen(entry, key, run=subprocess.run):
+    _refuse_acp_screen_write(entry)
     screen = prompt_actions.plain(capture(entry, run, styled=True))
     # Only respond_approval answers agy's choosers, bound to the card and checked again before each key: a raw key
     # carries no approval id, and Enter answers whichever row the cursor is on. So folder trust, every approval card
@@ -1871,6 +1885,7 @@ AGY_TYPE_DRAFT = ('Antigravity’s input box already has text, so Tether typed n
 
 
 def require_antigravity_type_screen(entry, run=subprocess.run, *, enter=False):
+    _refuse_acp_screen_write(entry)
     styled = capture(entry, run, styled=True)
     screen = prompt_actions.plain(styled)
     # B1415 r1 #1: typed text answers a chooser as a key does ("1", then Enter), so a question refuses before the
@@ -2463,6 +2478,16 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
     so it can never confirm Trust. Trust refuses before any key: it stays in the terminal."""
     if dialog is not None and ((choice, label) != DIALOGS.get(dialog) or answer is not None or not revision):
         raise ValueError('Tether can dismiss that dialog only with its safe option.')
+    if isinstance(entry, dict) and entry.get('agent_channel') == 'acp':
+        import agy_acp
+        if answer is not None:
+            raise MenuChanged(agy_acp.SCREEN_WRITE_REFUSED)
+        if current_prompt is not None and not current_prompt():
+            raise MenuChanged('The question changed or is no longer open.')
+        try:
+            return agy_acp.answer_menu_question(entry, choice, label=label, revision=revision, digest=digest, run=run)
+        except agy_acp.HostStale as exc:
+            raise MenuChanged(str(exc)) from exc
     if entry['agent'] == 'antigravity':
         refuse_agy_list_keys(entry, run)  # B1360 r3 #3: before any key
 
@@ -2765,6 +2790,7 @@ def picker_choose(entry, row, labels, then='Enter', run=subprocess.run, sleep=ti
     a slow redraw must not queue a second press that lands past the row."""
     if then not in ('Enter', 'Up', 'Down', 'Space'):
         raise ValueError('Invalid key.')
+    _refuse_acp_screen_write(entry)
     if entry['agent'] == 'antigravity':
         refuse_agy_list_keys(entry, run)  # B1360 r3 #3: before any key
     submit = then == 'Enter' and row is None
@@ -3408,6 +3434,9 @@ def _screen_tasks(screen):
 
 
 def live_status(entry, run=subprocess.run, *, on_screen=None, read_only=False):
+    if isinstance(entry, dict) and entry.get('agent_channel') == 'acp':
+        import agy_acp
+        return agy_acp.live_status(entry, run=run)
     styled_screen = None
     text_id = None
     trust = mcp = False
@@ -3501,6 +3530,9 @@ EXTRA_LINE_BREAKS = ('\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\x85', '\u20
 
 def status_and_draft(entry, run=subprocess.run, *, capture_frame=None):
     """Read live status and the input draft from one styled frame, without changing the pane."""
+    if isinstance(entry, dict) and entry.get('agent_channel') == 'acp':
+        import agy_acp
+        return agy_acp.live_status(entry, run=run), None
     if not entry.get('owner_pid') or not entry.get('writable') or not detection_rules.available(entry['agent']):
         return {'state': 'Unknown'}, None
     folders, repo, branch, width = _idle_status_facts(entry, run)
@@ -4116,6 +4148,13 @@ def verify(entry, run=subprocess.run, *, leave_copy_mode=False, identity_only=Fa
     """Check that the pane still runs the tab's agent and conversation before a write. For Codex it also refuses
     while the pane may show a folder trust card (refuse_trust_screen), unless the caller is menu_choose
     (trust_card=True), which verifies the card itself."""
+    if isinstance(entry, dict) and entry.get('agent_channel') == 'acp':
+        import agy_acp
+        try:
+            agy_acp.verify(entry, run=run)
+        except agy_acp.HostStale as exc:
+            raise ConversationChanged(str(exc)) from exc
+        return
     if not identity_only and not detection_rules.available(entry['agent']):
         raise RuntimeError('Tether could not load its prompt rules for this agent. Check the server log.')
     pid = entry['owner_pid']
@@ -4888,6 +4927,10 @@ EXACT_DRAFT_PLACEHOLDER = re.compile(r'\[(?:Pasted text #\d+(?: [^\]\n]*)?|Paste
 
 def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=False, raw_codex=False,
                  busy_ok=False, _size_retry=True, _known_box=False, _idle_facts=None):
+    if isinstance(entry, dict) and entry.get('agent_channel') == 'acp':
+        if read_only:
+            return []
+        _refuse_acp_screen_write(entry)
     # One styled snapshot binds text and attributes to the same screen redraw.
     agent = entry['agent']
     width = None
@@ -4933,6 +4976,8 @@ def _input_draft_entry(entry):
 def input_draft(entry, run=subprocess.run, *, strict=False):
     """Read the visible input without changing the pane. None: an empty box, or with strict=False an unreadable
     screen. With strict=True an unreadable screen raises InputDraftUnreadable, so an action never reads it as empty."""
+    if isinstance(entry, dict) and entry.get('agent_channel') == 'acp':
+        return None
     entry = _input_draft_entry(entry)
     try:
         rows = prompt_draft(entry, run, _size_retry=False, _known_box=True)
@@ -5561,10 +5606,16 @@ def _draft_kept_message(entry, message):
     return message
 
 
-def stop_antigravity(entry, run=subprocess.run):
+def stop_antigravity(entry, run=subprocess.run, *, turn=None):
     """Interrupt Antigravity only while the terminal shows a working turn."""
     if entry.get('agent') != 'antigravity':
         raise ValueError('Antigravity Stop requires an Antigravity session.')
+    if entry.get('agent_channel') == 'acp':
+        import agy_acp
+        try:
+            return agy_acp.stop_turn(entry, turn=turn, run=run)
+        except agy_acp.HostStale as exc:
+            raise AcpScreenWriteRefused(str(exc)) from exc
     verify(entry, run)
     screen = capture(entry, run, join_wrapped=True)
     # B1415 r3 #4: the raw routes' classifier runs first. A numbered question inside a working composer, or agy's
@@ -5634,6 +5685,10 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep, *, require_working=Fa
 
 
 def empty_prompt(entry, run=subprocess.run, *, read_only=False, busy_ok=False):
+    if isinstance(entry, dict) and entry.get('agent_channel') == 'acp':
+        if read_only:
+            return []
+        _refuse_acp_screen_write(entry)
     if not read_only:
         close_agy_panel(entry, run)
     try:
@@ -5731,6 +5786,7 @@ def antigravity_type_enter_text(text):
 
 
 def antigravity_typed(entry, text, run=subprocess.run, sleep=time.sleep):
+    _refuse_acp_screen_write(entry)
     """B1415 r2 #2, r3 #1, #2: the check right before Enter after /type typed text on an agy pane. The draft was
     empty before Tether typed (require_antigravity_type_screen). A chooser can open between that check and Enter,
     and Enter then answers whichever row its cursor is on; Enter on a slash menu runs its highlighted row. So one
@@ -5760,6 +5816,7 @@ def antigravity_typed(entry, text, run=subprocess.run, sleep=time.sleep):
 
 
 def type_text(entry, text, enter=False, run=subprocess.run, login_url=None, sleep=time.sleep):
+    _refuse_acp_screen_write(entry)
     if not isinstance(text, str) or not 0 < len(text) <= 500 or any(ord(c) < 32 or ord(c) == 127 for c in text):
         raise ValueError('Enter up to 500 characters of text.')
     if login_url is None:
@@ -5850,6 +5907,7 @@ class DraftChanged(DraftError):
 
 def clear_draft(entry, run=subprocess.run, *, expect=None, raw_codex=False, before_clear=None, input_token=None):
     """Clear the agent input if it still matches `expect`. Call `before_clear` after the check, before any key."""
+    _refuse_acp_screen_write(entry)
     verify(entry, run)
     # The chat's Clear button, on request: live probes verified these keys in agy's busy composer (B1038).
     busy_ok = entry['agent'] == 'antigravity'
@@ -6031,6 +6089,7 @@ def _antigravity_history_matches(path, mark, thread, key):
 
 def antigravity_submit(entry, message, run, *, idle_only=False):
     """Send Enter once and look for a native user step or a matching new queue row."""
+    _refuse_acp_screen_write(entry)
     time.sleep(.2)  # Let the bracketed paste finish before Enter.
     verify(entry, run)
     pid = entry['owner_pid']
@@ -6102,6 +6161,7 @@ def antigravity_submit(entry, message, run, *, idle_only=False):
 def antigravity_command_submit(entry, message, run):
     """Keep the fixed waits and menu handling for Antigravity slash commands. B878: every Enter follows a fresh read
     that shows this command (_antigravity_wait_ready); a retry reads once."""
+    _refuse_acp_screen_write(entry)
     time.sleep(.2)
     sent = ''.join(message.split())
     for attempt in range(4):
@@ -6948,6 +7008,13 @@ def _confirm_transcript(entry, message, anchor, *, allow_queue=False):
 
 def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expected_restore=None, idle_only=False):
     """Send a verified draft and record positive delivery evidence in proof when requested."""
+    if isinstance(entry, dict) and entry.get('agent_channel') == 'acp':
+        import agy_acp
+        with hold() if hold is not None else nullcontext():
+            try:
+                return agy_acp.send_prompt(entry, message, proof=proof, idle_only=idle_only, run=run)
+            except agy_acp.HostStale as exc:
+                raise ConversationChanged(str(exc)) from exc
     # Codex removes every control character but newline and tab from a paste (sanitize_user_text), and a terminal
     # draws none, so no draft check could show that one is gone (Codex review r1 of B1358): refuse C1 as well as C0.
     if any(unicodedata.category(c) == 'Cc' and c not in '\n\t' for c in message):
@@ -7181,7 +7248,17 @@ class OpenTabToAnswer(RuntimeError):
     """A notification action Tether refuses on purpose: the service worker shows why and opens the tab (B967)."""
 
 
-def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=None, feedback=None, *, on_answer=None):
+def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=None, feedback=None, *, on_answer=None,
+                     option_id=None, request_id=None, tool_call_id=None, instance=None):
+    if isinstance(entry, dict) and entry.get('agent_channel') == 'acp':
+        import agy_acp
+        try:
+            return agy_acp.answer_approval(
+                entry, identifier, action, choice=choice, option_id=option_id,
+                request_id=request_id, tool_call_id=tool_call_id, instance=instance,
+                feedback=feedback, on_answer=on_answer, run=run)
+        except agy_acp.HostStale as exc:
+            raise AcpScreenWriteRefused(str(exc)) from exc
     claude = entry.get('agent') == 'claude'
 
     def capture_approval():
@@ -7812,6 +7889,7 @@ def foreground_program(entry):
 
 def answer_program(entry, message, run=subprocess.run):
     """Type one line into the running program, then Enter: a verification code, a password prompt answer, "y"."""
+    _refuse_acp_screen_write(entry)
     if '\n' in message.strip():
         raise RuntimeError('A program is running in this pane. Send one line at a time.')
     state = run([paths.TMUX, 'display-message', '-p', '-t', entry['id'], '#{pane_pid}\t#{pane_in_mode}'],

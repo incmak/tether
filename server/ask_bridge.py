@@ -180,7 +180,41 @@ def answer_input(questions, answers):
     result = {}
     for question in questions:
         value = answers[question['question']]
-        if isinstance(value, list):
+        if isinstance(value, dict):
+            labels = [option['label'] for option in question['options']]
+            if not set(value.keys()) <= {'selected', 'other'}:
+                raise ValueError('Invalid structured answer.')
+            if question.get('multiSelect'):
+                selected = value.get('selected', [])
+                other = value.get('other', '')
+                if (not isinstance(selected, list)
+                        or any(not isinstance(item, str) or item not in labels for item in selected)
+                        or len(set(selected)) != len(selected)
+                        or (other is not None and not isinstance(other, str))):
+                    raise ValueError('Invalid multi-select answer.')
+                typed = (other or '').strip()
+                parts = [*selected, *([typed] if typed else [])]
+                if not parts:
+                    raise ValueError('Empty answer.')
+                value = ', '.join(parts)
+            else:
+                selected = value.get('selected')
+                other = value.get('other')
+                has_selected = isinstance(selected, list) and len(selected) > 0
+                if (selected is not None and (not isinstance(selected, list)
+                                              or any(not isinstance(item, str) or item not in labels for item in selected))) \
+                        or (other is not None and not isinstance(other, str)):
+                    raise ValueError('Invalid single-select answer.')
+                typed = (other or '').strip()
+                if has_selected and typed:
+                    raise ValueError('Choose one option or enter custom text, not both.')
+                if typed:
+                    value = typed
+                elif has_selected and len(selected) == 1:
+                    value = selected[0]
+                else:
+                    raise ValueError('Empty answer.')
+        elif isinstance(value, list):
             labels = [option['label'] for option in question['options']]
             if (not question.get('multiSelect') or not value
                     or any(not isinstance(item, str) or item not in labels for item in value)

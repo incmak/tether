@@ -51,6 +51,7 @@ def close_pane(pane, run, *, guard=None, hold=None, server=None):
         with (hold() if hold is not None else nullcontext()):
             if guard is not None:
                 guard()
+            _close_acp_host(pane, run=run)
             try:
                 kill([paths.TMUX, 'kill-pane', '-t', pane], check=True, capture_output=True, timeout=5)
             except auto_resume.ServerChanged as exc:
@@ -108,6 +109,14 @@ def release_reviews(pane):
     except OSError as exc:
         # The pane is gone even if its review record cannot be updated. Keep the close eligible for Undo.
         print(f'could not release review links for {pane}: {exc}', file=sys.stderr)
+
+
+def _close_acp_host(pane, *, run=None):
+    import agy_acp
+    try:
+        agy_acp.close_host(pane, run=run)
+    except Exception:  # noqa: BLE001 - ACP close cleanup must never block pane close or Undo
+        pass
 
 
 def release_agy_hooks(pane):

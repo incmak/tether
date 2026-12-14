@@ -217,6 +217,12 @@ def validate(body, entries, models=None):
     agent = body.get('agent')
     if agent not in ('claude', 'codex', 'antigravity'):
         raise ValueError('Choose Claude, Codex or Antigravity for the new task.')
+    channel = body.get('channel')
+    if channel is not None:
+        if channel not in ('tui', 'acp'):
+            raise ValueError('Choose tui or acp for channel.')
+        if channel == 'acp' and agent != 'antigravity':
+            raise ValueError('The acp channel is only supported for Antigravity.')
     _check_effort(agent, body.get('model'), body.get('effort'))
     review = normalize_review(body.get('review', False))
     if 'signin' in body:
@@ -481,7 +487,7 @@ def launch_command(entry, agent, path, name, *, context=False, profile=None, mod
 
 
 def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=None, worktree=None, owner=None, group=None,
-          name=None, by_user=False, entries=None, worktree_handle=None):
+          name=None, by_user=False, entries=None, worktree_handle=None, deadline=None):
     """recent: returns source messages when context or a new reviewer needs them. name: the tab name (auto_stacks.py).
     group: None = the source tab's group; "" = Unstacked; a group id = that group (set before the launch command).
     by_user marks the tab as user-placed so auto stacks leave it alone."""
@@ -503,6 +509,16 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
                    or (agent == 'antigravity' and credential == antigravity_provider.VERTEX)):
         raise ValueError('Vertex AI test tabs cannot join review links.')
     _check_launch_model(agent, body.get('model'), credential, entries=entries, run=run)
+    acp = agent == 'antigravity' and body.get('channel') == 'acp'
+    if acp:
+        import agy_acp
+        if credential not in (None, antigravity_provider.VERTEX):
+            raise ValueError(agy_acp.UNSUPPORTED_CREDENTIAL)
+        agy_acp.require_trusted(folder, credential=credential)
+        start_deadline = (deadline if deadline is not None
+                          else time.monotonic() + agy_acp.START_READY_TIMEOUT + agy_acp.START_PROMPT_TIMEOUT)
+        if start_deadline - time.monotonic() <= 0:
+            raise agy_acp.HostError('Antigravity ACP start timed out before launching the host.')
     role = ROLES.get(body.get('role'))
     name = (name if name else body['name'].strip() if 'name' in body else
             f'{role[0]}: {source_title(entry)}'[:40] if role else
@@ -521,6 +537,8 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         options += [';', 'set-option', '-p', '-t', pane, '@tether_role', 'reviewer']
     if worktree is not None:
         options += [';', 'set-option', '-p', '-t', pane, '@worktree', worktree]
+    if acp:
+        options += [';', 'set-option', '-p', '-t', pane, '@agent_channel', 'acp']
     if 'name' not in body and not role and review != 'new':
         # A placeholder from the first prompt: the tab's AI name (tab_brief.py) may replace it once.
         options += [';', 'set-option', '-p', '-t', pane, '@chat_name_auto', name]
@@ -536,11 +554,52 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
               prompt_text(entry, body['message'], agent, context=context, review=review == 'source', recent=recent_text))
     if work is not None:
         prompt += work_folder_text(work)
-    path = write_prompt(prompt)
     effort = body.get('effort')
     if effort is None and review == 'new' and (agent in ('claude', 'codex')
                                                or agent == 'antigravity' and body.get('model') is None):
         effort = REVIEW_EFFORT
+    if acp:
+        import agy_acp
+        start_head = review_scope.head(folder) if review == 'source' else None
+        agent_started = owner is not None or review == 'new'
+        agy_acp.record_project_revision(pane, run=run)
+        command = agy_acp.host_command(
+            folder, pane=pane, model=body.get('model'), effort=effort,
+            full_auto=agent_started and agy_full_auto(), credential=credential,
+        )
+        try:
+            ready_budget = min(agy_acp.START_READY_TIMEOUT, start_deadline - time.monotonic())
+            if ready_budget <= 0:
+                raise agy_acp.HostError('Antigravity ACP start timed out before launching the host.')
+            run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
+            run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'], check=True, capture_output=True, timeout=5)
+            ready_budget = min(agy_acp.START_READY_TIMEOUT, start_deadline - time.monotonic())
+            if ready_budget <= 0:
+                raise agy_acp.HostError('Antigravity ACP start timed out while waiting for readiness.')
+            sess = agy_acp.wait_ready(pane, timeout=ready_budget, run=run)
+            prompt_budget = min(agy_acp.START_PROMPT_TIMEOUT, start_deadline - time.monotonic())
+            if prompt_budget <= 0:
+                raise agy_acp.HostError('Antigravity ACP start timed out before sending the initial prompt.')
+            snap = sess.snapshot()
+            reply = sess.call('prompt', timeout=prompt_budget, session=snap['session_id'], text=prompt)
+            if not isinstance(reply, dict) or reply.get('ok') is not True:
+                raise RuntimeError((reply.get('error') if isinstance(reply, dict) else None)
+                                   or 'Could not send initial prompt to Antigravity ACP host.')
+            if review == 'new':
+                review_links.add(worker=entry['id'], reviewer=pane, reviewer_thread=snap['session_id'],
+                                 name=source_title(entry), agent=entry['agent'], seen_working=True,
+                                 worker_thread=helper_tabs._thread(entry))
+            elif review == 'source':
+                review_links.add(worker=pane, reviewer=entry['id'], reviewer_thread=helper_tabs._thread(entry),
+                                 name=name, agent=agent, source=True, done_base=start_head)
+        except Exception as exc:
+            try:
+                helper_close.close_pane(pane, run)
+            except Exception as close_error:
+                raise RuntimeError(f'{exc} Tether could not close the new pane ({pane}): {close_error}') from close_error
+            raise
+        return pane, name
+    path = write_prompt(prompt)
     import agy_hooks
     agy_home = antigravity_trust.agy_home(credential) if agent == 'antigravity' else None
     hooks_dir = agy_hooks.prepare_launch(pane, run=run, home=agy_home) if agent == 'antigravity' else None

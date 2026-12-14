@@ -33,6 +33,8 @@ def arguments(argv):
     actions = parser.add_subparsers(dest='action', required=True)
     start = actions.add_parser('start')
     start.add_argument('--agent', choices=('claude', 'codex', 'antigravity'))
+    start.add_argument('--channel', choices=('tui', 'acp'),
+                       help='Antigravity transport channel: tui (default) or acp (structured pilot)')
     start.add_argument('--signin', choices=('plan', 'foundry', 'google', 'gemini-key', 'vertex'),
                        help='the sign-in for this tab; default: the one chosen in Plan usage (Google sign-in for '
                             "Antigravity). vertex requires --test. A paid sign-in needs Mak's paid switch for the "
@@ -105,6 +107,8 @@ def arguments(argv):
             body['test'] = True
         elif args.signin == 'vertex' and args.agent in (None, 'antigravity'):
             parser.error('Vertex AI is only for test tabs: add --test --signin vertex.')
+        if args.channel == 'acp' and args.agent not in (None, 'antigravity'):
+            parser.error('--channel acp is only supported with --agent antigravity.')
         if args.tier is not None and not args.reviews_me:
             parser.error('--tier requires --reviews-me.')
         message = sys.stdin.read() if args.task == '-' else args.task
@@ -112,7 +116,7 @@ def arguments(argv):
             parser.error('a task is required unless --reviews-me is set')
         body.update(message=message, context=args.context,
                     review='new' if args.reviews_me else 'source' if args.review_it else False)
-        for key in ('agent', 'signin', 'model', 'effort', 'name', 'role', 'tier', 'cwd', 'worktree', 'owner', 'group'):
+        for key in ('agent', 'channel', 'signin', 'model', 'effort', 'name', 'role', 'tier', 'cwd', 'worktree', 'owner', 'group'):
             value = getattr(args, key)
             if value is not None:
                 body[key] = os.path.abspath(value) if key == 'cwd' else value
@@ -183,7 +187,9 @@ def main(argv=None):
         seconds = body.pop('timeout') if waiting else None
         opener, request = connection(body)
         if not waiting:
-            timeout = WORKTREE_TIMEOUT if 'worktree' in body else 60 if body['action'] == 'send' or body.get('test') else 30
+            timeout = (WORKTREE_TIMEOUT if 'worktree' in body
+                       else 60 if body['action'] == 'send' or body.get('test') or body.get('channel') == 'acp'
+                       else 30)
             with opener.open(request, timeout=timeout) as response:
                 result = json.loads(response.read(262144))
             if body['action'] == 'name':

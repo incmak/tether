@@ -8,7 +8,7 @@ import type { Anchor } from './hooks'
 import { TabAdvisor } from './ClaudeAdvisor'
 import { GlobalCodexLevel } from './CodexLevel'
 import { SkeletonRows, Spinner } from './Skeleton'
-import { cachedFor, effortIn, find, markCurrent, splitLabel, store } from './modelOptions'
+import { cachedFor, effortIn, find, markCurrent, modelCacheKey, splitLabel, store } from './modelOptions'
 import './ModelPicker.css'
 
 const title = (level: string) => level[0].toUpperCase() + level.slice(1)
@@ -27,7 +27,8 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
   api: Api; pane: Pane; thread: string | null; holdEpoch?: string; at?: Anchor; currentLabel?: string; currentEffort?: string; advisor?: Footer['advisor']
   onClose: () => void; onApplied: (message: string, shown: boolean, wrap: boolean) => void; onContinue?: () => void
 }) {
-  const [data, setData] = useState<ModelOptions | null>(() => cachedFor(pane.agent, currentLabel, currentEffort))
+  const cacheScope = modelCacheKey(pane, thread)
+  const [data, setData] = useState<ModelOptions | null>(() => cachedFor(cacheScope, currentLabel, currentEffort))
   const [optionsEpoch, setOptionsEpoch] = useState(holdEpoch)
   const [loading, setLoading] = useState(!data)
   const [busy, setBusy] = useState<Busy | null>(null)
@@ -51,16 +52,23 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
 
   const reread = useRef<string | undefined>(undefined)
   const load = useCallback(() => {
+    const started = { label: footer.current.currentLabel, effort: footer.current.currentEffort }
     api<ModelOptions>('model-options', { session: pane.id, thread, holdEpoch }).then(result => {
       if (!live.current) return
-      store(pane.agent, result)
+      store(cacheScope, result)
       reread.current = footer.current.currentLabel  // this read already looked for the live model
       setOptionsEpoch(holdEpoch)
-      setData(markCurrent(result, footer.current.currentLabel, footer.current.currentEffort)); setLoading(false)
+      const moved = footer.current.currentLabel !== started.label || footer.current.currentEffort !== started.effort
+      const hasCurrent = result.models.some(item => item.current)
+      // Freshly fetched live ACP options win over any pre-fetch label; non-ACP only receives live status-line labels.
+      const next = pane.agent_channel === 'acp' && !moved && hasCurrent
+        ? result
+        : markCurrent(result, footer.current.currentLabel, footer.current.currentEffort)
+      setData(next); setLoading(false)
     }, failure => { if (live.current) { setNote({ text: errorText(failure), error: true }); setLoading(false) } })
-  }, [api, pane.id, pane.agent, thread, holdEpoch])
+  }, [api, pane.id, pane.agent_channel, cacheScope, thread, holdEpoch])
   const refresh = () => { setLoading(true); setNote(null); load() }
-  useEffect(() => { if (!data) load() }, [])  // eslint-disable-line react-hooks/exhaustive-deps -- first open only
+  useEffect(() => { if (!data || pane.agent_channel === 'acp') load() }, [])  // eslint-disable-line react-hooks/exhaustive-deps -- first open only
   // The live model left the list (changed in the terminal): read the list once more for that model.
   useEffect(() => {
     if (!data || loading || busy || !currentLabel || find(data, currentLabel) || reread.current === currentLabel) return
@@ -90,7 +98,7 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
       if (!live.current) return
       const effort = effortIn(message, data.efforts) ?? (next.kind === 'effort' ? next.value : data.current_effort)
       const updated = { ...data, current_effort: effort, models: data.models.map(item => ({ ...item, current: item.id === model })) }
-      setData(updated); store(pane.agent, updated)
+      setData(updated); store(cacheScope, updated)
       setNote({ text: feedback })
     } catch (failure) {
       if (live.current) setNote({ text: errorText(failure), error: true })

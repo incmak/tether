@@ -120,10 +120,10 @@ def actor_from_request(headers):
 def _tab_name(pane):
     with _TAB_LOCK:
         now = time.monotonic()
-        expires, metadata = _TABS.get(pane, (0, (None, None)))
+        expires, metadata = _TABS.get(pane, (0, (None, None, None)))
         if now < expires:
             return metadata
-        metadata = (None, None)
+        metadata = (None, None, None)
         try:
             result = subprocess.run([paths.TMUX, 'display-message', '-p', '-t', pane,
                                      '#{@chat_name}\t#{pane_current_command}'],
@@ -131,7 +131,16 @@ def _tab_name(pane):
             if result.returncode == 0:
                 name, separator, command = result.stdout.rstrip('\r\n').rpartition('\t')
                 if separator:
-                    metadata = (name.strip() or None, _AGENT_COMMANDS.get(command.strip()))
+                    cmd = command.strip()
+                    agent = _AGENT_COMMANDS.get(cmd)
+                    channel = None
+                    if cmd in ('agy', 'exe') or bool(re.fullmatch(r'python3(\.\d+)?', cmd)):
+                        ch = subprocess.run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{@agent_channel}'],
+                                            capture_output=True, text=True, timeout=1)
+                        if ch.returncode == 0 and ch.stdout.strip() == 'acp':
+                            agent = 'antigravity'
+                            channel = 'acp'
+                    metadata = (name.strip() or None, agent, channel)
         except (OSError, subprocess.SubprocessError, UnicodeError):
             pass
         _TABS[pane] = (now + 60, metadata)
@@ -153,15 +162,22 @@ def _resolve_actor(actor):
     agent = actor.get('agent')
     if isinstance(agent, str) and agent in _AGENT_LABELS:
         result['agent'] = agent
+    channel = actor.get('channel')
+    if isinstance(channel, str) and channel in ('acp', 'tui'):
+        result['channel'] = channel
     pane = actor.get('pane')
     if isinstance(pane, str) and _PANE.fullmatch(pane):
         result['pane'] = pane
         if 'tab' not in result or 'agent' not in result:
-            name, agent = _tab_name(pane)
+            info = _tab_name(pane)
+            name, agent = info[0], info[1]
+            channel = info[2] if len(info) > 2 else None
             if name:
                 result.setdefault('tab', name)
             if agent:
                 result.setdefault('agent', agent)
+            if channel:
+                result.setdefault('channel', channel)
     return result
 
 

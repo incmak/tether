@@ -1,7 +1,8 @@
 # Third-party notices
 
 Parts of ui/src/Notices.tsx and ui/src/ToolGroup.tsx are adapted from T3 Code
-(https://github.com/pingdotgg/t3code, commit 575579d6).
+(https://github.com/pingdotgg/t3code, commit 575579d6), and parts of
+server/agy_acp.py are ported from T3 Code (commit 1809b8df).
 
 ```
 MIT License

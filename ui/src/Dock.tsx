@@ -158,7 +158,7 @@ function BridgeResponse({ ask, disabled, onAnswer }: {
       <input id={fieldId} type="text" maxLength={2000} value={message} disabled={off} onChange={event => setMessage(event.target.value)} />
     </div>}
     {failed && <p className="info-error bridge-note" role="alert">{failed}</p>}
-    <p className="bridge-note">Also open in the terminal. The first answer wins.</p>
+    {ask.choices.some(choice => choice.id === 'handoff') && <p className="bridge-note">Also open in the terminal. The first answer wins.</p>}
   </>
 }
 
@@ -171,6 +171,8 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
   const [sending, setSending] = useState(false)
   const [codeSent, setCodeSent] = useState(false)
   const [picked, setPicked] = useState<number | null>(null)
+  const pressedChoice = useRef<string | null>(null)
+  const choiceKey = approval?.id ?? (typeof attention?.menu_verified === 'string' ? attention.menu_verified : undefined) ?? attention?.id ?? 'choice'
   const allows = (key: string) => screenKeys === undefined || screenKeys.includes(key)
   const kind = approval ? 'approval' : 'menu'
   // What the server proved about the list on screen: ticked boxes, tabs, filter, hidden rows, footer hints.
@@ -329,7 +331,15 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
       </div>}
       {current && current.total > 1 && options.length > 0 && <p className="ask-progress">Question {current.index + 1} of {current.total} · {current.header}{current.multi ? ' · choose one or more' : ''}</p>}
       {!picker && choice && options.length > 0 && <ChoiceMeta choice={choice} />}
-      {optionRows.length > 0 && <div className="choice-options" role="group" aria-label={attention?.question || 'Options'} onKeyDown={rovingRows} onFocus={roving.onFocus}>{optionRows.map(({ option, at, key }) => <Fragment key={option.id}><button type="button" data-row={key} tabIndex={roving.tabFor(key, optionRows.map(row => row.key), optionRows.find(row => row.option.selected)?.key ?? optionRows[0].key)} className={[option.selected ? 'current' : '', approval ? /^yes\b/i.test(option.text) ? 'accept' : /^no\b/i.test(option.text) ? 'decline' : '' : ''].filter(Boolean).join(' ')} disabled={disabled || picked !== null || feedbackVoiceBusy} onClick={() => void (tickPick ? tick(at) : pick(option))}>
+      {optionRows.length > 0 && <div key={choiceKey} className="choice-options" role="group" aria-label={attention?.question || 'Options'} onKeyDown={rovingRows} onFocus={roving.onFocus}>{optionRows.map(({ option, at, key }) => <Fragment key={`${choiceKey}:${option.id}`}><button type="button" data-row={key} tabIndex={roving.tabFor(key, optionRows.map(row => row.key), optionRows.find(row => row.option.selected)?.key ?? optionRows[0].key)} className={[option.selected ? 'current' : '', approval ? /^yes\b/i.test(option.text) ? 'accept' : /^no\b/i.test(option.text) ? 'decline' : '' : ''].filter(Boolean).join(' ')} disabled={disabled || picked !== null || feedbackVoiceBusy}
+        onPointerDown={() => { pressedChoice.current = choiceKey }}
+        onKeyDown={event => { if (event.key === ' ' || event.key === 'Enter') pressedChoice.current = choiceKey }}
+        onClick={() => {
+          const started = pressedChoice.current
+          pressedChoice.current = null
+          if (started && started !== choiceKey) return
+          void (tickPick ? tick(at) : pick(option))
+        }}>
         <span className="choice-number">{picked === option.id ? '…' : option.id}</span>{checkedById.has(option.id) && <Box checked={checkedById.get(option.id)!} multi={multiBox} />}{option.free
           ? <span><strong>Type your own answer</strong><small>{option.text === 'Type something.' ? 'Write it in the message box below, then send.' : `In the terminal now: “${option.text}”. Your answer from the message box replaces it.`}</small></span>
           : <span><strong>{checkedById.has(option.id) ? option.text.replace(/^\[[ ✔xX]\]\s+/, '') : option.text}</strong>{chat(option) ? <small>Close the question and talk it through in the message box.</small> : option.detail && <small>{option.detail}</small>}</span>}</button>

@@ -109,7 +109,7 @@ NOT_TRUSTED = ('Antigravity does not trust {cwd}. Open the folder in an Antigrav
                'there first. Tether does not change folder trust.')
 CONFIG_ORDER = ('model', 'thought_level', 'mode')
 REQUIRED_CONFIG = ('mode',)  # a mode that agy refuses stops the start; model and effort only warn
-REQUEST_METHODS = frozenset({'session/request_permission'})  # ACP methods that must arrive as requests (with id)
+REQUEST_METHODS = frozenset({'session/request_permission', 'elicitation/create'})  # ACP methods that must arrive as requests (with id)
 NOTIFICATION_METHODS = frozenset({'session/update'})  # ACP methods that must arrive as notifications (without id)
 STOP_SIGNALS = frozenset({signal.SIGINT, signal.SIGHUP, signal.SIGTERM})
 PANE_CLOSED_ERRNOS = frozenset({errno.EPIPE, errno.EIO, errno.ENXIO, errno.ECONNRESET})
@@ -422,6 +422,37 @@ def _valid_permission(params, session_id):
     return len(set(ids)) == len(ids)
 
 
+def _valid_elicitation(params, session_id):
+    if not isinstance(params, dict):
+        return False
+    if 'sessionId' in params and params.get('sessionId') != session_id:
+        return False
+    mode = params.get('mode')
+    if mode is not None and mode != 'form':
+        return False
+    message = params.get('message')
+    if message is not None and not isinstance(message, str):
+        return False
+    schema = params.get('requestedSchema')
+    if not isinstance(schema, dict) or not isinstance(schema.get('properties'), dict) or not schema['properties']:
+        return False
+    if 'toolCallId' in params and params.get('toolCallId') is not None and not isinstance(params.get('toolCallId'), str):
+        return False
+    return _size(params) <= MAX_UPDATE_BYTES
+
+
+def _slim_elicitation(params):
+    """The elicitation form fields Tether shows for a question card."""
+    out = {'requestedSchema': params['requestedSchema']}
+    if isinstance(params.get('message'), str):
+        out['message'] = params['message'][:4000]
+    if isinstance(params.get('mode'), str):
+        out['mode'] = params['mode']
+    if isinstance(params.get('title'), str):
+        out['title'] = params['title'][:400]
+    return _slim(out)
+
+
 def _same_id(a, b):
     return type(a) is type(b) and a == b
 
@@ -468,9 +499,39 @@ def _complete_options(options):
     return len(set(ids)) == len(ids) and all(config_id in ids for config_id in REQUIRED_CONFIG)
 
 
+def _slim_option_meta(meta):
+    """Keep short scalar metadata fields on a permission option (e.g. securityWarning) within a strict byte bound."""
+    if not isinstance(meta, dict):
+        return None
+    out = {}
+    used = 2
+    for key, val in meta.items():
+        if not isinstance(key, str) or not 0 < len(key) <= 128:
+            continue
+        if isinstance(val, str):
+            val = val[:MAX_OPTION_TEXT]
+        elif not isinstance(val, (bool, int, float, type(None))):
+            continue
+        cost = _size({key: val})
+        if used + cost > 2048:
+            break
+        out[key] = val
+        used += cost
+    return out or None
+
+
 def _slim_options(options):
-    """The permission options as Tether shows them: id, name and kind. _valid_permission checked their types."""
-    return [{key: o[key] for key in ('optionId', 'name', 'kind') if key in o} for o in options]
+    """The permission options as Tether shows them: id, name, kind, plus bounded description/_meta (e.g. securityWarning)."""
+    out = []
+    for o in options:
+        item = {key: o[key] for key in ('optionId', 'name', 'kind') if key in o}
+        if isinstance(o.get('description'), str) and o['description']:
+            item['description'] = o['description'][:MAX_OPTION_TEXT]
+        meta = _slim_option_meta(o.get('_meta'))
+        if meta:
+            item['_meta'] = meta
+        out.append(item)
+    return out
 
 
 def _selected_size(rid, options):
@@ -804,8 +865,12 @@ class Host:
             self.emit({'type': 'state', 'state': state})
 
     def public_pending(self, entry):
-        return {key: entry[key] for key in ('approval_id', 'request_id', 'tool_call_id', 'tool_call', 'options',
-                                             'received_at')}
+        kind = entry.get('kind', 'permission')
+        if kind == 'elicitation':
+            return {key: entry[key] for key in ('kind', 'approval_id', 'request_id', 'tool_call_id', 'elicitation',
+                                                'received_at')}
+        return {'kind': 'permission', **{key: entry[key] for key in ('approval_id', 'request_id', 'tool_call_id',
+                                                                     'tool_call', 'options', 'received_at')}}
 
     def snapshot(self):
         return {
@@ -1300,7 +1365,11 @@ class Host:
     def _initialize(self):
         result = self._call('initialize', {
             'protocolVersion': PROTOCOL_VERSION,
-            'clientCapabilities': {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False},
+            'clientCapabilities': {
+                'fs': {'readTextFile': False, 'writeTextFile': False},
+                'terminal': False,
+                'elicitation': {'form': {}},
+            },
             'clientInfo': {'name': 'tether', 'version': '1'},
         }, 60)
         if not isinstance(result, dict) or result.get('protocolVersion') != PROTOCOL_VERSION:
@@ -1557,7 +1626,31 @@ class Host:
         if self._duplicate(rid):
             return
         note = None
-        if method != 'session/request_permission':
+        if method == 'elicitation/create':
+            if not _valid_elicitation(params, self.session_id):
+                self._respond(rid, error={'code': acp_jsonrpc.INVALID_PARAMS, 'message': 'malformed elicitation request'})
+                note = 'refused a malformed question request from agy'
+            elif turn is None or turn['cancelling'] or not turn['sent'] or not self._open():
+                self._respond(rid, {'action': 'cancel'})
+                note = 'answered a late question request "cancel": no turn is running'
+            elif isinstance(params.get('toolCallId'), str) and params['toolCallId'] in self.ended_tools:
+                self._respond(rid, {'action': 'cancel'})
+                note = 'answered a question request "cancel": its tool call has already ended'
+            elif self.ended_overflow or self.poison_overflow:
+                self._respond(rid, {'action': 'cancel'})
+                note = 'answered a question request "cancel": too many ended tools or duplicate ids in this turn'
+            elif len(self.pending) >= MAX_PENDING:
+                self._respond(rid, {'action': 'cancel'})
+                note = f'answered a question request "cancel": {MAX_PENDING} requests already wait'
+            else:
+                elicit = _slim_elicitation(params)
+                entry = {'kind': 'elicitation', 'approval_id': secrets.token_hex(16), 'request_id': rid,
+                         'tool_call_id': params.get('toolCallId') or '', 'elicitation': elicit,
+                         'received_at': self.clock(), 'turn': turn['token'], 'answering': False}
+                self.pending[rid] = entry
+                self.emit({'type': 'pending_added', 'request': self.public_pending(entry)})
+                note = f"waiting for answer in Tether: {_text(elicit.get('message'), 'question')[:200]}"
+        elif method != 'session/request_permission':
             self._respond(rid, error={'code': acp_jsonrpc.METHOD_NOT_FOUND, 'message': f'{method} is not supported'})
         elif not _valid_permission(params, self.session_id):
             self._respond(rid, error={'code': acp_jsonrpc.INVALID_PARAMS, 'message': 'malformed permission request'})
@@ -1583,7 +1676,7 @@ class Host:
             note = f'answered an approval request "cancelled": its answer would be longer than {acp_jsonrpc.PIPE_BUF} bytes'
         else:
             tool_call = _slim(params['toolCall'])
-            entry = {'approval_id': secrets.token_hex(16), 'request_id': rid,
+            entry = {'kind': 'permission', 'approval_id': secrets.token_hex(16), 'request_id': rid,
                      'tool_call_id': params['toolCall']['toolCallId'], 'tool_call': tool_call,
                      'options': _slim_options(params['options']), 'received_at': self.clock(), 'turn': turn['token'],
                      'answering': False}
@@ -1682,7 +1775,10 @@ class Host:
     def _publish_retired(self, retired, reason):
         """Queue cancelled responses first, then publish pending_removed for already-removed entries."""
         for entry in retired:
-            self._respond(entry['request_id'], {'outcome': {'outcome': 'cancelled'}})
+            if entry.get('kind') == 'elicitation':
+                self._respond(entry['request_id'], {'action': 'cancel'})
+            else:
+                self._respond(entry['request_id'], {'outcome': {'outcome': 'cancelled'}})
         for entry in retired:
             self.emit({'type': 'pending_removed', 'request_id': entry['request_id'],
                        'approval_id': entry['approval_id'], 'tool_call_id': entry['tool_call_id'], 'reason': reason})
@@ -1819,7 +1915,7 @@ class Host:
         option_id = request['option_id']
         self._check_open()
         entry = next((e for rid, e in self.pending.items() if _same_id(rid, request['request_id'])), None)
-        if entry is None or entry['approval_id'] != request['approval_id']:
+        if entry is None or entry.get('kind', 'permission') != 'permission' or entry['approval_id'] != request['approval_id']:
             raise OpError('stale', 'This approval is no longer waiting.')
         if self.turn is None or self.turn['token'] != entry['turn'] or self.turn['cancelling']:
             raise OpError('stale', 'This turn is no longer accepting approvals.')
@@ -1863,6 +1959,80 @@ class Host:
         self._open_ops.add(reply)
         try:
             self.conn.respond(entry['request_id'], {'outcome': {'outcome': 'selected', 'optionId': option_id}},
+                              check=check, on_written=written, on_drop=dropped, atomic=True, owner=self._owner(auth))
+        except acp_jsonrpc.TooLarge:
+            entry['answering'] = False
+            self._open_ops.discard(reply)
+            raise OpError('invalid', f'The answer is longer than {acp_jsonrpc.PIPE_BUF} bytes.') from None
+        except Closed:
+            entry['answering'] = False
+            self._open_ops.discard(reply)
+            raise OpError('gone', 'agy has stopped.') from None
+        return PENDING
+
+    def answer_elicitation(self, request, auth, reply):
+        """Answer one pending elicitation/create question card atomically."""
+        for key in ('pane', 'instance', 'session', 'approval_id', 'action'):
+            if not isinstance(request.get(key), str):
+                raise OpError('invalid', f'The answer has no {key}.')
+        if not acp_jsonrpc.is_id(request.get('request_id')):
+            raise OpError('invalid', 'The answer has no request_id.')
+        if request['pane'] != self.pane or request['instance'] != self.instance:
+            raise OpError('stale', 'This question belongs to another tab or an earlier start of this tab.')
+        self._check_session(request)
+        action = request['action']
+        if action not in ('accept', 'decline', 'cancel'):
+            raise OpError('invalid', 'Unsupported question action.')
+        content = request.get('content')
+        if action == 'accept':
+            if not isinstance(content, dict):
+                raise OpError('invalid', 'An accepted question answer needs content.')
+            payload = {'action': 'accept', 'content': content}
+        else:
+            if content is not None:
+                raise OpError('invalid', 'Only accept carries content.')
+            payload = {'action': action}
+        self._check_open()
+        entry = next((e for rid, e in self.pending.items() if _same_id(rid, request['request_id'])), None)
+        if entry is None or entry.get('kind') != 'elicitation' or entry['approval_id'] != request['approval_id']:
+            raise OpError('stale', 'This question is no longer waiting.')
+        if self.turn is None or self.turn['token'] != entry['turn'] or self.turn['cancelling']:
+            raise OpError('stale', 'This turn is no longer accepting answers.')
+        if 'tool_call_id' in request and request['tool_call_id'] != entry['tool_call_id']:
+            raise OpError('stale', 'This question is for another tool call.')
+        if entry['answering']:
+            raise OpError('stale', 'This question is already being answered.')
+
+        key = (type(entry['request_id']), entry['request_id'])
+        reply = self._track_op(reply)
+
+        def waiting():
+            return self.pending.get(entry['request_id']) is entry \
+                and self.turn is not None and self.turn['token'] == entry['turn'] and not self.turn['cancelling'] \
+                and not self.ended_overflow and not self.poison_overflow \
+                and (not entry['tool_call_id'] or entry['tool_call_id'] not in self.ended_tools) \
+                and key not in self.poisoned
+
+        def check():
+            return self._write_refusal(auth) or (None if waiting() else 'it is no longer waiting')
+
+        def written():
+            entry['answering'] = False
+            self.pending.pop(entry['request_id'], None)
+            self.emit({'type': 'pending_removed', 'request_id': entry['request_id'],
+                       'approval_id': entry['approval_id'], 'tool_call_id': entry['tool_call_id'],
+                       'reason': 'answered', 'action': action})
+            self.say(f'answered question in Tether: {action}')
+            reply({'answered': True})
+
+        def dropped(error):
+            entry['answering'] = False
+            reply(error=self._not_written(error, 'answer'))
+
+        entry['answering'] = True
+        self._open_ops.add(reply)
+        try:
+            self.conn.respond(entry['request_id'], payload,
                               check=check, on_written=written, on_drop=dropped, atomic=True, owner=self._owner(auth))
         except acp_jsonrpc.TooLarge:
             entry['answering'] = False
@@ -2116,6 +2286,8 @@ class Host:
             return self.prompt(request, client, reply)
         if op == 'answer':
             return self.answer(request, client, reply)
+        if op == 'answer_elicitation':
+            return self.answer_elicitation(request, client, reply)
         if op == 'cancel':
             self._check_session(request)
             return self.cancel('Tether', client, reply, request.get('turn'))
@@ -2507,10 +2679,20 @@ class HostClient:
     """
 
     def __init__(self, socket_path=None, *, sock=None, on_event=None, on_close=None,
-                 default_timeout=DEFAULT_CLIENT_TIMEOUT):
+                 default_timeout=DEFAULT_CLIENT_TIMEOUT, connect_timeout=None):
         if sock is None:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            sock.connect(os.fspath(socket_path))
+            try:
+                ct = default_timeout if connect_timeout is None else connect_timeout
+                if ct is not None:
+                    if ct <= 0:
+                        raise TimeoutError('connect timed out')
+                    sock.settimeout(float(ct))
+                sock.connect(os.fspath(socket_path))
+                sock.settimeout(None)
+            except BaseException:
+                sock.close()
+                raise
         self._sock = sock
         self._on_event = on_event
         self._on_close = on_close
@@ -2543,7 +2725,7 @@ class HostClient:
 
     @staticmethod
     def _unconfirmed_reply(entry, reason):
-        if entry['op'] == 'answer' and entry['wire_sent']:
+        if entry['op'] in ('answer', 'answer_elicitation') and entry['wire_sent']:
             return {
                 'id': entry['rid'], 'ok': False, 'code': 'outcome_unknown', 'sent': True, 'confirmed': False,
                 'error': f'The answer was sent to the host, but its outcome is unknown ({reason}).',
@@ -2817,6 +2999,33 @@ def parse_config(values):
     return config
 
 
+def _acp_agy_argv(agy, *, credential=None, full_auto=False):
+    """Build the agy acp command line. Only adds --dangerously-skip-permissions --sandbox when full_auto is
+    requested AND antigravity_provider confirms a working sandbox (DESIGN.md section 4)."""
+    import antigravity_provider
+    if credential == antigravity_provider.VERTEX:
+        argv = [sys.executable, '-I', str(antigravity_provider.VERTEX_LAUNCHER), 'acp', '--disable-telemetry']
+    elif credential is None:
+        if not agy:
+            agy = antigravity_provider.agy_binary()
+            if not agy:
+                return None
+        argv = [os.fspath(agy), 'acp', '--disable-telemetry']
+    else:
+        raise ValueError('Unsupported Antigravity ACP credential.')
+    if full_auto:
+        sandbox_ok = False
+        for attempt in range(3):
+            if antigravity_provider.sandbox_status(credential).get('available') is True:
+                sandbox_ok = True
+                break
+            if attempt < 2:
+                time.sleep(0.5)
+        if sandbox_ok:
+            argv += ['--dangerously-skip-permissions', '--sandbox']
+    return argv
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Host one Antigravity tab driven through agy acp.')
     parser.add_argument('--cwd', required=True)
@@ -2824,24 +3033,31 @@ def main(argv=None):
     parser.add_argument('--config', action='append', help='KEY=VALUE, e.g. model=gemini-4-neon; repeatable')
     parser.add_argument('--pane', default=os.environ.get('TMUX_PANE'))
     parser.add_argument('--agy', help='agy binary (default: the one Tether finds)')
+    parser.add_argument('--credential', choices=('vertex',), default=None,
+                        help='Antigravity credential route (default: Google sign-in)')
+    parser.add_argument('--full-auto', action='store_true',
+                        help='Add --dangerously-skip-permissions --sandbox only when the sandbox is confirmed')
+    parser.add_argument('--settings', default=None, help='Override agy settings.json path for trustedWorkspaces check')
     parser.add_argument('--port', type=int, default=int(os.environ.get('MOBILE_TMUX_PORT', '7683')))
     parser.add_argument('--tether-host', default=os.environ.get('MOBILE_TMUX_HOST', '127.0.0.1'))
     parser.add_argument('--server-script', default=str(Path(__file__).resolve().parent / 'server.py'))
     parser.add_argument('--runtime-dir', default=None)
     args = parser.parse_args(argv)
-    agy = args.agy
-    if not agy:
+    agy_argv = _acp_agy_argv(args.agy, credential=args.credential, full_auto=args.full_auto)
+    if not agy_argv:
+        print('agy is not installed.', file=sys.stderr)
+        return 2
+    settings_path = args.settings
+    if settings_path is None and args.credential == 'vertex':
         import antigravity_provider
-        agy = antigravity_provider.agy_binary()
-        if not agy:
-            print('agy is not installed.', file=sys.stderr)
-            return 2
+        settings_path = str(antigravity_provider.VERTEX_HOME / '.gemini/antigravity-cli/settings.json')
     gate = PeerGate(port=args.port, host=args.tether_host, server_script=args.server_script)
     config = parse_config(args.config)
     host = None
     try:
-        host = Host(cwd=args.cwd, pane=args.pane, agy_argv=[os.fspath(agy), 'acp', '--disable-telemetry'], gate=gate,
-                    runtime_dir=args.runtime_dir or paths.acp_runtime(), resume=args.resume, config=config)
+        host = Host(cwd=args.cwd, pane=args.pane, agy_argv=agy_argv, gate=gate,
+                    runtime_dir=args.runtime_dir or paths.acp_runtime(), resume=args.resume, config=config,
+                    settings=settings_path)
         host.install_signals()
         return host.run()
     except BaseException:

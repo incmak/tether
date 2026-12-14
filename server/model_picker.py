@@ -1074,6 +1074,14 @@ def codex_model_list(entry, run, sleep, screen):
 
 def options(entry, run=subprocess.run, sleep=time.sleep):
     """Open the picker, read the models and effort levels, close it again without choosing anything."""
+    if entry.get('agent_channel') == 'acp':
+        import agy_acp
+        try:
+            return agy_acp.model_options(entry)
+        except agy_acp.HostStale:
+            raise
+        except agy_acp.HostError as exc:
+            raise PickerError(str(exc)) from exc
     if entry['agent'] == 'codex':
         entry = {**entry, 'codex_model_total': codex_model_total(entry)}
     open_picker(entry, run, sleep)
@@ -1522,6 +1530,14 @@ def apply(entry, model, effort=None, confirm=True, run=subprocess.run, sleep=tim
     """Choose a model (and effort) in the picker. With confirm=False the selection is moved and read, then cancelled."""
     if (label is not None and not isinstance(label, str)) or not isinstance(active, bool):
         raise ValueError('Choose a model first.')
+    if entry.get('agent_channel') == 'acp':
+        import agy_acp
+        try:
+            return agy_acp.set_model(entry, model, effort, label=label, active=active, confirm=confirm, run=run)
+        except agy_acp.HostStale:
+            raise
+        except agy_acp.HostError as exc:
+            raise PickerError(str(exc)) from exc
     if entry['agent'] == 'codex' and effort and not codex_efforts.known(effort):
         version = entry.get('agent_version') or 'this version'
         raise PickerError(f'Tether does not know the "{effort}" effort. Codex {version} may have added it. '
