@@ -24,6 +24,15 @@ button.backlog-grip:not(:disabled):hover { background: var(--hover); color: var(
 .backlog-box { width: 24px; height: 24px; min-width: 24px; min-height: 24px; margin: 3px 0 0; accent-color: var(--accent); cursor: pointer; }
 .backlog-body { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
 .backlog-row.done .backlog-text-line { color: var(--muted); text-decoration: line-through; }
+.backlog-target {
+  display: flex; align-items: flex-start; gap: 5px;
+  font-size: 13px; line-height: 1.4; color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.backlog-target > svg { flex: none; margin-top: 2.5px; color: var(--accent-ink); }
+.backlog-target-label { font-weight: 600; color: var(--accent-ink); }
+.backlog-row.done .backlog-target > svg,
+.backlog-row.done .backlog-target-label { color: var(--muted); }
 .backlog-actions { display: inline-flex; margin: -5px -2px -5px 2px; }
 .backlog-actions .icon-button { width: 30px; height: 30px; min-width: 0; min-height: 0; }
 @media (hover: hover) and (pointer: fine) {
@@ -202,6 +211,9 @@ button.backlog-detail-back { display: inline-flex; align-items: center; gap: 2px
 .backlog-detail-field > span:first-child { min-width: 64px; }
 .backlog-detail-part { display: grid; gap: 6px; padding-top: 12px; border-top: 1px solid var(--line); }
 .backlog-detail-part h4 { display: flex; align-items: baseline; gap: 8px; margin: 0; color: var(--muted); font-size: 12px; font-weight: 600; }
+.backlog-detail-target h4 { align-items: center; gap: 5px; color: var(--accent-ink); }
+.backlog-detail-target h4 svg { flex: none; }
+.backlog-detail.done .backlog-detail-target h4 { color: var(--muted); }
 .backlog-detail .backlog-details { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .backlog-detail-note { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .backlog-detail-kept { display: grid; gap: 8px; }

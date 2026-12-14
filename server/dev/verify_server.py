@@ -635,7 +635,8 @@ def seed(root, pane, pane_pid, session):
                                  'timestamp': '2026-01-05T09:11:00.000Z',
                                  'message': {'role': 'user', 'content': delivery}}) + '\n')
     backlog.add('Write the release notes')
-    inbox = backlog.add('Fix the flaky share test', source='codex', project='tether', details=['The teardown races the HTTP worker'])
+    inbox = backlog.add('Fix the flaky share test', source='codex', project='tether',
+                        details=['The teardown races the HTTP worker'], target='Passes 50 runs in a row under 30 s')
     done = backlog.add('Add backlog search', source='claude', project='tether')
     backlog.add('Draw the new icon set with a very long title that must wrap on a narrow phone screen without a sideways scroll', project='design')
     backlog.mark_done('Add backlog search', project='tether', result='Search added')

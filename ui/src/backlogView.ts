@@ -25,7 +25,7 @@ function itemFields(item: Item, project: string) {
   if (cached && cached.project === project) return cached.fields
   const fields = [
     field(2, item.text, item.ref),
-    field(1, project, item.source?.agent, item.status?.text, item.status?.kind === 'doing' ? 'doing in progress' : ''),
+    field(1, project, item.source?.agent, item.status?.text, item.status?.kind === 'doing' ? 'doing in progress' : '', item.target),
     exactField(1, ...item.details.map(detail => detail.text)),
   ]
   fieldCache.set(item, { project, fields })

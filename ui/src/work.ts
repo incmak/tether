@@ -48,7 +48,7 @@ export interface WorkBoard { revision: number; projects: WorkProject[]; items: W
  * ticked items without one stay off the board. version: of the item's own lines. */
 export interface BacklogCard {
   id: string; project: string; area: string; title: string; rank: number; stage: BacklogStage; source: string
-  doing: string | null; done: string | null; doneAt: number | null; details: string[]; version: number
+  doing: string | null; done: string | null; doneAt: number | null; target?: string | null; details: string[]; version: number
 }
 export type BacklogStage = 'ready' | 'building' | 'done'
 /** error: the backlog could not be read; the rest of the board still shows. */
@@ -150,7 +150,7 @@ function fieldsOf(entry: WorkItem | BacklogCard) {
   let fields = searchFields.get(entry)
   if (fields) return fields
   fields = 'area' in entry
-    ? { text: [field(2, entry.title), field(1, 'backlog', entry.area, STAGE_LABEL[entry.stage], entry.source), exactField(1, ...entry.details, entry.doing, entry.done)],
+    ? { text: [field(2, entry.title), field(1, 'backlog', entry.area, STAGE_LABEL[entry.stage], entry.source, entry.target), exactField(1, ...entry.details, entry.doing, entry.done)],
       ids: [field(2, entry.id)], idList: [entry.id], links: [] }
     : { text: [field(2, entry.title),
         field(1, entry.project, STAGE_LABEL[entry.stage], ...entry.tabs.flatMap(tab => [tab.name, tab.stack, tab.session]), entry.source),

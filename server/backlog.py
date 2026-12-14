@@ -55,6 +55,7 @@ ID = re.compile(r'(?<!\s)\s+#B([0-9]+)\s*$')  # every item ends with its ID, lik
 ID_QUERY = re.compile(r'#?[Bb]([0-9]+)')
 STATUS = re.compile(r'\s+- (?:Doing|Done):')
 PRIORITY = re.compile(r'  - Priority: yes *')
+TARGET = re.compile(r'\s+- Target:(?: (.*))?$')
 HANDOFF = 'handoff to a new tab'
 LOST = '- Claim lost:'  # a claim another tab took over (_lose); its tab cannot finish the item (_fence)
 CHAT_ID = r'[A-Za-z0-9_-]{1,80}'
@@ -713,11 +714,20 @@ def add_reply(line):
     return {'line': line, 'ref': ref}
 
 
-def _add_locked(item, source, project, details, *, literal=False, before_write=None, op=None, records=None, now=None):
+def _detail_line(text):
+    """Ordinary detail text uses `- `, or `* ` when it would otherwise look like an explicit Target line."""
+    return f'  * {text}' if TARGET.fullmatch(f'  - {text}') else f'  - {text}'
+
+
+def _add_locked(item, source, project, details, *, target=None, literal=False, before_write=None, op=None, records=None, now=None):
     item = _one_line(item)
     if not item:
         raise invalid('Write the item text.')
-    below = [f'  - {text}' for text in map(_one_line, details) if text]
+    if target is not None:
+        target = _one_line(target)
+        if not target:
+            raise invalid('Write the target text.')
+    below = ([f'  - Target: {target}'] if target else []) + [_detail_line(text) for text in map(_one_line, details) if text]
     current = read()['text']
     lines = _lines(current)
     title = f'- [ ] {item}{f" ({source})" if source else ""}'
@@ -739,10 +749,10 @@ def _add_locked(item, source, project, details, *, literal=False, before_write=N
     return response if op else line
 
 
-def add(item, source='', project='', details=(), *, literal=False, before_write=None):
+def add(item, source='', project='', details=(), *, target=None, literal=False, before_write=None):
     """Add to a project or the inbox."""
     with _locked():
-        return _add_locked(item, source, project, details, literal=literal, before_write=before_write)
+        return _add_locked(item, source, project, details, target=target, literal=literal, before_write=before_write)
 
 
 def add_queued(op, prepare):
@@ -1014,18 +1024,58 @@ def _match(lines, query, project, need_open=True):
     return found[0]
 
 
-def add_detail(query, text, project='', pane='', chat=''):
-    """Add an indented line under an item. pane, chat: the calling tab, refused if it lost its claim (_fence)."""
-    text = _one_line(text)
-    if not text:
-        raise invalid('Write the detail text.')
+def _target(details):
+    """The item's measurable target from its detail lines, or ''."""
+    found = ''
+    for line in details:
+        match = TARGET.fullmatch(line)
+        if match and match[1]:
+            text = match[1].strip()
+            if text:
+                found = text
+    return found
+
+
+def _set_target_lines(lines, at, target):
+    """Replace any Target lines on this item and place the new one after leading Priority/Doing/Lost lines."""
+    end = _item_end(lines, at)
+    kept = [line for line in lines[at + 1:end] if not TARGET.fullmatch(line)]
+    lines[at + 1:end] = kept
+    pos = at + 1
+    while pos < at + 1 + len(kept) and (
+        PRIORITY.fullmatch(lines[pos]) or lines[pos].lstrip().startswith(('- Doing:', LOST))
+    ):
+        pos += 1
+    lines.insert(pos, f'  - Target: {target}')
+
+
+def add_detail(query, text=None, project='', pane='', chat='', *, target=None):
+    """Add an indented line under an item, set its measurable target, or both.
+    pane, chat: the calling tab, refused if it lost its claim (_fence)."""
+    if text is None and target is None:
+        raise invalid('Write the detail text or --target.')
+    if text is not None:
+        text = _one_line(text)
+        if not text:
+            raise invalid('Write the detail text.')
+    if target is not None:
+        target = _one_line(target)
+        if not target:
+            raise invalid('Write the target text.')
 
     def change(lines):
-        found = _match(lines, query, project, need_open=False)
-        _fence(lines, found, pane, chat)
-        at = _block_end(lines, found)
-        lines.insert(at, f'  - {text}')
+        at = _match(lines, query, project, need_open=False)
+        _fence(lines, at, pane, chat)
+        if target is not None:
+            _set_target_lines(lines, at, target)
+        if text is not None:
+            lines.insert(_block_end(lines, at), _detail_line(text))
     _change(change, audit_action=False)
+
+
+def set_target(query, target, project='', pane='', chat=''):
+    """Set or replace the measurable target on an item."""
+    add_detail(query, None, project, pane, chat, target=target)
 
 
 def set_priority(query, on, project=''):
@@ -1355,6 +1405,9 @@ def next_items(project='', free=()):
         doing = _last_status(details, '- Doing:')
         if not doing or doing in free:
             item = brief(lines[at]) + (' (its last tab is gone)' if doing else '')
+            target = _target(details)
+            if target:
+                item += f' [target: {target}]'
             (priority if any(map(PRIORITY.fullmatch, details)) else candidates).append(item)
     return priority, candidates
 
@@ -1501,7 +1554,7 @@ def _card(lines, at, area, rank, now):
     if not number:
         return None
     block = lines[at:_item_end(lines, at)]
-    doing = done = None
+    doing = done = target = None
     details = []
     for line in block[1:]:
         if not line.strip():
@@ -1514,6 +1567,10 @@ def _card(lines, at, area, rank, now):
                 dated = DONE_AT.fullmatch(line)
                 done = (dated[2] or '') if dated else text.strip()
             continue
+        if target_match := TARGET.fullmatch(line):
+            if target_match[1] and target_match[1].strip():
+                target = target_match[1].strip()
+            continue
         if len(details) < DETAILS:
             details.append(re.sub(r'^[-*] (\[[ xX]\] )?', '', line.strip())[:300])
     finished, done_at = found[1] != ' ', _done_time(block)
@@ -1523,7 +1580,7 @@ def _card(lines, at, area, rank, now):
     return {'id': f'B{number[1]}', 'area': area, 'title': _bare(found[2]).strip(), 'rank': rank,
             'stage': 'done' if finished else 'building' if doing is not None else 'ready',
             'source': source[0].strip()[1:-1] if source else '', 'doing': doing, 'done': done, 'doneAt': done_at,
-            'details': details, 'version': _block_version(block)}
+            'target': target, 'details': details, 'version': _block_version(block)}
 
 
 def board_items(now=None):

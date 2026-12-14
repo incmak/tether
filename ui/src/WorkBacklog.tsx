@@ -93,6 +93,7 @@ export function BacklogDrawer({ api, card, error, onRefresh, onBacklog, onClose 
       </section>}
       <dl className="work-kv">
         <dt>Section</dt><dd>{card.area}</dd>
+        {card.target && <><dt>Target</dt><dd>{card.target}</dd></>}
         <dt>Added by</dt><dd>{card.source || '–'}</dd>
         {card.doing && <><dt>Doing</dt><dd>{card.doing}</dd></>}
         {card.done !== null && <><dt>Done</dt><dd>{card.done || 'finished'}</dd></>}

@@ -92,4 +92,19 @@ assert.equal(plain(b.parseBacklog('- [ ] #B5'))[0].ref, undefined, 'A bare ID is
 assert.equal(b.rewordItem(open, 'Fix it')(tracked), tracked.replace('- [ ] Fix (', '- [ ] Fix it ('), 'Rewording keeps the ID')
 assert.equal(b.startItem(open.raw, 0, 'claude · pane %41')(tracked), tracked.replace('pane %40 · chat abcd', 'pane %41').replace('claude · tmux $3 · ', 'claude · '), 'A new send replaces the old')
 assert.equal(b.startItem('- [x] Old #B7', 3, 'codex')(tracked), tracked.replace('  - Done: fixed in 1234abc (claude · chat ef)\n', '  - Doing: codex\n'))
-console.log('Backlog: parsing, add, tick, reword, delete, undo, move, groups, IDs and status passed')
+const withTarget = '- [ ] Speed up open #B27\n  - Target: chat opens under 1 s on 3G\n  * Target: Linux test host\n  - check HTTP/2\n  - Target:\n'
+const [targeted] = plain(b.parseBacklog(withTarget))
+assert.equal(targeted.target, 'chat opens under 1 s on 3G', 'Target line is parsed out of details')
+assert.deepEqual(targeted.details.map(detail => detail.text), ['Target: Linux test host', 'check HTTP/2'], 'Escaped star Target detail stays a detail')
+assert.equal(b.startItem(targeted.raw, 0, 'claude · pane %9')(withTarget),
+  '- [ ] Speed up open #B27\n  - Doing: claude · pane %9\n  - Target: chat opens under 1 s on 3G\n  * Target: Linux test host\n  - check HTTP/2\n  - Target:\n', 'startItem preserves the target')
+const sendOut = { exports: {} }
+runInNewContext(ts.transpileModule(readFileSync('src/backlogSend.ts', 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText, { exports: sendOut.exports })
+assert.equal(
+  sendOut.exports.itemPrompt(targeted, 'backlog-cli'),
+  'Backlog item B27: Speed up open\n- Target: chat opens under 1 s on 3G\n- Target: Linux test host\n- check HTTP/2\n\nWhen it is finished, run `backlog-cli done B27 "what you did: the commit, PR or outcome"`.',
+  'itemPrompt includes the target',
+)
+console.log('Backlog: parsing, add, tick, reword, delete, undo, move, groups, IDs, status and target passed')
