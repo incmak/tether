@@ -924,6 +924,27 @@
      "launches_7d": 412
     },
     {
+     "id": "simple-and-right",
+     "name": "Simple and Right",
+     "kind": "server",
+     "summary": "Every new tab is told to keep the work simple and to aim for the best result.",
+     "description": "Agents tend to build more than the job needs. Each new tab, in every project, starts with these lines: Make it as simple as possible, but not simpler. Prefer the smallest change that fully solves the problem; do not add layers, options or abstractions the task does not need. Aim for the best result, not the quickest: find the real cause and verify it.",
+     "source": null,
+     "settings_group": null,
+     "not_covered": [
+      "Tabs that are already open keep their start text."
+     ],
+     "items": [],
+     "metrics": [],
+     "default_on": true,
+     "takes_effect": "new-tabs",
+     "switch": true,
+     "effective": true,
+     "since": null,
+     "note": null,
+     "launches_7d": null
+    },
+    {
      "id": "model-by-job",
      "name": "Model by Job",
      "kind": "rule",

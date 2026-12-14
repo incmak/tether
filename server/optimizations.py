@@ -19,6 +19,12 @@ EFFORT_ORDER = ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ult
 EFFORT_RULE = ('Effort: medium for feature work with a clear scope and for side jobs, high for bug fixes and all '
                'reviews, xhigh or max when a review or task requires it (say why).')
 SWITCHABLE = ('launch', 'server')
+SIMPLE_AND_RIGHT = 'simple-and-right'
+# Mak, 2026-12-14: every new tab gets these lines unless the switch is off.
+SIMPLE_AND_RIGHT_LINES = (
+    'Make it as simple as possible, but not simpler. Prefer the smallest change that fully solves the problem; '
+    'do not add layers, options or abstractions the task does not need.',
+    'Aim for the best result, not the quickest: find the real cause and verify it.')
 _LOCK = threading.Lock()
 
 MEASURED = {
@@ -44,10 +50,10 @@ def _metric(id, label, unit):
 
 
 def _optimization(id, name, kind, summary, description, *, source=None, settings_group=None,
-                  not_covered=(), items=(), metrics=()):
+                  not_covered=(), items=(), metrics=(), takes_effect=None):
     return dict(id=id, name=name, kind=kind, summary=summary, description=description, source=source,
                 settings_group=settings_group, not_covered=list(not_covered), items=items, metrics=metrics,
-                default_on=True, takes_effect={'launch': 'new-tabs', 'server': 'live'}.get(kind))
+                default_on=True, takes_effect=takes_effect or {'launch': 'new-tabs', 'server': 'live'}.get(kind))
 
 
 def _group(id, name, about, *optimizations, switchable=True, credit=None):
@@ -89,6 +95,13 @@ CATALOG = (
                             f'-c plan_mode_reasoning_effort="{DEFAULT_EFFORT}"', 'plan_effort_cap', DEFAULT_EFFORT)),
                metrics=(_metric('claude-above-high', 'Claude turns above high effort', 'percent'),
                         _metric('codex-above-high', 'Codex turns above high effort', 'percent'))),
+           _optimization(
+               SIMPLE_AND_RIGHT, 'Simple and Right', 'server',
+               'Every new tab is told to keep the work simple and to aim for the best result.',
+               'Agents tend to build more than the job needs. Each new tab, in every project, starts with these '
+               'lines: ' + ' '.join(SIMPLE_AND_RIGHT_LINES),
+               not_covered=('Tabs that are already open keep their start text.',),
+               takes_effect='new-tabs'),
            _optimization(
                'model-by-job', 'Model by Job', 'rule',
                'Opus does the work and Claude reviews at high effort. Sonnet does small side jobs. Fable only on request.',

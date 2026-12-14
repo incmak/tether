@@ -16,6 +16,7 @@ from unittest import mock
 
 import advisor_log
 import paths
+import optimizations
 import projects
 import projects_api
 import prune
@@ -308,9 +309,19 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual([line for line in text.splitlines() if line.startswith('#')], [
             '# Tether project', '## Notes', '## Instructions', '## Pinned files',
             '## Stack: Docs', '### Stack instructions', '### Stack pinned files',
-            '## Tab icon', '## Naming tabs', '## Claims of absence', '## Watchers', '## New tabs and reviewers', '## Backlog',
-            '## Tether tools',
+            '## Tab icon', '## How to work', '## Naming tabs', '## Claims of absence', '## Watchers',
+            '## New tabs and reviewers', '## Backlog', '## Tether tools',
         ])
+
+    def test_simple_and_right_lines_follow_their_switch(self):
+        for agent in ('claude', 'codex', 'antigravity'):
+            text = projects.render(PID, agent)
+            for line in optimizations.SIMPLE_AND_RIGHT_LINES:
+                self.assertIn(line, text)
+        with mock.patch.object(optimizations, 'enabled', side_effect=lambda id: id != optimizations.SIMPLE_AND_RIGHT):
+            text = projects.render(PID)
+        self.assertNotIn('## How to work', text)
+        self.assertNotIn(optimizations.SIMPLE_AND_RIGHT_LINES[0], text)
 
     def test_state_reports_the_usable_maximum_without_rewriting_the_budget(self):
         for saved in (4000, 8000):
