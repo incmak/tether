@@ -1,64 +1,125 @@
 .backlog { display: flex; flex: 1; flex-direction: column; gap: 10px; min-height: 0; }
-.backlog-top { display: flex; align-items: center; gap: 6px; }
-.backlog-add { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; }
-.backlog-sheet input.backlog-input { flex: 1; width: auto; min-width: 0; height: 38px; min-height: 0; margin: 0; box-sizing: border-box; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--text); font: inherit; font-size: 16px; }
-.backlog-sheet input.backlog-input:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent); outline-offset: -1px; box-shadow: none; border-color: var(--accent); }
-.backlog-sheet input.backlog-reword { width: 100%; height: 34px; }
-.backlog-mode { flex: 1; margin: 0; color: var(--muted); font-size: 13px; }
-.backlog-text { flex: 1; width: 100%; min-height: 160px; box-sizing: border-box; resize: none; padding: 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--text); font: 14px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
-.backlog-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; margin-inline: -4px; padding-inline: 4px; }
-.backlog-list ul { display: grid; margin: 0; padding: 0; list-style: none; }
-.backlog-group + .backlog-group { margin-top: 10px; }
-.backlog-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0; padding: 8px 2px 4px; color: var(--muted); font-family: inherit; font-size: 12px; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
-.backlog-count { font-weight: 400; font-variant-numeric: tabular-nums; }
-.backlog-row { position: relative; display: grid; grid-template-columns: 24px 24px minmax(0, 1fr) auto; align-items: start; column-gap: 7px; padding: 8px 2px; border-bottom: 1px solid var(--line); font-size: 14px; line-height: 1.4; }
-.backlog-group li:last-child, .backlog-done li:last-child { border-bottom: 0; }
-.backlog-row.done { grid-template-columns: 24px minmax(0, 1fr) auto; }
-.backlog-row.dragged { opacity: .45; }
-.backlog-row.drop-before::before, .backlog-row.drop-after::after { content: ''; position: absolute; inset-inline: 0; height: 2px; background: var(--accent); border-radius: 1px; pointer-events: none; }
-.backlog-row.drop-before::before { top: -1px; }
-.backlog-row.drop-after::after { bottom: -1px; }
-button.backlog-grip { position: relative; display: grid; place-items: center; width: 18px; min-width: 0; height: 22px; min-height: 0; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--muted); cursor: grab; touch-action: none; }
-button.backlog-grip::before { content: ''; position: absolute; width: 44px; height: 44px; left: 50%; top: 50%; transform: translate(-50%, -50%); }
-button.backlog-grip:not(:disabled):hover { background: var(--hover); color: var(--text); }
-.backlog-box { width: 24px; height: 24px; min-width: 24px; min-height: 24px; margin: 3px 0 0; accent-color: var(--accent); cursor: pointer; }
-.backlog-body { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
-.backlog-row.done .backlog-text-line { color: var(--muted); text-decoration: line-through; }
-.backlog-actions { display: inline-flex; margin: -5px -2px -5px 2px; }
-.backlog-actions .icon-button { width: 30px; height: 30px; min-width: 0; min-height: 0; }
-@media (hover: hover) and (pointer: fine) {
-  .backlog-actions, .backlog-grip { opacity: 0; transition: opacity .1s; }
-  .backlog-row:hover .backlog-actions, .backlog-row:focus-within .backlog-actions, .backlog-row:hover .backlog-grip, .backlog-row:focus-within .backlog-grip { opacity: 1; }
+.backlog-sheet-tabs { margin: 4px 0 10px; flex: none; }
+.backlog-tab-panel { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.backlog-tab-panel[hidden] { display: none; }
+.backlog-top {
+  display: flex; align-items: center; gap: 6px; padding: 5px 6px 5px 8px;
+  border: 1px solid var(--line); border-radius: var(--radius-lg, 14px);
+  background: color-mix(in srgb, var(--bg) 72%, var(--surface));
 }
-.backlog-tag { justify-self: start; width: fit-content; min-height: 0; padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; background: none; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 1.5; }
-button.backlog-tag { min-height: 24px; cursor: pointer; }
+.backlog-top:focus-within { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+.backlog-add { display: flex; flex: 1; align-items: center; gap: 6px; min-width: 0; }
+.backlog-sheet input.backlog-input {
+  flex: 1; width: auto; min-width: 0; height: 34px; min-height: 0; margin: 0; box-sizing: border-box;
+  padding: 0 6px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text); font: inherit; font-size: 15px;
+}
+.backlog-sheet input.backlog-input:focus-visible { outline: none; box-shadow: none; }
+.backlog-add > button[type="submit"] { flex: none; min-height: 32px; padding: 0 12px; font-size: 13px; font-weight: 600; border-radius: var(--radius); }
+.backlog-sheet input.backlog-reword {
+  width: 100%; height: 34px; padding: 0 8px; border: 1px solid var(--accent);
+  border-radius: var(--radius-sm); background: var(--bg);
+}
+.backlog-mode { flex: 1; margin: 0; padding-left: 4px; color: var(--muted); font-size: 13px; }
+.backlog-text { flex: 1; width: 100%; min-height: 160px; box-sizing: border-box; resize: none; padding: 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--text); font: 14px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.backlog-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; padding: 2px 1px 6px; }
+.backlog-list ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.backlog-group + .backlog-group { margin-top: 14px; }
+.backlog-heading {
+  position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin: 0 0 6px; padding: 5px 4px;
+  background: color-mix(in srgb, var(--surface) 92%, transparent); backdrop-filter: blur(6px);
+  color: var(--muted); font-family: inherit; font-size: 11.5px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase;
+  line-height: 1.3; overflow-wrap: anywhere;
+}
+.backlog-heading-name { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.backlog-count {
+  flex: none; padding: 1px 7px; border-radius: 999px; background: var(--hover);
+  color: var(--muted); font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums;
+}
+.backlog-row {
+  position: relative; display: flex; flex-direction: column; gap: 8px;
+  padding: 11px 12px 9px;
+  border: 1px solid color-mix(in srgb, var(--line) 82%, transparent);
+  border-radius: var(--radius-lg, 14px);
+  background: color-mix(in srgb, var(--bg) 42%, var(--surface));
+  font-size: 14.5px; line-height: 1.42;
+  transition: border-color .14s ease, background-color .14s ease;
+}
+.backlog-row:hover { border-color: color-mix(in srgb, var(--text) 20%, var(--line)); }
+.backlog-row.is-doing {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--line));
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.backlog-row.done { background: transparent; opacity: .72; }
+.backlog-row.dragged { opacity: .45; }
+.backlog-row.drop-before::before, .backlog-row.drop-after::after { content: ''; position: absolute; inset-inline: 8px; height: 2px; background: var(--accent); border-radius: 1px; pointer-events: none; }
+.backlog-row.drop-before::before { top: -5px; }
+.backlog-row.drop-after::after { bottom: -5px; }
+.backlog-row-main { display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.backlog-row-foot {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 8px;
+  padding-top: 7px; border-top: 1px solid color-mix(in srgb, var(--line) 50%, transparent);
+}
+.backlog-meta-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 6px; min-width: 0; flex: 1 1 auto; }
+button.backlog-grip { position: relative; display: grid; place-items: center; flex: none; width: 16px; min-width: 0; height: 22px; min-height: 0; margin-left: -4px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--muted); cursor: grab; touch-action: none; }
+button.backlog-grip::before { content: ''; position: absolute; width: 40px; height: 40px; left: 50%; top: 50%; transform: translate(-50%, -50%); }
+button.backlog-grip:not(:disabled):hover { background: var(--hover); color: var(--text); }
+.backlog-box { width: 20px; height: 20px; min-width: 20px; min-height: 20px; flex: none; margin: 1px 0 0; accent-color: var(--accent); cursor: pointer; }
+.backlog-body { display: grid; gap: 6px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.backlog-text-line { font-weight: 500; color: var(--text); }
+.backlog-row.done .backlog-text-line { color: var(--muted); font-weight: 400; text-decoration: line-through; }
+.backlog-actions { display: inline-flex; flex: none; align-items: center; gap: 2px; margin-left: auto; }
+.backlog-actions .icon-button { width: 28px; height: 28px; min-width: 0; min-height: 0; color: var(--muted); }
+.backlog-actions .icon-button:not(:disabled):hover { color: var(--text); }
+.backlog-actions .backlog-send-btn:not(:disabled):hover { color: var(--accent-ink); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+@media (hover: hover) and (pointer: fine) {
+  .backlog-grip { opacity: .4; transition: opacity .12s; }
+  .backlog-row:hover .backlog-grip, .backlog-row:focus-within .backlog-grip { opacity: 1; }
+}
+.backlog-tag {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 210px; min-height: 0;
+  padding: 1px 7px; border: 1px solid color-mix(in srgb, var(--line) 85%, transparent); border-radius: 999px;
+  background: color-mix(in srgb, var(--hover) 60%, transparent); color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 18px;
+}
+.backlog-tag > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.backlog-tag { min-height: 22px; cursor: pointer; }
 button.backlog-tag:not(:disabled):hover { background: var(--hover); color: var(--text); }
-button.backlog-notes-toggle { justify-self: start; padding: 0; font-size: 12px; }
-.backlog-list .backlog-details { gap: 2px; color: var(--muted); font-size: 13px; }
+button.backlog-tag-open {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent-ink); font-family: inherit; font-weight: 500;
+}
+button.backlog-tag-open:not(:disabled):hover { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent-ink); }
+.backlog-tag-closed { border-style: solid; border-color: transparent; background: color-mix(in srgb, var(--hover) 55%, transparent); }
+button.backlog-notes-toggle {
+  justify-self: start; padding: 1px 7px; border-radius: 999px; background: var(--hover); font-size: 11.5px; line-height: 18px;
+}
+.backlog-list .backlog-details { gap: 4px; padding-left: 2px; color: var(--muted); font-size: 13px; }
 .backlog-sub { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 7px; cursor: pointer; }
 .backlog-sub input { width: 14px; height: 14px; margin: 2px 0 0; accent-color: var(--accent); }
 .backlog-sub.done > span { text-decoration: line-through; }
-.backlog-free { padding: 8px 2px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
-.backlog-done { margin-top: 10px; }
-.backlog-done-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-button.backlog-done-toggle { display: inline-flex; align-items: center; gap: 4px; min-height: 0; padding: 4px 2px; border: 0; background: none; color: var(--muted); font-size: 13px; cursor: pointer; }
+.backlog-free { padding: 8px 4px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+.backlog-done { margin-top: 12px; }
+.backlog-done-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+button.backlog-done-toggle { display: inline-flex; align-items: center; gap: 4px; min-height: 0; padding: 4px 2px; border: 0; background: none; color: var(--muted); font-size: 12.5px; font-weight: 500; cursor: pointer; }
 button.backlog-done-toggle:not(:disabled):hover { background: none; color: var(--text); }
 .backlog-done-toggle svg { transition: transform .12s; }
 .backlog-done-toggle svg.open { transform: rotate(90deg); }
 .backlog-sheet .link-button { border: 0; padding: 0; min-height: 24px; background: none; color: var(--accent-ink); font: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
-.backlog-sheet .backlog-clear-done { font-size: 13px; }
+.backlog-sheet .backlog-clear-done { font-size: 12.5px; }
 .backlog-empty { display: grid; justify-items: center; gap: 6px; margin: 36px auto; max-width: 34ch; overflow-wrap: anywhere; color: var(--muted); font-size: 14px; line-height: 1.45; text-align: center; }
 .backlog-empty p { margin: 0; }
 .backlog-empty strong { color: var(--text); }
 .backlog-clear { display: flex; align-items: center; gap: 6px; margin: 14px 2px; color: var(--muted); font-size: 14px; }
-.backlog-undo { display: flex; align-items: center; gap: 10px; padding: 4px 6px 4px 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--hover); font-size: 13px; }
+.backlog-undo { display: flex; align-items: center; gap: 10px; padding: 6px 8px 6px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--hover); font-size: 13px; }
 .backlog-undo > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .backlog-undo .icon-button { width: 26px; height: 26px; min-width: 0; min-height: 0; }
 .backlog-status { min-height: 1.5em; margin: 0; font-size: 12px; line-height: 1.5; color: var(--muted); }
 .backlog .error, .backlog .confirm-box, .backlog-leave { overflow-wrap: anywhere; margin: 0; font-size: 13px; }
 .backlog-leave { margin-top: 10px; }
-.backlog-sheet[open] { display: flex; flex-direction: column; height: min(var(--backlog-h, 720px), calc(100dvh - 24px)); max-height: none; overflow: hidden; }
-@media (min-width: 600px) { .backlog-sheet[open] { max-width: min(var(--backlog-w, 500px), calc(100vw - 32px)); height: min(var(--backlog-h, min(720px, 90dvh)), calc(100dvh - 32px)); } }
+.backlog-sheet[open] { display: flex; flex-direction: column; height: min(var(--backlog-h, 760px), calc(100dvh - 24px)); max-height: none; overflow: hidden; }
+@media (min-width: 600px) { .backlog-sheet[open] { max-width: min(var(--backlog-w, 540px), calc(100vw - 32px)); height: min(var(--backlog-h, min(760px, 90dvh)), calc(100dvh - 32px)); } }
 /* Resize: a grabber pill on the phone's top edge, a grip in the wide sheet's bottom-right corner. */
 button.backlog-resize { position: absolute; z-index: 1; display: grid; place-items: center; min-width: 0; min-height: 0; padding: 0; border: 0; background: none; color: var(--muted); touch-action: none; }
 button.backlog-resize.top { top: 0; left: 50%; width: 72px; height: 22px; transform: translateX(-50%); cursor: ns-resize; }
@@ -84,44 +145,46 @@ button.backlog-resize:focus-visible { outline: 2px solid var(--accent); outline-
 .sidebar-backlog > span:first-of-type { flex: 1; }
 .sidebar-backlog-count { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 @media (pointer: coarse) {
-  .backlog-row { grid-template-columns: 26px 24px minmax(0, 1fr) auto; padding-block: 11px; font-size: 15px; }
-  .backlog-row.done { grid-template-columns: 24px minmax(0, 1fr) auto; }
-  .backlog-box { width: 20px; height: 20px; margin-top: 1px; }
+  .backlog-row { padding: 12px 12px 10px; font-size: 15px; }
+  .backlog-sheet input.backlog-input { font-size: 16px; }
+  .backlog-box { width: 20px; height: 20px; margin-top: 2px; }
   .backlog-actions .icon-button { width: 34px; height: 34px; }
-  button.backlog-tag { padding-block: 3px; }
+  button.backlog-tag { padding-block: 2px; }
 }
-@media (prefers-reduced-motion: reduce) { .backlog-done-toggle svg, .backlog-actions, .backlog-grip { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .backlog-done-toggle svg, .backlog-actions, .backlog-grip, .backlog-row { transition: none; } }
 .backlog-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; }
-.backlog-ref { flex: none; color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-variant-numeric: tabular-nums; line-height: 1.5; }
-button.backlog-tag-open { border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); color: var(--text); }
-.backlog-tag-closed { border-style: dashed; }
-.backlog-state { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; font-size: 13px; }
-.backlog-pill { flex: none; padding: 0 6px; border-radius: 999px; font-size: 11px; font-weight: 600; line-height: 18px; }
+.backlog-ref {
+  flex: none; padding: 1px 6px; border-radius: 5px; background: var(--hover);
+  color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 18px;
+}
+.backlog-state { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; font-size: 12.5px; }
+.backlog-pill { display: inline-flex; align-items: center; gap: 5px; flex: none; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; line-height: 18px; }
 .backlog-state.doing .backlog-pill { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent-ink); }
-.backlog-state.done .backlog-pill { background: var(--hover); color: var(--muted); }
+.backlog-state.doing .backlog-pill::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+.backlog-state.done .backlog-pill { background: color-mix(in srgb, var(--done) 16%, transparent); color: var(--done); }
 .backlog-result { min-width: 0; color: var(--text); overflow-wrap: anywhere; }
 .backlog-row.done .backlog-result { color: var(--muted); }
-.backlog-send { grid-column: 3 / -1; display: grid; gap: 6px; margin-top: 8px; padding: 8px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface, var(--bg)); }
+.backlog-send { display: grid; gap: 6px; margin-top: 2px; padding: 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface, var(--bg)); }
 .backlog-send-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 12px; font-weight: 600; }
 .backlog-send-head .icon-button { width: 26px; height: 26px; min-width: 0; min-height: 0; }
-.backlog-list .backlog-send ul { gap: 2px; }
-.backlog-send li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 5px 0; }
+.backlog-list .backlog-send ul { gap: 0; }
+.backlog-send li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 0; }
 .backlog-send li + li { border-top: 1px solid var(--line); }
 .backlog-send-name { display: grid; flex: 1 1 96px; margin-right: 4px; min-width: 0; font-size: 13px; line-height: 1.35; }
 .backlog-send-name strong { overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 .backlog-send-name > span { overflow: hidden; color: var(--muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
-.backlog-send li button { display: inline-flex; align-items: center; gap: 4px; min-height: 30px; padding: 0 8px; font-size: 13px; white-space: nowrap; }
+.backlog-send li button { display: inline-flex; align-items: center; gap: 4px; min-height: 30px; padding: 0 9px; font-size: 12.5px; white-space: nowrap; }
 .backlog-send-empty { margin: 0; color: var(--muted); font-size: 13px; }
 .sidebar-backlog-new { flex: none; padding: 0 6px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent-ink); font-size: 11px; font-weight: 600; line-height: 18px; font-variant-numeric: tabular-nums; }
 @media (pointer: coarse) { .backlog-send li button { min-height: 38px; } }
-/* The first load: bones in the real row classes (BacklogBones). The checkbox bone keeps the box's size; tags lose their outline. */
+/* The first load: bones in the real row classes (BacklogBones). */
 .backlog-bones .bone.backlog-box { display: block; border-radius: 4px; }
-.backlog-bones .backlog-tag { border-color: transparent; }
-.backlog-bones .backlog-actions { width: 90px; }
+.backlog-bones .backlog-tag { border-color: transparent; background: transparent; }
+.backlog-bones .backlog-actions { width: 84px; }
 /* Like the skeleton, the loading words wait 180 ms, so a fast load does not flash them (keyframes in Skeleton.css). */
 .backlog-status.loading { animation: skeleton-in .24s ease-out .18s both; }
 @media (prefers-reduced-motion: reduce) { .backlog-status.loading { animation-duration: .01s; } }
-@media (pointer: coarse) { .backlog-bones .backlog-actions { width: 102px; } }
+@media (pointer: coarse) { .backlog-bones .backlog-actions { width: 96px; } }
 .backlog-bones .backlog-heading .bone { vertical-align: baseline; }
 /* Search, filters and order (backlogView.ts). A filter changes only what is shown. */
 .backlog-main { display: flex; flex: 1; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; }
@@ -132,18 +195,22 @@ button.backlog-tag-open { border-color: color-mix(in srgb, var(--accent) 40%, va
 .backlog .backlog-search input::-webkit-search-cancel-button { cursor: pointer; }
 .backlog-search kbd { flex: none; display: none; min-width: 18px; padding: 0 4px; border: 1px solid var(--line); border-radius: 4px; color: var(--muted); font: 11px/16px ui-monospace, SFMono-Regular, Menlo, monospace; text-align: center; }
 @media (hover: hover) and (pointer: fine) { .backlog-search:not(:focus-within) kbd { display: inline-block; } }
-.backlog-filters { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
-.sm-trigger.backlog-filter { width: auto; max-width: 180px; min-height: 34px; padding: 0 8px 0 10px; border-radius: var(--radius); font-size: 13px; }
+.backlog-filters { display: flex; flex-wrap: nowrap; gap: 6px; min-width: 0; max-width: 100%; overflow-x: auto; scrollbar-width: none; padding-bottom: 1px; }
+.sm-trigger.backlog-filter { width: auto; flex: none; max-width: 180px; min-height: 32px; padding: 0 8px 0 10px; border-radius: 999px; font-size: 12.5px; }
 .sm-trigger.backlog-filter > svg:first-child { color: var(--muted); }
+.sm-trigger.backlog-filter.filtered {
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--line));
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent-ink); font-weight: 600;
+}
+.sm-trigger.backlog-filter.filtered > svg:first-child { color: var(--accent-ink); }
 .backlog mark { padding: 0 1px; border-radius: 3px; background: color-mix(in srgb, var(--accent) 24%, transparent); color: var(--text); }
-.backlog-row.fixed { grid-template-columns: 24px minmax(0, 1fr) auto; }
 .backlog-status .link-button { font-size: 12px; }
 .backlog-empty .secondary { margin-top: 6px; }
 @media (max-width: 420px) { .backlog-search { flex-basis: 100%; } .backlog .backlog-search input { font-size: 16px; } }
 @media (pointer: coarse) {
-  .backlog-search, .sm-trigger.backlog-filter { height: 44px; min-height: 44px; }
+  .backlog-search, .sm-trigger.backlog-filter { height: 40px; min-height: 40px; }
   .backlog .backlog-search input { font-size: 16px; }
-  .backlog-row.fixed { grid-template-columns: 24px minmax(0, 1fr) auto; }
 }
 
 /* The full page: a side list of views and projects, and the list. A phone gets the side list as a row of chips. */
@@ -167,19 +234,19 @@ button.backlog-tag-open { border-color: color-mix(in srgb, var(--accent) 40%, va
 @media (min-width: 840px) {
   .backlog.page { flex-direction: row; gap: 28px; }
   .backlog-nav { display: block; width: 216px; margin: 0; padding: 0 12px 0 0; overflow: auto; border-right: 1px solid var(--line); }
-  .backlog-nav-head { display: block; margin: 14px 8px 6px; color: var(--muted); font-family: inherit; font-size: 12px; font-weight: 600; }
+  .backlog-nav-head { display: block; margin: 14px 8px 6px; color: var(--muted); font-family: inherit; font-size: 11.5px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
   .backlog-nav-head:first-child { margin-top: 2px; }
-  .backlog-nav ul { display: grid; gap: 1px; margin: 0; padding: 0; list-style: none; }
+  .backlog-nav ul { display: grid; gap: 2px; margin: 0; padding: 0; list-style: none; }
   .backlog-nav button { display: flex; width: 100%; padding: 0 8px; border: 0; border-radius: var(--radius-sm); text-align: start; }
   .backlog-nav button > span:not(.backlog-nav-count) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .backlog-nav button[aria-pressed="true"] { background: var(--hover); }
+  .backlog-nav button[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--text); }
   .backlog.page .backlog-main { max-width: 920px; }
   .backlog.page .backlog-search { flex-basis: 320px; }
 }
 
 /* The page's detail pane (B76): beside the list from 1200px, over it with Back below that. */
 .backlog.page { position: relative; }
-.backlog-row.selected { background: color-mix(in srgb, var(--accent) 8%, transparent); box-shadow: inset 2px 0 var(--accent); }
+.backlog-row.selected { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); background: color-mix(in srgb, var(--accent) 8%, var(--surface)); box-shadow: inset 3px 0 var(--accent); }
 .backlog .backlog-open { display: block; width: 100%; min-height: 24px; margin: 0; padding: 0; border: 0; border-radius: 3px; background: none; color: inherit; font: inherit; line-height: inherit; text-align: start; overflow-wrap: anywhere; cursor: pointer; }
 .backlog .backlog-open:hover { background: none; text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 3px; }
 .backlog .backlog-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -227,6 +294,6 @@ button.backlog-detail-back { display: inline-flex; align-items: center; gap: 2px
   .backlog:not(.with-detail) .backlog-main { flex: 0 0 auto; min-height: auto; }
   .backlog:not(.with-detail) .backlog-list { flex: 0 0 auto; overflow-y: visible; }
 }
-.backlog-row.backlog-waiting { grid-template-columns: minmax(0, 1fr); }
+.backlog-row.backlog-waiting { padding: 10px 12px; }
 .sidebar-backlog { flex-wrap: wrap; }
 .sidebar-backlog-count { flex: none; }

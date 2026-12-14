@@ -1,0 +1,100 @@
+"""Tests for personal_notes store and projects_api personal-notes routes."""
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import paths
+import personal_notes
+import projects_api
+
+
+class FakeHandler:
+    def __init__(self, path, body=None):
+        self.path = path
+        raw = json.dumps(body).encode('utf-8') if body is not None else b''
+        self.headers = {'Content-Length': str(len(raw))}
+        self.rfile = io.BytesIO(raw)
+        self.status = None
+        self.payload = None
+
+    def respond(self, status, payload):
+        self.status = status
+        self.payload = payload
+
+
+class PersonalNotesTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.patcher = mock.patch.object(paths, 'TETHER', Path(self.tmp.name))
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    def test_empty_listing_and_crud(self):
+        empty = personal_notes.listing(now=1000)
+        self.assertEqual(empty['items'], [])
+        self.assertEqual(empty['deleted'], [])
+
+        added = personal_notes.add('Renew domain', body='Check Cloudflare DNS', kind='later', pinned=True, now=1001)
+        item = added['item']
+        self.assertEqual(item['id'], 'N1')
+        self.assertEqual(item['title'], 'Renew domain')
+        self.assertEqual(item['body'], 'Check Cloudflare DNS')
+        self.assertEqual(item['kind'], 'later')
+        self.assertTrue(item['pinned'])
+        self.assertFalse(item['done'])
+
+        edited = personal_notes.edit('N1', {'title': 'Renew domain before Friday', 'kind': 'todo', 'link': {'pane': '%4', 'name': 'Ops', 'agent': 'claude'}}, now=1002)
+        self.assertEqual(edited['item']['title'], 'Renew domain before Friday')
+        self.assertEqual(edited['item']['kind'], 'todo')
+        self.assertEqual(edited['item']['link']['pane'], '%4')
+
+        toggled = personal_notes.toggle('N1', True, now=1003)
+        self.assertTrue(toggled['item']['done'])
+        self.assertEqual(toggled['item']['done_at'], 1003)
+
+        removed = personal_notes.delete('N1', now=1004)
+        self.assertEqual(removed['items'], [])
+        self.assertEqual(len(removed['deleted']), 1)
+
+        restored = personal_notes.restore('N1', now=1005)
+        self.assertEqual(len(restored['items']), 1)
+        self.assertEqual(restored['deleted'], [])
+
+    def test_clear_done_and_validation(self):
+        personal_notes.add('Open todo', kind='todo', now=2000)
+        done_item = personal_notes.add('Finished note', kind='note', now=2001)['item']
+        personal_notes.toggle(done_item['id'], True, now=2002)
+        cleared = personal_notes.clear_done(now=2003)
+        self.assertEqual(cleared['cleared_ids'], ['N2'])
+        self.assertEqual([i['id'] for i in cleared['items']], ['N1'])
+        self.assertEqual([i['id'] for i in cleared['deleted']], ['N2'])
+
+        with self.assertRaises(ValueError):
+            personal_notes.add('   ')
+        with self.assertRaises(ValueError):
+            personal_notes.add('Valid', kind='unknown')
+
+    def test_api_routes(self):
+        get_handler = FakeHandler('/mobile/api/projects/personal-notes')
+        projects_api.get(get_handler)
+        self.assertEqual(get_handler.status, 200)
+        self.assertEqual(get_handler.payload['items'], [])
+
+        post_handler = FakeHandler('/mobile/api/projects/personal-notes', {
+            'action': 'add',
+            'title': 'Call accountant',
+            'body': 'Ask about Q4 filing',
+            'kind': 'later',
+        })
+        projects_api.post(post_handler)
+        self.assertEqual(post_handler.status, 200)
+        self.assertEqual(post_handler.payload['item']['id'], 'N1')
+        self.assertEqual(len(post_handler.payload['items']), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

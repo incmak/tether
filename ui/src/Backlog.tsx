@@ -1,8 +1,9 @@
 import { VoiceField } from './VoiceField'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent, KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode, RefObject } from 'react'
 import type { LucideIcon } from 'lucide-react'
-import { ArrowDownUp, Check, ChevronLeft, ChevronRight, CircleCheck, ClipboardList, FileText, GripVertical, Hash, Inbox, Layers, ListChecks, Maximize2, Minimize2, Pencil, Plus, Search, Send, Timer, Trash2, UserRound, X } from 'lucide-react'
+import { ArrowDownUp, Check, ChevronLeft, ChevronRight, CircleCheck, ClipboardList, FileText, GripVertical, Hash, Inbox, Layers, ListChecks, Maximize2, Minimize2, Pencil, Plus, Search, Send, SquareTerminal, StickyNote, Timer, Trash2, UserRound, X } from 'lucide-react'
+import { PersonalNotes } from './PersonalNotes'
 import { ApiError, errorText } from './api'
 import type { Api, Pane } from './api'
 import { addItem, blockOf, moveItem, openGroups, parseBacklog, keptLength, removeItem, restoreItem, rewordItem, setDone, startItem, tabOfSource, withIds } from './backlogItems'
@@ -46,16 +47,16 @@ function SourceTag({ source, links, verb = 'Added by' }: { source: Source; links
   if (tab) {
     const open = links.onOpenPane
     const label = [source.agent, tabName(tab), sessionName(tab)].filter(Boolean).join(' · ')
-    return open ? <button type="button" className="backlog-tag backlog-tag-open" title={`${full}. Open this tab.`} aria-label={`${verb} ${label}: open tab`} onClick={() => open(tab)}>{label}</button>
-      : <span className="backlog-tag" title={full}>{label}</span>
+    return open ? <button type="button" className="backlog-tag backlog-tag-open" title={`${full}. Open this tab.`} aria-label={`${verb} ${label}: open tab`} onClick={() => open(tab)}><SquareTerminal size={11} aria-hidden="true" /><span>{label}</span></button>
+      : <span className="backlog-tag" title={full}><SquareTerminal size={11} aria-hidden="true" /><span>{label}</span></span>
   }
   // Only a Doing tag says the tab is closed: most Added-by chats ended long ago.
   const label = [source.agent, short, verb === 'In progress in' && 'tab closed'].filter(Boolean).join(' · ')
   const closed = [full, 'The tab is closed'].filter(Boolean).join('. ')
   const chat = source.chat
-  if (!chat) return <span className="backlog-tag backlog-tag-closed" title={`${closed}.`}>{label}</span>
+  if (!chat) return <span className="backlog-tag backlog-tag-closed" title={`${closed}.`}><span>{label}</span></span>
   return <button type="button" className="backlog-tag backlog-tag-closed" title={`${closed}. Click to copy the chat ID.`} aria-label={`${verb} ${label}. Copy chat ID ${short}`}
-    onClick={() => { void copyText(chat).then(() => { setCopied(true); window.setTimeout(() => setCopied(false), 1500) }, () => {}) }}>{copied ? 'Copied' : label}</button>
+    onClick={() => { void copyText(chat).then(() => { setCopied(true); window.setTimeout(() => setCopied(false), 1500) }, () => {}) }}><span>{copied ? 'Copied' : label}</span></button>
 }
 
 /** Who works on the item now, or what came of it. */
@@ -139,39 +140,44 @@ function ItemRow({ item, actions, links, sending, locked, editing, setEditing, t
   const visible = notesOpen ? item.details : item.details.filter(detail => detail.done !== undefined)
   const title = highlight(item.text, query).map(([piece, hit], at) => hit ? <mark key={at}>{piece}</mark> : piece)
   const reword = () => { if (!locked && !item.done) { setWording(item.text); setEditing(item.id) } }
-  return <li data-backlog-row={item.done ? undefined : item.id} data-backlog-key={itemKey(item)} className={['backlog-row', item.done && 'done', !reorder && !item.done && 'fixed', drop && `drop-${drop}`, dragged && 'dragged', selected && 'selected'].filter(Boolean).join(' ')}
-    style={dragged ? { opacity: 1, zIndex: 1, background: 'var(--bg)', boxShadow: '0 3px 10px rgb(0 0 0 / .16)' } : undefined}>
-    {!item.done && reorder && <button type="button" className="backlog-grip" aria-label={`Move ${item.text}. Use the up and down arrow keys.`} title="Drag to reorder" disabled={locked}
-      onPointerDown={event => actions.onDragStart(event, item)} onKeyDown={event => actions.onDragKey(event, item)}
-      onTouchStart={event => event.stopPropagation()} onTouchEnd={event => event.stopPropagation()}><GripVertical size={15} aria-hidden="true" /></button>}
-    <input type="checkbox" className="backlog-box" aria-label={item.text} checked={item.done} disabled={locked} onChange={event => actions.onDone(item.raw, item.line, event.target.checked)} />
-    <div className="backlog-body">
-      {editing
-        ? <VoiceField label="backlog title" value={wording} setValue={value => { setWording(value); typedRef.current = value }} onLeave={() => finish(true)} field={{ 'aria-label': `Reword ${item.text}`, className: 'backlog-input backlog-reword', autoFocus: true,
-            onFocus: event => { ended.current = false; event.target.select() },
-            onKeyDown: event => { if (event.key === 'Enter') { event.preventDefault(); finish(true) } else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); finish(false) } } }} />
-        : onOpen
-          // The full page: the title opens the detail pane. Arrow keys move between titles (Backlog's onKeyDown).
-          ? <button type="button" className="backlog-text-line backlog-open" aria-current={selected || undefined} aria-controls={selected ? 'backlog-detail' : undefined} title="Open details" onClick={() => onOpen(item)} onDoubleClick={reword}>{title}</button>
-          : <span className="backlog-text-line" onDoubleClick={reword}>{title}</span>}
-      {(item.ref || item.source) && <span className="backlog-meta">
-        {item.ref && <span className="backlog-ref" title="The ID agents use for this item">{item.ref}</span>}
-        {/* The Doing tag below already names the same chat. */}
-        {item.source && !(!item.done && item.status?.kind === 'doing' && item.status.source?.chat && item.status.source.chat === item.source.chat) && <SourceTag source={item.source} links={links} />}
-      </span>}
-      {item.status && (item.status.kind === 'done' ? item.done : !item.done) && <StatusLine status={item.status} links={links} />}
-      {notes.length > 0 && <button type="button" className="backlog-done-toggle backlog-notes-toggle" aria-expanded={notesOpen} disabled={matchedNote} onClick={() => setShowNotes(!showNotes)}>
-        <ChevronRight size={14} className={notesOpen ? 'open' : ''} aria-hidden="true" />Details · {notes.length}</button>}
-      {visible.length > 0 && <ul className="backlog-details">{visible.map(detail => <li key={detail.line}>
-        {detail.done === undefined ? <span>{highlight(detail.text, query, false).map(([piece, hit], at) => hit ? <mark key={at}>{piece}</mark> : piece)}</span>
-          : <label className={`backlog-sub${detail.done ? ' done' : ''}`}><input type="checkbox" checked={detail.done} disabled={locked} onChange={event => actions.onDone(detail.raw, detail.line, event.target.checked)} /><span>{detail.text}</span></label>}
-      </li>)}</ul>}
+  const hasMeta = !!(item.ref || item.source || (item.status && (item.status.kind === 'done' ? item.done : !item.done)) || notes.length > 0)
+  return <li data-backlog-row={item.done ? undefined : item.id} data-backlog-key={itemKey(item)} className={['backlog-row', item.done && 'done', !item.done && item.status?.kind === 'doing' && 'is-doing', !reorder && !item.done && 'fixed', drop && `drop-${drop}`, dragged && 'dragged', selected && 'selected'].filter(Boolean).join(' ')}
+    style={dragged ? { opacity: 1, zIndex: 1, background: 'var(--surface)', boxShadow: '0 6px 20px rgb(0 0 0 / .2)' } : undefined}>
+    <div className="backlog-row-main">
+      {!item.done && reorder && <button type="button" className="backlog-grip" aria-label={`Move ${item.text}. Use the up and down arrow keys.`} title="Drag to reorder" disabled={locked}
+        onPointerDown={event => actions.onDragStart(event, item)} onKeyDown={event => actions.onDragKey(event, item)}
+        onTouchStart={event => event.stopPropagation()} onTouchEnd={event => event.stopPropagation()}><GripVertical size={15} aria-hidden="true" /></button>}
+      <input type="checkbox" className="backlog-box" aria-label={item.text} checked={item.done} disabled={locked} onChange={event => actions.onDone(item.raw, item.line, event.target.checked)} />
+      <div className="backlog-body">
+        {editing
+          ? <VoiceField label="backlog title" value={wording} setValue={value => { setWording(value); typedRef.current = value }} onLeave={() => finish(true)} field={{ 'aria-label': `Reword ${item.text}`, className: 'backlog-input backlog-reword', autoFocus: true,
+              onFocus: event => { ended.current = false; event.target.select() },
+              onKeyDown: event => { if (event.key === 'Enter') { event.preventDefault(); finish(true) } else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); finish(false) } } }} />
+          : onOpen
+            // The full page: the title opens the detail pane. Arrow keys move between titles (Backlog's onKeyDown).
+            ? <button type="button" className="backlog-text-line backlog-open" aria-current={selected || undefined} aria-controls={selected ? 'backlog-detail' : undefined} title="Open details" onClick={() => onOpen(item)} onDoubleClick={reword}>{title}</button>
+            : <span className="backlog-text-line" onDoubleClick={reword}>{title}</span>}
+        {visible.length > 0 && <ul className="backlog-details">{visible.map(detail => <li key={detail.line}>
+          {detail.done === undefined ? <span>{highlight(detail.text, query, false).map(([piece, hit], at) => hit ? <mark key={at}>{piece}</mark> : piece)}</span>
+            : <label className={`backlog-sub${detail.done ? ' done' : ''}`}><input type="checkbox" checked={detail.done} disabled={locked} onChange={event => actions.onDone(detail.raw, detail.line, event.target.checked)} /><span>{detail.text}</span></label>}
+        </li>)}</ul>}
+      </div>
     </div>
-    {!editing && <span className="backlog-actions">
-      {!item.done && actions.onSend && <button type="button" className="icon-button" aria-label={`Send ${item.text} to an agent`} title="Send to an agent" disabled={locked || !item.ref} onClick={() => actions.onSend!(item)}><Send size={15} /></button>}
-      {!item.done && <button type="button" className="icon-button" aria-label={`Reword ${item.text}`} title="Reword" disabled={locked} onClick={() => { setWording(item.text); setEditing(item.id) }}><Pencil size={15} /></button>}
-      <button type="button" className="icon-button" aria-label={`Delete ${item.text}`} title="Delete" disabled={locked} onClick={() => actions.onDelete(item)}><Trash2 size={15} /></button>
-    </span>}
+    {(hasMeta || !editing) && <div className="backlog-row-foot">
+      <div className="backlog-meta-strip">
+        {item.ref && <span className="backlog-ref" title="The ID agents use for this item">{item.ref}</span>}
+        {item.status && (item.status.kind === 'done' ? item.done : !item.done) && <StatusLine status={item.status} links={links} />}
+        {/* The Doing tag above already names the same chat. */}
+        {item.source && !(!item.done && item.status?.kind === 'doing' && item.status.source?.chat && item.status.source.chat === item.source.chat) && <SourceTag source={item.source} links={links} />}
+        {notes.length > 0 && <button type="button" className="backlog-done-toggle backlog-notes-toggle" aria-expanded={notesOpen} disabled={matchedNote} onClick={() => setShowNotes(!showNotes)}>
+          <ChevronRight size={13} className={notesOpen ? 'open' : ''} aria-hidden="true" />Details · {notes.length}</button>}
+      </div>
+      {!editing && <span className="backlog-actions">
+        {!item.done && actions.onSend && <button type="button" className="icon-button backlog-send-btn" aria-label={`Send ${item.text} to an agent`} title="Send to an agent" disabled={locked || !item.ref} onClick={() => actions.onSend!(item)}><Send size={14} /></button>}
+        {!item.done && <button type="button" className="icon-button" aria-label={`Reword ${item.text}`} title="Reword" disabled={locked} onClick={() => { setWording(item.text); setEditing(item.id) }}><Pencil size={14} /></button>}
+        <button type="button" className="icon-button" aria-label={`Delete ${item.text}`} title="Delete" disabled={locked} onClick={() => actions.onDelete(item)}><Trash2 size={14} /></button>
+      </span>}
+    </div>}
     {sending}
   </li>
 }
@@ -326,7 +332,7 @@ const projectValue = (project: string | null) => project === null ? ALL : projec
 const projectOf = (value: string) => value === ALL ? null : value === INBOX ? '' : value.slice(2)
 const STATUS_ICONS: Record<StatusFilter, LucideIcon> = { open: Inbox, doing: Timer, done: CircleCheck, all: Layers }
 
-export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpenPane, layout = 'sheet', initialQuery = '', onHold }: { api: Api; guard?: BacklogGuard; active?: boolean; panes?: Pane[]; onOpenPane?: (pane: Pane) => void; layout?: 'sheet' | 'page'; initialQuery?: string; onHold?: BacklogHold }) {
+export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpenPane, layout = 'sheet', initialQuery = '', onHold, onCountChange }: { api: Api; guard?: BacklogGuard; active?: boolean; panes?: Pane[]; onOpenPane?: (pane: Pane) => void; layout?: 'sheet' | 'page'; initialQuery?: string; onHold?: BacklogHold; onCountChange?: (openCount: number) => void }) {
   const page = layout === 'page'
   const [previousQuery, setPreviousQuery] = useState(initialQuery)
   const [view, setViewState] = useState(() => readView(initialQuery))
@@ -651,7 +657,7 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   const allOpen = groups.flatMap(group => group.rows.filter((row): row is Item => row.kind === 'item'))
   const locked = !saved || !!conflict
   const headings = groups.filter(group => group.heading || hasHeadings).length
-  useEffect(() => { if (saved) { rememberCount('backlog.rows', allOpen.length); rememberCount('backlog.groups', headings) } }, [saved, allOpen.length, headings])
+  useEffect(() => { if (saved) { rememberCount('backlog.rows', allOpen.length); rememberCount('backlog.groups', headings); onCountChange?.(allOpen.length) } }, [saved, allOpen.length, headings, onCountChange])
   // The saved order with nothing filtered: the plain checklist, with its free-text notes. Anything else: the filtered groups.
   const plain = !isFiltered(view) && view.sort === 'manual'
   const filtered = plain ? [] : viewGroups(rows, view)
@@ -837,13 +843,13 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
       {!view.query && <kbd aria-hidden="true">/</kbd>}
     </label>
     <div className="backlog-filters">
-      {!page && <SelectMenu label="Show" value={view.status} className="sm-field backlog-filter" minWidth={180} onChange={value => setView({ status: value as StatusFilter })}
+      {!page && <SelectMenu label="Show" value={view.status} className={`sm-field backlog-filter${view.status !== 'open' ? ' filtered' : ''}`} minWidth={180} onChange={value => setView({ status: value as StatusFilter })}
         options={statuses.map(value => ({ value, label: STATUS_LABELS[value], count: statusCount(value) }))} />}
-      {!page && narrowed && <SelectMenu label="Project" value={projectValue(view.project)} className="sm-field backlog-filter" minWidth={200} searchLabel="Find a project" onChange={value => setView({ project: projectOf(value) })}
+      {!page && narrowed && <SelectMenu label="Project" value={projectValue(view.project)} className={`sm-field backlog-filter${view.project !== null ? ' filtered' : ''}`} minWidth={200} searchLabel="Find a project" onChange={value => setView({ project: projectOf(value) })}
         options={projectOptions} />}
-      <SelectMenu label="Added by" value={view.who} icon={<UserRound size={14} aria-hidden="true" />} triggerLabel={view.who === 'any' ? (page ? 'Anyone' : 'Who') : WHO_LABELS[view.who]} className="sm-field backlog-filter" minWidth={180}
+      <SelectMenu label="Added by" value={view.who} icon={<UserRound size={14} aria-hidden="true" />} triggerLabel={view.who === 'any' ? (page ? 'Anyone' : 'Who') : WHO_LABELS[view.who]} className={`sm-field backlog-filter${view.who !== 'any' ? ' filtered' : ''}`} minWidth={180}
         onChange={value => setView({ who: value as Who })} options={(Object.keys(WHO_LABELS) as Who[]).map(value => ({ value, label: WHO_LABELS[value], count: whoCount(value) }))} />
-      <SelectMenu label="Order" value={view.sort} icon={<ArrowDownUp size={14} aria-hidden="true" />} triggerLabel={view.sort === 'manual' && !page ? 'Order' : SORT_LABELS[view.sort]} className="sm-field backlog-filter" minWidth={180}
+      <SelectMenu label="Order" value={view.sort} icon={<ArrowDownUp size={14} aria-hidden="true" />} triggerLabel={view.sort === 'manual' && !page ? 'Order' : SORT_LABELS[view.sort]} className={`sm-field backlog-filter${view.sort !== 'manual' ? ' filtered' : ''}`} minWidth={180}
         onChange={value => setView({ sort: value as SortKey })} options={(Object.keys(SORT_LABELS) as SortKey[]).map(value => ({ value, label: SORT_LABELS[value], detail: value === 'manual' ? 'Drag to reorder' : undefined }))} />
     </div>
   </div>
@@ -913,11 +919,11 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
             <p>{view.query.trim() ? <>No {view.status === 'all' ? '' : `${STATUS_LABELS[view.status].toLowerCase()} `}item has “{view.query.trim()}”.</> : 'No item fits these filters.'}{doneList.length > 0 && ` ${doneList.length} done below.`}</p>
             <button type="button" className="secondary" onClick={clearFilters}>Clear filters</button></div>}
           {plain && groups.map(group => <section key={group.heading?.id ?? 'inbox'} className="backlog-group">
-            {(group.heading || hasHeadings) && <h3 className="backlog-heading"><span>{group.heading?.text ?? 'Inbox'}</span><span className="backlog-count">{group.rows.filter(row => row.kind === 'item').length}</span></h3>}
+            {(group.heading || hasHeadings) && <h3 className="backlog-heading"><span className="backlog-heading-name">{group.heading ? <Hash size={12} aria-hidden="true" /> : <Inbox size={12} aria-hidden="true" />}{group.heading?.text ?? 'Inbox'}</span><span className="backlog-count">{group.rows.filter(row => row.kind === 'item').length}</span></h3>}
             <ul>{group.rows.map(row => showRow(row as Item | Note))}</ul>
           </section>)}
           {!plain && filtered.map(group => <section key={group.key} className="backlog-group">
-            {narrowed && <h3 className="backlog-heading"><span>{projectLabel(group.name)}</span><span className="backlog-count">{group.items.length}</span></h3>}
+            {narrowed && <h3 className="backlog-heading"><span className="backlog-heading-name">{group.name ? <Hash size={12} aria-hidden="true" /> : <Inbox size={12} aria-hidden="true" />}{projectLabel(group.name)}</span><span className="backlog-count">{group.items.length}</span></h3>}
             <ul>{group.items.map(showRow)}</ul>
           </section>)}
           {doneList.length > 0 && <div className="backlog-done">
@@ -1023,6 +1029,13 @@ export function BacklogSheet({ api, onClose, panes, onOpenPane, page = false, qu
   api: Api; onClose: () => void; panes?: Pane[]; onOpenPane?: (pane: Pane) => void
   page?: boolean; query?: string; onResize?: () => void; onHold?: BacklogHold
 }) {
+  const tabIds = useId()
+  const [sheetTab, setSheetTab] = useState<'backlog' | 'notes'>('backlog')
+  const [lastQuery, setLastQuery] = useState(query)
+  if (query && query !== lastQuery) { setLastQuery(query); setSheetTab('backlog') }
+  const [backlogCount, setBacklogCount] = useState<number | null>(null)
+  const [notesCount, setNotesCount] = useState<number | null>(null)
+  const tabStrip = useRef<HTMLDivElement>(null)
   const guard: BacklogGuard = useRef(leave => leave())
   // What waits for "Leave anyway": closing. The switch between the sheet and the page keeps this component, so nothing is lost.
   const [asking, setAsking] = useState<null | (() => void)>(null)
@@ -1054,14 +1067,35 @@ export function BacklogSheet({ api, onClose, panes, onOpenPane, page = false, qu
   return <dialog {...modal} onClick={onClick} style={page ? undefined : sizing.style} className={`sheet settings-sheet backlog-sheet${page ? ' backlog-page' : ''}`} aria-labelledby="backlog-title">
     {!page && <SheetResize sheet={modal.ref} sizing={sizing} resized={resized} />}
     <div className="sheet-heading">
-      <h2 id="backlog-title">Backlog</h2>
+      <h2 id="backlog-title">{sheetTab === 'notes' ? 'Notes' : 'Backlog'}</h2>
       <span className="backlog-heading-buttons">
         {onResize && <button type="button" className="icon-button" aria-label={page ? 'Show as a sheet' : 'Open full page'} title={page ? 'Show as a sheet (⌥B)' : 'Open full page (⌥⇧B)'} onClick={onResize}>{page ? <Minimize2 size={17} /> : <Maximize2 size={17} />}</button>}
         <button type="button" className="icon-button" aria-label="Close" onClick={close}><X /></button>
       </span>
     </div>
-    <p className="sheet-sub">One list for all your sessions</p>
-    <Backlog api={api} guard={guard} panes={panes} layout={page ? 'page' : 'sheet'} initialQuery={query} onHold={onHold} onOpenPane={onOpenPane && (pane => { guard.current(leave); onOpenPane(pane) })} />
+    <div className="agent-tabs backlog-sheet-tabs" role="tablist" aria-label="Backlog and personal notes" ref={tabStrip} onKeyDown={event => {
+      if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return
+      event.preventDefault()
+      const next = sheetTab === 'backlog' ? 'notes' : 'backlog'
+      setSheetTab(next)
+      tabStrip.current?.querySelector<HTMLButtonElement>(`[data-tab="${next}"]`)?.focus()
+    }}>
+      {([['backlog', 'Backlog', ClipboardList, backlogCount], ['notes', 'Notes', StickyNote, notesCount]] as const).map(([key, label, Icon, count]) => (
+        <button key={key} type="button" role="tab" data-tab={key} id={`${tabIds}-tab-${key}`}
+          aria-selected={sheetTab === key} aria-controls={`${tabIds}-panel-${key}`} tabIndex={sheetTab === key ? 0 : -1}
+          onClick={() => setSheetTab(key)}>
+          <Icon size={14} aria-hidden="true" />
+          <span>{label}</span>
+          {count !== null && <span className="agent-tab-count">{count}</span>}
+        </button>
+      ))}
+    </div>
+    <div role="tabpanel" id={`${tabIds}-panel-backlog`} aria-labelledby={`${tabIds}-tab-backlog`} hidden={sheetTab !== 'backlog'} className="backlog-tab-panel">
+      <Backlog api={api} guard={guard} active={sheetTab === 'backlog'} panes={panes} layout={page ? 'page' : 'sheet'} initialQuery={query} onHold={onHold} onCountChange={setBacklogCount} onOpenPane={onOpenPane && (pane => { guard.current(leave); onOpenPane(pane) })} />
+    </div>
+    <div role="tabpanel" id={`${tabIds}-panel-notes`} aria-labelledby={`${tabIds}-tab-notes`} hidden={sheetTab !== 'notes'} className="backlog-tab-panel">
+      <PersonalNotes api={api} active={sheetTab === 'notes'} panes={panes} onCountChange={setNotesCount} onOpenPane={onOpenPane && (pane => { guard.current(leave); onOpenPane(pane) })} />
+    </div>
     {asking && <div className="confirm-box backlog-leave" role="alertdialog" aria-labelledby="backlog-leave">
       <p id="backlog-leave"><strong>Some text is not saved.</strong> Leave and lose it?</p>
       <div className="sheet-buttons">

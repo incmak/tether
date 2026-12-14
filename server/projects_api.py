@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 import advisor_log
 import backlog
 import op_log
+import personal_notes
 import projects
 
 PREFIX = '/mobile/api/projects/'
@@ -63,6 +64,8 @@ def get(handler, run=subprocess.run, home=None):
             return dict(found, cut=found.get('cut', []), limit=advisor_log.FULL)
         if name == 'backlog':  # command: what an agent runs, for the prompt the UI sends with an item
             return dict(backlog.numbered(), command=f'{sys.executable} {Path(__file__).resolve().with_name("agent_backlog_cli.py")}')
+        if name == 'personal-notes':  # manual notes, personal todos, and later action items
+            return personal_notes.listing()
         raise projects.ProjectError(404, 'Not found')
     _answer(handler, work)
 
@@ -116,6 +119,8 @@ def post(handler, home=None):
             return backlog.save(body.get('text'), body.get('version'), key=body.get('save'))
         if name == 'backlog-start':  # Friday sent an item to a chat: mark who works on it
             return {'line': backlog.start(body.get('item'), body.get('who'))}
+        if name == 'personal-notes':  # manual notes, personal todos, and later action items
+            return personal_notes.apply(body)
         pid = body.get('project')
         projects.bundle(pid)  # checks the id
         if name in ('note', 'note-delete'):
