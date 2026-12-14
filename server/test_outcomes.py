@@ -497,6 +497,60 @@ class OutcomeWatchIntegrationTests(unittest.TestCase):
         self.assertEqual(after['status'], 'holding')
         self.assertEqual(after['updated'], 1010)
 
+    def test_older_undelivered_event_does_not_mask_newer_crash_alert(self):
+        outcome = self.outcome_store.add({
+            'project': PID, 'title': 'Agent updates', 'goal': 'Test screens.',
+        }, now=850)
+        watch = self.watch_store.add(
+            {'name': 'Agent updates', 'cmd': 'echo event', 'min_gap': 60},
+            watches._owner(self.entry, self.tmux), str(self.root), 850, outcome_id=outcome['id'])
+        self.outcome_store.set_watch(outcome['id'], watch['id'], now=850)
+        directory = self.watch_store.directory(watch['id'])
+        (directory / 'events.log').write_bytes(b'old-event-900\n')
+        with self.watch_store.locked() as data:
+            data['watches']['W1'].update(
+                written=1, delivered=0, size=len(b'old-event-900\n'),
+                last_event_at=900, failed=True, crash_alert=True,
+                exits=[976, 977, 978, 979, 980], restarts=5, last_error='boom',
+            )
+            self.watch_store.save(data)
+        self.outcome_store.report('O1', 'holding', 'All good at 950', now=950)
+
+        runner = self.make_runner()
+        self.assertTrue(runner.claim())
+        self.now = 990
+        runner.tick()
+        final = self.outcome_store.get('O1')
+        self.assertEqual(final['status'], 'broken')
+        self.assertEqual(final['last_broken_at'], 980)
+        self.assertIn('5 crashes', final['status_summary'])
+
+    def test_in_flight_callback_from_replaced_watch_does_not_mark_outcome_broken(self):
+        outcome = self.outcome_store.add({
+            'project': PID, 'title': 'Agent updates', 'goal': 'Test screens.',
+        }, now=900)
+        w1 = self.watch_store.add(
+            {'name': 'Old watch', 'cmd': 'echo old', 'min_gap': 60},
+            watches._owner(self.entry, self.tmux), str(self.root), 900, outcome_id=outcome['id'])
+        self.outcome_store.set_watch(outcome['id'], w1['id'], now=900)
+        self.outcome_store.report(outcome['id'], 'holding', 'Healthy', now=910)
+
+        # Capture W1 snapshot before W1 is replaced by W2.
+        stale_w1 = next(w for w in self.watch_store.list() if w['id'] == 'W1')
+        w2 = self.watch_store.add(
+            {'name': 'New watch', 'cmd': 'echo new', 'min_gap': 60},
+            watches._owner(self.entry, self.tmux), str(self.root), 920, outcome_id=None)
+        self.outcome_store.set_watch(outcome['id'], w2['id'], now=920)
+        self.watch_store.link_outcome(w2['id'], outcome['id'], remove_old_id=w1['id'])
+
+        # Fire the queued callback captured from W1 after replacement.
+        cb = outcomes_api.on_watch_event(self.outcome_store)
+        cb(stale_w1, ['late event from W1'], 930, False, 930)
+        final = self.outcome_store.get('O1')
+        self.assertEqual(final['status'], 'holding')
+        self.assertEqual(final['status_summary'], 'Healthy')
+        self.assertEqual(final['watch_id'], w2['id'])
+
 
 class OutcomeApiTests(unittest.TestCase):
     def setUp(self):
@@ -729,6 +783,111 @@ class OutcomeApiTests(unittest.TestCase):
         self.assertEqual(fail_add, 500)
         self.assertIsNone(outcomes.Store().get('O2'))
         self.assertEqual([w['id'] for w in watches.Store().list() if w.get('outcome_id') == 'O2'], [])
+
+    def test_post_replace_sync_directory_failures_and_failed_attach_preserve_invariants(self):
+        status, o1 = self.request('POST', {
+            'action': 'add', 'scope': 'project', 'title': 'First',
+            'goal': 'Goal one.', 'watch_cmd': 'echo one', 'cwd': str(self.root),
+        }, cli=True)
+        self.assertEqual((status, o1['watch']['id']), (200, 'W1'))
+
+        def assert_consistent(oid):
+            rec = outcomes.Store().get(oid)
+            all_w = watches.Store().list()
+            claiming = [w['id'] for w in all_w if w.get('outcome_id') == oid]
+            if rec is None:
+                self.assertEqual(claiming, [])
+            else:
+                wid = rec.get('watch_id')
+                if wid is None:
+                    self.assertEqual(claiming, [])
+                else:
+                    self.assertEqual(claiming, [wid])
+
+        # 1a. Post-replace directory fsync failure on outcomes.json (one-shot and persistent).
+        for persistent in (False, True):
+            calls = {'n': 0}
+
+            def fail_outcome_sync(_path):
+                calls['n'] += 1
+                if persistent or calls['n'] == 1:
+                    raise OSError('fsync dir failed')
+
+            with patch.object(outcomes, 'sync_directory', side_effect=fail_outcome_sync):
+                st, _ = self.request('POST', {
+                    'action': 'attach', 'id': 'O1', 'watch_cmd': f'echo p{int(persistent)}', 'cwd': str(self.root),
+                }, cli=True)
+            self.assertEqual(st, 500)
+            assert_consistent('O1')
+
+        # 1b. Post-replace directory fsync failure on watches.json during link_outcome.
+        orig_watch_sync = watches.sync_directory
+        watch_sync_calls = {'n': 0}
+
+        def fail_second_watch_sync(path):
+            watch_sync_calls['n'] += 1
+            if watch_sync_calls['n'] == 2:
+                raise OSError('fsync watch dir failed')
+            return orig_watch_sync(path)
+
+        with patch.object(watches, 'sync_directory', side_effect=fail_second_watch_sync):
+            st, _ = self.request('POST', {
+                'action': 'attach', 'id': 'O1', 'watch_cmd': 'echo after-watch-sync', 'cwd': str(self.root),
+            }, cli=True)
+        self.assertEqual(st, 500)
+        assert_consistent('O1')
+
+        # 1c. Post-replace directory fsync failure on add by watch_id never leaves watch linked to a deleted outcome.
+        owned_w = watches.Store().add(
+            {'name': 'Owned', 'cmd': 'echo owned', 'min_gap': 60},
+            watches._owner(self.entry, '7:8'), str(self.root), 1000)
+        add_sync = {'n': 0}
+
+        def fail_first_watch_sync(path):
+            add_sync['n'] += 1
+            if add_sync['n'] == 1:
+                raise OSError('fsync watch dir failed')
+            return orig_watch_sync(path)
+
+        with patch.object(watches, 'sync_directory', side_effect=fail_first_watch_sync):
+            st, _ = self.request('POST', {
+                'action': 'add', 'scope': 'project', 'title': 'Added',
+                'goal': 'Goal.', 'watch_id': owned_w['id'],
+            }, cli=True)
+        self.assertEqual(st, 500)
+        self.assertIsNone(outcomes.Store().get('O2'))
+        reloaded_owned = next(w for w in watches.Store().list() if w['id'] == owned_w['id'])
+        self.assertIsNone(reloaded_owned['outcome_id'])
+
+        # 1d. Failed attach by watch_id (before replacement) must NOT move watch to caller's pane.
+        other_entry = dict(self.entry, id='%9', pane_name='Other')
+        foreign_w = watches.Store().add(
+            {'name': 'Foreign', 'cmd': 'echo foreign', 'min_gap': 60},
+            watches._owner(other_entry, '7:8'), str(self.root), 1000)
+        with patch.object(outcomes.Store, 'set_watch', side_effect=OSError('disk full')):
+            st, _ = self.request('POST', {
+                'action': 'attach', 'id': 'O1', 'watch_id': foreign_w['id'],
+            }, cli=True)
+        self.assertEqual(st, 500)
+        reloaded_foreign = next(w for w in watches.Store().list() if w['id'] == foreign_w['id'])
+        self.assertEqual(reloaded_foreign['pane'], '%9')
+        self.assertIsNone(reloaded_foreign['outcome_id'])
+        assert_consistent('O1')
+
+    def test_stale_wake_refuses_when_tmux_restarts_during_pane_scan(self):
+        status, _ = self.request('POST', {
+            'action': 'add', 'scope': 'project', 'title': 'Agent updates',
+            'goal': 'Verify screens.', 'watch_cmd': 'echo event', 'cwd': str(self.root),
+        }, cli=True)
+        self.assertEqual(status, 200)
+        # Simulate tmux restarting between tmux_id() before entries() and after entries(), reusing pane %3.
+        tmux_ids = iter(['7:8', '7:8', '7:8', '9:1', '9:1'])
+        with patch.object(server, 'watch_tmux_id', side_effect=lambda: next(tmux_ids)), \
+                patch.object(outcomes_api, 'find_place', return_value=('$1', '')), \
+                patch.object(outcomes_api.delegate, 'start') as start_mock:
+            st, _ = self.request('POST', {'action': 'start-tab', 'id': 'O1', 'session': '$1'})
+        self.assertEqual(st, 503)
+        start_mock.assert_not_called()
 
     def test_stale_wake_reuses_live_watch_owner_pane_instead_of_launching_second_tab(self):
         status, o1 = self.request('POST', {

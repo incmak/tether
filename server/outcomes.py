@@ -347,7 +347,17 @@ class Store:
         _audit('report', updated, actor)
         return updated
 
-    def mark_broken(self, outcome_id, summary, now=None, *, event_at=None, reconcile=False):
+    def restore(self, record):
+        """Restore a prior outcome record snapshot after a failed multi-store update."""
+        oid = record.get('id') if isinstance(record, dict) else None
+        if not isinstance(oid, str) or not OUTCOME_ID.fullmatch(oid):
+            return None
+        with self.locked() as data:
+            data['outcomes'][oid] = dict(record)
+            self.save(data)
+            return dict(record)
+
+    def mark_broken(self, outcome_id, summary, now=None, *, event_at=None, reconcile=False, watch_id=None):
         """Called by watches.Runner when a linked watch emits or recovers break events."""
         if not isinstance(outcome_id, str) or not OUTCOME_ID.fullmatch(outcome_id):
             return None
@@ -358,6 +368,8 @@ class Store:
             record = data['outcomes'].get(outcome_id)
             if record is None:
                 return None
+            if watch_id is not None and record.get('watch_id') != watch_id:
+                return dict(record)
             last_check = record.get('last_check_at')
             if last_check is not None:
                 if reconcile and last_check >= event_time:

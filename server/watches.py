@@ -201,6 +201,61 @@ class Store:
             self.save(data)
             return self.public(watch)
 
+    def link_outcome(self, watch_id, outcome_id, *, owner=None, adopt=False, remove_old_id=None, actor=None):
+        """Atomically link (and optionally adopt) a watch to an outcome while releasing any prior watches for it."""
+        if not isinstance(watch_id, str) or WATCH_ID.fullmatch(watch_id) is None:
+            raise Refused('Use a watch ID such as W3.')
+        if not isinstance(outcome_id, str) or OUTCOME_ID.fullmatch(outcome_id) is None:
+            raise Refused('Use an outcome ID such as O1.')
+        removed_dir = None
+        removed_watch = None
+        with self.locked() as data:
+            watch = data['watches'].get(watch_id)
+            if watch is None:
+                raise Refused('Watch not found.', 404)
+            if not adopt and owner is not None and not _owned(watch, owner):
+                raise Refused('This watch belongs to another tab. Adopt it before linking it.', 403)
+            current = watch.get('outcome_id')
+            if current not in (None, outcome_id):
+                raise Refused(f'Watch {watch_id} is already linked to outcome {current}.', 409)
+            if adopt:
+                if owner is None:
+                    raise Refused('Run this command in a live Tether agent tab.', 403)
+                directory = self.directory(watch_id)
+                watch.update(pane=owner['pane'], tmux=owner['tmux'],
+                             owner_generation=watch.get('owner_generation', 0) + 1)
+                watch.pop('missing_since', None)
+                if watch['state'] == 'parked':
+                    watch['state'] = ('failed' if watch.get('failed') else
+                                      'running' if (directory / 'proc.json').exists() else 'backoff')
+            if current != outcome_id:
+                watch.pop('outcome_pending', None)
+            watch['outcome_id'] = outcome_id
+            for other_id, other in list(data['watches'].items()):
+                if other_id == watch_id:
+                    continue
+                if other_id == remove_old_id and other.get('outcome_id') in (None, outcome_id):
+                    removed_dir = self.directory(other_id)
+                    _reap(removed_dir)
+                    other.update(enabled=False, state='off', generation=other['generation'] + 1)
+                    removed_watch = dict(other)
+                    del data['watches'][other_id]
+                elif other.get('outcome_id') == outcome_id:
+                    other['outcome_id'] = None
+                    other.pop('outcome_pending', None)
+            try:
+                self.save(data)
+            finally:
+                if removed_dir is not None and removed_dir.exists():
+                    persisted = _read_json(self.root / 'watches.json', {'watches': {}})
+                    if remove_old_id not in (persisted.get('watches') or {}):
+                        shutil.rmtree(removed_dir, ignore_errors=True)
+            if adopt:
+                _audit_action('adopt', watch, actor)
+            if removed_watch is not None:
+                _audit_action('remove', removed_watch, actor)
+            return self.public(watch)
+
     def act(self, body, action, owner, *, actor=None):
         watch_id = body.get('id')
         if not isinstance(watch_id, str) or WATCH_ID.fullmatch(watch_id) is None:
@@ -768,17 +823,19 @@ class Runner:
                     msg = f"Watch {watch['id']} stopped after 5 crashes: {watch['last_error']}"
                     watch['outcome_pending'] = {'summary': msg, 'event_at': now, 'reconcile': False}
                 elif not watch.get('outcome_pending') and (watch['written'] > watch['delivered'] or watch.get('crash_alert')):
+                    candidates = []
                     if watch['written'] > watch['delivered']:
                         latest = list(_tail(directory / 'events.log', 1)) or list(_tail(directory / 'events.1.log', 1))
-                        event_at = watch.get('last_event_at')
-                    else:
-                        latest = []
-                        event_at = None
-                    if watch.get('crash_alert') and not latest:
-                        latest = [f"Watch {watch['id']} stopped after 5 crashes: {watch['last_error']}"]
-                        event_at = (watch.get('exits') or [None])[-1]
-                    if latest:
-                        watch['outcome_pending'] = {'summary': latest[-1], 'event_at': event_at or now, 'reconcile': True}
+                        if latest:
+                            ev_at = watch.get('last_event_at')
+                            candidates.append((ev_at or 0, 0, latest[-1], ev_at or now))
+                    if watch.get('crash_alert'):
+                        crash_at = (watch.get('exits') or [None])[-1]
+                        msg = f"Watch {watch['id']} stopped after 5 crashes: {watch['last_error']}"
+                        candidates.append((crash_at or 0, 1, msg, crash_at or now))
+                    if candidates:
+                        _, _, summary, event_at = max(candidates)
+                        watch['outcome_pending'] = {'summary': summary, 'event_at': event_at, 'reconcile': True}
                 if pending := watch.get('outcome_pending'):
                     event_notice = (self.store.public(watch), [pending['summary']], now,
                                     pending.get('reconcile', False), pending['event_at'])
