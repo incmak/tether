@@ -37,7 +37,7 @@ class BacklogReleaseTests(unittest.TestCase):
     def write_items(self, *refs):
         self.file.write_text(''.join(f'- [ ] Item #{ref}\n{self.doing}\n' for ref in refs))
 
-    def test_capture_requires_both_tokens_on_the_last_doing_line_of_an_open_numbered_item(self):
+    def test_capture_matches_the_pane_and_chat_or_the_pane_of_a_line_without_a_chat(self):
         old = self.doing.replace('pane %12 ', 'pane %123 ')
         other_chat = self.doing.replace(self.chat, self.chat + '0')
         self.file.write_text(
@@ -53,8 +53,30 @@ class BacklogReleaseTests(unittest.TestCase):
             f'- [ ] A mention in a detail is insufficient #B9\n  - Note: {self.who}\n'
             f'- [ ] Ambiguous pane #B10\n{self.doing} · pane %20\n'
             f'- [ ] Ambiguous chat #B11\n{self.doing} · chat another-chat\n')
-        self.assertEqual(self.capture(), [self.claim('B1')])
-        self.assertEqual(backlog_release.capture(self.pane, None), [])
+        # B1453: an Antigravity tab writes no chat; its line is owned by the pane alone, as in backlog._names.
+        chatless = {'id': 'B4', 'doing': f'  - Doing: claude · pane {self.pane}'}
+        self.assertEqual(self.capture(), [self.claim('B1'), chatless])
+        self.assertEqual(backlog_release.capture(self.pane, None), [chatless])
+        self.assertEqual(backlog_release.capture(None, self.chat), [])
+
+    def test_gone_needs_proof_that_the_tab_is_gone(self):
+        """B1457: the pane is gone and its chat is nowhere, or the pane proves another chat. Anything unclear is alive."""
+        panes = {'%1': None, '%2': 'chat-new', '%3': 'chat-moved'}
+        chats, waiting = {'chat-new', 'chat-moved'}, {'chat-asleep'}
+
+        def gone(owner):
+            return backlog_release.gone(f'  - Doing: {owner}', panes, chats, waiting)
+        self.assertTrue(gone('claude · tmux $1 · pane %9 · chat chat-old'))
+        self.assertTrue(gone('claude · pane %9'))
+        self.assertTrue(gone('claude · pane %2 · chat chat-old'))  # the pane now proves another chat
+        for alive in ('claude · pane %1 · chat chat-old',  # the pane cannot prove its chat
+                      'claude · pane %1', 'claude · pane %2',
+                      'claude · pane %9 · chat chat-moved',  # the chat lives on in another pane
+                      'claude · pane %9 · chat chat-asleep',  # auto-resume may bring it back
+                      'claude · pane %9 · handoff to a new tab',
+                      'codex', 'Mak', 'claude · pane %9 · pane %8', 'claude · pane %9 · chat aaaa · chat bbbb'):
+            self.assertFalse(gone(alive), alive)
+        self.assertFalse(backlog_release.gone('  - Note: claude · pane %9', panes, chats, waiting))
 
     def test_release_preserves_new_claims_and_items_added_to_the_capture_set_later(self):
         self.file.write_text(f'- [ ] Taken over #B1\n{self.doing}\n'

@@ -593,12 +593,68 @@ class BacklogTests(unittest.TestCase):
             self.assertIn(message, str(caught.exception))
         self.assertEqual(backlog.mark_done('login'), '- [x] Fix login #B1')
 
+    def test_a_tab_whose_claim_was_taken_over_cannot_finish_the_item(self):
+        """B1457: like Vercel Board's claim_lost. Others can still add details; the tab can claim it again."""
+        backlog.save('- [ ] Fix login\n- [ ] Handed\n', backlog.read()['version'])
+        old, new = ('%4', 'chat-a'), ('%5', 'chat-b')
+        backlog.start('B1', 'claude · pane %4 · chat chat-a', '', None, *old)
+        backlog.start('B1', 'codex · pane %5 · chat chat-b', '', None, *new)
+        self.assertIn('  - Claim lost: claude · pane %4 · chat chat-a\n', self.text())
+        for step in (lambda: backlog.mark_done('B1', '', 'x', 'claude', *old),
+                     lambda: backlog.add_detail('B1', 'late', '', *old),
+                     lambda: backlog.release('B1', *old)):
+            with self.assertRaisesRegex(projects.ProjectError, 'B1: another tab took this item over.*by codex · pane %5'):
+                step()
+        backlog.add_detail('B1', 'from a third tab', '', '%6', 'chat-c')
+        backlog.add_detail('B1', 'from the user')
+        backlog.start('B1', 'claude · pane %4 · chat chat-a', '', None, *old)  # claims it again
+        self.assertIn('Claim lost: codex · pane %5 · chat chat-b', self.text())
+        backlog.add_detail('B1', 'back on it', '', *old)
+        with self.assertRaisesRegex(projects.ProjectError, 'another tab took this item over'):
+            backlog.mark_done('B1', '', 'x', 'codex', *new)
+        backlog.mark_done('B1', '', 'fixed', 'claude', *old)
+        self.assertNotIn('Claim lost', self.text().split('#B2')[0])
+        # A handoff is a planned move: the handing tab keeps adding details.
+        backlog.hand('B2', 'claude · pane %4 · chat chat-a', *old)
+        backlog.start('B2', 'codex · pane %5 · chat chat-b', '', None, *new)
+        backlog.add_detail('B2', 'context from the owner', '', *old)
+        self.assertNotIn('Claim lost', self.text())
+
+    def test_hand_and_release_take_a_claim_only_when_its_tab_is_gone(self):
+        backlog.save('- [ ] One\n- [ ] Two\n', backlog.read()['version'])
+        held = '  - Doing: claude · pane %2094'
+        backlog.start('B1', held.split(': ', 1)[1])
+        backlog.start('B2', held.split(': ', 1)[1])
+        me = ('%7', 'chat-me')
+        with self.assertRaisesRegex(projects.ProjectError, 'Only that tab can release it. Once that tab is gone'):
+            backlog.release('B1', *me)
+        with self.assertRaisesRegex(projects.ProjectError, 'in progress by claude · pane %2094. Take the next item'):
+            backlog.hand('B2', 'codex · pane %7 · chat chat-me', *me)
+        with self.assertRaisesRegex(projects.ProjectError, 'Only that tab'):  # the line changed since the check
+            backlog.release('B1', *me, free=held + ' · chat other')
+        self.assertEqual(backlog.claim('B1'), held)
+        backlog.release('B1', *me, free=held)
+        backlog.hand('B2', 'codex · pane %7 · chat chat-me', *me, free=held)
+        self.assertEqual(backlog.claim('B1'), None)
+        self.assertEqual(backlog.claim('B2'), '  - Doing: codex · pane %7 · chat chat-me · handoff to a new tab')
+        self.assertEqual(self.text().count('Claim lost: claude · pane %2094'), 2)
+
+    def test_next_lists_an_item_whose_tab_is_gone(self):
+        backlog.save('## tether\n- [ ] Gone\n  - Doing: claude · pane %1\n- [ ] Live\n  - Doing: codex · pane %2\n'
+                     '- [ ] Free\n', backlog.read()['version'])
+        self.assertEqual(backlog.claims('tether'), ['  - Doing: claude · pane %1', '  - Doing: codex · pane %2'])
+        self.assertEqual(backlog.next_items('tether'), ([], ['B3 Free']))
+        self.assertEqual(backlog.next_items('tether', free={'  - Doing: claude · pane %1'}),
+                         ([], ['B1 Gone (its last tab is gone)', 'B3 Free']))
+
     def test_start_then_done_records_who_and_the_result(self):
         backlog.save('- [ ] Fix login (codex · chat a)\n  - why\n', backlog.read()['version'])
         backlog.start('B1', 'claude · pane %4 · chat x')
         backlog.start('B1', 'claude · pane %5 · chat y')
-        self.assertEqual(self.text(), '- [ ] Fix login (codex · chat a) #B1\n  - Doing: claude · pane %5 · chat y\n  - why\n')
-        self.assertEqual(backlog.list_open(), 'Inbox:\n- [ ] Fix login (codex · chat a) #B1\n  - Doing: claude · pane %5 · chat y\n  - why')
+        self.assertEqual(self.text(), '- [ ] Fix login (codex · chat a) #B1\n  - Doing: claude · pane %5 · chat y\n'
+                         '  - Claim lost: claude · pane %4 · chat x\n  - why\n')
+        self.assertEqual(backlog.list_open(), 'Inbox:\n- [ ] Fix login (codex · chat a) #B1\n  - Doing: claude · pane %5 · chat y\n'
+                         '  - Claim lost: claude · pane %4 · chat x\n  - why')
         backlog.mark_done('B1', result='fixed in 1234abc', who='claude · chat y')
         self.assertRegex(self.text(), r'^- \[x\] Fix login \(codex · chat a\) #B1\n  - why\n  - Done: \d{4}-\d\d-\d\d \d\d:\d\d [+-]\d{4} · fixed in 1234abc \(claude · chat y\)\n$')
         with self.assertRaises(projects.ProjectError):

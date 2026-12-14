@@ -57,8 +57,10 @@ def _open_items(lines):
 
 
 def capture(pane, chat):
-    """Record the exact last Doing line of each open item this pane and chat own."""
-    if not pane or not chat:
+    """Record the exact last Doing line of each open item this pane and chat own. A line without a chat (an Antigravity
+    tab writes none) is owned by its pane alone, as in backlog._names (B1453). chat: None when the pane cannot prove it;
+    then only such lines match."""
+    if not pane:
         return []
 
     def collect(current):
@@ -67,7 +69,7 @@ def capture(pane, chat):
         for ref, at, end in _open_items(lines):
             doing = backlog._last_status(lines[at + 1:end], '- Doing:')
             if (doing and HANDOFF not in doing and backlog.PANE_REF.findall(doing) == [pane]
-                    and backlog.CHAT_REF.findall(doing) == [chat]):
+                    and backlog.CHAT_REF.findall(doing) in ([chat] if chat else [], [])):
                 claims.append({'id': ref, 'doing': doing})
         return claims
 
@@ -129,3 +131,23 @@ def rebind_doing(line, old_pane, new_pane, session_id):
 def restore(claims, old_pane, new_pane, session_id):
     """Restore claims still available to the reopened tab. Return the IDs changed."""
     return _change(claims, 'restore', lambda line: rebind_doing(line, old_pane, new_pane, session_id))
+
+
+def gone(doing, panes, chats, waiting):
+    """Whether the tab a Doing line names is gone, so its claim is free (B1457). Tether checks liveness instead of a
+    lease timer: it knows its panes. panes: every live pane -> the chat it proves, or None. chats: the proven chats of
+    all live panes. waiting: chats auto-resume may bring back. Anything unclear counts as alive."""
+    if not doing.lstrip().startswith('- Doing:') or HANDOFF in doing:
+        return False
+    owner = backlog._doing_owner(doing.split(':', 1)[1].strip())
+    found_panes = backlog.PANE_REF.findall(owner)
+    found_chats = backlog.DOING_CHAT.findall(owner) or backlog.CHAT_REF.findall(owner)
+    if len(found_panes) != 1 or len(found_chats) > 1:
+        return False
+    pane, chat = found_panes[0], (found_chats or [None])[0]
+    if chat and (chat in chats or chat in waiting):
+        return False
+    if pane in panes:
+        current = panes[pane]
+        return bool(chat and current and current != chat)
+    return True

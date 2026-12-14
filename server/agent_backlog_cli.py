@@ -63,12 +63,13 @@ def guess_agent():
     return 'codex' if CHAT.fullmatch(os.environ.get('CODEX_THREAD_ID', '')) else 'claude'
 
 
-def _working_tabs():
+def _ask(body, what):
+    """One read-only question to the Tether server from this tab. Returns the JSON reply."""
     pane = os.environ.get('TMUX_PANE')
     if not pane:
         raise ValueError('Run this inside a Tether tab.')
     try:
-        opener, request = agent_tab_cli.connection({'action': 'working', 'session': pane})
+        opener, request = agent_tab_cli.connection(dict(body, session=pane))
         with opener.open(request, timeout=30) as response:
             raw = response.read(262144)
     except HTTPError as exc:
@@ -76,9 +77,37 @@ def _working_tabs():
     except KeyError as exc:
         raise ValueError('The local Tether port is not configured.') from exc
     try:
-        result = json.loads(raw)
+        return json.loads(raw)
     except (ValueError, RecursionError) as exc:
-        raise ValueError('Invalid working tab reply.') from exc
+        raise ValueError(f'Invalid {what} reply.') from exc
+
+
+def _gone(lines):
+    """The Doing lines whose tab Tether finds gone (B1457). If Tether cannot tell, none: a claim stays held."""
+    if not lines:
+        return set()
+    try:
+        result = _ask({'action': 'claims', 'lines': lines}, 'claim check')
+        gone = result.get('gone') if isinstance(result, dict) else None
+        if not isinstance(gone, list) or len(gone) != len(lines) or not all(type(flag) is bool for flag in gone):
+            raise ValueError('Invalid claim check reply.')
+    except (OSError, HTTPException, ValueError) as exc:
+        print(f'Note: Tether could not check whether claiming tabs are gone ({exc}); their claims stay held.',
+              file=sys.stderr)
+        return set()
+    return {line for line, flag in zip(lines, gone) if flag}
+
+
+def _free(item, pane, chat):
+    """The item's Doing line when another tab holds it and that tab is gone, else None (hand, release)."""
+    doing = backlog.claim(item)
+    if not doing or backlog._names(doing, pane, chat):
+        return None
+    return doing if doing in _gone([doing]) else None
+
+
+def _working_tabs():
+    result = _ask({'action': 'working'}, 'working tab')
     if not isinstance(result, dict) or not isinstance(result.get('session'), str) or not result['session']:
         raise ValueError('Invalid working tab reply.')
     for key in ('working', 'unknown'):
@@ -91,7 +120,7 @@ def _working_tabs():
 
 
 def _next(project):
-    priority, candidates = backlog.next_items(project)
+    priority, candidates = backlog.next_items(project, free=_gone(backlog.claims(project)))
     if priority:
         print(f'priority: {len(priority)} open priority item(s). Take one of these first:')
         print('\n'.join(f'- {item}' for item in priority))
@@ -176,7 +205,7 @@ def main(argv=None):
         elif args.command == 'move':
             print(f'Moved to {args.to or "the inbox"}: {backlog.brief(backlog.move(args.item, args.to, project))}')
         elif args.command == 'detail':
-            backlog.add_detail(args.item, args.text, project)
+            backlog.add_detail(args.item, args.text, project, *tab_identity(guess_agent()))
             print('Added the detail.')
         elif args.command == 'priority':
             line = backlog.set_priority(args.item, not args.off, project)
@@ -185,7 +214,9 @@ def main(argv=None):
             _next(project)
         elif args.command == 'start':
             notes = []  # the tab works on this item now: its detail lines, once, so it needs no second command
-            print(f'Started: {backlog.brief(backlog.start(args.item, source(args.agent or guess_agent()), project, notes))}')
+            agent = args.agent or guess_agent()
+            line = backlog.start(args.item, source(agent), project, notes, *tab_identity(agent))
+            print(f'Started: {backlog.brief(line)}')
             if notes:
                 print('\n'.join(notes))
         elif args.command in ('hand', 'release'):
@@ -194,21 +225,23 @@ def main(argv=None):
             if args.command == 'hand':
                 if args.note is not None and not (os.path.isabs(args.note) and os.path.isfile(args.note)):
                     raise backlog.invalid('--note must be an absolute path to an existing regular file.')
-                line = backlog.hand(args.item, source(agent), pane, chat, project, note=args.note or '')
+                line = backlog.hand(args.item, source(agent), pane, chat, project, note=args.note or '',
+                                    free=_free(args.item, pane, chat))
                 title = backlog.brief(line)
                 ref = title.split(maxsplit=1)[0]
                 print(f'Handed: {title}')
                 print(f'Now start the new tab. Its task must run start {ref} first; that takes the claim. '
                       f'If the start fails, keep this reservation and ask the user; run release {ref} if the handoff is dropped.')
             else:
-                print(f'Released: {backlog.brief(backlog.release(args.item, pane, chat, project))}')
+                print(f'Released: {backlog.brief(backlog.release(args.item, pane, chat, project, free=_free(args.item, pane, chat)))}')
         elif args.command == 'archive':
             count, before, after = backlog.archive_done(args.dry_run)
             verb = 'Would move' if args.dry_run else 'Moved'
             print(f'{verb} {count} finished items to DONE.md. The backlog: {before:,} -> {after:,} characters.')
         else:
-            who = source(args.agent or guess_agent())
-            print(f'Done: {backlog.brief(backlog.mark_done(args.item, project, args.result, who))}')
+            agent = args.agent or guess_agent()
+            line = backlog.mark_done(args.item, project, args.result, source(agent), *tab_identity(agent))
+            print(f'Done: {backlog.brief(line)}')
     except (ProjectError, OSError) as exc:
         print(f'Backlog error: {exc}', file=sys.stderr)
         return 1

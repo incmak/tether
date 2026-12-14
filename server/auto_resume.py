@@ -176,6 +176,13 @@ def pending_for_pane(pane, server):
             tab['pane'] == pane and tab['state'] in ('pending', 'resuming') for tab in saved['tabs'].values())
 
 
+def waiting_threads():
+    """Chats auto-resume may still bring back in a new pane: pending, resuming, deferred, or asleep."""
+    with _lock:
+        return {thread for thread, tab in _read()['tabs'].items()
+                if tab['state'] in ('pending', 'resuming', 'deferred') or 'sleep' in tab}
+
+
 def sleeping_names():
     """The visible names saved before native names became unavailable with the process."""
     with _lock:

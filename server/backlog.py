@@ -56,6 +56,7 @@ ID_QUERY = re.compile(r'#?[Bb]([0-9]+)')
 STATUS = re.compile(r'\s+- (?:Doing|Done):')
 PRIORITY = re.compile(r'  - Priority: yes *')
 HANDOFF = 'handoff to a new tab'
+LOST = '- Claim lost:'  # a claim another tab took over (_lose); its tab cannot finish the item (_fence)
 CHAT_ID = r'[A-Za-z0-9_-]{1,80}'
 PANE_HINT = re.compile(r'pane (%[0-9]+)')
 ARCHIVE_STAMP = re.compile(rf' \(moved {tether_zone.STAMP_PATTERN}\)$')
@@ -1013,14 +1014,16 @@ def _match(lines, query, project, need_open=True):
     return found[0]
 
 
-def add_detail(query, text, project=''):
-    """Add an indented line under an item."""
+def add_detail(query, text, project='', pane='', chat=''):
+    """Add an indented line under an item. pane, chat: the calling tab, refused if it lost its claim (_fence)."""
     text = _one_line(text)
     if not text:
         raise invalid('Write the detail text.')
 
     def change(lines):
-        at = _block_end(lines, _match(lines, query, project, need_open=False))
+        found = _match(lines, query, project, need_open=False)
+        _fence(lines, found, pane, chat)
+        at = _block_end(lines, found)
         lines.insert(at, f'  - {text}')
     _change(change, audit_action=False)
 
@@ -1094,14 +1097,17 @@ def _drop_status(lines, at):
     lines[at + 1:end] = [line for line in lines[at + 1:end] if not STATUS.match(line)]
 
 
-def start(query, who, project='', notes=None):
+def start(query, who, project='', notes=None, pane='', chat=''):
     """Mark an open item as in progress, by whom. A second start replaces the first. The item's detail lines go
-    into notes, a list: read here, so an item that has no ID yet gives them too."""
+    into notes, a list: read here, so an item that has no ID yet gives them too. pane, chat: the calling tab; a claim
+    another tab held is recorded as lost (_lose)."""
     def change(lines):
         at = _match(lines, query, project)
+        _lose(lines, at, pane, chat)
         _drop_status(lines, at)
         if notes is not None:
-            notes.extend(line for line in lines[at + 1:_item_end(lines, at)] if line.strip())
+            notes.extend(line for line in lines[at + 1:_item_end(lines, at)]
+                         if line.strip() and not line.lstrip().startswith(LOST))
         lines.insert(at + 1, f'  - Doing: {_one_line(who) or "someone"}')
         return lines[at]
     return _change(change)
@@ -1120,8 +1126,55 @@ def _drop_doing(lines, at, end):
     lines[at + 1:end] = [line for line in lines[at + 1:end] if not line.lstrip().startswith('- Doing:')]
 
 
-def hand(ref, who, pane, chat, project='', note=''):
-    """Reserve an open item for a new tab. This tab owns the claim until the new tab starts it."""
+def _lose(lines, at, pane, chat):
+    """Before this tab replaces another tab's claim, record that claim as lost, so the other tab cannot finish the item
+    or add to it later (_fence; Vercel Board's claim_lost, B1457). A handoff reservation is a planned move: no record."""
+    doing = _last_status(lines[at + 1:_item_end(lines, at)], '- Doing:')
+    if doing is None or HANDOFF in doing or _names(doing, pane, chat):
+        return
+    owner = _doing_owner(doing.split(':', 1)[1].strip())
+    if PANE_REF.search(owner) or CHAT_REF.search(owner):
+        lines.insert(at + 1, f'  {LOST} {owner}')
+
+
+def _fence(lines, at, pane, chat):
+    """Refuse a tab whose claim on this item another tab took (_lose), unless it claimed the item again."""
+    if not pane and not chat:
+        return
+    details = lines[at + 1:_item_end(lines, at)]
+    if not any(line.lstrip().startswith(LOST) and _names(line, pane, chat) for line in details):
+        return
+    doing = _last_status(details, '- Doing:')
+    if doing and _names(doing, pane, chat):
+        return
+    number = ID.search(lines[at])
+    now = f' It is in progress by {_worker(doing.split(":", 1)[1].strip())} now.' if doing else ''
+    raise invalid(f'{"B" + number[1] if number else "This item"}: another tab took this item over and this tab lost its '
+                  f'claim.{now} Do not finish it or add to it; tell the user, or run start to claim it again.')
+
+
+def claim(ref):
+    """The last Doing line of an open item, or None. The CLI asks Tether whether its tab is gone (hand, release)."""
+    found = ID_QUERY.fullmatch(_one_line(ref))
+    if not found:
+        raise invalid('Write the item ID, like B12.')
+    number = int(found[1])
+    lines = _lines(read()['text'])
+    at = _by_id(lines, number, need_open=True)
+    return _last_status(lines[at + 1:_item_end(lines, at)], '- Doing:')
+
+
+def claims(project=''):
+    """The Doing lines of this project's open items (next)."""
+    lines = _lines(numbered()['text'])
+    found = (_last_status(lines[at + 1:_item_end(lines, at)], '- Doing:')
+             for at, _ in _open_items(lines, project, include_inbox=False))
+    return [doing for doing in found if doing]
+
+
+def hand(ref, who, pane, chat, project='', note='', free=None):
+    """Reserve an open item for a new tab. This tab owns the claim until the new tab starts it. free: a Doing line
+    whose tab Tether found gone; an item that still has exactly that line is free to take."""
     number = _claim_id(ref, pane, chat)
     note = note.replace('\r', r'\r').replace('\n', r'\n')
     status = f'  - Doing: {_one_line(who)} · {HANDOFF}'
@@ -1132,41 +1185,49 @@ def hand(ref, who, pane, chat, project='', note=''):
         at = _by_id(lines, number, need_open=True)
         end = _item_end(lines, at)
         doing = _last_status(lines[at + 1:end], '- Doing:')
-        if doing and not _names(doing, pane, chat):
+        if doing and not _names(doing, pane, chat) and doing != free:
             worker = _worker(doing.split(':', 1)[1].strip())
             raise invalid(f'{ref} is in progress by {worker}. Take the next item.')
+        _lose(lines, at, pane, chat)
+        end = _item_end(lines, at)
         _drop_doing(lines, at, end)
         lines.insert(at + 1, status)
         return lines[at]
     return _change(change)
 
 
-def release(ref, pane, chat, project=''):
-    """Drop this tab's claim on an open item."""
+def release(ref, pane, chat, project='', free=None):
+    """Drop this tab's claim on an open item, or a claim whose tab Tether found gone (free, as in hand)."""
     number = _claim_id(ref, pane, chat)
 
     def change(lines):
         at = _by_id(lines, number, need_open=True)
+        _fence(lines, at, pane, chat)
         end = _item_end(lines, at)
         doing = _last_status(lines[at + 1:end], '- Doing:')
         if doing is None:
             raise invalid(f'{ref} is not in progress.')
-        if not _names(doing, pane, chat):
+        if not _names(doing, pane, chat) and doing != free:
             worker = _worker(doing.split(':', 1)[1].strip())
-            raise invalid(f'{ref} is in progress by {worker}. Only that tab can release it.')
+            raise invalid(f'{ref} is in progress by {worker}. Only that tab can release it. Once that tab is gone, any tab can.')
+        _lose(lines, at, pane, chat)
+        end = _item_end(lines, at)
         _drop_doing(lines, at, end)
         return lines[at]
     return _change(change)
 
 
-def mark_done(query, project='', result='', who=''):
-    """Tick an open item. A result, and who did it, go in a Done line under it."""
+def mark_done(query, project='', result='', who='', pane='', chat=''):
+    """Tick an open item. A result, and who did it, go in a Done line under it. pane, chat: as in add_detail."""
     result, who = _one_line(result), _one_line(who)
 
     def change(lines):
         at = _match(lines, query, project)
+        _fence(lines, at, pane, chat)
         lines[at] = lines[at].replace('[ ]', '[x]', 1)
         _drop_status(lines, at)
+        end = _item_end(lines, at)  # a finished item needs no record of lost claims
+        lines[at + 1:end] = [line for line in lines[at + 1:end] if not line.lstrip().startswith(LOST)]
         lines.insert(_item_end(lines, at), _done_line(result, who))
         return lines[at]
     return _change(change)
@@ -1243,7 +1304,7 @@ def _brief_block(lines, start, end):
                 marked = True
             elif STATUS.match(row):
                 doing = _worker(row.split(':', 1)[1].strip()) if row.lstrip().startswith('- Doing:') else doing
-            else:
+            elif not row.lstrip().startswith(LOST):
                 more += 1
         (priority if marked else others).append(
             f'- {brief(lines[at])}' + (' [priority]' if marked else '') + (f' [doing: {doing}]' if doing else '')
@@ -1278,14 +1339,17 @@ def show(query, project=''):
     return '\n'.join(line for line in lines[at:_item_end(lines, at)] if line.strip())
 
 
-def next_items(project=''):
-    """Open, unclaimed items in this project's section, split by priority. numbered(): hand needs each item's ID."""
+def next_items(project='', free=()):
+    """Open, unclaimed items in this project's section, split by priority. numbered(): hand needs each item's ID.
+    free: Doing lines whose tab Tether found gone; their items count as unclaimed."""
     lines = _lines(numbered()['text'])
     priority, candidates = [], []
     for at, _ in _open_items(lines, project, include_inbox=False):
         details = lines[at + 1:_item_end(lines, at)]
-        if not _last_status(details, '- Doing:'):
-            (priority if any(map(PRIORITY.fullmatch, details)) else candidates).append(brief(lines[at]))
+        doing = _last_status(details, '- Doing:')
+        if not doing or doing in free:
+            item = brief(lines[at]) + (' (its last tab is gone)' if doing else '')
+            (priority if any(map(PRIORITY.fullmatch, details)) else candidates).append(item)
     return priority, candidates
 
 
