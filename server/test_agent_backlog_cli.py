@@ -417,6 +417,15 @@ class BacklogCliTests(unittest.TestCase):
         backlog.mark_done('B4', ready=ready)
         self.assertEqual(ready, ['B5 After next'])
         self.assertEqual(backlog.read()['archived_done'], ['B2'])
+        # Clear done removes ticked items: their dependents stay ready, and the met ID leaves the Needs line
+        backlog.add('Third', needs=['B4', 'B3'])
+        state = backlog.read()
+        backlog.save('\n'.join(line for line in state['text'].split('\n') if not line.startswith('- [x] ')
+                               and 'Done:' not in line), state['version'])
+        self.assertNotIn('#B4\n', self.text())
+        self.assertNotIn('  - Needs: B4', self.text())
+        self.assertIn('  - Needs: B3\n', self.text())
+        self.assertEqual(self.run_cli('start', 'B5')[0], 0)
 
 
 if __name__ == '__main__':

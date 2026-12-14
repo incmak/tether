@@ -655,7 +655,8 @@ def save(text, version, key=None):
         current = read()
         if current['version'] != version:
             raise ProjectError(409, 'The backlog changed while you were editing.')
-        saved = _replace(current['text'], with_ids(text, current['text']), audit_before=current['text'])
+        saved = _replace(current['text'], _met_needs(current['text'], with_ids(text, current['text'])),
+                         audit_before=current['text'])
         if key is not None:
             receipts[key] = now
             newest = sorted(receipts, key=receipts.__getitem__)[-SAVE_KEYS:]
@@ -1138,6 +1139,28 @@ def _done_numbers(lines, wanted=None):
     listed = {int(number[1]): found[1] != ' ' for line in lines
               if (found := ITEM.fullmatch(line)) and (number := ID.search(line))}
     return {n for n in wanted if listed.get(n)} | _archived_done(wanted - listed.keys())
+
+
+def _met_needs(before, after):
+    """A save that removes ticked items (Clear done, or deleting a done item) would lose the proof that they were done,
+    and their dependents would wait again. Drop those IDs from the Needs lines instead: the need was met. An open item
+    that a save removes stays in its dependents' Needs lines, so they keep waiting (B1458)."""
+    if '- Needs: B' not in after:
+        return after
+    met = {int(number[1]) for line in _lines(before)
+           if (found := ITEM.fullmatch(line)) and found[1] != ' ' and (number := ID.search(line))} - set(_ids(after))
+    if not met:
+        return after
+    out = []
+    for line in after.split('\n'):
+        match = NEEDS.fullmatch(line)
+        if match:
+            left = [ref for ref in match[1].split(', ') if int(ref[1:]) not in met]
+            if not left:
+                continue
+            line = _needs_line(int(ref[1:]) for ref in left)
+        out.append(line)
+    return '\n'.join(out)
 
 
 def _waits_on(lines, at, done=None):

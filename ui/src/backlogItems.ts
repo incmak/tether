@@ -8,8 +8,8 @@ export interface Detail { line: number; text: string; done?: boolean; raw: strin
 /** Who works on an item now ("Doing"), or what came of it ("Done"). Agents write these lines (server: backlog.py). */
 export interface Status { kind: 'doing' | 'done'; text: string; source?: Source; line: number; raw: string; stamp?: { day: string; time?: string; offset?: string } }
 /** ref: the item's ID, like B12, that agents and people use to name it. needs: the items it waits on (a "Needs:" line,
- * server: backlog.py set_needs); waiting: those still open in the list. An item that is ticked, archived or deleted no
- * longer holds it, as on the server (_waits_on). */
+ * server: backlog.py set_needs); waiting: those not done yet. Only a ticked item, in the list or in DONE.md (the
+ * server's archived_done), frees it; an open or deleted one holds it, as on the server (_waits_on). */
 export interface Item { kind: 'item'; id: string; line: number; raw: string; done: boolean; text: string; ref?: string; source?: Source; status?: Status; target?: string; needs?: string[]; waiting?: string[]; details: Detail[] }
 export interface Note { kind: 'note'; id: string; line: number; raw: string; text: string; heading: boolean }
 export type Row = Item | Note
