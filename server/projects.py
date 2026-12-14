@@ -26,6 +26,7 @@ from pathlib import Path
 
 import files
 import optimizations
+import outcomes
 import paths
 
 
@@ -760,6 +761,8 @@ def _group_parts(group, home):
     if pinned:
         lines = '\n'.join(f'- {item["name"]}: {item["path"]}{" (gone)" if item["missing"] else ""}' for item in pinned)
         parts.append(((2, 0), f'\n### Stack pinned files\nRead a file when the task needs it.\n{lines}\n'))
+    if stack_outcomes := outcomes.render_section(gpid, heading='### Stack outcomes'):
+        parts.append(((2, 0), stack_outcomes))
     return parts, _note_parts(gpid, 'Stack'), gdata['revision']
 
 
@@ -811,6 +814,8 @@ def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=
     if pinned:
         lines = '\n'.join(f'- {item["name"]}: {item["path"]}{" (gone)" if item["missing"] else ""}' for item in pinned)
         content.append(((2, 0), f'\n## Pinned files\nRead a file when the task needs it.\n{lines}\n'))
+    if project_outcomes := outcomes.render_section(pid, heading='## Standing outcomes'):
+        content.append(((2, 0), project_outcomes))
     stack_notes = []
     if group:
         group_parts, stack_notes, grev = _group_parts(group, home)
@@ -832,7 +837,8 @@ def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=
                  'A failed search for guessed names or a page that did not load is not evidence of absence. '
                  'If you skipped the primary source, write "not checked" and name what you skipped. Keep looking if the answer affects what the user does.\n')
     fixed.append('\n## Watchers\nFor messages, CI, logs over 30 min, run `tether watch add --name N --cmd \'SCRIPT\'` (see `--help`). '
-                 'It wakes this tab only on events. Monitor: under 30 min. CronCreate: schedules only, never to poll.\n')
+                 'It wakes this tab only on events. Monitor: under 30 min. CronCreate: schedules only, never to poll.\n'
+                 'Standing project/stack outcomes: `tether outcome --help` (list, show, add, attach, report).\n')
     fixed.append(f'\n## New tabs and reviewers\nDelegate only when authorized and useful. Assign scope and ownership. '
                  'Use `--worktree` for code, then `wait`. '
                  'Use tabs for reviews, advice and work the user steers.\n'
@@ -908,10 +914,10 @@ def state(pid, home=None):
 
 
 def has_context(pid, home=None):
-    """True when the person gave agents in the session something: instructions, a pin or a note.
+    """True when the person gave agents in the session something: instructions, a pin, a note or an outcome.
     The Notes part that every project sends does not count."""
     _, instructions_text, pinned = _settings_snapshot(pid, home)
-    return bool(instructions_text.strip() or pinned or notes(pid))
+    return bool(instructions_text.strip() or pinned or notes(pid) or outcomes.for_project(pid))
 
 
 def started_project(started):
@@ -950,7 +956,7 @@ def marks(run=subprocess.run, home=None):
         if session_id not in out:
             try:  # One project's unreadable folder must not hide the marks of every other session (B741).
                 data, instructions_text, pinned = _settings_snapshot(pid, home)
-                context = bool(instructions_text.strip() or pinned or notes(pid))
+                context = bool(instructions_text.strip() or pinned or notes(pid) or outcomes.for_project(pid))
             except (OSError, ProjectError):
                 failed.add(session_id)
                 continue

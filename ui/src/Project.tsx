@@ -14,6 +14,7 @@ import { LevelUndoProvider } from './LevelUndo'
 import type { Session } from './Sidebar'
 import { AdvisorDecision, AdvisorLog, useAdvisorLog } from './AdvisorLog'
 import type { AdvisorRow } from './AdvisorLog'
+import { ProjectOutcomes } from './Outcomes'
 import { fmtDateTime, useTetherZone } from './zone'
 
 // The session's project (server: projects.py). Agents that start in the session get its text: Claude through a
@@ -63,7 +64,7 @@ export function useProjectMarks(api: Api, ready: boolean) {
 }
 
 // With `group`, the sheet edits that group's own context (server/groups.py), which agents get after the session's.
-export function ProjectSheet({ api, session, group, mark, pin, onChanged, onClose }: { api: Api; session: Session; group?: GroupInfo; mark?: ProjectMark; pin?: string; onChanged: () => void; onClose: () => void }) {
+export function ProjectSheet({ api, session, group, mark, pin, onChanged, onOpenPane, onClose }: { api: Api; session: Session; group?: GroupInfo; mark?: ProjectMark; pin?: string; onChanged: () => void; onOpenPane?: (pane: string) => void; onClose: () => void }) {
   useTetherZone()
   const [project, setProject] = useState<ProjectState | null>(null)
   const [text, setText] = useState('')
@@ -239,6 +240,9 @@ export function ProjectSheet({ api, session, group, mark, pin, onChanged, onClos
           <button type="button" className="primary" disabled={pending || instructionsVoiceBusy || !dirty} onClick={() => void post('instructions', { text }, false)}>{pending && dirty ? 'Saving…' : 'Save'}</button>
         </div>
       </section>
+
+      <ProjectOutcomes api={api} project={project.id} session={session} group={group} onChanged={onChanged}
+        onOpenPane={onOpenPane ? paneId => { onOpenPane(paneId); onClose() } : undefined} />
 
       <section className="settings-group" aria-labelledby="project-files"><h3 id="project-files">Pinned files</h3>
         {project.pins.length ? <ul className="project-list">{project.pins.map(item => <li key={item.name}>

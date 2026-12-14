@@ -1,0 +1,358 @@
+"""Tests for standing outcomes: store, watch integration, project context, HTTP API and CLI."""
+import unittest_isolated  # noqa: F401
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import agent_outcome_cli as cli
+import audit
+import auth
+import caller_pane
+import groups
+import outcomes
+import outcomes_api
+import paths
+import projects
+import server
+import watches
+
+PID = 'a1b2c3d4e5f6'
+STACK_PID = 'b1b2c3d4e5f6'
+
+
+class FakeChild:
+    def __init__(self):
+        self.lines = []
+        self.dead = False
+
+    def drain(self, directory):
+        lines, self.lines = self.lines, []
+        return lines
+
+    def exited(self):
+        return self.dead
+
+    def close(self):
+        return 1
+
+    def error(self, code):
+        return 'watch crashed'
+
+
+class OutcomeStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.tether = self.root / 'tether'
+        self.enterContext(patch.object(paths, 'TETHER', self.tether))
+        self.enterContext(patch.object(audit, '_folder', return_value=self.root / 'audit'))
+        self.store = outcomes.Store(self.tether)
+
+    def test_crud_validation_and_project_context(self):
+        # Reading for_project must never create the tether directory.
+        self.assertEqual(self.store.for_project(PID), [])
+        self.assertFalse(self.tether.exists())
+
+        # Validation rejects bad inputs.
+        for bad in (
+            {'project': 'not-hex', 'title': 'T', 'goal': 'G'},
+            {'project': PID, 'title': '', 'goal': 'G'},
+            {'project': PID, 'title': 'A\nB', 'goal': 'G'},
+            {'project': PID, 'title': 'T', 'goal': '   '},
+            {'project': PID, 'title': 'T', 'goal': 'G', 'scope': 'global'},
+            {'project': PID, 'title': 'T', 'goal': 'G', 'agent': 'other'},
+            {'project': PID, 'title': 'T', 'goal': 'G', 'auto_wake': 'yes'},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(outcomes.OutcomeError):
+                self.store.add(bad, now=100)
+
+        created = self.store.add({
+            'project': PID,
+            'scope': 'project',
+            'title': 'Keep screens working',
+            'goal': 'Capture fixtures and test writes when CLIs update.',
+            'access': 'python3 scripts/agent_screen_watch.py status',
+        }, now=100)
+        self.assertEqual(created['id'], 'O1')
+        self.assertEqual(created['status'], 'unknown')
+        self.assertTrue(created['auto_wake'])
+
+        edited = self.store.edit('O1', {'title': 'Agent screen updates', 'auto_wake': False}, now=110)
+        self.assertEqual(edited['title'], 'Agent screen updates')
+        self.assertFalse(edited['auto_wake'])
+
+        reported = self.store.report('O1', 'holding', 'All 3 agents pass', now=120)
+        self.assertEqual(reported['status'], 'holding')
+        self.assertEqual(reported['status_summary'], 'All 3 agents pass')
+        self.assertEqual(reported['last_check_at'], 120)
+
+        broken = self.store.mark_broken('O1', 'agent-update agent=claude from=2.1.346 to=2.1.347', now=130)
+        self.assertEqual(broken['status'], 'broken')
+        self.assertEqual(broken['last_broken_at'], 130)
+        self.assertIn('2.1.347', broken['status_summary'])
+
+        # Project render and has_context pick up the standing outcome.
+        self.assertTrue(projects.has_context(PID, self.root))
+        prompt = projects.render(PID, home=self.root)
+        self.assertIn('## Standing outcomes', prompt)
+        self.assertIn('O1: Agent screen updates (broken)', prompt)
+        self.assertIn('agent_screen_watch.py status', prompt)
+
+        # Stack outcome renders under Stack outcomes too.
+        self.store.add({
+            'project': STACK_PID,
+            'scope': 'stack',
+            'title': 'Keep docs green',
+            'goal': 'Links stay valid.',
+        }, now=140)
+        stack_prompt = projects.render(PID, home=self.root, group={'pid': STACK_PID, 'name': 'Docs'})
+        self.assertIn('### Stack outcomes', stack_prompt)
+        self.assertIn('O2: Keep docs green', stack_prompt)
+
+        removed = self.store.remove('O1')
+        self.assertEqual(removed['id'], 'O1')
+        self.assertIsNone(self.store.get('O1'))
+
+
+class OutcomeWatchIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(paths, 'TETHER', self.root / 'tether'))
+        self.enterContext(patch.object(paths, 'CACHE', self.root / 'cache'))
+        self.enterContext(patch.object(audit, '_folder', return_value=self.root / 'audit'))
+        self.outcome_store = outcomes.Store(self.root / 'tether')
+        self.watch_store = watches.Store(self.root / 'cache' / 'watches')
+        self.now = 1000
+        self.tmux = '23:42'
+        self.entry = dict(id='%12', agent='claude', thread='first', writable=True,
+                          transcript='known.jsonl', tmux_session='$1')
+        self.entries = [self.entry]
+        self.state = 'Idle'
+        self.submit = Mock()
+        self.launch = Mock(side_effect=lambda *_: FakeChild())
+
+    @contextmanager
+    def tracked(self, entry, text, label, kind):
+        yield text
+
+    def make_runner(self, *, on_parked_wake=None):
+        runner = watches.Runner(
+            self.watch_store,
+            entries=lambda: self.entries,
+            fresh=lambda: self.entries,
+            tmux_id=lambda: self.tmux,
+            status=lambda _: {'state': self.state},
+            fresh_status=lambda _: {'state': self.state},
+            lock=threading.Lock(),
+            submit_locked=self.submit,
+            track=self.tracked,
+            send_gap=6,
+            clock=lambda: self.now,
+            launch=self.launch,
+            on_event=outcomes_api.on_watch_event(self.outcome_store),
+            on_parked_wake=on_parked_wake,
+        )
+        self.addCleanup(runner.stop)
+        return runner
+
+    def test_outcome_watch_event_marks_broken_and_wakes_live_tab(self):
+        outcome = self.outcome_store.add({
+            'project': PID, 'title': 'Agent updates', 'goal': 'Test screens on update.',
+        }, now=self.now)
+        watch = self.watch_store.add(
+            {'name': 'Agent updates', 'cmd': 'echo event', 'min_gap': 60},
+            watches._owner(self.entry, self.tmux), str(self.root), self.now, outcome_id=outcome['id'])
+        self.outcome_store.set_watch(outcome['id'], watch['id'], now=self.now)
+        self.outcome_store.report(outcome['id'], 'holding', 'All good', now=self.now)
+
+        runner = self.make_runner()
+        self.assertTrue(runner.claim())
+        runner.tick()
+        child = runner.child[watch['id']][0]
+        child.lines = ['agent-update agent=claude from=2.1.346 to=2.1.347']
+        runner.tick()
+
+        updated = self.outcome_store.get('O1')
+        self.assertEqual(updated['status'], 'broken')
+        self.assertIn('2.1.347', updated['status_summary'])
+        self.submit.assert_called_once()
+        prompt = self.submit.call_args.args[0]
+        self.assertIn('[Tether watch W1 "Agent updates"] Outcome O1 broke: 1 new event(s).', prompt)
+        self.assertIn('tether outcome show O1', prompt)
+        self.assertIn('tether outcome report O1', prompt)
+        self.assertTrue(watches.antigravity_prompt({'agent': 'antigravity'}, prompt))
+
+    def test_parked_outcome_watch_spawns_and_adopts_new_tab(self):
+        outcome = self.outcome_store.add({
+            'project': PID, 'title': 'Agent updates', 'goal': 'Test screens on update.', 'auto_wake': True,
+        }, now=self.now)
+        watch = self.watch_store.add(
+            {'name': 'Agent updates', 'cmd': 'echo event', 'min_gap': 60},
+            watches._owner(self.entry, self.tmux), str(self.root), self.now, outcome_id=outcome['id'])
+        self.outcome_store.set_watch(outcome['id'], watch['id'], now=self.now)
+
+        spawned_calls = []
+
+        def fake_parked_wake(snap, directory, lock):
+            spawned_calls.append((snap['id'], snap['outcome_id']))
+            return {'pane': '%99', 'tmux': self.tmux, 'agent': 'claude', 'thread': None}
+
+        runner = self.make_runner(on_parked_wake=fake_parked_wake)
+        self.assertTrue(runner.claim())
+        runner.tick()
+        child = runner.child[watch['id']][0]
+        # Owner tab closes; watch becomes parked after PARK_AFTER seconds.
+        self.entries = []
+        runner.tick()
+        self.now += watches.PARK_AFTER + 1
+        child.lines = ['agent-update agent=codex from=0.177.3 to=0.178.0']
+        runner.tick()
+
+        self.assertEqual(spawned_calls, [('W1', 'O1')])
+        reloaded = next(w for w in self.watch_store.list() if w['id'] == 'W1')
+        self.assertEqual(reloaded['pane'], '%99')
+        self.assertEqual(reloaded['delivered'], 1)
+        self.assertEqual(reloaded['written'], 1)
+        self.assertEqual(self.outcome_store.get('O1')['status'], 'broken')
+
+
+class OutcomeApiTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(paths, 'TETHER', self.root / 'tether'))
+        self.enterContext(patch.object(paths, 'CACHE', self.root / 'cache'))
+        self.enterContext(patch.object(audit, '_folder', return_value=self.root / 'audit'))
+        self.enterContext(patch.object(auth, 'session_value', return_value='credential'))
+        self.enterContext(patch.object(auth, 'MODE', 'token'))
+        self.enterContext(patch.object(auth, 'tailscale_signed_in', return_value=False))
+        self.enterContext(patch.object(server, 'watch_tmux_id', return_value='7:8'))
+        self.entry = dict(id='%3', agent='claude', thread='11111111-2222-4333-8444-555555555555',
+                          cwd=str(self.root), tmux_session='$1', pane_name='Main')
+        self.enterContext(patch.object(server, 'fresh_sessions', return_value=[self.entry]))
+        self.enterContext(patch.object(server, 'current_sessions', return_value=[self.entry]))
+        self.enterContext(patch.object(server, 'tab_folder', return_value=str(self.root)))
+        self.verify = self.enterContext(patch.object(caller_pane, 'verify'))
+        self.enterContext(patch.object(projects, 'session_project', return_value=(PID, 'Tether')))
+        self.enterContext(patch.object(groups, 'group_of_pane', return_value=('$1', {'id': 'g12345678', 'name': 'Screens', 'project': STACK_PID})))
+        self.enterContext(patch.object(groups, 'context', return_value=STACK_PID))
+
+    def request(self, method, body=None, *, query='', cli=False, headers=None):
+        handler = object.__new__(server.Handler)
+        handler.path = outcomes.PATH + (f'?{query}' if query else '')
+        handler.command = method
+        handler.client_address = ('127.0.0.1', 4321)
+        data = json.dumps(body).encode() if body is not None else b''
+        handler.rfile = io.BytesIO(data)
+        handler.headers = {'Cookie': f'{auth.COOKIE}=credential', 'Host': '127.0.0.1:7683',
+                           'Origin': 'http://127.0.0.1:7683', 'X-Codex-Mobile': '1', 'Content-Length': str(len(data))}
+        if cli:
+            handler.headers.update({'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%3', 'X-Tether-Hook': 'credential'})
+        handler.headers.update(headers or {})
+        handler.respond = Mock()
+        (handler.do_POST if method == 'POST' else handler.do_GET)()
+        return handler.respond.call_args.args
+
+    def test_browser_security_boundary_and_crud(self):
+        # Browser cannot set watch_cmd.
+        status, _ = self.request('POST', {'action': 'add', 'project': PID, 'title': 'X', 'goal': 'Y', 'watch_cmd': 'id'})
+        self.assertEqual(status, 403)
+        # Missing auth / CSRF fails.
+        self.assertEqual(self.request('GET', headers={'Cookie': ''})[0], 401)
+        self.assertEqual(self.request('POST', {'action': 'add', 'project': PID, 'title': 'X', 'goal': 'Y'},
+                                      headers={'X-Codex-Mobile': ''})[0], 403)
+        # Browser creates outcome cleanly without watch_cmd.
+        status, created = self.request('POST', {
+            'action': 'add', 'project': PID, 'scope': 'project', 'title': 'Keep CI green',
+            'goal': 'Fix red builds.', 'access': 'gh run list',
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(created['id'], 'O1')
+        self.assertIsNone(created['watch'])
+        # GET lists by project.
+        status, listed = self.request('GET', query=f'project={PID}')
+        self.assertEqual(status, 200)
+        self.assertEqual([row['id'] for row in listed['outcomes']], ['O1'])
+        # Edit and remove work.
+        status, edited = self.request('POST', {'action': 'edit', 'id': 'O1', 'title': 'CI green'})
+        self.assertEqual((status, edited['title']), (200, 'CI green'))
+        status, removed = self.request('POST', {'action': 'remove', 'id': 'O1'})
+        self.assertEqual((status, removed['removed']), (200, True))
+
+    def test_cli_add_with_watch_show_report_attach_and_remove(self):
+        status, created = self.request('POST', {
+            'action': 'add', 'scope': 'stack', 'title': 'Agent updates',
+            'goal': 'Verify screens on CLI updates.', 'access': 'scripts/agent_screen_watch.py',
+            'watch_cmd': 'echo event', 'cwd': str(self.root), 'min_gap': 120,
+        }, cli=True)
+        self.assertEqual(status, 200)
+        self.assertEqual((created['id'], created['scope'], created['project']), ('O1', 'stack', STACK_PID))
+        self.assertEqual(created['watch']['id'], 'W1')
+        self.assertTrue(created['watch']['tab_alive'])
+        self.assertEqual(created['watch']['pane_name'], 'Main')
+
+        # Browser can toggle the linked watch on/off.
+        status, off = self.request('POST', {'action': 'watch', 'id': 'O1', 'op': 'off'})
+        self.assertEqual((status, off['watch']['state']), (200, 'off'))
+        status, on = self.request('POST', {'action': 'watch', 'id': 'O1', 'op': 'on'})
+        self.assertEqual((status, on['watch']['state']), (200, 'backoff'))
+
+        # CLI report updates standing status.
+        status, rep = self.request('POST', {'action': 'report', 'id': 'O1', 'status': 'holding', 'summary': 'Verified'}, cli=True)
+        self.assertEqual((status, rep['status'], rep['status_summary']), (200, 'holding', 'Verified'))
+
+        # CLI show returns watch logs.
+        status, shown = self.request('POST', {'action': 'show', 'id': 'O1', 'n': 10}, cli=True)
+        self.assertEqual(status, 200)
+        self.assertIn('logs', shown)
+
+        # CLI list returns caller's project & stack outcomes.
+        status, listed = self.request('POST', {'action': 'list'}, cli=True)
+        self.assertEqual((status, [row['id'] for row in listed['outcomes']]), (200, ['O1']))
+
+        # Removing outcome removes linked watch by default.
+        status, rem = self.request('POST', {'action': 'remove', 'id': 'O1'}, cli=True)
+        self.assertEqual((status, rem['removed'], rem['watch_removed']), (200, True, True))
+        self.assertEqual(watches.Store().list(), [])
+        kinds = {entry['kind'] for entry in audit.query()['entries']}
+        self.assertTrue({'outcome.add', 'outcome.report', 'outcome.remove'} <= kinds)
+
+    def test_browser_start_tab_spawns_and_adopts_watch(self):
+        status, created = self.request('POST', {
+            'action': 'add', 'scope': 'project', 'title': 'Agent updates',
+            'goal': 'Verify screens.', 'watch_cmd': 'echo event', 'cwd': str(self.root),
+        }, cli=True)
+        self.assertEqual(status, 200)
+        with patch.object(outcomes_api.delegate, 'validate'), \
+                patch.object(outcomes_api.delegate, 'start', return_value=('%44', 'O1 Agent updates')) as start_mock, \
+                patch.object(outcomes_api.undo, 'record_tab_start'), \
+                patch.object(outcomes_api.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='', stderr='')):
+            status, started = self.request('POST', {'action': 'start-tab', 'id': 'O1', 'session': '$1'})
+        self.assertEqual(status, 201)
+        self.assertEqual(started['pane'], '%44')
+        start_mock.assert_called_once()
+        watch = watches.Store().list()[0]
+        self.assertEqual(watch['pane'], '%44')
+        self.assertEqual(outcomes.Store().get('O1')['status'], 'checking')
+
+    def test_cli_client_formatting_and_exit_codes(self):
+        opener = Mock()
+        opener.open.return_value = io.StringIO(json.dumps({
+            'outcomes': [{'id': 'O1', 'status': 'holding', 'title': 'Screens', 'scope': 'project',
+                          'status_summary': 'ok', 'watch': {'id': 'W1', 'state': 'running'}}]
+        }))
+        with patch.dict(os.environ, {'TMUX_PANE': '%3'}), \
+                patch.object(cli.agent_tab_cli, 'connection', return_value=(opener, 'req')), \
+                redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            code = cli.main(['list'])
+        self.assertEqual(code, 0)
+        self.assertIn('O1 [holding] Screens (project, watch W1 (running)) — ok', out.getvalue())
+
+
+if __name__ == '__main__':
+    unittest.main()

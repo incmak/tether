@@ -20,6 +20,7 @@ export interface Watch {
   delivered: number
   written: number
   last_error: string
+  outcome_id?: string | null
 }
 
 const STATE_TEXT: Record<Watch['state'], string> = {
@@ -83,7 +84,7 @@ export function Watches({ api }: { api: Api }) {
         return <li key={watch.id} className="watch-row" data-state={watch.state}>
           <label className="switch-row">
             <span>
-              <strong>{watch.name} <span className="watch-id">{watch.id}</span></strong>
+              <strong>{watch.name} <span className="watch-id">{watch.id}{watch.outcome_id ? ` · Outcome ${watch.outcome_id}` : ''}</span></strong>
               <small className="watch-state">{STATE_TEXT[watch.state]}</small>
               <small>{watchSummary(watch, now)}</small>
               <code className="watch-cmd" title={`Runs in ${watch.cwd}`}>{watch.cmd}</code>
