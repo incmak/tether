@@ -277,10 +277,9 @@ def main(argv=None):
             print(f'{verb} {count} finished items to DONE.md. The backlog: {before:,} -> {after:,} characters.')
         else:
             agent = args.agent or guess_agent()
-            line = backlog.mark_done(args.item, project, args.result, source(agent), *tab_identity(agent))
+            ready = []
+            line = backlog.mark_done(args.item, project, args.result, source(agent), *tab_identity(agent), ready=ready)
             print(f'Done: {backlog.brief(line)}')
-            number = backlog.ID.search(line)
-            ready = backlog.ready_after(f'B{number[1]}') if number else []
             if ready:
                 print('Ready now, nothing else to wait on:\n' + '\n'.join(f'- {item}' for item in ready))
     except (ProjectError, OSError) as exc:

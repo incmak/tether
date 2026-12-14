@@ -27,7 +27,7 @@ import { OutboxFeedback } from './OutboxFeedback'
 // The app's one backlog (server: backlog.py). People use the checklist or the text; agents use a command. Every save
 // carries the version the person last saw. A checklist change applies itself again to a newer file, so only rewriting
 // the text ever asks which version to keep.
-interface Saved { text: string; version: string; limit: number; next_id?: number; command?: string }
+interface Saved { text: string; version: string; limit: number; next_id?: number; command?: string; archived_done?: string[] }
 const POLL_MS = 3000, SAVE_MS = 800, UNDO_MS = 8000, RETRIES = 5
 const PATH = BACKLOG_PATH
 /** A refused save says why. Anything else means the server could not be reached. */
@@ -184,7 +184,7 @@ function ItemRow({ item, actions, links, sending, locked, editing, setEditing, t
           <ChevronRight size={13} className={notesOpen ? 'open' : ''} aria-hidden="true" />Details · {notes.length}</button>}
       </div>
       {!editing && <span className="backlog-actions">
-        {!item.done && actions.onSend && <button type="button" className="icon-button backlog-send-btn" aria-label={`Send ${item.text} to an agent`} title="Send to an agent" disabled={locked || !item.ref} onClick={() => actions.onSend!(item)}><Send size={14} /></button>}
+        {!item.done && actions.onSend && <button type="button" className="icon-button backlog-send-btn" aria-label={`Send ${item.text} to an agent`} title={item.waiting?.length ? `Waits on ${item.waiting.join(', ')}. Send it once that is done.` : 'Send to an agent'} disabled={locked || !item.ref || !!item.waiting?.length} onClick={() => actions.onSend!(item)}><Send size={14} /></button>}
         {!item.done && <button type="button" className="icon-button" aria-label={`Reword ${item.text}`} title="Reword" disabled={locked} onClick={() => { setWording(item.text); setEditing(item.id) }}><Pencil size={14} /></button>}
         <button type="button" className="icon-button" aria-label={`Delete ${item.text}`} title="Delete" disabled={locked} onClick={() => actions.onDelete(item)}><Trash2 size={14} /></button>
       </span>}
@@ -265,8 +265,8 @@ function ItemDetail({ item, project, actions, links, locked, sending, feedback, 
     <div className="backlog-detail-field"><span>Added by</span>{item.source ? <SourceTag source={item.source} links={links} /> : <span>You</span>}</div>
     {!!item.needs?.length && <section className="backlog-detail-part backlog-detail-needs" aria-labelledby="backlog-detail-needs">
       <h4 id="backlog-detail-needs"><Hourglass size={13} aria-hidden="true" />{item.waiting?.length ? 'Waits on' : 'Needed'}</h4>
-      <p className="backlog-detail-note">{item.done || !item.waiting?.length
-        ? `${item.needs.join(', ')}: done or gone, so nothing holds it.`
+      <p className="backlog-detail-note">{item.done ? `${item.needs.join(', ')}.` : !item.waiting?.length
+        ? `${item.needs.join(', ')}: done, so nothing holds it.`
         : `${item.waiting.join(', ')}. Agents start this item only after ${item.waiting.length === 1 ? 'it is' : 'they are'} done.`
           + (item.needs.length > item.waiting.length ? ` Done already: ${item.needs.filter(ref => !item.waiting!.includes(ref)).join(', ')}.` : '')}</p>
     </section>}
@@ -285,7 +285,7 @@ function ItemDetail({ item, project, actions, links, locked, sending, feedback, 
     </section>}
     {!item.target && !item.needs?.length && !steps.length && !notes.length && <p className="backlog-detail-none">No notes yet. Agents add the why and the files under the item.</p>}
     {!editing && <div className="backlog-detail-actions">
-      {!item.done && actions.onSend && <button type="button" className="secondary" disabled={locked || !item.ref} onClick={() => actions.onSend!(item)}><Send size={14} aria-hidden="true" />Send to an agent</button>}
+      {!item.done && actions.onSend && <button type="button" className="secondary" disabled={locked || !item.ref || !!item.waiting?.length} onClick={() => actions.onSend!(item)}><Send size={14} aria-hidden="true" />Send to an agent</button>}
       {!item.done && <button type="button" className="secondary" disabled={locked} onClick={reword}><Pencil size={14} aria-hidden="true" />Reword</button>}
       <button type="button" className="secondary danger-text" disabled={locked} onClick={() => actions.onDelete(item)}><Trash2 size={14} aria-hidden="true" />Delete</button>
     </div>}
@@ -669,7 +669,7 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     event.preventDefault()
     if (!itemVoice && item.trim() && change(addItem(item))) { reveal.current = `- [ ] ${item.trim().replace(/\s*\n\s*/g, ' ')}\n`; setItem('') }
   }
-  const rows = parseBacklog(shown)
+  const rows = parseBacklog(shown, saved?.archived_done)
   const allItems = rows.filter((row): row is Item => row.kind === 'item')
   const done = allItems.filter(row => row.done)
   const groups = openGroups(rows)
@@ -829,7 +829,7 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   const showRow = (row: Item | Note) => row.kind === 'note'
     ? <NoteRow key={row.id} note={row} />
     : <ItemRow key={row.id} item={row} actions={actions} links={links} locked={locked}
-        sending={sendFor === row.id && !row.done && !(detailOpen && itemKey(row) === selected) ? sendPanel(row) : undefined} editing={editingRow === row.id} setEditing={setEditingRow} typed={typedRow} dragged={drag?.item.id === row.id}
+        sending={sendFor === row.id && !row.done && !row.waiting?.length && !(detailOpen && itemKey(row) === selected) ? sendPanel(row) : undefined} editing={editingRow === row.id} setEditing={setEditingRow} typed={typedRow} dragged={drag?.item.id === row.id}
         drop={drag?.target === row.id && drag.item.id !== row.id ? (drag.after ? 'after' : 'before') : undefined} reorder={reorder} query={view.query} project={itemProject.get(row.id) ?? ''}
         onOpen={page ? openDetail : undefined} selected={detailOpen && itemKey(row) === selected} />
   const clearDone = () => {
@@ -961,7 +961,7 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
     {detailItem !== undefined && <ItemDetail key={selected} item={detailItem} project={detailItem ? projectGroups(rows).find(group => group.items.some(row => row.id === detailItem.id))?.name ?? '' : ''}
       actions={actions} links={links} locked={locked} typed={typedRow} onClose={closeDetail} overlay={overlay} headingRef={detailHeading}
       onAdd={text => change(addItem(text))} feedback={overlay ? feedback : undefined}
-      sending={detailItem && sendFor === detailItem.id && !detailItem.done ? sendPanel(detailItem) : undefined} />}
+      sending={detailItem && sendFor === detailItem.id && !detailItem.done && !detailItem.waiting?.length ? sendPanel(detailItem) : undefined} />}
   </div>
 }
 

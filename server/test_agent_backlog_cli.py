@@ -335,22 +335,31 @@ class BacklogCliTests(unittest.TestCase):
         self.assertEqual(self.text().count('Needs:'), 1)
         for bad, why in ((('needs', 'B3', 'B9'), 'No item B9'), (('needs', 'B3', 'B3'), 'cannot wait on itself'),
                          (('needs', 'B2', 'B3'), 'B2 -> B3 -> B2'), (('needs', 'B3', 'banana'), 'not an item ID'),
-                         (('needs', 'B3'), '--none'), (('add', 'Four', '--needs', 'B77'), 'No item B77')):
+                         (('needs', 'B3'), '--none'), (('add', 'Four', '--needs', 'B77'), 'No item B77'),
+                         (('needs', 'B3', ','), 'Name at least one item ID'), (('add', 'Four', '--needs', ' , '), '--none')):
             code, _, err = self.run_cli(*bad)
             self.assertEqual(code, 1, bad)
             self.assertIn(why, err, bad)
         self.assertNotIn('Four', self.text())
-        # a detail that reads like a Needs line stays a plain detail
+        # a detail that reads like a Needs line stays a plain detail; a note that only mentions an ID is no wait
         self.run_cli('detail', 'B1', 'Needs: B2')
         self.assertIn('  * Needs: B2\n', self.text())
+        self.run_cli('detail', 'B1', 'Needs: access to B2 logs')
+        self.assertIn('  - Needs: access to B2 logs\n', self.text())
         self.assertNotIn('waits on', self.run_cli('list')[1].split('B1 One')[1].split('\n')[0])
-        # another tab's claim freezes the list; this tab's own claim does not
+        # any claim freezes the list: another tab's, and this tab's own until it releases the item
         backlog.start('B2', 'codex · pane %99', 'tether', pane='%99')
         code, _, err = self.run_cli('needs', 'B2', 'B1')
         self.assertEqual(code, 1)
         self.assertIn('in progress by codex · pane %99', err)
+        self.assertEqual(self.run_cli('start', 'B1')[0], 0)
+        code, _, err = self.run_cli('needs', 'B1', 'B2')
+        self.assertEqual(code, 1)
+        self.assertIn('in progress by this tab', err)
+        self.assertIn('release B1 first', err)
+        self.assertEqual(self.run_cli('release', 'B1')[0], 0)
         self.assertEqual(self.run_cli('needs', 'B3', '--none'), (0, 'Waits on nothing: B3 Three\n', ''))
-        self.assertNotIn('- Needs:', self.text())
+        self.assertNotIn('- Needs: B', self.text())
         # a finished item cannot change what it waits on; an archived item can be needed and counts as done
         self.run_cli('done', 'B1')
         self.assertEqual(self.run_cli('needs', 'B1', 'B3')[0], 1)
@@ -381,6 +390,33 @@ class BacklogCliTests(unittest.TestCase):
             self.assertTrue(out.startswith('pick:'), out)
             self.assertNotIn('Top', out)
         self.assertIn('[waits on B1]', backlog.summary('tether')[0][0])
+
+    def test_a_deleted_or_cancelled_needed_item_readies_nothing_and_the_ui_learns_archived_ones(self):
+        """B1458 handoff: an item that is cancelled makes nothing ready. Only a ticked item, in the list or in DONE.md,
+        counts as done; the UI cannot read DONE.md, so read() names the needed IDs archived there."""
+        backlog.add('Base')
+        backlog.add('Archived base')
+        backlog.add('Top', needs=['B1', 'B2'])
+        backlog.mark_done('B2')
+        backlog.archive_done()
+        self.assertNotIn('Archived base', self.text())
+        self.assertEqual(backlog.read()['archived_done'], ['B2'])
+        self.assertIn('[waits on B1]', self.run_cli('list')[1])
+        state = backlog.read()
+        kept = '\n'.join(line for line in state['text'].split('\n') if not line.startswith('- [ ] Base'))
+        backlog.save(kept, state['version'])
+        self.assertNotIn('#B1\n', self.text())
+        self.assertTrue(self.run_cli('show', 'B3')[1].endswith('Waits on B1.\n'))
+        code, _, err = self.run_cli('start', 'B3')
+        self.assertEqual(code, 1)
+        self.assertIn('B3 waits on B1', err)
+        # done fills its ready list under the same lock as the tick
+        backlog.add('Next')
+        backlog.add('After next', needs=['B4'])
+        ready = []
+        backlog.mark_done('B4', ready=ready)
+        self.assertEqual(ready, ['B5 After next'])
+        self.assertEqual(backlog.read()['archived_done'], ['B2'])
 
 
 if __name__ == '__main__':

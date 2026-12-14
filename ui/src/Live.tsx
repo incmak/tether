@@ -689,14 +689,15 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
       if ('error' in bound) return bound
       const { pane } = bound
       if (pane.agent !== 'claude' && pane.agent !== 'codex') return { error: `No Claude or Codex chat called ${chat}.` }
-      const data = await live.current.api<{ text: string; command?: string }>(BACKLOG_PATH)
-      const open = parseBacklog(data.text).filter((row): row is Item => row.kind === 'item' && !row.done)
+      const data = await live.current.api<{ text: string; command?: string; archived_done?: string[] }>(BACKLOG_PATH)
+      const open = parseBacklog(data.text, data.archived_done).filter((row): row is Item => row.kind === 'item' && !row.done)
       const words = String(wanted ?? '').trim()
       const ref = /^#?b\s*(\d+)$/i.exec(words)
       const found = ref ? open.filter(item => item.ref === `B${ref[1]}`) : open.filter(item => item.text.toLowerCase().includes(words.toLowerCase()))
       if (!words || !found.length) return { error: `No open backlog item matches ${wanted}.` }
       if (found.length > 1) return { error: `Several items match: ${found.slice(0, 3).map(item => item.ref).join(', ')}. Ask which one.` }
       const item = found[0]
+      if (item.waiting?.length) return { error: `${item.ref} waits on ${item.waiting.join(', ')}, which ${item.waiting.length === 1 ? 'is' : 'are'} not done. Send another item.` }
       const delivery = await flow.current.deliver(pane, itemPrompt(item, data.command), bound.thread)
       const who = [pane.agent, `pane ${pane.id}`, `chat ${bound.thread}`].join(' · ')
       await live.current.api(`${BACKLOG_PATH}-start`, { item: item.ref, who }).catch(() => null)

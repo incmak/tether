@@ -29,7 +29,8 @@ const ID = /\s+#B([0-9]+)\s*$/
 const TOP = /^[-*] \[[ xX]\] /
 const STATUS = /^\s+- (Doing|Done): (.*)$/
 const TARGET = /^\s+- Target:(?: (.*))?$/
-const NEEDS = /^\s+- Needs:(?: (.*))?$/
+// Only the exact record, "  - Needs: B3, B4", is a wait (B1458). A note like "Needs: access to B1 logs" stays a note.
+const NEEDS = /^\s+- Needs: (B[0-9]+(?:, B[0-9]+)*)$/
 const DONE_STAMP = /^(\d{4}-\d{2}-\d{2})(?:[ T](\d{1,2}:\d{2})(?: ([+-]\d{2}:?\d{2})(?=$|\s))?)?/
 const indented = (line: string | undefined) => !!line && line.trim() !== '' && /^\s/.test(line)
 
@@ -109,7 +110,9 @@ export function keptLength(text: string): number {
   return size
 }
 
-export function parseBacklog(text: string): Row[] {
+/** archivedDone: the needed IDs the server found ticked in DONE.md (its archived_done). An item waits on each need
+ * that is not done: open, or gone from the list without being done (deleted), as the server decides (B1458). */
+export function parseBacklog(text: string, archivedDone: readonly string[] = []): Row[] {
   const rows: Row[] = []
   const seen = new Map<string, number>()
   let item: Item | null = null
@@ -121,7 +124,7 @@ export function parseBacklog(text: string): Row[] {
       if (status) { item.status = status; return }
       const needs = NEEDS.exec(raw)
       if (needs) {
-        item.needs = [...new Set([...(needs[1] ?? '').matchAll(/\bB([0-9]+)\b/g)].map(found => `B${Number(found[1])}`))]
+        item.needs = [...new Set([...needs[1].matchAll(/B([0-9]+)/g)].map(found => `B${Number(found[1])}`))]
         return
       }
       const target = TARGET.exec(raw)
@@ -144,8 +147,8 @@ export function parseBacklog(text: string): Row[] {
       rows.push({ kind: 'note', id, line, raw, text: raw.trim().replace(HEADING, ''), heading: HEADING.test(raw) })
     }
   })
-  const open = new Set(rows.flatMap(row => row.kind === 'item' && !row.done && row.ref ? [row.ref] : []))
-  for (const row of rows) if (row.kind === 'item' && row.needs?.length && !row.done) row.waiting = row.needs.filter(ref => open.has(ref))
+  const done = new Set([...archivedDone, ...rows.flatMap(row => row.kind === 'item' && row.done && row.ref ? [row.ref] : [])])
+  for (const row of rows) if (row.kind === 'item' && row.needs?.length && !row.done) row.waiting = row.needs.filter(ref => !done.has(ref))
   return rows
 }
 

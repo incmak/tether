@@ -109,14 +109,18 @@ assert.equal(
 )
 console.log('Backlog: parsing, add, tick, reword, delete, undo, move, groups, IDs, status and target passed')
 
-test('A Needs line lists what an item waits on; only open items in the list hold it (B1458)', () => {
-  const text = '- [ ] Base #B1\n- [x] Done one #B2\n- [ ] Top #B3\n  - Needs: B1, B2, B9\n  - why\n  * Needs: B1\n- [x] Old top #B4\n  - Needs: B1\n'
-  const rows = plain(b.parseBacklog(text))
+test('A Needs line lists what an item waits on; only a done item frees it (B1458)', () => {
+  const text = '- [ ] Base #B1\n- [x] Done one #B2\n- [ ] Top #B3\n  - Needs: B1, B2, B8, B9\n  - why\n  * Needs: B1\n'
+    + '  - Needs: access to B1 logs\n- [x] Old top #B4\n  - Needs: B1\n'
+  const rows = plain(b.parseBacklog(text, ['B8']))
   const top = rows.find(row => row.ref === 'B3')
-  assert.deepEqual(top.needs, ['B1', 'B2', 'B9'])
-  assert.deepEqual(top.waiting, ['B1'], 'a ticked item (B2) or one not in the list (B9: archived or deleted) does not hold it')
-  assert.deepEqual(top.details.map(detail => detail.text), ['why', 'Needs: B1'], 'an escaped star line stays a detail')
+  assert.deepEqual(top.needs, ['B1', 'B2', 'B8', 'B9'])
+  assert.deepEqual(top.waiting, ['B1', 'B9'], 'open B1 and deleted B9 hold it; ticked B2 and archived-done B8 do not')
+  assert.deepEqual(top.details.map(detail => detail.text), ['why', 'Needs: B1', 'Needs: access to B1 logs'],
+    'an escaped star line and a note that only mentions an ID stay details')
   assert.equal(rows.find(row => row.ref === 'B4').waiting, undefined, 'a finished item waits on nothing')
-  const ready = plain(b.parseBacklog(text.replace('- [ ] Base #B1', '- [x] Base #B1')))
+  assert.deepEqual(plain(b.parseBacklog(text)).find(row => row.ref === 'B3').waiting, ['B1', 'B8', 'B9'],
+    'without the server list, an archived item counts as not done')
+  const ready = plain(b.parseBacklog(text.replace('- [ ] Base #B1', '- [x] Base #B1').replace(', B9', ''), ['B8']))
   assert.deepEqual(ready.find(row => row.ref === 'B3').waiting, [])
 })
