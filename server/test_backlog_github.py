@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import socket
 import subprocess
 import tempfile
 import threading
@@ -22,13 +23,17 @@ import paths
 from projects import ProjectError
 
 REPO = 'octo/app'
+REAL_SEARCH_NAMES = sync._search_names
+REAL_ADDRESSES = sync._addresses
 
 
 class FakeGitHub:
     """Issues and comments of one repository, through the gh api arguments the module sends. A clock gives each change
-    its own updated_at, as GitHub does, and comments honor since."""
+    its own updated_at, as GitHub does, and comments honor since. `gh auth token` gives a token for the signed-in
+    account (me); each api call acts as the account of the token it sends, and must send one."""
     def __init__(self, me='mak-bot'):
         self.me, self.issues, self.comments, self.calls, self.fail = me, {}, {}, [], set()
+        self.events, self.tokens = {}, 0
         self.next_id, self.clock, self.hold = 100, 0, False
 
     def tick(self):
@@ -39,6 +44,7 @@ class FakeGitHub:
         self.issues[number] = {'number': number, 'state': state, 'state_reason': None, 'updated_at': self.tick(),
                                **({'pull_request': {'merged_at': None}} if pr else {})}
         self.comments[number] = []
+        self.events[number] = []
 
     def comment(self, number, body, who='friend', association='COLLABORATOR'):
         self.next_id += 1
@@ -47,33 +53,56 @@ class FakeGitHub:
                                       'author_association': association, 'created_at': at, 'updated_at': at})
         self.issues[number]['updated_at'] = at
 
-    def __call__(self, args, input=None, **_):
+    def event(self, number, kind, who='friend'):
+        self.next_id += 1
+        self.events[number].append({'id': self.next_id, 'event': kind, 'actor': {'login': who},
+                                    'created_at': self.issues[number]['updated_at']})
+
+    def __call__(self, args, input=None, env=None, **_):
         if args[:1] != ['gh']:
             raise OSError('blocked')  # tmux and the rest fail, as in the agent command's tests
-        assert args[:3] == ['gh', 'api', '--method'], args
-        method, path = args[3], args[4]
+        if args[:3] == ['gh', 'auth', 'token']:
+            self.tokens += 1
+            if self.me is None:  # gh's answer when no account is signed in
+                return SimpleNamespace(returncode=1, stdout='', stderr='no oauth token found for github.com')
+            return SimpleNamespace(returncode=0, stdout=f'tok-{self.me}\n', stderr='')
+        assert args[:5] == ['gh', 'api', '--hostname', 'github.com', '--method'], args  # never GH_HOST's host
+        assert (env or {}).get('GH_TOKEN', '').startswith('tok-'), 'every api call sends the pinned token'
+        who = env['GH_TOKEN'][4:]
+        method, path = args[5], args[6]
         self.calls.append((method, path, json.loads(input) if input else None))
         if method in self.fail:
             return SimpleNamespace(returncode=1, stdout='', stderr='HTTP 502: bad gateway')
         if 'rate' in self.fail:
             return SimpleNamespace(returncode=1, stdout='', stderr='gh: API rate limit exceeded for user (HTTP 403)')
         if path == 'user':
-            return self.ok({'login': self.me})
+            return self.ok({'login': who})
         parts = path.split('?')[0].split('/')
         assert parts[:3] == ['repos', *REPO.split('/')], path
         number = int(parts[4])
         if len(parts) == 5 and method == 'GET':
-            return self.ok(self.issues[number])
+            return self.ok({**self.issues[number], 'comments': len(self.comments[number])})
         if len(parts) == 5 and method == 'PATCH':
             self.issues[number].update(json.loads(input), updated_at=self.tick())
+            if self.issues[number]['state'] == 'closed':
+                self.event(number, 'closed', who)
             return self.ok(self.issues[number])
+        if parts[5] == 'events' and method == 'GET':
+            page = int(dict(pair.split('=') for pair in path.split('?')[1].split('&'))['page'])
+            done = self.ok(self.events[number][(page - 1) * 100:page * 100])
+            if '--include' in args:  # as gh prints it: the status, the headers, a blank line, the body
+                last = max(1, -(-len(self.events[number]) // 100))
+                link = (f'Link: <https://api.github.com/repositories/1/issues/{number}/events?per_page=100&page={last}>;'
+                        ' rel="last"\n' if last > 1 else '')  # \r\n reaches Python as \n in text mode
+                done.stdout = f'HTTP/2.0 200 OK\nContent-Type: application/json\n{link}\n' + done.stdout
+            return done
         if parts[5] == 'comments' and method == 'GET':
             query = dict(pair.split('=') for pair in path.split('?')[1].split('&'))
             rows = [row for row in self.comments[number] if row['updated_at'] > query.get('since', '')]  # as documented
             page = int(query['page'])
             return self.ok(rows[(page - 1) * 100:page * 100])
         if parts[5] == 'comments' and method == 'POST':
-            self.comment(number, json.loads(input)['body'], self.me, 'OWNER')
+            self.comment(number, json.loads(input)['body'], who, 'OWNER')
             return self.ok(self.comments[number][-1])
         raise AssertionError(f'unexpected gh call {method} {path}')
 
@@ -91,9 +120,14 @@ class GitHubSyncTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.github = FakeGitHub()
         self.github.issue(7)
+        self.dns = {'github.com': ['140.82.112.3']}  # no test reaches real DNS
+        self.search = []  # the DNS search domains
         for patch in (mock.patch.object(paths, 'TETHER', Path(temp.name)),
                       mock.patch.object(sync.subprocess, 'run', self.github),
-                      mock.patch.object(sync, '_host_names', return_value=['workbox.corp.example', 'workbox'])):
+                      mock.patch.object(sync, '_host_names', return_value=['workbox.corp.example', 'workbox']),
+                      mock.patch.object(sync, '_search_names', side_effect=lambda: self.search),
+                      mock.patch.object(sync, '_addresses', side_effect=lambda name: self.dns.get(name.rstrip('.'), [])),
+                      ):
             patch.start()
             self.addCleanup(patch.stop)
         backlog.add('Fix the thing', '(claude · pane %3 · chat abc123)', details=['an old private note'])
@@ -464,7 +498,7 @@ class GitHubSyncTests(unittest.TestCase):
         real = self.github.__call__
 
         def slow_patch(args, input=None, **kw):
-            if args[3] == 'PATCH':
+            if args[5:6] == ['PATCH']:
                 real(args, input, **kw)
                 raise subprocess.TimeoutExpired(args, 30)
             return real(args, input, **kw)
@@ -516,17 +550,620 @@ class GitHubSyncTests(unittest.TestCase):
         sync.link('B1', f'{REPO}#7', 'mak-bot')
         sync.link('B2', f'{REPO}#8', 'mak-bot')
         self.github.fail.add('rate')
-        stop, real, runs = threading.Event(), sync.sync, []
+        real, runs, clock = sync.sync, [], [100.0]
+        # Poll is 10 s, pause starts at 60 s (to 160.0) then doubles to 120 s (to 280.0): 130/159 and 220 stay paused.
+        ticks = [100.0, 130.0, 159.0, 160.0, 220.0]
+
+        class ClockStop:
+            def wait(self, _):
+                if not ticks:
+                    return True
+                clock[0] = ticks.pop(0)
+                return False
 
         def counted(key, **kw):
-            runs.append(key)
+            runs.append((clock[0], key))
             return real(key, **kw)
-        warn = mock.patch.object(sync.audit, '_warn', side_effect=lambda *_: stop.set())
-        with mock.patch.object(sync, 'sync', side_effect=counted), warn:
-            sync.watch(stop, check=0.01, poll=3600)
-        self.assertEqual(runs, ['B1'])
+        with mock.patch.object(sync, 'sync', side_effect=counted), \
+                mock.patch.object(sync.time, 'monotonic', side_effect=lambda: clock[0]), \
+                mock.patch.object(sync.audit, '_warn'):
+            sync.watch(ClockStop(), check=1, poll=10)
+        self.assertEqual(runs, [(100.0, 'B1'), (160.0, 'B1')])
         self.assertIsInstance(sync.sync_all()['B1'], list)
         self.assertNotIn('B2', sync.sync_all())
+
+
+
+    # B1496: the round-3 findings of B1459.
+
+    def patch_fails(self, applied):
+        real = self.github.__call__
+
+        def patch(args, input=None, **kw):
+            if args[5:6] == ['PATCH']:
+                if applied:
+                    real(args, input, **kw)
+                return SimpleNamespace(returncode=1, stdout='', stderr='HTTP 502: bad gateway')
+            return real(args, input, **kw)
+        return mock.patch.object(sync.subprocess, 'run', patch)
+
+    def patches(self):
+        return [c for c in self.github.calls if c[0] == 'PATCH']
+
+    def test_a_timed_out_close_that_did_not_land_is_sent_again(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.mark_done('B1', result='shipped')
+        real = self.github.__call__
+
+        def lost_patch(args, input=None, **kw):
+            if args[5:6] == ['PATCH']:
+                raise subprocess.TimeoutExpired(args, 30)  # never reached GitHub
+            return real(args, input, **kw)
+        with mock.patch.object(sync.subprocess, 'run', lost_patch), self.assertRaises(sync.Unsure):
+            sync.sync('B1')
+        self.assertIn('closing', sync.load()['B1'])  # pending, not closed
+        self.assertEqual(sync.sync('B1', dry_run=True), [f'Would close {REPO}#7 as completed.'])
+        self.assertEqual(sync.sync('B1'), [f'Closed {REPO}#7.'])
+        self.assertEqual(self.github.issues[7]['state'], 'closed')
+        self.assertNotIn('closing', sync.load()['B1'])
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+        self.assertEqual(len(self.patches()), 1)
+
+    def test_a_502_after_the_close_landed_keeps_a_later_reopen(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.mark_done('B1', result='shipped')
+        with self.patch_fails(applied=True), self.assertRaises(sync.SyncError):
+            sync.sync('B1')
+        self.github.issues[7].update(state='open', state_reason='reopened', updated_at=self.github.tick())
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+        self.assertEqual(self.github.issues[7]['state'], 'open')
+        self.assertEqual(len(self.patches()), 1)
+        self.assertNotIn('closing', sync.load()['B1'])
+
+    def test_a_refused_close_is_sent_again(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.mark_done('B1', result='shipped')
+        with self.patch_fails(applied=False), self.assertRaises(sync.SyncError):
+            sync.sync('B1')
+        self.assertEqual(self.github.issues[7]['state'], 'open')
+        self.assertEqual(sync.sync('B1'), [f'Closed {REPO}#7.'])
+        self.assertEqual(self.github.posts(), ['Done: shipped'])
+
+    def test_an_account_switch_during_a_sync_still_posts_as_the_linked_account(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.add_detail('B1', 'first note')
+        backlog.add_detail('B1', 'second note')
+        real, posts = self.github.__call__, []
+
+        def switch(args, input=None, **kw):
+            done = real(args, input, **kw)
+            if args[5:6] == ['POST']:
+                posts.append(1)
+                self.github.me = 'other-account'  # gh auth switch between two posts
+            return done
+        tokens = self.github.tokens
+        with mock.patch.object(sync.subprocess, 'run', switch):
+            sync.sync('B1')
+        self.assertEqual(len(posts), 2)
+        self.assertEqual({c['user']['login'] for c in self.github.comments[7]}, {'mak-bot'})
+        self.assertEqual(self.github.tokens - tokens, 1)  # one token for the whole sync
+        backlog.add_detail('B1', 'third note')
+        with self.assertRaisesRegex(sync.SyncError, 'other-account'):
+            sync.sync('B1')  # the next sync reads the new token and refuses
+        self.assertEqual(len(self.github.posts()), 2)
+
+    def test_no_gh_sign_in_refuses_without_quoting_its_output(self):
+        self.github.me = None
+        with self.assertRaisesRegex(sync.SyncError, 'not signed in'):
+            sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.assertEqual(sync.load(), {})
+
+    def test_short_chat_ids_and_private_hosts_on_any_domain_are_scrubbed(self):
+        self.assertEqual(sync.scrub('see chat a1 and chat x-y, chat 7'), 'see [chat] and [chat], [chat]')
+        self.assertEqual(sync.scrub('the chat app and chat tab'), 'the chat app and chat tab')
+        self.dns.update({'build.mycorp.dev': ['10.0.3.4'], 'vpn.example.org': ['100.101.2.3'],
+                         'api.example.org': ['93.184.215.14']})
+        self.assertEqual(sync.scrub('build.mycorp.dev and vpn.example.org, not api.example.org or github.com/x'),
+                         '[host] and [host], not api.example.org or github.com/x')
+        self.assertEqual(sync.scrub('fixed in backlog_github.py'), 'fixed in backlog_github.py')  # no address
+        self.search = ['acme.lan2.io']
+        self.assertEqual(sync.scrub('on db1.acme.lan2.io'), 'on [host]')
+
+    def test_a_host_dns_does_not_answer_in_time_refuses_the_post(self):
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        with mock.patch.object(sync, 'DNS_WAIT', 0.2), \
+                mock.patch.object(sync, '_addresses', side_effect=lambda name: stop.wait(5) and []):
+            with self.assertRaisesRegex(sync.Unsure, 'Nothing was posted'):
+                sync.scrub('on slow.mycorp.dev')
+
+    # B1496 round 1 of its review.
+
+    def test_long_chat_ids_go_whole(self):
+        long_id = 'a1b2' * 30
+        self.assertEqual(sync.scrub(f'tab · chat {long_id}xyz and chat {long_id}x'), 'tab · [chat] and [chat]')
+
+    def test_names_are_looked_up_each_time_after_user_at_and_with_one_label(self):
+        self.dns['build.mycorp.dev'] = ['93.184.215.14']
+        self.assertEqual(sync.scrub('on build.mycorp.dev'), 'on build.mycorp.dev')
+        self.dns['build.mycorp.dev'] = ['10.0.3.4']  # moved to a private address: no stale public answer
+        self.assertEqual(sync.scrub('on build.mycorp.dev'), 'on [host]')
+        self.search = ['corp.test']  # one label is asked only under the search domains
+        self.dns.update({'ip-10-0-0-5.corp.test': ['10.0.0.5'], 'devhost.corp.test': ['192.168.1.9']})
+        self.assertEqual(sync.scrub('ssh me@devhost or ip-10-0-0-5, see B1496 and 0x10'),
+                         'ssh me@[host] or [host], see B1496 and 0x10')
+
+    def test_a_close_and_reopen_before_a_lost_close_does_not_settle_it(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.github.hold = True  # all in one second
+        self.github.issues[7].update(state='closed', updated_at=self.github.tick())
+        self.github.event(7, 'closed', 'mak-bot')
+        self.github.issues[7].update(state='open', state_reason='reopened')
+        self.github.event(7, 'reopened')
+        backlog.mark_done('B1', result='shipped')
+        real = self.github.__call__
+
+        def lost_patch(args, input=None, **kw):
+            if args[5:6] == ['PATCH']:
+                raise subprocess.TimeoutExpired(args, 30)  # never reached GitHub
+            return real(args, input, **kw)
+        with mock.patch.object(sync.subprocess, 'run', lost_patch), self.assertRaises(sync.Unsure):
+            sync.sync('B1')
+        self.assertEqual(sync.sync('B1'), [f'Closed {REPO}#7.'])
+        self.assertEqual(self.github.issues[7]['state'], 'closed')
+
+    def test_a_link_reads_only_the_last_comment_page(self):
+        for _ in range(5001):
+            self.github.next_id += 1
+            self.github.comments[7].append({'id': self.github.next_id, 'body': 'x', 'user': {'login': 'friend'},
+                                            'author_association': 'COLLABORATOR', 'created_at': 'a', 'updated_at': 'a'})
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.assertEqual(sync.load()['B1']['after'], self.github.next_id)
+        self.assertEqual([c[1].split('&page=')[1] for c in self.github.calls if 'comments' in c[1]], ['51'])
+
+    # B1496 round 2 of its review.
+
+    def test_a_dns_failure_refuses_and_only_a_no_such_name_passes(self):
+        def fails(code):
+            def lookup(name, *_):
+                raise socket.gaierror(code, 'x')
+            return mock.patch.object(sync.socket, 'getaddrinfo', lookup)
+        with mock.patch.object(sync, '_addresses', REAL_ADDRESSES):
+            with fails(socket.EAI_AGAIN), self.assertRaisesRegex(sync.Unsure, 'Nothing was posted'):
+                sync.scrub('on build.mycorp.dev')
+            with fails(socket.EAI_FAIL), self.assertRaises(sync.Unsure):
+                sync.scrub('on build.mycorp.dev')
+            with fails(socket.EAI_NONAME):
+                self.assertEqual(sync.scrub('on build.mycorp.dev'), 'on build.mycorp.dev')
+
+    def test_internationalized_host_names_are_checked(self):
+        self.search = ['corp.test']
+        self.dns.update({'bücher.mycorp.dev': ['10.0.0.7'], 'büro-7.corp.test': ['10.0.0.8']})
+        self.assertEqual(sync.scrub('on Bücher.mycorp.dev and büro-7'), 'on [host] and [host]')
+
+    def test_plain_words_never_reach_dns(self):
+        asked, self.search = [], ['corp.test']
+        with mock.patch.object(sync, '_addresses', side_effect=lambda name: asked.append(name) or []):
+            sync.scrub('the two-way sync posts Fixed notes for café owners, see x.py, B1496 and me@box')
+        self.assertEqual(sorted(asked), ['b1496.corp.test.', 'box.corp.test.', 'x.py.', 'x.py.corp.test.'])
+
+    def test_a_comment_deleted_during_the_link_keeps_the_boundary(self):
+        for n in range(101):
+            self.github.comment(7, f'old {n}')
+        real = self.github.__call__
+
+        def delete_after_count(args, input=None, **kw):
+            done = real(args, input, **kw)
+            if args[5:7] == ['GET', f'repos/{REPO}/issues/7']:
+                self.github.comments[7].pop(0)  # deleted after GitHub counted 101
+            return done
+        with mock.patch.object(sync.subprocess, 'run', delete_after_count):
+            sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.assertEqual(sync.load()['B1']['after'], self.github.comments[7][-1]['id'])
+        sync.sync('B1')
+        self.assertNotIn('GitHub @friend', self.text())
+
+    def test_a_long_event_history_still_closes(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        for _ in range(6000):
+            self.github.event(7, 'labeled')
+        backlog.mark_done('B1', result='shipped')
+        real = self.github.__call__
+
+        def lost_patch(args, input=None, **kw):
+            if args[5:6] == ['PATCH']:
+                raise subprocess.TimeoutExpired(args, 30)
+            return real(args, input, **kw)
+        with mock.patch.object(sync.subprocess, 'run', lost_patch), self.assertRaises(sync.Unsure):
+            sync.sync('B1')
+        self.assertEqual(sync.sync('B1'), [f'Closed {REPO}#7.'])
+        self.assertEqual(self.github.issues[7]['state'], 'closed')
+        pages = [c[1].split('&page=')[1] for c in self.github.calls if '/events' in c[1]]
+        self.assertLessEqual(len(pages), 9)  # page 1 for the Link header, the last page and one past it, per read
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+
+    def test_a_long_event_history_keeps_a_reopen_after_a_close_that_landed(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        for _ in range(6000):
+            self.github.event(7, 'labeled')
+        backlog.mark_done('B1', result='shipped')
+        with self.patch_fails(applied=True), self.assertRaises(sync.SyncError):
+            sync.sync('B1')
+        self.github.issues[7].update(state='open', state_reason='reopened', updated_at=self.github.tick())
+        self.github.event(7, 'reopened')
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+        self.assertEqual(len(self.patches()), 1)
+
+    # B1496 round 3 of its review.
+
+    def test_ssh_targets_are_checked(self):
+        self.search = ['corp.test']
+        self.dns['buildhost.corp.test'] = ['10.0.0.9']
+        self.assertEqual(sync.scrub('reproduce with ssh buildhost, then scp -P 22 buildhost:x .'),
+                         'reproduce with ssh [host], then scp -P 22 [host]:x .')
+        self.assertEqual(sync.scrub('the buildhost word alone is prose'), 'the buildhost word alone is prose')
+
+    def test_a_close_by_someone_else_after_the_mark_does_not_settle_a_lost_close(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        for _ in range(99):
+            self.github.event(7, 'labeled')
+        backlog.mark_done('B1', result='shipped')
+        real = self.github.__call__
+
+        def lost_patch(args, input=None, **kw):
+            if args[5:6] == ['PATCH']:  # someone closes and reopens, filling a new page, and our close is lost
+                self.github.event(7, 'closed', 'friend')
+                self.github.event(7, 'reopened', 'friend')
+                raise subprocess.TimeoutExpired(args, 30)
+            return real(args, input, **kw)
+        with mock.patch.object(sync.subprocess, 'run', lost_patch), self.assertRaises(sync.Unsure):
+            sync.sync('B1')
+        self.assertEqual(sync.sync('B1'), [f'Closed {REPO}#7.'])
+        self.assertEqual(self.github.issues[7]['state'], 'closed')
+
+    def test_events_added_after_the_last_page_was_named_are_read(self):
+        for _ in range(100):
+            self.github.event(7, 'labeled')
+        real = self.github.__call__
+
+        def grow(args, input=None, **kw):
+            done = real(args, input, **kw)
+            if '--include' in args:
+                self.github.event(7, 'labeled')  # page 2 appears after page 1 named page 1 the last
+            return done
+        with mock.patch.object(sync.subprocess, 'run', grow):
+            self.assertEqual(sync._newest_event(REPO, 7, None, 'tok-mak-bot'), self.github.next_id)
+
+    def test_search_domains_come_from_resolv_conf(self):
+        conf = '# x\nsearch ap-south-1.compute.internal tailx.ts' '.net\nnameserver 127.0.0.53\ndomain acme.lan2.io\n'
+        with mock.patch.object(sync, '_read', return_value=conf), \
+                mock.patch.object(sync, '_search_names', REAL_SEARCH_NAMES):
+            self.assertEqual(sync._search_names(), ['acme.lan2.io', 'ap-south-1.compute.internal', 'tailx.ts' '.net'])
+            found = sync._search_domains()
+        self.assertEqual([bool(p.search('on db1.acme.lan2.io')) for p in found], [True, False, False])
+        self.assertFalse(any(p.search('acme.lan2.iox and 127.0.0.53') for p in found))
+
+    def test_a_comment_in_the_links_own_second_is_pulled(self):
+        self.github.comment(7, 'old talk')
+        self.github.hold = True  # the link and the next comment share one second
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.github.comment(7, 'same second')
+        sync.sync('B1')
+        self.assertIn('GitHub @friend: same second', self.text())
+        self.assertNotIn('old talk', self.text())
+        self.assertEqual(sync.load()['B1']['after'], 101)
+
+    # B1497: ssh argv scrubbing without DNS, prose off DNS, and accepted lost-close limit.
+
+    def test_ssh_options_and_targets_are_scrubbed_without_dns(self):
+        asked, self.search = [], ['corp.test']
+        cases = [
+            ('ssh -L 8080:localhost:80 buildhost', 'ssh -L 8080:localhost:80 [host]'),
+            ('ssh -p 22 -i ~/.ssh/id_ed25519 -o StrictHostKeyChecking=no buildhost',
+             'ssh -p 22 -i [path] -o StrictHostKeyChecking=no [host]'),
+            ('ssh -p22 -fNL 8080:localhost:80 buildhost', 'ssh -p22 -fNL 8080:localhost:80 [host]'),
+            ('ssh -t buildhost uptime', 'ssh -t [host] uptime'),
+            ('ssh -J bastion buildhost', 'ssh -J [host] [host]'),
+            ('ssh -- buildhost', 'ssh -- [host]'),
+            ('run `ssh buildhost` then exit', 'run `ssh [host]` then exit'),
+            ('sftp -P 2222 user@buildhost:x', 'sftp -P 2222 user@[host]:x'),
+            ('mosh --port 60001 buildhost', 'mosh --port 60001 [host]'),
+            ('rsync -avz -e "ssh -p 22" . buildhost:/srv/app', 'rsync -avz -e "ssh -p 22" . [host]:[path]'),
+            ('ssh 10.0.0.5', 'ssh [address]'),
+        ]
+        with mock.patch.object(sync, '_addresses', side_effect=lambda name: asked.append(name) or []):
+            for raw, expected in cases:
+                self.assertEqual(sync.scrub(raw), expected, raw)
+        self.assertEqual(asked, [])
+
+    def test_prose_after_ssh_never_reaches_dns(self):
+        asked, self.search = [], ['corp.test']
+        lines = [
+            'ssh authentication for customers',
+            'SSH authentication for customers',
+            'the ssh config and my ssh keys',
+            'ssh tunnel drops on sleep',
+            'over ssh, it works',
+            'ssh-keygen -t rsa',
+        ]
+        with mock.patch.object(sync, '_addresses', side_effect=lambda name: asked.append(name) or []):
+            for line in lines:
+                self.assertEqual(sync.scrub(line), line, line)
+        self.assertEqual(asked, [])
+        # Prose after ssh still uses the existing word rules for host-shaped tokens only.
+        self.dns['build.mycorp.dev'] = ['10.0.3.4']
+        with mock.patch.object(sync, '_addresses',
+                               side_effect=lambda name: asked.append(name) or self.dns.get(name.rstrip('.'), [])):
+            self.assertEqual(sync.scrub('ssh authentication for build.mycorp.dev'),
+                             'ssh authentication for [host]')
+        self.assertEqual(sorted(asked), ['build.mycorp.dev.', 'build.mycorp.dev.corp.test.'])
+
+    def test_a_linked_login_close_and_reopen_after_the_mark_keeps_the_reopen(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.mark_done('B1', result='shipped')
+        real = self.github.__call__
+
+        def lost_patch(args, input=None, **kw):
+            if args[5:6] == ['PATCH']:  # linked account manually closed and reopened in the timeout window
+                self.github.event(7, 'closed', 'mak-bot')
+                self.github.event(7, 'reopened', 'mak-bot')
+                raise subprocess.TimeoutExpired(args, 30)
+            return real(args, input, **kw)
+        with mock.patch.object(sync.subprocess, 'run', lost_patch), self.assertRaises(sync.Unsure):
+            sync.sync('B1')
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+        self.assertEqual(self.github.issues[7]['state'], 'open')
+        self.assertEqual(len(self.patches()), 0)
+
+    # B1497 review round 1.
+
+    def test_a_delayed_close_followed_by_a_reopen_during_retry_does_not_reclose(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.mark_done('B1', result='shipped')
+        real = self.github.__call__
+
+        def lost_patch(args, input=None, **kw):
+            if args[5:6] == ['PATCH']:
+                raise subprocess.TimeoutExpired(args, 30)  # in-flight, delayed on GitHub
+            return real(args, input, **kw)
+        with mock.patch.object(sync.subprocess, 'run', lost_patch), self.assertRaises(sync.Unsure):
+            sync.sync('B1')
+        self.assertIn('closing', sync.load()['B1'])
+        backlog.add_detail('B1', 'follow-up note')
+        delayed_landed = []
+
+        def delayed_during_retry(args, input=None, **kw):
+            done = real(args, input, **kw)
+            # While the retry posts the new note, the timed-out PATCH finally lands and a teammate reopens.
+            if args[5:6] == ['POST'] and not delayed_landed:
+                delayed_landed.append(1)
+                self.github.event(7, 'closed', 'mak-bot')
+                self.github.event(7, 'reopened', 'friend')
+                self.github.issues[7].update(state='open', state_reason='reopened', updated_at=self.github.tick())
+            return done
+        with mock.patch.object(sync.subprocess, 'run', delayed_during_retry):
+            self.assertEqual(sync.sync('B1'), ['Posted: follow-up note'])
+        self.assertEqual(self.github.issues[7]['state'], 'open')
+        self.assertEqual(len(self.patches()), 0)
+        self.assertNotIn('closing', sync.load()['B1'])
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+
+        # When a retry does resend, it uses that same single event read to establish the next pending mark.
+        backlog.add('Second close')
+        self.github.issue(8)
+        sync.link('B2', f'{REPO}#8', 'mak-bot')
+        backlog.mark_done('B2', result='shipped')
+        with mock.patch.object(sync.subprocess, 'run', lost_patch), self.assertRaises(sync.Unsure):
+            sync.sync('B2')
+        self.github.event(8, 'labeled')
+        expected_mark = self.github.next_id
+        before_events = sum(1 for _, path, _ in self.github.calls if '/issues/8/events' in path)
+        with mock.patch.object(sync.subprocess, 'run', lost_patch), self.assertRaises(sync.Unsure):
+            sync.sync('B2')
+        after_events = sum(1 for _, path, _ in self.github.calls if '/issues/8/events' in path)
+        self.assertEqual(after_events - before_events, 1)  # one event read, not reconcile + _newest_event
+        self.assertEqual(sync.load()['B2']['closing'], expected_mark)
+
+    def test_event_recovery_counts_events_above_mark_not_empty_pages(self):
+        # 4,900 events above mark (49 full pages + 1 empty tail page) with no close must not refuse.
+        for _ in range(4900):
+            self.github.event(7, 'labeled')
+        self.assertEqual(sync._closed_after(REPO, 7, 0, 'mak-bot', None, 'tok-mak-bot'),
+                         ('open', self.github.next_id))
+        # 5,000 events above mark with the matching close as the oldest event (page 1) must find it.
+        self.github.issue(8)
+        self.github.event(8, 'closed', 'mak-bot')
+        for _ in range(4999):
+            self.github.event(8, 'labeled')
+        self.assertEqual(sync._closed_after(REPO, 8, 0, 'mak-bot', None, 'tok-mak-bot'),
+                         ('closed', self.github.next_id))
+        # Exactly 5,000 events above a nonzero mark (50 older events before it) with no close must succeed.
+        self.github.issue(10)
+        for _ in range(50):
+            self.github.event(10, 'labeled')
+        mark = self.github.next_id
+        for _ in range(5000):
+            self.github.event(10, 'labeled')
+        self.assertEqual(sync._closed_after(REPO, 10, mark, 'mak-bot', None, 'tok-mak-bot'),
+                         ('open', self.github.next_id))
+        # 5,001 events above mark with no matching close exceeds the limit and refuses.
+        self.github.issue(9)
+        for _ in range(5001):
+            self.github.event(9, 'labeled')
+        with self.assertRaisesRegex(sync.SyncError, 'more than 5000 events.*The close remains pending'):
+            sync._closed_after(REPO, 9, 0, 'mak-bot', None, 'tok-mak-bot')
+
+    # B1497 review round 2.
+
+    def test_a_delayed_close_during_multi_page_recovery_defers_and_keeps_reopen(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        for _ in range(150):
+            self.github.event(7, 'labeled')
+        mark = self.github.next_id
+        backlog.mark_done('B1', result='shipped')
+        real = self.github.__call__
+
+        def lost_patch(args, input=None, **kw):
+            if args[5:6] == ['PATCH']:
+                raise subprocess.TimeoutExpired(args, 30)  # delayed in flight
+            return real(args, input, **kw)
+        with mock.patch.object(sync.subprocess, 'run', lost_patch), self.assertRaises(sync.Unsure):
+            sync.sync('B1')
+        self.assertEqual(sync.load()['B1']['closing'], mark)
+        # Push events onto page 3 so recovery reads page 3 (tail) and then fetches older page 2.
+        for _ in range(101):
+            self.github.event(7, 'labeled')
+        injected = []
+
+        def land_while_reading_older_page(args, input=None, **kw):
+            done = real(args, input, **kw)
+            if args[5:6] == ['GET'] and 'events?per_page=100&page=2' in args[6] and not injected:
+                injected.append(1)
+                self.github.event(7, 'closed', 'mak-bot')
+                self.github.event(7, 'reopened', 'friend')
+                self.github.issues[7].update(state='open', state_reason='reopened', updated_at=self.github.tick())
+            return done
+        with mock.patch.object(sync.subprocess, 'run', land_while_reading_older_page):
+            report = sync.sync('B1')
+        self.assertTrue(any('Deferred closing' in line for line in report), report)
+        self.assertEqual(len(self.patches()), 0)
+        self.assertEqual(self.github.issues[7]['state'], 'open')
+        self.assertEqual(sync.load()['B1']['closing'], mark)  # pending mark preserved for the next sync
+        # Next sync sees the delayed close on the tail, clears pending, and leaves the reopen standing.
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+        self.assertEqual(len(self.patches()), 0)
+        self.assertEqual(self.github.issues[7]['state'], 'open')
+        self.assertNotIn('closing', sync.load()['B1'])
+
+    def test_tail_growth_guard_excludes_initial_full_page(self):
+        for _ in range(100):
+            self.github.event(7, 'labeled')
+        real = self.github.__call__
+
+        def add_on_first_read(number, count):
+            added = []
+
+            def run(args, input=None, **kw):
+                done = real(args, input, **kw)
+                if '--include' in args and not added:
+                    added.append(1)
+                    for _ in range(count):
+                        self.github.event(number, 'labeled')
+                return done
+            return run
+        # 100 existing events + exactly 5,000 added after page 1 must succeed.
+        with mock.patch.object(sync.subprocess, 'run', add_on_first_read(7, 5000)):
+            self.assertEqual(sync._newest_event(REPO, 7, None, 'tok-mak-bot'), self.github.next_id)
+        # 100 existing events + 5,001 added after page 1 exceeds the limit and refuses.
+        self.github.issue(8)
+        for _ in range(100):
+            self.github.event(8, 'labeled')
+        with mock.patch.object(sync.subprocess, 'run', add_on_first_read(8, 5001)), \
+                self.assertRaisesRegex(sync.SyncError, 'got more than 5000 events.*The close remains pending'):
+            sync._newest_event(REPO, 8, None, 'tok-mak-bot')
+
+    def test_recovery_refusal_after_pull_and_post_says_close_remains_pending(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        backlog.mark_done('B1', result='shipped')
+        real = self.github.__call__
+
+        def lost_patch(args, input=None, **kw):
+            if args[5:6] == ['PATCH']:
+                raise subprocess.TimeoutExpired(args, 30)
+            return real(args, input, **kw)
+        with mock.patch.object(sync.subprocess, 'run', lost_patch), self.assertRaises(sync.Unsure):
+            sync.sync('B1')
+        self.github.comment(7, 'pulled before refusal')
+        backlog.add_detail('B1', 'posted before refusal')
+        for _ in range(5001):
+            self.github.event(7, 'labeled')
+        with self.assertRaises(sync.SyncError) as ctx:
+            sync.sync('B1')
+        self.assertIn('The close remains pending.', str(ctx.exception))
+        self.assertNotIn('Nothing was synced', str(ctx.exception))
+        self.assertIn('GitHub @friend: pulled before refusal', self.text())
+        self.assertIn('posted before refusal', self.github.posts())
+        self.assertIn('closing', sync.load()['B1'])
+
+    # B1497 review round 3 (finding 1).
+
+    def test_backticked_ssh_commands_with_remote_args_are_scrubbed_without_dns(self):
+        asked, self.search = [], ['corp.test']
+        cases = [
+            ('`ssh buildhost uptime`', '`ssh [host] uptime`'),
+            ('run `cd app && ssh buildhost uptime` to check', 'run `cd app && ssh [host] uptime` to check'),
+            ('``ssh buildhost uptime``', '``ssh [host] uptime``'),
+            ('`ssh buildhost uptime` and ssh authentication for customers',
+             '`ssh [host] uptime` and ssh authentication for customers'),
+        ]
+        with mock.patch.object(sync, '_addresses', side_effect=lambda name: asked.append(name) or []):
+            for raw, expected in cases:
+                self.assertEqual(sync.scrub(raw), expected, raw)
+        self.assertEqual(asked, [])
+
+    def test_comma_separated_jump_lists_and_proxyjump_options_are_scrubbed_without_dns(self):
+        asked, self.search = [], ['corp.test']
+        cases = [
+            ('ssh -J bastion,relay buildhost', 'ssh -J [host],[host] [host]'),
+            ('ssh -J alice@bastion:2222,bob@relay buildhost', 'ssh -J alice@[host]:2222,bob@[host] [host]'),
+            ('ssh -o ProxyJump=bastion,relay buildhost', 'ssh -o ProxyJump=[host],[host] [host]'),
+            ('ssh -o "ProxyJump bastion,relay" buildhost', 'ssh -o "ProxyJump [host],[host]" [host]'),
+            ('ssh -o HostName=buildhost myalias', 'ssh -o HostName=[host] [host]'),
+            ('scp -J bastion,relay user@buildhost:x .', 'scp -J [host],[host] user@[host]:x .'),
+            ('scp -o ProxyJump=bastion,relay user@buildhost:x .',
+             'scp -o ProxyJump=[host],[host] user@[host]:x .'),
+            ('rsync -avz -e "ssh -J bastion,relay" user@buildhost:/srv/app .',
+             'rsync -avz -e "ssh -J [host],[host]" user@[host]:[path] .'),
+            ('rsync -avz user@buildhost:a,b .', 'rsync -avz user@[host]:a,b .'),
+        ]
+        with mock.patch.object(sync, '_addresses', side_effect=lambda name: asked.append(name) or []):
+            for raw, expected in cases:
+                self.assertEqual(sync.scrub(raw), expected, raw)
+        self.assertEqual(asked, [])
+
+    # B1497 coordinator probe of scrub forms.
+
+    def test_fenced_ssh_commands_are_scrubbed_without_dns(self):
+        asked, self.search = [], ['corp.test']
+        cases = [
+            ('```\nssh buildhost uptime\n```', '```\nssh [host] uptime\n```'),
+            ('```bash\nssh buildhost uptime\n```\nssh authentication for customers is broken',
+             '```bash\nssh [host] uptime\n```\nssh authentication for customers is broken'),
+            ('~~~\nssh buildhost uptime\n~~~', '~~~\nssh [host] uptime\n~~~'),
+            ('ran ssh buildhost to check', 'ran ssh buildhost to check'),
+            ('ssh authentication for customers is broken', 'ssh authentication for customers is broken'),
+        ]
+        with mock.patch.object(sync, '_addresses', side_effect=lambda name: asked.append(name) or []):
+            for raw, expected in cases:
+                self.assertEqual(sync.scrub(raw), expected, raw)
+        self.assertEqual(asked, [])
+
+    def test_remote_scheme_urls_are_scrubbed_without_dns(self):
+        asked, self.search = [], ['corp.test']
+        cases = [
+            ('open ssh://buildhost:22/ now', 'open ssh://[host]:22/ now'),
+            ('sftp://alice@buildhost/pub/file', 'sftp://alice@[host]/pub/file'),
+            ('scp://buildhost/pub/file', 'scp://[host]/pub/file'),
+            ('git+ssh://git@buildhost:2222/team/repo', 'git+ssh://git@[host]:2222/team/repo'),
+            ('rsync://buildhost:873/module', 'rsync://[host]:873/module'),
+            ('ssh://10.0.0.5:22/', 'ssh://[address]/'),
+        ]
+        with mock.patch.object(sync, '_addresses', side_effect=lambda name: asked.append(name) or []):
+            for raw, expected in cases:
+                self.assertEqual(sync.scrub(raw), expected, raw)
+        self.assertEqual(asked, [])
+
+    def test_scp_style_git_remotes_are_scrubbed_without_dns(self):
+        asked, self.search = [], ['corp.test']
+        with mock.patch.object(sync, '_addresses', side_effect=lambda name: asked.append(name) or []):
+            self.assertEqual(sync.scrub('git clone git@buildhost:team/repo'), 'git clone git@[host]:team/repo')
+            self.assertEqual(sync.scrub('pull from alice@buildhost:/srv/app'), 'pull from alice@[host]:[path]')
+            self.assertEqual(asked, [])
+            self.assertEqual(sync.scrub('git clone git@buildhost:team/repo.git'),
+                             'git clone git@[host]:team/repo.git')
+            self.assertNotIn('buildhost.corp.test.', asked)
+            self.assertEqual(sync.scrub('contact alice@example.com: see notes'),
+                             'contact alice@example.com: see notes')
 
 
 if __name__ == '__main__':
