@@ -99,6 +99,10 @@ assert.equal(v.detailMatched(fix, 'b7', 'tether'), false)
 const blocked = items.parseBacklog('- [ ] Deploy service #B8\n  - Blocked by B1234\n').find(row => row.ref === 'B8')
 assert.equal(v.detailMatched(blocked, 'b1234 deploy'), true, 'An ID in a longer query can match a note')
 assert.equal(v.detailMatched(blocked, 'b1234'), false, 'An ID alone matches IDs only')
+const withTarget = items.parseBacklog('## tether\n- [ ] Check 3G stall #B27\n  - Target: chat opens under 1 s on 3G\n  - see trace.json\n')
+const targetItem = withTarget.find(row => row.ref === 'B27')
+assert.deepEqual(refs(v.viewGroups(withTarget, view({ query: 'under 1 s' }))), [['tether', ['B27']]], 'Search reads the target')
+assert.equal(v.detailMatched(targetItem, 'under 1 s', 'tether'), false, 'A target match does not unfold details')
 
 // Speed: 500 items with notes (the real backlog has about 30 open), two typo words, under 10 ms.
 const big = items.parseBacklog(Array.from({ length: 500 }, (_, i) => `- [ ] Item ${i} about deploy logs and share tests #B${i + 1}\n  - note ${i}: the worker restarts after a timeout`).join('\n'))

@@ -404,6 +404,57 @@ class BacklogTests(unittest.TestCase):
         self.assertEqual(backlog.next_items('absent'), ([], []))
         self.assertEqual(backlog.read(), state)
 
+    def test_target_is_stored_replaced_and_printed_in_show_next_and_board(self):
+        backlog.add('Check 3G stall', project='tether', details=['Trace HTTP/2'], target='chat opens\nunder 1 s on 3G')
+        backlog.add('Plain item', project='tether')
+        self.assertEqual(self.text(), '## tether\n- [ ] Check 3G stall #B1\n  - Target: chat opens under 1 s on 3G\n'
+                                      '  - Trace HTTP/2\n- [ ] Plain item #B2\n')
+        self.assertEqual(backlog.show('B1'), '- [ ] Check 3G stall #B1\n  - Target: chat opens under 1 s on 3G\n  - Trace HTTP/2')
+        self.assertEqual(backlog.next_items('tether'),
+                         ([], ['B1 Check 3G stall [target: chat opens under 1 s on 3G]', 'B2 Plain item']))
+        backlog.set_priority('B1', True)
+        self.assertEqual(backlog.next_items('tether'),
+                         (['B1 Check 3G stall [target: chat opens under 1 s on 3G]'], ['B2 Plain item']))
+        # Updating the target replaces the old line (even after a blank line) and stays below Priority/Doing.
+        backlog.start('B1', 'claude · pane %9')
+        backlog.add_detail('B1', 'Measured on Pixel', 'tether', target='chat opens under 800 ms on 3G')
+        self.assertEqual(backlog.show('B1'),
+                         '- [ ] Check 3G stall #B1\n  - Doing: claude · pane %9\n  - Priority: yes\n'
+                         '  - Target: chat opens under 800 ms on 3G\n  - Trace HTTP/2\n  - Measured on Pixel')
+        cards = {card['id']: card for card in backlog.board_items()}
+        self.assertEqual(cards['B1']['target'], 'chat opens under 800 ms on 3G')
+        self.assertEqual(cards['B1']['details'], ['Priority: yes', 'Trace HTTP/2', 'Measured on Pixel'])
+        self.assertIsNone(cards['B2']['target'])
+        for call in (lambda: backlog.add('Bad', target='   '),
+                     lambda: backlog.add_detail('B2', None, 'tether'),
+                     lambda: backlog.add_detail('B2', None, 'tether', target='  ')):
+            with self.assertRaises(projects.ProjectError):
+                call()
+
+    def test_target_detail_collision_and_long_target_on_board(self):
+        # Ordinary details starting with "Target:" must never override or be deleted by explicit targets.
+        backlog.add('Check host', project='tether', target='under 1 s', details=['Target: Linux test host'])
+        backlog.add('Detail only', project='tether', details=['Target: Staging server'])
+        self.assertEqual(backlog.next_items('tether'),
+                         ([], ['B1 Check host [target: under 1 s]', 'B2 Detail only']))
+        cards = {card['id']: card for card in backlog.board_items()}
+        self.assertEqual((cards['B1']['target'], cards['B1']['details']), ('under 1 s', ['Target: Linux test host']))
+        self.assertEqual((cards['B2']['target'], cards['B2']['details']), (None, ['Target: Staging server']))
+        # Replacing the target and adding another "Target: ..." detail keeps ordinary details intact.
+        backlog.add_detail('B1', 'Target: Ubuntu 24.04', 'tether', target='under 800 ms')
+        self.assertEqual(backlog.next_items('tether'),
+                         ([], ['B1 Check host [target: under 800 ms]', 'B2 Detail only']))
+        cards = {card['id']: card for card in backlog.board_items()}
+        self.assertEqual(cards['B1']['target'], 'under 800 ms')
+        self.assertEqual(cards['B1']['details'], ['Target: Linux test host', 'Target: Ubuntu 24.04'])
+        # Work Board cards preserve the full target text (no 300-char truncation).
+        long_target = 'Measure cold open over simulated 3G across five consecutive runs with empty cache ' * 4 + 'Must finish under 2 seconds.'
+        self.assertGreater(len(long_target), 300)
+        backlog.set_target('B2', long_target, 'tether')
+        cards = {card['id']: card for card in backlog.board_items()}
+        self.assertEqual(cards['B2']['target'], long_target)
+        self.assertEqual(cards['B2']['details'], ['Target: Staging server'])
+
     def test_detail_and_done_find_one_item_in_scope(self):
         backlog.save('- [ ] Fix login (codex · chat a)\n  - first\n- [ ] Fix upload\n\n## other\n- [ ] Fix secret\n', backlog.read()['version'])
         with self.assertRaises(projects.ProjectError) as caught:

@@ -6,6 +6,7 @@ import type { Item } from './backlogItems'
 export function itemPrompt(item: Item, command?: string) {
   return [
     `Backlog item ${item.ref}: ${item.text}`,
+    ...(item.target ? [`- Target: ${item.target}`] : []),
     ...item.details.map(detail => `- ${detail.text}`),
     '',
     command ? `When it is finished, run \`${command} done ${item.ref} "what you did: the commit, PR or outcome"\`.`

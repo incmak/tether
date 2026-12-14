@@ -155,6 +155,7 @@ def main(argv=None):
     add = commands.add_parser('add', help='add an open item to this project')
     add.add_argument('--agent', choices=sorted(CHAT_ENV), help='who adds it; found from the tab when left out')
     add.add_argument('--detail', action='append', default=[], help='a line under the item: the why, the files, the case; repeat for more')
+    add.add_argument('--target', help='measurable target for this item, checked before done')
     add.add_argument('text', help=f'a short title, {TITLE} characters at most')
     reword = commands.add_parser('reword', help="change an item's title; its ID stays")
     reword.add_argument('item', help='the item ID, like B12, or part of the item text')
@@ -162,9 +163,10 @@ def main(argv=None):
     move = commands.add_parser('move', help='move an item and its details to another project')
     move.add_argument('item', help='the item ID, like B12, or part of the item text')
     move.add_argument('to', help='the project: its repository folder name, like tether; "" for the inbox')
-    detail = commands.add_parser('detail', help='add a line under an item')
+    detail = commands.add_parser('detail', help='add a line or set the measurable target on an item')
     detail.add_argument('item', help='the item ID, like B12, or part of the item text')
-    detail.add_argument('text')
+    detail.add_argument('text', nargs='?', default=None, help='detail line to add under the item')
+    detail.add_argument('--target', help='set or replace the measurable target for this item')
     priority_help = 'mark an open item as priority, or clear it with --off; run it only when the user asks'
     priority = commands.add_parser('priority', help=priority_help, description=priority_help)
     priority.add_argument('item', help='the item ID, like B12, or part of the item text')
@@ -187,7 +189,12 @@ def main(argv=None):
     done.add_argument('--agent', choices=sorted(CHAT_ENV))
     for command in (shown, add, next_item):
         command.add_argument('--project', help="the project, by its repository folder name; this tab's project when left out")
-    args = parser.parse_args(argv)
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if raw_argv[:1] == ['detail']:
+        args = detail.parse_intermixed_args(raw_argv[1:])
+        args.command = 'detail'
+    else:
+        args = parser.parse_args(raw_argv)
     project = project_name() if getattr(args, 'project', None) is None else backlog._clean(args.project)
     if args.command in ('add', 'reword') and len(' '.join(args.text.split())) > TITLE:
         print(f'Backlog error: the title is over {TITLE} characters. Write a short title; put the rest in '
@@ -199,14 +206,19 @@ def main(argv=None):
         elif args.command == 'show':
             print(backlog.show(args.item, project))
         elif args.command == 'add':
-            print(f'Added: {backlog.brief(backlog.add(args.text, source(args.agent or guess_agent()), project, args.detail))}')
+            print(f'Added: {backlog.brief(backlog.add(args.text, source(args.agent or guess_agent()), project, args.detail, target=args.target))}')
         elif args.command == 'reword':
             print(f'Reworded: {backlog.brief(backlog.reword(args.item, args.text, project))}')
         elif args.command == 'move':
             print(f'Moved to {args.to or "the inbox"}: {backlog.brief(backlog.move(args.item, args.to, project))}')
         elif args.command == 'detail':
-            backlog.add_detail(args.item, args.text, project, *tab_identity(guess_agent()))
-            print('Added the detail.')
+            backlog.add_detail(args.item, args.text, project, *tab_identity(guess_agent()), target=args.target)
+            if args.text is not None and args.target is not None:
+                print('Added the detail and set the target.')
+            elif args.target is not None:
+                print('Set the target.')
+            else:
+                print('Added the detail.')
         elif args.command == 'priority':
             line = backlog.set_priority(args.item, not args.off, project)
             print(f'Priority {"off" if args.off else "on"}: {backlog.brief(line)}')

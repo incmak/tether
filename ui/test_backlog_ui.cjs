@@ -34,6 +34,7 @@ const backlog = [
   '',
   '## tether',
   '- [ ] Fix flaky share test (codex · pane %1) #B7',
+  '  - Target: Passes 50 runs in a row under 30 s',
   '  - teardown races the HTTP worker',
   '- [ ] Add backlog search (claude · pane %2) #B12',
   '  - Doing: claude · pane %9',
@@ -772,8 +773,12 @@ async function main() {
         }
       }
 
-      // Search: every word, any case, details too. A match is marked.
+      // Search: every word, any case, details and target too. A match is marked.
       const search = sheet.getByRole('searchbox', { name: 'Search the backlog' })
+      check(`${at} target shows on the row`, (await sheet.locator('.backlog-row[data-backlog-key="B7"] .backlog-target').innerText()).includes('Passes 50 runs in a row under 30 s'))
+      await search.fill('50 runs')
+      check(`${at} search reads target`, JSON.stringify(await titles(sheet)) === JSON.stringify(['Fix flaky share test']))
+      check(`${at} target match is marked`, (await sheet.locator('.backlog-target mark').first().innerText()) === '50')
       await search.fill('TEARDOWN')
       check(`${at} search reads details`, JSON.stringify(await titles(sheet)) === JSON.stringify(['Fix flaky share test']))
       check(`${at} drag is off while searching`, !(await sheet.locator('.backlog-grip').count()))
@@ -899,10 +904,18 @@ async function main() {
       await page.goto(`${origin}/chat/?go=backlog`, { waitUntil: 'load' })
       const sheet = page.locator('dialog.backlog-page')
       await sheet.locator('.backlog-row[data-backlog-key]').first().waitFor()
+      const pane = sheet.locator('#backlog-detail')
+      const flaky = sheet.locator('button.backlog-open', { hasText: /^Fix flaky share test$/ })
+      await flaky.click()
+      await pane.waitFor()
+      check(`${at} detail pane shows target`, (await pane.locator('.backlog-detail-target').innerText()).includes('Passes 50 runs in a row under 30 s'))
+      if (!beside) {
+        await pane.getByRole('button', { name: 'Back to the list' }).click()
+        await pane.waitFor({ state: 'detached' })
+      }
       // A CSS locator: under the narrow overlay the list is hidden, and role queries skip hidden rows.
       const zebra = sheet.locator('button.backlog-open', { hasText: /^Zebra item$/ })
       await zebra.click()
-      const pane = sheet.locator('#backlog-detail')
       await pane.waitFor()
       check(`${at} the title opens the details`, (await pane.locator('#backlog-detail-title').innerText()) === 'Zebra item' && (await zebra.getAttribute('aria-current')) === 'true')
       check(`${at} details ${beside ? 'beside' : 'over'} the list`, beside

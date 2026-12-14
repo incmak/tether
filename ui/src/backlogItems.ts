@@ -8,7 +8,7 @@ export interface Detail { line: number; text: string; done?: boolean; raw: strin
 /** Who works on an item now ("Doing"), or what came of it ("Done"). Agents write these lines (server: backlog.py). */
 export interface Status { kind: 'doing' | 'done'; text: string; source?: Source; line: number; raw: string; stamp?: { day: string; time?: string; offset?: string } }
 /** ref: the item's ID, like B12, that agents and people use to name it. */
-export interface Item { kind: 'item'; id: string; line: number; raw: string; done: boolean; text: string; ref?: string; source?: Source; status?: Status; details: Detail[] }
+export interface Item { kind: 'item'; id: string; line: number; raw: string; done: boolean; text: string; ref?: string; source?: Source; status?: Status; target?: string; details: Detail[] }
 export interface Note { kind: 'note'; id: string; line: number; raw: string; text: string; heading: boolean }
 export type Row = Item | Note
 /** A change to the text. null: the line it needs is gone. */
@@ -26,6 +26,7 @@ const HEADING = /^#{1,6}\s+/
 const ID = /\s+#B([0-9]+)\s*$/
 const TOP = /^[-*] \[[ xX]\] /
 const STATUS = /^\s+- (Doing|Done): (.*)$/
+const TARGET = /^\s+- Target:(?: (.*))?$/
 const DONE_STAMP = /^(\d{4}-\d{2}-\d{2})(?:[ T](\d{1,2}:\d{2})(?: ([+-]\d{2}:?\d{2})(?=$|\s))?)?/
 const indented = (line: string | undefined) => !!line && line.trim() !== '' && /^\s/.test(line)
 
@@ -115,6 +116,12 @@ export function parseBacklog(text: string): Row[] {
     if (item && indented(raw)) {
       const status = parseStatus(raw, line)
       if (status) { item.status = status; return }
+      const target = TARGET.exec(raw)
+      if (target) {
+        const text = target[1]?.trim()
+        if (text) item.target = text
+        return
+      }
       item.details.push(check ? { line, raw, text: check[3], done: check[2] !== ' ' } : { line, raw, text: raw.trim().replace(/^[-*] /, '') })
       return
     }
