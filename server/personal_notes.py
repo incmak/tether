@@ -45,9 +45,18 @@ def _path():
     return path
 
 
+def _deleted_path():
+    base = folder()
+    path = base / 'deleted.json'
+    if base.is_symlink() or path.is_symlink():
+        raise invalid('Personal notes trash is a link. Tether does not open it.')
+    return path
+
+
 def _open_lock():
     folder().mkdir(mode=0o700, parents=True, exist_ok=True)
     _path()
+    _deleted_path()
     return os.open(folder() / '.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
 
 
@@ -65,39 +74,44 @@ def _empty():
     return {'next_id': 1, 'items': [], 'deleted': []}
 
 
+def _load_deleted():
+    path = _deleted_path()
+    if not path.exists():
+        return []
+    raw = path.read_bytes()
+    if not raw.strip():
+        return []
+    parsed = json.loads(raw.decode('utf-8'))
+    return parsed if isinstance(parsed, list) else []
+
+
 def _load():
     path = _path()
+    deleted = _load_deleted()
     if not path.exists():
-        return _empty()
+        return {'next_id': 1, 'items': [], 'deleted': deleted}
     raw = path.read_bytes()
     if len(raw) > MAX_FILE_BYTES:
         raise ProjectError(413, 'Personal notes file is too large.')
     if not raw.strip():
-        return _empty()
+        return {'next_id': 1, 'items': [], 'deleted': deleted}
     data = json.loads(raw.decode('utf-8'))
     if not isinstance(data, dict):
-        return _empty()
+        return {'next_id': 1, 'items': [], 'deleted': deleted}
     items = data.get('items') if isinstance(data.get('items'), list) else []
-    deleted = data.get('deleted') if isinstance(data.get('deleted'), list) else []
+    legacy_deleted = data.get('deleted') if isinstance(data.get('deleted'), list) else []
+    if legacy_deleted:
+        seen = {item.get('id') for item in deleted if isinstance(item, dict)}
+        deleted = deleted + [item for item in legacy_deleted if isinstance(item, dict) and item.get('id') not in seen]
     next_id = data.get('next_id')
     if not isinstance(next_id, int) or next_id < 1:
         next_id = 1
     return {'next_id': next_id, 'items': items, 'deleted': deleted}
 
 
-def _save(data, *, allow_shrink=False):
-    path = _path()
+def _atomic_write(path, payload):
     folder().mkdir(mode=0o700, parents=True, exist_ok=True)
-    limit = MAX_FILE_BYTES if allow_shrink else min(SOFT_FILE_BYTES, MAX_FILE_BYTES)
-    payload = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    if allow_shrink and len(payload) > limit:
-        # Drop oldest deleted entries so deleting active notes always succeeds at the cap.
-        while data['deleted'] and len(payload) > limit:
-            data['deleted'].pop()
-            payload = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    if len(payload) > limit:
-        raise ProjectError(413, 'Personal notes file is too large. Delete some notes first.')
-    fd, tmp = tempfile.mkstemp(dir=folder(), prefix='.notes-', suffix='.tmp')
+    fd, tmp = tempfile.mkstemp(dir=folder(), prefix=f'.{path.stem}-', suffix='.tmp')
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, 'wb') as out:
@@ -112,6 +126,16 @@ def _save(data, *, allow_shrink=False):
         except OSError:
             pass
         raise
+
+
+def _save(data, *, allow_shrink=False):
+    active_doc = {'next_id': data['next_id'], 'items': data['items']}
+    payload = json.dumps(active_doc, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    if not allow_shrink and len(payload) > MAX_FILE_BYTES:
+        raise ProjectError(413, 'Personal notes file is too large. Delete some notes first.')
+    deleted_payload = json.dumps(data['deleted'], ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    _atomic_write(_deleted_path(), deleted_payload)
+    _atomic_write(_path(), payload)
     return payload
 
 

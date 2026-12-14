@@ -42,6 +42,21 @@ export interface PersonalNotesData {
 const PATH = 'projects/personal-notes'
 const POLL_MS = 5000
 const UNDO_MS = 8000
+const UNLINKED_KEY = 'tether.personalNotes.unlinked'
+
+function readUnlinked(): Record<string, UnlinkedLaunch> {
+  try {
+    const raw = JSON.parse(sessionStorage.getItem(UNLINKED_KEY) || '{}') as Record<string, UnlinkedLaunch>
+    return raw && typeof raw === 'object' ? raw : {}
+  } catch { return {} }
+}
+
+function writeUnlinked(map: Record<string, UnlinkedLaunch>) {
+  try {
+    if (Object.keys(map).length) sessionStorage.setItem(UNLINKED_KEY, JSON.stringify(map))
+    else sessionStorage.removeItem(UNLINKED_KEY)
+  } catch { /* private browsing */ }
+}
 
 const KIND_META: Record<NoteKind, { label: string; short: string }> = {
   todo: { label: 'Todo', short: 'Todo' },
@@ -332,8 +347,8 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
   const [query, setQuery] = useState('')
   const [startFor, setStartFor] = useState<string | null>(null)
   const [pendingLaunches, setPendingLaunches] = useState<Record<string, string>>({})
-  const [unlinkedLaunches, setUnlinkedLaunches] = useState<Record<string, UnlinkedLaunch>>({})
-  const [editDraft, setEditDraft] = useState<EditDraft | null>(null)
+  const [unlinkedLaunches, setUnlinkedLaunches] = useState<Record<string, UnlinkedLaunch>>(readUnlinked)
+  const [editDrafts, setEditDrafts] = useState<Record<string, EditDraft>>({})
   const [showDone, setShowDone] = useState(false)
   const [showDeleted, setShowDeleted] = useState(false)
   const [undo, setUndo] = useState<null | { label: string; back: () => Promise<void> }>(null)
@@ -341,8 +356,18 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
   const [now, setNow] = useState(() => Date.now() / 1000)
   const addRef = useRef<HTMLInputElement>(null)
 
-  const editingItem = editDraft ? data?.items.find(item => item.id === editDraft.id) : undefined
-  const hasDirtyEdit = !!editDraft && (!editingItem || editDraft.title.trim() !== editingItem.title || editDraft.body.trim() !== editingItem.body || editDraft.kind !== editingItem.kind)
+  const updateUnlinked = useCallback((updater: (cur: Record<string, UnlinkedLaunch>) => Record<string, UnlinkedLaunch>) => {
+    setUnlinkedLaunches(cur => {
+      const next = updater(cur)
+      writeUnlinked(next)
+      return next
+    })
+  }, [])
+
+  const hasDirtyEdit = Object.values(editDrafts).some(draft => {
+    const item = data?.items.find(entry => entry.id === draft.id)
+    return !item || draft.title.trim() !== item.title || draft.body.trim() !== item.body || draft.kind !== item.kind
+  })
   const hasPendingLaunch = Object.values(pendingLaunches).some(Boolean) || Object.keys(unlinkedLaunches).length > 0
   useEffect(() => {
     onDirtyChange?.(!!title.trim() || !!body.trim() || hasDirtyEdit || hasPendingLaunch)
@@ -437,19 +462,20 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
       starting={startFor === item.id}
       pendingLaunch={pendingLaunches[item.id] ?? ''}
       unlinkedLaunch={unlinkedLaunches[item.id]}
-      editDraft={editDraft?.id === item.id ? editDraft : null}
-      onStartEdit={() => setEditDraft({ id: item.id, title: item.title, body: item.body, kind: item.kind, baseRev: item.rev ?? 1, error: '' })}
-      onChangeEdit={patch => setEditDraft(cur => cur && cur.id === item.id ? { ...cur, ...patch } : cur)}
-      onCancelEdit={() => setEditDraft(cur => cur?.id === item.id ? null : cur)}
+      editDraft={editDrafts[item.id] ?? null}
+      onStartEdit={() => setEditDrafts(cur => cur[item.id] ? cur : { ...cur, [item.id]: { id: item.id, title: item.title, body: item.body, kind: item.kind, baseRev: item.rev ?? 1, error: '' } })}
+      onChangeEdit={patch => setEditDrafts(cur => cur[item.id] ? { ...cur, [item.id]: { ...cur[item.id], ...patch } } : cur)}
+      onCancelEdit={() => setEditDrafts(cur => { const next = { ...cur }; delete next[item.id]; return next })}
       onSaveEdit={async () => {
-        if (!editDraft || editDraft.id !== item.id) return
+        const draft = editDrafts[item.id]
+        if (!draft) return
         const res = await post({
           action: 'edit', id: item.id,
-          title: editDraft.title.trim(), body: editDraft.body.trim(), kind: editDraft.kind,
-          expected_rev: editDraft.baseRev,
+          title: draft.title.trim(), body: draft.body.trim(), kind: draft.kind,
+          expected_rev: draft.baseRev,
         }, true)
-        if (res.ok) setEditDraft(null)
-        else { void load(); setEditDraft(cur => cur && cur.id === item.id ? { ...cur, error: res.error } : cur) }
+        if (res.ok) setEditDrafts(cur => { const next = { ...cur }; delete next[item.id]; return next })
+        else { void load(); setEditDrafts(cur => cur[item.id] ? { ...cur, [item.id]: { ...cur[item.id], error: res.error } } : cur) }
       }}
       onPendingLaunch={key => setPendingLaunches(cur => {
         if (key) return { ...cur, [item.id]: key }
@@ -462,14 +488,14 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
         if (!pending) return
         void post({ action: 'edit', id: item.id, link: pending.link }, true).then(res => {
           if (res.ok) {
-            setUnlinkedLaunches(cur => { const next = { ...cur }; delete next[item.id]; return next })
+            updateUnlinked(cur => { const next = { ...cur }; delete next[item.id]; return next })
             setSent({ label: pending.label, link: pending.link })
           } else {
-            setUnlinkedLaunches(cur => ({ ...cur, [item.id]: { ...pending, error: res.error } }))
+            updateUnlinked(cur => ({ ...cur, [item.id]: { ...pending, error: res.error } }))
           }
         })
       }}
-      onDismissUnlinked={() => setUnlinkedLaunches(cur => { const next = { ...cur }; delete next[item.id]; return next })}
+      onDismissUnlinked={() => updateUnlinked(cur => { const next = { ...cur }; delete next[item.id]; return next })}
       onStartToggle={() => { setSent(null); setStartFor(cur => cur === item.id ? null : item.id) }}
       onOpenPane={onOpenPane}
       onToggle={done => {
@@ -487,10 +513,10 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
         setStartFor(null)
         const res = await post({ action: 'edit', id: item.id, link }, true)
         if (res.ok) {
-          setUnlinkedLaunches(cur => { const next = { ...cur }; delete next[item.id]; return next })
+          updateUnlinked(cur => { const next = { ...cur }; delete next[item.id]; return next })
           setSent({ label, link })
         } else {
-          setUnlinkedLaunches(cur => ({ ...cur, [item.id]: { link, label, error: res.error } }))
+          updateUnlinked(cur => ({ ...cur, [item.id]: { link, label, error: res.error } }))
         }
       }}
     />

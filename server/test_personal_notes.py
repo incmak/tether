@@ -79,17 +79,25 @@ class PersonalNotesTests(unittest.TestCase):
             personal_notes.add('Valid', kind='unknown')
 
     def test_size_limit_preserves_existing_notes_and_edit_conflict(self):
-        first = personal_notes.add('Keep me', body='Important', kind='note', now=3000)['item']
+        old_del = personal_notes.add('Older deleted', body='keep in trash', kind='note', now=2990)['item']
+        personal_notes.delete(old_del['id'], now=2995)
+        first = personal_notes.add('Keep me', body='Important ' + 'a' * 120, kind='note', now=3000)['item']
         self.assertEqual(first['rev'], 1)
-        with mock.patch.object(personal_notes, 'MAX_FILE_BYTES', 300), mock.patch.object(personal_notes, 'SOFT_FILE_BYTES', 260):
+        with mock.patch.object(personal_notes, 'MAX_FILE_BYTES', 420):
             with self.assertRaises(personal_notes.ProjectError) as ctx:
-                personal_notes.add('Too big', body='x' * 400, kind='note', now=3001)
+                personal_notes.add('Too big', body='x' * 260, kind='note', now=3001)
             self.assertEqual(ctx.exception.status, 413)
-            # Delete still succeeds even when the store is right at the cap.
+            # Deleting the large active note shrinks notes.json without purging older deleted notes,
+            # and frees space so a new add immediately succeeds.
             deleted = personal_notes.delete(first['id'], now=3002)
             self.assertEqual(deleted['items'], [])
-        personal_notes.restore(first['id'], now=3003)
-        current = personal_notes.listing(now=3003)['items'][0]
+            self.assertEqual({i['id'] for i in deleted['deleted']}, {first['id'], old_del['id']})
+            replacement = personal_notes.add('Fits now', body='short', kind='todo', now=3003)['item']
+            self.assertEqual(replacement['title'], 'Fits now')
+        # Both previously deleted notes remain restorable.
+        personal_notes.restore(old_del['id'], now=3004)
+        personal_notes.restore(first['id'], now=3004)
+        current = next(i for i in personal_notes.listing(now=3004)['items'] if i['id'] == first['id'])
         base_rev = current['rev']
 
         # Same-second edits with stale rev return 409 without overwriting newer details.
@@ -97,7 +105,7 @@ class PersonalNotesTests(unittest.TestCase):
         with self.assertRaises(personal_notes.ProjectError) as ctx:
             personal_notes.edit(first['id'], {'title': 'Stale title', 'expected_rev': base_rev}, now=3005)
         self.assertEqual(ctx.exception.status, 409)
-        after = personal_notes.listing(now=3005)['items'][0]
+        after = next(i for i in personal_notes.listing(now=3005)['items'] if i['id'] == first['id'])
         self.assertEqual(after['title'], 'Keep me')
         self.assertEqual(after['body'], 'Newer details')
 
