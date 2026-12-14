@@ -109,6 +109,24 @@ class PersonalNotesTests(unittest.TestCase):
         self.assertEqual(after['title'], 'Keep me')
         self.assertEqual(after['body'], 'Newer details')
 
+    def test_custom_categories_with_colors(self):
+        cat = personal_notes.category_add('Finance', 'sage', now=4000)['category']
+        self.assertEqual(cat, {'id': 'C1', 'name': 'Finance', 'color': 'sage'})
+        with self.assertRaises(ValueError):
+            personal_notes.category_add('finance', 'blue', now=4001)  # duplicate case-insensitive
+        with self.assertRaises(ValueError):
+            personal_notes.category_add('Ops', 'neon-pink', now=4001)  # invalid color
+
+        item = personal_notes.add('File GST', kind='later', category='C1', now=4002)['item']
+        self.assertEqual(item['category'], 'C1')
+
+        edited_cat = personal_notes.category_edit('C1', name='Taxes & Finance', color='amber', now=4003)['category']
+        self.assertEqual(edited_cat, {'id': 'C1', 'name': 'Taxes & Finance', 'color': 'amber'})
+
+        after_del = personal_notes.category_delete('C1', now=4004)
+        self.assertEqual(after_del['categories'], [])
+        self.assertIsNone(after_del['items'][0]['category'])
+
     def test_api_routes(self):
         get_handler = FakeHandler('/mobile/api/projects/personal-notes')
         projects_api.get(get_handler)

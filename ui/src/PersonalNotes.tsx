@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import { Check, ChevronRight, Clock, FileText, Pencil, Pin, Plus, Search, Send, SquareTerminal, StickyNote, Trash2, Undo2, X } from 'lucide-react'
+import { Check, ChevronRight, Clock, FileText, Pencil, Pin, Plus, Search, Send, SquareTerminal, StickyNote, Tag, Trash2, Undo2, X } from 'lucide-react'
 import type { Api, Pane } from './api'
 import { errorText } from './api'
 import { agentTabs, startTab } from './backlogSend'
@@ -10,6 +10,13 @@ import { VoiceField } from './VoiceField'
 import './PersonalNotes.css'
 
 export type NoteKind = 'todo' | 'note' | 'later'
+export type CategoryColor = 'terracotta' | 'amber' | 'sage' | 'teal' | 'blue' | 'indigo' | 'rose' | 'stone'
+
+export interface NoteCategory {
+  id: string
+  name: string
+  color: CategoryColor
+}
 
 export interface NoteLink {
   pane: string
@@ -24,6 +31,7 @@ export interface PersonalNote {
   title: string
   body: string
   kind: NoteKind
+  category?: string | null
   done: boolean
   pinned: boolean
   created_at: number
@@ -36,8 +44,20 @@ export interface PersonalNote {
 export interface PersonalNotesData {
   items: PersonalNote[]
   deleted: PersonalNote[]
+  categories?: NoteCategory[]
   version: string
 }
+
+const CATEGORY_COLORS: readonly { id: CategoryColor; label: string }[] = [
+  { id: 'terracotta', label: 'Terracotta' },
+  { id: 'amber', label: 'Amber' },
+  { id: 'sage', label: 'Sage' },
+  { id: 'teal', label: 'Teal' },
+  { id: 'blue', label: 'Blue' },
+  { id: 'indigo', label: 'Indigo' },
+  { id: 'rose', label: 'Rose' },
+  { id: 'stone', label: 'Stone' },
+]
 
 const PATH = 'projects/personal-notes'
 const POLL_MS = 5000
@@ -188,6 +208,7 @@ interface EditDraft {
   title: string
   body: string
   kind: NoteKind
+  category: string | null
   baseRev: number
   error: string
 }
@@ -198,8 +219,8 @@ interface UnlinkedLaunch {
   error: string
 }
 
-function NoteCard({ item, now, panes, api, busy, starting, pendingLaunch, unlinkedLaunch, editDraft, onStartEdit, onChangeEdit, onCancelEdit, onSaveEdit, onPendingLaunch, onRetryLink, onDismissUnlinked, onStartToggle, onOpenPane, onToggle, onPin, onDelete, onTabLinked }: {
-  item: PersonalNote; now: number; panes: Pane[]; api: Api; busy: boolean
+function NoteCard({ item, category, categories, now, panes, api, busy, starting, pendingLaunch, unlinkedLaunch, editDraft, onStartEdit, onChangeEdit, onCancelEdit, onSaveEdit, onPendingLaunch, onRetryLink, onDismissUnlinked, onStartToggle, onOpenPane, onToggle, onPin, onDelete, onTabLinked }: {
+  item: PersonalNote; category?: NoteCategory; categories: NoteCategory[]; now: number; panes: Pane[]; api: Api; busy: boolean
   starting: boolean; pendingLaunch: string; unlinkedLaunch?: UnlinkedLaunch
   editDraft: EditDraft | null
   onStartEdit: () => void
@@ -234,6 +255,19 @@ function NoteCard({ item, now, panes, api, busy, starting, pendingLaunch, unlink
     return <li className="pnote-card editing">
       <form onSubmit={saveEdit} aria-label={`Edit note: ${item.title}`}>
         <KindRadioGroup value={editDraft.kind} onChange={kind => onChangeEdit({ kind })} label="Item type" />
+        {categories.length > 0 && (
+          <div className="pnote-cat-chips" role="group" aria-label="Category">
+            <button type="button" className={`pnote-cat-chip${!editDraft.category ? ' active' : ''}`}
+              aria-pressed={!editDraft.category} onClick={() => onChangeEdit({ category: null })}>None</button>
+            {categories.map(cat => (
+              <button key={cat.id} type="button" data-color={cat.color}
+                className={`pnote-cat-chip colored${editDraft.category === cat.id ? ' active' : ''}`}
+                aria-pressed={editDraft.category === cat.id} onClick={() => onChangeEdit({ category: cat.id })}>
+                <span className="pnote-cat-dot" aria-hidden="true" />{cat.name}
+              </button>
+            ))}
+          </div>
+        )}
         <label className="visually-hidden" htmlFor={`${formId}-title`}>Title</label>
         <input id={`${formId}-title`} type="text" className="pnote-edit-title" value={editDraft.title} maxLength={500}
           onChange={e => onChangeEdit({ title: e.target.value })} autoFocus placeholder="Title" />
@@ -249,7 +283,7 @@ function NoteCard({ item, now, panes, api, busy, starting, pendingLaunch, unlink
     </li>
   }
 
-  return <li className={`pnote-card kind-${item.kind}${item.done ? ' done' : ''}${item.pinned ? ' pinned' : ''}`}>
+  return <li className={`pnote-card kind-${item.kind}${item.done ? ' done' : ''}${item.pinned ? ' pinned' : ''}${category ? ' categorized' : ''}`} data-color={category?.color}>
     <div className="pnote-top">
       <input type="checkbox" className="backlog-box pnote-check" checked={item.done} disabled={busy}
         aria-label={item.title} onChange={e => onToggle(e.target.checked)} />
@@ -272,6 +306,7 @@ function NoteCard({ item, now, panes, api, busy, starting, pendingLaunch, unlink
     </div>
     <div className="pnote-footer">
       <div className="pnote-meta">
+        {category && <span className="pnote-cat-badge" data-color={category.color}><span className="pnote-cat-dot" aria-hidden="true" />{category.name}</span>}
         {item.kind !== 'todo' && <span className={`pnote-badge kind-${item.kind}`}>
           {item.kind === 'later' ? <Clock size={11} aria-hidden="true" /> : <StickyNote size={11} aria-hidden="true" />}
           {KIND_META[item.kind].short}
@@ -341,9 +376,14 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
   const [title, setTitle] = useState('')
   const [body, setBody] = useState('')
   const [kind, setKind] = useState<NoteKind>('todo')
+  const [categoryId, setCategoryId] = useState<string | null>(null)
+  const [showCatPicker, setShowCatPicker] = useState(false)
+  const [newCatName, setNewCatName] = useState('')
+  const [newCatColor, setNewCatColor] = useState<CategoryColor>('blue')
   const [showBody, setShowBody] = useState(false)
   const [voiceBusy, setVoiceBusy] = useState(false)
   const [filter, setFilter] = useState<'all' | NoteKind>('all')
+  const [catFilter, setCatFilter] = useState<string | null>(null)
   const [query, setQuery] = useState('')
   const [startFor, setStartFor] = useState<string | null>(null)
   const [pendingLaunches, setPendingLaunches] = useState<Record<string, string>>({})
@@ -366,7 +406,7 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
 
   const hasDirtyEdit = Object.values(editDrafts).some(draft => {
     const item = data?.items.find(entry => entry.id === draft.id)
-    return !item || draft.title.trim() !== item.title || draft.body.trim() !== item.body || draft.kind !== item.kind
+    return !item || draft.title.trim() !== item.title || draft.body.trim() !== item.body || draft.kind !== item.kind || (draft.category ?? null) !== (item.category ?? null)
   })
   const hasPendingLaunch = Object.values(pendingLaunches).some(Boolean) || Object.keys(unlinkedLaunches).length > 0
   useEffect(() => {
@@ -402,6 +442,9 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
   const openItems = useMemo(() => (data?.items ?? []).filter(item => !item.done), [data])
   const doneItems = useMemo(() => (data?.items ?? []).filter(item => item.done), [data])
   const deletedItems = data?.deleted ?? []
+  const categories = useMemo(() => data?.categories ?? [], [data])
+  const categoryMap = useMemo(() => new Map(categories.map(cat => [cat.id, cat])), [categories])
+  const activeCat = categoryId ? categoryMap.get(categoryId) : undefined
 
   useEffect(() => {
     if (data && onCountChange) onCountChange(openItems.length)
@@ -410,8 +453,8 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
   const post = async (payload: Record<string, unknown>, quiet = false) => {
     setBusy(true); if (!quiet) setError('')
     try {
-      const next = await api<PersonalNotesData & { cleared_ids?: string[] }>(PATH, payload)
-      setData({ items: next.items, deleted: next.deleted, version: next.version })
+      const next = await api<PersonalNotesData & { cleared_ids?: string[]; category?: NoteCategory }>(PATH, payload)
+      setData({ items: next.items, deleted: next.deleted, categories: next.categories ?? [], version: next.version })
       return { ok: true as const, data: next }
     } catch (failure) {
       const msg = errorText(failure)
@@ -425,19 +468,38 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
   const add = async (event: FormEvent) => {
     event.preventDefault()
     if (!title.trim() || voiceBusy || busy) return
-    const res = await post({ action: 'add', title: title.trim(), body: body.trim(), kind })
+    const res = await post({ action: 'add', title: title.trim(), body: body.trim(), kind, category: categoryId })
     if (res.ok) {
       setTitle(''); setBody(''); setShowBody(false)
       addRef.current?.focus()
     }
   }
 
+  const createCategory = async () => {
+    if (!newCatName.trim() || busy) return
+    const res = await post({ action: 'category_add', name: newCatName.trim(), color: newCatColor })
+    if (res.ok && res.data.category) {
+      setCategoryId(res.data.category.id)
+      setNewCatName('')
+    }
+  }
+
+  const deleteCategory = async (catId: string) => {
+    const res = await post({ action: 'category_delete', id: catId })
+    if (res.ok) {
+      if (categoryId === catId) setCategoryId(null)
+      if (catFilter === catId) setCatFilter(null)
+    }
+  }
+
   const matches = useCallback((item: PersonalNote) => {
     if (filter !== 'all' && item.kind !== filter) return false
+    if (catFilter !== null && (item.category ?? null) !== catFilter) return false
     const q = query.trim().toLowerCase()
     if (!q) return true
-    return item.title.toLowerCase().includes(q) || item.body.toLowerCase().includes(q) || item.id.toLowerCase().includes(q)
-  }, [filter, query])
+    const catName = item.category ? (categoryMap.get(item.category)?.name ?? '') : ''
+    return item.title.toLowerCase().includes(q) || item.body.toLowerCase().includes(q) || item.id.toLowerCase().includes(q) || catName.toLowerCase().includes(q)
+  }, [filter, catFilter, query, categoryMap])
 
   const visibleOpen = useMemo(() => openItems.filter(matches), [openItems, matches])
   const pinnedOpen = useMemo(() => visibleOpen.filter(item => item.pinned), [visibleOpen])
@@ -455,6 +517,8 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
     <NoteCard
       key={item.id}
       item={item}
+      category={item.category ? categoryMap.get(item.category) : undefined}
+      categories={categories}
       now={now}
       panes={panes}
       api={api}
@@ -463,7 +527,7 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
       pendingLaunch={pendingLaunches[item.id] ?? ''}
       unlinkedLaunch={unlinkedLaunches[item.id]}
       editDraft={editDrafts[item.id] ?? null}
-      onStartEdit={() => setEditDrafts(cur => cur[item.id] ? cur : { ...cur, [item.id]: { id: item.id, title: item.title, body: item.body, kind: item.kind, baseRev: item.rev ?? 1, error: '' } })}
+      onStartEdit={() => setEditDrafts(cur => cur[item.id] ? cur : { ...cur, [item.id]: { id: item.id, title: item.title, body: item.body, kind: item.kind, category: item.category ?? null, baseRev: item.rev ?? 1, error: '' } })}
       onChangeEdit={patch => setEditDrafts(cur => cur[item.id] ? { ...cur, [item.id]: { ...cur[item.id], ...patch } } : cur)}
       onCancelEdit={() => setEditDrafts(cur => { const next = { ...cur }; delete next[item.id]; return next })}
       onSaveEdit={async () => {
@@ -471,7 +535,7 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
         if (!draft) return
         const res = await post({
           action: 'edit', id: item.id,
-          title: draft.title.trim(), body: draft.body.trim(), kind: draft.kind,
+          title: draft.title.trim(), body: draft.body.trim(), kind: draft.kind, category: draft.category,
           expected_rev: draft.baseRev,
         }, true)
         if (res.ok) setEditDrafts(cur => { const next = { ...cur }; delete next[item.id]; return next })
@@ -531,33 +595,95 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
       </div>
       <div className="pnotes-composer-bar">
         <KindRadioGroup value={kind} onChange={setKind} label="Note type" />
-        <button type="button" className={`pnotes-details-toggle${showBody ? ' active' : ''}`}
-          aria-expanded={showBody} onClick={() => setShowBody(!showBody)}>
-          <FileText size={13} aria-hidden="true" />{showBody ? 'Hide details' : 'Details'}
-        </button>
+        <div className="pnotes-composer-extras">
+          <button type="button" className={`pnotes-details-toggle pnotes-cat-trigger${showCatPicker || activeCat ? ' active' : ''}`}
+            data-color={activeCat?.color} aria-expanded={showCatPicker} onClick={() => setShowCatPicker(!showCatPicker)}>
+            {activeCat ? <span className="pnote-cat-dot" aria-hidden="true" /> : <Tag size={13} aria-hidden="true" />}
+            <span>{activeCat ? activeCat.name : 'Category'}</span>
+          </button>
+          <button type="button" className={`pnotes-details-toggle${showBody ? ' active' : ''}`}
+            aria-expanded={showBody} onClick={() => setShowBody(!showBody)}>
+            <FileText size={13} aria-hidden="true" />{showBody ? 'Hide details' : 'Details'}
+          </button>
+        </div>
       </div>
+      {showCatPicker && (
+        <div className="pnotes-cat-drawer" role="region" aria-label="Categories">
+          <div className="pnote-cat-chips">
+            <button type="button" className={`pnote-cat-chip${!categoryId ? ' active' : ''}`}
+              aria-pressed={!categoryId} onClick={() => setCategoryId(null)}>None</button>
+            {categories.map(cat => (
+              <span key={cat.id} className="pnote-cat-chip-wrap" data-color={cat.color}>
+                <button type="button" data-color={cat.color}
+                  className={`pnote-cat-chip colored${categoryId === cat.id ? ' active' : ''}`}
+                  aria-pressed={categoryId === cat.id} onClick={() => setCategoryId(categoryId === cat.id ? null : cat.id)}>
+                  <span className="pnote-cat-dot" aria-hidden="true" />{cat.name}
+                </button>
+                <button type="button" className="pnote-cat-del" aria-label={`Delete category ${cat.name}`} title={`Delete ${cat.name}`}
+                  disabled={busy} onClick={() => void deleteCategory(cat.id)}><X size={11} /></button>
+              </span>
+            ))}
+          </div>
+          <div className="pnotes-cat-new">
+            <input type="text" className="pnotes-cat-input" value={newCatName} maxLength={40} disabled={busy}
+              placeholder="New category name…" aria-label="New category name"
+              onChange={e => setNewCatName(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); void createCategory() } }} />
+            <div className="pnotes-swatches" role="radiogroup" aria-label="Category color">
+              {CATEGORY_COLORS.map(c => (
+                <button key={c.id} type="button" role="radio" aria-checked={newCatColor === c.id}
+                  aria-label={c.label} title={c.label} data-color={c.id}
+                  className={`pnotes-swatch${newCatColor === c.id ? ' active' : ''}`}
+                  onClick={() => setNewCatColor(c.id)}>
+                  {newCatColor === c.id && <Check size={11} aria-hidden="true" />}
+                </button>
+              ))}
+            </div>
+            <button type="button" className="secondary sm pnotes-cat-create" disabled={busy || !newCatName.trim()}
+              onClick={() => void createCategory()}><Plus size={13} aria-hidden="true" />Create</button>
+          </div>
+        </div>
+      )}
       {showBody && (
         <textarea className="pnotes-body-input" rows={3} maxLength={10000} value={body} disabled={busy}
           onChange={e => setBody(e.target.value)} placeholder="Extra details, links, or context (optional)…" />
       )}
     </form>
 
-    {data && (data.items.length > 0 || query) && (
-      <div className="pnotes-tools">
-        <div className="pnotes-pills" role="group" aria-label="Filter notes">
-          {([['all', 'All'], ['todo', 'Todo'], ['later', 'Later'], ['note', 'Notes']] as const).map(([key, label]) => (
-            <button key={key} type="button" className="pnotes-pill" aria-pressed={filter === key}
-              onClick={() => setFilter(key)}>
-              {label}<span className="pnotes-pill-count">{counts[key]}</span>
-            </button>
-          ))}
+    {data && (data.items.length > 0 || categories.length > 0 || query) && (
+      <div className="pnotes-tools-wrap">
+        <div className="pnotes-tools">
+          <div className="pnotes-pills" role="group" aria-label="Filter notes">
+            {([['all', 'All'], ['todo', 'Todo'], ['later', 'Later'], ['note', 'Notes']] as const).map(([key, label]) => (
+              <button key={key} type="button" className="pnotes-pill" aria-pressed={filter === key}
+                onClick={() => setFilter(key)}>
+                {label}<span className="pnotes-pill-count">{counts[key]}</span>
+              </button>
+            ))}
+          </div>
+          <label className="backlog-search pnotes-search">
+            <Search size={14} aria-hidden="true" />
+            <input type="search" value={query} placeholder="Search notes" aria-label="Search personal notes"
+              onChange={e => setQuery(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Escape' && query) { e.preventDefault(); e.stopPropagation(); setQuery('') } }} />
+          </label>
         </div>
-        <label className="backlog-search pnotes-search">
-          <Search size={14} aria-hidden="true" />
-          <input type="search" value={query} placeholder="Search notes" aria-label="Search personal notes"
-            onChange={e => setQuery(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Escape' && query) { e.preventDefault(); e.stopPropagation(); setQuery('') } }} />
-        </label>
+        {categories.length > 0 && (
+          <div className="pnotes-cat-bar" role="group" aria-label="Filter by category">
+            <button type="button" className="pnotes-pill" aria-pressed={catFilter === null}
+              onClick={() => setCatFilter(null)}>All categories</button>
+            {categories.map(cat => {
+              const count = openItems.filter(i => i.category === cat.id).length
+              return <button key={cat.id} type="button" data-color={cat.color}
+                className="pnotes-pill pnotes-cat-pill" aria-pressed={catFilter === cat.id}
+                onClick={() => setCatFilter(catFilter === cat.id ? null : cat.id)}>
+                <span className="pnote-cat-dot" aria-hidden="true" />
+                <span>{cat.name}</span>
+                <span className="pnotes-pill-count">{count}</span>
+              </button>
+            })}
+          </div>
+        )}
       </div>
     )}
 
@@ -579,11 +705,11 @@ export function PersonalNotes({ api, panes = [], active = true, onOpenPane, onCo
       )}
 
       {data && data.items.length > 0 && !visibleOpen.length && (
-        query || filter !== 'all'
+        query || filter !== 'all' || catFilter !== null
           ? <div className="backlog-empty" role="status">
               <Search size={22} aria-hidden="true" />
               <p><strong>Nothing matches</strong></p>
-              <button type="button" className="secondary" onClick={() => { setFilter('all'); setQuery('') }}>Show all</button>
+              <button type="button" className="secondary" onClick={() => { setFilter('all'); setCatFilter(null); setQuery('') }}>Show all</button>
             </div>
           : <p className="backlog-clear"><Check size={16} aria-hidden="true" />All caught up.</p>
       )}
