@@ -92,9 +92,10 @@ SCRUB = [
 ]
 PRIVATE = re.compile(rf'/{ROOTS}/|~/|file:/|%[0-9]|\btmux \$|\.{HOSTS}\b|· chat |\bchat [\w-]*[0-9_-]|{IPV6}|'
                      r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', re.I)
-# A name DNS may know: dotted or one label, alone or after user@. Each is looked up (scrub).
-NAME = re.compile(r'(?<![\w.-])[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}'
-                  r'[A-Za-z0-9])?)*(?![\w-])')
+# A name DNS may know, in any script: dotted or one label. Only host-shaped ones are looked up (_candidates).
+LABEL = r'[^\W_](?:(?:[^\W_]|-){0,61}[^\W_])?'
+NAME = re.compile(rf'(?<![\w.-]){LABEL}(?:\.{LABEL})*(?![\w-])')
+NEGATIVE = {getattr(socket, code) for code in ('EAI_NONAME', 'EAI_NODATA') if hasattr(socket, code)}
 RATE = re.compile(r'rate limit|HTTP 429|abuse detection', re.I)
 
 
@@ -135,10 +136,13 @@ def token(run=None):
     return value
 
 
-def gh(method, path, body=None, run=None, token=None):
+def gh(method, path, body=None, run=None, token=None, include=False):
+    """The JSON answer. With include, (answer, headers): gh prints the headers first."""
     run = run or subprocess.run  # looked up per call, so a test's patch of subprocess.run holds
     env = _env(token)
     args = ['gh', 'api', '--hostname', 'github.com', '--method', method, path]  # the host token() read for
+    if include:
+        args.append('--include')
     if body is not None:
         args += ['--input', '-']  # the body goes on stdin as JSON; never -F, which reads @file
     try:
@@ -153,8 +157,11 @@ def gh(method, path, body=None, run=None, token=None):
     if done.returncode:
         line = next((l.strip() for l in (done.stderr or '').splitlines() if l.strip()), f'gh failed ({done.returncode})')
         raise (RateLimited if RATE.search(done.stderr or '') else SyncError)(f'GitHub: {line[:200]}')
+    out, headers = done.stdout or '', ''
+    if include:
+        headers, out = (re.split(r'\r?\n\r?\n', out, maxsplit=1) + [''])[:2]  # text mode turns \r\n into \n
     try:
-        return json.loads(done.stdout or 'null')
+        return (json.loads(out or 'null'), headers) if include else json.loads(out or 'null')
     except ValueError:
         raise SyncError('GitHub gave an answer that was not JSON.') from None
 
@@ -184,8 +191,8 @@ def _host_names():
                    and name.lower() not in ('localdomain', 'broadcasthost')), key=len, reverse=True)
 
 
-def _search_domains():
-    """The DNS search domains of this machine (/etc/resolv.conf): names under them are private hosts, on any domain."""
+def _search_names():
+    """The DNS search domains of this machine (/etc/resolv.conf), sorted."""
     try:
         text = _read('/etc/resolv.conf', 64 * 1024)
     except OSError:
@@ -195,15 +202,37 @@ def _search_domains():
         words = line.split('#')[0].split()
         if words[:1] in (['search'], ['domain']):
             out.update(word.strip('.').lower() for word in words[1:] if '.' in word.strip('.'))
-    return [re.compile(rf'(?<![\w-])(?:[\w-]+\.)*{re.escape(name)}(?![\w-])', re.I) for name in sorted(out)]
+    return sorted(out)
+
+
+def _search_domains():
+    """Patterns for names under the search domains: private hosts, on any domain."""
+    return [re.compile(rf'(?<![\w-])(?:[\w-]+\.)*{re.escape(name)}(?![\w-])', re.I) for name in _search_names()]
 
 
 def _addresses(name):
-    """The addresses DNS gives for a name, or [] when it has none."""
+    """The addresses DNS gives for a name, [] when DNS says it has none, or None when DNS did not say (EAI_AGAIN, a
+    failed server): not knowing is not a public answer."""
     try:
         return [row[4][0] for row in socket.getaddrinfo(name, None)]
-    except (OSError, UnicodeError):
-        return []
+    except socket.gaierror as exc:
+        return [] if exc.errno in NEGATIVE else None
+    except UnicodeError:
+        return []  # no IDNA form: this machine cannot look it up, so no host here has it
+    except OSError:
+        return None
+
+
+def _candidates(text):
+    """The host-shaped names in text: dotted, holding a digit (ip-10-0-0-5), or after user@. Plain words stay off
+    the network: a resolver may forward each query upstream, even when the post is refused."""
+    out = set()
+    for found in NAME.finditer(text):
+        name = found.group(0).lower()
+        if ('.' in name or any(c.isdigit() for c in name) or text[found.start() - 1:found.start()] == '@') \
+                and not _numeric(name):
+            out.add(name)
+    return sorted(out)
 
 
 def _numeric(name):
@@ -216,15 +245,20 @@ def _numeric(name):
 
 
 def _private_names(text):
-    """The names in text, dotted or one label, that resolve to an address that is not public: a VPN, a LAN, a cloud
-    network, /etc/hosts. That catches a private host under a custom domain that no list names. Looked up on each
-    scrub, never cached: a name can move from a public address to a private one. Refuses when DNS does not answer
-    for every name within DNS_WAIT, rather than post a name it could not check."""
-    names = sorted({found.group(0).lower() for found in NAME.finditer(text)} - {''})
-    names = [name for name in names if not _numeric(name)]
-    if len(names) > DNS_NAMES:
+    """The host-shaped names in text that resolve to an address that is not public: a VPN, a LAN, a cloud network,
+    /etc/hosts. That catches a private host under a custom domain that no list names. Looked up on each scrub, never
+    cached: a name can move from a public address to a private one. Refuses when DNS does not answer for every name
+    within DNS_WAIT, or fails for one, rather than post a name it could not check."""
+    domains = _search_names()
+    # Each name as the resolver would try it, written in full (a trailing dot: no search list, one answer each). A
+    # dotted name as it is, and every name under each search domain. One label alone is never asked: a resolver
+    # cannot place it (systemd-resolved says EAI_AGAIN), and /etc/hosts names are in _host_names.
+    queries = {name: ([f'{name}.'] if '.' in name else []) + [f'{name}.{domain}.' for domain in domains]
+               for name in _candidates(text)}
+    asks = sorted({query for found in queries.values() for query in found})
+    if len(asks) > DNS_NAMES:
         raise SyncError(f'A line holds more than {DNS_NAMES} names to check. Nothing was posted.')
-    answers, todo = {}, list(names)
+    answers, todo = {}, list(asks)
     lock = threading.Lock()
 
     def work():
@@ -236,7 +270,7 @@ def _private_names(text):
             found = _addresses(name)
             with lock:
                 answers[name] = found
-    threads = [threading.Thread(target=work, daemon=True) for _ in range(min(16, len(names)))]
+    threads = [threading.Thread(target=work, daemon=True) for _ in range(min(16, len(asks)))]
     for thread in threads:
         thread.start()
     end = time.monotonic() + DNS_WAIT
@@ -244,16 +278,17 @@ def _private_names(text):
         thread.join(max(0.0, end - time.monotonic()))
     with lock:
         answers = dict(answers)
-    if len(answers) < len(names):
-        raise Unsure('DNS did not answer in time for every name in a line. Nothing was posted. Sync again.')
-    private = []
-    for name, found in answers.items():
+    if len(answers) < len(asks) or None in answers.values():
+        raise Unsure('DNS did not answer for every name in a line. Nothing was posted. Sync again.')
+
+    def private(address):
         try:
-            if any(not ipaddress.ip_address(address.split('%')[0]).is_global for address in found):
-                private.append(name)
+            return not ipaddress.ip_address(address.split('%')[0]).is_global
         except ValueError:
-            private.append(name)
-    return sorted(private, key=len, reverse=True)
+            return True
+    return sorted((name for name, found in queries.items() if any(private(address) for query in found
+                                                                     for address in answers[query])),
+                  key=len, reverse=True)
 
 
 def _private_patterns():
@@ -494,16 +529,26 @@ def linked(query):
 
 def _newest_comment(repo, number, count, run, token):
     """The highest comment ID on the issue, from its last page: GitHub lists comments by ID, and the issue gives their
-    count. Reads on while pages are full, for comments added since the count."""
+    count. Steps back while a page is empty (a comment deleted since the count), and reads on while pages are full
+    (comments added since)."""
     page = max(1, -(-count // 100)) if isinstance(count, int) and count > 0 else 1
-    newest = 0
-    for page in range(page, page + PAGES):
+
+    def read(page):
         rows = gh('GET', f'repos/{repo}/issues/{number}/comments?per_page=100&page={page}', run=run, token=token)
         if not isinstance(rows, list):
             raise SyncError('GitHub gave comments that were not a list.')
-        newest = max([newest] + [row['id'] for row in rows if isinstance(row, dict) and isinstance(row.get('id'), int)])
+        return rows, [row['id'] for row in rows if isinstance(row, dict) and isinstance(row.get('id'), int)]
+    rows, ids = read(page)
+    while not rows and page > 1:
+        page -= 1
+        rows, ids = read(page)
+    newest = max([0] + ids)
+    for _ in range(PAGES):
         if len(rows) < 100:
             return newest
+        page += 1
+        rows, ids = read(page)
+        newest = max([newest] + ids)
     raise SyncError(f'{repo}#{number} got more than {PAGES * 100} comments while it was linked. Nothing was linked.')
 
 
@@ -523,16 +568,38 @@ def _comments(repo, number, since, run, token=None):
 
 
 def _events(repo, number, run, token):
-    """The issue's events, oldest first. Refuses rather than read part of them."""
-    out = []
-    for page in range(1, PAGES + 1):
-        rows = gh('GET', f'repos/{repo}/issues/{number}/events?per_page=100&page={page}', run=run, token=token)
+    """The issue's event pages, newest page first, each a list of events with IDs. The Link header of the first page
+    names the last; long histories are read from the end, so only the newest pages are read."""
+    path = f'repos/{repo}/issues/{number}/events?per_page=100&page='
+    rows, headers = gh('GET', path + '1', run=run, token=token, include=True)
+    found = re.search(r'[?&]page=([0-9]+)>; rel="last"', headers)
+    last = int(found[1]) if found else 1
+    for page in range(last, 0, -1):
+        if page != 1:
+            rows = gh('GET', path + str(page), run=run, token=token)
         if not isinstance(rows, list):
             raise SyncError('GitHub gave issue events that were not a list.')
-        out += [row for row in rows if isinstance(row, dict) and isinstance(row.get('id'), int)]
-        if len(rows) < 100:
-            return out
-    raise SyncError(f'{repo}#{number} has more than {PAGES * 100} events. Nothing was synced.')
+        yield [row for row in rows if isinstance(row, dict) and isinstance(row.get('id'), int)]
+
+
+def _newest_event(repo, number, run, token):
+    """The highest event ID of the issue, 0 when it has none."""
+    for rows in _events(repo, number, run, token):
+        if rows:
+            return max(row['id'] for row in rows)
+    return 0
+
+
+def _closed_after(repo, number, mark, run, token):
+    """Whether the issue has a close event with an ID above mark. Reads back from the newest page to the mark."""
+    for read, rows in enumerate(_events(repo, number, run, token), 1):
+        if any(row.get('event') == 'closed' and row['id'] > mark for row in rows):
+            return True
+        if any(row['id'] <= mark for row in rows):
+            return False
+        if read >= PAGES:
+            raise SyncError(f'{repo}#{number} has more than {PAGES * 100} events since the close. Nothing was synced.')
+    return False
 
 
 def _earlier(stamp):
@@ -611,8 +678,7 @@ def sync(query, *, dry_run=False, run=None):
         state = issue.get('state')
         if entry.get('closing') is not None:
             mark = entry['closing'] if isinstance(entry['closing'], int) else 0
-            closed = state == 'closed' or any(row.get('event') == 'closed' and row['id'] > mark
-                                              for row in _events(repo, issue_number, run, pinned))
+            closed = state == 'closed' or _closed_after(repo, issue_number, mark, run, pinned)
             if not dry_run:
                 del entry['closing']
 
@@ -686,7 +752,7 @@ def sync(query, *, dry_run=False, run=None):
             # Pending until gh confirms it. Any failure leaves it pending: a timeout or a 502 may have closed it, and
             # the next sync reads the events to tell. Never sent twice for one done, and never left recorded as closed
             # when it did not land.
-            mark = max([0] + [row['id'] for row in _events(repo, issue_number, run, pinned)])
+            mark = _newest_event(repo, issue_number, run, pinned)
             closed, entry['closing'] = True, mark
             save()
             gh('PATCH', f'repos/{repo}/issues/{issue_number}', {'state': 'closed', 'state_reason': 'completed'},

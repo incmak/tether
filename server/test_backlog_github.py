@@ -6,6 +6,7 @@ import io
 import json
 import os
 import re
+import socket
 import subprocess
 import tempfile
 import threading
@@ -22,7 +23,8 @@ import paths
 from projects import ProjectError
 
 REPO = 'octo/app'
-REAL_SEARCH_DOMAINS = sync._search_domains
+REAL_SEARCH_NAMES = sync._search_names
+REAL_ADDRESSES = sync._addresses
 
 
 class FakeGitHub:
@@ -86,7 +88,13 @@ class FakeGitHub:
             return self.ok(self.issues[number])
         if parts[5] == 'events' and method == 'GET':
             page = int(dict(pair.split('=') for pair in path.split('?')[1].split('&'))['page'])
-            return self.ok(self.events[number][(page - 1) * 100:page * 100])
+            done = self.ok(self.events[number][(page - 1) * 100:page * 100])
+            if '--include' in args:  # as gh prints it: the status, the headers, a blank line, the body
+                last = max(1, -(-len(self.events[number]) // 100))
+                link = (f'Link: <https://api.github.com/repositories/1/issues/{number}/events?per_page=100&page={last}>;'
+                        ' rel="last"\n' if last > 1 else '')  # \r\n reaches Python as \n in text mode
+                done.stdout = f'HTTP/2.0 200 OK\nContent-Type: application/json\n{link}\n' + done.stdout
+            return done
         if parts[5] == 'comments' and method == 'GET':
             query = dict(pair.split('=') for pair in path.split('?')[1].split('&'))
             rows = [row for row in self.comments[number] if row['updated_at'] > query.get('since', '')]  # as documented
@@ -112,11 +120,12 @@ class GitHubSyncTests(unittest.TestCase):
         self.github = FakeGitHub()
         self.github.issue(7)
         self.dns = {'github.com': ['140.82.112.3']}  # no test reaches real DNS
+        self.search = []  # the DNS search domains
         for patch in (mock.patch.object(paths, 'TETHER', Path(temp.name)),
                       mock.patch.object(sync.subprocess, 'run', self.github),
                       mock.patch.object(sync, '_host_names', return_value=['workbox.corp.example', 'workbox']),
-                      mock.patch.object(sync, '_search_domains', return_value=[]),
-                      mock.patch.object(sync, '_addresses', side_effect=lambda name: self.dns.get(name, [])),
+                      mock.patch.object(sync, '_search_names', side_effect=lambda: self.search),
+                      mock.patch.object(sync, '_addresses', side_effect=lambda name: self.dns.get(name.rstrip('.'), [])),
                       ):
             patch.start()
             self.addCleanup(patch.stop)
@@ -646,9 +655,8 @@ class GitHubSyncTests(unittest.TestCase):
         self.assertEqual(sync.scrub('build.mycorp.dev and vpn.example.org, not api.example.org or github.com/x'),
                          '[host] and [host], not api.example.org or github.com/x')
         self.assertEqual(sync.scrub('fixed in backlog_github.py'), 'fixed in backlog_github.py')  # no address
-        with mock.patch.object(sync, '_search_domains',
-                               return_value=[re.compile(r'(?<![\w-])(?:[\w-]+\.)*acme\.lan2\.io(?![\w-])', re.I)]):
-            self.assertEqual(sync.scrub('on db1.acme.lan2.io'), 'on [host]')
+        self.search = ['acme.lan2.io']
+        self.assertEqual(sync.scrub('on db1.acme.lan2.io'), 'on [host]')
 
     def test_a_host_dns_does_not_answer_in_time_refuses_the_post(self):
         stop = threading.Event()
@@ -669,7 +677,8 @@ class GitHubSyncTests(unittest.TestCase):
         self.assertEqual(sync.scrub('on build.mycorp.dev'), 'on build.mycorp.dev')
         self.dns['build.mycorp.dev'] = ['10.0.3.4']  # moved to a private address: no stale public answer
         self.assertEqual(sync.scrub('on build.mycorp.dev'), 'on [host]')
-        self.dns.update({'ip-10-0-0-5': ['10.0.0.5'], 'devhost': ['192.168.1.9']})
+        self.search = ['corp.test']  # one label is asked only under the search domains
+        self.dns.update({'ip-10-0-0-5.corp.test': ['10.0.0.5'], 'devhost.corp.test': ['192.168.1.9']})
         self.assertEqual(sync.scrub('ssh me@devhost or ip-10-0-0-5, see B1496 and 0x10'),
                          'ssh me@[host] or [host], see B1496 and 0x10')
 
@@ -701,10 +710,85 @@ class GitHubSyncTests(unittest.TestCase):
         self.assertEqual(sync.load()['B1']['after'], self.github.next_id)
         self.assertEqual([c[1].split('&page=')[1] for c in self.github.calls if 'comments' in c[1]], ['51'])
 
+    # B1496 round 2 of its review.
+
+    def test_a_dns_failure_refuses_and_only_a_no_such_name_passes(self):
+        def fails(code):
+            def lookup(name, *_):
+                raise socket.gaierror(code, 'x')
+            return mock.patch.object(sync.socket, 'getaddrinfo', lookup)
+        with mock.patch.object(sync, '_addresses', REAL_ADDRESSES):
+            with fails(socket.EAI_AGAIN), self.assertRaisesRegex(sync.Unsure, 'Nothing was posted'):
+                sync.scrub('on build.mycorp.dev')
+            with fails(socket.EAI_FAIL), self.assertRaises(sync.Unsure):
+                sync.scrub('on build.mycorp.dev')
+            with fails(socket.EAI_NONAME):
+                self.assertEqual(sync.scrub('on build.mycorp.dev'), 'on build.mycorp.dev')
+
+    def test_internationalized_host_names_are_checked(self):
+        self.search = ['corp.test']
+        self.dns.update({'bücher.mycorp.dev': ['10.0.0.7'], 'büro-7.corp.test': ['10.0.0.8']})
+        self.assertEqual(sync.scrub('on Bücher.mycorp.dev and büro-7'), 'on [host] and [host]')
+
+    def test_plain_words_never_reach_dns(self):
+        asked, self.search = [], ['corp.test']
+        with mock.patch.object(sync, '_addresses', side_effect=lambda name: asked.append(name) or []):
+            sync.scrub('the two-way sync posts Fixed notes for café owners, see x.py, B1496 and me@box')
+        self.assertEqual(sorted(asked), ['b1496.corp.test.', 'box.corp.test.', 'x.py.', 'x.py.corp.test.'])
+
+    def test_a_comment_deleted_during_the_link_keeps_the_boundary(self):
+        for n in range(101):
+            self.github.comment(7, f'old {n}')
+        real = self.github.__call__
+
+        def delete_after_count(args, input=None, **kw):
+            done = real(args, input, **kw)
+            if args[5:7] == ['GET', f'repos/{REPO}/issues/7']:
+                self.github.comments[7].pop(0)  # deleted after GitHub counted 101
+            return done
+        with mock.patch.object(sync.subprocess, 'run', delete_after_count):
+            sync.link('B1', f'{REPO}#7', 'mak-bot')
+        self.assertEqual(sync.load()['B1']['after'], self.github.comments[7][-1]['id'])
+        sync.sync('B1')
+        self.assertNotIn('GitHub @friend', self.text())
+
+    def test_a_long_event_history_still_closes(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        for _ in range(6000):
+            self.github.event(7, 'labeled')
+        backlog.mark_done('B1', result='shipped')
+        real = self.github.__call__
+
+        def lost_patch(args, input=None, **kw):
+            if args[5:6] == ['PATCH']:
+                raise subprocess.TimeoutExpired(args, 30)
+            return real(args, input, **kw)
+        with mock.patch.object(sync.subprocess, 'run', lost_patch), self.assertRaises(sync.Unsure):
+            sync.sync('B1')
+        self.assertEqual(sync.sync('B1'), [f'Closed {REPO}#7.'])
+        self.assertEqual(self.github.issues[7]['state'], 'closed')
+        pages = [c[1].split('&page=')[1] for c in self.github.calls if '/events' in c[1]]
+        self.assertLessEqual(len(pages), 6)  # page 1 for the Link header and the last page, per read
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+
+    def test_a_long_event_history_keeps_a_reopen_after_a_close_that_landed(self):
+        sync.link('B1', f'{REPO}#7', 'mak-bot')
+        for _ in range(6000):
+            self.github.event(7, 'labeled')
+        backlog.mark_done('B1', result='shipped')
+        with self.patch_fails(applied=True), self.assertRaises(sync.SyncError):
+            sync.sync('B1')
+        self.github.issues[7].update(state='open', state_reason='reopened', updated_at=self.github.tick())
+        self.github.event(7, 'reopened')
+        self.assertEqual(sync.sync('B1'), ['Nothing to sync.'])
+        self.assertEqual(len(self.patches()), 1)
+
     def test_search_domains_come_from_resolv_conf(self):
         conf = '# x\nsearch ap-south-1.compute.internal tailx.ts' '.net\nnameserver 127.0.0.53\ndomain acme.lan2.io\n'
-        with mock.patch.object(sync, '_read', return_value=conf):
-            found = REAL_SEARCH_DOMAINS()
+        with mock.patch.object(sync, '_read', return_value=conf), \
+                mock.patch.object(sync, '_search_names', REAL_SEARCH_NAMES):
+            self.assertEqual(sync._search_names(), ['acme.lan2.io', 'ap-south-1.compute.internal', 'tailx.ts' '.net'])
+            found = sync._search_domains()
         self.assertEqual([bool(p.search('on db1.acme.lan2.io')) for p in found], [True, False, False])
         self.assertFalse(any(p.search('acme.lan2.iox and 127.0.0.53') for p in found))
 
