@@ -6303,7 +6303,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         with audit.acting(**actor):
             watches.post(self, body, actor, store=watches.Store(), tmux=tmux, tmux_id=watch_tmux_id,
-                         entries=fresh_sessions, cwd=tab_folder)
+                         entries=fresh_sessions, cwd=tab_folder, lock=SEND_LOCK)
 
     def outcome_post(self, body):
         headers = self.headers
@@ -6327,12 +6327,12 @@ class Handler(BaseHTTPRequestHandler):
             with audit.acting(**actor):
                 outcomes_api.post(self, body, actor, store=outcomes.Store(), watch_store=watches.Store(),
                                   tmux=tmux, tmux_id=watch_tmux_id, entries=fresh_sessions, cwd=tab_folder,
-                                  lock=SEND_LOCK)
+                                  lock=SEND_LOCK, changed=forget_sessions)
         else:
             with audit.acting(**actor), undo_store.acting('user'), undo_store.step():
                 outcomes_api.post(self, body, actor, store=outcomes.Store(), watch_store=watches.Store(),
                                   tmux=tmux, tmux_id=watch_tmux_id, entries=fresh_sessions, cwd=tab_folder,
-                                  lock=SEND_LOCK)
+                                  lock=SEND_LOCK, changed=forget_sessions)
 
     _delete_plain = do_DELETE
 
@@ -6504,7 +6504,8 @@ if __name__ == '__main__':
         send_gap=review_links.SEND_GAP, draft=lambda entry: _web_draft(entry['id'], bounded=True),
         on_event=outcomes_api.on_watch_event(outcome_store),
         on_parked_wake=outcomes_api.on_parked_wake(
-            store=outcome_store, entries=fresh_sessions, folder_of=tab_folder, tmux_id=watch_tmux_id))
+            store=outcome_store, entries=fresh_sessions, folder_of=tab_folder, tmux_id=watch_tmux_id,
+            changed=forget_sessions))
     atexit.register(watch_runner.stop)
     parser_store.install_sigterm_flush((coordinator.FEED.parser_store, REVIEW_PARSERS), cleanup=watch_runner.stop)
     watch_runner.start()

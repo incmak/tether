@@ -164,59 +164,128 @@ def check_once(state_file, *, run=subprocess.run, emit_baseline=False):
     return events
 
 
-def latest_fixture_versions(fixtures_dir=DEFAULT_FIXTURES):
-    """Find the highest captured fixture version per agent in server/fixtures/."""
-    found = {agent: [] for agent in AGENT_COMMANDS}
+def fixture_versions(fixtures_dir=DEFAULT_FIXTURES):
+    """Collect all captured fixture versions per agent in server/fixtures/."""
+    found = {agent: set() for agent in AGENT_COMMANDS}
     if not fixtures_dir.is_dir():
-        return {agent: None for agent in AGENT_COMMANDS}
+        return {agent: [] for agent in AGENT_COMMANDS}
     for entry in fixtures_dir.iterdir():
         name = entry.name
         for agent in AGENT_COMMANDS:
             match = re.match(rf'^{re.escape(agent)}_(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)', name)
             if match:
-                found[agent].append(match.group(1))
+                found[agent].add(match.group(1))
     return {
-        agent: max(versions, key=version_key) if versions else None
+        agent: sorted(versions, key=version_key)
         for agent, versions in found.items()
+    }
+
+
+def latest_fixture_versions(fixtures_dir=DEFAULT_FIXTURES):
+    """Find the highest captured fixture version per agent in server/fixtures/."""
+    return {
+        agent: (versions[-1] if versions else None)
+        for agent, versions in fixture_versions(fixtures_dir).items()
     }
 
 
 def status_report(fixtures_dir=DEFAULT_FIXTURES, run=subprocess.run):
     installed = detect_versions(run=run)
-    captured = latest_fixture_versions(fixtures_dir)
+    captured_all = fixture_versions(fixtures_dir)
     agents = {}
     for agent in AGENT_COMMANDS:
         inst = installed.get(agent)
-        cap = captured.get(agent)
+        versions = captured_all.get(agent) or []
+        cap = versions[-1] if versions else None
+        has_exact = bool(inst and inst in versions)
         if not inst:
             state = 'not_installed'
+        elif has_exact:
+            state = 'up_to_date'
         elif not cap:
             state = 'needs_fixtures'
         elif version_key(inst) > version_key(cap):
             state = 'behind'
         else:
-            state = 'up_to_date'
-        agents[agent] = {'installed': inst, 'latest_fixture': cap, 'state': state}
+            state = 'missing_installed_version'
+        agents[agent] = {
+            'installed': inst,
+            'latest_fixture': cap,
+            'has_installed_fixture': has_exact,
+            'state': state,
+        }
     return {'fixtures_dir': str(fixtures_dir), 'agents': agents}
 
 
 _HOME_PREFIX_RE = re.compile('/(?:' + 'home|Users' + ')/[A-Za-z0-9._-]+')
+_ANSI_SEQ_RE = re.compile(r'\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))')
+
+
+def _visible_map(text):
+    """Return (plain_visible_text, index_map) where index_map[i] is the raw index of plain_visible_text[i]."""
+    chars = []
+    positions = []
+    idx = 0
+    length = len(text)
+    while idx < length:
+        if text[idx] == '\x1b':
+            match = _ANSI_SEQ_RE.match(text, idx)
+            if match:
+                idx = match.end()
+                continue
+        chars.append(text[idx])
+        positions.append(idx)
+        idx += 1
+    return ''.join(chars), positions
+
+
+def _replace_visible_spans(text, patterns):
+    """Replace regex matches on visible text even when ANSI escape sequences split the matched text."""
+    visible, positions = _visible_map(text)
+    if not visible:
+        return text
+    spans = []
+    for regex, replacement in patterns:
+        for match in regex.finditer(visible):
+            if match.start() < match.end():
+                spans.append((match.start(), match.end(), replacement))
+    if not spans:
+        return text
+    # Prefer earlier starts and longer spans; drop overlapping sub-matches.
+    spans.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    chosen = []
+    cursor = 0
+    for start, end, replacement in spans:
+        if start < cursor:
+            continue
+        chosen.append((start, end, replacement))
+        cursor = end
+    out = []
+    raw_cursor = 0
+    for start, end, replacement in chosen:
+        raw_start = positions[start]
+        raw_end = positions[end - 1] + 1
+        out.append(text[raw_cursor:raw_start])
+        out.append(replacement)
+        raw_cursor = raw_end
+    out.append(text[raw_cursor:])
+    return ''.join(out)
 
 
 def scrub_text(text, *, home=None, user=None, extras=()):
-    """Remove private paths and usernames before committing screen fixtures (AGENTS.md rule 3)."""
+    """Remove private paths and usernames before committing screen fixtures, including ANSI-styled text."""
     home_str = str(home if home is not None else Path.home()).rstrip('/')
-    result = text
+    patterns = []
     if home_str and home_str != '/':
-        result = result.replace(home_str, '/srv/user')
-    result = _HOME_PREFIX_RE.sub('/srv/user', result)
+        patterns.append((re.compile(re.escape(home_str)), '/srv/user'))
+    patterns.append((_HOME_PREFIX_RE, '/srv/user'))
     user_name = user if user is not None else getpass.getuser()
     if user_name and user_name not in ('user', 'root') and len(user_name) >= 3:
-        result = re.sub(rf'(?<![A-Za-z0-9_]){re.escape(user_name)}(?![A-Za-z0-9_])', 'user', result)
+        patterns.append((re.compile(rf'(?<![A-Za-z0-9_]){re.escape(user_name)}(?![A-Za-z0-9_])'), 'user'))
     for extra in extras:
         if extra:
-            result = result.replace(extra, '<redacted>')
-    return result
+            patterns.append((re.compile(re.escape(extra)), '<redacted>'))
+    return _replace_visible_spans(text, patterns)
 
 
 def capture_pane(pane, *, agent, kind, name='frame', version=None, fixtures_dir=DEFAULT_FIXTURES,

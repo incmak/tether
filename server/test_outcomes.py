@@ -221,6 +221,96 @@ class OutcomeWatchIntegrationTests(unittest.TestCase):
         self.assertEqual(reloaded['written'], 1)
         self.assertEqual(self.outcome_store.get('O1')['status'], 'broken')
 
+    def test_parked_crash_carries_reason_and_detached_launch_and_adopt_race_guard(self):
+        outcome = self.outcome_store.add({
+            'project': PID, 'title': 'Agent updates', 'goal': 'Test screens.', 'auto_wake': True,
+        }, now=self.now)
+        watch = self.watch_store.add(
+            {'name': 'Agent updates', 'cmd': 'echo event', 'min_gap': 60},
+            watches._owner(self.entry, self.tmux), str(self.root), self.now, outcome_id=outcome['id'])
+        self.outcome_store.set_watch(outcome['id'], watch['id'], now=self.now)
+
+        # Force 5 crashes while parked with zero events.
+        with self.watch_store.locked() as data:
+            w = data['watches'][watch['id']]
+            w.update(state='parked', missing_since=self.now - 100, failed=True, crash_alert=True, last_error='boom')
+            self.watch_store.save(data)
+        self.entries = []
+
+        captured_prompts = []
+        captured_detached = []
+
+        def fake_start(anchor, request, folder, **kw):
+            captured_prompts.append(request['message'])
+            captured_detached.append(kw.get('detached'))
+            return ('%88', 'O1 Agent updates')
+
+        wake_cb = outcomes_api.on_parked_wake(
+            store=self.outcome_store,
+            entries=lambda: [self.entry],
+            folder_of=lambda _: str(self.root),
+            tmux_id=lambda: self.tmux,
+            run=lambda *a, **k: SimpleNamespace(returncode=0, stdout=f'$1\t{PID}\t\n', stderr=''),
+            clock=lambda: self.now,
+        )
+        with patch.object(outcomes_api.delegate, 'validate'), \
+                patch.object(outcomes_api.delegate, 'start', side_effect=fake_start):
+            runner = self.make_runner(on_parked_wake=wake_cb)
+            self.assertTrue(runner.claim())
+            runner.tick()
+
+        self.assertEqual(captured_detached, [True])
+        self.assertEqual(len(captured_prompts), 1)
+        self.assertIn('stopped after 5 crashes. Last error: boom', captured_prompts[0])
+        self.assertNotIn('0 new event(s)', captured_prompts[0])
+        runner.stop()
+
+        # Manual adopt racing with a parked wake must not be overwritten.
+        watch2 = self.watch_store.add(
+            {'name': 'Race watch', 'cmd': 'echo event', 'min_gap': 60},
+            watches._owner(self.entry, self.tmux), str(self.root), self.now, outcome_id=None)
+        outcome2 = self.outcome_store.add({'project': PID, 'title': 'Race', 'goal': 'Keep true.'}, now=self.now)
+        self.watch_store.set_outcome(watch2['id'], outcome2['id'])
+        self.outcome_store.set_watch(outcome2['id'], watch2['id'], now=self.now)
+        with self.watch_store.locked() as data:
+            w2 = data['watches'][watch2['id']]
+            w2.update(state='parked', missing_since=self.now - 100, written=1, delivered=0)
+            self.watch_store.save(data)
+
+        def racing_wake(snap, directory, lock):
+            # Simulate a manual adopt landing before wake updates store.
+            self.watch_store.act({'id': watch2['id']}, 'adopt', {'pane': '%77', 'tmux': self.tmux, 'agent': 'claude', 'thread': None})
+            return {'pane': '%99', 'tmux': self.tmux, 'agent': 'claude', 'thread': None}
+
+        runner2 = self.make_runner(on_parked_wake=racing_wake)
+        self.assertTrue(runner2.claim())
+        runner2._wake_parked(watch2['id'])
+        final_w2 = next(w for w in self.watch_store.list() if w['id'] == watch2['id'])
+        self.assertEqual(final_w2['pane'], '%77')
+
+    def test_recovered_fsynced_event_reconciles_holding_outcome_to_broken(self):
+        outcome = self.outcome_store.add({
+            'project': PID, 'title': 'Agent updates', 'goal': 'Test screens.',
+        }, now=self.now)
+        watch = self.watch_store.add(
+            {'name': 'Agent updates', 'cmd': 'echo event', 'min_gap': 60},
+            watches._owner(self.entry, self.tmux), str(self.root), self.now, outcome_id=outcome['id'])
+        self.outcome_store.set_watch(outcome['id'], watch['id'], now=self.now)
+        self.outcome_store.report(outcome['id'], 'holding', 'All good', now=self.now)
+
+        # Simulate a persisted fsynced line in events.log recovered before watch launches.
+        directory = self.watch_store.directory(watch['id'])
+        (directory / 'events.log').write_bytes(b'agent-update agent=codex from=0.177.3 to=0.178.0\n')
+
+        runner = self.make_runner()
+        self.assertTrue(runner.claim())
+        self.now += 5
+        runner.tick()
+
+        updated = self.outcome_store.get('O1')
+        self.assertEqual(updated['status'], 'broken')
+        self.assertIn('0.178.0', updated['status_summary'])
+
 
 class OutcomeApiTests(unittest.TestCase):
     def setUp(self):
@@ -322,23 +412,76 @@ class OutcomeApiTests(unittest.TestCase):
         kinds = {entry['kind'] for entry in audit.query()['entries']}
         self.assertTrue({'outcome.add', 'outcome.report', 'outcome.remove'} <= kinds)
 
-    def test_browser_start_tab_spawns_and_adopts_watch(self):
+    def test_browser_start_tab_spawns_and_adopts_watch_and_rejects_stale_place(self):
         status, created = self.request('POST', {
             'action': 'add', 'scope': 'project', 'title': 'Agent updates',
             'goal': 'Verify screens.', 'watch_cmd': 'echo event', 'cwd': str(self.root),
         }, cli=True)
         self.assertEqual(status, 200)
-        with patch.object(outcomes_api.delegate, 'validate'), \
+        # Stale session/stack destination is refused (409) without launching.
+        with patch.object(outcomes_api, 'find_place', return_value=('$1', '')), \
+                patch.object(outcomes_api.delegate, 'start') as start_mock:
+            bad_status, _ = self.request('POST', {'action': 'start-tab', 'id': 'O1', 'session': '$99'})
+            self.assertEqual(bad_status, 409)
+            bad_stack, _ = self.request('POST', {'action': 'start-tab', 'id': 'O1', 'session': '$1', 'group': 'g99999999'})
+            self.assertEqual(bad_stack, 409)
+            start_mock.assert_not_called()
+
+        # Recheck under lock catches a concurrent move before launch.
+        with patch.object(outcomes_api, 'find_place', side_effect=[('$1', ''), ('$2', '')]), \
+                patch.object(outcomes_api.delegate, 'start') as start_mock:
+            moved_status, _ = self.request('POST', {'action': 'start-tab', 'id': 'O1', 'session': '$1'})
+            self.assertEqual(moved_status, 409)
+            start_mock.assert_not_called()
+
+        # Matching destination launches, invalidates session cache, and adopts watch.
+        with patch.object(outcomes_api, 'find_place', return_value=('$1', '')), \
+                patch.object(outcomes_api.delegate, 'validate'), \
                 patch.object(outcomes_api.delegate, 'start', return_value=('%44', 'O1 Agent updates')) as start_mock, \
                 patch.object(outcomes_api.undo, 'record_tab_start'), \
+                patch.object(server, 'forget_sessions') as forget_mock, \
                 patch.object(outcomes_api.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout='', stderr='')):
             status, started = self.request('POST', {'action': 'start-tab', 'id': 'O1', 'session': '$1'})
         self.assertEqual(status, 201)
         self.assertEqual(started['pane'], '%44')
         start_mock.assert_called_once()
+        forget_mock.assert_called_once()
         watch = watches.Store().list()[0]
         self.assertEqual(watch['pane'], '%44')
         self.assertEqual(outcomes.Store().get('O1')['status'], 'checking')
+
+    def test_single_watch_owner_across_add_attach_and_remove(self):
+        status, o1 = self.request('POST', {
+            'action': 'add', 'scope': 'project', 'title': 'First',
+            'goal': 'Goal one.', 'watch_cmd': 'echo one', 'cwd': str(self.root),
+        }, cli=True)
+        self.assertEqual(status, 200)
+        self.assertEqual(o1['watch']['id'], 'W1')
+
+        # Second outcome cannot claim W1 on add.
+        status, _ = self.request('POST', {
+            'action': 'add', 'scope': 'project', 'title': 'Second',
+            'goal': 'Goal two.', 'watch_id': 'W1',
+        }, cli=True)
+        self.assertEqual(status, 409)
+
+        # Second outcome created cleanly cannot attach W1 either.
+        status, o2 = self.request('POST', {
+            'action': 'add', 'scope': 'project', 'title': 'Second', 'goal': 'Goal two.',
+        }, cli=True)
+        self.assertEqual(status, 200)
+        status, _ = self.request('POST', {'action': 'attach', 'id': o2['id'], 'watch_id': 'W1'}, cli=True)
+        self.assertEqual(status, 409)
+        self.assertEqual(watches.Store().list()[0]['outcome_id'], o1['id'])
+
+        # Removing O2 never touches O1's watch even if O2's record had stale watch_id.
+        with outcomes.Store().locked() as data:
+            data['outcomes'][o2['id']]['watch_id'] = 'W1'
+            outcomes.Store().save(data)
+        status, rem = self.request('POST', {'action': 'remove', 'id': o2['id']}, cli=True)
+        self.assertEqual((status, rem['removed'], rem['watch_removed']), (200, True, False))
+        self.assertEqual(len(watches.Store().list()), 1)
+        self.assertEqual(watches.Store().list()[0]['outcome_id'], o1['id'])
 
     def test_cli_client_formatting_and_exit_codes(self):
         opener = Mock()

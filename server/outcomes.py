@@ -161,6 +161,14 @@ def _sort_key(item):
     return int(oid[1:]) if isinstance(oid, str) and OUTCOME_ID.fullmatch(oid) else 0
 
 
+def _check_watch_unique(data, watch_id, *, ignore_id=None):
+    if not watch_id:
+        return
+    for oid, row in data['outcomes'].items():
+        if oid != ignore_id and isinstance(row, dict) and row.get('watch_id') == watch_id:
+            raise OutcomeError(f'Watch {watch_id} is already linked to outcome {oid}.', 409)
+
+
 class Store:
     def __init__(self, root=None):
         self.root = Path(root).absolute() if root is not None else paths.TETHER.absolute()
@@ -234,6 +242,7 @@ class Store:
         elif type(auto_wake) is not bool:
             raise OutcomeError('Use true or false for auto_wake.')
         with self.locked() as data:
+            _check_watch_unique(data, watch_id)
             oid = f"O{data['next']}"
             data['next'] += 1
             record = {
@@ -275,7 +284,9 @@ class Store:
             if 'access' in body:
                 record['access'] = _valid_multiline(body['access'], limit=TEXT_LIMIT, label='wired access', required=False)
             if 'watch_id' in body:
-                record['watch_id'] = _valid_watch(body['watch_id'])
+                wid = _valid_watch(body['watch_id'])
+                _check_watch_unique(data, wid, ignore_id=outcome_id)
+                record['watch_id'] = wid
             if 'cwd' in body:
                 record['cwd'] = _valid_cwd(body['cwd'])
             if 'agent' in body:
@@ -299,6 +310,7 @@ class Store:
             record = data['outcomes'].get(outcome_id)
             if record is None:
                 raise OutcomeError('Outcome not found.', 404)
+            _check_watch_unique(data, watch_id, ignore_id=outcome_id)
             record['watch_id'] = watch_id
             if cwd:
                 record['cwd'] = _valid_cwd(cwd)
@@ -335,8 +347,8 @@ class Store:
         _audit('report', updated, actor)
         return updated
 
-    def mark_broken(self, outcome_id, summary, now=None):
-        """Called by watches.Runner when a linked watch emits new break events."""
+    def mark_broken(self, outcome_id, summary, now=None, *, event_at=None, reconcile=False):
+        """Called by watches.Runner when a linked watch emits or recovers break events."""
         if not isinstance(outcome_id, str) or not OUTCOME_ID.fullmatch(outcome_id):
             return None
         now = time.time() if now is None else now
@@ -345,10 +357,16 @@ class Store:
             record = data['outcomes'].get(outcome_id)
             if record is None:
                 return None
+            if reconcile:
+                if record.get('status') == 'broken':
+                    return dict(record)
+                last_check = record.get('last_check_at')
+                if last_check is not None and event_at is not None and last_check >= event_at:
+                    return dict(record)
             record['status'] = 'broken'
             if text:
                 record['status_summary'] = text
-            record['last_broken_at'] = now
+            record['last_broken_at'] = event_at if event_at is not None else now
             record['updated'] = now
             self.save(data)
             return dict(record)

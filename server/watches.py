@@ -178,7 +178,7 @@ class Store:
             _audit_action('add', watch, actor)
             return self.public(watch)
 
-    def set_outcome(self, watch_id, outcome_id, owner=None):
+    def set_outcome(self, watch_id, outcome_id, owner=None, *, expected_outcome=None):
         if not isinstance(watch_id, str) or WATCH_ID.fullmatch(watch_id) is None:
             raise Refused('Use a watch ID such as W3.')
         if outcome_id is not None and (not isinstance(outcome_id, str) or OUTCOME_ID.fullmatch(outcome_id) is None):
@@ -189,6 +189,12 @@ class Store:
                 raise Refused('Watch not found.', 404)
             if owner is not None and not _owned(watch, owner):
                 raise Refused('This watch belongs to another tab. Adopt it before linking it.', 403)
+            current = watch.get('outcome_id')
+            if outcome_id is not None:
+                if current not in (None, outcome_id):
+                    raise Refused(f'Watch {watch_id} is already linked to outcome {current}.', 409)
+            elif expected_outcome is not None and current != expected_outcome:
+                return self.public(watch)
             watch['outcome_id'] = outcome_id
             self.save(data)
             return self.public(watch)
@@ -225,7 +231,8 @@ class Store:
                     watch.pop(key, None)
             if action == 'adopt':
                 # Agent and thread describe the original registration.
-                watch.update(pane=owner['pane'], tmux=owner['tmux'])
+                watch.update(pane=owner['pane'], tmux=owner['tmux'],
+                             owner_generation=watch.get('owner_generation', 0) + 1)
                 watch.pop('missing_since', None)
                 if watch['state'] == 'parked':
                     watch['state'] = ('failed' if watch.get('failed') else
@@ -254,7 +261,7 @@ def get(handler, store):
         handler.respond(500, {'error': 'Could not read Tether watches.'})
 
 
-def post(handler, body, actor, *, store, tmux, tmux_id, entries, cwd, now=time.time):
+def post(handler, body, actor, *, store, tmux, tmux_id, entries, cwd, now=time.time, lock=None):
     """Call only after the normal HTTP write checks and checked_actor."""
     try:
         action = body.get('action')
@@ -280,6 +287,9 @@ def post(handler, body, actor, *, store, tmux, tmux_id, entries, cwd, now=time.t
             if type(body.get('all', False)) is not bool:
                 raise Refused('Use true or false for all watches.')
             return handler.respond(200, {'watches': store.list(None if body.get('all') else owner)})
+        if action == 'adopt' and lock is not None:
+            with lock:
+                return handler.respond(200, store.act(body, action, owner, actor=actor))
         return handler.respond(200, store.act(body, action, owner, actor=actor))
     except Refused as exc:
         handler.respond(exc.status, {'error': str(exc)})
@@ -333,9 +343,10 @@ def _rotate(directory, watch, save):
 
 
 def _append(directory, watch, lines, now, save):
-    """Recover any fsynced lines left between the spool append and store update."""
+    """Recover any fsynced lines left between the spool append and store update. Return committed lines."""
     if watch.get('rotating'):
         _rotate(directory, watch, save)
+    recovered = []
     with _open_events(directory) as stream:
         if stream.seek(0, os.SEEK_END) < watch['size']:
             raise OSError('The watch event log is shorter than its saved cursor.')
@@ -350,7 +361,9 @@ def _append(directory, watch, lines, now, save):
             stream.flush()
             os.fsync(stream.fileno())
         if not (end or payload):
-            return
+            return []
+        if end:
+            recovered = [clean(line, tab=True) for line in extra[:end].decode('utf-8', errors='replace').splitlines()]
         watch['written'] += extra[:end].count(b'\n') + len(lines)
         watch['size'] += end + len(payload)
         watch.update(last_event_at=now, exits=[])
@@ -359,6 +372,7 @@ def _append(directory, watch, lines, now, save):
     # Keep the path named in the wake available even immediately after rotation.
     with _open_events(directory):
         pass
+    return recovered + list(lines)
 
 
 def _stderr(directory, chunk):
@@ -720,7 +734,7 @@ class Runner:
                     del self.child[watch_id]
                     self._crash(watch, now, child.error(code), ran=now - started)
             else:
-                _append(directory, watch, [], now, save)
+                new_lines.extend(_append(directory, watch, [], now, save))
                 if not watch.get('failed') and now >= watch.get('restart_at', 0):
                     try:
                         self.child[watch_id] = self.launch(watch, directory), now, watch['generation']
@@ -736,7 +750,19 @@ class Runner:
                               'running' if watch_id in self.child else 'backoff')
             if watch != before:
                 save()
-            event_notice = (self.store.public(watch), new_lines, now) if new_lines and watch.get('outcome_id') else None
+            event_notice = None
+            if watch.get('outcome_id'):
+                if new_lines:
+                    event_notice = (self.store.public(watch), new_lines, now, False)
+                elif watch.get('crash_alert') and not before.get('crash_alert'):
+                    msg = f"Watch {watch['id']} stopped after 5 crashes: {watch['last_error']}"
+                    event_notice = (self.store.public(watch), [msg], now, False)
+                elif watch['written'] > watch['delivered'] or watch.get('crash_alert'):
+                    latest = list(_tail(directory / 'events.log', 1)) or list(_tail(directory / 'events.1.log', 1))
+                    if watch.get('crash_alert') and not latest:
+                        latest = [f"Watch {watch['id']} stopped after 5 crashes: {watch['last_error']}"]
+                    if latest:
+                        event_notice = (self.store.public(watch), latest, watch.get('last_event_at') or now, True)
             entry = entries[watch['pane']] if present and self._due(watch, now) else None
             parked_due = (not present and bool(watch.get('outcome_id')) and self._parked_due(watch, now))
             return entry, event_notice, parked_due
@@ -744,8 +770,7 @@ class Runner:
     def _drain(self, watch, child, now, save):
         directory = self.store.directory(watch['id'])
         lines = child.drain(directory)
-        _append(directory, watch, lines, now, save)
-        return lines
+        return _append(directory, watch, lines, now, save)
 
     @staticmethod
     def _crash(watch, now, error, *, ran=0):
@@ -773,52 +798,60 @@ class Runner:
                 and (last is None or now - last >= watch['min_gap']) and now >= watch.get('retry_at', 0))
 
     def _wake_parked(self, watch_id):
-        with self.store.locked() as data:
-            if self.stopping.is_set():
-                return
-            watch = data['watches'].get(watch_id)
-            now = self.clock()
-            if not watch or not watch.get('outcome_id') or not self._parked_due(watch, now):
-                return
-            snapshot = self.store.public(watch)
-            written_before = watch['written']
-            generation_before = watch['generation']
-            crash_before = bool(watch.get('crash_alert'))
-            directory = self.store.directory(watch_id)
+        # Serialize automatic parked wakes with manual watch adoptions and pane sends.
+        if not self.lock.acquire(timeout=TICK):
+            return
         try:
-            new_owner = self.on_parked_wake(snapshot, directory, self.lock)
-        except Exception:
-            LOG.exception('Could not wake parked outcome watch %s', watch_id)
+            with self.store.locked() as data:
+                if self.stopping.is_set():
+                    return
+                watch = data['watches'].get(watch_id)
+                now = self.clock()
+                if not watch or not watch.get('outcome_id') or not self._parked_due(watch, now):
+                    return
+                crash_before = bool(watch.get('crash_alert'))
+                snapshot = dict(self.store.public(watch), crash_alert=crash_before)
+                written_before = watch['written']
+                generation_before = watch['generation']
+                owner_gen_before = watch.get('owner_generation', 0)
+                directory = self.store.directory(watch_id)
+            try:
+                new_owner = self.on_parked_wake(snapshot, directory, self.lock)
+            except Exception:
+                LOG.exception('Could not wake parked outcome watch %s', watch_id)
+                with self.store.locked() as data:
+                    watch = data['watches'].get(watch_id)
+                    if watch is not None:
+                        retries = watch.get('send_failures', 0)
+                        delay = SEND_BACKOFF[retries] if retries < len(SEND_BACKOFF) else watch['min_gap']
+                        watch.update(send_failures=retries + 1, retry_at=self.clock() + delay)
+                        self.store.save(data)
+                return
             with self.store.locked() as data:
                 watch = data['watches'].get(watch_id)
-                if watch is not None:
-                    retries = watch.get('send_failures', 0)
-                    delay = SEND_BACKOFF[retries] if retries < len(SEND_BACKOFF) else watch['min_gap']
-                    watch.update(send_failures=retries + 1, retry_at=self.clock() + delay)
+                if (watch is None or watch['generation'] != generation_before
+                        or watch.get('owner_generation', 0) != owner_gen_before or watch['state'] != 'parked'):
+                    return
+                now = self.clock()
+                if not new_owner:
+                    watch['retry_at'] = now + max(watch['min_gap'], 60)
                     self.store.save(data)
-            return
-        with self.store.locked() as data:
-            watch = data['watches'].get(watch_id)
-            if watch is None or watch['generation'] != generation_before:
-                return
-            now = self.clock()
-            if not new_owner:
-                watch['retry_at'] = now + max(watch['min_gap'], 60)
+                    return
+                watch.update(pane=new_owner['pane'], tmux=new_owner['tmux'],
+                             agent=new_owner.get('agent', watch['agent']), thread=new_owner.get('thread'))
+                watch.pop('missing_since', None)
+                watch['state'] = ('failed' if watch.get('failed') else
+                                  'running' if (directory / 'proc.json').exists() else 'backoff')
+                watch['last_wake_at'] = now
+                if crash_before:
+                    watch.pop('crash_alert', False)
+                else:
+                    watch['delivered'] = max(watch['delivered'], written_before)
+                watch.pop('send_failures', None)
+                watch.pop('retry_at', None)
                 self.store.save(data)
-                return
-            watch.update(pane=new_owner['pane'], tmux=new_owner['tmux'],
-                         agent=new_owner.get('agent', watch['agent']), thread=new_owner.get('thread'))
-            watch.pop('missing_since', None)
-            watch['state'] = ('failed' if watch.get('failed') else
-                              'running' if (directory / 'proc.json').exists() else 'backoff')
-            watch['last_wake_at'] = now
-            if crash_before:
-                watch.pop('crash_alert', False)
-            else:
-                watch['delivered'] = max(watch['delivered'], written_before)
-            watch.pop('send_failures', None)
-            watch.pop('retry_at', None)
-            self.store.save(data)
+        finally:
+            self.lock.release()
 
     def _wake(self, watch_id):
         # SEND_LOCK serializes pane writes and fresh status checks across Tether.

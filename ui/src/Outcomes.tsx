@@ -83,13 +83,14 @@ function watchLine(watch: OutcomeWatch, now: number) {
   return parts.join(' · ')
 }
 
-export function ProjectOutcomes({ api, project, session, group, onChanged, onOpenPane }: {
+export function ProjectOutcomes({ api, project, session, group, onChanged, onOpenPane, onStartPane }: {
   api: Api
   project: string
   session: Session
   group?: GroupInfo
   onChanged: () => void
   onOpenPane?: (pane: string) => void
+  onStartPane?: (pane: string) => Promise<void> | void
 }) {
   const [items, setItems] = useState<Outcome[]>()
   const [now, setNow] = useState(() => Date.now() / 1000)
@@ -186,7 +187,8 @@ export function ProjectOutcomes({ api, project, session, group, onChanged, onOpe
         group: group?.id ?? '',
       })
       onChanged()
-      if (onOpenPane) onOpenPane(started.pane)
+      if (onStartPane) await onStartPane(started.pane)
+      else if (onOpenPane) onOpenPane(started.pane)
       else void load()
     } catch (failure) {
       setError(errorText(failure))

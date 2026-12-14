@@ -80,8 +80,24 @@ class AgentScreenWatchTests(unittest.TestCase):
             report = mod.status_report(fixtures_dir=fixtures, run=runner)
             self.assertEqual(report['agents']['claude']['state'], 'behind')
             self.assertEqual(report['agents']['claude']['latest_fixture'], '2.1.337')
+            self.assertFalse(report['agents']['claude']['has_installed_fixture'])
             self.assertEqual(report['agents']['codex']['state'], 'up_to_date')
+            self.assertTrue(report['agents']['codex']['has_installed_fixture'])
             self.assertEqual(report['agents']['antigravity']['state'], 'up_to_date')
+
+    def test_status_does_not_report_up_to_date_when_only_newer_fixture_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixtures = Path(tmp)
+            (fixtures / 'claude_2.1.347_idle').mkdir()
+            runner = FakeRunner({
+                ('claude', '--version'): SimpleNamespace(returncode=0, stdout='2.1.346 (Claude Code)\n', stderr=''),
+                ('codex', '--version'): SimpleNamespace(returncode=1, stdout='', stderr=''),
+                ('agy', '--version'): SimpleNamespace(returncode=1, stdout='', stderr=''),
+            })
+            report = mod.status_report(fixtures_dir=fixtures, run=runner)
+            self.assertEqual(report['agents']['claude']['state'], 'missing_installed_version')
+            self.assertFalse(report['agents']['claude']['has_installed_fixture'])
+            self.assertEqual(report['agents']['claude']['latest_fixture'], '2.1.347')
 
     def test_capture_scrubs_home_username_and_extra_secrets(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -99,6 +115,14 @@ class AgentScreenWatchTests(unittest.TestCase):
                 fixtures_dir=fixtures, socket='/tmp/sock', extra_redact=('secret-repo',), run=runner)
             self.assertEqual(txt.read_text(), 'cwd /srv/user/apps/<redacted>\n')
             self.assertEqual(ansi.read_text(), '\x1b[32mcwd /srv/user/apps/<redacted>\x1b[0m\n')
+
+    def test_scrub_text_redacts_ansi_split_private_paths(self):
+        styled = '\x1b[32m/' + 'home' + '/\x1b[1malice\x1b[0m/apps/my\x1b[33msecret\x1b[0m/file\n'
+        scrubbed = mod.scrub_text(styled, home='/' + 'home' + '/alice', user='alice', extras=('mysecret',))
+        plain = mod._ANSI_SEQ_RE.sub('', scrubbed)
+        self.assertEqual(plain, '/srv/user/apps/<redacted>/file\n')
+        self.assertNotIn('alice', scrubbed)
+        self.assertNotIn('mysecret', scrubbed)
 
     def test_parser_modules_exist_for_all_agents(self):
         for agent in ('claude', 'codex', 'antigravity', 'all'):

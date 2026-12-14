@@ -64,7 +64,7 @@ export function useProjectMarks(api: Api, ready: boolean) {
 }
 
 // With `group`, the sheet edits that group's own context (server/groups.py), which agents get after the session's.
-export function ProjectSheet({ api, session, group, mark, pin, onChanged, onOpenPane, onClose }: { api: Api; session: Session; group?: GroupInfo; mark?: ProjectMark; pin?: string; onChanged: () => void; onOpenPane?: (pane: string) => void; onClose: () => void }) {
+export function ProjectSheet({ api, session, group, mark, pin, onChanged, onOpenPane, onStartPane, onClose }: { api: Api; session: Session; group?: GroupInfo; mark?: ProjectMark; pin?: string; onChanged: () => void; onOpenPane?: (pane: string) => void; onStartPane?: (pane: string) => Promise<void> | void; onClose: () => void }) {
   useTetherZone()
   const [project, setProject] = useState<ProjectState | null>(null)
   const [text, setText] = useState('')
@@ -242,7 +242,8 @@ export function ProjectSheet({ api, session, group, mark, pin, onChanged, onOpen
       </section>
 
       <ProjectOutcomes api={api} project={project.id} session={session} group={group} onChanged={onChanged}
-        onOpenPane={onOpenPane ? paneId => { onOpenPane(paneId); onClose() } : undefined} />
+        onOpenPane={onOpenPane ? paneId => { onOpenPane(paneId); onClose() } : undefined}
+        onStartPane={onStartPane ? async paneId => { await onStartPane(paneId); onClose() } : undefined} />
 
       <section className="settings-group" aria-labelledby="project-files"><h3 id="project-files">Pinned files</h3>
         {project.pins.length ? <ul className="project-list">{project.pins.map(item => <li key={item.name}>

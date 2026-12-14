@@ -6,6 +6,7 @@ Browser requests may edit outcome definitions, toggle linked watches on/off,
 remove outcomes, and start an outcome tab. Only agent CLI requests from a live
 Tether tab may register or replace watch shell commands.
 """
+from contextlib import nullcontext
 import logging
 import os
 import subprocess
@@ -137,30 +138,46 @@ def _pick_anchor(entries, session_id, group_id):
     return agents[0] if agents else tabs[0]
 
 
-def _start_tab_for_outcome(outcome, *, session_id, group_id, entries, folder_of, run, lock,
-                           watch=None, adopted=False, events_text=None, by_user=False, agent_override=None):
-    anchor = _pick_anchor(entries, session_id, group_id)
-    if anchor is None:
-        raise outcomes.OutcomeError('That session has no live tab to start from.', 409)
-    agent = agent_override or outcome.get('agent') or (anchor.get('agent') if anchor.get('agent') in AGENTS else 'claude')
-    if agent not in AGENTS:
-        agent = 'claude'
-    folder = outcome.get('cwd') or folder_of(anchor) or str(prefs_sync.session_folder())
-    if not folder or not os.path.isdir(folder):
-        folder = str(paths.HOME)
-    prompt = outcomes.tab_prompt(outcome, watch=watch, adopted=adopted, events_text=events_text)
-    tab_title = f"{outcome['id']} {outcome['title']}"[:40]
-    request = {'agent': agent, 'message': prompt, 'name': tab_title, 'session': anchor['id'], 'thread': anchor.get('thread')}
-    delegate.validate(request, entries)
-    with lock:
+def _start_tab_for_outcome(outcome, *, expected_place=None, entries_fn, folder_of, run, lock,
+                           watch=None, adopted=False, events_text=None, by_user=False,
+                           detached=False, agent_override=None, changed=None):
+    """Resolve the stored outcome's live project/stack, recheck under lock, and launch the outcome tab."""
+    place = find_place(outcome['project'], run=run)
+    if place is None:
+        raise outcomes.OutcomeError('No live tmux session holds this outcome.', 404)
+    if expected_place is not None and place != expected_place:
+        raise outcomes.OutcomeError('That project or stack moved. Reload and try again.', 409)
+    session_id, group_id = place
+    guard = lock if lock is not None else nullcontext()
+    with guard:
+        # Recheck destination and live anchor under SEND_LOCK so a concurrent move cannot misroute launch.
+        live_place = find_place(outcome['project'], run=run)
+        if live_place != (session_id, group_id):
+            raise outcomes.OutcomeError('That project or stack moved before the tab started. Try again.', 409)
+        live_entries = entries_fn()
+        anchor = _pick_anchor(live_entries, session_id, group_id)
+        if anchor is None:
+            raise outcomes.OutcomeError('That session has no live tab to start from.', 409)
+        agent = agent_override or outcome.get('agent') or (anchor.get('agent') if anchor.get('agent') in AGENTS else 'claude')
+        if agent not in AGENTS:
+            agent = 'claude'
+        folder = outcome.get('cwd') or folder_of(anchor) or str(prefs_sync.session_folder())
+        if not folder or not os.path.isdir(folder):
+            folder = str(paths.HOME)
+        prompt = outcomes.tab_prompt(outcome, watch=watch, adopted=adopted, events_text=events_text)
+        tab_title = f"{outcome['id']} {outcome['title']}"[:40]
+        request = {'agent': agent, 'message': prompt, 'name': tab_title, 'session': anchor['id'], 'thread': anchor.get('thread')}
+        delegate.validate(request, live_entries)
         pane, name = delegate.start(anchor, request, folder, run=run, cwd=folder,
-                                    group=group_id or '', name=tab_title, by_user=by_user,
-                                    **({'entries': entries} if agent == 'antigravity' else {}))
-    try:
-        run([paths.TMUX, 'set-option', '-p', '-t', pane, '@chat_icon', 'target'],
-            capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        pass
+                                    group=group_id or '', name=tab_title, by_user=by_user, detached=detached,
+                                    **({'entries': live_entries} if agent == 'antigravity' else {}))
+        try:
+            run([paths.TMUX, 'set-option', '-p', '-t', pane, '@chat_icon', 'target'],
+                capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if changed is not None:
+        changed()
     return pane, name, agent
 
 
@@ -182,18 +199,44 @@ def get(handler, *, store, watch_store, entries, tmux_id):
         handler.respond(500, {'error': 'Could not read Tether outcomes.'})
 
 
+def _watch_by_id(watch_store, watch_id):
+    return next((row for row in watch_store.list() if row['id'] == watch_id), None) if watch_id else None
+
+
 def _sync_watch_link(watch_store, old_watch_id, new_watch_id, outcome_id, owner=None):
-    if old_watch_id and old_watch_id != new_watch_id:
-        try:
-            watch_store.set_outcome(old_watch_id, None)
-        except watches.Refused:
-            pass
     if new_watch_id:
         watch_store.set_outcome(new_watch_id, outcome_id, owner=owner)
+    if old_watch_id and old_watch_id != new_watch_id:
+        try:
+            watch_store.set_outcome(old_watch_id, None, expected_outcome=outcome_id)
+        except watches.Refused:
+            pass
+
+
+def _release_watch(watch_store, watch_id, outcome_id, *, keep_watch, actor=None):
+    if not watch_id:
+        return False
+    existing = _watch_by_id(watch_store, watch_id)
+    if existing is None:
+        return False
+    # Never remove or unlink a watch claimed by a different outcome.
+    if existing.get('outcome_id') not in (None, outcome_id):
+        return False
+    if keep_watch:
+        try:
+            watch_store.set_outcome(watch_id, None, expected_outcome=outcome_id)
+        except watches.Refused:
+            pass
+        return False
+    try:
+        watch_store.act({'id': watch_id}, 'remove', None, actor=actor)
+        return True
+    except watches.Refused:
+        return False
 
 
 def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cwd, lock,
-         run=subprocess.run, now=time.time):
+         run=subprocess.run, now=time.time, changed=None):
     """Call only after HTTP write checks and checked_actor."""
     try:
         action = body.get('action')
@@ -226,15 +269,9 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
             if action == 'remove':
                 oid = body.get('id')
                 removed = store.remove(oid, actor=actor)
-                wid = removed.get('watch_id')
-                if wid and not body.get('keep_watch'):
-                    try:
-                        watch_store.act({'id': wid}, 'remove', None, actor=actor)
-                    except watches.Refused:
-                        pass
-                elif wid:
-                    _sync_watch_link(watch_store, wid, None, oid)
-                return handler.respond(200, {'id': oid, 'removed': True, 'watch_removed': bool(wid and not body.get('keep_watch'))})
+                watch_removed = _release_watch(watch_store, removed.get('watch_id'), oid,
+                                               keep_watch=bool(body.get('keep_watch')), actor=actor)
+                return handler.respond(200, {'id': oid, 'removed': True, 'watch_removed': watch_removed})
             if action == 'watch':
                 oid = body.get('id')
                 op = body.get('op')
@@ -254,26 +291,26 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
                 record = store.get(oid)
                 if record is None:
                     raise outcomes.OutcomeError('Outcome not found.', 404)
-                session_id = body.get('session')
-                group_id = body.get('group') or ''
-                if not session_id:
-                    place = find_place(record['project'], run=run)
-                    if place is None:
-                        raise outcomes.OutcomeError('No live tmux session holds this outcome.', 404)
-                    session_id, group_id = place
-                watch_map = {row['id']: row for row in watch_store.list()}
-                watch = watch_map.get(record['watch_id']) if record.get('watch_id') else None
+                expected_place = None
+                if body.get('session') is not None:
+                    req_session = body.get('session')
+                    req_group = body.get('group') or ''
+                    if not isinstance(req_session, str) or not isinstance(req_group, str):
+                        raise outcomes.OutcomeError('Choose a valid session and stack.')
+                    expected_place = (req_session, req_group)
+                watch = _watch_by_id(watch_store, record.get('watch_id'))
                 new_pane, name, agent = _start_tab_for_outcome(
-                    record, session_id=session_id, group_id=group_id, entries=all_entries,
+                    record, expected_place=expected_place, entries_fn=entries,
                     folder_of=cwd, run=run, lock=lock, watch=watch, adopted=bool(watch),
-                    by_user=True, agent_override=body.get('agent') or None)
+                    by_user=True, detached=False, agent_override=body.get('agent') or None, changed=changed)
                 if watch and current_tmux:
-                    try:
-                        watch_store.act({'id': watch['id']}, 'adopt',
-                                        {'pane': new_pane, 'tmux': current_tmux, 'agent': agent, 'thread': None},
-                                        actor=actor)
-                    except watches.Refused:
-                        pass
+                    with lock:
+                        try:
+                            watch_store.act({'id': watch['id']}, 'adopt',
+                                            {'pane': new_pane, 'tmux': current_tmux, 'agent': agent, 'thread': None},
+                                            actor=actor)
+                        except watches.Refused:
+                            pass
                 store.mark_spawned(oid, now())
                 undo.record_tab_start(new_pane, run)
                 audit.record('outcome.start', f"Started outcome tab {name} for {oid}", actor=actor,
@@ -338,13 +375,14 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
             if watch_cmd and existing_watch_id:
                 raise outcomes.OutcomeError('Give either --watch-cmd or --watch, not both.')
             if existing_watch_id:
-                # Validate existing watch ownership before creating outcome.
-                watch_map = {row['id']: row for row in watch_store.list()}
-                existing = watch_map.get(existing_watch_id)
+                existing = _watch_by_id(watch_store, existing_watch_id)
                 if existing is None:
                     raise outcomes.OutcomeError('Watch not found.', 404)
                 if not watches._owned(existing, owner):
                     raise outcomes.OutcomeError('This watch belongs to another tab. Adopt it first.', 403)
+                if existing.get('outcome_id') is not None:
+                    raise outcomes.OutcomeError(
+                        f"Watch {existing_watch_id} is already linked to outcome {existing['outcome_id']}.", 409)
             record = store.add(create_body, now(), actor=actor)
             try:
                 if watch_cmd:
@@ -359,7 +397,7 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
                     record = store.set_watch(record['id'], watch['id'], now(), actor=actor)
                 elif existing_watch_id:
                     watch_store.set_outcome(existing_watch_id, record['id'], owner=owner)
-            except watches.Refused:
+            except (watches.Refused, outcomes.OutcomeError):
                 store.remove(record['id'])
                 raise
             watch_map = {row['id']: row for row in watch_store.list()}
@@ -389,22 +427,43 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
                 if 'min_gap' in body:
                     watch_body['min_gap'] = body['min_gap']
                 watch = watch_store.add(watch_body, owner, cwd(entry), now(), actor=actor, outcome_id=oid)
+                try:
+                    record = store.set_watch(oid, watch['id'], now(), actor=actor,
+                                             cwd=body.get('cwd') or cwd(entry), agent=entry['agent'])
+                except outcomes.OutcomeError:
+                    _release_watch(watch_store, watch['id'], oid, keep_watch=False, actor=actor)
+                    raise
                 if old_watch_id and old_watch_id != watch['id']:
-                    try:
-                        watch_store.act({'id': old_watch_id}, 'remove', None, actor=actor)
-                    except watches.Refused:
-                        pass
-                record = store.set_watch(oid, watch['id'], now(), actor=actor,
-                                         cwd=body.get('cwd') or cwd(entry), agent=entry['agent'])
+                    _release_watch(watch_store, old_watch_id, oid, keep_watch=False, actor=actor)
             elif target_watch_id:
-                watch_store.act({'id': target_watch_id}, 'adopt', owner, actor=actor)
-                _sync_watch_link(watch_store, old_watch_id, target_watch_id, oid, owner=owner)
-                record = store.set_watch(oid, target_watch_id, now(), actor=actor, agent=entry['agent'])
+                existing = _watch_by_id(watch_store, target_watch_id)
+                if existing is None:
+                    raise outcomes.OutcomeError('Watch not found.', 404)
+                if existing.get('outcome_id') not in (None, oid):
+                    raise outcomes.OutcomeError(
+                        f"Watch {target_watch_id} is already linked to outcome {existing['outcome_id']}.", 409)
+                with lock:
+                    watch_store.act({'id': target_watch_id}, 'adopt', owner, actor=actor)
+                    watch_store.set_outcome(target_watch_id, oid, owner=owner)
+                try:
+                    record = store.set_watch(oid, target_watch_id, now(), actor=actor, agent=entry['agent'])
+                except outcomes.OutcomeError:
+                    watch_store.set_outcome(target_watch_id, None, expected_outcome=oid)
+                    raise
+                if old_watch_id and old_watch_id != target_watch_id:
+                    _sync_watch_link(watch_store, old_watch_id, None, oid)
             else:
                 if not old_watch_id:
                     raise outcomes.OutcomeError('This outcome has no watch yet. Pass --watch-cmd or --watch.')
-                watch_store.act({'id': old_watch_id}, 'adopt', owner, actor=actor)
-                watch_store.set_outcome(old_watch_id, oid, owner=owner)
+                existing = _watch_by_id(watch_store, old_watch_id)
+                if existing is None:
+                    raise outcomes.OutcomeError('Linked watch no longer exists. Pass --watch-cmd to create a new one.', 404)
+                if existing.get('outcome_id') not in (None, oid):
+                    raise outcomes.OutcomeError(
+                        f"Watch {old_watch_id} is linked to outcome {existing['outcome_id']}.", 409)
+                with lock:
+                    watch_store.act({'id': old_watch_id}, 'adopt', owner, actor=actor)
+                    watch_store.set_outcome(old_watch_id, oid, owner=owner)
                 record = store.set_watch(oid, old_watch_id, now(), actor=actor, agent=entry['agent'])
             watch_map = {row['id']: row for row in watch_store.list()}
             return handler.respond(200, _enrich(record, watch_map, live, current_tmux))
@@ -418,15 +477,9 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
         if action == 'remove':
             oid = body.get('id')
             removed = store.remove(oid, actor=actor)
-            wid = removed.get('watch_id')
-            if wid and not body.get('keep_watch'):
-                try:
-                    watch_store.act({'id': wid}, 'remove', None, actor=actor)
-                except watches.Refused:
-                    pass
-            elif wid:
-                _sync_watch_link(watch_store, wid, None, oid)
-            return handler.respond(200, {'id': oid, 'removed': True, 'watch_removed': bool(wid and not body.get('keep_watch'))})
+            watch_removed = _release_watch(watch_store, removed.get('watch_id'), oid,
+                                           keep_watch=bool(body.get('keep_watch')), actor=actor)
+            return handler.respond(200, {'id': oid, 'removed': True, 'watch_removed': watch_removed})
 
         raise outcomes.OutcomeError('Unknown outcome action.')
     except (outcomes.OutcomeError, watches.Refused, projects.ProjectError, groups.GroupError) as exc:
@@ -439,17 +492,20 @@ def post(handler, body, actor, *, store, watch_store, tmux, tmux_id, entries, cw
 
 
 def on_watch_event(store):
-    """Callback for watches.Runner: mark the linked outcome broken when new events arrive."""
-    def handle(watch, lines, now):
+    """Callback for watches.Runner: mark the linked outcome broken when new or recovered events arrive."""
+    def handle(watch, lines, now, reconcile=False):
         oid = watch.get('outcome_id')
         if oid and lines:
-            store.mark_broken(oid, lines[-1], now=now)
+            store.mark_broken(oid, lines[-1], now=now, event_at=watch.get('last_event_at') or now, reconcile=reconcile)
     return handle
 
 
-def on_parked_wake(*, store, entries, folder_of, tmux_id, run=subprocess.run, clock=time.time):
-    """Callback for watches.Runner: auto-spawn an outcome tab when its watch is parked and breaks."""
-    def handle(watch, directory, lock):
+def on_parked_wake(*, store, entries, folder_of, tmux_id, run=subprocess.run, clock=time.time, changed=None):
+    """Callback for watches.Runner: auto-spawn an outcome tab detached when its watch is parked and breaks.
+
+    Caller (watches.Runner._wake_parked) already holds SEND_LOCK, so launch runs with lock=None.
+    """
+    def handle(watch, directory, _lock):
         oid = watch.get('outcome_id')
         if not oid:
             return None
@@ -464,20 +520,17 @@ def on_parked_wake(*, store, entries, folder_of, tmux_id, run=subprocess.run, cl
         current_tmux = tmux_id()
         if not current_tmux:
             return None
-        place = find_place(outcome['project'], run=run)
-        if place is None:
+        if find_place(outcome['project'], run=run) is None:
             return None
-        session_id, group_id = place
-        all_entries = entries()
         if watch.get('crash_alert'):
             events_text = f"Watch {watch['id']} stopped after 5 crashes. Last error: {watch.get('last_error', '')}"
         else:
             count, files, loss = watches._event_files(watch, directory)
             events_text = f"{count} new event(s) from watch {watch['id']}: {files}.{loss}"
         pane, name, agent = _start_tab_for_outcome(
-            outcome, session_id=session_id, group_id=group_id, entries=all_entries,
-            folder_of=folder_of, run=run, lock=lock, watch=watch, adopted=True,
-            events_text=events_text, by_user=False)
+            outcome, expected_place=None, entries_fn=entries,
+            folder_of=folder_of, run=run, lock=None, watch=watch, adopted=True,
+            events_text=events_text, by_user=False, detached=True, changed=changed)
         store.mark_spawned(oid, now)
         audit.record('outcome.wake', f"Woke new outcome tab {name} for {oid}",
                      outcome_id=oid, watch_id=watch['id'], pane=pane)
