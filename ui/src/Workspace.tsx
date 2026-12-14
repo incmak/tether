@@ -231,7 +231,7 @@ export function Workspace({ bare = false, inert, layout, slots, focus, zoomed, o
       }}><span aria-hidden="true" /></div>
   }
 
-  return <div className={bare && !tabs ? 'pane-host' : 'workspace'} data-top-tabs={tabsOnTop || undefined} inert={inert}>
+  return <div className={bare && !tabs && !recent ? 'pane-host' : 'workspace'} data-top-tabs={tabsOnTop || undefined} inert={inert}>
     {recent}
     {tabs}
     <div className={bare ? 'pane-host-body' : 'workspace-body'}>

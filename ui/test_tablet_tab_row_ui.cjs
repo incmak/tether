@@ -63,6 +63,37 @@ async function checkMenu(menu, selector, minHeight = 44) {
   await menu.evaluate(node => { node.scrollTop = 0; node.querySelector('ul')?.scrollTo(0, 0) })
 }
 
+test('Strip only keeps the tablet chat below a swipeable recent row', async t => {
+  const browser = await getBrowser()
+  t.after(() => browser.close())
+  const { page, context, errors } = await fixture(browser, {
+    prefsOverrides: { recentMode: 'only', recentTabs: ['%2', '%1'] },
+  })
+  try {
+    const strip = page.locator('.tablet-shell .recent-tabs')
+    const chat = page.locator('.chat-panel')
+    const row = await strip.boundingBox()
+    assert.ok(row.x + row.width <= page.viewportSize().width)
+    await strip.locator('[data-recent-pane="%2"]').tap()
+    await show(strip.locator('[data-recent-pane="%2"][aria-current="true"]'))
+    const panel = await chat.boundingBox()
+    assert.ok(panel.y >= row.y + row.height && panel.width >= row.width)
+    await show(page.getByRole('textbox', { name: 'Message Fix redundant status badges' }))
+
+    const touch = touchInput(page)
+    const start = await strip.evaluate(el => el.scrollLeft)
+    const y = row.y + row.height / 2
+    await touch.down({ x: row.x + 100, y })
+    for (let step = 1; step <= 8; step++) await touch.move({ x: row.x + 100 + step * 20, y })
+    await touch.up()
+    await page.waitForFunction(left => document.querySelector('.recent-tabs').scrollLeft < left - 40, start)
+    await shot(page, 'tablet-strip-only')
+    assert.deepEqual(errors, [])
+  } finally {
+    await context.close()
+  }
+})
+
 test('the tablet uses the shared row and touch targets across the approved sizes', async t => {
   const browser = await getBrowser()
   t.after(() => browser.close())
