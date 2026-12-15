@@ -89,6 +89,8 @@ def session_project(session_id, run=subprocess.run, *, create=True):
         set_ = run([paths.TMUX, 'set-option', '-t', session_id, '@project', pid], capture_output=True, text=True, timeout=5)
         if set_.returncode:
             raise ProjectError(500, set_.stderr.strip() or 'Could not give the session a project.')
+        import browser_cdp
+        browser_cdp.sync_session(session_id, run=run, mark=True)
     return pid, fields[1]
 
 

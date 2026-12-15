@@ -8,6 +8,7 @@ Claude Code's SessionStart hook.
 
 ~/.local/bin/tether-claude and tether-codex call this. Any failure runs the plain agent with the same args, and the
 hook prints nothing on a failure, so a broken project never stops an agent from starting."""
+import fnmatch
 import json
 import logging
 import os
@@ -841,40 +842,184 @@ def _codex_project_args(pid, args, options, group, cwd, *, on_shared=None):
     if os.environ.get('TETHER_CDP_URL'):
         from agent_browser_cli import note
         parts.append(note())
-        browser_args = codex_browser_env_args()
+        browser_args = codex_browser_env_args(options)
     parts.append(block)
     override = 'developer_instructions=' + toml_string('\n\n'.join(parts))
+    args = list(args)
     if cli_instruction is not None:
         # Replace the last CLI instruction in place so its scope and precedence are preserved on resume/fork.
         i, prefix = cli_instruction
-        args = list(args)
         args[i] = prefix + override
-        return [*folder_args, *browser_args, *args]
-    return ['-c', override, *folder_args, *browser_args, *args]
+    if browser_args:
+        # Place browser policy overrides after the user's last -c/--config flag (and always before `--`)
+        # so a user `-c shell_environment_policy.inherit=...` does not overwrite Tether's allowlist (B1447 r1 A2).
+        insert_at = max((idx + 1 for idx, _ in _option_locations(options, '-c', '--config')), default=0)
+        args = [*args[:insert_at], *browser_args, *args[insert_at:]]
+    if cli_instruction is not None:
+        return [*folder_args, *args]
+    return ['-c', override, *folder_args, *args]
 
 
-def codex_browser_env_args():
-    """Pass Tether's connection to tool shells and configured Playwright MCP servers.
+# Codex core shell inheritance baseline (codex-cli 0.177.3 exec_env): kept when relaxing
+# inherit = "core" to inherit = "all" + an explicit allowlist so browser tokens stay in
+# process environ and never appear in Codex argv (B1447).
+CODEX_CORE_ENV_VARS = (
+    'HOME', 'LANG', 'LC_ALL', 'LC_CTYPE', 'LOGNAME', 'PATH',
+    'SHELL', 'TEMP', 'TMP', 'TMPDIR', 'USER',
+)
+CODEX_BROWSER_ENV_VARS = ('TETHER_CDP_URL', 'PLAYWRIGHT_MCP_CDP_ENDPOINT', 'TMUX', 'TMUX_PANE')
 
-    Codex's core inheritance drops these variables. Set only Tether's handoff
-    values, leaving the user's inheritance policy and other explicit values intact.
-    """
-    overrides = []
-    for name in ('TETHER_CDP_URL', 'PLAYWRIGHT_MCP_CDP_ENDPOINT', 'TMUX', 'TMUX_PANE'):
-        value = os.environ.get(name)
-        if value:
-            overrides.extend(['-c', 'shell_environment_policy.set.' + name + '=' + toml_string(value)])
-    try:
-        import tomllib
-    except ImportError:
-        return overrides  # Python 3.10 can still pass the shell handoff.
+
+def _matches_env_patterns(name, patterns):
+    target = name.lower()
+    return any(isinstance(pat, str) and fnmatch.fnmatchcase(target, pat.lower()) for pat in patterns)
+
+
+def _dedupe(items):
+    seen, out = set(), []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _cli_shell_env_policy(options):
+    """Extract shell_environment_policy overrides from CLI -c/--config flags."""
+    layer = {}
+    for arg in _option(options, '-c', '--config'):
+        key, sep, value = arg.partition('=')
+        if not sep:
+            continue
+        parts = [part.strip() for part in key.strip().split('.')]
+        if parts[0] != 'shell_environment_policy':
+            continue
+        parsed = _override(value)
+        if len(parts) == 1:
+            if isinstance(parsed, dict):
+                layer = _merge_tables(layer, parsed)
+            continue
+        table = layer
+        for part in parts[1:-1]:
+            if not isinstance(table.get(part), dict):
+                table[part] = {}
+            table = table[part]
+        table[parts[-1]] = parsed
+    return layer
+
+
+def _codex_browser_config(options):
+    """Load merged system/user/profile Codex config for shell_environment_policy and mcp_servers."""
     import paths
-    try:
-        config = tomllib.loads((Path(os.environ.get('CODEX_HOME') or paths.CODEX) / 'config.toml').read_text())
-    except FileNotFoundError:
+    home = Path(os.environ.get('CODEX_HOME') or paths.CODEX)
+    layers = []
+    system = _toml(SYSTEM_CONFIG)
+    if isinstance(system, dict):
+        layers.append(system)
+    if '--ignore-user-config' not in options:
+        user = _toml(home / 'config.toml')
+        if isinstance(user, dict):
+            layers.append(user)
+        name = (_option(options, '-p', '--profile') or [''])[-1]
+        if name and re.fullmatch(r'[A-Za-z0-9_-]+', name):
+            profile = _toml(home / f'{name}.config.toml')
+            if isinstance(profile, dict):
+                layers.append(profile)
+    merged = {}
+    for layer in layers:
+        merged = _merge_tables(merged, layer)
+    cli_policy = _cli_shell_env_policy(options)
+    if cli_policy:
+        base_policy = merged.get('shell_environment_policy')
+        merged['shell_environment_policy'] = _merge_tables(base_policy if isinstance(base_policy, dict) else {}, cli_policy)
+    return merged
+
+
+def _codex_shell_env_overrides(policy, present):
+    """Allow Tether's browser variables into Codex tool shells by variable NAME only (never values in argv).
+
+    Codex's default inherit = "all" already forwards TETHER_CDP_URL, PLAYWRIGHT_MCP_CDP_ENDPOINT,
+    TMUX, and TMUX_PANE from Codex's process environment. Only when a restrictive policy
+    (inherit = "core" / "none", include_only, or include filters) would drop them do we pass
+    name-only allowlist overrides so the values stay exclusively in process environ.
+    """
+    if not present or not isinstance(policy, dict):
+        return []
+    inherit = policy.get('inherit', 'all')
+    if inherit not in ('all', 'core', 'none'):
+        return []
+    filters = policy.get('filters')
+    include_only = policy.get('include_only')
+    set_table = policy.get('set')
+    set_vars = [k for k in set_table.keys() if isinstance(k, str)] if isinstance(set_table, dict) else []
+
+    if isinstance(filters, dict):
+        has_include = any(isinstance(v, str) and v.lower() == 'include' for v in filters.values())
+        exclude_pats = [k for k, v in filters.items() if isinstance(k, str) and isinstance(v, str) and v.lower() == 'exclude']
+        existing_lower = {k.lower() for k in filters if isinstance(k, str)}
+        if inherit == 'all':
+            if not has_include:
+                return []
+            overrides = []
+            for name in present:
+                if name.lower() not in existing_lower:
+                    overrides.extend(['-c', 'shell_environment_policy.filters.' + name + '="include"'])
+            return overrides
+        overrides = ['-c', 'shell_environment_policy.inherit="all"']
+        to_include = list(present)
+        if not has_include:
+            base = list(CODEX_CORE_ENV_VARS) if inherit == 'core' else []
+            to_include = [
+                k for k in _dedupe([*base, *set_vars])
+                if not _matches_env_patterns(k, exclude_pats)
+            ] + to_include
+        for name in _dedupe(to_include):
+            if name.lower() not in existing_lower and _BARE_TOML_KEY.fullmatch(name):
+                overrides.extend(['-c', 'shell_environment_policy.filters.' + name + '="include"'])
         return overrides
+
+    if inherit == 'all':
+        if not isinstance(include_only, list) or not include_only:
+            return []
+        missing = [name for name in present if not _matches_env_patterns(name, include_only)]
+        if not missing:
+            return []
+        combined = _dedupe([*[p for p in include_only if isinstance(p, str)], *missing])
+        return ['-c', 'shell_environment_policy.include_only=[' + ', '.join(toml_string(v) for v in combined) + ']']
+
+    # inherit is "core" or "none" without filters: Codex drops non-core vars before include_only,
+    # so relax inherit to "all" while bounding the result with an explicit include_only list.
+    # Existing exclude rules still run; set values survive and are kept by listing their names.
+    base = list(CODEX_CORE_ENV_VARS) if inherit == 'core' else []
+    kept = _dedupe([*base, *set_vars])
+    if isinstance(include_only, list) and include_only:
+        kept = [name for name in kept if _matches_env_patterns(name, include_only)]
+    allowed = _dedupe([*kept, *present])
+    return [
+        '-c', 'shell_environment_policy.inherit="all"',
+        '-c', 'shell_environment_policy.include_only=[' + ', '.join(toml_string(v) for v in allowed) + ']',
+    ]
+
+
+def codex_browser_env_args(options=()):
+    """Pass Tether's browser connection to tool shells and Playwright MCP servers without tokens in argv.
+
+    Codex reads stdio MCP env_vars directly from its own process environment (even under
+    shell_environment_policy.inherit = "none"), and tool shells inherit our browser variables
+    from process environ via name-only policy allowlists when inherit is restricted.
+    Note (B1447/a4): @playwright/mcp 0.0.87's non-default --caps config tool browser_get_config
+    serializes context.config (including browser.cdpEndpoint) unredacted upstream; Tether never
+    enables --caps config.
+    """
+    try:
+        import tomllib  # noqa: F401
+    except ImportError:
+        return []  # Never fall back to literal -c shell_environment_policy.set values with tokens.
+    config = _codex_browser_config(options)
+    present = [name for name in CODEX_BROWSER_ENV_VARS if os.environ.get(name)]
+    overrides = _codex_shell_env_overrides(config.get('shell_environment_policy', {}), present)
     for name, server in config.get('mcp_servers', {}).items():
-        if not playwright_server(server):
+        if not isinstance(server, dict) or not playwright_server(server):
             continue
         env_vars = list(server.get('env_vars', []))
         variable = 'PLAYWRIGHT_MCP_CDP_ENDPOINT'

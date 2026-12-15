@@ -65,14 +65,24 @@ def valid_name(name):
 def create_session(name, cwd, run=subprocess.run, *, command=()):
     if not valid_name(name):
         raise ValueError(NAME_HELP)
-    result = run([*paths.tmux_new_session(), 'new-session', '-d', '-s', name, '-c', cwd, '-P', '-F', '#{pane_id}', *command],
-                 capture_output=True, text=True, timeout=5)
+    import browser_cdp
+    proxy = browser_cdp.active_proxy()
+    env_values = proxy.live_env() if proxy is not None else {}
+    if env_values and not any('\r' in s or '\x00' in s for s in (os.fspath(cwd), *(os.fspath(c) for c in command))):
+        script = browser_cdp.new_session_script(name, cwd, '#{pane_id}', env_values=env_values, command=command)
+        result = run([*paths.tmux_new_session(), 'start-server', ';', 'source-file', '-'],
+                     input=script, capture_output=True, text=True, timeout=5)
+    else:
+        result = run([*paths.tmux_new_session(), 'new-session', '-d', '-s', name, '-c', cwd, '-P', '-F', '#{pane_id}', *command],
+                     capture_output=True, text=True, timeout=5)
     if result.returncode:
         raise RuntimeError('A session with that name already exists.' if 'duplicate session' in result.stderr
                            else 'Could not create the tmux session.')
     pane = result.stdout.strip()
     if not re.fullmatch(r'%\d+', pane):
         raise RuntimeError('Session creation could not be confirmed. Refresh the tabs before retrying.')
+    if proxy is not None:
+        proxy.sync_session(pane, run=run, mark=True)
     return pane
 
 
@@ -472,6 +482,8 @@ def new_window_after(pane, run=subprocess.run, *, cwd=None, group=None, by_user=
     if (size.returncode or len(dimensions) != 3
             or any(not re.fullmatch(r'[1-9][0-9]*', value) for value in dimensions[1:])):
         raise RuntimeError(size.stderr.strip() or 'Could not split the pane.')
+    import browser_cdp
+    browser_cdp.sync_session(pane, run=run, mark=True)
     result = run([paths.TMUX, 'new-window', '-a', *(['-d'] if detached else []), '-t', window, '-c', folder if cwd is None else cwd,
                   '-P', '-F', '#{pane_id}', *command], capture_output=True, text=True, timeout=5)
     if result.returncode:

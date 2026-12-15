@@ -486,6 +486,8 @@ def break_out(pane, run=subprocess.run):
         raise RuntimeError(f'{message} {warning}' if warning else message) from exc
     if warning:
         result['warning'] = warning
+    import browser_cdp
+    browser_cdp.sync_session(session_id, run=run, mark=True)
     restart = restart_info(run, pane, session_id)
     if restart:
         result['restart'] = restart

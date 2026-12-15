@@ -39,6 +39,12 @@ MAX_QUEUED_BYTES = 96 * 1024 * 1024
 MAX_CLIENTS = 8
 TAB_LIMIT = 3
 ENV_NAMES = ('PLAYWRIGHT_MCP_CDP_ENDPOINT', 'TETHER_CDP_URL')
+SESSION_OPTION = '@tether_session'
+# Legacy pane-level options recognized only during the one-time startup migration (never inherited).
+MIGRATE_PANE_OPTIONS = frozenset(('@project_rev', '@tether_role', '@tether_helper'))
+_SESSION_ID = re.compile(r'\$\d+')
+_PANE_ID = re.compile(r'%\d+')
+_TARGET_ID = re.compile(r'[\$%]\d+')
 TAB_ERROR = 'Tab limit (3) for this agent. Close a tab first.'
 CONFIG = paths.CONFIG / 'agent-browser.json'
 SERVICE = 'tether-agent-browser'
@@ -620,6 +626,7 @@ class Proxy:
         self.major = None
         self.httpd = self.thread = None
         self.stopped = False
+        self._migrated = False
         self.signed_access = None
         self.browser.agent_proxy = self
         if self.browser.product:
@@ -654,6 +661,130 @@ class Proxy:
         if publish:
             self.sync_env()
 
+    def _all_session_ids(self, run=None):
+        """Return ordered unique valid tmux $N session ids on the server."""
+        runner = self.env_runner if run is None else run
+        try:
+            result = runner(
+                [paths.TMUX, 'list-sessions', '-F', '#{session_id}'],
+                check=False, capture_output=True, text=True, timeout=2,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if getattr(result, 'returncode', 1) != 0 or not isinstance(getattr(result, 'stdout', None), str):
+            return []
+        sessions, seen = [], set()
+        for line in result.stdout.splitlines():
+            sid = line.strip()
+            if _SESSION_ID.fullmatch(sid) and sid not in seen:
+                seen.add(sid)
+                sessions.append(sid)
+        return sessions
+
+    def _session_option(self, sid, option, run=None):
+        """Read one session-scoped option without inheritance (show-options -t $N -v, never formats or -A)."""
+        runner = self.env_runner if run is None else run
+        try:
+            result = runner(
+                [paths.TMUX, 'show-options', '-t', sid, '-v', option],
+                check=False, capture_output=True, text=True, timeout=2,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if getattr(result, 'returncode', 1) != 0 or not isinstance(getattr(result, 'stdout', None), str):
+            return None
+        return result.stdout.strip()
+
+    def _pane_has_tether_option(self, pane_id, run=None):
+        """True when pane_id carries a pane-level (non-inherited) legacy Tether option."""
+        runner = self.env_runner if run is None else run
+        try:
+            result = runner(
+                [paths.TMUX, 'show-options', '-p', '-t', pane_id],
+                check=False, capture_output=True, text=True, timeout=2,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if getattr(result, 'returncode', 1) != 0 or not isinstance(getattr(result, 'stdout', None), str):
+            return False
+        for line in result.stdout.splitlines():
+            name, sep, value = line.partition(' ')
+            if name in MIGRATE_PANE_OPTIONS and sep and value.strip().strip('"\''):
+                return True
+        return False
+
+    def migrate_sessions(self, run=None):
+        """One-time startup migration: mark existing Tether sessions with session-scoped @tether_session 1.
+
+        Reads only non-inherited session-level @project and pane-level @project_rev/@tether_role/@tether_helper
+        so global -g/-gw options can never mark an unrelated session (B1447 r1 A1).
+        """
+        with self.env_lock:
+            if self._migrated or self.owner is False or self.stopped:
+                return
+            self._migrated = True
+            all_sessions = self._all_session_ids(run=run)
+            if not all_sessions:
+                return
+            unmarked = [sid for sid in all_sessions if self._session_option(sid, SESSION_OPTION, run=run) != '1']
+            if not unmarked:
+                return
+            to_mark = []
+            need_pane_check = set()
+            for sid in unmarked:
+                if self._session_option(sid, '@project', run=run):
+                    to_mark.append(sid)
+                else:
+                    need_pane_check.add(sid)
+            if need_pane_check:
+                runner = self.env_runner if run is None else run
+                try:
+                    panes = runner(
+                        [paths.TMUX, 'list-panes', '-a', '-F', '#{session_id}\t#{pane_id}'],
+                        check=False, capture_output=True, text=True, timeout=2,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    panes = None
+                if (panes is not None and getattr(panes, 'returncode', 1) == 0
+                        and isinstance(getattr(panes, 'stdout', None), str)):
+                    for line in panes.stdout.splitlines():
+                        parts = line.split('\t')
+                        if len(parts) != 2:
+                            continue
+                        sid, pane_id = parts
+                        if sid not in need_pane_check or not _PANE_ID.fullmatch(pane_id):
+                            continue
+                        if self._pane_has_tether_option(pane_id, run=run):
+                            to_mark.append(sid)
+                            need_pane_check.discard(sid)
+            if to_mark:
+                lines = [f'set-option -t {sid} {SESSION_OPTION} 1' for sid in to_mark]
+                runner = self.env_runner if run is None else run
+                try:
+                    runner(
+                        [paths.TMUX, 'source-file', '-'],
+                        input='\n'.join(lines) + '\n',
+                        text=True, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    LOG.warning('Could not migrate existing Tether tmux sessions')
+
+    def _list_sessions(self, run=None):
+        """Return (tether_sessions, all_sessions), classifying ONLY by non-inherited session @tether_session."""
+        all_sessions = self._all_session_ids(run=run)
+        tether = [sid for sid in all_sessions if self._session_option(sid, SESSION_OPTION, run=run) == '1']
+        return tether, all_sessions
+
+    def live_env(self):
+        """Current browser env mapping when this proxy owns the config and is available, else {}."""
+        with self.env_lock:
+            if self.owner is False or self.stopped or not self.availability()[0]:
+                return {}
+            return {
+                'PLAYWRIGHT_MCP_CDP_ENDPOINT': self.cdp_endpoint,
+                'TETHER_CDP_URL': self.url,
+            }
+
     def sync_env(self, clear=False):
         with self.env_lock:
             # Another Tether server publishes this config's endpoint; never set or clear it from here. After stop()
@@ -661,17 +792,63 @@ class Proxy:
             if self.owner is False or (self.stopped and not clear):
                 return
             available = not clear and self.availability()[0]
-            values = {
-                'PLAYWRIGHT_MCP_CDP_ENDPOINT': self.cdp_endpoint,
-                'TETHER_CDP_URL': self.url,
-            }
-            for name in ENV_NAMES:
-                command = ([paths.TMUX, 'set-environment', '-g', name, values[name]]
-                           if available else [paths.TMUX, 'set-environment', '-gu', name])
-                try:
-                    self.env_runner(command, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
-                except (OSError, subprocess.SubprocessError):
-                    LOG.warning('Could not update tmux environment for %s', name)
+            tether_sessions, all_sessions = self._list_sessions()
+            # Always clear any legacy global tmux entries so unrelated tmux sessions never inherit the token,
+            # and pass all set-environment values via stdin (source-file -) so no token ever appears on argv (B1447).
+            lines = [f'set-environment -gu {name}' for name in ENV_NAMES]
+            if available:
+                values = {
+                    'PLAYWRIGHT_MCP_CDP_ENDPOINT': self.cdp_endpoint,
+                    'TETHER_CDP_URL': self.url,
+                }
+                for sid in tether_sessions:
+                    for name in ENV_NAMES:
+                        lines.append(f'set-environment -t {sid} {name} {_tmux_quote(values[name])}')
+            else:
+                for sid in all_sessions:
+                    for name in ENV_NAMES:
+                        lines.append(f'set-environment -t {sid} -u {name}')
+            try:
+                self.env_runner(
+                    [paths.TMUX, 'source-file', '-'],
+                    input='\n'.join(lines) + '\n',
+                    text=True, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+                )
+            except (OSError, subprocess.SubprocessError):
+                LOG.warning('Could not update tmux environment for agent browser')
+
+    def sync_session(self, target, run=None, mark=True):
+        """Mark one Tether session ($N or %N) and sync its browser env via stdin (never argv or global env)."""
+        if not isinstance(target, str) or not _TARGET_ID.fullmatch(target):
+            return
+        with self.env_lock:
+            if self.owner is False or self.stopped:
+                return
+            available = self.availability()[0]
+            lines = []
+            if mark:
+                lines.append(f'set-option -t {target} {SESSION_OPTION} 1')
+            if available:
+                values = {
+                    'PLAYWRIGHT_MCP_CDP_ENDPOINT': self.cdp_endpoint,
+                    'TETHER_CDP_URL': self.url,
+                }
+                for name in ENV_NAMES:
+                    lines.append(f'set-environment -t {target} {name} {_tmux_quote(values[name])}')
+            else:
+                for name in ENV_NAMES:
+                    lines.append(f'set-environment -t {target} -u {name}')
+            if not lines:
+                return
+            runner = self.env_runner if run is None else run
+            try:
+                runner(
+                    [paths.TMUX, 'source-file', '-'],
+                    input='\n'.join(lines) + '\n',
+                    text=True, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2,
+                )
+            except (OSError, subprocess.SubprocessError):
+                LOG.warning('Could not update tmux session environment for %s', target)
 
     def save(self):
         # Until stop() revokes ownership, this server still holds the lock: a setting saved during stop() stands.
@@ -736,6 +913,7 @@ class Proxy:
         LOG.info('Agent CDP proxy on 127.0.0.1:%d', self.port)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True, name='agent-cdp-http')
         self.thread.start()
+        self.migrate_sessions()
         self.sync_env()
         if shutdown_hooks:
             atexit.register(self.stop)
@@ -1082,6 +1260,43 @@ class Handler(BaseHTTPRequestHandler):
 
 
 PROXY = None
+
+
+def _tmux_quote(arg):
+    """Quote one argument for tmux's config parser (source-file -), preserving literal characters."""
+    if arg == ';':
+        return arg
+    return "'" + arg.replace("'", "'\\''").replace('\n', "'\\n'") + "'"
+
+
+def new_session_script(name, cwd, fmt, *, env_values, command=()):
+    """Build a tmux new-session line for `source-file -` so -e token values stay off argv."""
+    parts = ['new-session', '-d', '-s', name, '-c', os.fspath(cwd)]
+    for key, value in env_values.items():
+        parts.extend(['-e', f'{key}={value}'])
+    parts.extend(['-P', '-F', fmt, *(os.fspath(part) for part in command)])
+    return ' '.join(_tmux_quote(part) for part in parts) + '\n'
+
+
+def active_proxy():
+    """Return the active owning Proxy, or None when no proxy is running."""
+    proxy = PROXY
+    if proxy is None or proxy.owner is False or proxy.stopped:
+        return None
+    return proxy
+
+
+def live_env():
+    """Return {PLAYWRIGHT_MCP_CDP_ENDPOINT, TETHER_CDP_URL} for the active proxy, or {}."""
+    proxy = active_proxy()
+    return proxy.live_env() if proxy is not None else {}
+
+
+def sync_session(target, run=None, mark=True):
+    """Mark and sync one Tether tmux session ($N or %N) when a browser proxy is active."""
+    proxy = active_proxy()
+    if proxy is not None:
+        proxy.sync_session(target, run=run, mark=mark)
 
 
 def start(notifier, agent_finder=lambda pane: 'agent', identity_finder=lambda pane: None):
