@@ -189,7 +189,7 @@ class LaunchFolderTests(unittest.TestCase):
         run = Mock(return_value=_ok())
         nonce_fifo = 'f' * 32
         agy_fifo_dir = self.root / f'pane-19-{nonce_fifo}'
-        agy_typed = f'HOME={shlex.quote(str(paths.HOME))} agy --mode auto --settings \'{{"showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(agy_fifo_dir))}'
+        agy_typed = f'HOME={shlex.quote(str(paths.HOME))} agy --mode auto --settings \'{{"showFeedbackSurvey":false}}\' --dangerously-skip-permissions --sandbox --add-dir {shlex.quote(str(agy_fifo_dir))}'
         with patch.object(paths, 'agy_hooks', return_value=self.root), \
                 patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce_fifo), \
                 patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}):
@@ -722,7 +722,7 @@ class LaunchIntegrationTests(unittest.TestCase):
             with patch.object(paths, 'agy_hooks', return_value=Path('relative/bad')), \
                     patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}), \
                     patch.object(terminal_input, 'shell_prompt',
-                                 side_effect=['$', '$', f'$ HOME={shlex.quote(str(paths.HOME))} agy --mode auto --settings \'{{"showFeedbackSurvey":false}}\'']):
+                                 side_effect=['$', '$', f'$ HOME={shlex.quote(str(paths.HOME))} agy --mode auto --settings \'{{"showFeedbackSurvey":false}}\' --dangerously-skip-permissions --sandbox']):
                 terminal_input.start_agent(entry, 'antigravity', run=run)
             self.assertTrue(any('send-keys' in c.args[0] and c.args[0][-1] == 'Enter' for c in run.call_args_list))
 
@@ -1267,7 +1267,7 @@ class AgyBrowserMcpTests(unittest.TestCase):
             launch1 = self.root / f'pane-60-{nonce1}'
             typed1 = (
                 f'HOME={shlex.quote(str(fake_home))} agy --mode auto '
-                f'--settings \'{{"showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(launch1))}'
+                f'--settings \'{{"showFeedbackSurvey":false}}\' --dangerously-skip-permissions --sandbox --add-dir {shlex.quote(str(launch1))}'
             )
             with patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce1), \
                     patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', f'$ {typed1}']):
@@ -1615,7 +1615,7 @@ class AgyBrowserMcpTests(unittest.TestCase):
             launch1 = self.root / f'pane-70-{nonce1}'
             typed1 = (
                 f'HOME={shlex.quote(str(fake_home))} agy --mode auto '
-                f'--settings \'{{"showFeedbackSurvey":false}}\' --add-dir {shlex.quote(str(launch1))}'
+                f'--settings \'{{"showFeedbackSurvey":false}}\' --dangerously-skip-permissions --sandbox --add-dir {shlex.quote(str(launch1))}'
             )
             with patch.object(agy_hooks.secrets, 'token_hex', return_value=nonce1), \
                     patch.object(terminal_input, 'shell_prompt', side_effect=['$', '$', f'$ {typed1}']):

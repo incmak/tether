@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -25,6 +26,7 @@ USERNS_CLONE = Path('/proc/sys/kernel/unprivileged_userns_clone')
 APPARMOR_USERNS = Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns')
 APPARMOR_PROFILES = Path('/etc/apparmor.d')
 APPARMOR_LOADED = Path('/sys/kernel/security/apparmor/profiles')
+APPARMOR_POLICY_PROFILES = Path('/sys/kernel/security/apparmor/policy/profiles')
 SANDBOX_UNAVAILABLE = 'Terminal sandbox unavailable'
 _LOG_SCAN_BYTES = 65536
 GEMINI_KEY = 'gemini-key'
@@ -166,9 +168,33 @@ def _label_matches(label, names):
     )
 
 
-def _apparmor_profile_loaded(names, candidates):
+def _apparmor_policy_profile_loaded(names, *, profile_mtime_ns=None):
+    """True when /sys/kernel/security/apparmor/policy/profiles confirms one of `names` is loaded and at least as new
+    as the profile file on disk. Unlike /sys/kernel/security/apparmor/profiles (root-only on Linux),
+    policy/profiles/*/name is world-readable."""
+    try:
+        with os.scandir(APPARMOR_POLICY_PROFILES) as entries:
+            for entry in entries:
+                try:
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
+                    if profile_mtime_ns is not None and entry.stat(follow_symlinks=False).st_mtime_ns < profile_mtime_ns:
+                        continue
+                    with open(os.path.join(entry.path, 'name'), 'r', encoding='utf-8', errors='replace') as stream:
+                        name = stream.read().strip()
+                    if name and name != 'unconfined' and name in names:
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        return False
+    return False
+
+
+def _apparmor_profile_loaded(names, candidates, *, profile_mtime_ns=None):
     """Require positive evidence that the kernel loaded one of `names` for `candidates`.
-    Checks live running agy processes first, then /sys/kernel/security/apparmor/profiles if readable.
+    Checks live running agy processes first, then /sys/kernel/security/apparmor/profiles if readable,
+    then /sys/kernel/security/apparmor/policy/profiles/*/name (readable by non-root users).
     Returns False when loading cannot be confirmed so Tether falls back safely to Default mode."""
     proc = Path(procinfo.ROOT)
     uid = os.getuid()
@@ -187,10 +213,9 @@ def _apparmor_profile_loaded(names, candidates):
                     label = (proc / str(pid) / rel).read_text(encoding='utf-8', errors='replace').strip()
                 except OSError:
                     continue
-                if label == 'unconfined':
+                if not _label_matches(label, names):
                     return False
-                if _label_matches(label, names):
-                    confirmed = True
+                confirmed = True
                 break
         except OSError:
             continue
@@ -199,7 +224,7 @@ def _apparmor_profile_loaded(names, candidates):
     try:
         loaded = APPARMOR_LOADED.read_text(encoding='utf-8', errors='replace')
     except OSError:
-        return False
+        return _apparmor_policy_profile_loaded(names, profile_mtime_ns=profile_mtime_ns)
     return any(_label_matches(line.strip(), names) for line in loaded.splitlines())
 
 
@@ -331,22 +356,24 @@ def _apparmor_profile_rules(text, candidates):
 
 
 def _apparmor_allows_agy():
-    """True when /etc/apparmor.d/agy is active (not disabled), matches agy_binary() exactly, positively grants userns
-    at top-level profile depth (depth 1) without denying it, and the kernel has confirmed the profile is loaded.
-    Never runs sudo."""
+    """True when /etc/apparmor.d/agy is active (not disabled), matches the resolved agy_binary() path, positively
+    grants userns at top-level profile depth (depth 1) without denying it, and the kernel has confirmed the profile
+    is loaded. Never runs sudo."""
     binary = agy_binary()
     if not binary:
         return False
-    candidates = {binary}
     try:
-        candidates.add(str(Path(binary).resolve()))
+        candidates = {str(Path(binary).resolve())}
     except OSError:
-        pass
+        return False
     profile = APPARMOR_PROFILES / 'agy'
     if (APPARMOR_PROFILES / 'disable' / 'agy').exists():
         return False
     try:
-        text = profile.read_text(encoding='utf-8', errors='replace')
+        with profile.open('r', encoding='utf-8', errors='replace') as stream:
+            info = os.fstat(stream.fileno())
+            profile_mtime_ns = max(info.st_mtime_ns, info.st_ctime_ns)
+            text = stream.read()
     except OSError:
         return False
     matched_names, statements = _apparmor_profile_rules(text, candidates)
@@ -358,7 +385,7 @@ def _apparmor_allows_agy():
             granted = True
     if not (matched_names and granted):
         return False
-    return _apparmor_profile_loaded(matched_names, candidates)
+    return _apparmor_profile_loaded(matched_names, candidates, profile_mtime_ns=profile_mtime_ns)
 
 
 def sandbox_status(credential=None):
@@ -372,6 +399,47 @@ def sandbox_status(credential=None):
         return {'available': False, 'mode': 'default',
                 'reason': 'AppArmor restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns = 1)'}
     return {'available': True, 'mode': 'auto', 'reason': None}
+
+
+def full_auto_enabled():
+    """Settings › Agents › Antigravity full auto (synced pref agyFullAuto). It guards a permission bypass, so it fails
+    closed: only a missing store or a missing key means on (the default). A broken store, or a saved value that is not
+    true ('false', 0, null), keeps Auto mode. It reads the raw value: load() drops a non-bool value, which then looks
+    unset and so on (B1404)."""
+    import prefs_sync
+    try:
+        prefs = prefs_sync.raw_prefs()
+        return 'agyFullAuto' not in prefs or prefs['agyFullAuto'] is True
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def resolve_sandbox(credential=None, *, full_auto=False, checks=3, pause=.5, sleep=time.sleep):
+    """Resolve agy's sandbox status with retries and stderr logging on every fallback (B1311).
+    Every agy start path calls this helper regardless of full_auto."""
+    status = sandbox_status(credential)
+    for _ in range(max(0, checks - 1)):
+        if status['mode'] == 'auto':
+            break
+        print(f"agy sandbox check said {status['mode']}: {status.get('reason')}; checking again",
+              file=sys.stderr, flush=True)
+        sleep(pause)
+        status = sandbox_status(credential)
+    if status['mode'] != 'auto':
+        label = 'agy full auto' if full_auto else 'agy start'
+        print(f"{label} fell back to {status['mode']}: {status.get('reason')}",
+              file=sys.stderr, flush=True)
+    return status
+
+
+def default_fallback_notice(status):
+    """Single-line notice when an agy launch falls back from Auto to Default mode, or None."""
+    if not isinstance(status, dict) or status.get('mode') == 'auto':
+        return None
+    raw = status.get('reason')
+    cleaned = ''.join(ch if ord(ch) >= 32 and ord(ch) != 127 else ' ' for ch in (raw if isinstance(raw, str) else ''))
+    reason = ' '.join(cleaned.split()) or 'terminal sandbox unavailable'
+    return f'Started in Default: {reason}'
 
 
 def _status():

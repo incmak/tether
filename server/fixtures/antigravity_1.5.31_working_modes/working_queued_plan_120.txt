@@ -1,0 +1,40 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.31
+     ▀▀▀▀▀▀       user@example.com      (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (Low)
+   ▄▀▀    ▀▀▄     /workspace/repo
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Write the numbers from 1 to 600, one per line, with the English word for each number (for example "1: one"). Do not
+  use any tools or commands.
+⣯  Generating...
+▸ Then reply with OK. (alt+m to send immediately)
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> Plan mode: research & plan only (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Press up to edit queued messages                                                            plan · Gemini 4 Neon · low
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

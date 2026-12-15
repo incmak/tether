@@ -3,6 +3,7 @@ import { flushSync } from 'react-dom'
 import { Bot, ChevronDown, CircleSlash, Globe, Hand, KeyRound, Maximize2, Minimize2, Move, X } from 'lucide-react'
 import { errorText } from './api'
 import type { Api, Pane, SignedBrowserAccess } from './api'
+import { beginAnswerPress, clearAnswerPress, takeAnswerPress } from './answerPress'
 import type { BrowserAskRow } from './needs'
 import { BrowserPanel } from './BrowserPanel'
 import { useBackStep } from './backNav'
@@ -153,7 +154,7 @@ export function agentBrowserItems(api: Api, state: AgentBrowserStatus | null, pa
   const grant = state?.signed.grants.find(item => item.pane === pane)
   // Rows run oldest to newest: show the newest one.
   const ended = state?.signed.ended.filter(item => item.pane === pane).pop()
-  const signedItems = signedAsk ? [{ id: 'browser-signed-ask', label: signedAsk.browser === 'chrome' ? 'Wants your Chrome' : 'Wants your signed-in browser', active: true, content: <SignedAskCard api={api} request={signedAsk} /> }]
+  const signedItems = signedAsk ? [{ id: 'browser-signed-ask', label: signedAsk.browser === 'chrome' ? 'Wants your Chrome' : 'Wants your signed-in browser', active: true, content: <SignedAskCard key={signedAsk.id} api={api} request={signedAsk} /> }]
     : grant ? [{ id: 'browser-signed', label: grant.browser === 'chrome' ? 'Using your Chrome' : 'Using your signed-in browser', active: true, content: <SignedGrantCard api={api} grant={grant} /> }]
     : ended ? [{ id: 'browser-signed-ended', label: 'Access ended', active: true, content: <SignedEndedCard api={api} ended={ended} /> }] : []
   if (!tabs.length && !ask) return signedItems
@@ -171,9 +172,15 @@ function SignedAskCard({ api, request }: { api: Api; request: SignedRequest }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const name = usePaneLabel(request.pane) ?? request.agent
+  const pressId = `signed:${request.id}`
+  const beginPress = (target: EventTarget) => beginAnswerPress(target, pressId, request.id)
+  const clearPress = (target: EventTarget) => clearAnswerPress(target)
   const answer = async (path: 'allow' | 'deny') => {
+    const taken = takeAnswerPress<string>(pressId)
+    if (!taken.ok) return
+    const id = taken.payload ?? request.id
     setBusy(true); setError('')
-    try { await answerSigned(api, path, request.id) } catch (failure) { setError(errorText(failure)) } finally { setBusy(false) }
+    try { await answerSigned(api, path, id) } catch (failure) { setError(errorText(failure)) } finally { setBusy(false) }
   }
   return <div className="agent-browser-card">
     <div className="agent-browser-ask signed-ask" role="alert">
@@ -185,9 +192,19 @@ function SignedAskCard({ api, request }: { api: Api; request: SignedRequest }) {
         <p className="signed-ask-meta">It gets one new tab with your sign-ins{request.browser === 'chrome' ? ' in your Chrome' : ''}. It cannot see your other tabs, cookies or settings.</p>
         {request.browser === 'chrome' && <p className="signed-ask-meta"><strong>Chrome shows a debugging bar. Keep it open: closing it ends access.</strong></p>}
       </div>
-      <div className="agent-browser-actions">
-        <button type="button" className="primary signed-allow" disabled={busy} onClick={() => void answer('allow')}>Allow</button>
-        <button type="button" className="secondary" disabled={busy} onClick={() => void answer('deny')}>Deny</button>
+      <div key={request.id} className="agent-browser-actions">
+        <button key={`${request.id}:allow`} type="button" className="primary signed-allow" disabled={busy}
+          onPointerDown={event => beginPress(event.currentTarget)}
+          onPointerCancel={event => clearPress(event.currentTarget)}
+          onBlur={event => clearPress(event.currentTarget)}
+          onKeyDown={event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) beginPress(event.currentTarget) }}
+          onClick={() => void answer('allow')}>Allow</button>
+        <button key={`${request.id}:deny`} type="button" className="secondary" disabled={busy}
+          onPointerDown={event => beginPress(event.currentTarget)}
+          onPointerCancel={event => clearPress(event.currentTarget)}
+          onBlur={event => clearPress(event.currentTarget)}
+          onKeyDown={event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) beginPress(event.currentTarget) }}
+          onClick={() => void answer('deny')}>Deny</button>
       </div>
     </div>
     {error && <p className="error" role="alert">{error}</p>}
@@ -218,13 +235,26 @@ function SignedGrantCard({ api, grant }: { api: Api; grant: SignedGrant }) {
 function AgentBrowserCard({ api, pane, tabs, ask }: { api: Api; pane: string; tabs: AgentTab[]; ask: AgentAsk | null }) {
   const [error, setError] = useState('')
   const watchFirst = () => { if (tabs[0]) watchTab(tabs[0].id, pane) }
+  const beginDismiss = (target: EventTarget, id: string) => beginAnswerPress(target, `browser-ask:${id}`, id)
+  const clearDismiss = (target: EventTarget) => clearAnswerPress(target)
+  const dismissAsk = (id: string) => {
+    const taken = takeAnswerPress<string>(`browser-ask:${id}`)
+    if (!taken.ok) return
+    const targetId = taken.payload ?? id
+    void changeAgentBrowser(api, 'browser/ask/dismiss', { id: targetId }).catch(failure => setError(errorText(failure)))
+  }
   return <div className="agent-browser-card">
-    {ask && <div className="agent-browser-ask" role="alert">
+    {ask && <div key={ask.id} className="agent-browser-ask" role="alert">
       <Hand size={16} aria-hidden="true" />
       <p>{ask.text}</p>
-      <div className="agent-browser-actions">
-        {tabs.length > 0 && <button type="button" className="primary" onClick={watchFirst}>Open the page</button>}
-        <button type="button" className="secondary" onClick={() => void changeAgentBrowser(api, 'browser/ask/dismiss', { id: ask.id }).catch(failure => setError(errorText(failure)))}>Done</button>
+      <div key={ask.id} className="agent-browser-actions">
+        {tabs.length > 0 && <button key={`${ask.id}:open`} type="button" className="primary" onClick={watchFirst}>Open the page</button>}
+        <button key={`${ask.id}:done`} type="button" className="secondary"
+          onPointerDown={event => beginDismiss(event.currentTarget, ask.id)}
+          onPointerCancel={event => clearDismiss(event.currentTarget)}
+          onBlur={event => clearDismiss(event.currentTarget)}
+          onKeyDown={event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) beginDismiss(event.currentTarget, ask.id) }}
+          onClick={() => dismissAsk(ask.id)}>Done</button>
       </div>
     </div>}
     {tabs.length > 0 && <ul className="agent-browser-tabs">

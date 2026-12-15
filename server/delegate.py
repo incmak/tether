@@ -438,16 +438,8 @@ def _check_profile(profile):
 
 
 def agy_full_auto():
-    """Settings › Agents › Antigravity full auto (synced pref agyFullAuto). It guards a permission bypass, so it fails
-    closed: only a missing store or a missing key means on (the default). A broken store, or a saved value that is not
-    true ('false', 0, null), keeps Auto mode. It reads the raw value: load() drops a non-bool value, which then looks
-    unset and so on (B1404)."""
-    import prefs_sync
-    try:
-        prefs = prefs_sync.raw_prefs()
-        return 'agyFullAuto' not in prefs or prefs['agyFullAuto'] is True
-    except (OSError, ValueError, RuntimeError):
-        return False
+    """Settings › Agents › Antigravity full auto (synced pref agyFullAuto), fail-closed (B1404)."""
+    return antigravity_provider.full_auto_enabled()
 
 
 def launch_command(entry, agent, path, name, *, context=False, profile=None, model=None, effort=None, credential=None,
@@ -473,7 +465,7 @@ def launch_command(entry, agent, path, name, *, context=False, profile=None, mod
         if agent_started:
             command += ' -c notice.hide_rate_limit_model_nudge=true'
     elif agent == 'antigravity':
-        command = antigravity_command(credential, mode=agy_mode, full_auto=agent_started and agy_full_auto(),
+        command = antigravity_command(credential, mode=agy_mode, full_auto=agy_full_auto(),
                                       hooks_dir=hooks_dir, extra_settings=agy_settings, home=agy_home,
                                       agy_binary=agy_binary)
         if model is not None:
@@ -487,7 +479,8 @@ def launch_command(entry, agent, path, name, *, context=False, profile=None, mod
 
 
 def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=None, worktree=None, owner=None, group=None,
-          name=None, by_user=False, detached=False, entries=None, worktree_handle=None, deadline=None):
+          name=None, by_user=False, detached=False, entries=None, worktree_handle=None, deadline=None,
+          launch_info=None):
     """recent: returns source messages when context or a new reviewer needs them. name: the tab name (auto_stacks.py).
     group: None = the source tab's group; "" = Unstacked; a group id = that group (set before the launch command).
     by_user marks the tab as user-placed so auto stacks leave it alone."""
@@ -561,11 +554,17 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
     if acp:
         import agy_acp
         start_head = review_scope.head(folder) if review == 'source' else None
-        agent_started = owner is not None or review == 'new'
         agy_acp.record_project_revision(pane, run=run)
+        want_full_auto = agy_full_auto()
+        sandbox = terminal_input._sandbox_decision(credential, want_full_auto)
+        acp_full_auto = want_full_auto and sandbox['mode'] == 'auto'
+        fallback_notice = antigravity_provider.default_fallback_notice(sandbox)
+        if fallback_notice:
+            run([paths.TMUX, 'set-option', '-p', '-t', pane, '@agy_launch_notice', fallback_notice],
+                check=False, capture_output=True, timeout=5)
         command = agy_acp.host_command(
             folder, pane=pane, model=body.get('model'), effort=effort,
-            full_auto=agent_started and agy_full_auto(), credential=credential,
+            full_auto=acp_full_auto, credential=credential,
         )
         try:
             ready_budget = min(agy_acp.START_READY_TIMEOUT, start_deadline - time.monotonic())
@@ -598,6 +597,8 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
             except Exception as close_error:
                 raise RuntimeError(f'{exc} Tether could not close the new pane ({pane}): {close_error}') from close_error
             raise
+        if launch_info is not None and fallback_notice:
+            launch_info['fallback_notice'] = fallback_notice
         return pane, name
     path = write_prompt(prompt)
     import agy_hooks
@@ -607,6 +608,7 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         agy_hooks._warn('agy_hooks: hooks path contains control characters; launching without hooks')
         agy_hooks.clear_launch(pane, run=run)
         hooks_dir = None
+    fallback_notice = None
     try:
         start_head = review_scope.head(folder) if review == 'source' else None
         agent_started = owner is not None or review == 'new'
@@ -615,7 +617,12 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         agy_binary = None
         if agent == 'antigravity':
             # Resolve sandbox mode (including retries) BEFORE checking worktree identity and reading trust.
-            agy_mode = terminal_input._sandbox_mode(credential, agent_started and agy_full_auto())
+            sandbox = terminal_input._sandbox_decision(credential, agy_full_auto())
+            agy_mode = sandbox['mode']
+            fallback_notice = antigravity_provider.default_fallback_notice(sandbox)
+            if fallback_notice:
+                run([paths.TMUX, 'set-option', '-p', '-t', pane, '@agy_launch_notice', fallback_notice],
+                    check=False, capture_output=True, timeout=5)
             if worktree_handle is not None:
                 agy_settings = antigravity_trust.session_settings(worktree_handle, credential=credential, home=agy_home) or None
                 agy_binary = antigravity_trust.session_binary(agy_settings)
@@ -645,6 +652,9 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
             review_links.add(worker=pane, reviewer=entry['id'], reviewer_thread=helper_tabs._thread(entry),
                              name=name, agent=agent, source=True, done_base=start_head)
     except Exception as exc:
+        if fallback_notice:
+            run([paths.TMUX, 'set-option', '-p', '-u', '-t', pane, '@agy_launch_notice'],
+                check=False, capture_output=True, timeout=5)
         if hooks_dir is not None:
             agy_hooks.clear_launch(pane, run=run)
         if review:
@@ -653,6 +663,8 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
             except Exception as close_error:
                 raise RuntimeError(f'{exc} Tether could not close the new pane ({pane}): {close_error}') from close_error
         raise
+    if launch_info is not None and fallback_notice:
+        launch_info['fallback_notice'] = fallback_notice
     return pane, name
 
 
@@ -694,7 +706,7 @@ def first_task(value, models=None):
     return task
 
 
-def launch_in(pane, task, run=subprocess.run, *, worktree_handle=None):
+def launch_in(pane, task, run=subprocess.run, *, worktree_handle=None, launch_info=None):
     """Start the agent of a checked first task in a fresh pane (a new session's only tab). Returns the tab name."""
     import agy_hooks
     agent = task['agent']
@@ -713,13 +725,19 @@ def launch_in(pane, task, run=subprocess.run, *, worktree_handle=None):
         agy_hooks._warn('agy_hooks: hooks path contains control characters; launching without hooks')
         agy_hooks.clear_launch(pane, run=run)
         hooks_dir = None
+    fallback_notice = None
     try:
         agy_mode = None
         agy_settings = None
         agy_binary = None
         if agent == 'antigravity':
-            # Resolve sandbox mode BEFORE checking worktree identity and reading trust.
-            agy_mode = terminal_input._sandbox_mode(credential, False)
+            # Resolve sandbox mode (including retries) BEFORE checking worktree identity and reading trust.
+            sandbox = terminal_input._sandbox_decision(credential, agy_full_auto())
+            agy_mode = sandbox['mode']
+            fallback_notice = antigravity_provider.default_fallback_notice(sandbox)
+            if fallback_notice:
+                run([paths.TMUX, 'set-option', '-p', '-t', pane, '@agy_launch_notice', fallback_notice],
+                    check=False, capture_output=True, timeout=5)
             if worktree_handle is not None:
                 agy_settings = antigravity_trust.session_settings(worktree_handle, credential=credential, home=agy_home) or None
                 agy_binary = antigravity_trust.session_binary(agy_settings)
@@ -738,7 +756,12 @@ def launch_in(pane, task, run=subprocess.run, *, worktree_handle=None):
         if hooks_dir is not None:
             agy_hooks.bind_launch_process(pane, hooks_dir, run=run)
     except Exception:
+        if fallback_notice:
+            run([paths.TMUX, 'set-option', '-p', '-u', '-t', pane, '@agy_launch_notice'],
+                check=False, capture_output=True, timeout=5)
         if hooks_dir is not None:
             agy_hooks.clear_launch(pane, run=run)
         raise
+    if launch_info is not None and fallback_notice:
+        launch_info['fallback_notice'] = fallback_notice
     return name

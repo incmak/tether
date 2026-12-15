@@ -5,7 +5,7 @@ import type { FocusEvent as ReactFocusEvent, KeyboardEvent as ReactKeyboardEvent
 import { BellRing, Check, ClipboardList, Hand, Hourglass, Menu, MessageCircle, Plus, Terminal } from 'lucide-react'
 import type { Api, Pane } from './api'
 import { AnswerActions } from './answers'
-import { useAnswers } from './useAnswers'
+import { answerRequestKey, useAnswers } from './useAnswers'
 import { shortFolder } from './paneState'
 import { cardTime, HOME_GROUPS } from './homeGroups'
 import type { HomeCard, HomeGroups } from './homeGroups'
@@ -236,7 +236,7 @@ export function Home({ waitsOn, api, groups: all, asks = [], later, reminders, s
   // A card can leave under the focus: read, answered or closed. Focus then moves to the card now in that place.
   const focused = useRef<{ element: HTMLElement; at: number } | null>(null)
   // Every card that can leave counts: agent cards, asks, and due reminders (Done or Snooze removes one).
-  const cardKeys = [...cards.map(card => `${card.pane.id}:${card.kind}`), ...asks.map(item => `ask:${item.pane.id}`),
+  const cardKeys = [...cards.map(card => `${card.pane.id}:${answerRequestKey(card)}`), ...asks.map(item => `ask:${item.pane.id}`),
     ...(reminders?.items ?? []).map(item => `reminder:${item.id}:${item.occ ?? 0}`)].join(',')
   useLayoutEffect(() => {
     const last = focused.current
@@ -301,7 +301,7 @@ export function Home({ waitsOn, api, groups: all, asks = [], later, reminders, s
               {group.key === 'done' && items.length > 1 && <button type="button" className="ghost sm home-mark-all" onClick={() => onMarkRead(items.map(card => card.pane.id))}>Mark all read</button>}
             </div>
             {!loaded ? <GroupBones group={group.key} />
-              : items.length ? <ul>{items.map(card => <Card key={`${card.pane.id}:${card.kind}${card.ask ?? ''}`} api={api} card={card} waitsOn={waitsOn?.get(card.pane.id)} group={group.key} waiting={busy === card.pane.id} error={errors[card.pane.id]}
+              : items.length ? <ul>{items.map(card => <Card key={`${card.pane.id}:${answerRequestKey(card)}`} api={api} card={card} waitsOn={waitsOn?.get(card.pane.id)} group={group.key} waiting={busy === card.pane.id} error={errors[card.pane.id]}
                 onOpen={onOpen} onAnswer={answer} onFail={fail} onKey={event => onKey(event, card)} onMarkRead={() => onMarkRead([card.pane.id])} />)}</ul>
               : <p className="home-empty">{group.empty}</p>}
           </section>

@@ -398,23 +398,44 @@ def set_mode(read, press, target, sleep=time.sleep, tries=6, version=None):
 
 
 AGY_MODES = ('auto', 'plan', 'default', 'accept-edits')
-AGY_CHECKED_MODES = '1.5.28'
+AGY_CHECKED_MODES = '1.5.31'
 
 
 def antigravity_mode_screen(styled):
-    """Read Antigravity CLI's active permission mode from a verified idle composer screen (agy 1.5.28)."""
-    from terminal_input import (AGY_KNOWN_EFFORTS, AGY_TASKS_STATUS, _antigravity_composer,
-                                antigravity_input_box)
+    """Read Antigravity CLI's active permission mode from a verified idle or working composer screen (agy 1.5.31)."""
+    from terminal_input import (AGY_BUSY_HINT, AGY_KNOWN_EFFORTS, AGY_QUEUE_FOOTER, AGY_TASKS_STATUS,
+                                _antigravity_composer, _antigravity_has_queue_row, _antigravity_working_above,
+                                antigravity_input_box, approval)
 
     plain = ANSI_SGR.sub('', styled)
+    if approval(plain, agent='antigravity'):
+        return {'observed': False, 'mode': ''}
     rows = [line.rstrip() for line in plain.splitlines()]
-    if antigravity_input_box(rows, busy_ok=False) is None:
+    if antigravity_input_box(rows, busy_ok=True) is None:
         return {'observed': False, 'mode': ''}
     box = _antigravity_composer(rows)
     if box is None:
         return {'observed': False, 'mode': ''}
-    footer_row = box[2]
-    if footer_row.startswith('? for shortcuts'):
+    start, _, footer_row = box
+    working = _antigravity_working_above(rows, start)
+    queued = _antigravity_has_queue_row(rows, start)
+    if footer_row.startswith(AGY_BUSY_HINT):
+        if working is not True or queued:
+            return {'observed': False, 'mode': ''}
+        rest = footer_row[len(AGY_BUSY_HINT):]
+        if not rest.startswith('  '):
+            return {'observed': False, 'mode': ''}
+        status = rest.strip()
+    elif footer_row.startswith(AGY_QUEUE_FOOTER):
+        if not queued:
+            return {'observed': False, 'mode': ''}
+        rest = footer_row[len(AGY_QUEUE_FOOTER):]
+        if not rest.startswith('  '):
+            return {'observed': False, 'mode': ''}
+        status = rest.strip()
+    elif working is not False or queued:
+        return {'observed': False, 'mode': ''}
+    elif footer_row.startswith('? for shortcuts'):
         rest = footer_row[len('? for shortcuts'):]
         if not rest.startswith('  '):
             return {'observed': False, 'mode': ''}

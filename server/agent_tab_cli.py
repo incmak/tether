@@ -199,6 +199,8 @@ def main(argv=None):
                 print(result['name'])
                 return FINISHED
             print(json.dumps(result))
+            if isinstance(result.get('launch_notice'), str) and result['launch_notice']:
+                print(result['launch_notice'], file=sys.stderr)
             for dep in (result.get('worktree') or {}).get('deps', []):
                 # A linked install prints only its hint; its detail holds the tool's own output lines.
                 if dep['status'] != 'linked' or dep.get('hint'):

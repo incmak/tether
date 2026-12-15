@@ -626,6 +626,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                     raise agy_acp.HostError('Antigravity ACP start timed out waiting for the write lock.')
             fresh = sessions()
             caller = delegate.validate(request, fresh)
+            launch_info = {}
             with _start_group(body, caller, run, fresh, branch=made['branch']) as (group, title, owner):
                 pane, name = delegate.start(caller, request, directory, run=run,
                                             recent=lambda: snapshot(caller).get('messages') or [],
@@ -633,13 +634,15 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                                             owner=owner, group=group,
                                             name=title,
                                             **({'deadline': acp_deadline} if acp_deadline is not None else {}),
-                                            **({'entries': fresh, 'worktree_handle': made}
+                                            **({'entries': fresh, 'worktree_handle': made, 'launch_info': launch_info}
                                                if request['agent'] == 'antigravity' else {}))
         audit.record('tab.start', f"Started tab {name} ({request['agent']})", pane=pane)
         undo.record_tab_start(pane, run)
         warning = (antigravity_accounts.mismatch_warning(fresh, run=run)
                    if request['agent'] == 'antigravity' and _expected_agy_credential(request) is None else None)
+        launch_notice = launch_info.get('fallback_notice')
         handler.respond(201, {'pane': pane, 'name': name, 'worktree': made,
+                              **({'launch_notice': launch_notice} if launch_notice else {}),
                               **({'warning': warning} if warning else {})})
         return
     if body.get('action') == 'claims':
@@ -679,6 +682,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                                   or not os.path.isdir(body['cwd'])):
                 raise ValueError('Choose an absolute path to an existing directory.')  # before a stack is made
             directory = folder(caller)
+            launch_info = {}
             with _start_group(body, caller, run, entries) as (group, title, owner):
                 if body.get('test') is True:
                     owner = dict(owner, test=_test_mark(request, body))
@@ -688,12 +692,16 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                                             cwd=body.get('cwd'), owner=owner,
                                             group=group, name=title,
                                             **({'deadline': acp_deadline} if acp_deadline is not None else {}),
-                                            **({'entries': entries} if request['agent'] == 'antigravity' else {}))
+                                            **({'entries': entries, 'launch_info': launch_info}
+                                               if request['agent'] == 'antigravity' else {}))
             audit.record('tab.start', f"Started tab {name} ({request['agent']})", pane=pane)
             undo.record_tab_start(pane, run)
             warning = (antigravity_accounts.mismatch_warning(entries, run=run)
                        if request['agent'] == 'antigravity' and _expected_agy_credential(request) is None else None)
-            result = 201, {'pane': pane, 'name': name, **({'warning': warning} if warning else {})}
+            launch_notice = launch_info.get('fallback_notice')
+            result = 201, {'pane': pane, 'name': name,
+                           **({'launch_notice': launch_notice} if launch_notice else {}),
+                           **({'warning': warning} if warning else {})}
             if body.get('test') is True:
                 result[1]['test'] = True
                 if stale_tests:

@@ -30,7 +30,7 @@ let tabSignature = '', loadingTabs = false, lastDraft = '';
 let preferredSession = null;
 const shellModes = new Set();
 try { for (const id of JSON.parse(localStorage.getItem('shell-modes') || '[]')) shellModes.add(id); } catch {}
-let pendingApproval = null, pendingAttention = null, approvalChoice = null, approvalSubmitPressed = null, refreshing = false;
+let pendingApproval = null, pendingAttention = null, approvalChoice = null, approvalSubmitPressed = null, menuPress = null, refreshing = false;
 let hookCard = null, hookNotice = null, holdEpoch, acpTurn = null;
 const pendingMessages = new Map();
 const MAX_PENDING = 10, PENDING_LIFETIME = 30 * 60000, SHRINK_AFTER = 20000;
@@ -539,20 +539,23 @@ function updateAttention(value) {
   if (list.dataset.signature !== signature) {
     list.dataset.signature = signature;
     const captured = {session: selected, thread, holdEpoch, revision: value.menu_verified, id: value.id};
+    const menuKey = JSON.stringify([captured.session, captured.thread ?? null, captured.holdEpoch ?? null, captured.id ?? null, captured.revision ?? null]);
     list.replaceChildren(...(trust ? [trustPaths(trust)] : []), ...answers.map(option => {
       const button = document.createElement('button'); button.type = 'button';
       const number = document.createElement('b'); number.textContent = option.id;
       const label = document.createElement('span'); label.textContent = option.text;
       if (option.detail) { const detail = document.createElement('small'); detail.textContent = option.detail; label.append(detail); }
       button.append(number, label);
-      let pressedRev = null;
-      const markPress = () => { pressedRev = captured.revision; };
+      const markPress = () => { menuPress = {target: button, key: menuKey}; };
+      const clearPress = () => { if (menuPress?.target === button) menuPress = null; };
       button.addEventListener('pointerdown', markPress);
-      button.addEventListener('keydown', event => { if (event.key === ' ' || event.key === 'Enter') markPress(); });
+      button.addEventListener('pointercancel', clearPress);
+      button.addEventListener('blur', clearPress);
+      button.addEventListener('keydown', event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) markPress(); });
       button.addEventListener('click', () => {
-        const started = pressedRev;
-        pressedRev = null;
-        if (started !== null && started !== captured.revision) return;
+        const started = menuPress;
+        menuPress = null;
+        if (started !== null && started.key !== menuKey) return;
         sendTerminalInput('/mobile/api/menu', {
           session: captured.session, thread: captured.thread, holdEpoch: captured.holdEpoch,
           choice: option.id, label: option.text, revision: captured.revision,
@@ -1008,6 +1011,10 @@ async function refresh(pushed) {
     document.querySelector('#acp-note')?.remove();
     if (data.acp_note) {
       const paragraph = document.createElement('p'); paragraph.id = 'acp-note'; paragraph.textContent = data.acp_note; chat.append(paragraph);
+    }
+    document.querySelector('#agy-launch-notice')?.remove();
+    if (data.agy_launch_notice) {
+      const paragraph = document.createElement('p'); paragraph.id = 'agy-launch-notice'; paragraph.textContent = data.agy_launch_notice; chat.append(paragraph);
     }
     status.textContent = data.busy || data.state === 'Working' ? (agentNames[agent] || agent) + ' is working' : writable ? 'Connected' : 'Messaging unavailable';
     setState(selected, data.state || (data.busy ? 'Working' : 'Idle'));

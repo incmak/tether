@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, AudioLines, BookOpenText, Check, ChevronDown, GripHorizontal, Maximize2, Mic, MicOff, Minimize2, Minus, PhoneOff, Square } from 'lucide-react'
 import { chatMessages, errorText, prefixedErrorText, SESSION_NAME, type Api, type Approval, type ChatData, type Choice, type Pane, type SessionsData } from './api'
+import { beginAnswerPress, clearAnswerPress, takeAnswerPress } from './answerPress'
 import { audioLevel } from './audioLevel'
 import type { Command } from './CommandMenu'
 import { agentNames, groupSessions, paneTitle, type Session } from './Sidebar'
@@ -1092,9 +1093,30 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
   const approvalHint = !approval ? '' : !approvalYes && !approvalNo ? 'Answer it in the tab.'
     : approval.showWhole && approvalYes ? 'Read the whole request, then tap.'
     : approvalYes && approvalNo ? 'Say approve or deny, or tap.' : approvalNo ? 'Say deny, or tap.' : 'Say approve, or tap.'
+  const liveApprovalKey = approval && approvalPane
+    ? `${approvalPane.id}:${approvalPane.thread ?? ''}:${approvalPane.holdEpoch ?? ''}:${approval.id}`
+    : ''
+  const livePressId = (yes: boolean) => `live:${liveApprovalKey}:${yes ? 'approve' : 'deny'}`
+  function beginApprovalPress(yes: boolean, target: EventTarget) {
+    if (!approval || !approvalPane || !liveApprovalKey) return
+    const option = yes ? approvalYes : approvalNo
+    if (!option) return
+    beginAnswerPress(target, livePressId(yes), { pane: approvalPane, approval, option, yes })
+  }
+  function clearApprovalPress(target: EventTarget) {
+    clearAnswerPress(target)
+  }
   function tapApproval(yes: boolean) {
+    const taken = takeAnswerPress<{ pane: Pane; approval: Approval; option: Choice; yes: boolean }>(livePressId(yes))
+    if (!taken.ok) return
+    if (taken.payload) {
+      const { pane: targetPane, approval: targetApproval, option, yes: approved } = taken.payload
+      voice.current?.stopSpeaking()
+      void flow.current.choose(targetPane, targetApproval, option, approved ? 'Approved.' : 'Denied.')
+      return
+    }
     if (!approval || !approvalPane) return
-    const option = yes ? yesOption(approval) : noOption(approval)
+    const option = yes ? approvalYes : approvalNo
     if (!option) return
     voice.current?.stopSpeaking()
     void flow.current.choose(approvalPane, approval, option, yes ? 'Approved.' : 'Denied.')
@@ -1195,14 +1217,24 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
         {behind && <button type="button" className="live-latest" data-no-drag onClick={toLatest}><ArrowDown size={14} aria-hidden="true" />Latest</button>}
       </div>
 
-      {approval && approvalPane && <div className="live-approval" data-no-drag role="group" aria-label={`${paneTitle(approvalPane)} needs your OK`}>
+      {approval && approvalPane && <div key={liveApprovalKey} className="live-approval" data-no-drag role="group" aria-label={`${paneTitle(approvalPane)} needs your OK`}>
         <h4>Needs your OK <span>{name(approvalPane)}</span></h4>
         {approval.showWhole ? <p className="live-whole">{approval.text}</p> : <p>{shortText(approval.text, 220)}</p>}
         {/* Small windows hide the hint beside buttons; a card with no button keeps it: it is the only direction. */}
         <small data-only={!approvalYes && !approvalNo || undefined}>{approvalHint}</small>
-        {(approvalYes || approvalNo) && <div className="live-row">
-          {approvalNo && <button type="button" className="live-deny" onClick={() => tapApproval(false)}>Deny</button>}
-          {approvalYes && <button type="button" className="live-approve" onClick={() => tapApproval(true)}>Approve</button>}
+        {(approvalYes || approvalNo) && <div key={liveApprovalKey} className="live-row">
+          {approvalNo && <button key={`${liveApprovalKey}:deny:${approvalNo.id}`} type="button" className="live-deny"
+            onPointerDown={event => beginApprovalPress(false, event.currentTarget)}
+            onPointerCancel={event => clearApprovalPress(event.currentTarget)}
+            onBlur={event => clearApprovalPress(event.currentTarget)}
+            onKeyDown={event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) beginApprovalPress(false, event.currentTarget) }}
+            onClick={() => tapApproval(false)}>Deny</button>}
+          {approvalYes && <button key={`${liveApprovalKey}:approve:${approvalYes.id}`} type="button" className="live-approve"
+            onPointerDown={event => beginApprovalPress(true, event.currentTarget)}
+            onPointerCancel={event => clearApprovalPress(event.currentTarget)}
+            onBlur={event => clearApprovalPress(event.currentTarget)}
+            onKeyDown={event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) beginApprovalPress(true, event.currentTarget) }}
+            onClick={() => tapApproval(true)}>Approve</button>}
         </div>}
       </div>}
 

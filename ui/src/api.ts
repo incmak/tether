@@ -96,6 +96,7 @@ export interface Pane {
   agent_name?: string  // the Claude or Codex session name (/rename); shown when the pane has no Tether name
   codex_profile?: string | null  // a Codex pane started with `codex -p foundry`: 'foundry'. null = the ChatGPT plan
   agy_mode?: 'auto' | 'accept-edits' | 'plan' | 'default'  // Antigravity active or launch mode (B1285)
+  agy_launch_notice?: string  // Antigravity Default-mode fallback notice from launch (B1311)
   agy_credential?: 'vertex' | 'gemini-key' | null  // Antigravity credential route from the live process
   agent_channel?: 'acp' | 'tui'  // Antigravity structured ACP channel (B1363)
   acp_note?: string  // Antigravity ACP file-edit behavior notice (B1363)
@@ -318,6 +319,7 @@ export interface ChatData {
   agent: Agent
   agent_channel?: 'acp' | 'tui'
   acp_note?: string
+  agy_launch_notice?: string
   acp?: { instance?: string; session_id?: string; turn?: string | null; pending_count?: number; note?: string }
   writable: boolean
   session: string

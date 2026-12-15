@@ -4,6 +4,7 @@ import { OptionPreview } from './ChoiceExtras'
 import { Spinner } from './Skeleton'
 import { ASK_NO_LONGER_WAITING, BRIDGE_UPDATE_TEXT, askAnswerError, bridgeOf, bridgePromptText, errorText, postAskAnswer } from './api'
 import type { Agent, Api, Approval, AskBridge, Pane } from './api'
+import { beginAnswerPress, clearAnswerPress, takeAnswerPress } from './answerPress'
 import { paneTitle } from './Sidebar'
 import { needsMak } from './helperTabs'
 import { taskIdentity } from './taskTree'
@@ -42,7 +43,6 @@ function TaskAnswer({ api, task, child, onOpen, onUpdate }: {
   const [sent, setSent] = useState<string | null>(null)
   const [failure, setFailure] = useState<{ prompt: string; message: string } | null>(null)
   const writing = useRef(false)
-  const pressed = useRef<CapturedRequest | null>(null)
   const nativeRequest = useRef<{ key: string; id: string } | null>(null)
   const name = paneTitle(child)
   const agentName = AGENT_NAMES[child.agent]
@@ -81,16 +81,18 @@ function TaskAnswer({ api, task, child, onOpen, onUpdate }: {
     nativeQuestion: native?.question,
   } : null
 
-  const beginPress = (captured: CapturedRequest | null) => {
-    if (captured) pressed.current = captured
+  const taskPressId = (captured: CapturedRequest) => `task:${captured.paneId}:${captured.requestKey}`
+
+  const beginPress = (target: EventTarget, captured: CapturedRequest | null) => {
+    if (captured) beginAnswerPress(target, taskPressId(captured), captured)
   }
 
   async function send(answer: { text: string } | { choice: number } | { nativeChoice: string }, captured?: CapturedRequest | null) {
-    const target = captured ?? rendered
-    const started = pressed.current
-    pressed.current = null
-    if (disabled || writing.current || !target) return
-    if (started && started.requestKey !== target.requestKey) return
+    const candidate = captured ?? rendered
+    if (disabled || writing.current || !candidate) return
+    const taken = takeAnswerPress<CapturedRequest>(taskPressId(candidate))
+    if (!taken.ok) return
+    const target = taken.payload ?? candidate
     if (target.bridge && !target.nativeQuestion) return
     writing.current = true
     setBusy(true)
@@ -146,15 +148,19 @@ function TaskAnswer({ api, task, child, onOpen, onUpdate }: {
       {native?.options.map((option, index) => <Fragment key={`${requestKey}:${option.label}`}>
         <button type="button" className={index ? 'secondary' : 'primary'} disabled={disabled}
           aria-describedby={`${id}-destination`}
-          onPointerDown={() => beginPress(rendered)}
-          onKeyDown={event => { if (event.key === ' ' || event.key === 'Enter') beginPress(rendered) }}
+          onPointerDown={event => beginPress(event.currentTarget, rendered)}
+          onPointerCancel={event => clearAnswerPress(event.currentTarget)}
+          onBlur={event => clearAnswerPress(event.currentTarget)}
+          onKeyDown={event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) beginPress(event.currentTarget, rendered) }}
           onClick={() => void send({ nativeChoice: option.label }, rendered)}>{option.label}</button>
         <OptionPreview text={option.preview} label={option.label} />
       </Fragment>)}
       {options.map((option, index) => <button type="button" key={`${requestKey}:${option.id}`} className={index ? 'secondary' : 'primary'} disabled={disabled}
         aria-describedby={`${id}-destination`}
-        onPointerDown={() => beginPress(rendered)}
-        onKeyDown={event => { if (event.key === ' ' || event.key === 'Enter') beginPress(rendered) }}
+        onPointerDown={event => beginPress(event.currentTarget, rendered)}
+        onPointerCancel={event => clearAnswerPress(event.currentTarget)}
+        onBlur={event => clearAnswerPress(event.currentTarget)}
+        onKeyDown={event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) beginPress(event.currentTarget, rendered) }}
         onClick={() => void send({ choice: option.id }, rendered)}>
         <span>{option.text}</span>
         {option.detail && <small className="task-option-detail">{option.detail}</small>}

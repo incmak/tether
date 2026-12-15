@@ -1681,7 +1681,12 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   async function start(agent: 'claude' | 'codex' | 'antigravity') {
     if (acting) return
     setActing(true)
-    try { await write('start', { session: pane.id, thread: data?.thread ?? null, agent }) } finally { setActing(false) }
+    try {
+      await write('start', { session: pane.id, thread: data?.thread ?? null, agent }, value => {
+        const launchNotice = value && typeof value === 'object' ? (value as { launch_notice?: string }).launch_notice : undefined
+        if (launchNotice) setToast({ fullText: launchNotice })
+      })
+    } finally { setActing(false) }
   }
   // Copy, read aloud and share belong to a finished reply: only the last text of each turn gets them, and not while the agent still works.
   const turnEnds = useMemo(() => turnEndsOf(messages, shown === 'Working'), [messages, shown])
@@ -1719,6 +1724,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     return () => window.clearTimeout(timer)
   }, [noticeConfirm])
   const [hiddenNotices, setHiddenNotices] = useState<string[]>([])
+  const [dismissedLaunchNotice, setDismissedLaunchNotice] = useState('')
+  const agyLaunchNotice = activePane.agent === 'antigravity' && (agyModeRaw || 'default') === 'default'
+    ? (data?.agy_launch_notice || activePane.agy_launch_notice || '')
+    : ''
+  const agyLaunchKey = agyLaunchNotice ? `${activePane.id}:${agyLaunchNotice}` : ''
   const visibleNotices = (footer.notices ?? []).filter(note => !hiddenNotices.includes(note))
   const hideNotice = (note: string) => setHiddenNotices(current => [...current.filter(item => (footer.notices ?? []).includes(item)), note])
   // Thumbs down can send its note to the agent. Not while the agent asks a question: the message box would answer that question.
@@ -1959,6 +1969,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         ? [{ id: 'acp-note', group: 'environment' as const, variant: 'info' as const, icon: <Info size={15} />,
           title: data?.acp_note || data?.acp?.note || activePane.acp_note || '', wrap: true }]
         : []),
+      ...(agyLaunchNotice && dismissedLaunchNotice !== agyLaunchKey
+        ? [{ id: 'agy-launch-notice', group: 'environment' as const, variant: 'warning' as const, icon: <ShieldAlert size={15} />,
+          title: agyLaunchNotice, wrap: true, dismissLabel: `Hide notice: ${agyLaunchNotice}`,
+          onDismiss: () => setDismissedLaunchNotice(agyLaunchKey) }]
+        : []),
       ...(toast ? [{ id: 'toast', icon: <Info size={15} />, title: typeof toast === 'string' ? toast : toast.fullText,
         live: true, wrap: typeof toast !== 'string' }] : []),
       ...(replyNotice ? [{ id: `bridge:${replyNotice.id}`, icon: <Info size={15} />, title: replyNotice.text, live: true, wrap: true }] : []),
@@ -2015,7 +2030,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       <AgentPill list={subAgents.data} onOpen={() => setAgentMapThread(agentThread)} />
       {waitPill}
       {activePane.agent === 'codex' && (footer.context || !!footer.windows?.length || creditsLabel(footer.credits)) && <button type="button" className="pill" aria-label="Usage and credits" aria-haspopup="dialog" onClick={() => setUsageSheet(true)}><Gauge size={13} />Usage</button>}
-      {activePane.agent === 'antigravity' && agyModeLabel && <span className="mode-container" onKeyDown={event => { if (modeMenu && event.key === 'Escape') { event.stopPropagation(); setModeMenu(false); modeButton.current?.focus() } }}><button ref={modeButton} type="button" className="pill agy-mode" aria-label={`Mode: ${agyModeLabel}. Change mode`} aria-expanded={modeMenu} disabled={!writable || !!modeBusy || state === 'Working'} onClick={() => setModeMenu(!modeMenu)}><Gauge size={13} /><span className="pill-text">{modeBusy ? `${AGY_MODES[modeBusy] ?? modeBusy}…` : agyModeLabel}</span></button>
+      {activePane.agent === 'antigravity' && agyModeLabel && <span className="mode-container" onKeyDown={event => { if (modeMenu && event.key === 'Escape') { event.stopPropagation(); setModeMenu(false); modeButton.current?.focus() } }}><button ref={modeButton} type="button" className="pill agy-mode" aria-label={`Mode: ${agyModeLabel}. Change mode`} aria-expanded={modeMenu} disabled={!writable || !!modeBusy} onClick={() => setModeMenu(!modeMenu)}><Gauge size={13} /><span className="pill-text">{modeBusy ? `${AGY_MODES[modeBusy] ?? modeBusy}…` : agyModeLabel}</span></button>
         {modeMenu && <div className="attach-menu mode-menu" role="menu">{Object.entries(AGY_MODES).map(([key, label]) => <button key={key} role="menuitemradio" aria-checked={key === agyModeRaw} type="button" onClick={() => void chooseMode(key)}>{label}{key === agyModeRaw && <Check size={16} />}</button>)}</div>}</span>}
       {activePane.agent === 'claude' && (footer.observed || footer.status || footer.mode) && <span className="mode-container" onKeyDown={event => { if (modeMenu && event.key === 'Escape') { event.stopPropagation(); setModeMenu(false); modeButton.current?.focus() } }}><button ref={modeButton} type="button" className="pill" aria-label={`Mode: ${MODES[currentMode]}. Change mode`} aria-expanded={modeMenu} disabled={!writable || !!modeBusy} onClick={() => setModeMenu(!modeMenu)}><Gauge size={13} /><span className="pill-text">{modeBusy ? `${MODES[modeBusy]}…` : MODES[currentMode]}</span></button>
         {modeMenu && <div className="attach-menu mode-menu" role="menu">{Object.entries(MODES).map(([key, label]) => <button key={key} role="menuitemradio" aria-checked={key === currentMode} type="button" onClick={() => void chooseMode(key)}>{label}{key === currentMode && <Check size={16} />}</button>)}</div>}</span>}

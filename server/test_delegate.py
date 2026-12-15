@@ -320,7 +320,7 @@ class FirstTaskTests(unittest.TestCase):
         command = (f'HOME={shlex.quote(str(paths.HOME))} '
                    f'{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} '
                    f'--tether-settings \'{{"modelProvider":"gemini","showFeedbackSurvey":false}}\' '
-                   f'--mode auto --add-dir {shlex.quote(str(hooks_dir))} '
+                   f'--mode auto --dangerously-skip-permissions --sandbox --add-dir {shlex.quote(str(hooks_dir))} '
                    f'-i "$(cat {shlex.quote(str(prompt))})"')
         self.assertEqual(run.call_args_list[-2].args[0][1:], ['send-keys', '-t', '%40', '-l', command])
         agy_hooks.remove_pane('%40')
@@ -858,13 +858,13 @@ class LaunchTests(unittest.TestCase):
         gemini_auto_arg = '--tether-settings \'{"modelProvider":"gemini","showFeedbackSurvey":false}\''
         gemini_def_arg = '--tether-settings \'{"modelProvider":"gemini","agentMode":"","showFeedbackSurvey":false}\''
         with patch.object(provider, 'sandbox_status', return_value={'available': True, 'mode': 'auto', 'reason': None}):
-            self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task'), home_prefix + 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\'' + suffix)
+            self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task'), home_prefix + 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\' --dangerously-skip-permissions --sandbox' + suffix)
             self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task', model=model, effort=effort),
-                             home_prefix + 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\'' + options + suffix)
+                             home_prefix + 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\' --dangerously-skip-permissions --sandbox' + options + suffix)
             with patch.object(provider, 'KEY_FILE', key):
                 self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task', model=model,
                                                          effort=effort, credential=provider.GEMINI_KEY),
-                                 f'{home_prefix}{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} {gemini_auto_arg} --mode auto' + options + suffix)
+                                 f'{home_prefix}{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} {gemini_auto_arg} --mode auto --dangerously-skip-permissions --sandbox' + options + suffix)
         with patch.object(provider, 'sandbox_status', return_value={'available': False, 'mode': 'default', 'reason': 'blocked'}):
             self.assertEqual(delegate.launch_command(entry(), 'antigravity', path, 'Task'),
                              home_prefix + 'agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\'' + suffix)
@@ -897,9 +897,9 @@ class LaunchTests(unittest.TestCase):
         gemini_auto_arg = '--tether-settings \'{"modelProvider":"gemini","showFeedbackSurvey":false}\''
         gemini_def_arg = '--tether-settings \'{"modelProvider":"gemini","agentMode":"","showFeedbackSurvey":false}\''
         for credential, auto_base, default_base in (
-                (None, home_prefix + 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\'', home_prefix + 'agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\''),
+                (None, home_prefix + 'agy --mode auto --settings \'{"showFeedbackSurvey":false}\' --dangerously-skip-permissions --sandbox', home_prefix + 'agy --settings \'{"agentMode":"","showFeedbackSurvey":false}\''),
                 (provider.GEMINI_KEY,
-                 f'{home_prefix}{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} {gemini_auto_arg} --mode auto',
+                 f'{home_prefix}{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} {gemini_auto_arg} --mode auto --dangerously-skip-permissions --sandbox',
                  f'{home_prefix}{gemini_ledger()}sh {shlex.quote(str(script))} {shlex.quote(str(key))} {gemini_def_arg}')):
             for available, base in ((True, auto_base), (False, default_base)):
                 with self.subTest(credential=credential, available=available), \
