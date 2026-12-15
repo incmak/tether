@@ -629,7 +629,10 @@ class AgentDeliveryAuthorityTests(_EndpointFixture, unittest.TestCase):
         self.assertIsNotNone(ask)
         return ask
 
-    def run_review_turn(self, worker_entry, *, turn_source=('user', 1005.0, 1006.0)):
+    def run_review_turn(self, worker_entry, *, turn_source=None):
+        if turn_source is None:
+            now = time.time()
+            turn_source = ('user', now + 1.0, now + 2.0)
         entries = [worker_entry, self.reviewer]
         sent_reviews = []
         states = {worker_entry['id']: 'Working', self.reviewer['id']: 'Idle'}
@@ -787,6 +790,77 @@ class AgentDeliveryAuthorityTests(_EndpointFixture, unittest.TestCase):
         self.assertIn('agent_prompt', cap)
         self.run_attention_turn(self.worker, turn_id='turn-after-unknown')
         self.assertEqual(self.attention_store.ask('%1', WORKER_THREAD)['id'], ask['id'])
+
+    def test_agent_message_while_busy_keeps_mak_reset_and_blocks_queued_agent_reset(self):
+        # B1405 r1 A1: Working(A), agent /message, Working(A), Idle(A), Working(B), Idle(B) for Claude and Codex.
+        agent_headers = dict(BROWSER, **{'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%2'})
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.sent.clear()
+                server.review_links._last_sent.clear()
+                worker = dict(self.worker, agent=agent)
+                if agent == 'codex':
+                    worker.pop('registry', None)
+                    worker['codex_binding'] = 'open'
+                self.save_live_paused_cap()
+                entries = [worker, self.reviewer]
+                sent_reviews = []
+                states = {'%1': 'Working', self.reviewer['id']: 'Idle'}
+                turn_read = ('user', 999.0, 1003.0)
+
+                def observe_once(now_at):
+                    with patch.object(server.review_links.time, 'time', return_value=now_at):
+                        server.review_links.observe(
+                            entries, lambda e: {'state': states[e['id']]},
+                            lambda *args, **kwargs: sent_reviews.append((args, kwargs)) or 'submitted',
+                            lambda e: '',
+                            turn_source=lambda e: turn_read,
+                            worker_reply=lambda e: 'Done.\nNeeds you: no',
+                            turn_reply=lambda e: 'Done.\nNeeds you: no',
+                        )
+
+                # 1. Mak's terminal turn A is already Working.
+                observe_once(1000.0)
+                cap = next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+                self.assertIn('restart', cap)
+                self.assertNotIn('agent', cap['restart'])
+
+                # 2. Agent posts /mobile/api/message while the worker is busy.
+                with patch.object(server, 'current_sessions', lambda: [worker, self.sender, pane('%3')]), \
+                        patch.object(server, 'live_status', lambda e: {'state': 'Working' if e['id'] == '%1' else 'Idle'}), \
+                        patch.object(server.review_links.time, 'time', return_value=1001.0):
+                    status, data = self.message(headers=agent_headers, message='Queued agent message.')
+                self.assertEqual(status, 200, data)
+                self.assertEqual(data['delivery'], 'queued')
+
+                # 3. Second Working(A) tick must not credit the agent stamp to Mak's turn A.
+                observe_once(1002.0)
+                cap = next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+                self.assertNotIn('agent', cap['restart'])
+                self.assertIn('agent_prompt', cap)
+
+                # 4. Idle(A): Mak's turn A resets the cap and keeps agent_prompt for queued turn B.
+                states['%1'] = 'Idle'
+                observe_once(1003.0)
+                cap = next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+                self.assertNotIn('paused', cap)
+                self.assertNotEqual(cap['cap_reset'], 'original')
+                reset_after_a = cap['cap_reset']
+                self.assertEqual(len(sent_reviews), 1)
+                self.assertIn('agent_prompt', cap)
+
+                # 5. Working(B): queued agent turn B claims the preserved agent_prompt.
+                states['%1'] = 'Working'
+                observe_once(1004.0)
+                cap = next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+                self.assertTrue(cap['restart'].get('agent'))
+
+                # 6. Idle(B): queued agent turn B must not reset the cap.
+                states['%1'] = 'Idle'
+                turn_read = ('user', 1003.5, 1006.0)
+                observe_once(1006.0)
+                cap = next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+                self.assertEqual(cap['cap_reset'], reset_after_a)
 
 
 class CliTests(unittest.TestCase):

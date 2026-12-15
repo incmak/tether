@@ -351,8 +351,14 @@ def _sanitize(row):
             row['restart']['counts'] = _clean_reviewer_counts(restart['counts'])
         row['restart'].update({field: restart[field] for field in ('paused', 'agent')
                                if type(restart.get(field)) is bool})
+        row['restart'].update({field: restart[field] for field in ('at', 'agent_at')
+                               if _is_time(restart.get(field))})
+        if isinstance(restart.get('id'), str) and restart['id']:
+            row['restart']['id'] = restart['id']
     elif restart is True:  # a restart without baseline counts from an older store
         row['restart'] = {}
+    if not isinstance(row.get('agent_prompt_after'), str) or not row['agent_prompt_after']:
+        row.pop('agent_prompt_after', None)
     prompts = row.pop('review_prompts', None)
     if isinstance(prompts, list):
         valid = [marker for marker in prompts if isinstance(marker, str) or
@@ -463,7 +469,8 @@ def _migrate(rows, cutoff):
         if ambiguous and any(not _saved(row) and isinstance(row.get('restart'), dict) and row['restart'].get('agent')
                              for row in peers):
             # An old watcher may have consumed the parent's marker. The flag is the only evidence of its turn.
-            cap['restart'] = {**_restart_state(cap), 'agent': True}
+            cap['restart'] = {'counts': cap.get('counts', {}),
+                              'paused': bool(cap.get('paused') or cap.get('unreadable')), 'agent': True}
         if all(_saved(row) for row in peers):
             cap['saved_at'] = max(row['saved_at'] for row in peers)
         current[key] = cap
@@ -1384,6 +1391,11 @@ def mark_parent_send(worker, *, worker_thread=None):
         for cap in rows:
             if _is_cap(cap) and _matches(cap, worker, worker_thread) and not _saved(cap):
                 cap['parent_send_at'] = at
+                restart_id = cap['restart'].get('id') if isinstance(cap.get('restart'), dict) else None
+                if restart_id is not None:
+                    cap['agent_prompt_after'] = restart_id
+                else:
+                    cap.pop('agent_prompt_after', None)
                 marked = True
         if marked:
             _write(rows)
@@ -1404,9 +1416,14 @@ def agent_delivery(worker, *, worker_thread=None, definitely_unsent=()):
         at = time.time()
         for cap in rows:
             if _is_cap(cap) and _matches(cap, worker, worker_thread) and not _saved(cap):
-                saved.append((_cap_key(cap), cap.get('agent_prompt')))
+                restart_id = cap['restart'].get('id') if isinstance(cap.get('restart'), dict) else None
+                saved.append((_cap_key(cap), cap.get('agent_prompt'), cap.get('agent_prompt_after')))
                 cap['parent_send_at'] = at
                 cap['agent_prompt'] = at
+                if restart_id is not None:
+                    cap['agent_prompt_after'] = restart_id
+                else:
+                    cap.pop('agent_prompt_after', None)
         if saved:
             _write(rows)
     try:
@@ -1416,13 +1433,17 @@ def agent_delivery(worker, *, worker_thread=None, definitely_unsent=()):
             with _lock:
                 rows = _read()
                 changed = False
-                for key, prior in saved:
+                for key, prior, prior_after in saved:
                     cap = _cap_for(rows, key)
                     if cap is not None and not _saved(cap) and cap.get('agent_prompt') == at:
                         if prior is None:
                             cap.pop('agent_prompt', None)
                         else:
                             cap['agent_prompt'] = prior
+                        if prior_after is None:
+                            cap.pop('agent_prompt_after', None)
+                        else:
+                            cap['agent_prompt_after'] = prior_after
                         changed = True
                 if changed:
                     _write(rows)
@@ -1553,6 +1574,22 @@ def _lost(link, reason):
 def _agent_prompt_fresh(cap, at=None):
     sent = cap.get('agent_prompt')
     return sent is not None and (time.time() if at is None else at) < sent + AGENT_PROMPT_TTL
+
+
+def _agent_prompt_is_newer(cap, start, started_at=None):
+    """True when the pending agent stamp belongs to a turn that starts after this turn (B1405)."""
+    if (isinstance(start, dict) and cap.get('agent_prompt_after') is not None
+            and cap.get('agent_prompt_after') == start.get('id')):
+        return True
+    send_at = cap.get('parent_send_at')
+    if _is_time(send_at):
+        if _is_time(started_at) and started_at < send_at:
+            return True
+        if isinstance(start, dict) and _is_time(start.get('at')) and start['at'] < send_at:
+            return True
+    elif _is_time(started_at) and _is_time(cap.get('agent_prompt')) and started_at < cap['agent_prompt']:
+        return True
+    return False
 
 
 def _parent_sent(cap, at=None):
@@ -2167,9 +2204,12 @@ def _drop_scope_recovery(cap):
         cap['scope_reset'] = secrets.token_hex(8)  # Retry timers for the old completion must expire with it.
 
 
-def _reset_cap(cap, start=None, *, replayed=False):
+def _reset_cap(cap, start=None, *, replayed=False, keep_agent_prompt=False):
     _drop_scope_recovery(cap)
-    for field in ('agent_prompt', 'parent_stage', 'parent_missing', 'grant_pending', 'grant_delivery_error', 'escalate'):
+    drop = ('parent_stage', 'parent_missing', 'grant_pending', 'grant_delivery_error', 'escalate')
+    if not keep_agent_prompt:
+        drop = ('agent_prompt', 'agent_prompt_after', *drop)
+    for field in drop:
         cap.pop(field, None)
     # Mak's answer restarts the ordinary review even when it cannot establish an automatic task.
     if not replayed or 'auto_until' not in cap:
@@ -2700,7 +2740,8 @@ def _idle_source(link, cap, turn_read):
 
 
 def _restart_state(cap):
-    return {'counts': cap.get('counts', {}), 'paused': bool(cap.get('paused') or cap.get('unreadable'))}
+    return {'counts': cap.get('counts', {}), 'paused': bool(cap.get('paused') or cap.get('unreadable')),
+            'at': time.time(), 'id': secrets.token_hex(6)}
 
 
 PARENT_SUMMARY = (f'[Tether review] {MAX_ROUNDS} review rounds still found blocking problems. '
@@ -3166,8 +3207,14 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             with _lock:
                 stored = _cap_for(_read(), key)
             if stored is not None:
+                before_agent = cap.get('agent_prompt')
                 for field in PARENT_FIELDS:
                     _keep_latest_time(cap, field, (cap, stored))
+                if cap.get('agent_prompt') != before_agent:
+                    if 'agent_prompt_after' in stored:
+                        cap['agent_prompt_after'] = stored['agent_prompt_after']
+                    else:
+                        cap.pop('agent_prompt_after', None)
         if upgrade_paused:
             candidate, started, finished = turn_read
             judged = snapshot.get('review_turn_at', float('-inf'))
@@ -3201,6 +3248,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     if state == 'Idle' and 'restart' in cap and not turn_unavailable:
         start = cap.pop('restart')
         start = start if isinstance(start, dict) else {}
+        newer_agent = False
         if upgrade_paused:
             if start.get('agent') and not fresh_completion:
                 # A parent turn was seen Working, but this read does not show its completion. Keep the evidence
@@ -3222,14 +3270,27 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 # Older watchers could consume the prompt marker before the agent turn ended.
                 cap['review_turn_at'] = max(finished_at, cap.get('review_turn_at', float('-inf')))
         else:
-            by_agent = start.get('agent', False) or _agent_prompt_fresh(cap)
-            if not (source in NON_WORK_REVIEW_SOURCES or source == 'background' and cap.get('review_prompts')):
+            newer_agent = _agent_prompt_is_newer(cap, start, started_at)
+            if (start.get('agent') and _is_time(started_at)
+                    and _is_time(cap.get('parent_send_at')) and started_at < cap['parent_send_at']):
+                # Working latched an agent stamp before the transcript showed this turn started before the send.
+                if _is_time(start.get('agent_at')) and not _agent_prompt_fresh(cap):
+                    cap['agent_prompt'] = start['agent_at']
+                newer_agent = True
+                by_agent = False
+            else:
+                by_agent = start.get('agent', False) or (not newer_agent and _agent_prompt_fresh(cap))
+            if newer_agent:
+                if cap.get('agent_prompt_after') == start.get('id'):
+                    cap.pop('agent_prompt_after', None)
+            elif not (source in NON_WORK_REVIEW_SOURCES or source == 'background' and cap.get('review_prompts')):
                 cap.pop('agent_prompt', None)
+                cap.pop('agent_prompt_after', None)
         # A clipped turn can request a review, but it cannot authorize a cap reset.
         if not by_agent and source == 'user' and not clipped:
             user_started = started_at if turn_read[0] == 'user' and _is_time(started_at) else None
             replayed = user_started is not None and user_started <= cap.get('auto_started', float('-inf'))
-            _reset_cap(cap, start, replayed=replayed)
+            _reset_cap(cap, start, replayed=replayed, keep_agent_prompt=not upgrade_paused and newer_agent)
             if user_after_stall:
                 # Other reviewers of this worker must see the same turn after the shared cap resets.
                 sources[key, cap['cap_reset']] = sources[turn]
@@ -3267,11 +3328,13 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             cap.setdefault('restart', _restart_state(cap))
         if on_hold and link['worker'] not in awaiting and not notice_turn:
             link['seen_working'] = True  # Keep a work turn even while its earlier review is in flight.
-    if work_running and isinstance(cap.get('restart'), dict) and _agent_prompt_fresh(cap):
-        cap['restart'] = {**cap['restart'], 'agent': True}
+    if (work_running and isinstance(cap.get('restart'), dict) and _agent_prompt_fresh(cap)
+            and not _agent_prompt_is_newer(cap, cap['restart'])):
+        cap['restart'] = {**cap['restart'], 'agent': True, 'agent_at': cap['agent_prompt']}
         # During an upgrade pause the marker stays: a queued parent turn may start after this one.
         if not upgrade_paused and 'limit' not in cap and not cap.get('review_prompts'):
             cap.pop('agent_prompt', None)
+            cap.pop('agent_prompt_after', None)
     if cap.get('paused') == UPGRADE_PAUSE:
         # Keep watching for a new Mak turn while all review requests and reply delivery are on hold.
         if not (turn_unavailable or stall_turn or wake_turn) and (state != 'Working' or work_running):
@@ -4099,6 +4162,7 @@ def _apply_step(old, updated, snapshot, cap, entries, delivery):
                     # A grant or escalation raced with the decision. Re-read the same reply on the next tick.
                     return False, None
             if (cap.get('cap_reset') != snapshot.get('cap_reset')
+                    and not _agent_prompt_is_newer(stored, snapshot.get('restart'))
                     and any(_is_time(stored.get(field))
                             and (not _is_time(snapshot.get(field)) or stored[field] > snapshot[field])
                             for field in ('agent_prompt', 'parent_send_at'))):

@@ -2288,6 +2288,33 @@ class AgentDeliveryAttentionTest(unittest.TestCase):
         world2.observe(entry())
         self.assertIsNone(restarted.ask('%1', 't1'))
 
+    def test_interrupted_agent_turn_drops_running_latch_so_mak_reply_clears_ask(self):
+        # B1405 r1 A2: an agent turn that ends with no new reply (Stop/error) must drop running=True.
+        self.world.turn('%1', 'Next: pick a name.\nNeeds you: yes', 10)
+        self.world.observe(entry())
+        ask = self.store.ask('%1', 't1')
+        self.assertIsNotNone(ask)
+
+        with self.store.agent_delivery('%1', 't1'):
+            pass
+        self.world.status['%1'] = {'state': 'Working'}
+        self.world.observe(entry())
+        self.assertTrue(self.store.asks['%1']['agent_send']['running'])
+
+        # Agent turn stops / errors before writing a reply: pane returns to Idle with the same turn.
+        self.world.status['%1'] = {'state': 'Idle'}
+        self.world.observe(entry())
+        self.assertEqual(self.store.ask('%1', 't1')['id'], ask['id'])
+        self.assertNotIn('agent_send', self.store.asks['%1'])
+
+        # Even across a restart and hours later, Mak's terminal reply clears the ask.
+        restarted = attention.Attention(self.path, self.clock, on_urgent=mock.Mock())
+        world2 = World(restarted)
+        self.clock.now += 3600
+        world2.turn('%1', 'Done with Mak answer.\nNeeds you: no', 20)
+        world2.observe(entry())
+        self.assertIsNone(restarted.ask('%1', 't1'))
+
 
 if __name__ == '__main__':
     unittest.main()

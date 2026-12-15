@@ -449,6 +449,12 @@ class Attention:
                             ask['blocking'] = blocking_reply(reply)
                             changed = True
             with self.lock:
+                ask = self.asks.get(pane)
+                mark = ask.get('agent_send') if ask and ask['kind'] == 'reply' else None
+                if isinstance(mark, dict) and mark.get('running') is True and (ask.get('thread') or None) == thread:
+                    # The agent turn ended (if it wrote a reply, note_reply already consumed this mark above).
+                    ask.pop('agent_send', None)
+                    changed = True
                 ask = self._aged_reply(pane, marker, now)
                 ask_id = ask['id'] if ask else None
                 blocking = ask and ask.get('blocking')
