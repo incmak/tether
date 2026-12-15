@@ -111,6 +111,7 @@
 .app-shell[data-surface="glass"]:is([data-grid], :not([data-grid])) { --radius-xs: 5px; --radius-sm: 8px; --radius: 10px; --radius-lg: 14px; --radius-xl: 18px; }
 /* The notice stack tucks under a flat composer; the glass composer floats, so the stack is its own card. */
 .app-shell[data-surface="glass"] .notice-stack { margin-bottom: 6px; border-bottom: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--g-fill-strong); }
+.app-shell[data-surface="glass"] .notice-stack > .notice-card:last-child { padding-bottom: 3px; }
 
 /* Phone: no rail and no panel margins. The chat takes the fill from edge to edge. */
 .app-shell[data-surface="glass"]:not(.with-rail) .chat-panel { background: var(--g-fill); -webkit-backdrop-filter: blur(var(--g-blur, 24px)) saturate(170%); backdrop-filter: blur(var(--g-blur, 24px)) saturate(170%); }

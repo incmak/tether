@@ -1679,7 +1679,7 @@ function App() {
     {!settings && <TrialBar onRevert={revertLook} />}
     {tabTask && <NewTask api={api} pane={tabTask.pane} at={tabTask.at} micOk={!prefs.voiceOff} chime={prefs.voiceSound} mainModel={prefs.mainModel} onClose={() => setTabTask(null)}
       onEmpty={() => { const target = tabTask.pane; setTabTask(null); void split('right', target) }}
-      onCreated={(_id, made) => { setTabTask(null); void refresh(); if (made) setNotice(worktreeNotice(made)) }}
+      onCreated={(_id, made, warning) => { setTabTask(null); void refresh(); if (warning || made) setNotice([warning, made && worktreeNotice(made)].filter(Boolean).join(' ')) }}
       onOpen={item => { setTabTask(null); void refresh(); openPane(item) }} onMoved={item => { setTabTask(null); void refresh(); openPane(item) }} />}
     {newSession && <NewTask kind="session" api={api} at={newSession.at} micOk={!prefs.voiceOff} chime={prefs.voiceSound} mainModel={prefs.mainModel} taken={sessions.map(item => item.name)}
       onClose={() => setNewSession(false)} onCreated={() => setNewSession(false)} onOpen={item => { setNewSession(false); void refresh(); openPane(item) }}
@@ -1688,7 +1688,7 @@ function App() {
       const owner = sessions.find(item => item.id === newStack.pane.tmux_session)
       return owner && <NewTask kind="stack" api={api} pane={newStack.pane} session={owner} at={newStack.at} micOk={!prefs.voiceOff} chime={prefs.voiceSound} mainModel={prefs.mainModel}
         onClose={() => setNewStack(null)} onStack={() => { setNewStack(null); void refresh() }}
-        onCreated={(id, made) => { setNewStack(null); update(current => ({ selected: id, lastPane: { ...current.lastPane, [owner.id]: id } })); void refresh(); if (made) setNotice(worktreeNotice(made)) }}
+        onCreated={(id, made, warning) => { setNewStack(null); update(current => ({ selected: id, lastPane: { ...current.lastPane, [owner.id]: id } })); void refresh(); if (warning || made) setNotice([warning, made && worktreeNotice(made)].filter(Boolean).join(' ')) }}
         onOpen={item => { setNewStack(null); void refresh(); openPane(item) }} />
     })()}
     {actionSession && pane && <SessionActions mainModel={prefs.mainModel} key={`${actionSession.id}-${actionsDelete}`} tabCount={panes.filter(item => item.tmux_session === actionSession.id).length} startDelete={actionsDelete} at={actionsDelete ? undefined : menuAt} place={placeFor(actionSession.panes[0].id, actionSession)} api={api} session={actionSession} pane={actionSession.panes.find(item => item.id === pane.id)?.id ?? actionSession.panes[0].id} pinned={prefs.pinned.includes(actionSession.id)} archived={isArchived(actionSession, prefs.archived)} canMoveUp={ordered.indexOf(actionSession.id) > 0} canMoveDown={ordered.indexOf(actionSession.id) < ordered.length - 1} targets={moveTargets} marks={marks} onMarks={loadMarks}

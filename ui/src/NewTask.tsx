@@ -83,7 +83,7 @@ export interface NewTaskProps {
   /** tab: Empty tab. */
   onEmpty?: () => void
   /** tab and stack: a new tab started with a task. */
-  onCreated: (pane: string, worktree?: MadeWorktree) => void
+  onCreated: (pane: string, worktree?: MadeWorktree, warning?: string) => void
   /** An existing chat or tab opened. */
   onOpen: (pane: Pane) => void
   /** tab: a tab of another session moved here. */
@@ -221,7 +221,7 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
     let made: MadeWorktree | undefined
     let created: Pane | undefined
     try {
-      const result = await api<{ session: string; name: string; pane?: string; task_error?: string; worktree?: MadeWorktree }>('tmux-sessions',
+      const result = await api<{ session: string; name: string; pane?: string; task_error?: string; launch_notice?: string; worktree?: MadeWorktree }>('tmux-sessions',
         { name: clean, ...(branch !== null ? { worktree: branch } : folder !== null ? { cwd: folder } : {}), ...(first ? { task: first } : {}) },
         abort.signal, undefined, branch !== null ? WORKTREE_TIMEOUT : undefined)
       made = result.worktree
@@ -229,9 +229,12 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
       created = await sessionPane(api, result.session, abort.signal)
       if (abort.signal.aborted) return
       if (!created) throw new Error(`Session “${result.name}” was made, but its tab is not in the list yet. Close this box and select it in the sidebar.`)
-      let warning = result.task_error ? `Session made. The task did not start: ${result.task_error}` : undefined
+      let warning = result.task_error ? `Session made. The task did not start: ${result.task_error}` : result.launch_notice
       if (!first && !shell) {
-        try { await api('start', { session: created.id, thread: null, agent: worker }, abort.signal) }
+        try {
+          const started = await api<{ accepted?: boolean; launch_notice?: string }>('start', { session: created.id, thread: null, agent: worker }, abort.signal)
+          if (started.launch_notice) warning = started.launch_notice
+        }
         catch (failure) { if (abort.signal.aborted) return; warning = `Session made. ${agentNames[worker]} did not start: ${errorText(failure)}` }
       }
       onSession?.(created, made, warning)
@@ -267,12 +270,13 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
       }
       if (!pane) return
       const where = branch !== null ? { worktree: branch } : folder !== null ? { cwd: folder } : {}
-      const result = await api<{ pane: string; name: string; worktree?: MadeWorktree }>('delegate', {
+      const result = await api<{ pane: string; name: string; worktree?: MadeWorktree; launch_notice?: string; warning?: string }>('delegate', {
         session: pane.id, thread: pane.thread, agent: worker, message, context: context && canContext, review: review === 'off' ? false : review,
         ...(model ? { model } : {}), ...(!task && files.length ? { name: files[0].name } : {}), ...where, ...(kind === 'stack' ? { stack: name.trim() } : {}),
       }, abort.signal, undefined, branch !== null ? WORKTREE_TIMEOUT : TAB_START_TIMEOUT)
       remember()
-      onCreated(result.pane, result.worktree)
+      const warning = [result.launch_notice, result.warning].filter(Boolean).join(' ') || undefined
+      onCreated(result.pane, result.worktree, warning)
     } catch (failure) {
       if (!abort.signal.aborted) { setError(errorText(failure)); setPending(false) }
     } finally { creating.current = false; if (abort.signal.aborted) setPending(false) }

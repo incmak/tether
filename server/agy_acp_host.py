@@ -3019,14 +3019,7 @@ def _acp_agy_argv(agy, *, credential=None, full_auto=False):
     else:
         raise ValueError('Unsupported Antigravity ACP credential.')
     if full_auto:
-        sandbox_ok = False
-        for attempt in range(3):
-            if antigravity_provider.sandbox_status(credential).get('available') is True:
-                sandbox_ok = True
-                break
-            if attempt < 2:
-                time.sleep(0.5)
-        if sandbox_ok:
+        if antigravity_provider.resolve_sandbox(credential, full_auto=True, sleep=time.sleep).get('available') is True:
             argv += ['--dangerously-skip-permissions', '--sandbox']
     return argv
 

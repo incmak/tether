@@ -242,18 +242,36 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
         cur_model = next((o.get('currentValue') for o in opts if isinstance(o, dict) and o.get('id') == 'model'), None)
         cur_effort = next((o.get('currentValue') for o in opts if isinstance(o, dict) and o.get('id') == 'thought_level'), None)
         cur_mode = agy_acp.current_mode(snap)
+        # B4/B3: only pass --full-auto when cur_mode is unknown or 'auto', and check sandbox once here so
+        # fallback sets @agy_launch_notice and returns launch_notice.
+        fallback_notice = None
+        acp_full_auto = False
+        if cur_mode in (None, 'auto'):
+            import antigravity_provider
+            want_full_auto = delegate.agy_full_auto()
+            sandbox = terminal_input._sandbox_decision(entry.get('agy_credential'), want_full_auto)
+            acp_full_auto = want_full_auto and sandbox['mode'] == 'auto'
+            fallback_notice = antigravity_provider.default_fallback_notice(sandbox)
         command = agy_acp.host_command(folder, pane=pane, resume=thread, model=cur_model, effort=cur_effort,
-                                       mode=cur_mode, credential=entry.get('agy_credential'))
+                                       mode=cur_mode, full_auto=acp_full_auto,
+                                       credential=entry.get('agy_credential'))
         shell = default_shell(run, pane)
         title = delegate.source_title(entry, fallback=pane)
         audit.record('tab.restart', f'Restarted tab {title} (acp)', pane=pane, channel=agy_acp.CHANNEL)
         agy_acp.close_host(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed_before, run=run)
-        reply = {'pane': pane, 'thread': thread, 'agent': agent, 'channel': agy_acp.CHANNEL, 'started': False}
+        reply = {'pane': pane, 'thread': thread, 'agent': agent, 'channel': agy_acp.CHANNEL, 'started': False,
+                 **({'launch_notice': fallback_notice} if fallback_notice else {})}
         if not respawn_resume(run, pane, folder, shell, thread, command, sleep):
             reply['warning'] = 'The tab restarted, but its shell did not start. Open the tab to check.'
             return reply
         run([paths.TMUX, 'set-option', '-p', '-t', pane, '@agent_channel', agy_acp.CHANNEL],
             check=False, capture_output=True, timeout=5)
+        if fallback_notice:
+            run([paths.TMUX, 'set-option', '-p', '-t', pane, '@agy_launch_notice', fallback_notice],
+                check=False, capture_output=True, timeout=5)
+        else:
+            run([paths.TMUX, 'set-option', '-p', '-u', '-t', pane, '@agy_launch_notice'],
+                check=False, capture_output=True, timeout=5)
         agy_acp.record_project_revision(pane, run=run)
         python_names = ('python3', f'python{sys.version_info.major}.{sys.version_info.minor}')
         ready_sess = []

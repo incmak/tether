@@ -1681,7 +1681,12 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   async function start(agent: 'claude' | 'codex' | 'antigravity') {
     if (acting) return
     setActing(true)
-    try { await write('start', { session: pane.id, thread: data?.thread ?? null, agent }) } finally { setActing(false) }
+    try {
+      await write('start', { session: pane.id, thread: data?.thread ?? null, agent }, value => {
+        const launchNotice = value && typeof value === 'object' ? (value as { launch_notice?: string }).launch_notice : undefined
+        if (launchNotice) setToast({ fullText: launchNotice })
+      })
+    } finally { setActing(false) }
   }
   // Copy, read aloud and share belong to a finished reply: only the last text of each turn gets them, and not while the agent still works.
   const turnEnds = useMemo(() => turnEndsOf(messages, shown === 'Working'), [messages, shown])
@@ -1719,6 +1724,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     return () => window.clearTimeout(timer)
   }, [noticeConfirm])
   const [hiddenNotices, setHiddenNotices] = useState<string[]>([])
+  const [dismissedLaunchNotice, setDismissedLaunchNotice] = useState('')
+  const agyLaunchNotice = activePane.agent === 'antigravity' && (agyModeRaw || 'default') === 'default'
+    ? (data?.agy_launch_notice || activePane.agy_launch_notice || '')
+    : ''
+  const agyLaunchKey = agyLaunchNotice ? `${activePane.id}:${agyLaunchNotice}` : ''
   const visibleNotices = (footer.notices ?? []).filter(note => !hiddenNotices.includes(note))
   const hideNotice = (note: string) => setHiddenNotices(current => [...current.filter(item => (footer.notices ?? []).includes(item)), note])
   // Thumbs down can send its note to the agent. Not while the agent asks a question: the message box would answer that question.
@@ -1958,6 +1968,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       ...((activePane.agent_channel === 'acp' || data?.agent_channel === 'acp') && (data?.acp_note || data?.acp?.note || activePane.acp_note)
         ? [{ id: 'acp-note', group: 'environment' as const, variant: 'info' as const, icon: <Info size={15} />,
           title: data?.acp_note || data?.acp?.note || activePane.acp_note || '', wrap: true }]
+        : []),
+      ...(agyLaunchNotice && dismissedLaunchNotice !== agyLaunchKey
+        ? [{ id: 'agy-launch-notice', group: 'environment' as const, variant: 'warning' as const, icon: <ShieldAlert size={15} />,
+          title: agyLaunchNotice, wrap: true, dismissLabel: `Hide notice: ${agyLaunchNotice}`,
+          onDismiss: () => setDismissedLaunchNotice(agyLaunchKey) }]
         : []),
       ...(toast ? [{ id: 'toast', icon: <Info size={15} />, title: typeof toast === 'string' ? toast : toast.fullText,
         live: true, wrap: typeof toast !== 'string' }] : []),

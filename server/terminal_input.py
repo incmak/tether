@@ -7562,20 +7562,17 @@ def agy_settings_arg(*layers, **settings):
     return f' --settings {shlex.quote(json.dumps(agy_session_settings(*layers, **settings), separators=(",", ":")))}'
 
 
-def _sandbox_mode(credential, full_auto, checks=3, pause=.5):
-    """The sandbox mode for a launch. Full auto re-checks a failed sandbox check before it falls back to Default:
-    twice on 2026-12-11 one agent start got Default while every check before and after said auto (B1311). Each
-    fallback is logged with its reason, so the next one shows which check failed."""
-    status = antigravity_provider.sandbox_status(credential)
-    for _ in range(checks - 1 if full_auto else 0):
-        if status['mode'] == 'auto':
-            break
-        print(f"agy sandbox check said {status['mode']}: {status.get('reason')}; checking again", file=sys.stderr, flush=True)
-        time.sleep(pause)
-        status = antigravity_provider.sandbox_status(credential)
-    if full_auto and status['mode'] != 'auto':
-        print(f"agy full auto fell back to {status['mode']}: {status.get('reason')}", file=sys.stderr, flush=True)
-    return status['mode']
+def _sandbox_decision(credential, full_auto=False, checks=3, pause=.5):
+    """Resolve agy's sandbox status through the single shared retry+log helper (B1311)."""
+    return antigravity_provider.resolve_sandbox(
+        credential, full_auto=full_auto, checks=checks, pause=pause, sleep=time.sleep,
+    )
+
+
+def _sandbox_mode(credential, full_auto=False, checks=3, pause=.5):
+    """The sandbox mode for a launch. Every agy start re-checks a failed sandbox check before falling back to Default
+    and logs each fallback reason to stderr (B1311)."""
+    return _sandbox_decision(credential, full_auto, checks=checks, pause=pause)['mode']
 
 
 _AGY_VALUE_FLAGS = frozenset({
@@ -7774,6 +7771,7 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
         command += ' -p ' + profile
     agy_build = None
     agy_trust_wt = None
+    agy_fallback_notice = None
     if agent == 'antigravity':
         if credential not in (None, antigravity_provider.VERTEX, antigravity_provider.GEMINI_KEY):
             raise ValueError('Choose a supported Antigravity credential.')
@@ -7783,7 +7781,14 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
         # stays untouched so non-existent mock paths still pass through (B1362/B1366/B1427/B1428).
         orig_arguments = tuple(arguments)
         settings_entries, has_mode, stripped_args = _split_agy_settings_args(orig_arguments)
-        agy_mode = 'preserve' if has_mode else _sandbox_mode(credential, False)
+        agy_full_auto = False
+        if has_mode:
+            agy_mode = 'preserve'
+        else:
+            agy_full_auto = antigravity_provider.full_auto_enabled()
+            sandbox = _sandbox_decision(credential, agy_full_auto)
+            agy_mode = sandbox['mode']
+            agy_fallback_notice = antigravity_provider.default_fallback_notice(sandbox)
         import antigravity_trust
         launch_home = antigravity_trust.agy_home(credential)
         trust = (antigravity_trust.session_settings(worktree_handle, credential=credential, home=launch_home)
@@ -7827,7 +7832,7 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
                 used_args = orig_arguments
                 combined = trust_layer
             cmd = antigravity_command(
-                credential, mode=agy_mode, settings=use_settings,
+                credential, mode=agy_mode, full_auto=agy_full_auto, settings=use_settings,
                 hooks_dir=hooks_dir, extra_settings=combined, home=launch_home,
                 agy_binary=(agy_trust_bin if trust_layer else None),
             )
@@ -7893,10 +7898,18 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
         raise
     finally:
         run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
-    if agent == 'antigravity' and hooks_dir is not None:
-        agy_hooks.bind_launch_process(entry['id'], hooks_dir, run=run)
+    if agent == 'antigravity':
+        if hooks_dir is not None:
+            agy_hooks.bind_launch_process(entry['id'], hooks_dir, run=run)
+        if agy_fallback_notice:
+            run([paths.TMUX, 'set-option', '-p', '-t', entry['id'], '@agy_launch_notice', agy_fallback_notice],
+                check=False, capture_output=True, timeout=5)
+        else:
+            run([paths.TMUX, 'set-option', '-p', '-u', '-t', entry['id'], '@agy_launch_notice'],
+                check=False, capture_output=True, timeout=5)
     elif agent != 'antigravity':
         agy_hooks.clear_launch(entry['id'], run=run, only_if_present=True)
+    return agy_fallback_notice
 
 
 def shell_snapshot(entry, run=subprocess.run):

@@ -1682,10 +1682,15 @@ def session_row(entry):
         status, codex_fresh = cached_status(entry)
         context = None if codex_fresh else session_context_percent(entry)
     thread = sleep_state.identity(entry)[1]
+    agy_mode = antigravity.active_mode(entry) if entry.get('agent') == 'antigravity' else None
+    agy_launch_notice = (entry.get('agy_launch_notice')
+                         if agy_mode == 'default' or (entry.get('agent_channel') == agy_acp.CHANNEL and agy_mode is None)
+                         else None)
     return dict({key: entry.get(key) for key in ('id', 'tmux_session', 'label', 'agent', 'thread', 'writable', 'pane_name', 'tmux_pane_name', 'pane_icon', 'agent_name', 'codex_profile', 'worktree', 'group', 'role')},
                 **({'agent_channel': entry['agent_channel'], 'acp_note': entry.get('acp_note') or agy_acp.FILE_EDITS_LABEL}
                    if entry.get('agent_channel') == agy_acp.CHANNEL else {}),
-                **({'agy_mode': antigravity.active_mode(entry)} if entry.get('agent') == 'antigravity' and antigravity.active_mode(entry) else {}),
+                **({'agy_mode': agy_mode} if agy_mode else {}),
+                **({'agy_launch_notice': agy_launch_notice} if agy_launch_notice else {}),
                 **({'agy_credential': entry['agy_credential']} if entry.get('agent') == 'antigravity' and entry.get('agy_credential') else {}),
                 **({'coordinator': entry['coordinator']} if entry.get('coordinator') in coordinator.MODES else {}),
                 **({'sleeping': sleep_state.public(entry)} if asleep else {}),
@@ -2583,11 +2588,16 @@ def snapshot(config=None):
         if billing := antigravity_provider.CREDENTIAL_BILLING.get(config.get('agy_credential')):
             metrics['billing'] = billing
         mode = antigravity.active_mode(config) if config.get('agent') == 'antigravity' else None
+        agy_launch_notice = (config.get('agy_launch_notice')
+                             if config.get('agent') == 'antigravity'
+                             and (mode == 'default' or (config.get('agent_channel') == agy_acp.CHANNEL and mode is None))
+                             else None)
         return {'messages': [], 'thread': None, 'agent': config['agent'], 'busy': False,
                 'writable': False, 'session': config['id'], 'usage': metrics,
                 **({'agent_channel': config['agent_channel'], 'acp_note': config.get('acp_note') or agy_acp.FILE_EDITS_LABEL}
                    if config.get('agent_channel') == agy_acp.CHANNEL else {}),
                 **({'mode': mode} if mode else {}),
+                **({'agy_launch_notice': agy_launch_notice} if agy_launch_notice else {}),
                 'unsupported': ('Multiple Codex sessions share this directory; their conversation mapping is ambiguous. Use Termius until each is mapped explicitly.'
                                 if config.get('ambiguous') else ''
                                 if config.get('agent') == 'shell' or config.get('agent_channel') == agy_acp.CHANNEL else 'This session does not expose a supported chat transcript. Use Termius for this session.')}
@@ -5462,15 +5472,21 @@ class Handler(BaseHTTPRequestHandler):
                                             check=True, capture_output=True, text=True, timeout=5)
                     # The session exists now: a failed first task must not hide it, so the reply says what failed.
                     failed = None
+                    launch_info = {}
                     if task:
                         try:
                             delegate.launch_in(pane, task,
                                                **({'worktree_handle': made}
-                                                  if made and task.get('agent') == 'antigravity' else {}))
+                                                  if made and task.get('agent') == 'antigravity' else {}),
+                                               **({'launch_info': launch_info}
+                                                  if task.get('agent') == 'antigravity' else {}))
                         except (OSError, ValueError, subprocess.SubprocessError) as exc:
                             failed = str(exc) or 'The first task did not start.'
+                launch_notice = launch_info.get('fallback_notice')
                 self.respond(201, {'session': result.stdout.strip(), 'name': body['name'], **({'pane': pane} if task else {}),
-                                   **({'task_error': failed} if failed else {}), **({'worktree': made} if made else {})})
+                                   **({'task_error': failed} if failed else {}),
+                                   **({'launch_notice': launch_notice} if launch_notice else {}),
+                                   **({'worktree': made} if made else {})})
                 return
             if self.path == '/mobile/api/pane-name':
                 pane, name = body.get('pane'), body.get('name')
@@ -5716,6 +5732,7 @@ class Handler(BaseHTTPRequestHandler):
                         stack = groups.create(groups.pane_session(entry['id']), body['stack'], by_user=True)
                     elif 'group' in body:
                         groups.check_group(groups.pane_session(entry['id']), body['group'])
+                    launch_info = {}
                     try:
                         place = {'cwd': made['path'], 'worktree': made['branch']} if made else {'cwd': chosen} if chosen else {}
                         if stack or 'group' in body:
@@ -5724,7 +5741,7 @@ class Handler(BaseHTTPRequestHandler):
                                                     run=subprocess.run, recent=lambda: marked_snapshot(entry).get('messages') or [],
                                                     by_user=True,
                                                     **({'deadline': acp_deadline} if acp_deadline is not None else {}),
-                                                    **({'entries': entries, **({'worktree_handle': made} if made else {})}
+                                                    **({'entries': entries, 'launch_info': launch_info, **({'worktree_handle': made} if made else {})}
                                                        if body.get('agent') == 'antigravity' else {}),
                                                     **place)
                     except Exception:
@@ -5737,8 +5754,11 @@ class Handler(BaseHTTPRequestHandler):
                 warning = (antigravity_accounts.mismatch_warning(entries)
                            if body.get('agent') == 'antigravity' and antigravity_provider._choice()[0] == 'google'
                            else None)
+                launch_notice = launch_info.get('fallback_notice')
                 self.respond(201, {'pane': pane, 'name': name, **({'worktree': made} if made else {}),
-                                   **({'group': stack} if stack else {}), **({'warning': warning} if warning else {})})
+                                   **({'group': stack} if stack else {}),
+                                   **({'launch_notice': launch_notice} if launch_notice else {}),
+                                   **({'warning': warning} if warning else {})})
                 return
             if self.path == '/mobile/api/fork':
                 pane = body.get('session')
@@ -5913,10 +5933,23 @@ class Handler(BaseHTTPRequestHandler):
                             deadline = arrived + agy_acp.START_READY_TIMEOUT
                             if deadline - time.monotonic() <= 0:
                                 raise agy_acp.HostError('Antigravity ACP start timed out waiting for the write lock.')
-                            cmd = agy_acp.host_command(folder, pane=config['id'], credential=credential)
+                            want_full_auto = delegate.agy_full_auto()
+                            sandbox = terminal_input._sandbox_decision(credential, want_full_auto)
+                            acp_full_auto = want_full_auto and sandbox['mode'] == 'auto'
+                            fallback_notice = antigravity_provider.default_fallback_notice(sandbox)
+                            cmd = agy_acp.host_command(folder, pane=config['id'], full_auto=acp_full_auto,
+                                                       credential=credential)
                             subprocess.run([paths.TMUX, 'set-option', '-p', '-t', config['id'],
                                             '@agent_channel', agy_acp.CHANNEL],
                                            check=True, capture_output=True, timeout=5)
+                            if fallback_notice:
+                                subprocess.run([paths.TMUX, 'set-option', '-p', '-t', config['id'],
+                                                '@agy_launch_notice', fallback_notice],
+                                               check=False, capture_output=True, timeout=5)
+                            else:
+                                subprocess.run([paths.TMUX, 'set-option', '-p', '-u', '-t', config['id'],
+                                                '@agy_launch_notice'],
+                                               check=False, capture_output=True, timeout=5)
                             try:
                                 agy_acp.record_project_revision(config['id'], run=subprocess.run)
                                 subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], '-l', cmd],
@@ -5932,12 +5965,14 @@ class Handler(BaseHTTPRequestHandler):
                                 agy_acp.clear_pane_markers(config['id'], run=subprocess.run)
                                 raise
                             self.respond(200, {'accepted': True, 'channel': agy_acp.CHANNEL,
-                                               'acp_note': agy_acp.FILE_EDITS_LABEL})
+                                               'acp_note': agy_acp.FILE_EDITS_LABEL,
+                                               **({'launch_notice': fallback_notice} if fallback_notice else {})})
                             return
                         if config.get('agent_channel') == agy_acp.CHANNEL:
                             agy_acp.clear_pane_markers(config['id'], run=subprocess.run)
-                        start_agent(config, agent, profile=profile, credential=credential)
-                        self.respond(200, {'accepted': True})
+                        notice = start_agent(config, agent, profile=profile, credential=credential)
+                        launch_notice = notice if isinstance(notice, str) and notice else None
+                        self.respond(200, {'accepted': True, **({'launch_notice': launch_notice} if launch_notice else {})})
                         return
                     if config['agent'] == 'shell':
                         with ask_bridge.screen_reply(config, possible_claude=True):

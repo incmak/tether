@@ -1234,6 +1234,7 @@ button.live-chip:active { background: var(--line); }
 /* The notices sit in one tray tucked under the top edge of the message box, so they read as part of it. */
 .notice-stack { flex: none; display: flex; flex-direction: column; margin: 0 30px -8px; border: 1px solid var(--line); border-bottom: 0; border-radius: var(--radius-lg) var(--radius-lg) 0 0; background: color-mix(in srgb, var(--hover) 50%, var(--bg)); overflow: hidden; }
 .notice-card { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 0 8px; min-width: 0; padding: 3px 4px 3px 12px; color: var(--muted); font-size: 12.5px; line-height: 24px; }
+.notice-stack > .notice-card:last-child { padding-bottom: 11px; }
 .notice-card + .notice-card { border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent); }
 .notice-card.warning { background: color-mix(in srgb, var(--attention) 8%, transparent); color: var(--text); }
 .notice-card.error { background: color-mix(in srgb, var(--error) 8%, transparent); color: var(--text); }

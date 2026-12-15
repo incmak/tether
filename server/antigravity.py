@@ -949,10 +949,12 @@ def snapshot(entry, clean, read_records, normalize_usage):
         if model_label:
             usage['model'] = model_label
         mode = agy_acp.current_mode(snap) if snap else entry.get('agy_mode')
+        launch_notice = entry.get('agy_launch_notice') if (mode or 'default') == 'default' else None
         return {'messages': group_actions(merge_activity([message for _, message in timeline])), 'busy': busy,
                 'usage': usage, 'thread': entry['thread'], 'agent': 'antigravity', 'agent_channel': agy_acp.CHANNEL,
                 'acp_note': agy_acp.FILE_EDITS_LABEL, 'session': entry['id'], 'writable': entry['writable'],
-                'pending_thread': entry.get('pending_thread'), **({'mode': mode} if mode else {}), 'messaging_note': ''}
+                'pending_thread': entry.get('pending_thread'), **({'mode': mode} if mode else {}),
+                **({'agy_launch_notice': launch_notice} if launch_notice else {}), 'messaging_note': ''}
 
     metrics = {}
     try:
@@ -963,9 +965,11 @@ def snapshot(entry, clean, read_records, normalize_usage):
     busy = current_report(entry, metrics=metrics).get('agent_state') in BUSY_STATES
     usage = snapshot_usage(entry, metrics, normalize_usage)
     mode = active_mode(entry, metrics=metrics)
+    launch_notice = entry.get('agy_launch_notice') if mode == 'default' else None
     return {'messages': group_actions(merge_activity([message for _, message in timeline])), 'busy': busy, 'usage': usage,
             'thread': entry['thread'], 'agent': 'antigravity', 'session': entry['id'], 'writable': entry['writable'],
-            'pending_thread': entry.get('pending_thread'), **({'mode': mode} if mode else {}), 'messaging_note': ''}
+            'pending_thread': entry.get('pending_thread'), **({'mode': mode} if mode else {}),
+            **({'agy_launch_notice': launch_notice} if launch_notice else {}), 'messaging_note': ''}
 
 
 def finite_number(value):

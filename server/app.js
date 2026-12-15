@@ -1009,6 +1009,10 @@ async function refresh(pushed) {
     if (data.acp_note) {
       const paragraph = document.createElement('p'); paragraph.id = 'acp-note'; paragraph.textContent = data.acp_note; chat.append(paragraph);
     }
+    document.querySelector('#agy-launch-notice')?.remove();
+    if (data.agy_launch_notice) {
+      const paragraph = document.createElement('p'); paragraph.id = 'agy-launch-notice'; paragraph.textContent = data.agy_launch_notice; chat.append(paragraph);
+    }
     status.textContent = data.busy || data.state === 'Working' ? (agentNames[agent] || agent) + ' is working' : writable ? 'Connected' : 'Messaging unavailable';
     setState(selected, data.state || (data.busy ? 'Working' : 'Idle'));
     const pending = pendingMessages.get(selected + ':' + thread) || [];
