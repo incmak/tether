@@ -29,8 +29,15 @@ function validReport(report: UsageReport | null | undefined): UsageReport | null
   return { ...report, windows, reported_at: typeof reported === 'number' || typeof reported === 'string' ? reported : null }
 }
 
-export const percentLeft = (used: number) => Math.max(0, Math.min(100, Math.round(100 - used)))
-export const percentUsed = (used: number) => 100 - percentLeft(used)
+// Codex prints "{left:.0}% left" and Rust rounds a tie to even, so 9.5% used reads "90% left" there; Math.round gave 91.
+// Only Codex rows round that way. Claude and Gemini keep Math.round: their own rounding is not checked here.
+const roundHalfEven = (value: number) => {
+  const floor = Math.floor(value), rest = value - floor
+  return rest > 0.5 || (rest === 0.5 && floor % 2 !== 0) ? floor + 1 : floor
+}
+export const percentLeft = (used: number, agent?: UsageAgent) =>
+  Math.max(0, Math.min(100, (agent === 'codex' ? roundHalfEven : Math.round)(100 - used)))
+export const percentUsed = (used: number, agent?: UsageAgent) => 100 - percentLeft(used, agent)
 
 // Saved-account windows (server/saved_accounts.py) carry only a short label.
 const LABEL_NAMES: Record<string, string> = { '5h': '5h limit', '7d': 'Weekly limit', '168h': 'Weekly limit' }
@@ -97,11 +104,11 @@ export function headlineWindow(report: UsageReport) {
 }
 
 /** Claude grades its own rows (severity); Codex sends no grade, so Tether uses the sheet's 70% and 90% marks. */
-export function usageTone(window: UsageWindow) {
+export function usageTone(window: UsageWindow, agent?: UsageAgent) {
   if (window.severity === 'critical') return 'high'
   if (window.severity === 'warning') return 'warn'
   if (window.severity) return 'normal'
-  const used = percentUsed(window.percent)
+  const used = percentUsed(window.percent, agent)
   return used >= 90 ? 'high' : used >= 70 ? 'warn' : 'normal'
 }
 
@@ -142,10 +149,10 @@ export function planUsageMeters(data: UsageData | undefined, now: number, hidden
     if (!top) return []
     const age = reportAge(report, now)
     const stale = age === null || age > STALE_AFTER
-    const used = percentUsed(top.percent)
-    const tone = stale ? 'stale' : usageTone(top)
+    const used = percentUsed(top.percent, id)
+    const tone = stale ? 'stale' : usageTone(top, id)
     const windows = visible.map(window =>
-      `${windowName(window)} ${percentUsed(window.percent)}% used, ${percentLeft(window.percent)}% left, ${resetLabel(window.resets_at, now)}.`)
+      `${windowName(window)} ${percentUsed(window.percent, id)}% used, ${percentLeft(window.percent, id)}% left, ${resetLabel(window.resets_at, now)}.`)
     return [{ id, name, used, tone, label: `${name} plan usage: ${windows.join(' ')} ${checkedLabel(age)}.` }]
   })
 }
@@ -158,7 +165,7 @@ export function highestPlanUsage(data: UsageData | undefined | null, hidden: rea
     if (!report) return []
     const visible = report.windows.filter(window => !hiddenSet.has(`${id}:${window.label}`))
     const top = headlineWindow({ ...report, windows: visible })
-    return top ? [percentUsed(top.percent)] : []
+    return top ? [percentUsed(top.percent, id)] : []
   })
   return headlines.length ? Math.max(...headlines) : null
 }

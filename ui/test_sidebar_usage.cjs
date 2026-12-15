@@ -26,6 +26,8 @@ const {
   toggleSidebarUsageRow,
   planUsageMeters,
   highestPlanUsage,
+  percentLeft,
+  percentUsed,
 } = output
 
 const fullUsage = normalizeUsageData({
@@ -142,5 +144,25 @@ assert.deepEqual(plain(railNoGemini.map(meter => meter.id)), ['claude', 'codex']
 // Hiding every row empties both the desktop rail and tablet rail highest figure.
 assert.deepEqual(plain(planUsageMeters(fullUsage, 1050, allOff)), [])
 assert.equal(highestPlanUsage(fullUsage, allOff), null)
+
+// Codex prints "{100 - used:.0}% left" and Rust rounds a tie to even. A Codex row's used figure must equal 100 minus
+// that left figure, so the sidebar and a Codex footer agree on every value, ties included.
+for (const [used, left] of [[8.5, 92], [9.4, 91], [9.5, 90], [9.6, 90], [10.5, 90], [12.5, 88], [0, 100], [99.5, 0], [100.5, 0], [-1, 100]]) {
+  assert.equal(percentLeft(used, 'codex'), left, `Codex ${used}% used reads ${left}% left`)
+  assert.equal(percentUsed(used, 'codex'), 100 - left, `Codex ${used}% used shows ${100 - left}% in the sidebar`)
+}
+// Claude, Gemini and callers without an agent keep the earlier Math.round, ties up.
+for (const agent of ['claude', 'gemini', undefined]) {
+  for (const [used, left] of [[8.5, 92], [9.5, 91], [10.5, 90], [12.5, 88], [9.4, 91], [9.6, 90]]) {
+    assert.equal(percentLeft(used, agent), left, `${agent} ${used}% used reads ${left}% left`)
+  }
+}
+// The rail and its label use the Codex rounding for the Codex figure only.
+const tie = normalizeUsageData({
+  claude: { reported_at: 1000, windows: [{ label: '7d', percent: 9.5, resets_at: null, period: 'weekly' }] },
+  codex: { reported_at: 1000, windows: [{ label: '7d', percent: 9.5, resets_at: null, period: 'weekly' }] },
+})
+assert.deepEqual(plain(planUsageMeters(tie, 1050).map(meter => [meter.id, meter.used])), [['claude', 9], ['codex', 10]])
+assert(planUsageMeters(tie, 1050)[1].label.includes('10% used, 90% left'))
 
 console.log('Sidebar and rail usage filter: Gemini rows, defaults, hide-all and new-window visibility pass')

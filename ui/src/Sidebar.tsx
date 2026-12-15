@@ -36,7 +36,7 @@ import type { Prefs } from './prefs'
 import { DRAG_CHAT, DRAG_PANE, DRAG_SESSION } from './workspace'
 import { resumeChat, resumeInNewSession, useChatHistory, useRemovedChat } from './ChatPicker'
 import type { ResumeTarget } from './ChatPicker'
-import { STALE_AFTER, ageText, checkedLabel, contextWarning, percentLeft, percentUsed, reportAge, shortWindow, sidebarUsageRows, usageTone, usePlanUsage, useSharedUsage, visibleSidebarUsageRows, windowName } from './usage'
+import { STALE_AFTER, ageText, checkedLabel, contextWarning, percentLeft, percentUsed, reportAge, shortWindow, sidebarUsageRows, usageTone, usePlanUsage, useSharedUsage, visibleSidebarUsageRows, windowName, type UsageAgent } from './usage'
 import { useHost } from './host'
 import { HostMenu } from './HostMenu'
 import { UpdateBanner } from './UpdateBanner'
@@ -1106,13 +1106,13 @@ export function resetsIn(resets: number | null) {
   return hours < 1 ? `${Math.max(1, Math.round(hours * 60))}m` : hours < 48 ? `${Math.round(hours)}h` : `${Math.round(hours / 24)}d`
 }
 
-function Meter({ name, window }: { name: string; window: UsageWindow }) {
-  const percent = percentUsed(window.percent)
+function Meter({ agent, name, window }: { agent: UsageAgent; name: string; window: UsageWindow }) {
+  const percent = percentUsed(window.percent, agent)
   const reset = resetsIn(window.resets_at)
   const label = windowName(window)
   return <li className="meter" aria-label={`${name} ${label}: ${percent}% used${reset ? `, resets in ${reset}` : ''}`}>
     <span className="meter-name">{name}</span><span className="meter-window">{shortWindow(window)}</span>
-    <span className={`meter-bar ${usageTone(window)}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
+    <span className={`meter-bar ${usageTone(window, agent)}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
     <span className="meter-value">{percent}%</span><span className="meter-reset">{reset}</span>
   </li>
 }
@@ -1124,7 +1124,7 @@ function UsageMeters({ data, hidden, onOpen }: { data: UsageData; hidden: readon
     if (!visible.length) return null
     return <button type="button" className="usage-button" aria-label="Plan usage. Show details" onClick={onOpen}>
       <ul className="usage">
-        {visible.map(row => <Meter key={row.id} name={row.agentName} window={row.window} />)}
+        {visible.map(row => <Meter key={row.id} agent={row.agent} name={row.agentName} window={row.window} />)}
       </ul>
     </button>
   }
@@ -1196,10 +1196,10 @@ export function UsageSheet({ data, api, onDone, onClose, error, pending }: { dat
       <AccountLogin agent={agent} api={api} account={data.accounts?.[agent]} onDone={reload} />
       {agent === 'codex' && <CodexProviderSwitch api={api} />}
       {report?.windows.length ? report.windows.map(window => {
-        const percent = percentUsed(window.percent)
+        const percent = percentUsed(window.percent, agent)
         return <div key={window.label + windowName(window)} className="usage-row">
-          <div><strong>{windowName(window)}</strong><span>{percent}% used · {percentLeft(window.percent)}% left</span></div>
-          <span className={`meter-bar ${usageTone(window)}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
+          <div><strong>{windowName(window)}</strong><span>{percent}% used · {percentLeft(window.percent, agent)}% left</span></div>
+          <span className={`meter-bar ${usageTone(window, agent)}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
           <small>{window.resets_at ? `Resets ${when(window.resets_at)} (in ${resetsIn(window.resets_at)})` : 'Reset time not reported'}</small>
         </div>
       }) : <p className="hint">{report ? `${name} reports no plan limits for this account.` : missing}</p>}

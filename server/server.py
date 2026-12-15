@@ -1987,14 +1987,15 @@ def codex_consume(state, index, entry, *, offset=None):
                                  'text': text, 'time': entry.get('timestamp')})
         if kind == 'token_count':
             info = payload.get('info')
-            rates = payload.get('rate_limits') or {}
+            rates = account_rates(payload.get('rate_limits')) or {}
             windows = [{'label': f"{value['window_minutes'] / 60:g}h", 'percent': value.get('used_percent'),
                         'resets_at': value.get('resets_at')}
                        for key in ('primary', 'secondary') if isinstance((value := rates.get(key)), dict)
                        and isinstance(value.get('window_minutes'), (int, float)) and value.get('used_percent') is not None]
             previous = state['usage'] or ({}, [], None)
             context = codex_context(info) if isinstance(info, dict) and info else previous[0]
-            state['usage'] = (context, windows if rates else previous[1], entry.get('timestamp'))
+            # The stamp dates the allowance windows, so a record without account figures keeps the old one.
+            state['usage'] = (context, windows if rates else previous[1], entry.get('timestamp') if rates else previous[2])
             if rates:
                 state['credits'] = rates.get('credits')
         if kind == 'task_started':
@@ -2179,6 +2180,18 @@ LAST_RATES = [None]
 _usage_refresh_lock = threading.Lock()
 
 
+def account_rates(rates):
+    """A token_count rate_limits record for Codex's account-wide `codex` limit, else None.
+
+    Codex 0.177.3 sends one snapshot per limit id from the response headers and records only the last one, so a model
+    with its own limit (another limit_id) writes that limit's figures into token_count. Codex's footer and /status, and
+    the app-server's rateLimits, show the `codex` limit; a record without a limit_id comes from older Codex."""
+    if not isinstance(rates, dict):
+        return None
+    limit = rates.get('limit_id')
+    return rates if limit is None or (isinstance(limit, str) and limit.lower() == 'codex') else None
+
+
 def recent_rates(limit=6, tail=400_000):
     """The newest allowance report found in the most recent Codex history files, as (windows, reported_at)."""
     files = []
@@ -2208,8 +2221,8 @@ def recent_rates(limit=6, tail=400_000):
             payload = entry.get('payload')
             if not isinstance(payload, dict) or payload.get('type') != 'token_count':
                 continue
-            rates = payload.get('rate_limits')
-            if not isinstance(rates, dict):
+            rates = account_rates(payload.get('rate_limits'))
+            if rates is None:
                 continue
             stamp = plan_usage.epoch(entry.get('timestamp')) or 0
             if reported is not None and stamp <= reported:
