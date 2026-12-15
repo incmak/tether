@@ -1,0 +1,40 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.31
+     ▀▀▀▀▀▀       user@example.com      (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Neon (Low)
+   ▄▀▀    ▀▀▄     /workspace/repo
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Write the numbers from 1 to 600, one per line, with the English word for each number (for example "1: one"). Do not
+  use any tools or commands.
+⣯  Generating...
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> Accept-edits mode: file edits auto-approved (shift+tab to cycle)
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+esc to cancel                                                                         accept-edits · Gemini 4 Neon · low
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

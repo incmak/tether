@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.347
+▝▜██████▀  Haiku 5.5 · Claude Ultra
+ ▝▝   ▝▝   /workspace/probe-repo
+
+
+❯ Write the numbers from 1 to 600, one per line, with the English word for each number (for example "1: one"). Do not
+  use any tools or commands.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+✶ Wibbling… (3s · ↓ 42 tokens · thinking)
+                                                                                                    ◐ medium · /effort
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏸ plan mode on (shift+tab to cycle) · esc to interrupt · ← for agents

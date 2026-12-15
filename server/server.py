@@ -6000,11 +6000,14 @@ class Handler(BaseHTTPRequestHandler):
                     if config['agent'] == 'antigravity':
                         # A pending approval or trust prompt refuses first, with its own message, before any read
                         # of the mode footer and before Shift+Tab (the other write routes do the same).
+                        # busy_ok=True lets Shift+Tab cycle modes mid-turn while still refusing approvals and panels.
                         import terminal_input
-                        terminal_input.prompt_draft(config, subprocess.run)
-                        result = footer.set_antigravity_mode(
-                            lambda: footer.antigravity_mode_screen(capture(config, styled=True)),
-                            press_btab, body.get('mode'))
+                        terminal_input.prompt_draft(config, subprocess.run, busy_ok=True)
+                        def read_agy_mode():
+                            styled = capture(config, styled=True)
+                            terminal_input.refuse_agy_question_screen(config, terminal_input.ANSI_SGR.sub('', styled))
+                            return footer.antigravity_mode_screen(styled)
+                        result = footer.set_antigravity_mode(read_agy_mode, press_btab, body.get('mode'))
                     else:
                         def read_mode():
                             return footer.mode_screen(capture(config, styled=True))
