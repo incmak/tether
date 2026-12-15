@@ -2301,10 +2301,24 @@ class AgentDeliveryAttentionTest(unittest.TestCase):
         self.world.observe(entry())
         self.assertTrue(self.store.asks['%1']['agent_send']['running'])
 
-        # Agent turn stops / errors before writing a reply: pane returns to Idle with the same turn.
+        # Agent turn stops / errors before writing a reply: first Idle sets ended_at and stops running.
         self.world.status['%1'] = {'state': 'Idle'}
         self.world.observe(entry())
         self.assertEqual(self.store.ask('%1', 't1')['id'], ask['id'])
+        mark = self.store.asks['%1']['agent_send']
+        self.assertFalse(mark['running'])
+        self.assertEqual(mark['ended_at'], self.clock.now)
+
+        # A later Working tick must not re-latch running once ended_at is set.
+        self.world.status['%1'] = {'state': 'Working'}
+        self.clock.now += 5
+        self.world.observe(entry())
+        self.assertFalse(self.store.asks['%1']['agent_send']['running'])
+
+        # Once the end grace passes on Idle, the mark is dropped.
+        self.world.status['%1'] = {'state': 'Idle'}
+        self.clock.now += attention.AGENT_END_GRACE
+        self.world.observe(entry())
         self.assertNotIn('agent_send', self.store.asks['%1'])
 
         # Even across a restart and hours later, Mak's terminal reply clears the ask.
@@ -2314,6 +2328,37 @@ class AgentDeliveryAttentionTest(unittest.TestCase):
         world2.turn('%1', 'Done with Mak answer.\nNeeds you: no', 20)
         world2.observe(entry())
         self.assertIsNone(restarted.ask('%1', 't1'))
+
+    def test_lagging_agent_reply_after_idle_keeps_open_reply_ask(self):
+        # B1405 r2 B2: when the pane shows Idle before the agent's transcript flushes, the late reply still
+        # counts as the agent's within AGENT_END_GRACE and leaves Mak's Needs you ask open.
+        w = self.world
+        w.turn('%1', 'Next: pick a name.\nNeeds you: yes', 10)
+        version = {'%1': 1}
+        obs = lambda: self.store.observe([entry()], lambda e: w.status.get(e['id']),
+                                         lambda e: (w.reply.get(e['id']), w.turn_ids.get(e['id'])),
+                                         lambda e: w.finished.get(e['id']), lambda e: version[e['id']])
+        obs()
+        ask = self.store.ask('%1', 't1')
+        self.assertIsNotNone(ask)
+        with self.store.agent_delivery('%1', 't1'):
+            pass
+        w.status['%1'] = {'state': 'Working'}
+        obs()
+        self.assertTrue(self.store.asks['%1']['agent_send']['running'])
+        # First Idle tick: transcript still holds the old reply.
+        w.status['%1'] = {'state': 'Idle'}
+        w.finished['%1'] = 20
+        self.clock.now += 1
+        obs()
+        self.assertFalse(self.store.asks['%1']['agent_send']['running'])
+        self.assertIn('ended_at', self.store.asks['%1']['agent_send'])
+        # Next tick: agent's reply lands within grace -> ask stays open.
+        w.reply['%1'], w.turn_ids['%1'], version['%1'] = 'Checked status.\nNeeds you: no', '%1:agent', 2
+        self.clock.now += 1
+        obs()
+        self.assertEqual(self.store.ask('%1', 't1')['id'], ask['id'])
+        self.assertNotIn('agent_send', self.store.asks['%1'])
 
 
 if __name__ == '__main__':

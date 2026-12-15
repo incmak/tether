@@ -40,6 +40,7 @@ TURN_REFRESH_INTERVAL = 86400
 TURN_HISTORY_LIMIT = 50
 URGENT_GRACE = 180
 AGENT_SEND_TTL = 600  # seconds an unstarted agent send protects an open reply ask from auto-clearing (B1405)
+AGENT_END_GRACE = 60  # seconds after an agent turn ends to accept a late-flushed reply (B1405 r2 B2)
 FOLLOWUP_LIMIT = 8
 FOLLOWUP_RETRY = 3600
 LIMIT = 160
@@ -422,7 +423,7 @@ class Attention:
                     with self.lock:
                         ask = self.asks.get(pane)
                         mark = ask.get('agent_send') if ask and ask['kind'] == 'reply' else None
-                        if (isinstance(mark, dict) and not mark.get('running')
+                        if (isinstance(mark, dict) and not mark.get('running') and 'ended_at' not in mark
                                 and (ask.get('thread') or None) == thread
                                 and type(mark.get('at')) in (int, float) and now < mark['at'] + AGENT_SEND_TTL):
                             mark['running'] = True
@@ -451,10 +452,15 @@ class Attention:
             with self.lock:
                 ask = self.asks.get(pane)
                 mark = ask.get('agent_send') if ask and ask['kind'] == 'reply' else None
-                if isinstance(mark, dict) and mark.get('running') is True and (ask.get('thread') or None) == thread:
-                    # The agent turn ended (if it wrote a reply, note_reply already consumed this mark above).
-                    ask.pop('agent_send', None)
-                    changed = True
+                if isinstance(mark, dict) and (ask.get('thread') or None) == thread:
+                    if mark.get('running') is True:
+                        # Turn ended without a new reply yet; keep a short grace for a late transcript flush.
+                        mark['running'] = False
+                        mark['ended_at'] = now
+                        changed = True
+                    elif type(mark.get('ended_at')) in (int, float) and now >= mark['ended_at'] + AGENT_END_GRACE:
+                        ask.pop('agent_send', None)
+                        changed = True
                 ask = self._aged_reply(pane, marker, now)
                 ask_id = ask['id'] if ask else None
                 blocking = ask and ask.get('blocking')
@@ -662,10 +668,15 @@ class Attention:
                 ask.pop('agent_send', None)
             elif ask and ask['kind'] == 'reply':
                 mark = ask.pop('agent_send', None)
-                by_agent = isinstance(mark, dict) and (
-                    mark.get('running') is True
-                    or type(mark.get('at')) in (int, float) and now < mark['at'] + AGENT_SEND_TTL
-                )
+                if isinstance(mark, dict):
+                    if mark.get('running') is True:
+                        by_agent = True
+                    elif type(mark.get('ended_at')) in (int, float):
+                        by_agent = now < mark['ended_at'] + AGENT_END_GRACE
+                    else:
+                        by_agent = type(mark.get('at')) in (int, float) and now < mark['at'] + AGENT_SEND_TTL
+                else:
+                    by_agent = False
                 if not by_agent:
                     del self.asks[pane]  # a new turn without "Needs you: yes": you answered it, here or in the terminal
         return True

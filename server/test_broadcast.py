@@ -862,6 +862,66 @@ class AgentDeliveryAuthorityTests(_EndpointFixture, unittest.TestCase):
                 cap = next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
                 self.assertEqual(cap['cap_reset'], reset_after_a)
 
+    def test_two_agent_sends_neither_turn_resets_live_cap(self):
+        # B1405 r2 B1 (P2 & P2b): two agent sends (across Working ticks or within one tick) must keep the cap paused
+        # across both B1 and B2 for Claude and Codex workers.
+        agent_headers = dict(BROWSER, **{'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%2'})
+        for mode in ('busy-during-working', 'within-one-tick'):
+            for agent in ('claude', 'codex'):
+                with self.subTest(mode=mode, agent=agent):
+                    self.sent.clear()
+                    server.review_links._last_sent.clear()
+                    worker = dict(self.worker, agent=agent)
+                    if agent == 'codex':
+                        worker.pop('registry', None)
+                        worker['codex_binding'] = 'open'
+                    self.save_live_paused_cap()
+                    entries = [worker, self.reviewer]
+                    sent_reviews = []
+                    states = {'%1': 'Idle', self.reviewer['id']: 'Idle'}
+                    turn_read = ('user', 900.0, 901.0)
+
+                    def observe_once(now_at, state, read=None):
+                        nonlocal turn_read
+                        states['%1'] = state
+                        if read is not None:
+                            turn_read = read
+                        with patch.object(server.review_links.time, 'time', return_value=now_at):
+                            server.review_links.observe(
+                                entries, lambda e: {'state': states[e['id']]},
+                                lambda *args, **kwargs: sent_reviews.append((args, kwargs)) or 'submitted',
+                                lambda e: '',
+                                turn_source=lambda e: turn_read,
+                                worker_reply=lambda e: 'Done.\nNeeds you: no',
+                                turn_reply=lambda e: 'Done.\nNeeds you: no',
+                            )
+                        return next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+
+                    def send_at(now_at, busy, text):
+                        with patch.object(server, 'current_sessions', lambda: [worker, self.sender, pane('%3')]), \
+                                patch.object(server, 'live_status', lambda e: {'state': 'Working' if busy and e['id'] == '%1' else 'Idle'}), \
+                                patch.object(server.review_links.time, 'time', return_value=now_at):
+                            status, data = self.message(headers=agent_headers, message=text)
+                        self.assertEqual(status, 200, data)
+
+                    observe_once(1000.0, 'Idle')
+                    send_at(1001.0, False, 'agent send 1')
+                    if mode == 'busy-during-working':
+                        observe_once(1002.0, 'Working', ('user', 1001.5, None))
+                        send_at(1003.0, True, 'agent send 2')
+                        observe_once(1004.0, 'Working')
+                    else:
+                        send_at(1001.8, True, 'agent send 2')
+                        observe_once(1002.0, 'Working', ('user', 1001.5, None))
+                    cap_b1 = observe_once(1005.0, 'Idle', ('user', 1001.5, 1005.0))
+                    self.assertTrue(cap_b1.get('paused'))
+                    self.assertEqual(cap_b1['cap_reset'], 'original')
+                    observe_once(1006.0, 'Working', ('user', 1005.5, None))
+                    cap_b2 = observe_once(1008.0, 'Idle', ('user', 1005.5, 1008.0))
+                    self.assertTrue(cap_b2.get('paused'))
+                    self.assertEqual(cap_b2['cap_reset'], 'original')
+                    self.assertEqual(sent_reviews, [])
+
 
 class CliTests(unittest.TestCase):
     def setUp(self):
