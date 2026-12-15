@@ -8,6 +8,7 @@ import { Search, Clock3, Check, Terminal, X, RefreshCw, Gauge, SquareTerminal, L
 import { TextMessagePartProvider } from '@assistant-ui/react'
 import { useTaskStop } from './taskStop'
 import { ASK_NO_LONGER_WAITING, BRIDGE_UPDATE_TEXT, bridgeOf, cronTime, errorText, goalStatusLabel, screenKeysFor } from './api'
+import { beginAnswerPress, clearAnswerPress, takeAnswerPress } from './answerPress'
 import type { Api, Approval, AskAnswer, AskBridge, Attention, ChatData, Choice, DialogAction, Footer, FooterCron, FooterTask, LiveState, Pane, PromptAction, ScheduledRun } from './api'
 import { useModal, usePolling } from './hooks'
 import { Linked, PanelText, PanelPre, CopyButton, Markdown } from './Messages'
@@ -128,8 +129,16 @@ function BridgeResponse({ ask, disabled, onAnswer }: {
 
   function button(choice: AskBridge['choices'][number]) {
     const sendsMessage = choice.id === 'deny' && !!feedback
+    const bridgePressId = `bridge:${ask.id}:${ask.nonce}`
     return <button key={choice.id} type="button" className={choice.tone} disabled={off}
-      onClick={() => void send({ choice: choice.id, ...(sendsMessage ? { message: feedback } : {}) })}>
+      onPointerDown={event => beginAnswerPress(event.currentTarget, bridgePressId)}
+      onPointerCancel={event => clearAnswerPress(event.currentTarget)}
+      onBlur={event => clearAnswerPress(event.currentTarget)}
+      onKeyDown={event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) beginAnswerPress(event.currentTarget, bridgePressId) }}
+      onClick={() => {
+        if (!takeAnswerPress(bridgePressId).ok) return
+        void send({ choice: choice.id, ...(sendsMessage ? { message: feedback } : {}) })
+      }}>
       {busy === choice.id ? 'Sending…' : choice.id === 'deny' && feedback ? 'Deny and send' : choice.label}
     </button>
   }
@@ -171,8 +180,8 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
   const [sending, setSending] = useState(false)
   const [codeSent, setCodeSent] = useState(false)
   const [picked, setPicked] = useState<number | null>(null)
-  const pressedChoice = useRef<string | null>(null)
   const choiceKey = approval?.id ?? (typeof attention?.menu_verified === 'string' ? attention.menu_verified : undefined) ?? attention?.id ?? 'choice'
+  const dockPressId = `dock:${choiceKey}`
   const allows = (key: string) => screenKeys === undefined || screenKeys.includes(key)
   const kind = approval ? 'approval' : 'menu'
   // What the server proved about the list on screen: ticked boxes, tabs, filter, hidden rows, footer hints.
@@ -332,12 +341,12 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
       {current && current.total > 1 && options.length > 0 && <p className="ask-progress">Question {current.index + 1} of {current.total} · {current.header}{current.multi ? ' · choose one or more' : ''}</p>}
       {!picker && choice && options.length > 0 && <ChoiceMeta choice={choice} />}
       {optionRows.length > 0 && <div key={choiceKey} className="choice-options" role="group" aria-label={attention?.question || 'Options'} onKeyDown={rovingRows} onFocus={roving.onFocus}>{optionRows.map(({ option, at, key }) => <Fragment key={`${choiceKey}:${option.id}`}><button type="button" data-row={key} tabIndex={roving.tabFor(key, optionRows.map(row => row.key), optionRows.find(row => row.option.selected)?.key ?? optionRows[0].key)} className={[option.selected ? 'current' : '', approval ? /^yes\b/i.test(option.text) ? 'accept' : /^no\b/i.test(option.text) ? 'decline' : '' : ''].filter(Boolean).join(' ')} disabled={disabled || picked !== null || feedbackVoiceBusy}
-        onPointerDown={() => { pressedChoice.current = choiceKey }}
-        onKeyDown={event => { if (event.key === ' ' || event.key === 'Enter') pressedChoice.current = choiceKey }}
+        onPointerDown={event => beginAnswerPress(event.currentTarget, dockPressId)}
+        onPointerCancel={event => clearAnswerPress(event.currentTarget)}
+        onBlur={event => clearAnswerPress(event.currentTarget)}
+        onKeyDown={event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) beginAnswerPress(event.currentTarget, dockPressId) }}
         onClick={() => {
-          const started = pressedChoice.current
-          pressedChoice.current = null
-          if (started && started !== choiceKey) return
+          if (!takeAnswerPress(dockPressId).ok) return
           void (tickPick ? tick(at) : pick(option))
         }}>
         <span className="choice-number">{picked === option.id ? '…' : option.id}</span>{checkedById.has(option.id) && <Box checked={checkedById.get(option.id)!} multi={multiBox} />}{option.free

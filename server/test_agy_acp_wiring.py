@@ -1538,7 +1538,7 @@ class ReviewR2RegressionTests(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         task_needs = (root / 'ui' / 'src' / 'TaskNeeds.tsx').read_text(encoding='utf-8')
         self.assertIn('key={requestKey}', task_needs)
-        self.assertIn('onPointerDown={() => beginPress(rendered)}', task_needs)
+        self.assertIn('onPointerDown={event => beginPress(event.currentTarget, rendered)}', task_needs)
         legacy_js = (root / 'server' / 'app.js').read_text(encoding='utf-8')
         self.assertIn('value.menu_verified || null', legacy_js)
         self.assertNotIn('revision: list.dataset.revision', legacy_js)

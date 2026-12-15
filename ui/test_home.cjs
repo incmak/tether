@@ -98,8 +98,10 @@ const browserModule = {
   changeAgentBrowser: async (...args) => { browserCalls.push(args); if (browserModule.error) throw browserModule.error },
 }
 const imports = { './api': apiModule, './AgentBrowser': browserModule }
-const { sendAnswer, answerError, optionForKey, isAnswerKey } = load('useAnswers.ts', imports)
-const { AnswerActions } = load('answers.tsx', imports)
+const answerPressModule = load('answerPress.ts')
+const useAnswersModule = load('useAnswers.ts', imports)
+const { sendAnswer, answerError, optionForKey, isAnswerKey } = useAnswersModule
+const { AnswerActions } = load('answers.tsx', { ...imports, './useAnswers': useAnswersModule, './answerPress': answerPressModule })
 const approvalItem = needs.inboxItems([approval], {})[0]
 // B1391: Antigravity's "Run this command?" card must be read whole. The Inbox shows one line, so it offers No only.
 const wholeItem = needs.inboxItems([{ ...approval, approval: { ...approval.approval, showWhole: true } }], {})[0]
