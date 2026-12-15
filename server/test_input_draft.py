@@ -449,3 +449,32 @@ class InputDraftRouteTests(unittest.TestCase):
         self.pane.after['Enter'] = self.empty
         self.assertEqual(self.request(draft['token']), (200, {'accepted': True}))
         self.assertEqual(self.pane.keys, ['Enter'])
+
+    def test_agent_input_draft_send_does_not_clear_needs_you_and_marks_review_cap(self):
+        # B1405: an agent calling /mobile/api/input-draft send must not clear Needs you or reset a live review cap.
+        draft = self.pane.draft()
+        self.pane.after['Enter'] = self.empty
+        data = json.dumps({'session': self.pane.entry['id'], 'thread': self.pane.entry['thread'],
+                           'action': 'send', 'token': draft['token']}).encode()
+        handler = object.__new__(server.Handler)
+        handler.path = '/mobile/api/input-draft'
+        handler.command = 'POST'
+        handler.client_address = ('127.0.0.1', 50123)
+        handler.connection = Mock()
+        handler.headers = {'Host': 'phone.test', 'Origin': 'https://phone.test',
+                           'X-Codex-Mobile': '1', 'X-Tether-Client': 'agent-cli',
+                           'Content-Length': str(len(data))}
+        handler.rfile = io.BytesIO(data)
+        handler.respond = Mock()
+        handler.deny = Mock(return_value=False)
+        with patch.object(server.review_links, 'agent_delivery') as mark_review, \
+                patch.object(server.attention.STORE, 'agent_delivery') as mark_attention:
+            mark_review.return_value.__enter__ = Mock()
+            mark_review.return_value.__exit__ = Mock(return_value=False)
+            mark_attention.return_value.__enter__ = Mock()
+            mark_attention.return_value.__exit__ = Mock(return_value=False)
+            handler.do_POST()
+        self.assertEqual(handler.respond.call_args.args, (200, {'accepted': True}))
+        self.attention.assert_not_called()
+        mark_review.assert_called_once()
+        mark_attention.assert_called_once()

@@ -8250,6 +8250,24 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, count)
         self.assertTrue(self.links()[0]['paused'])
 
+    def test_agent_prompt_stamped_mid_tick_still_prevents_live_cap_reset(self):
+        # B1405: an agent send that stamps the cap while observe() is reading the turn must not reset the live cap.
+        self.turn_source = Mock(return_value='user')
+        self.fail_to_limit()
+        self.request_review()  # the ask turn
+        count = self.send.call_count
+        self.observe(**{'%13': 'Working'})
+
+        def turn_with_mid_tick_agent(_worker):
+            review_links.agent_prompt('%13', worker_thread=self.worker['thread'])
+            return 'user'
+
+        self.turn_source = Mock(side_effect=turn_with_mid_tick_agent)
+        self.observe(**{'%13': 'Idle'})
+        self.assertEqual(self.send.call_count, count)
+        self.assertTrue(self.links()[0]['paused'])
+        self.assertEqual(self.links()[0]['rounds'], review_links.MAX_ROUNDS)
+
     def test_limit_reached_during_maks_turn_counts_only_that_turn(self):
         # Mak starts a new task at two failed rounds; the third failed review lands during that turn.
         self.turn_source = Mock(return_value='user')

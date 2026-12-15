@@ -2219,6 +2219,75 @@ class AnswerEndpointTest(unittest.TestCase):
         self.send_text.assert_not_called()
         self.clear.assert_not_called()
 
+    def test_agent_message_and_broadcast_do_not_clear_ask(self):
+        self.send_text.return_value = 'submitted'
+        self.broadcast_message.return_value = {'results': [{'pane': '%1', 'result': 'sent'}]}
+        cases = (
+            ({'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%2'}, None, mock.Mock(return_value=None)),
+            ({'X-Tether-Client': 'web'}, mock.Mock(), mock.Mock(return_value=(4321, '%2'))),
+            ({'X-Tether-Client': 'web'}, mock.Mock(), mock.Mock(side_effect=self.server.caller_pane.Unknown)),
+            ({'User-Agent': 'curl/8.0'}, mock.Mock(), mock.Mock(return_value=None)),
+        )
+        for headers, connection, locate in cases:
+            for path, body in (('message', {'message': 'Check status'}), ('broadcast', {'message': 'Sync'})):
+                with self.subTest(path=path, headers=headers), \
+                        mock.patch.object(self.server.caller_pane, 'locate', locate):
+                    self.clear.reset_mock()
+                    self.send_text.reset_mock()
+                    self.broadcast_message.reset_mock()
+                    raw = json.dumps(dict(session='%1', thread='t1', **body)).encode()
+                    handler = object.__new__(self.server.Handler)
+                    handler.path = '/mobile/api/' + path
+                    handler.client_address = ('127.0.0.1', 50123)
+                    handler.connection = connection
+                    handler.headers = {'Content-Length': str(len(raw)), 'Host': 'tether.test',
+                                       'Origin': 'https://tether.test', 'X-Codex-Mobile': '1', **headers}
+                    handler.rfile = io.BytesIO(raw)
+                    handler.deny = lambda: False
+                    handler.respond = mock.Mock()
+                    handler.do_POST()
+                    self.assertEqual(handler.respond.call_args.args[0], 200)
+                    self.clear.assert_not_called()
+                    if path == 'message':
+                        self.assertIs(self.send_text.call_args.kwargs['user'], False)
+                    else:
+                        self.assertIs(self.broadcast_message.call_args.kwargs['user'], False)
+
+
+class AgentDeliveryAttentionTest(unittest.TestCase):
+    """B1405: an agent-triggered turn does not clear Mak's open Needs you reply ask."""
+
+    def setUp(self):
+        self.folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.clock = Clock()
+        self.path = Path(self.folder) / 'attention.json'
+        self.store = attention.Attention(self.path, self.clock, on_urgent=mock.Mock())
+        self.world = World(self.store)
+
+    def test_agent_turn_and_long_turn_keep_open_reply_ask_until_mak_answers(self):
+        self.world.turn('%1', 'Next: pick a name.\nNeeds you: yes', 10)
+        self.world.observe(entry())
+        ask = self.store.ask('%1', 't1')
+        self.assertIsNotNone(ask)
+
+        # Agent delivery followed by a long turn (> AGENT_SEND_TTL) ending in Needs you: no.
+        with self.store.agent_delivery('%1', 't1'):
+            pass
+        self.world.status['%1'] = {'state': 'Working'}
+        self.world.observe(entry())
+        # Survives a Tether restart while the agent turn is running.
+        restarted = attention.Attention(self.path, self.clock, on_urgent=mock.Mock())
+        world2 = World(restarted)
+        self.clock.now += attention.AGENT_SEND_TTL + 120
+        world2.turn('%1', 'Checked.\nNeeds you: no', 20)
+        world2.observe(entry())
+        self.assertEqual(restarted.ask('%1', 't1')['id'], ask['id'])
+
+        # Then Mak answers in the terminal (no agent_delivery): the ask clears.
+        world2.turn('%1', 'Done with Mak answer.\nNeeds you: no', 30)
+        world2.observe(entry())
+        self.assertIsNone(restarted.ask('%1', 't1'))
+
 
 if __name__ == '__main__':
     unittest.main()

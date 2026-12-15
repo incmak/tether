@@ -39,6 +39,7 @@ RETENTION = 30 * 86400
 TURN_REFRESH_INTERVAL = 86400
 TURN_HISTORY_LIMIT = 50
 URGENT_GRACE = 180
+AGENT_SEND_TTL = 600  # seconds an unstarted agent send protects an open reply ask from auto-clearing (B1405)
 FOLLOWUP_LIMIT = 8
 FOLLOWUP_RETRY = 3600
 LIMIT = 160
@@ -417,6 +418,15 @@ class Attention:
                 if seen.pop('dismissed', None) is not None:
                     changed = True
             if status.get('state') not in ENDED:
+                if status.get('state') == 'Working':
+                    with self.lock:
+                        ask = self.asks.get(pane)
+                        mark = ask.get('agent_send') if ask and ask['kind'] == 'reply' else None
+                        if (isinstance(mark, dict) and not mark.get('running')
+                                and (ask.get('thread') or None) == thread
+                                and type(mark.get('at')) in (int, float) and now < mark['at'] + AGENT_SEND_TTL):
+                            mark['running'] = True
+                            changed = True
                 continue
             finished, version = finished_of(entry), version_of(entry)
             marker = (thread, finished, version)
@@ -643,8 +653,15 @@ class Attention:
                     ask.update(ping_due=now + URGENT_GRACE, pinged=False)
                 elif not urgent:
                     ask.pop('ping_due', None)
+                ask.pop('agent_send', None)
             elif ask and ask['kind'] == 'reply':
-                del self.asks[pane]  # a new turn without "Needs you: yes": you answered it, here or in the terminal
+                mark = ask.pop('agent_send', None)
+                by_agent = isinstance(mark, dict) and (
+                    mark.get('running') is True
+                    or type(mark.get('at')) in (int, float) and now < mark['at'] + AGENT_SEND_TTL
+                )
+                if not by_agent:
+                    del self.asks[pane]  # a new turn without "Needs you: yes": you answered it, here or in the terminal
         return True
 
     def call_candidates(self, now=None):
@@ -707,6 +724,51 @@ class Attention:
                 self.on_urgent(ask)
             except Exception:  # A notification must never stop observation.
                 pass
+
+    @contextmanager
+    def agent_delivery(self, pane, thread=None, *, definitely_unsent=()):
+        """Protect an open reply ask across a non-Mak delivery and the turn it triggers (B1405)."""
+        ask_id = None
+        prior = None
+        mark = None
+        with self.lock:
+            ask = self.asks.get(pane)
+            if ask and ask['kind'] == 'reply' and (thread is None or (ask.get('thread') or None) == (thread or None)):
+                now = self.clock()
+                ask_id = ask['id']
+                prior = ask.get('agent_send')
+                mark = {'at': now, 'running': False}
+                ask['agent_send'] = mark
+                self._save(now)
+        try:
+            yield
+        except definitely_unsent:
+            if ask_id is not None:
+                with self.lock:
+                    ask = self.asks.get(pane)
+                    if ask and ask['id'] == ask_id and ask.get('agent_send') is mark:
+                        if prior is None:
+                            ask.pop('agent_send', None)
+                        else:
+                            ask['agent_send'] = prior
+                        self._save(self.clock())
+            raise
+        except BaseException:
+            if ask_id is not None:
+                with self.lock:
+                    ask = self.asks.get(pane)
+                    if ask and ask['id'] == ask_id and ask.get('agent_send') is mark:
+                        now = self.clock()
+                        mark['at'] = now
+                        self._save(now)
+            raise
+        if ask_id is not None:
+            with self.lock:
+                ask = self.asks.get(pane)
+                if ask and ask['id'] == ask_id and ask.get('agent_send') is mark:
+                    now = self.clock()
+                    mark['at'] = now
+                    self._save(now)
 
     def clear(self, pane, thread=None, save=True, *, ask_id=None):
         """You answered the pane (any write that submits text to it). Returns True when an ask cleared."""

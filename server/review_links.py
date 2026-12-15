@@ -9,6 +9,7 @@ B1267: a work turn asks the reviewer only when the worker reports the work done:
 findings ('findings_open'), with no uncommitted changes. Resends, scope recovery, deferral probes and resume keep their
 own triggers.
 """
+from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import json
@@ -1386,6 +1387,52 @@ def mark_parent_send(worker, *, worker_thread=None):
                 marked = True
         if marked:
             _write(rows)
+
+
+@contextmanager
+def agent_delivery(worker, *, worker_thread=None, definitely_unsent=()):
+    """Stamp live caps before a non-Mak delivery so a fast turn or mid-tick watcher cannot reset them (B1405).
+
+    On a definite pre-delivery refusal (definitely_unsent), restore the prior agent_prompt while keeping
+    parent_send_at for upgrade pauses (matching mark_parent_send). On delivery or an uncertain error, refresh
+    agent_prompt so the TTL covers the turn that may now run.
+    """
+    saved = []
+    at = None
+    with _lock:
+        rows = _read()
+        at = time.time()
+        for cap in rows:
+            if _is_cap(cap) and _matches(cap, worker, worker_thread) and not _saved(cap):
+                saved.append((_cap_key(cap), cap.get('agent_prompt')))
+                cap['parent_send_at'] = at
+                cap['agent_prompt'] = at
+        if saved:
+            _write(rows)
+    try:
+        yield
+    except definitely_unsent:
+        if saved:
+            with _lock:
+                rows = _read()
+                changed = False
+                for key, prior in saved:
+                    cap = _cap_for(rows, key)
+                    if cap is not None and not _saved(cap) and cap.get('agent_prompt') == at:
+                        if prior is None:
+                            cap.pop('agent_prompt', None)
+                        else:
+                            cap['agent_prompt'] = prior
+                        changed = True
+                if changed:
+                    _write(rows)
+        raise
+    except BaseException:
+        if saved:
+            agent_prompt(worker, worker_thread=worker_thread)
+        raise
+    if saved:
+        agent_prompt(worker, worker_thread=worker_thread)
 
 
 def agent_prompt(worker, sender=None, sender_thread=None, *, worker_thread=None):
@@ -3114,13 +3161,14 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 _pause_unreadable_scope(link, cap)
                 return link
     if state == 'Idle' and read_turn and not turn_unavailable:
-        if upgrade_paused:
-            # A parent stamps the cap before it sends the prompt. The store has it once its turn is readable.
+        if upgrade_paused or 'restart' in cap:
+            # An agent send stamps the cap before/after delivery. Re-read so a mid-tick stamp blocks a cap reset.
             with _lock:
                 stored = _cap_for(_read(), key)
             if stored is not None:
                 for field in PARENT_FIELDS:
                     _keep_latest_time(cap, field, (cap, stored))
+        if upgrade_paused:
             candidate, started, finished = turn_read
             judged = snapshot.get('review_turn_at', float('-inf'))
             fresh_completion = _is_time(finished) and finished > max(judged, cap.get('upgrade_at', float('-inf')))
@@ -4050,6 +4098,12 @@ def _apply_step(old, updated, snapshot, cap, entries, delivery):
                         updated is not None and updated.get('awaiting')):
                     # A grant or escalation raced with the decision. Re-read the same reply on the next tick.
                     return False, None
+            if (cap.get('cap_reset') != snapshot.get('cap_reset')
+                    and any(_is_time(stored.get(field))
+                            and (not _is_time(snapshot.get(field)) or stored[field] > snapshot[field])
+                            for field in ('agent_prompt', 'parent_send_at'))):
+                # An agent delivery stamped the cap while this tick decided to reset it. Re-read on the next tick.
+                return False, None
             if link is not None:
                 if updated is None:
                     rows.remove(link)

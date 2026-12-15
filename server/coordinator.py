@@ -24,6 +24,7 @@ import time
 import unicodedata
 
 import agents
+from ask_bridge import ScreenReplyBlocked
 import attention
 import audit
 import auth
@@ -34,11 +35,12 @@ import history
 import injected_prompts
 import needs
 import parser_store
+import pane_transition
 import paths
 import push
 import review_links
 import sleep_state
-from terminal_input import DeliveryUncertain, DraftUnverified, tracked_tether_delivery
+from terminal_input import ConversationChanged, DeliveryUncertain, DraftError, DraftUnverified, TrustCardOpen, tracked_tether_delivery
 import undo_store
 
 PATH = '/mobile/api/coordinator'
@@ -376,8 +378,11 @@ def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, 
             review_links.check_agent_send(target, run, error=COORDINATOR_REVIEWER_SEND)
             target_thread = helper_tabs._thread(target)
             ask_id = helper_tabs.reply_ask_id(target['id'], target_thread)
-            # The chat names the coordinator as the sender of a long message (B1395).
-            delivery = send(target, message, state, sender=helper_tabs.visible_name(live[pane]) or pane)
+            # The chat names the coordinator as the sender of a long message (B1395), and its delivery must not
+            # reset a live review cap (B1405).
+            unsent = (DraftError, ConversationChanged, ScreenReplyBlocked, TrustCardOpen, pane_transition.Conflict, ValueError)
+            with review_links.agent_delivery(target['id'], worker_thread=target_thread or '', definitely_unsent=unsent):
+                delivery = send(target, message, state, sender=helper_tabs.visible_name(live[pane]) or pane)
         if ask_id is not None:
             attention.STORE.clear(target['id'], target_thread, ask_id=ask_id)
         return 200, {'sent': True, 'pane': target['id'], 'name': name_of(target), 'delivery': delivery}
