@@ -32,6 +32,8 @@ def token_count(stamp, used, limit_id='codex'):
 
 
 REAL_CHECK = server._check_plan_usage
+REAL_CLAUDE, REAL_CLAUDE_STATUS = claude_probe.check_usage, claude_probe.usage_status
+REAL_GEMINI = antigravity.check_gemini_usage
 LAUNCH = [(subprocess.Popen, '_execute_child'), (socket.socket, 'connect'), (socket.socket, 'connect_ex'),
           (socket, 'create_connection'), (socket, 'getaddrinfo')] + [
     (os, name) for name in ('system', 'popen', 'fork', 'forkpty', 'posix_spawn', 'posix_spawnp', 'execv', 'execve',
@@ -39,26 +41,47 @@ LAUNCH = [(subprocess.Popen, '_execute_child'), (socket.socket, 'connect'), (soc
     if hasattr(os, name)]
 
 
+GUARD = {'on': 0, 'stuck': False, 'attempts': []}
+
+
+def install_guard():
+    """Wrap each launch target once, for the life of the process. A wrapper refuses while any Isolated test runs, and
+    forever after a test left a thread running: restoring the originals at cleanup would let that thread through."""
+    if GUARD.get('installed'):
+        return
+    for target, name in LAUNCH:
+        original = getattr(target, name)
+
+        def guarded(*args, _name=name, _original=original, **kwargs):
+            if GUARD['on'] or GUARD['stuck']:
+                GUARD['attempts'].append(_name)
+                raise PermissionError(f'blocked in tests: {_name}')
+            return _original(*args, **kwargs)
+        setattr(target, name, guarded)
+    GUARD['installed'] = True
+
+
 class Isolated(unittest.TestCase):
     """No process, socket or name lookup can start, from any thread: each attempt is refused at the lowest layer and
     fails the test, even when code in a worker thread catches the refusal. Threads a test starts must be finished
-    when it ends. Bound defaults such as live_usage.check(ask=ask_app_server) cannot get past this."""
+    when it ends; a thread that is still running keeps the block on for the rest of the process. Bound defaults such
+    as live_usage.check(ask=ask_app_server) cannot get past this."""
 
     def setUp(self):
-        attempts = []
-        self.addCleanup(lambda: self.assertEqual(attempts, [], 'a test tried to launch a process or open a socket'))
-        for target, name in LAUNCH:
-            def refuse(*args, _name=name, **kwargs):
-                attempts.append(_name)
-                raise PermissionError(f'blocked in tests: {_name}')
-            self.enterContext(patch.object(target, name, refuse))
-        threads = set(threading.enumerate())
+        install_guard()
+        threads, seen = set(threading.enumerate()), len(GUARD['attempts'])
+        GUARD['on'] += 1
 
         def finished():
             started = [thread for thread in threading.enumerate() if thread not in threads]
             for thread in started:
                 thread.join(5)
-            self.assertEqual([thread.name for thread in started if thread.is_alive()], [])
+            alive = [thread.name for thread in started if thread.is_alive()]
+            if alive:
+                GUARD['stuck'] = True  # never lifted: the thread may still try
+            GUARD['on'] -= 1
+            self.assertEqual(alive, [], 'a test left a thread running; launches stay blocked for this process')
+            self.assertEqual(GUARD['attempts'][seen:], [], 'a test tried to launch a process or open a socket')
         self.addCleanup(finished)
 
 
@@ -246,10 +269,11 @@ class CodexActivityRefresh(Isolated):
         self.enterContext(patch.object(server.claude_probe, 'check_usage', return_value={}))
         self.enterContext(patch.object(server.antigravity, 'check_gemini_usage', return_value={}))
 
-    def simulate(self, horizon, records=(), change_at=None, fail=False, activity_age=None, poll=60):
+    def simulate(self, horizon, records=(), change_at=None, fail=False, activity_age=None, poll=60, gap=(), others=None):
         """Poll from T0 to T0 + horizon. The live source reads 9% until change_at, then 10%. records are
         (time, used, limit_id) token_count lines, written when the clock reaches them. Returns the polls as
-        (time, percent, reported_at, error) and the ask times."""
+        (time, percent, reported_at, error) and the ask times. No poll runs inside gap (start, end): a hidden page.
+        With others (a list), the real Claude and Gemini checks run on the same clock and each ask appends its name."""
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         day = root / 'codex' / 'sessions' / '2026' / '12' / '15'
         day.mkdir(parents=True)
@@ -271,7 +295,21 @@ class CodexActivityRefresh(Isolated):
                     (server, 'threading', SimpleNamespace(Thread=SyncThread)), (server, '_usage_refresh_lock', threading.Lock()),
                     (server, 'CODEX_ACTIVITY_AGE', activity_age or server.CODEX_ACTIVITY_AGE)):
                 stack.enter_context(patch.object(target, name, value))
+            if others is not None:
+                scripted = SimpleNamespace(time=lambda: clock[0])
+                for target, name, value in (
+                        (server.claude_probe, 'check_usage', REAL_CLAUDE), (server.claude_probe, 'usage_status', REAL_CLAUDE_STATUS),
+                        (server.claude_probe, 'time', scripted), (server.claude_probe, '_usage', {'at': 0, 'report': None, 'error': None}),
+                        (server.claude_probe, '_read_usage', lambda: others.append('claude') or (None, None, 'test')),
+                        (server.claude_probe.saved_accounts, 'switched_at', lambda agent: 0),
+                        (server.antigravity, 'check_gemini_usage', REAL_GEMINI), (server.antigravity, 'time', scripted),
+                        (server.antigravity, '_gemini_usage_cache', {}), (server.antigravity, 'gemini_usage_report', lambda: None),
+                        (server.antigravity, 'gemini_usage_available', lambda: True),
+                        (REAL_GEMINI, '__defaults__', (None, lambda: others.append('gemini'), None))):
+                    stack.enter_context(patch.object(target, name, value))
             for now in range(T0, T0 + horizon + 1, poll):
+                if gap and gap[0] <= now < gap[1]:
+                    continue
                 clock[0] = now
                 while pending and pending[0][0] <= now:
                     stamp, used, limit_id = pending.pop(0)
@@ -318,6 +356,25 @@ class CodexActivityRefresh(Isolated):
         self.assertEqual(len(old), 7)
         self.assertLessEqual(len(new), 3600 // 120 + 1)
         self.assertTrue(all(later - earlier >= 120 for earlier, later in zip(new, new[1:])))
+
+    def test_activity_adds_no_claude_or_gemini_asks(self):
+        records = [(T0 + second, 40.0, 'codex_bengalfox') for second in range(30, 3600, 30)]
+        old_others, new_others = [], []
+        _, old = self.simulate(3600, records, activity_age=600, others=old_others)
+        _, new = self.simulate(3600, records, others=new_others)
+        self.assertGreater(len(new), len(old))  # the Codex check did run sooner
+        for name in ('claude', 'gemini'):
+            self.assertEqual(new_others.count(name), old_others.count(name), name)  # both keep their own 600 s gate
+            self.assertEqual(new_others.count(name), 7, name)
+
+    def test_hidden_page_asks_nothing_and_catches_up_on_return(self):
+        change = T0 + 700
+        polls, asks = self.simulate(3000, records=[(change, 40.0, 'codex_bengalfox')], change_at=change,
+                                    gap=(T0 + 300, T0 + 2400))
+        self.assertEqual(asks, [T0, T0 + 2400, T0 + 3000])  # none while hidden; one on return; it covers the old turn, so 600 s again
+        back = [poll for poll in polls if poll[0] >= T0 + 2400]
+        self.assertEqual(back[0], (T0 + 2400, 9.0, T0, None))  # first poll back: the old figure with its own time
+        self.assertEqual(back[1], (T0 + 2460, 10.0, T0 + 2400, None))  # the next poll shows the new figure
 
     def test_failing_check_keeps_backoff_and_true_time(self):
         records = [(T0 + second, 40.0, 'codex_bengalfox') for second in range(30, 3600, 30)]
