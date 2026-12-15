@@ -1,0 +1,90 @@
+{
+  "latest": "v0.3.0",
+  "releases": [
+    {
+      "version": "v0.3.0",
+      "date": "2026-12-15",
+      "title": "Personal Notes, Overhauled Backlog & Reminders, Outcome Tabs, and Live Release Details",
+      "summary": "A major update with a redesigned Backlog & Personal Notes workspace, two-way GitHub issue sync, standing Outcome tabs, cleaner Codex plan usage tracking, and an in-app Release Details popover.",
+      "url": "https://github.com/incmak/tether/releases/tag/v0.3.0",
+      "highlights": [
+        {
+          "id": "personal-notes",
+          "category": "UI",
+          "title": "Personal Notes with custom colored categories",
+          "description": "Jot quick todos, follow-ups, or ideas right beside your Backlog. Organize items with custom colored categories, pin active notes to the top, and send any note straight into an agent tab.",
+          "screenshots": [
+            {
+              "src": "/chat/release-notes/v0.3.0/personal-notes.png",
+              "alt": "Personal Notes tab in Tether showing custom colored category chips and pinned notes",
+              "caption": "Personal Notes with custom color categories, pinning, and one-click send to tab"
+            }
+          ]
+        },
+        {
+          "id": "backlog-overhaul",
+          "category": "Workflow",
+          "title": "Overhauled Backlog, dependencies, and two-way GitHub sync",
+          "description": "Track measurable **Targets**, chain work with **Waits on** dependencies (`needs`), and keep linked GitHub issues in sync both ways from one clean dialog.",
+          "screenshots": [
+            {
+              "src": "/chat/release-notes/v0.3.0/backlog.png",
+              "alt": "Overhauled Backlog view in Tether with measurable target, GitHub issue link, and dependency badge",
+              "caption": "Backlog items with Targets, two-way GitHub links, and Waits on dependencies"
+            }
+          ]
+        },
+        {
+          "id": "plan-usage",
+          "category": "Usage",
+          "title": "Accurate Codex plan usage & aligned sidebar meters",
+          "description": "Codex usage now reads only the account-wide `codex` limit, refreshes sooner (`120 s`) after turns on model-specific limits, and matches Codex `/status` rounding across the sidebar, rail, and Plan usage sheet.",
+          "screenshots": [
+            {
+              "src": "/chat/release-notes/v0.3.0/plan-usage.png",
+              "alt": "Plan usage sheet and rail meters showing Claude and Codex session and weekly limits",
+              "caption": "Plan usage sheet and sidebar rail meters with aligned columns and matching Codex rounding"
+            }
+          ]
+        },
+        {
+          "id": "update-popover",
+          "category": "UI",
+          "title": "Redesigned update bar with in-app Release Details",
+          "description": "When a newer Tether build or release is ready, the top update bar and sidebar notice now include a **Details** button that opens this release notes view with click-to-zoom UI screenshots before you reload or update."
+        }
+      ],
+      "sections": [
+        {
+          "title": "New features",
+          "items": [
+            "**Outcome tabs & screen watcher:** Track standing project or stack outcomes with linked watches, plus automatic detection when agent CLIs redraw their screens.",
+            "**Settings › Agents & roles:** Configure agents, advisors, and reviewers from one unified panel, including Antigravity advisor and reviewer roles.",
+            "**Recent tab strip & Strip-only mode:** Drag to reorder recent tabs, keep tablet chat wide in Strip-only mode, toggle session names, and confirm before closing.",
+            "**Shared Keep lessons & verified wins:** Promote confirmed Keep lessons and short verified wins across projects.",
+            "**Antigravity ACP pilot & hooks:** Opt-in structured Antigravity tabs over `agy acp`, per-launch hooks, and automatic worktree trust."
+          ]
+        },
+        {
+          "title": "Improvements",
+          "items": [
+            "**Claude Code 2.1.346 / 2.1.347 support:** Updated approval, trust, permission, and `AskUserQuestion` screen readers for redrawn footers and lowercase key hints.",
+            "**Codex 0.177.3 support:** Full model and effort picker (including GPT-6.3-Astra), wrapped draft verification, and folder-safe session binding.",
+            "**Antigravity 1.5.29 – 1.5.31 support:** File approval cards, command & MCP choosers, task step checklists, and shared `tether_browser` MCP from turn 1.",
+            "**Voice & mobile polish:** Hinglish dictation support on server Whisper, Android phone mic fixes, and steadier text selection in the composer.",
+            "**Faster UI builds & runtime:** Moved UI installs to `pnpm`, reduced idle status repaints, and kept the shared browser address across backend restarts."
+          ]
+        },
+        {
+          "title": "Fixes",
+          "items": [
+            "Fixed long multi-paragraph Claude sends and full display of long inter-tab agent messages.",
+            "Fixed stale backlog claim recovery when a worker tab exits and fenced duplicate claims.",
+            "Fixed Notes multi-edit draft preservation, revision conflict checks, and separate deleted-item storage.",
+            "Hardened agent boundaries so agents cannot answer user-only prompt cards or call user-only routes."
+          ]
+        }
+      ]
+    }
+  ]
+}

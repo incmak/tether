@@ -164,13 +164,14 @@ async function scenario(payloads, expectedCalls, disabledStorage = false) {
   let calls = 0, reloadCalls = 0, subscribe, snapshot;
   const timers = [], listeners = [];
   const storage = new Map();
+  const states = [];
   const context = {exports: {}, setTimeout: (fn, ms) => {
     assert.equal(ms, 15000); timers.push(fn);
   }, localStorage: {
     getItem: key => { if (disabledStorage) throw Error('disabled'); return storage.get(key) ?? null; },
     setItem: (key, value) => { if (disabledStorage) throw Error('disabled'); storage.set(key, value); }
   }, require: name => {
-    if (name === 'react') return {useSyncExternalStore: (sub, get) => {
+    if (name === 'react') return {useState: initial => [initial, value => { states.push(value); }], useSyncExternalStore: (sub, get) => {
       subscribe = sub; snapshot = get; return get();
     }};
     if (name === './api') return {errorText: error => error.message, request: async path => {
@@ -178,10 +179,12 @@ async function scenario(payloads, expectedCalls, disabledStorage = false) {
       if (data instanceof Error) throw data;
       return data;
     }};
-    if (name === 'react/jsx-runtime') return {jsx: (type, props) => ({type, props}), jsxs: (type, props) => ({type, props})};
+    if (name === 'react/jsx-runtime') return {Fragment: 'Fragment', jsx: (type, props) => ({type, props}), jsxs: (type, props) => ({type, props})};
     if (name === 'lucide-react') return {X: 'X'};
     if (name === './Skeleton') return {Spinner: 'Spinner'};
     if (name === './backNav') return {reloadPage: () => { reloadCalls++; }};
+    if (name === './ReleaseNotes') return {ReleaseNotesDialog: 'ReleaseNotesDialog'};
+    if (name === './releaseNotes') return {fetchReleaseNotes: async () => null, findRelease: () => null, parseReleaseMarkdown: (v, b, u) => ({version: v, summary: b, url: u})};
     throw Error(name);
   }};
   vm.runInNewContext(code, context);
@@ -197,8 +200,9 @@ async function scenario(payloads, expectedCalls, disabledStorage = false) {
   assert.equal(calls, expectedCalls);
   if (snapshot()) {
     const view = banner();
-    assert.equal(view.props.children[0].props.children.join(''), 'Update available: v0.2.0');
-    view.props.children[1].props.onClick();
+    const box = view.type === 'Fragment' ? view.props.children[0] : view;
+    assert.equal(box.props.children[0].props.children.join(''), 'Update available: v0.2.0');
+    box.props.children[1].props.onClick();
     assert.equal(snapshot(), null);
     assert.equal(banner(), null);
   }
@@ -585,11 +589,13 @@ async function scenario(replies, postError) {
   let snapshot, subscribe; const timers = [], posts = [], reloads = [];
   const context = {exports: {}, Date, setTimeout: fn => timers.push(fn), localStorage: {getItem: () => null, setItem() {}},
     require: name => {
-      if (name === 'react') return {useSyncExternalStore: (sub, get) => { subscribe = sub; snapshot = get; return get(); }};
-      if (name === 'react/jsx-runtime') return {jsx: (type, props) => ({type, props}), jsxs: (type, props) => ({type, props})};
+      if (name === 'react') return {useState: initial => [initial, () => {}], useSyncExternalStore: (sub, get) => { subscribe = sub; snapshot = get; return get(); }};
+      if (name === 'react/jsx-runtime') return {Fragment: 'Fragment', jsx: (type, props) => ({type, props}), jsxs: (type, props) => ({type, props})};
       if (name === 'lucide-react') return {X: 'X'};
       if (name === './Skeleton') return {Spinner: 'Spinner'};
       if (name === './backNav') return {reloadPage: () => { reloads.push('reload'); }};
+      if (name === './ReleaseNotes') return {ReleaseNotesDialog: 'ReleaseNotesDialog'};
+      if (name === './releaseNotes') return {fetchReleaseNotes: async () => null, findRelease: () => null, parseReleaseMarkdown: (v, b, u) => ({version: v, summary: b, url: u})};
       if (name === './api') return {errorText: error => error.message, request: async (path, body) => {
         if (body) { posts.push(body); if (postError) throw Error(postError); return {}; }
         const reply = replies.length > 1 ? replies.shift() : replies[0];

@@ -8,6 +8,8 @@ import { ApiError, canFork, errorText, normalizeSessionBridges, request, request
 import { takeBootSessions } from './boot'
 import type { Api, Pane, PastChat, SessionsData } from './api'
 import { AutoResumeNotice } from './AutoResumeNotice'
+import { ReleaseNotesDialog, UpdateReadyBanner } from './ReleaseNotes'
+import { fetchReleaseNotes, findRelease, type ReleaseEntry } from './releaseNotes'
 import { anchorOf, useModal, usePolling } from './hooks'
 import { startTrial } from './lookTrial'
 import { TrialBar } from './TrialBar'
@@ -342,6 +344,18 @@ function App() {
   const recoverDraft = useCallback((key: string, previous: string) => update(current => ({ drafts: restoreDraft(current.drafts, key, previous) })), [update])
   // An installed app on Android resumes instead of reloading. When it comes back to the front, check for a newer build.
   const [updated, setUpdated] = useState(false)
+  const [updateDismissed, setUpdateDismissed] = useState(false)
+  const [updateRelease, setUpdateRelease] = useState<ReleaseEntry | null>(null)
+  const [updateReleaseLoading, setUpdateReleaseLoading] = useState(false)
+  const [releaseNotesOpen, setReleaseNotesOpen] = useState(false)
+  const latestAssetRef = useRef<string | null>(null)
+  const loadUpdateRelease = useCallback(() => {
+    setUpdateReleaseLoading(true)
+    void fetchReleaseNotes().then(manifest => {
+      setUpdateRelease(findRelease(manifest))
+      setUpdateReleaseLoading(false)
+    })
+  }, [])
   useEffect(() => {
     const current = document.querySelector<HTMLScriptElement>('script[type="module"][src*="/assets/"]')?.getAttribute('src')
     if (!current) return
@@ -349,13 +363,20 @@ function App() {
       if (document.visibilityState !== 'visible') return
       fetch('/chat/', { cache: 'no-store' }).then(response => response.text()).then(html => {
         const latest = /src="([^"]*\/assets\/index-[^"]+\.js)"/.exec(html)?.[1]
-        if (latest && latest !== current) setUpdated(true)
+        if (latest && latest !== current) {
+          if (latestAssetRef.current !== latest) {
+            latestAssetRef.current = latest
+            setUpdateDismissed(false)
+            loadUpdateRelease()
+          }
+          setUpdated(true)
+        }
       }, () => {})
     }
     document.addEventListener('visibilitychange', check)
     const timer = setInterval(check, 300000)
     return () => { document.removeEventListener('visibilitychange', check); clearInterval(timer) }
-  }, [])
+  }, [loadUpdateRelease])
   // A sleeping tab shows as its agent, asleep (sleep.ts).
   const panes = useMemo(() => (data?.sessions ?? []).map(asShown), [data])
   const paneThreads = useMemo(() => new Map(panes.map(item => [item.id, item.thread ?? null])), [panes])
@@ -1729,8 +1750,19 @@ function App() {
       onBacklog={query => setBacklog({ mode: 'page', query })} /></Suspense>}
     {factory && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening factory…" />}><Factory api={api} panes={data ? panes : undefined} groups={data?.groups} onOpen={openPane} onClose={() => setFactory(false)} /></Suspense>}
     {agentsPage && <AgentsPage api={api} sessions={sessions} seen={prefs.seen} selected={readingId} onOpen={openPane} onMarkRead={markRead} startMessaging={agentsPage === 'message'} onClose={() => setAgentsPage(false)} />}
-    {updated && <div className="update-banner" role="status"><span>A new version of Tether is ready.</span><button type="button" onClick={reload}>Reload</button></div>}
-    {!updated && !!data?.auto_resume?.failed && <AutoResumeNotice api={api} data={data.auto_resume} onChange={refresh} />}
+    {updated && !updateDismissed && <UpdateReadyBanner
+      release={updateRelease}
+      onDetails={() => { if (!updateRelease && !updateReleaseLoading) loadUpdateRelease(); setReleaseNotesOpen(true) }}
+      onReload={reload}
+      onDismiss={() => setUpdateDismissed(true)} />}
+    {releaseNotesOpen && <ReleaseNotesDialog
+      open={releaseNotesOpen}
+      release={updateRelease}
+      loading={updateReleaseLoading}
+      actionLabel="Reload now"
+      onAction={reload}
+      onClose={() => setReleaseNotesOpen(false)} />}
+    {(!updated || updateDismissed) && !!data?.auto_resume?.failed && <AutoResumeNotice api={api} data={data.auto_resume} onChange={refresh} />}
   </main></WordsContext.Provider>
 }
 export default App

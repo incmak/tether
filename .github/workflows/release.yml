@@ -37,6 +37,9 @@ jobs:
           cp -a ui/dist/. package/ui/dist/
           tar --exclude='./site' -czf "artifacts/tether-$version.tar.gz" -C package .
           (cd artifacts && sha256sum "tether-$version.tar.gz" > SHA256SUMS)
+          if [ -f "docs/releases/$GITHUB_REF_NAME.md" ]; then
+            cp "docs/releases/$GITHUB_REF_NAME.md" artifacts/release-notes.md
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release
@@ -62,4 +65,9 @@ jobs:
         run: |
           flags=()
           if [[ "$RELEASE_TAG" == *-rc* ]]; then flags+=(--prerelease); fi
-          gh release create "$RELEASE_TAG" artifacts/* --verify-tag --generate-notes "${flags[@]}"
+          if [ -f artifacts/release-notes.md ]; then
+            flags+=(--notes-file artifacts/release-notes.md)
+          else
+            flags+=(--generate-notes)
+          fi
+          gh release create "$RELEASE_TAG" artifacts/tether-*.tar.gz artifacts/SHA256SUMS --verify-tag "${flags[@]}"

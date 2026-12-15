@@ -818,9 +818,7 @@ dialog::backdrop { background: #11110e66; opacity: calc(1 - var(--sheet-progress
 .pending-message small { display: flex; align-items: center; gap: 5px; align-self: flex-end; color: var(--muted); font-size: 12px; }
 .pending-message small button { display: flex; align-items: center; justify-content: center; width: var(--control-sm); height: var(--control-sm); margin: -8px -10px -8px 0; border-radius: 50%; color: inherit; }
 
-/* A newer build is on the server. */
-.update-banner { position: fixed; top: max(10px, env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); z-index: 30; display: flex; align-items: center; gap: 12px; width: max-content; max-width: calc(100% - 32px); padding: 6px 6px 6px 16px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface); box-shadow: 0 6px 24px #00000029; font-size: 14px; }
-.update-banner button { min-height: var(--control-lg); padding: 0 14px; border-radius: var(--radius); background: var(--accent-fill); color: var(--accent-text); font-weight: 500; }
+/* A newer build is on the server: styled in ReleaseNotes.css. */
 /* Tabs that did not come back after a restart. It stays until Retry or Dismiss, so the page moves down and nothing is covered. */
 .app-shell:has(> .resume-notice) { top: calc(var(--resume-notice) + env(safe-area-inset-top)); }
 :root { --resume-notice: 48px; }

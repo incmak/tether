@@ -1,0 +1,541 @@
+/* Top floating update banner & Release Notes popover/dialog */
+
+.update-banner {
+  position: fixed;
+  top: max(10px, env(safe-area-inset-top));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: max-content;
+  max-width: min(640px, calc(100vw - 24px));
+  padding: 7px 8px 7px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--line));
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 2px 6px rgb(0 0 0 / .07), 0 12px 32px rgb(0 0 0 / .16);
+  font-size: 13.5px;
+}
+
+.update-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.update-banner-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.update-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.update-banner-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.update-banner-sub {
+  font-size: 12px;
+  line-height: 1.25;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.update-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.update-banner-details {
+  color: var(--accent-ink);
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--line));
+}
+
+.update-banner-dismiss {
+  color: var(--muted);
+}
+
+.update-banner-dismiss:hover {
+  color: var(--text);
+}
+
+.update-banner-dismiss-mobile {
+  display: none;
+}
+
+@media (max-width: 560px) {
+  .update-banner {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    width: calc(100vw - 20px);
+    max-width: 420px;
+    padding: 10px 10px 10px 12px;
+    border-radius: var(--radius-lg);
+  }
+
+  .update-banner-sub {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+
+  .update-banner-actions {
+    justify-content: flex-end;
+    padding-left: 38px;
+  }
+
+  .update-banner-actions .update-banner-details,
+  .update-banner-actions .update-banner-reload {
+    flex: 1 1 0;
+  }
+
+  .update-banner-dismiss-mobile {
+    display: inline-flex;
+  }
+
+  .update-banner-dismiss-desktop {
+    display: none;
+  }
+}
+
+/* Release notes popover / dialog */
+dialog.release-notes-dialog {
+  width: min(680px, calc(100vw - 28px));
+  max-width: none;
+  max-height: min(84dvh, 760px);
+  margin: max(54px, 6dvh) auto auto;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 4px 12px rgb(0 0 0 / .08), 0 24px 60px rgb(0 0 0 / .24);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+dialog.release-notes-dialog:not([open]) {
+  display: none;
+}
+
+dialog.release-notes-dialog::backdrop {
+  background: rgb(0 0 0 / .42);
+  backdrop-filter: blur(4px);
+}
+
+.rn-head {
+  flex: none;
+  padding: 18px 18px 14px 22px;
+  border-bottom: 1px solid var(--line);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 6%, var(--surface)), var(--surface));
+}
+
+.rn-head-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.rn-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rn-eyebrow {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.rn-version {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.rn-date {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.rn-title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -.015em;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.rn-summary {
+  margin: 6px 0 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.rn-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  padding: 18px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.rn-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.rn-empty {
+  padding: 20px 16px;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rn-highlights {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.rn-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--bg);
+}
+
+.rn-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.rn-card-head h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text);
+}
+
+.rn-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--bubble);
+  color: var(--accent-ink);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: .03em;
+  text-transform: uppercase;
+}
+
+.rn-card-desc {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.rn-card-desc code,
+.rn-summary code,
+.rn-section code {
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--bubble);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: .9em;
+}
+
+.rn-card-desc strong,
+.rn-section strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.rn-shots {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+.rn-shots.multi {
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+}
+
+.rn-shot-btn {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  border-radius: var(--radius);
+}
+
+.rn-shot-btn:hover {
+  background: none;
+}
+
+.rn-shot {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rn-shot-frame {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+
+.rn-shot-btn:hover .rn-shot-frame,
+.rn-shot-btn:focus-visible .rn-shot-frame {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  box-shadow: 0 6px 20px rgb(0 0 0 / .12);
+}
+
+.rn-shot-frame img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 290px;
+  object-fit: cover;
+  object-position: top center;
+}
+
+.rn-shot-zoom {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: rgb(24 23 21 / .82);
+  color: #fffaf5;
+  font-size: 12px;
+  font-weight: 500;
+  opacity: .92;
+  transition: opacity .15s ease;
+}
+
+@media (hover: hover) {
+  .rn-shot-zoom {
+    opacity: 0;
+  }
+  .rn-shot-btn:hover .rn-shot-zoom,
+  .rn-shot-btn:focus-visible .rn-shot-zoom {
+    opacity: 1;
+  }
+}
+
+.rn-shot figcaption {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+  padding: 0 2px;
+}
+
+.rn-shot-fallback {
+  padding: 12px 14px;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.rn-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.rn-section h4 {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.rn-section ul {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.rn-section li {
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.rn-foot {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 22px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.rn-external {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--accent-ink);
+  text-decoration: none;
+}
+
+.rn-external:hover {
+  text-decoration: underline;
+}
+
+.rn-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+@media (max-width: 639px) {
+  dialog.release-notes-dialog {
+    width: 100%;
+    max-width: 100%;
+    max-height: 90dvh;
+    margin: auto 0 0;
+    border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+    border-left: 0;
+    border-right: 0;
+    border-bottom: 0;
+  }
+
+  .rn-head {
+    padding: 16px 14px 12px 16px;
+  }
+
+  .rn-title {
+    font-size: 18px;
+  }
+
+  .rn-body {
+    padding: 14px 16px;
+  }
+
+  .rn-card {
+    padding: 12px 13px;
+  }
+
+  .rn-foot {
+    padding: 12px 16px max(12px, env(safe-area-inset-bottom));
+  }
+}
+
+/* Sidebar release banner details link */
+.release-update-banner .release-update-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.release-update-banner .release-update-label {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.release-update-banner .release-update-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-basis: 100%;
+}
+
+.release-update-banner .release-update-controls .release-update-action {
+  flex: 1 1 auto;
+}

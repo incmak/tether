@@ -1,0 +1,209 @@
+import { useId, useMemo, useState } from 'react'
+import { ExternalLink, RotateCw, Sparkles, X, ZoomIn } from 'lucide-react'
+import { useModal } from './hooks'
+import { ImageViewer, type Media } from './ImageViewer'
+import { Bone } from './Skeleton'
+import {
+  formatReleaseDate,
+  parseInlineRuns,
+  safeReleaseUrl,
+  type ReleaseEntry,
+  type ReleaseShot,
+} from './releaseNotes'
+import './ReleaseNotes.css'
+
+function InlineText({ text }: { text: string }) {
+  const runs = useMemo(() => parseInlineRuns(text), [text])
+  return <>{runs.map((run, index) => {
+    if (run.kind === 'strong') return <strong key={index}>{run.text}</strong>
+    if (run.kind === 'code') return <code key={index}>{run.text}</code>
+    return <span key={index}>{run.text}</span>
+  })}</>
+}
+
+function ShotPreview({ shot, onOpen }: { shot: ReleaseShot; onOpen: () => void }) {
+  const [failed, setFailed] = useState(false)
+  if (failed) {
+    return <div className="rn-shot-fallback" role="note">
+      <span>{shot.caption || shot.alt}</span>
+    </div>
+  }
+  return <button type="button" className="rn-shot-btn" onClick={onOpen} aria-label={`Inspect screenshot: ${shot.alt}`}>
+    <figure className="rn-shot">
+      <div className="rn-shot-frame">
+        <img src={shot.src} alt={shot.alt} loading="lazy" decoding="async" onError={() => setFailed(true)} />
+        <span className="rn-shot-zoom" aria-hidden="true"><ZoomIn size={14} /><span>Zoom</span></span>
+      </div>
+      {shot.caption && <figcaption>{shot.caption}</figcaption>}
+    </figure>
+  </button>
+}
+
+export interface UpdateReadyBannerProps {
+  release: ReleaseEntry | null
+  onDetails: () => void
+  onReload: () => void
+  onDismiss: () => void
+}
+
+/** Floating top bar shown when a newer UI build is ready on the server. */
+export function UpdateReadyBanner({ release, onDetails, onReload, onDismiss }: UpdateReadyBannerProps) {
+  const version = release?.version
+  const subtitle = release?.title || 'Reload to apply the latest changes.'
+  return <div className="update-banner" role="status" aria-live="polite">
+    <div className="update-banner-main">
+      <span className="update-banner-icon" aria-hidden="true"><Sparkles size={15} /></span>
+      <span className="update-banner-copy">
+        <strong className="update-banner-title">
+          {version ? `Tether ${version} is ready` : 'A new version of Tether is ready'}
+        </strong>
+        <span className="update-banner-sub">{subtitle}</span>
+      </span>
+      <button type="button" className="icon-button sm update-banner-dismiss update-banner-dismiss-mobile"
+        aria-label="Dismiss update notice" onClick={onDismiss}>
+        <X size={15} aria-hidden="true" />
+      </button>
+    </div>
+    <div className="update-banner-actions">
+      <button type="button" className="secondary sm update-banner-details" aria-haspopup="dialog" onClick={onDetails}>
+        Details
+      </button>
+      <button type="button" className="primary sm update-banner-reload" onClick={onReload}>
+        <RotateCw size={14} aria-hidden="true" />
+        <span>Reload</span>
+      </button>
+      <button type="button" className="icon-button sm update-banner-dismiss update-banner-dismiss-desktop"
+        aria-label="Dismiss update notice" onClick={onDismiss}>
+        <X size={15} aria-hidden="true" />
+      </button>
+    </div>
+  </div>
+}
+
+export interface ReleaseNotesDialogProps {
+  open: boolean
+  release: ReleaseEntry | null
+  loading?: boolean
+  actionLabel?: string
+  onAction?: () => void
+  onClose: () => void
+}
+
+/** Rich release notes popover/dialog with UI screenshots and click-to-zoom lightbox. */
+export function ReleaseNotesDialog({
+  open,
+  release,
+  loading = false,
+  actionLabel,
+  onAction,
+  onClose,
+}: ReleaseNotesDialogProps) {
+  const modal = useModal(open, onClose)
+  const titleId = useId()
+  const [viewer, setViewer] = useState<Media | null>(null)
+
+  const mediaItems = useMemo<Media[]>(() => {
+    if (!release?.highlights?.length) return []
+    const items: Media[] = []
+    for (const highlight of release.highlights) {
+      for (const shot of highlight.screenshots ?? []) {
+        items.push({ name: shot.caption || shot.alt, url: shot.src, kind: 'image' })
+      }
+    }
+    return items
+  }, [release])
+
+  const externalUrl = safeReleaseUrl(release?.url)
+  const formattedDate = formatReleaseDate(release?.date)
+  const hasContent = Boolean(release?.summary || release?.highlights?.length || release?.sections?.length)
+
+  return <>
+    <dialog {...modal} className="release-notes-dialog" aria-labelledby={titleId}>
+      <header className="rn-head">
+        <div className="rn-head-top">
+          <div className="rn-meta">
+            <span className="rn-eyebrow">What’s new</span>
+            {release?.version && <span className="rn-version">{release.version}</span>}
+            {formattedDate && <span className="rn-date">{formattedDate}</span>}
+          </div>
+          <button type="button" className="icon-button sm" aria-label="Close release details" autoFocus onClick={onClose}>
+            <X size={18} aria-hidden="true" />
+          </button>
+        </div>
+        <h2 id={titleId} className="rn-title">
+          {release?.title || (release?.version ? `Tether ${release.version}` : 'Release details')}
+        </h2>
+        {release?.summary && <p className="rn-summary"><InlineText text={release.summary} /></p>}
+      </header>
+
+      <div className="rn-body">
+        {loading && !release && <div className="rn-loading" role="status" aria-label="Loading release details">
+          <Bone w="40%" h="14px" />
+          <Bone w="100%" h="140px" />
+          <Bone w="85%" h="14px" />
+          <Bone w="72%" h="14px" />
+        </div>}
+
+        {!loading && !hasContent && <div className="rn-empty">
+          <p>Detailed release notes are not bundled for this build yet.</p>
+          {externalUrl && <p>You can inspect the full history on GitHub.</p>}
+        </div>}
+
+        {!!release?.highlights?.length && <div className="rn-highlights">
+          {release.highlights.map(highlight => (
+            <article key={highlight.id} className="rn-card">
+              <div className="rn-card-head">
+                {highlight.category && <span className="rn-tag">{highlight.category}</span>}
+                <h3>{highlight.title}</h3>
+              </div>
+              {highlight.description && <p className="rn-card-desc"><InlineText text={highlight.description} /></p>}
+              {!!highlight.screenshots?.length && <div className={`rn-shots${highlight.screenshots.length > 1 ? ' multi' : ''}`}>
+                {highlight.screenshots.map(shot => (
+                  <ShotPreview
+                    key={shot.src}
+                    shot={shot}
+                    onOpen={() => setViewer({ name: shot.caption || shot.alt, url: shot.src, kind: 'image' })}
+                  />
+                ))}
+              </div>}
+            </article>
+          ))}
+        </div>}
+
+        {!!release?.sections?.length && <div className="rn-sections">
+          {release.sections.map(section => (
+            <section key={section.title} className="rn-section">
+              <h4>{section.title}</h4>
+              <ul>
+                {section.items.map((item, index) => (
+                  <li key={index}><InlineText text={item} /></li>
+                ))}
+              </ul>
+            </section>
+          ))}
+        </div>}
+      </div>
+
+      <footer className="rn-foot">
+        {externalUrl ? (
+          <a className="rn-external" href={externalUrl} target="_blank" rel="noopener noreferrer">
+            <span>Full changelog</span>
+            <ExternalLink size={14} aria-hidden="true" />
+          </a>
+        ) : <span />}
+        <div className="rn-foot-actions">
+          {onAction && actionLabel ? <>
+            <button type="button" className="secondary" onClick={onClose}>Later</button>
+            <button type="button" className="primary" onClick={onAction}>
+              {actionLabel === 'Reload now' && <RotateCw size={14} aria-hidden="true" />}
+              <span>{actionLabel}</span>
+            </button>
+          </> : (
+            <button type="button" className="primary" onClick={onClose}>Done</button>
+          )}
+        </div>
+      </footer>
+    </dialog>
+    <ImageViewer image={viewer} close={() => setViewer(null)} items={mediaItems} onSelect={setViewer} />
+  </>
+}

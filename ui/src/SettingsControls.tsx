@@ -7,6 +7,8 @@ import { HostResources } from './HostResources'
 import { ExternalLink } from 'lucide-react'
 import { framed } from './HostView'
 import { useHost } from './host'
+import { ReleaseNotesDialog } from './ReleaseNotes'
+import { fetchReleaseNotes, findRelease, parseReleaseMarkdown, type ReleaseEntry } from './releaseNotes'
 
 type Delivery = 'sound' | 'silent' | 'off'
 type Priority = 'urgent' | 'important' | 'low'
@@ -148,23 +150,42 @@ export function SessionSettings({ api }: { api: Api }) {
   </section>
 }
 
-interface UpdateStatus { current: string; latest: string | null; available: boolean; checking: boolean; mode: string; checked_at: number | null; url: string }
+interface UpdateStatus { current: string; latest: string | null; available: boolean; checking: boolean; mode: string; checked_at: number | null; url: string; notes?: string }
 export function SystemSettings({ api, onReload }: { api: Api; onReload: () => void }) {
   const [host, setHost] = useState<{ resources: boolean; terminal: boolean } | null>(null)
   const fetchStatus = useCallback((signal: AbortSignal) => api<UpdateStatus>('update', undefined, signal), [api])
   const { data: status, error: updateError } = usePolling(fetchStatus, 5000)
   const [error, setError] = useState('')
+  const [notesOpen, setNotesOpen] = useState(false)
+  const [notesEntry, setNotesEntry] = useState<ReleaseEntry | null>(null)
+  const [notesLoading, setNotesLoading] = useState(false)
   useEffect(() => {
     let live = true
     void api<{ resources: boolean; terminal: boolean }>('host').then(data => { if (live) setHost(data) }, failure => { if (live) setError(errorText(failure)) })
     return () => { live = false }
   }, [api])
+  const openReleaseNotes = () => {
+    setNotesOpen(true)
+    if (status?.available && status.latest && status.notes?.trim()) {
+      setNotesEntry(parseReleaseMarkdown(status.latest, status.notes, status.url))
+      setNotesLoading(false)
+      return
+    }
+    setNotesLoading(true)
+    void fetchReleaseNotes().then(manifest => {
+      const target = status?.available && status.latest ? status.latest : status?.current
+      const entry = findRelease(manifest, target)
+      setNotesEntry(entry ?? (status?.latest ? parseReleaseMarkdown(status.latest, status.notes ?? '', status.url) : null))
+      setNotesLoading(false)
+    })
+  }
   return <>
     {host?.resources && <HostResources api={api} terminal={host.terminal} />}
     <section className="settings-group" aria-labelledby="settings-system"><h3 id="settings-system">Tether</h3>
       {(error || updateError) && <p className="error" role="alert">{error || updateError}</p>}
-      <div className="switch-row"><span><strong>Updates</strong><small>{status ? `Version ${status.current} · ${status.mode === 'off' ? 'Checks off' : status.checking ? 'Checking…' : status.available ? `${status.latest} available` : status.latest ? 'Up to date' : 'No release data'}` : <><Bone w="12em" /><span className="sk-label" role="status">Checking the version…</span></>}</small></span>{status?.available && status.url.startsWith('https://') && <a className="secondary" href={status.url} target="_blank" rel="noreferrer">Release notes</a>}</div>
+      <div className="switch-row"><span><strong>Updates</strong><small>{status ? `Version ${status.current} · ${status.mode === 'off' ? 'Checks off' : status.checking ? 'Checking…' : status.available ? `${status.latest} available` : status.latest ? 'Up to date' : 'No release data'}` : <><Bone w="12em" /><span className="sk-label" role="status">Checking the version…</span></>}</small></span><button type="button" className="secondary" aria-haspopup="dialog" onClick={openReleaseNotes}>{status?.available ? 'Release notes' : 'What’s new'}</button></div>
       <div className="switch-row"><span><strong>Reload Tether</strong><small>Unsent drafts stay.</small></span><button type="button" className="secondary" onClick={onReload}>Reload</button></div>
     </section>
+    {notesOpen && <ReleaseNotesDialog open={notesOpen} release={notesEntry} loading={notesLoading} onClose={() => setNotesOpen(false)} />}
   </>
 }
