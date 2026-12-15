@@ -24,11 +24,14 @@ const TEXT_NAMES = new Set(['Makefile', 'Dockerfile', 'README', 'LICENSE', 'Proc
 const DOCUMENTS = new Set(('xlsx xls xlsm ods docx doc odt rtf pptx ppt odp key numbers pages epub zip tar gz tgz bz2 xz 7z rar '
   + 'dmg pkg apk ipa heic avif tiff psd sketch fig').split(' '))
 
-// "src/a.png:12" and "file:///x.png" name the same file; the line number is kept for text files. URLs to other sites are not paths.
+// "src/a.png:12", "file:///x.png", and "file:///a.ts#L10-L20" name files; the line number is kept for text files.
 export function mediaPath(text: string) {
-  const raw = text.trim().replace(/^file:\/\//, '')
-  const line = Number(/:(\d+)(?::\d+)?$/.exec(raw)?.[1]) || undefined
-  const path = raw.replace(/:\d+(?::\d+)?$/, '')
+  const raw = text.trim().replace(/^file:\/\/(?:localhost)?/i, '')
+  const anchor = /#L(\d+)(?:-L?\d+)?$/i.exec(raw)
+  const noAnchor = anchor ? raw.slice(0, anchor.index) : raw
+  const colon = /:(\d+)(?::\d+)?$/.exec(noAnchor)
+  const line = Number(anchor?.[1] ?? colon?.[1]) || undefined
+  const path = colon ? noAnchor.slice(0, colon.index) : noAnchor
   if (!path || /\s/.test(path) && !path.includes('/') || /^[a-z][\w+.-]*:\/\//i.test(path) || path.length > 1024) return null
   const name = path.split('/').pop() ?? ''
   const suffix = name.includes('.') ? name.split('.').pop()!.toLowerCase() : ''
@@ -52,10 +55,19 @@ function plainPaths(text: string) {
 }
 
 type Node = { type: string; value?: string; url?: string; children?: Node[]; data?: { hProperties?: Record<string, string> } }
-// Remark plugin: turn file paths in plain text into links that Link (below) opens in Tether. Code, links and their text stay as they are.
+// Remark plugin: turn file paths in plain text into links that Link (below) opens in Tether, and preserve
+// markdown [label](file:///...) links in data-path before react-markdown's defaultUrlTransform strips file:// to "".
 export function remarkPaths() {
   const walk = (node: Node) => {
-    if (!node.children || node.type === 'link' || node.type === 'linkReference') return
+    if (node.type === 'link') {
+      const url = typeof node.url === 'string' ? node.url.trim() : ''
+      if (/^file:\/\//i.test(url)) {
+        node.data = { ...node.data, hProperties: { ...node.data?.hProperties, 'data-path': safeDecode(url) } }
+        node.url = '#'
+      }
+      return
+    }
+    if (!node.children || node.type === 'linkReference') return
     node.children = node.children.flatMap(child => {
       if (child.type !== 'text' || !child.value) { walk(child); return [child] }
       const found = plainPaths(child.value)
@@ -136,12 +148,15 @@ export function Link({ href = '', children, ...props }: React.ComponentProps<'a'
 // agent's machine (http://localhost:5173/) opens there too: the phone cannot reach that address. Other links open in a new browser tab.
 function WebLink({ href = '', children, ...props }: React.ComponentProps<'a'>) {
   const preview = useContext(PreviewOpener)
-  const remote = artifactUrl(href)
+  const trimmed = href.trim()
+  // Never emit <a href="" target="_blank">: browsers resolve "" to /chat/ and open a duplicate Tether window.
+  if (!trimmed) return <span>{children}</span>
+  const remote = artifactUrl(trimmed)
   const artifact = remote ? preview?.artifactFor(remote) : undefined
-  const local = preview ? localUrl(href) : null
+  const local = preview ? localUrl(trimmed) : null
   if (preview && local) return <FileLink open={() => preview.open(local)} label={`Preview ${local.path}`}>{children}</FileLink>
   if (preview && artifact) return <FileLink open={() => preview.open({ path: artifact.path, title: artifact.title, remote: artifact.url })} label={`Preview ${artifact.title}`}>{children}</FileLink>
-  return <a {...props} href={href} target="_blank" rel="noreferrer"><InsideLink.Provider value>{children}</InsideLink.Provider></a>
+  return <a {...props} href={trimmed} target="_blank" rel="noreferrer"><InsideLink.Provider value>{children}</InsideLink.Provider></a>
 }
 
 // A link, not a button: it flows and wraps with the text around it. Enter and Space both open it.

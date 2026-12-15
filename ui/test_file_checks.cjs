@@ -196,7 +196,7 @@ function checkRendering() {
       return require(name)
     },
   })
-  const { InlineCode, Link, FilePane, MediaOpener } = components
+  const { InlineCode, Link, FilePane, MediaOpener, mediaPath, remarkPaths } = components
   function render(component, props, pane = 'pane', opener = () => {}) {
     return renderToStaticMarkup(React.createElement(FilePane.Provider, { value: pane },
       React.createElement(MediaOpener.Provider, { value: opener }, React.createElement(component, props))))
@@ -213,6 +213,36 @@ function checkRendering() {
     }
     assert.ok(checks.every(([pane, path]) => pane === 'pane' && path === 'Live.tsx'))
   }
+  // file:// URLs (with optional #L line anchors and localhost) parse cleanly and remarkPaths preserves them before defaultUrlTransform strips file://.
+  assert.deepEqual(JSON.parse(JSON.stringify(mediaPath('file:///srv/project/ReleaseNotes.tsx'))),
+    { path: '/srv/project/ReleaseNotes.tsx', kind: 'text' })
+  assert.deepEqual(JSON.parse(JSON.stringify(mediaPath('file:///srv/project/ReleaseNotes.tsx#L10-L20'))),
+    { path: '/srv/project/ReleaseNotes.tsx', kind: 'text', line: 10 })
+  assert.deepEqual(JSON.parse(JSON.stringify(mediaPath('file://localhost/srv/project/notes.md#L42'))),
+    { path: '/srv/project/notes.md', kind: 'text', line: 42 })
+  const ast = {
+    type: 'root',
+    children: [
+      { type: 'link', url: 'file:///srv/project/ReleaseNotes.tsx#L10-L20', children: [{ type: 'text', value: 'ReleaseNotes.tsx' }] },
+      { type: 'link', url: 'file:///srv/project/shots-folder', children: [{ type: 'text', value: 'shots-folder' }] },
+      { type: 'link', url: 'https://example.com/a.md', children: [{ type: 'text', value: 'web' }] },
+    ],
+  }
+  remarkPaths()(ast)
+  assert.equal(ast.children[0].url, '#')
+  assert.equal(ast.children[0].data.hProperties['data-path'], 'file:///srv/project/ReleaseNotes.tsx#L10-L20')
+  assert.equal(ast.children[1].url, '#')
+  assert.equal(ast.children[1].data.hProperties['data-path'], 'file:///srv/project/shots-folder')
+  assert.equal(ast.children[2].url, 'https://example.com/a.md')
+  // A file:// link to a directory (no extension) renders as a file-chip, never an empty target=_blank link.
+  state = 'open'
+  assert.equal(render(Link, { href: '#', 'data-path': 'file:///srv/project/shots-folder', children: 'shots-folder' }),
+    '<span class="file-chip">shots-folder</span>')
+  // A file:// link to an existing file opens via FileLink (class="file-link") rather than a duplicate Tether window.
+  assert.ok(render(Link, { href: '#', 'data-path': 'file:///srv/project/ReleaseNotes.tsx#L10-L20', children: 'ReleaseNotes.tsx' }).includes('class="file-link"'))
+  // Any URL stripped to empty string by react-markdown never renders <a href="" target="_blank">.
+  assert.equal(render(Link, { href: '', children: 'stripped' }), '<span>stripped</span>')
+  assert.equal(render(Link, { href: '   ', children: 'blank' }), '<span>blank</span>')
   assert.equal(render(InlineCode, { children: 'a.md' }, null), '<code class="file-chip">a.md</code>')
   assert.equal(render(Link, { children: 'a.md', href: 'a.md' }, 'pane', null), '<span class="file-chip">a.md</span>')
   assert.equal(render(InlineCode, { children: 'a.md' }, 'pane', null), '<code class="file-chip">a.md</code>')
