@@ -174,8 +174,15 @@ export function SystemSettings({ api, onReload }: { api: Api; onReload: () => vo
     setNotesLoading(true)
     void fetchReleaseNotes().then(manifest => {
       const target = status?.available && status.latest ? status.latest : status?.current
-      const entry = findRelease(manifest, target)
-      setNotesEntry(entry ?? (status?.latest ? parseReleaseMarkdown(status.latest, status.notes ?? '', status.url) : null))
+      const entry = target ? findRelease(manifest, target) : null
+      if (entry) {
+        setNotesEntry(entry)
+      } else if (target) {
+        const fallbackUrl = status?.available ? status.url : `https://github.com/incmak/tether/releases/tag/v${target.replace(/^v/, '')}`
+        setNotesEntry(parseReleaseMarkdown(target, status?.available ? (status.notes ?? '') : '', fallbackUrl))
+      } else {
+        setNotesEntry(null)
+      }
       setNotesLoading(false)
     })
   }

@@ -28,27 +28,29 @@ function ShotPreview({ shot, onOpen }: { shot: ReleaseShot; onOpen: () => void }
       <span>{shot.caption || shot.alt}</span>
     </div>
   }
-  return <button type="button" className="rn-shot-btn" onClick={onOpen} aria-label={`Inspect screenshot: ${shot.alt}`}>
-    <figure className="rn-shot">
-      <div className="rn-shot-frame">
-        <img src={shot.src} alt={shot.alt} loading="lazy" decoding="async" onError={() => setFailed(true)} />
+  return <figure className="rn-shot">
+    <button type="button" className="rn-shot-btn" onClick={onOpen} aria-label={`Inspect screenshot: ${shot.alt}`}>
+      <span className="rn-shot-frame">
+        <img src={shot.src} alt={shot.alt} loading="lazy" decoding="async" referrerPolicy="no-referrer"
+          onError={() => setFailed(true)} />
         <span className="rn-shot-zoom" aria-hidden="true"><ZoomIn size={14} /><span>Zoom</span></span>
-      </div>
-      {shot.caption && <figcaption>{shot.caption}</figcaption>}
-    </figure>
-  </button>
+      </span>
+    </button>
+    {shot.caption && <figcaption>{shot.caption}</figcaption>}
+  </figure>
 }
 
 export interface UpdateReadyBannerProps {
   release: ReleaseEntry | null
+  versionLabel?: string
   onDetails: () => void
   onReload: () => void
   onDismiss: () => void
 }
 
 /** Floating top bar shown when a newer UI build is ready on the server. */
-export function UpdateReadyBanner({ release, onDetails, onReload, onDismiss }: UpdateReadyBannerProps) {
-  const version = release?.version
+export function UpdateReadyBanner({ release, versionLabel, onDetails, onReload, onDismiss }: UpdateReadyBannerProps) {
+  const version = versionLabel || release?.version
   const subtitle = release?.title || 'Reload to apply the latest changes.'
   return <div className="update-banner" role="status" aria-live="polite">
     <div className="update-banner-main">
@@ -119,24 +121,25 @@ export function ReleaseNotesDialog({
 
   return <>
     <dialog {...modal} className="release-notes-dialog" aria-labelledby={titleId}>
-      <header className="rn-head">
-        <div className="rn-head-top">
-          <div className="rn-meta">
-            <span className="rn-eyebrow">What’s new</span>
-            {release?.version && <span className="rn-version">{release.version}</span>}
-            {formattedDate && <span className="rn-date">{formattedDate}</span>}
-          </div>
-          <button type="button" className="icon-button sm" aria-label="Close release details" autoFocus onClick={onClose}>
-            <X size={18} aria-hidden="true" />
-          </button>
+      <header className="rn-bar">
+        <div className="rn-meta">
+          <span className="rn-eyebrow">What’s new</span>
+          {release?.version && <span className="rn-version">{release.version}</span>}
+          {formattedDate && <span className="rn-date">{formattedDate}</span>}
         </div>
-        <h2 id={titleId} className="rn-title">
-          {release?.title || (release?.version ? `Tether ${release.version}` : 'Release details')}
-        </h2>
-        {release?.summary && <p className="rn-summary"><InlineText text={release.summary} /></p>}
+        <button type="button" className="icon-button sm" aria-label="Close release details" autoFocus onClick={onClose}>
+          <X size={18} aria-hidden="true" />
+        </button>
       </header>
 
       <div className="rn-body">
+        <div className="rn-intro">
+          <h2 id={titleId} className="rn-title">
+            {release?.title || (release?.version ? `Tether ${release.version}` : 'Release details')}
+          </h2>
+          {release?.summary && <p className="rn-summary"><InlineText text={release.summary} /></p>}
+        </div>
+
         {loading && !release && <div className="rn-loading" role="status" aria-label="Loading release details">
           <Bone w="40%" h="14px" />
           <Bone w="100%" h="140px" />
@@ -145,7 +148,7 @@ export function ReleaseNotesDialog({
         </div>}
 
         {!loading && !hasContent && <div className="rn-empty">
-          <p>Detailed release notes are not bundled for this build yet.</p>
+          <p>Detailed release notes are not bundled for this version yet.</p>
           {externalUrl && <p>You can inspect the full history on GitHub.</p>}
         </div>}
 

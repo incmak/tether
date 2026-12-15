@@ -9,7 +9,7 @@ import { takeBootSessions } from './boot'
 import type { Api, Pane, PastChat, SessionsData } from './api'
 import { AutoResumeNotice } from './AutoResumeNotice'
 import { ReleaseNotesDialog, UpdateReadyBanner } from './ReleaseNotes'
-import { fetchReleaseNotes, findRelease, type ReleaseEntry } from './releaseNotes'
+import { bareVersion, displayVersion, fetchReleaseNotes, findRelease, parseReleaseMarkdown, type ReleaseEntry } from './releaseNotes'
 import { anchorOf, useModal, usePolling } from './hooks'
 import { startTrial } from './lookTrial'
 import { TrialBar } from './TrialBar'
@@ -345,14 +345,36 @@ function App() {
   // An installed app on Android resumes instead of reloading. When it comes back to the front, check for a newer build.
   const [updated, setUpdated] = useState(false)
   const [updateDismissed, setUpdateDismissed] = useState(false)
+  const [updateVersion, setUpdateVersion] = useState('')
   const [updateRelease, setUpdateRelease] = useState<ReleaseEntry | null>(null)
   const [updateReleaseLoading, setUpdateReleaseLoading] = useState(false)
   const [releaseNotesOpen, setReleaseNotesOpen] = useState(false)
   const latestAssetRef = useRef<string | null>(null)
+  const bootVersionRef = useRef<string | null>(null)
+  useEffect(() => {
+    void request<{ current?: string }>('update').then(info => {
+      if (info?.current && !bootVersionRef.current) bootVersionRef.current = bareVersion(info.current)
+    }, () => {})
+  }, [])
   const loadUpdateRelease = useCallback(() => {
     setUpdateReleaseLoading(true)
-    void fetchReleaseNotes().then(manifest => {
-      setUpdateRelease(findRelease(manifest))
+    void Promise.all([
+      request<{ current?: string; latest?: string | null; url?: string; notes?: string }>('update').catch(() => null),
+      fetchReleaseNotes(),
+    ]).then(([info, manifest]) => {
+      const serverVersion = bareVersion(info?.current)
+      const changedVersion = Boolean(serverVersion && bootVersionRef.current && serverVersion !== bootVersionRef.current)
+      const matched = serverVersion ? findRelease(manifest, serverVersion) : null
+      setUpdateVersion(changedVersion ? displayVersion(serverVersion) : '')
+      if (matched) {
+        setUpdateRelease(matched)
+      } else if (serverVersion) {
+        const fallbackUrl = info?.latest && bareVersion(info.latest) === serverVersion ? info.url : `https://github.com/incmak/tether/releases/tag/v${serverVersion}`
+        const fallbackNotes = info?.latest && bareVersion(info.latest) === serverVersion ? (info.notes ?? '') : ''
+        setUpdateRelease(parseReleaseMarkdown(serverVersion, fallbackNotes, fallbackUrl))
+      } else {
+        setUpdateRelease(null)
+      }
       setUpdateReleaseLoading(false)
     })
   }, [])
@@ -1751,7 +1773,8 @@ function App() {
     {factory && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening factory…" />}><Factory api={api} panes={data ? panes : undefined} groups={data?.groups} onOpen={openPane} onClose={() => setFactory(false)} /></Suspense>}
     {agentsPage && <AgentsPage api={api} sessions={sessions} seen={prefs.seen} selected={readingId} onOpen={openPane} onMarkRead={markRead} startMessaging={agentsPage === 'message'} onClose={() => setAgentsPage(false)} />}
     {updated && !updateDismissed && <UpdateReadyBanner
-      release={updateRelease}
+      release={updateVersion ? updateRelease : null}
+      versionLabel={updateVersion}
       onDetails={() => { if (!updateRelease && !updateReleaseLoading) loadUpdateRelease(); setReleaseNotesOpen(true) }}
       onReload={reload}
       onDismiss={() => setUpdateDismissed(true)} />}

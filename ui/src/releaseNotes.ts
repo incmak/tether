@@ -37,7 +37,8 @@ export type InlineRun =
   | { kind: 'strong'; text: string }
   | { kind: 'code'; text: string }
 
-const LOCAL_SHOT = /^\/chat\/release-notes\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*\.(?:png|jpe?g|webp|gif)$/
+// Matches CHAT_UI_TYPES in server/server.py (only .png is served as an image type under /chat/).
+const LOCAL_SHOT = /^\/chat\/release-notes\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*\.png$/
 const TRUSTED_SHOT_PREFIXES = [
   'https://raw.githubusercontent.com/incmak/tether/',
   'https://github.com/user-attachments/',
@@ -63,17 +64,18 @@ export function safeReleaseUrl(value: unknown): string {
 export function safeShotUrl(value: unknown): string {
   if (typeof value !== 'string') return ''
   const trimmed = value.trim()
-  if (!trimmed || trimmed.includes('..')) return ''
+  if (!trimmed || trimmed.includes('..') || trimmed.includes('\\')) return ''
   if (LOCAL_SHOT.test(trimmed)) return trimmed
-  if (TRUSTED_SHOT_PREFIXES.some(prefix => trimmed.startsWith(prefix))) {
-    try {
-      const parsed = new URL(trimmed)
-      if (parsed.protocol === 'https:') return parsed.toString()
-    } catch {
-      return ''
-    }
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'https:') return ''
+    // Check prefix AFTER URL normalization so %2e%2e segments cannot escape the allowed repo prefix.
+    if (!TRUSTED_SHOT_PREFIXES.some(prefix => parsed.href.startsWith(prefix))) return ''
+    if (parsed.pathname.includes('..') || parsed.pathname.toLowerCase().includes('%2e')) return ''
+    return parsed.href
+  } catch {
+    return ''
   }
-  return ''
 }
 
 function cleanShot(raw: unknown): ReleaseShot | null {
@@ -142,12 +144,16 @@ export function normalizeManifest(raw: unknown): ReleaseNotesManifest | null {
   return { latest, releases }
 }
 
+/**
+ * Look up a release entry in the bundled manifest.
+ * When an explicit version is given, returns null if that exact version is not in the manifest
+ * (so callers never mislabel a newer or older version with unrelated notes).
+ */
 export function findRelease(manifest: ReleaseNotesManifest | null, version?: string | null): ReleaseEntry | null {
   if (!manifest?.releases.length) return null
   const target = bareVersion(version)
   if (target) {
-    const exact = manifest.releases.find(entry => bareVersion(entry.version) === target)
-    if (exact) return exact
+    return manifest.releases.find(entry => bareVersion(entry.version) === target) ?? null
   }
   const latest = bareVersion(manifest.latest)
   return manifest.releases.find(entry => bareVersion(entry.version) === latest) ?? manifest.releases[0]
