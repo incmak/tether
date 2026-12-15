@@ -36,14 +36,16 @@ class ReadTests(unittest.TestCase):
                     self.assertEqual(canary.read(fixture(card, width)), ('approval', canary.KEYS))
 
     def test_every_2_1_347_card_is_actionable(self):
-        """2.1.347 adds lines to the trust card ("Files here can run code…", a home-folder repository warning)."""
-        screens = SCREENS.parent / 'claude_2.1.347_screens'
-        for card in CARDS:
-            for width in canary.WIDTHS:
-                for suffix in ('.ansi', '.txt'):
-                    with self.subTest(card=card, width=width, suffix=suffix):
-                        screen = (screens / f'{CARDS[card]}_{width}{suffix}').read_text()
-                        self.assertEqual(canary.read(screen), ('approval', canary.KEYS))
+        """2.1.347 adds lines to the trust card ("Files here can run code…", a home-folder repository warning).
+        2.1.348 draws the same cards."""
+        for version in ('2.1.347', '2.1.348'):
+            screens = SCREENS.parent / f'claude_{version}_screens'
+            for card in CARDS:
+                for width in canary.WIDTHS:
+                    for suffix in ('.ansi', '.txt'):
+                        with self.subTest(version=version, card=card, width=width, suffix=suffix):
+                            screen = (screens / f'{CARDS[card]}_{width}{suffix}').read_text()
+                            self.assertEqual(canary.read(screen), ('approval', canary.KEYS))
 
     def test_an_unknown_footer_is_not_actionable(self):
         for card in CARDS:

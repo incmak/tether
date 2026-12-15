@@ -1,0 +1,39 @@
+❯ Start exactly three background tasks for a local Stop test. Use Agent with description "Stop canary agent",
+  subagent_type general-purpose, model haiku, and run_in_background true. Its prompt must be: "Run Bash sleep 601 with
+  run_in_background true and timeout 600000. Wait for that shell to finish before you reply. Then reply done.". Use
+  that quoted text verbatim as the Agent prompt. The subagent must not start any other tools. Use Bash with command
+  "sleep 600", run_in_background true and timeout 600000. Use Monitor with description "Stop canary monitor", command
+  "sleep 599" and timeout_ms 600000. Do not substitute tools or commands. After starting the three tasks, reply without
+  waiting.
+
+● Agent(Stop canary agent)
+  ⎿  Backgrounded agent (↓ to manage · ctrl+o to expand)
+
+  Ran 1 shell command
+
+● Monitor(Stop canary monitor)
+  ⎿  Monitor started · task bfa22241a · timeout 10m
+
+● All three background tasks are started, and I didn't wait on any of them:
+
+  1. Stop canary agent: a Haiku general-purpose agent running in the background, given the exact prompt you specified.
+  2. Bash sleep 600: running in the background with a 600000 ms timeout.
+  3. Stop canary monitor: Monitor running sleep 599 with a 600000 ms timeout. It expires after about 10 minutes.
+
+✻ Waiting for 1 background agent to finish
+
+● Agent "Stop canary agent" is waiting on its own background work · 9s
+
+● The "Stop canary agent" has not finished. It returned an interim result saying its sleep 601 background shell is still
+  running, so it hasn't replied "done" yet. It may send another notification when that shell exits. The other two
+  tasks, the sleep 600 Bash job and the sleep 599 monitor, are still running and haven't reported anything.
+
+✻ Crunched for 13s · done 1:41 AM · 2 shells, 1 monitor still running
+                  tmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and reattach for focus tracking
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  enter to view · x to stop
+
+  ● main
+❯ ◯ general-purpose  waiting on 1 shell · Stop canary agent · since 1:41 AM
