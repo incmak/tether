@@ -37,7 +37,7 @@ class AccountSwitchUsage(unittest.TestCase):
             (live_usage, '_cache', {'at': 90, 'report': {'old': True}, 'error': 'old'}),
         ):
             self.enterContext(patch.object(target, name, value))
-        self.enterContext(patch.object(server, 'recent_rates', return_value=([], None)))
+        self.enterContext(patch.object(server, '_scan_rates', return_value=([], None, 0)))
         self.enterContext(patch.object(server.accounts, 'summary', return_value={}))
 
     def switch(self, agent='claude', code=0):
@@ -131,7 +131,7 @@ class AccountSwitchUsage(unittest.TestCase):
                 self.rates.write_text(json.dumps({'windows': windows, 'reported_at': reported}))
                 self.assertIsNone(server.usage_summary(now=110)['codex'])
                 self.rates.unlink()
-                with patch.object(server, 'recent_rates', return_value=(rollout, reported)):
+                with patch.object(server, '_scan_rates', return_value=(rollout, reported, 0)):
                     self.assertIsNone(server.usage_summary(now=110)['codex'])
         self.rates.write_text(json.dumps({'windows': windows, 'reported_at': 101}))
         self.assertEqual(server.usage_summary(now=110)['codex']['reported_at'], 101)

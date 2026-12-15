@@ -2192,15 +2192,27 @@ def account_rates(rates):
     return rates if limit is None or (isinstance(limit, str) and limit.lower() == 'codex') else None
 
 
+# A Codex turn under a model's own limit writes no account-wide figure (account_rates skips it), but it used the
+# account. Such a turn, newer than the last live check and the figure shown, makes the live check due after this many
+# seconds instead of the passive live_age. A failed check keeps the full live_age backoff.
+CODEX_ACTIVITY_AGE = 120
+
+
 def recent_rates(limit=6, tail=400_000):
     """The newest allowance report found in the most recent Codex history files, as (windows, reported_at)."""
+    return _scan_rates(limit, tail)[:2]
+
+
+def _scan_rates(limit=6, tail=400_000):
+    """(windows, reported_at, other_at): the newest account-wide report, and the time of the newest record from
+    another limit (0 if none)."""
     files = []
     for path in (paths.CODEX / 'sessions').glob('**/rollout-*.jsonl'):
         try:
             files.append((path.stat().st_mtime, path))
         except OSError:
             continue
-    newest, reported = [], None
+    newest, reported, other = [], None, 0
     for _, path in sorted(files, reverse=True)[:limit]:
         try:
             with path.open('rb') as stream:
@@ -2222,9 +2234,11 @@ def recent_rates(limit=6, tail=400_000):
             if not isinstance(payload, dict) or payload.get('type') != 'token_count':
                 continue
             rates = account_rates(payload.get('rate_limits'))
-            if rates is None:
-                continue
             stamp = plan_usage.epoch(entry.get('timestamp')) or 0
+            if rates is None:
+                if isinstance(payload.get('rate_limits'), dict):
+                    other = max(other, stamp)
+                continue
             if reported is not None and stamp <= reported:
                 continue
             windows = []
@@ -2237,7 +2251,7 @@ def recent_rates(limit=6, tail=400_000):
                         windows.append(window)
             if windows:
                 newest, reported = plan_usage.headline(windows), stamp
-    return newest, reported
+    return newest, reported, other
 
 
 def _saved_codex_usage():
@@ -2256,21 +2270,21 @@ def _saved_codex_usage():
     return None
 
 
-def _check_plan_usage(live_age):
+def _check_plan_usage(live_age, codex_age=None):
     claude, gemini = {}, {}
     claude_worker = threading.Thread(target=lambda: claude.update(claude_probe.check_usage(live_age)), daemon=True)
     gemini_worker = threading.Thread(target=lambda: gemini.update(antigravity.check_gemini_usage(live_age)), daemon=True)
     claude_worker.start()
     gemini_worker.start()
-    codex = live_usage.check(live_age)
+    codex = live_usage.check(codex_age or live_age)
     claude_worker.join(45)
     gemini_worker.join(20)
     return {agent: result['error'] for agent, result in (('claude', claude), ('codex', codex), ('gemini', gemini)) if result.get('error')}
 
 
-def _refresh_plan_usage(live_age):
+def _refresh_plan_usage(live_age, codex_age=None):
     try:
-        _check_plan_usage(live_age)
+        _check_plan_usage(live_age, codex_age)
     finally:
         _usage_refresh_lock.release()
 
@@ -2305,12 +2319,19 @@ def usage_summary(now=None, live_age=None, wait=True):
     errors = _check_plan_usage(live_age) if live_age is not None and wait else {}
     now = time.time() if now is None else now
     claude = plan_usage.latest('claude')
-    codex = plan_usage.latest('codex')
+    live = plan_usage.latest('codex')
     gemini = antigravity.gemini_usage_report()
+    saved = _saved_codex_usage()
+    windows, reported, other_at = _scan_rates()
+    rollout = live_usage.snapshot(windows, plan_usage.epoch(reported) or 0, 'saved') if windows else None
+    switched = saved_accounts.switched_at('codex')
+    codex = max((report for report in (live, saved, rollout) if report is not None and report['reported_at'] >= switched),
+                key=lambda report: report['reported_at'], default=None)
+    codex_age = None
     if live_age is not None and not wait:
         due = False
         checks = [('claude', claude, claude_probe.usage_status()),
-                  ('codex', codex, live_usage.usage_status())]
+                  ('codex', live, live_usage.usage_status())]
         if antigravity.gemini_usage_available():
             checks.append(('gemini', gemini, antigravity.gemini_usage_status()))
         for agent, report, status in checks:
@@ -2323,21 +2344,20 @@ def usage_summary(now=None, live_age=None, wait=True):
                 checked = 0
             fresh = ((checked and now - checked < live_age)
                      or (report is not None and report.get('reported_at') is not None and now - report['reported_at'] < live_age))
+            if agent == 'codex' and fresh and not error and live_age > CODEX_ACTIVITY_AGE:
+                asked = max(checked or 0, report['reported_at'] if report is not None else 0)
+                shown = codex['reported_at'] if codex is not None else 0
+                if other_at > max(asked, shown) and now - asked >= CODEX_ACTIVITY_AGE:
+                    fresh, codex_age = False, CODEX_ACTIVITY_AGE
             due |= not fresh
         if due and _usage_refresh_lock.acquire(blocking=False):
             try:
-                threading.Thread(target=_refresh_plan_usage, args=(live_age,), daemon=True).start()
+                threading.Thread(target=_refresh_plan_usage, args=(live_age, codex_age), daemon=True).start()
             except RuntimeError:
                 _usage_refresh_lock.release()
                 raise
     if claude is None and (switched := saved_accounts.switched_at('claude')):
         claude = _claude_account_usage(switched)
-    saved = _saved_codex_usage()
-    windows, reported = recent_rates()
-    rollout = live_usage.snapshot(windows, plan_usage.epoch(reported) or 0, 'saved') if windows else None
-    switched = saved_accounts.switched_at('codex')
-    codex = max((report for report in (codex, saved, rollout) if report is not None and report['reported_at'] >= switched),
-                key=lambda report: report['reported_at'], default=None)
     claude, codex, gemini = (dict(report, windows=plan_usage.current_windows(report['windows'], now))
                              if report is not None else None for report in (claude, codex, gemini))
     return {'claude': claude, 'codex': codex, 'gemini': gemini, 'accounts': accounts.summary(), 'live_errors': errors}

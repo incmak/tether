@@ -797,7 +797,7 @@ class BackendTests(unittest.TestCase):
             workers.append(worker)
             return worker
 
-        def refresh(age):
+        def refresh(age, codex_age=None):
             started.set()
             release.wait(5)
 
@@ -817,7 +817,7 @@ class BackendTests(unittest.TestCase):
                 self.assertIsNone(summary['gemini'])
                 self.assertTrue(started.wait(5))
                 self.assertEqual(len(workers), 1)
-                check.assert_called_once_with(600)
+                check.assert_called_once_with(600, None)
             finally:
                 release.set()
                 for worker in workers:
@@ -899,7 +899,7 @@ class BackendTests(unittest.TestCase):
             workers.append(worker)
             return worker
 
-        def refresh(age):
+        def refresh(age, codex_age=None):
             self.assertEqual(age, 600)
             started.set()
             release.wait(5)
@@ -921,7 +921,7 @@ class BackendTests(unittest.TestCase):
                 self.assertTrue(workers[0].is_alive())
                 self.assertEqual(server.usage_summary(now=701, live_age=600, wait=False)['claude'], cached)
                 self.assertEqual(len(workers), 1)
-                check.assert_called_once_with(600)
+                check.assert_called_once_with(600, None)
             finally:
                 release.set()
                 for worker in workers:
