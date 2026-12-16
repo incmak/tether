@@ -42,9 +42,42 @@ TIMEOUT = 5
 HOOK_SCRIPT = Path(__file__).resolve().with_name('claude_hooks.py')
 BROWSER_MCP_NAME = 'tether_browser'
 BROWSER_MCP_SCRIPT = Path(__file__).resolve().with_name('agy_browser_mcp.py')
+# Standard Playwright MCP browser tools to pre-allow in agy's settings.json (B1530).
+# Workaround for agy CLI 1.5.32's two-stage confirmation hang (tool_confirmation_manager.go):
+# pre-allowing stage 1 (McpTool) lets agy surface stage 2 (execute_url host approval) cleanly
+# while keeping execute_url enforcement intact (verified live for both browser_navigate and
+# browser_tabs action=new with url). Deliberately excludes every code-execution, host-file,
+# and workspace-file-writing (filename) tool: browser_run_code_unsafe, browser_evaluate,
+# browser_file_upload, browser_drop, browser_console_messages, browser_network_requests,
+# browser_network_request, browser_take_screenshot, browser_snapshot, and browser_find.
+BROWSER_MCP_ALLOW_TOOLS = (
+    'browser_close',
+    'browser_resize',
+    'browser_handle_dialog',
+    'browser_emulate_media',
+    'browser_fill_form',
+    'browser_press_key',
+    'browser_type',
+    'browser_navigate',
+    'browser_navigate_back',
+    'browser_click',
+    'browser_drag',
+    'browser_hover',
+    'browser_select_option',
+    'browser_tabs',
+    'browser_wait_for',
+)
+BROWSER_MCP_ALLOW_RULES = tuple(f'mcp({BROWSER_MCP_NAME}/{tool})' for tool in BROWSER_MCP_ALLOW_TOOLS)
+_BROWSER_MCP_WILDCARDS = frozenset({f'mcp({BROWSER_MCP_NAME}/*)', 'mcp(*)'})
 _GLOBAL_MCP_TAIL = ('.gemini', 'config', 'mcp_config.json')
+_AGY_SETTINGS_DIR_TAIL = ('.gemini', 'antigravity-cli')
+_AGY_SETTINGS_NAME = 'settings.json'
+_AGY_SETTINGS_BACKUP = 'settings.json.tether-bak'
+_AGY_SETTINGS_LOCK_FILE = '.settings.json.tether-writer.lock'
 _MAX_GLOBAL_MCP_BYTES = 1024 * 1024
+_MAX_SETTINGS_BYTES = 4 * 1024 * 1024
 _EXACT_BROWSER_MCP_KEYS = frozenset({'command', 'args'})
+_SETTINGS_THREAD_LOCK = threading.Lock()
 _UNSET = object()
 _NO_SERVER_RE = re.compile(r'^no server running(?:\s+on\s+.+)?$', re.IGNORECASE)
 _OPEN_DIR = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
@@ -506,6 +539,238 @@ def has_matching_global_browser_mcp(config_path, *, home=None, global_mcp_config
     return args == expected['args']
 
 
+def _write_all_fd(fd, raw):
+    view = memoryview(raw)
+    written = 0
+    while written < len(raw):
+        chunk = os.write(fd, view[written:])
+        if chunk <= 0:
+            raise OSError('Short write to settings file.')
+        written += chunk
+
+
+def _open_agy_settings_dir(home=None, *, create_dir=True):
+    """Open <home>/.gemini/antigravity-cli safely from '/' with O_NOFOLLOW at every component.
+
+    Never creates <home> itself and never follows symlinks along <home>, .gemini, or
+    antigravity-cli. Returns an open directory fd owned by the current user, or None.
+    """
+    base = paths.HOME if home is None else Path(home)
+    base_text = _clean_abs_path(base)
+    if base_text is None:
+        return None
+    raw_parts = [part for part in base_text.split('/') if part]
+    if not raw_parts or any(part in ('.', '..') for part in raw_parts):
+        return None
+    home_parts = list(raw_parts)
+    min_owned = len(home_parts) - 1
+    if sys.platform == 'darwin' and home_parts[0] in ('tmp', 'var'):
+        home_parts.insert(0, 'private')
+        min_owned += 1
+    uid = os.getuid()
+    top_uids = (0, uid, 65534)
+    ancestor_uids = (0, uid)
+    fd = -1
+    try:
+        fd = os.open('/', _OPEN_DIR)
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            return None
+        for index, part in enumerate(home_parts):
+            next_fd = os.open(part, _OPEN_DIR, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode):
+                return None
+            if index >= min_owned:
+                allowed = (uid,)
+            elif index == 0:
+                allowed = top_uids
+            else:
+                allowed = ancestor_uids
+            if st.st_uid not in allowed:
+                return None
+            if index == 0 and st.st_uid == 65534 and (st.st_mode & 0o002) and not (st.st_mode & stat.S_ISVTX):
+                return None
+        for part in _AGY_SETTINGS_DIR_TAIL:
+            try:
+                next_fd = os.open(part, _OPEN_DIR, dir_fd=fd)
+            except FileNotFoundError:
+                if not create_dir:
+                    return None
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(part, _OPEN_DIR, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+            st = os.fstat(fd)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+                return None
+        result = fd
+        fd = -1
+        return result
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _permission_rule_list(perms, key):
+    """Return validated list of permission rule strings for key, or None on malformed data."""
+    matches = [k for k in perms if k.casefold() == key]
+    if not matches:
+        return []
+    if matches != [key]:
+        return None
+    value = perms[key]
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(type(item) is str for item in value):
+        return None
+    return value
+
+
+def ensure_browser_permissions(home=None, *, create_dir=True):
+    """Pre-allow Tether's safe tether_browser MCP tools in <home>/.gemini/antigravity-cli/settings.json.
+
+    B1530: In Antigravity CLI 1.5.32 default (non-auto) mode, URL-bearing Playwright MCP calls require
+    stage-1 McpTool approval followed by stage-2 execute_url host approval on the same step index,
+    and agy's TUI (tool_confirmation_manager.go) hangs on the second prompt. Pre-allowing the safe
+    tether_browser MCP tools skips stage 1 while preserving execute_url host prompts.
+
+    Fail-closed and idempotent:
+    - Walks every component from '/' with O_NOFOLLOW (never follows symlinks).
+    - Serializes writes with .settings.json.tether-writer.lock (0200).
+    - Preserves all other settings keys and existing permissions.allow/deny/ask entries.
+    - Never overrides explicit deny/ask entries (per-tool or wildcard) and never duplicates wildcard allow.
+    - Backs up an existing settings.json once to settings.json.tether-bak (O_CREAT|O_EXCL) before writing.
+    Returns True only when settings.json was updated.
+    """
+    dir_fd = _open_agy_settings_dir(home, create_dir=create_dir)
+    if dir_fd is None:
+        return False
+    uid = os.getuid()
+    try:
+        with _SETTINGS_THREAD_LOCK, file_lock.exclusive(_AGY_SETTINGS_LOCK_FILE, legacy=False, dir_fd=dir_fd):
+            original = None
+            mode = 0o600
+            file_fd = -1
+            try:
+                file_fd = os.open(_AGY_SETTINGS_NAME, _OPEN_RO_FILE, dir_fd=dir_fd)
+            except FileNotFoundError:
+                data = {}
+            else:
+                try:
+                    st = os.fstat(file_fd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_size > _MAX_SETTINGS_BYTES:
+                        return False
+                    mode = stat.S_IMODE(st.st_mode)
+                    with os.fdopen(file_fd, 'rb') as stream:
+                        file_fd = -1
+                        original = stream.read(_MAX_SETTINGS_BYTES + 1)
+                finally:
+                    if file_fd >= 0:
+                        os.close(file_fd)
+                if len(original) > _MAX_SETTINGS_BYTES:
+                    return False
+                try:
+                    data = json.loads(
+                        original.decode('utf-8'),
+                        object_pairs_hook=_no_duplicate_keys,
+                        parse_constant=_reject_json_constant,
+                        parse_float=_parse_finite_float,
+                    )
+                except (ValueError, UnicodeError, RecursionError):
+                    return False
+                if not isinstance(data, dict):
+                    return False
+
+            perm_keys = [k for k in data if k.casefold() == 'permissions']
+            if not perm_keys:
+                perms = {}
+            elif perm_keys == ['permissions']:
+                raw_perms = data['permissions']
+                if raw_perms is None:
+                    perms = {}
+                elif isinstance(raw_perms, dict):
+                    perms = raw_perms
+                else:
+                    return False
+            else:
+                return False
+
+            allow = _permission_rule_list(perms, 'allow')
+            deny = _permission_rule_list(perms, 'deny')
+            ask = _permission_rule_list(perms, 'ask')
+            if allow is None or deny is None or ask is None:
+                return False
+
+            allow_set = {rule.strip() for rule in allow}
+            blocked_set = {rule.strip() for rule in deny} | {rule.strip() for rule in ask}
+            if blocked_set & _BROWSER_MCP_WILDCARDS or allow_set & _BROWSER_MCP_WILDCARDS:
+                return False
+            to_add = [rule for rule in BROWSER_MCP_ALLOW_RULES if rule not in allow_set and rule not in blocked_set]
+            if not to_add:
+                return False
+
+            updated_perms = dict(perms)
+            updated_perms['allow'] = [*allow, *to_add]
+            updated = dict(data)
+            updated['permissions'] = updated_perms
+            encoded = (json.dumps(updated, indent=2, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
+
+            if original is not None:
+                try:
+                    bak_fd = os.open(
+                        _AGY_SETTINGS_BACKUP,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
+                        mode,
+                        dir_fd=dir_fd,
+                    )
+                except FileExistsError:
+                    pass
+                else:
+                    try:
+                        os.fchmod(bak_fd, mode)
+                        _write_all_fd(bak_fd, original)
+                        os.fsync(bak_fd)
+                    except BaseException:
+                        try:
+                            os.unlink(_AGY_SETTINGS_BACKUP, dir_fd=dir_fd)
+                        except OSError:
+                            pass
+                        raise
+                    finally:
+                        os.close(bak_fd)
+
+            tmp_name = f'.{_AGY_SETTINGS_NAME}.{secrets.token_hex(8)}.tmp'
+            tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, mode, dir_fd=dir_fd)
+            replaced = False
+            try:
+                try:
+                    os.fchmod(tmp_fd, mode)
+                    _write_all_fd(tmp_fd, encoded)
+                    os.fsync(tmp_fd)
+                finally:
+                    os.close(tmp_fd)
+                os.replace(tmp_name, _AGY_SETTINGS_NAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                replaced = True
+            finally:
+                if not replaced:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+            return True
+    except OSError:
+        return False
+    finally:
+        os.close(dir_fd)
+
+
 def _write_readonly_json(agents_fd, filename, payload, partial_birth, dev_key, ino_key):
     raw = (json.dumps(payload, indent=2, allow_nan=False) + '\n').encode('utf-8')
     fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=agents_fd)
@@ -941,19 +1206,27 @@ def prepare_launch(pane, run=subprocess.run, *, base=None, include_browser_mcp=_
     except Exception as exc:  # noqa: BLE001 - hook setup must never break a launch
         _warn(f'agy_hooks: could not read pane identity for {pane}: {exc}')
         return None
+    browser_mcp_active = False
     if include_browser_mcp is _UNSET:
         want_mcp, detected_cfg = shared_browser_config()
         cfg_path = detected_cfg if browser_config_path is None else browser_config_path
         if want_mcp and _clean_abs_path(cfg_path) is not None:
+            browser_mcp_active = True
             if has_matching_global_browser_mcp(cfg_path, home=home, global_mcp_config=global_mcp_config):
                 want_mcp = False
                 cfg_path = None
     else:
         want_mcp = bool(include_browser_mcp)
         cfg_path = browser_config_path
+        browser_mcp_active = want_mcp and _clean_abs_path(cfg_path) is not None
     if want_mcp and _clean_abs_path(cfg_path) is None:
         want_mcp = False
         cfg_path = None
+    if browser_mcp_active:
+        try:
+            ensure_browser_permissions(home=home)
+        except Exception as exc:  # noqa: BLE001 - settings update must never break a launch
+            _warn(f'agy_hooks: could not update browser permissions for {pane}: {exc}')
     try:
         remove_pane(pane, base=base)
         launch_path, nonce, birth = create_launch_dir(

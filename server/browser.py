@@ -228,6 +228,10 @@ class Connection:
             self.pending_sessions.pop(ident, None)
             return self.waiting.pop(ident, None)
 
+    def cancel(self, ident):
+        """Drop a pending forwarded callback if no reply has arrived yet. Return True if removed."""
+        return self._pop_waiting(ident) is not None
+
     def register_sink(self, session, sink):
         # A sink update is a single dict operation. The reader must never wait on a pipe writer.
         self.sinks[session] = sink

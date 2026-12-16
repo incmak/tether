@@ -5,11 +5,13 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -1691,6 +1693,267 @@ class AgyBrowserMcpTests(unittest.TestCase):
                 agy_hooks.mcp_payload(config_path=cfg_path),
             )
             self.assertEqual(gemini_mcp.read_text(encoding='utf-8'), mismatched)
+
+
+class AgyBrowserPermissionsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix='tether-agy-perms-'))
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+        self.root = self.tmp / 'hooks'
+        self.cache = self.tmp / 'cache'
+        self.cache.mkdir(mode=0o700)
+        self.enterContext(patch.object(paths, 'CACHE', self.cache))
+        self.enterContext(patch.object(paths, 'agy_hooks', return_value=self.root))
+        self.enterContext(patch.object(agy_hooks.procinfo, 'start_ticks', return_value='4242'))
+
+    def _settings_path(self, home):
+        return home / '.gemini' / 'antigravity-cli' / 'settings.json'
+
+    def test_preallows_safe_tools_preserves_other_entries_backs_up_once_and_is_idempotent(self):
+        home = self.tmp / 'home'
+        settings = self._settings_path(home)
+        settings.parent.mkdir(parents=True, mode=0o700)
+        original_data = {
+            'allowNonWorkspaceAccess': True,
+            'model': 'Gemini 4 Neon (Medium)',
+            'permissions': {
+                'allow': [
+                    'mcp(scrut/scrut_get_active_workspace)',
+                    'command(git status)',
+                    'mcp(tether_browser/browser_tabs)',
+                ],
+                'deny': ['command(rm -rf /)'],
+            },
+            'statusLine': {'type': 'command', 'command': '/usr/bin/python3 status.py', 'enabled': True},
+            'trustedWorkspaces': ['/srv/proj', '/srv/café'],
+        }
+        original_raw = json.dumps(original_data, indent=2, ensure_ascii=False) + '\n'
+        settings.write_text(original_raw, encoding='utf-8')
+        os.chmod(settings, 0o640)
+        existing_before_tether = settings.with_name('settings.json.before-tether')
+        existing_before_tether.write_text('{"older": true}\n', encoding='utf-8')
+
+        self.assertTrue(agy_hooks.ensure_browser_permissions(home=home))
+
+        # Backup created with exact original bytes and mode; existing .before-tether untouched.
+        backup = settings.with_name('settings.json.tether-bak')
+        self.assertTrue(backup.is_file())
+        self.assertEqual(backup.read_text(encoding='utf-8'), original_raw)
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o640)
+        self.assertEqual(existing_before_tether.read_text(encoding='utf-8'), '{"older": true}\n')
+
+        # Updated settings preserves mode, all other keys, existing allow order, and deny.
+        self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o640)
+        updated = json.loads(settings.read_text(encoding='utf-8'))
+        self.assertEqual(updated['allowNonWorkspaceAccess'], True)
+        self.assertEqual(updated['model'], 'Gemini 4 Neon (Medium)')
+        self.assertEqual(updated['statusLine'], original_data['statusLine'])
+        self.assertEqual(updated['trustedWorkspaces'], original_data['trustedWorkspaces'])
+        self.assertEqual(updated['permissions']['deny'], ['command(rm -rf /)'])
+        allow = updated['permissions']['allow']
+        self.assertEqual(allow[:3], original_data['permissions']['allow'])
+        # No duplicates of pre-existing browser_tabs rule.
+        self.assertEqual(allow.count('mcp(tether_browser/browser_tabs)'), 1)
+        self.assertEqual(len(agy_hooks.BROWSER_MCP_ALLOW_TOOLS), 15)
+        for rule in agy_hooks.BROWSER_MCP_ALLOW_RULES:
+            self.assertIn(rule, allow)
+        # Code-execution, host-file-upload, and workspace-file-writing (filename) tools stay excluded.
+        for excluded in (
+            'browser_run_code_unsafe',
+            'browser_evaluate',
+            'browser_file_upload',
+            'browser_drop',
+            'browser_console_messages',
+            'browser_network_requests',
+            'browser_network_request',
+            'browser_take_screenshot',
+            'browser_snapshot',
+            'browser_find',
+        ):
+            self.assertNotIn(f'mcp(tether_browser/{excluded})', allow)
+        self.assertNotIn('mcp(tether_browser/*)', allow)
+        self.assertNotIn('mcp(*)', allow)
+
+        # Second call is strictly idempotent (no rewrite, same inode/mtime, backup unchanged).
+        before_stat = settings.stat()
+        self.assertFalse(agy_hooks.ensure_browser_permissions(home=home))
+        after_stat = settings.stat()
+        self.assertEqual((before_stat.st_ino, before_stat.st_mtime_ns), (after_stat.st_ino, after_stat.st_mtime_ns))
+
+        # Even if a rule is later removed and re-added, the original backup is never overwritten.
+        updated['permissions']['allow'].remove('mcp(tether_browser/browser_navigate)')
+        settings.write_text(json.dumps(updated, indent=2) + '\n', encoding='utf-8')
+        self.assertTrue(agy_hooks.ensure_browser_permissions(home=home))
+        self.assertEqual(backup.read_text(encoding='utf-8'), original_raw)
+
+    def test_respects_deny_ask_and_wildcard_rules(self):
+        # 1. Per-tool deny and ask entries are never overridden.
+        home1 = self.tmp / 'home-deny-ask'
+        s1 = self._settings_path(home1)
+        s1.parent.mkdir(parents=True)
+        s1.write_text(json.dumps({
+            'permissions': {
+                'allow': [],
+                'deny': ['mcp(tether_browser/browser_click)'],
+                'ask': ['mcp(tether_browser/browser_close)'],
+            },
+        }), encoding='utf-8')
+        self.assertTrue(agy_hooks.ensure_browser_permissions(home=home1))
+        d1 = json.loads(s1.read_text(encoding='utf-8'))
+        self.assertIn('mcp(tether_browser/browser_navigate)', d1['permissions']['allow'])
+        self.assertNotIn('mcp(tether_browser/browser_click)', d1['permissions']['allow'])
+        self.assertNotIn('mcp(tether_browser/browser_close)', d1['permissions']['allow'])
+        self.assertFalse(agy_hooks.ensure_browser_permissions(home=home1))
+
+        # 2. Wildcard deny, ask, or allow suppresses writing individual entries.
+        for section in ('deny', 'ask', 'allow'):
+            for rule in ('mcp(tether_browser/*)', 'mcp(*)'):
+                home2 = self.tmp / f'home-wc-{section}-{len(rule)}'
+                s2 = self._settings_path(home2)
+                s2.parent.mkdir(parents=True)
+                raw = json.dumps({'permissions': {section: [rule]}}) + '\n'
+                s2.write_text(raw, encoding='utf-8')
+                self.assertFalse(agy_hooks.ensure_browser_permissions(home=home2))
+                self.assertEqual(s2.read_text(encoding='utf-8'), raw)
+                self.assertFalse(s2.with_name('settings.json.tether-bak').exists())
+
+    def test_missing_settings_creates_file_when_allowed_and_skips_when_create_dir_false(self):
+        home = self.tmp / 'fresh-home'
+        home.mkdir()
+        self.assertFalse(agy_hooks.ensure_browser_permissions(home=home, create_dir=False))
+        self.assertFalse((home / '.gemini').exists())
+
+        self.assertTrue(agy_hooks.ensure_browser_permissions(home=home, create_dir=True))
+        settings = self._settings_path(home)
+        self.assertTrue(settings.is_file())
+        self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o600)
+        self.assertFalse(settings.with_name('settings.json.tether-bak').exists())
+        data = json.loads(settings.read_text(encoding='utf-8'))
+        self.assertEqual(data['permissions']['allow'], list(agy_hooks.BROWSER_MCP_ALLOW_RULES))
+        self.assertFalse(agy_hooks.ensure_browser_permissions(home=home))
+
+    def test_refuses_symlinks_traversal_and_malformed_json_without_writing(self):
+        real_home = self.tmp / 'real-home'
+        real_settings = self._settings_path(real_home)
+        real_settings.parent.mkdir(parents=True)
+        real_raw = '{"model": "keep"}\n'
+        real_settings.write_text(real_raw, encoding='utf-8')
+
+        # 1. Symlinked home, .gemini, antigravity-cli, or settings.json
+        sym_home = self.tmp / 'sym-home'
+        sym_home.symlink_to(real_home)
+        self.assertFalse(agy_hooks.ensure_browser_permissions(home=sym_home))
+
+        sym_gemini = self.tmp / 'sym-gemini'
+        sym_gemini.mkdir()
+        (sym_gemini / '.gemini').symlink_to(real_home / '.gemini')
+        self.assertFalse(agy_hooks.ensure_browser_permissions(home=sym_gemini))
+
+        sym_cli = self.tmp / 'sym-cli'
+        (sym_cli / '.gemini').mkdir(parents=True)
+        (sym_cli / '.gemini' / 'antigravity-cli').symlink_to(real_settings.parent)
+        self.assertFalse(agy_hooks.ensure_browser_permissions(home=sym_cli))
+
+        sym_file = self.tmp / 'sym-file'
+        self._settings_path(sym_file).parent.mkdir(parents=True)
+        self._settings_path(sym_file).symlink_to(real_settings)
+        self.assertFalse(agy_hooks.ensure_browser_permissions(home=sym_file))
+
+        # 2. Traversal path
+        self.assertFalse(agy_hooks.ensure_browser_permissions(home=Path(f'{real_home}/../real-home')))
+        self.assertEqual(real_settings.read_text(encoding='utf-8'), real_raw)
+
+        # 3. Malformed / ambiguous JSON or bad field shapes
+        bad_payloads = [
+            '{not json',
+            '[]',
+            '{"permissions": {"allow": []}, "permissions": {"allow": []}}',
+            '{"permissions": {"allow": [NaN]}}',
+            '{"Permissions": {"allow": []}}',
+            '{"permissions": "bad"}',
+            '{"permissions": {"Allow": []}}',
+            '{"permissions": {"allow": "not-a-list"}}',
+            '{"permissions": {"allow": [123]}}',
+            '{"permissions": {"deny": {"k": "v"}}}',
+        ]
+        for idx, raw in enumerate(bad_payloads):
+            bad_home = self.tmp / f'bad-{idx}'
+            s = self._settings_path(bad_home)
+            s.parent.mkdir(parents=True)
+            s.write_text(raw, encoding='utf-8')
+            self.assertFalse(agy_hooks.ensure_browser_permissions(home=bad_home), msg=raw)
+            self.assertEqual(s.read_text(encoding='utf-8'), raw)
+            self.assertFalse(s.with_name('settings.json.tether-bak').exists())
+
+    def test_prepare_launch_updates_settings_for_per_launch_and_b1446_global_but_not_when_browser_off(self):
+        cfg_path = self.tmp / 'agent-browser.json'
+        expected = agy_hooks.mcp_payload(cfg_path)['mcpServers'][agy_hooks.BROWSER_MCP_NAME]
+
+        def run_for(pane):
+            def _run(argv, **kwargs):
+                if 'display-message' in argv:
+                    return _ok(f'{pane}\t1000\n')
+                return _ok()
+            return _run
+
+        proxy_on = SimpleNamespace(stopped=False, owner=True, config_path=cfg_path, availability=lambda: (True, None))
+        proxy_off = SimpleNamespace(stopped=False, owner=True, config_path=cfg_path, availability=lambda: (False, 'off'))
+
+        # 1. Per-launch mcp_config.json path pre-allows tether_browser tools.
+        home1 = self.tmp / 'launch-per'
+        home1.mkdir()
+        with patch.object(browser_cdp, 'PROXY', proxy_on):
+            launch1 = agy_hooks.prepare_launch('%91', run=run_for('%91'), base=self.root, home=home1)
+        self.assertIsNotNone(launch1)
+        self.assertTrue((launch1 / '.agents' / 'mcp_config.json').is_file())
+        data1 = json.loads(self._settings_path(home1).read_text(encoding='utf-8'))
+        self.assertIn('mcp(tether_browser/browser_navigate)', data1['permissions']['allow'])
+
+        # 2. B1446 matching global mcp_config.json skips duplicate mcp_config.json AND still pre-allows tools.
+        home2 = self.tmp / 'launch-global'
+        mcp2 = home2 / '.gemini' / 'config' / 'mcp_config.json'
+        mcp2.parent.mkdir(parents=True)
+        mcp2.write_text(json.dumps({'mcpServers': {agy_hooks.BROWSER_MCP_NAME: expected}}) + '\n', encoding='utf-8')
+        with patch.object(browser_cdp, 'PROXY', proxy_on):
+            launch2 = agy_hooks.prepare_launch('%92', run=run_for('%92'), base=self.root, home=home2)
+        self.assertIsNotNone(launch2)
+        self.assertFalse((launch2 / '.agents' / 'mcp_config.json').exists())
+        data2 = json.loads(self._settings_path(home2).read_text(encoding='utf-8'))
+        self.assertIn('mcp(tether_browser/browser_navigate)', data2['permissions']['allow'])
+
+        # 3. Shared browser disabled does NOT touch settings.json.
+        home3 = self.tmp / 'launch-off'
+        home3.mkdir()
+        with patch.object(browser_cdp, 'PROXY', proxy_off):
+            launch3 = agy_hooks.prepare_launch('%93', run=run_for('%93'), base=self.root, home=home3)
+        self.assertIsNotNone(launch3)
+        self.assertFalse(self._settings_path(home3).exists())
+
+    def test_browser_api_enable_updates_agy_settings_when_installed(self):
+        import io
+        import browser_api
+        home = self.tmp / 'api-home'
+        home.mkdir()
+        payload = json.dumps({'enabled': True}).encode('utf-8')
+        responses = []
+        handler = SimpleNamespace(
+            path=browser_api.PREFIX + 'agents',
+            headers={'Content-Length': str(len(payload))},
+            rfile=io.BytesIO(payload),
+            respond=lambda code, body: responses.append((code, body)),
+        )
+        fake_proxy = SimpleNamespace(
+            url='ws://127.0.0.1:29999/cdp/tok',
+            set_enabled=lambda enabled: {'enabled': bool(enabled), 'available': True},
+            state=lambda: {'enabled': True, 'available': True},
+        )
+        fake_setup = SimpleNamespace(status=lambda: {'claude': 'ok', 'codex': 'none'}, stale_panes=lambda _u: [])
+        with patch.object(paths, 'HOME', home), \
+                patch.object(provider, 'agy_binary', return_value='/usr/bin/agy'):
+            browser_api.post(handler, the_browser=SimpleNamespace(), the_proxy=fake_proxy, the_setup=fake_setup)
+        self.assertEqual(responses[0][0], 200)
+        data = json.loads(self._settings_path(home).read_text(encoding='utf-8'))
+        self.assertIn('mcp(tether_browser/browser_navigate)', data['permissions']['allow'])
 
 
 if __name__ == '__main__':

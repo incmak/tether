@@ -24,7 +24,16 @@ if _HERE not in sys.path:
 import agent_browser_cli
 
 PLAYWRIGHT_COMMAND = 'npx'
-PLAYWRIGHT_ARGS = ('-y', '@playwright/mcp@latest')
+CDP_TIMEOUT_MS = 45000
+NAVIGATION_TIMEOUT_MS = 30000
+ACTION_TIMEOUT_MS = 5000
+PLAYWRIGHT_ARGS = (
+    '-y',
+    '@playwright/mcp@latest',
+    '--cdp-timeout', str(CDP_TIMEOUT_MS),
+    '--timeout-navigation', str(NAVIGATION_TIMEOUT_MS),
+    '--timeout-action', str(ACTION_TIMEOUT_MS),
+)
 ENV_PREFIX = 'PLAYWRIGHT_MCP_'
 ENV_VAR = 'PLAYWRIGHT_MCP_CDP_ENDPOINT'
 _TOKEN_RE = re.compile(r'^[A-Za-z0-9_-]{43}$')

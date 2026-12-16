@@ -537,6 +537,7 @@ class ProxyTests(unittest.TestCase):
     def test_browser_stop_closes_clients_with_1011_and_idle_watcher_sees_busy(self):
         self.proxy.browser_stopped()
         self.assertEqual(self.client.transport.closes, [1011])
+        self.assertEqual(self.client.transport.close_reasons, ['The browser stopped.'])
         self.assertTrue(self.proxy.busy())
         self.browser.used = -browser.IDLE_SECONDS * 2
         with patch.object(self.browser.idle_stop, 'wait', side_effect=[False, RuntimeError('end watch')]), \
@@ -545,6 +546,189 @@ class ProxyTests(unittest.TestCase):
                 self.browser._watch(self.browser.idle_stop)
             stop.assert_not_called()
         self.assertGreater(self.browser.used, 0)
+
+    def test_stalled_forwarded_command_times_out_once_and_clears_conn_waiting(self):
+        target = self.request('Target.createTarget')['result']['targetId']
+        session = self.request('Target.attachToTarget', {'targetId': target, 'flatten': True})['result']['sessionId']
+        self.client.command_timeout = 0.05
+        stalled = []
+        original_forward = self.browser.conn.forward
+
+        def stall_eval(message, reply):
+            if message.get('method') == 'Runtime.evaluate':
+                # Register in conn.waiting like a real unanswered pipe command, without sending to FakeChrome.
+                with self.browser.conn.lock:
+                    self.browser.conn.next_id += 1
+                    ident = self.browser.conn.next_id
+                    with self.browser.conn.pending_lock:
+                        self.browser.conn.waiting[ident] = reply
+                        self.browser.conn.pending_sessions[ident] = message.get('sessionId')
+                stalled.append((ident, reply))
+                return ident
+            return original_forward(message, reply)
+
+        with patch.object(self.browser.conn, 'forward', side_effect=stall_eval):
+            reply = self.request('Runtime.evaluate', {'expression': '1+1'}, session=session)
+        self.assertEqual(reply['sessionId'], session)
+        self.assertIn('timed out', reply['error']['message'].lower())
+        self.assertIn('Runtime.evaluate', reply['error']['message'])
+        self.assertEqual(len(stalled), 1)
+        pipe_id, _ = stalled[0]
+        with self.browser.conn.pending_lock:
+            self.assertNotIn(pipe_id, self.browser.conn.waiting)
+            self.assertNotIn(pipe_id, self.browser.conn.pending_sessions)
+        # A late Chromium reply for the cancelled pipe id must not send a second reply to the client.
+        before = len(self.client.transport.messages)
+        self.browser.conn._dispatch(json.dumps({'id': pipe_id, 'result': {'value': 2}}).encode())
+        self.assertEqual(len(self.client.transport.messages), before)
+        # Transport is also closed with 1011 so Playwright aborts waits that swallow single CDP errors and reconnects.
+        self.assertEqual(self.client.transport.closes, [1011])
+        self.assertIn('Runtime.evaluate', self.client.transport.close_reasons[0])
+
+    def _stall_forward(self, methods):
+        stalled = []
+        original_forward = self.browser.conn.forward
+
+        def wrapped(message, reply):
+            if message.get('method') in methods:
+                with self.browser.conn.lock:
+                    self.browser.conn.next_id += 1
+                    ident = self.browser.conn.next_id
+                    with self.browser.conn.pending_lock:
+                        self.browser.conn.waiting[ident] = reply
+                        self.browser.conn.pending_sessions[ident] = message.get('sessionId')
+                stalled.append((ident, message))
+                return ident
+            return original_forward(message, reply)
+
+        return stalled, wrapped
+
+    def test_open_js_dialog_pauses_session_deadlines_and_rearms_on_close(self):
+        target = self.request('Target.createTarget')['result']['targetId']
+        session = self.request('Target.attachToTarget', {'targetId': target, 'flatten': True})['result']['sessionId']
+        self.client.command_timeout = 0.06
+        stalled, wrapped = self._stall_forward({'Input.dispatchMouseEvent', 'Runtime.evaluate', 'Page.captureScreenshot'})
+
+        with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+            self.client.handle({'id': 501, 'sessionId': session, 'method': 'Input.dispatchMouseEvent',
+                                'params': {'type': 'mouseReleased', 'x': 10, 'y': 10}})
+            self.client.event({'method': 'Page.javascriptDialogOpening', 'sessionId': session,
+                               'params': {'type': 'alert', 'message': 'hi'}})
+            self.client.handle({'id': 502, 'sessionId': session, 'method': 'Runtime.evaluate',
+                                'params': {'expression': '1+1'}})
+            # Wait well past command_timeout while the dialog is open: neither command times out and socket stays up.
+            time.sleep(0.16)
+            self.assertEqual(self.client.transport.closes, [])
+            replies = {m.get('id'): m for m in self.client.transport.messages if m.get('id') in (501, 502)}
+            self.assertEqual(replies, {})
+
+            # Close the dialog and deliver Chromium's replies for both queued commands.
+            self.client.event({'method': 'Page.javascriptDialogClosed', 'sessionId': session,
+                               'params': {'result': True, 'userInput': ''}})
+            self.browser.conn._dispatch(json.dumps({'id': stalled[0][0], 'result': {}}).encode())
+            self.browser.conn._dispatch(json.dumps({'id': stalled[1][0], 'result': {'result': {'value': 2}}}).encode())
+            replies = {m.get('id'): m for m in self.client.transport.messages if m.get('id') in (501, 502)}
+            self.assertEqual(replies[501]['result'], {})
+            self.assertEqual(replies[502]['result'], {'result': {'value': 2}})
+            self.assertEqual(self.client.transport.closes, [])
+
+            # Once the dialog is closed, a genuinely stalled command on the same session still times out.
+            reply = self.request('Page.captureScreenshot', {}, session=session)
+        self.assertIn('timed out', reply['error']['message'].lower())
+        self.assertEqual(self.client.transport.closes, [1011])
+
+    def test_handle_js_dialog_itself_still_times_out_while_dialog_is_open(self):
+        target = self.request('Target.createTarget')['result']['targetId']
+        session = self.request('Target.attachToTarget', {'targetId': target, 'flatten': True})['result']['sessionId']
+        self.client.command_timeout = 0.05
+        self.client.event({'method': 'Page.javascriptDialogOpening', 'sessionId': session,
+                           'params': {'type': 'alert', 'message': 'stuck'}})
+        _, wrapped = self._stall_forward({'Page.handleJavaScriptDialog'})
+        with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+            reply = self.request('Page.handleJavaScriptDialog', {'accept': True}, session=session)
+        self.assertIn('Page.handleJavaScriptDialog', reply['error']['message'])
+        self.assertEqual(self.client.transport.closes, [1011])
+
+    def test_await_promise_uses_longer_timeout_and_still_bounds_stalls(self):
+        target = self.request('Target.createTarget')['result']['targetId']
+        session = self.request('Target.attachToTarget', {'targetId': target, 'flatten': True})['result']['sessionId']
+        self.client.command_timeout = 0.05
+        self.client.await_promise_timeout = 0.25
+        stalled, wrapped = self._stall_forward({'Runtime.callFunctionOn', 'Runtime.evaluate'})
+        with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+            self.client.handle({'id': 601, 'sessionId': session, 'method': 'Runtime.callFunctionOn',
+                                'params': {'functionDeclaration': 'async () => 42', 'awaitPromise': True}})
+            self.client.handle({'id': 602, 'sessionId': session, 'method': 'Runtime.evaluate',
+                                'params': {'expression': 'new Promise(() => {})', 'awaitPromise': True}})
+            # Survives past command_timeout (0.05s) without dropping the socket.
+            time.sleep(0.11)
+            self.assertEqual(self.client.transport.closes, [])
+            # First promise resolves before await_promise_timeout and returns cleanly.
+            self.browser.conn._dispatch(json.dumps({'id': stalled[0][0], 'result': {'result': {'value': 42}}}).encode())
+            r601 = next(m for m in self.client.transport.messages if m.get('id') == 601)
+            self.assertEqual(r601['result'], {'result': {'value': 42}})
+            self.assertEqual(self.client.transport.closes, [])
+            # Second never-resolving promise still hits await_promise_timeout (0.25s).
+            deadline = time.monotonic() + 1.0
+            while not self.client.transport.closes and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(self.client.transport.closes, [1011])
+        r602 = next(m for m in self.client.transport.messages if m.get('id') == 602)
+        self.assertIn('Runtime.evaluate', r602['error']['message'])
+
+    def test_target_detach_clears_dialog_pause_so_pending_commands_still_time_out(self):
+        target = self.request('Target.createTarget')['result']['targetId']
+        session = self.request('Target.attachToTarget', {'targetId': target, 'flatten': True})['result']['sessionId']
+        self.client.command_timeout = 0.05
+        _, wrapped = self._stall_forward({'Runtime.evaluate'})
+        with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+            self.client.event({'method': 'Page.javascriptDialogOpening', 'sessionId': session,
+                               'params': {'type': 'alert', 'message': 'hi'}})
+            self.client.handle({'id': 701, 'sessionId': session, 'method': 'Runtime.evaluate',
+                                'params': {'expression': '1+1'}})
+            time.sleep(0.09)
+            self.assertEqual(self.client.transport.closes, [])
+            self.client.event({'method': 'Target.detachedFromTarget', 'sessionId': self.client.root,
+                               'params': {'sessionId': session}})
+            deadline = time.monotonic() + 1.0
+            while not self.client.transport.closes and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(self.client.transport.closes, [1011])
+
+    def test_cleanup_cancels_pending_forwarded_commands_and_stops_reaper(self):
+        self.client.command_timeout = 5.0
+        stalled_ids = []
+        original_forward = self.browser.conn.forward
+
+        def stall_version(message, reply):
+            if message.get('method') == 'Browser.getVersion':
+                with self.browser.conn.lock:
+                    self.browser.conn.next_id += 1
+                    ident = self.browser.conn.next_id
+                    with self.browser.conn.pending_lock:
+                        self.browser.conn.waiting[ident] = reply
+                stalled_ids.append(ident)
+                return ident
+            return original_forward(message, reply)
+
+        with patch.object(self.browser.conn, 'forward', side_effect=stall_version):
+            self.client.handle({'id': 999, 'method': 'Browser.getVersion'})
+        self.assertEqual(len(stalled_ids), 1)
+        reaper = self.client._reaper
+        self.assertIsNotNone(reaper)
+        self.client.cleanup()
+        reaper.join(timeout=2)
+        self.assertFalse(reaper.is_alive())
+        with self.browser.conn.pending_lock:
+            self.assertNotIn(stalled_ids[0], self.browser.conn.waiting)
+
+    def test_browser_stopped_marks_pre_transport_client_aborted(self):
+        pre = cdp.AgentClient(self.proxy, None, '%99')
+        with self.proxy.lock:
+            self.proxy.clients.add(pre)
+        self.addCleanup(pre.cleanup)
+        self.proxy.browser_stopped()
+        self.assertTrue(pre._aborted)
 
     def test_panel_adoption_size_no_emulation_and_panel_close_keeps_context(self):
         target = self.request('Target.createTarget')['result']['targetId']

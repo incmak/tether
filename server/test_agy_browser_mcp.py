@@ -88,7 +88,10 @@ class AgyBrowserMcpLauncherTests(unittest.TestCase):
         self.assertEqual(len(exec_calls), 1)
         exe, argv, child_env = exec_calls[0]
         self.assertEqual(exe, '/usr/bin/npx')
-        self.assertEqual(argv, ['npx', '-y', '@playwright/mcp@latest'])
+        self.assertEqual(argv, ['npx', *agy_browser_mcp.PLAYWRIGHT_ARGS])
+        self.assertIn('--cdp-timeout', argv)
+        self.assertIn('--timeout-navigation', argv)
+        self.assertIn('--timeout-action', argv)
         self.assertEqual(child_env['PLAYWRIGHT_MCP_CDP_ENDPOINT'], proxy.cdp_endpoint)
         self.assertIn('?token=', child_env['PLAYWRIGHT_MCP_CDP_ENDPOINT'])
         self.assertNotIn('PLAYWRIGHT_MCP_CDP_HEADERS', child_env)
@@ -284,10 +287,35 @@ class AgyBrowserMcpLauncherTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn('NON-JSON-JUNK', proc.stdout)
-        self.assertIn('ARGV=-y @playwright/mcp@latest', proc.stdout)
+        expected_args = ' '.join(agy_browser_mcp.PLAYWRIGHT_ARGS)
+        self.assertIn(f'ARGV={expected_args}', proc.stdout)
         self.assertIn(f'CDP={proxy.cdp_endpoint}\n', proc.stdout)
         self.assertIn('CFG=\n', proc.stdout)
         self.assertIn('PORT=\n', proc.stdout)
+
+    def test_passes_bounded_playwright_timeouts_without_token_in_argv(self):
+        proxy, cfg = self._start_proxy('timeouts', enabled=True)
+        exec_calls = []
+        stderr = io.StringIO()
+        rc = agy_browser_mcp.launch(
+            ['--config', str(cfg)],
+            env={'PATH': os.defpath, 'HOME': str(self.tmp)},
+            stderr=stderr,
+            which=lambda name: '/usr/bin/npx' if name == 'npx' else None,
+            exec_fn=lambda exe, argv, child_env: exec_calls.append((exe, argv, child_env)),
+        )
+        self.assertEqual(rc, 0, stderr.getvalue())
+        _, argv, _ = exec_calls[0]
+        flags = {}
+        for index, arg in enumerate(argv):
+            if arg.startswith('--') and index + 1 < len(argv):
+                flags[arg] = int(argv[index + 1])
+        self.assertEqual(flags['--cdp-timeout'], agy_browser_mcp.CDP_TIMEOUT_MS)
+        self.assertEqual(flags['--timeout-navigation'], agy_browser_mcp.NAVIGATION_TIMEOUT_MS)
+        self.assertEqual(flags['--timeout-action'], agy_browser_mcp.ACTION_TIMEOUT_MS)
+        for value in flags.values():
+            self.assertGreater(value, 0)
+        self.assertNotIn(proxy.config['token'], ' '.join(argv))
 
 
 if __name__ == '__main__':

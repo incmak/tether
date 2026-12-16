@@ -38,6 +38,14 @@ MAX_MESSAGE = 32 * 1024 * 1024
 MAX_QUEUED_BYTES = 96 * 1024 * 1024
 MAX_CLIENTS = 8
 TAB_LIMIT = 3
+# Upper bound for any forwarded CDP command so a stalled renderer/pipe never hangs a client forever (B1530).
+COMMAND_TIMEOUT = 60
+# Longer bound for Runtime.evaluate / Runtime.callFunctionOn with awaitPromise=True (long user promises or
+# waitForFunction). Expiry still closes with 1011 because Playwright rewrites plain CDP errors on Runtime calls
+# into "Execution context was destroyed" and retries until the session closes.
+AWAIT_PROMISE_TIMEOUT = 300
+_AWAIT_PROMISE_METHODS = frozenset({'Runtime.evaluate', 'Runtime.callFunctionOn'})
+_DIALOG_UNBLOCK_METHOD = 'Page.handleJavaScriptDialog'
 ENV_NAMES = ('PLAYWRIGHT_MCP_CDP_ENDPOINT', 'TETHER_CDP_URL')
 SESSION_OPTION = '@tether_session'
 # Legacy pane-level options recognized only during the one-time startup migration (never inherited).
@@ -347,6 +355,36 @@ class AgentClient:
         self.known_targets = set()  # retain ids until disconnect to filter destruction events
         self.pending_pages = 0
         self.closed = False
+        self._aborted = False
+        self.command_timeout = COMMAND_TIMEOUT
+        self.await_promise_timeout = AWAIT_PROMISE_TIMEOUT
+        self._clock = time.monotonic
+        self._pending = {}  # pipe ident -> (deadline, timeout, session, method, on_timeout)
+        self._dialog_sessions = set()  # CDP session ids paused by an open JS dialog
+        self._pending_wake = threading.Condition(self.lock)
+        self._reaper = None
+
+    def _timeout_for(self, method, params):
+        base = self.command_timeout
+        if not base or base <= 0:
+            return 0
+        if method in _AWAIT_PROMISE_METHODS and isinstance(params, dict) and params.get('awaitPromise') is True:
+            extra = self.await_promise_timeout
+            return max(base, extra) if extra and extra > 0 else base
+        return base
+
+    def _rearm_session_locked(self, session):
+        if session not in self._dialog_sessions:
+            return
+        self._dialog_sessions.discard(session)
+        now = self._clock()
+        rearmed = False
+        for ident, (_deadline, timeout, entry_session, method, on_timeout) in list(self._pending.items()):
+            if entry_session == session and method != _DIALOG_UNBLOCK_METHOD:
+                self._pending[ident] = (now + timeout, timeout, entry_session, method, on_timeout)
+                rearmed = True
+        if rearmed:
+            self._pending_wake.notify()
 
     def open(self):
         self.proxy.browser.ensure()
@@ -447,23 +485,99 @@ class AgentClient:
             if slot:
                 return
         outgoing = dict(message, params=params, sessionId=session or self.root)
-        completed = threading.Event() if root and method == 'Target.createTarget' else None
+        is_create = root and method == 'Target.createTarget'
+        completed = threading.Event() if is_create else None
+        state = {'done': False, 'ident': None}
+
         def answered(reply):
+            with self.lock:
+                if state['done']:
+                    return
+                state['done'] = True
+                if state['ident'] is not None:
+                    self._pending.pop(state['ident'], None)
             try:
                 self.reply(message, params, root, reply)
             finally:
                 if completed:
                     completed.set()
+
+        def on_timeout(pipe_ident):
+            cancel = getattr(self.conn, 'cancel', None)
+            if callable(cancel) and not cancel(pipe_ident):
+                return
+            with self.lock:
+                if state['done'] or self.closed:
+                    return
+                state['done'] = True
+                if is_create:
+                    self.pending_pages -= 1
+                transport = self.transport
+            if completed:
+                completed.set()
+            if transport:
+                self.error(message, f'Tether browser timed out waiting for Chromium ({method}). Close stuck tabs or retry.')
+                transport.close(1011, f'Timed out waiting for Chromium ({method}).')
+
         try:
-            self.conn.forward(outgoing, answered)
+            ident = self.conn.forward(outgoing, answered)
+            timeout = self._timeout_for(method, params)
+            if not is_create and timeout and timeout > 0:
+                with self.lock:
+                    state['ident'] = ident
+                    if not state['done'] and not self.closed:
+                        if self._reaper is None:
+                            self._reaper = threading.Thread(target=self._reap_timeouts, daemon=True, name='agent-cdp-timeout')
+                            self._reaper.start()
+                        self._pending[ident] = (self._clock() + timeout, timeout, session, method, on_timeout)
+                        self._pending_wake.notify()
             # Serialize page creation per client so discovery events and pending commands cannot double-count a tab.
             if completed and not completed.wait(browser.CALL_TIMEOUT):
-                self.transport.close(1011)
-        except browser.BrowserError:
-            if root and method == 'Target.createTarget':
+                cancel = getattr(self.conn, 'cancel', None)
+                if callable(cancel):
+                    cancel(ident)
                 with self.lock:
-                    self.pending_pages -= 1
-            self.transport.close(1011)
+                    if not state['done']:
+                        state['done'] = True
+                        self.pending_pages -= 1
+                if self.transport:
+                    self.transport.close(1011, 'Timed out opening a browser tab.')
+        except browser.BrowserError:
+            with self.lock:
+                if not state['done']:
+                    state['done'] = True
+                    if is_create:
+                        self.pending_pages -= 1
+            if self.transport:
+                self.transport.close(1011, 'The browser stopped.')
+
+    def _reap_timeouts(self):
+        while True:
+            expired = []
+            with self.lock:
+                while not self.closed and not self._pending:
+                    self._pending_wake.wait()
+                if self.closed:
+                    self._pending.clear()
+                    return
+                now = self._clock()
+                next_deadline = None
+                for ident, entry in list(self._pending.items()):
+                    deadline, _timeout, entry_session, entry_method, _on_timeout = entry
+                    if entry_session in self._dialog_sessions and entry_method != _DIALOG_UNBLOCK_METHOD:
+                        continue
+                    if deadline <= now:
+                        expired.append((ident, self._pending.pop(ident)))
+                    elif next_deadline is None or deadline < next_deadline:
+                        next_deadline = deadline
+                if not expired:
+                    if next_deadline is None:
+                        self._pending_wake.wait()
+                    else:
+                        self._pending_wake.wait(max(0.001, next_deadline - now))
+                    continue
+            for ident, (_, _, _, _, on_timeout) in expired:
+                on_timeout(ident)
 
     def reply(self, original, params, root, reply):
         method = original['method']
@@ -566,13 +680,22 @@ class AgentClient:
             elif method == 'Target.targetDestroyed':
                 if params.get('targetId') not in self.known_targets:
                     return
-                self.targets.pop(params['targetId'], None)
+                destroyed_target = params.get('targetId')
+                self.targets.pop(destroyed_target, None)
+                for sid, tid in list(self.sessions.items()):
+                    if tid == destroyed_target:
+                        self._rearm_session_locked(sid)
             elif method == 'Target.detachedFromTarget':
                 child = params.get('sessionId')
                 if child not in self.sessions:
                     return
                 self.sessions.pop(child)
+                self._rearm_session_locked(child)
                 self.conn.unregister_sink(child)
+            elif method == 'Page.javascriptDialogOpening' and parent:
+                self._dialog_sessions.add(parent)
+            elif method == 'Page.javascriptDialogClosed' and parent:
+                self._rearm_session_locked(parent)
             outgoing = dict(message)
             if parent == self.root:
                 outgoing.pop('sessionId', None)
@@ -583,9 +706,17 @@ class AgentClient:
             if self.closed:
                 return
             self.closed = True
+            pending_idents = list(self._pending)
+            self._pending.clear()
+            self._dialog_sessions.clear()
+            self._pending_wake.notify_all()
             contexts = list(self.contexts)
             sessions = [self.root, *self.sessions]
         if self.conn:
+            cancel = getattr(self.conn, 'cancel', None)
+            if callable(cancel):
+                for ident in pending_idents:
+                    cancel(ident)
             for session in sessions:
                 self.conn.unregister_sink(session)
             for context in contexts:
@@ -961,8 +1092,11 @@ class Proxy:
         with self.lock:
             clients = list(self.clients)
         for client in clients:
-            if client.transport:
-                client.transport.close(1011)
+            with client.lock:
+                client._aborted = True
+                transport = client.transport
+            if transport:
+                transport.close(1011, 'The browser stopped.')
 
     def target_event(self, method, params):
         if method not in ('Target.targetCreated', 'Target.targetInfoChanged', 'Target.targetDestroyed'):
@@ -1198,8 +1332,11 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             self.close_connection = True
             self.connection.settimeout(None)
-            transport = client.transport = Transport(self.connection)
-            if client.closed:
+            transport = Transport(self.connection)
+            with client.lock:
+                client.transport = transport
+                dead = client.closed or client._aborted or (client.conn is not None and client.conn.closed)
+            if dead:
                 raise browser.BrowserError('That connection has ended.')
             for raw in websocket_messages(self.rfile, transport.send):
                 try:
