@@ -444,6 +444,8 @@ It does not run this command; admin permission may be needed.
 
 For manual startup, use the environment variables below.
 For advanced service settings, add `Environment=NAME=value` to a systemd user override and restart the service.
+On macOS, add the variable to `EnvironmentVariables` in `~/Library/LaunchAgents/local.tether.chat.plist` and restart the LaunchAgent.
+Re-applies and release updates keep variables you add there; the installer's own variables are rewritten.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

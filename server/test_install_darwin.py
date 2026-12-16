@@ -234,6 +234,33 @@ class DarwinInstallTests(unittest.TestCase):
         self.assertEqual(self.plist(plan)['EnvironmentVariables']['PATH'], '/opt/homebrew/bin:/usr/local/bin:/usr/bin')
         self.legacy.assert_not_called()
 
+    def edit_chat_env(self, **changes):
+        path = self.units / 'local.tether.chat.plist'
+        data = plistlib.loads(path.read_bytes())
+        data['EnvironmentVariables'].update(changes)
+        path.write_bytes(plistlib.dumps(data))
+
+    def test_hand_added_chat_setting_survives_reapply(self):
+        self.apply(self.plan())
+        self.edit_chat_env(MOBILE_TMUX_ALLOWED_HOSTS='tether.example.com')
+        env = self.plist(self.plan())['EnvironmentVariables']
+        self.assertEqual(env['MOBILE_TMUX_ALLOWED_HOSTS'], 'tether.example.com')
+
+    def test_installer_values_replace_hand_edits_and_conditional_keys_drop(self):
+        self.apply(self.plan())
+        self.edit_chat_env(TMUX_CHAT_DIST='/stale/dist', TETHER_REPO='/stale/repo', TETHER_INSTALL_STATE='/stale/state')
+        env = self.plist(self.plan())['EnvironmentVariables']
+        self.assertEqual(env['TMUX_CHAT_DIST'], str(self.repo / 'ui/dist'))
+        self.assertNotIn('TETHER_REPO', env)
+        self.assertNotIn('TETHER_INSTALL_STATE', env)
+
+    def test_unreadable_chat_plist_keeps_nothing_and_still_plans(self):
+        self.units.mkdir(parents=True)
+        (self.units / 'local.tether.chat.plist').write_text('not a plist')
+        env = self.plist(self.plan())['EnvironmentVariables']
+        self.assertNotIn('MOBILE_TMUX_ALLOWED_HOSTS', env)
+        self.assertEqual(env['MOBILE_TMUX_AUTH'], 'token')
+
     def test_service_file_omits_empty_environment(self):
         data = plistlib.loads(installer.service_file('tether.service', 'Chat', ['python', 'server.py'], {}).encode())
         self.assertNotIn('EnvironmentVariables', data)

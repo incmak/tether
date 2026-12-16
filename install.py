@@ -221,6 +221,28 @@ def legacy_settings(unit, units_dir):
     return port, environment
 
 
+# The installer writes these chat settings only when they are set at install time, so an old copy must not carry over.
+CONDITIONAL_CHAT_ENV = ('TETHER_INSTALL_STATE', 'TETHER_REPO')
+
+
+def installed_environment(units_dir, name):
+    """Settings in an installed LaunchAgent, so a re-apply or release update keeps the ones a user added by hand.
+
+    systemd keeps hand settings in user overrides, which the installer never rewrites, so Linux needs no copy here.
+    """
+    path = unit_path(units_dir, name)
+    if not DARWIN or not path.is_file():
+        return {}
+    try:
+        data = plistlib.loads(path.read_bytes())
+    except (ValueError, OSError):  # plistlib.InvalidFileException is a ValueError
+        return {}
+    environment = data.get('EnvironmentVariables') if isinstance(data, dict) else None
+    if not isinstance(environment, dict):
+        return {}
+    return {key: value for key, value in environment.items() if isinstance(value, str)}
+
+
 def unit_text(description, command, environment, *, oneshot=False, priority=False):
     validate_unit_value(description)
     env = ''.join(f'Environment={quote(key + "=" + str(value))}\n' for key, value in sorted(environment.items()))
@@ -575,9 +597,13 @@ def make_plan(args, repo=ROOT, home=None):
             directory = str(Path(os.environ.get('PREFIX', '/data/data/com.termux/files/usr')) / 'bin')
             if directory not in env['PATH'].split(os.pathsep):
                 env['PATH'] += os.pathsep + directory
-        for key in ('TETHER_INSTALL_STATE', 'TETHER_REPO'):
+        for key in CONDITIONAL_CHAT_ENV:
             if os.environ.get(key):
                 env[key] = os.environ[key]
+        # Keep settings added by hand to the installed chat unit, such as MOBILE_TMUX_ALLOWED_HOSTS. Installer values win.
+        for key, value in installed_environment(units_dir, UNIT_NAMES[0]).items():
+            if key not in env and key not in CONDITIONAL_CHAT_ENV:
+                env[key] = value
         server_python = python
         # images: Pillow makes small WebP copies of backdrop photos (server/image_shrink.py). Without it ffmpeg is tried.
         if options['voice'] or options['push'] or options['images']:
