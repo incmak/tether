@@ -3995,6 +3995,9 @@ def codex_composer_ready(plain_screen):
     return codex_composer_row(plain_screen.splitlines()) is not None
 
 
+CLAUDE_BACKGROUND_STATUSES = frozenset({'shell', 'monitor'})
+
+
 def claude_registry(entry):
     path = entry.get('registry')  # Claude has no registry before its first conversation.
     if path:
@@ -4005,6 +4008,42 @@ def claude_registry(entry):
         except (OSError, ValueError):
             pass
     return {}
+
+
+_DEFAULT_CLAUDE_REGISTRY = claude_registry
+
+
+def claude_registry_read(entry):
+    """(registry, unreadable) for a Claude entry. unreadable is True when discovery flagged a failed read, the
+    named registry cannot be read as a JSON object, or the process's registry file exists and cannot be read (B1372)."""
+    if claude_registry is not _DEFAULT_CLAUDE_REGISTRY:
+        registry = claude_registry(entry)
+        return (registry, False) if isinstance(registry, dict) else ({}, True)
+    if entry.get('registry_unreadable'):
+        return {}, True
+    path = entry.get('registry')
+    if path:
+        try:
+            registry = json.loads(Path(path).read_text())
+            if isinstance(registry, dict):
+                return registry, False
+        except (OSError, ValueError):
+            pass
+        return {}, True
+    owner = entry.get('owner_pid')
+    if type(owner) is int and owner > 0:
+        fallback = paths.HOME / '.claude/sessions' / f'{owner}.json'
+        try:
+            registry = json.loads(fallback.read_text())
+        except FileNotFoundError:
+            return {}, False
+        except (OSError, ValueError):
+            return {}, True
+        if not isinstance(registry, dict):
+            return {}, True
+        if registry.get('kind') == 'interactive' and registry.get('pid') == owner:
+            return registry, False
+    return {}, False
 
 
 def _report_chrome(agent, styled_screen):
@@ -4029,12 +4068,13 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
                 side.update(answering=not side['done'], reason='side', requiresResponse=False)
             if not read_only:
                 prompt_actions.ledger.forget(entry['id'])
-            registry = {} if screen_only else claude_registry(entry)
+            registry, unreadable = ({}, False) if screen_only else claude_registry_read(entry)
             # The overlay hides the status area. Without a registry status, the overlay's own answering state is the signal.
             working = registry['status'] == 'busy' if registry.get('status') else bool(side.get('answering'))
             status = {'state': 'Working' if working else 'Idle', 'approval': None, 'attention': side}
             if not side.get('answering'):
                 mark_background_wait(status, entry, registry)
+            mark_close_hold(status, entry, registry, unreadable, side=not screen_only)
             return status
     trust_card = trust_screen(entry, styled_screen)
     if trust_card and not verified_numbered_menu(entry, styled_screen, parse_screen=parse_screen):
@@ -4093,10 +4133,10 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
             # A trust card takes no raw key, so it gets no key buttons; an ordinary approval keeps them (review r3).
             return {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False,
                                                       **({'screenKeys': []} if trust_card else {})}}
-    registry, spinner = {}, False
+    registry, unreadable, spinner = {}, False, False
     idle_state = 'Idle'
     if entry['agent'] == 'claude':
-        registry = {} if screen_only else claude_registry(entry)
+        registry, unreadable = ({}, False) if screen_only else claude_registry_read(entry)
         spinner = parse_screen(claude_screen_working, screen) is True
         working = spinner or registry.get('status') == 'busy'
     elif live is not None:
@@ -4138,23 +4178,33 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
     state = 'Working' if working else idle_state
     if needed and needed.get('requiresResponse') is False:  # navigation does not ask for an answer
         status = {'state': state, 'approval': None, 'attention': needed}
-        if entry['agent'] == 'claude' and not spinner:
-            mark_background_wait(status, entry, registry)
+        if entry['agent'] == 'claude':
+            if not spinner:
+                mark_background_wait(status, entry, registry)
+            mark_close_hold(status, entry, registry, unreadable)
         return status
     if needed:
-        return {'state': 'Input needed', 'approval': None, 'attention': needed}
+        status = {'state': 'Input needed', 'approval': None, 'attention': needed}
+        if entry['agent'] == 'claude':
+            mark_close_hold(status, entry, registry, unreadable)
+        return status
     if waiting_approval(registry) and (_attention_seen.get(entry['id']) or {}).get('reason') != 'menu':
         # The screen parser missed this prompt. Show it read-only: the option keys are not known.
         reason = {'permission prompt': 'Claude is waiting for your permission.', 'sandbox request': 'Claude is waiting for sandbox access.',
                   'worker request': 'A worker agent is waiting for your permission.'}.get(registry['waitingFor'], registry['waitingFor'])
         text = reason + '\n\n' + '\n'.join(screen.rstrip().splitlines()[-20:])
-        return {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False}}
+        status = {'state': 'Approval', 'approval': {'id': None, 'text': text.strip(), 'actionable': False}}
+        if entry['agent'] == 'claude':
+            mark_close_hold(status, entry, registry, unreadable)
+        return status
     status = {'state': state, 'approval': None}
     if (not read_only and entry['agent'] == 'claude' and not working
             and (reply := suggestion(entry, run, parse_screen=parse_screen))):
         status['suggestion'] = reply
-    if entry['agent'] == 'claude' and not spinner:
-        mark_background_wait(status, entry, registry)
+    if entry['agent'] == 'claude':
+        if not spinner:
+            mark_background_wait(status, entry, registry)
+        mark_close_hold(status, entry, registry, unreadable)
     return status
 
 
@@ -4167,6 +4217,23 @@ def mark_background_wait(status, entry, registry):
     screen and no /btw answer in progress; claude_hooks.claude_busy holds the rest of the proof."""
     if status['state'] == 'Working' and registry.get('status') == 'busy' and not claude_hooks.claude_busy(entry, registry):
         status['backgroundWait'] = True
+    return status
+
+
+def mark_close_hold(status, entry, registry, unreadable, *, side=False):
+    """Mark a Claude status that close sweeps and guarded closes must not end (B1372).
+
+    Display state stays Idle for background shells and monitors (registry status 'shell' or 'monitor'), so the tab
+    list still shows Idle with its task chip while every sweep and guarded close refuses. An unreadable registry, or
+    a /btw overlay covering the screen with no readable registry status for a tracked thread, fails closed."""
+    if entry.get('agent') != 'claude':
+        return status
+    if unreadable:
+        status['closeHold'] = 'unreadable'
+    elif registry.get('status') in CLAUDE_BACKGROUND_STATUSES:
+        status['closeHold'] = 'background'
+    elif side and not registry.get('status') and entry.get('thread'):
+        status['closeHold'] = 'unreadable'
     return status
 
 

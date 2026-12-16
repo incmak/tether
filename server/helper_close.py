@@ -36,10 +36,69 @@ ADVISOR = ('advisor', 'second-advisor')
 PANE = re.compile(r'%[0-9]+')
 CLOSE_CHANGED = 'The helpers changed. Review the list again.'
 CLOSE_FORMAT = '#{pid}:#{start_time}\t#{pane_id}\t#{session_id}\t#{pane_pid}'
+BACKGROUND_TASK_COUNT = re.compile(r'\b\d+\s+(?:shells?|monitors?|(?:local |background )?agents?)\b')
 
 
 class CloseUnconfirmed(RuntimeError):
     """The bound kill may have run before tmux lost its server."""
+
+
+class BackgroundWork(helper_tabs.Stale):
+    """The tab has running background work or an unreadable registry, so a guarded close refuses (B1372)."""
+
+
+def background_work_hold(status, entry=None):
+    """'background', 'unreadable', or None: the single check every close sweep and guarded close uses (B1372).
+
+    Keeps tab-list display untouched (task_tree.state stays Idle for background shells and monitors). Checks:
+    - closeHold on status ('background' from registry status shell/monitor, 'unreadable' from failed registry read
+      or a /btw overlay hiding the screen without a readable registry);
+    - backgroundWait on status (B1368: Claude background-agent wait);
+    - live footer task counts (shells, monitors, agents) on status['tasks'];
+    - entry-level discovery fail-closed markers (registry_unreadable, or Claude /btw with no registry)."""
+    if isinstance(status, dict):
+        hold = status.get('closeHold')
+        if hold == 'unreadable':
+            return 'unreadable'
+        if hold:
+            return 'background'
+        if status.get('backgroundWait') is True:
+            return 'background'
+        tasks = status.get('tasks')
+        if isinstance(tasks, (list, tuple)) and any(
+                isinstance(item, str) and BACKGROUND_TASK_COUNT.search(item) for item in tasks):
+            return 'background'
+    if isinstance(entry, dict) and entry.get('agent') == 'claude':
+        if entry.get('registry_unreadable'):
+            return 'unreadable'
+        if (not entry.get('registry') and isinstance(status, dict)
+                and (status.get('attention') or {}).get('reason') == 'side'):
+            return 'unreadable'
+    return None
+
+
+def has_background_work(status, entry=None):
+    """Whether a close sweep or guarded close must leave this tab open (B1372)."""
+    return background_work_hold(status, entry) is not None
+
+
+def background_work_reason(status, entry=None, *, name=None):
+    """Human-readable refusal reason when background_work_hold holds, else None."""
+    hold = background_work_hold(status, entry)
+    if hold is None:
+        return None
+    if name:
+        if hold == 'unreadable':
+            return f'Tether could not confirm that {name} is idle, so it stays open.'
+        return f'{name} has running background work, so it stays open.'
+    if hold == 'unreadable':
+        return 'Tether could not confirm that the tab is idle. Close it after its work is done.'
+    return 'That tab has running background work. Close it after its work is done.'
+
+
+def is_quiet(status, entry=None):
+    """Idle or Shell, and no background work or unreadable-registry hold (B1372)."""
+    return isinstance(status, dict) and status.get('state') in QUIET and not has_background_work(status, entry)
 
 
 def close_pane(pane, run, *, guard=None, hold=None, server=None):
@@ -72,12 +131,14 @@ def close_identity(entry):
             (entry['sleeping']['agent'], entry['sleeping']['thread']) if entry.get('sleeping') else None)
 
 
-def close_bucket(status):
+def close_bucket(status, entry=None):
     state = status.get('state')
     if state not in ('Idle', 'Shell', 'Working', 'Approval', 'Input needed'):
         return None
     if state == 'Shell':
         status = dict(status, state='Idle')
+    if has_background_work(status, entry):
+        return 'working'
     return 'idle' if task_tree.state(status) == 'idle' else 'working'
 
 
@@ -89,7 +150,9 @@ def close_matching_pane(pane, run, *, expected, bucket, server, fresh, status, r
         if current is None or expected != close_identity(current):
             raise helper_tabs.Stale(CLOSE_CHANGED)
         info = status(current)
-        if bucket != close_bucket(info):
+        if reason := background_work_reason(info, current):
+            raise BackgroundWork(reason)
+        if bucket != close_bucket(info, current):
             raise helper_tabs.Stale(CLOSE_CHANGED)
         if recheck is not None:
             recheck(entries, current, info)
@@ -158,11 +221,12 @@ def _owner(record):
 
 
 def quiet(entry, status, run):
-    """Idle or Shell. A Codex tab that shows only its rate-limit model question also counts: nobody answers that in a
-    helper tab, and the close presses no key (B1214). Any other prompt keeps the tab open."""
-    state = status(entry).get('state')
-    if state in QUIET:
+    """Idle or Shell with no background work. A Codex tab that shows only its rate-limit model question also counts:
+    nobody answers that in a helper tab, and the close presses no key (B1214). Any other prompt keeps the tab open."""
+    info = status(entry)
+    if is_quiet(info, entry):
         return True
+    state = info.get('state') if isinstance(info, dict) else None
     if state != 'Input needed' or entry.get('agent') != 'codex':
         return False
     try:
@@ -305,7 +369,7 @@ class Closer:
                     current = _panes(run)
                     return (current is not None and current.get(pane) == placement
                             and quiet(entry, status, run) and not watching(pane)
-                            and (worker is None or (status(worker).get('state') in QUIET and not watching(worker['id']))))
+                            and (worker is None or (is_quiet(status(worker), worker) and not watching(worker['id']))))
 
                 if not still_quiet():
                     return False

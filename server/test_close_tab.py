@@ -184,7 +184,7 @@ class CloseTabTest(unittest.TestCase):
         (status, body), fresh = self.close_if_idle({'state': 'Idle'})
         self.assertEqual((status, body), (200, {'closed': '%1'}))
         self.assertEqual(self.killed, ['%1'])
-        fresh.assert_called_once()
+        self.assertEqual(fresh.call_count, 2)
 
     def test_friday_close_keeps_a_chat_that_works_or_needs_the_user(self):
         for status, ask, browser, reason in (

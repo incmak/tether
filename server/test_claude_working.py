@@ -131,10 +131,14 @@ class ClaudeWorkingTests(unittest.TestCase):
     def test_side_question_uses_registry_instead_of_answer_text(self):
         side = {'reason': 'side'}
         with patch.object(side_question, 'observe', return_value=side):
-            for contents, state in ((None, 'Idle'), ('{', 'Idle'), ('null', 'Idle'),
-                                    ('{"status": "idle"}', 'Idle'), ('{"status": "busy"}', 'Working')):
+            for contents, state, hold in ((None, 'Idle', 'unreadable'), ('{', 'Idle', 'unreadable'),
+                                          ('null', 'Idle', 'unreadable'), ('{"status": "idle"}', 'Idle', None),
+                                          ('{"status": "shell"}', 'Idle', 'background'),
+                                          ('{"status": "busy"}', 'Working', None)):
                 with self.subTest(contents=contents):
                     if contents is not None:
                         self.registry.write_text(contents)
                     status = terminal._live_status(self.entry, self.run, 'esc to interrupt')
-                    self.assertEqual(status, {'state': state, 'approval': None, 'attention': side})
+                    expected = {'state': state, 'approval': None, 'attention': side,
+                                **({'closeHold': hold} if hold else {})}
+                    self.assertEqual(status, expected)

@@ -234,12 +234,13 @@ def _draft_entry(chat, runtime):
     return entry
 
 
-def _close_target(chat, runtime, stamp_only):
+def _close_target(chat, runtime, stamp_only, *, read_live=False):
     pane, thread = chat['pane'], chat['thread']
+    entries = runtime.entries() if (thread and not stamp_only) or read_live else None
     entry = None
     try:
         if thread and not stamp_only:
-            entry = _bound(runtime.entries(), pane, thread, GONE, agent='claude')
+            entry = _bound(entries, pane, thread, GONE, agent='claude')
     except notes.NotesError:
         pass
     if entry is None and 'stamp' not in chat:
@@ -249,18 +250,35 @@ def _close_target(chat, runtime, stamp_only):
     except notes.NotesError:
         return None
     if entry and stamp[2:] == [entry['tmux_session'], str(entry['pane_pid'])]:
-        return stamp, helper_close.close_identity(entry)
+        return stamp, helper_close.close_identity(entry), entry, True
     if stamp == chat.get('stamp'):
-        return stamp, None
+        live = next((item for item in entries if item['id'] == pane), None) if entries is not None else None
+        return stamp, None, live, False
     return None
 
 
-def _end(chat, runtime, *, stamp_only=False, matches=None):
+def _end(chat, runtime, *, stamp_only=False, matches=None, require_quiet=False, check_hold=False):
     def target():
         try:
-            return _close_target(chat, runtime, stamp_only) if matches is None or matches() else None
+            found = (_close_target(chat, runtime, stamp_only, read_live=require_quiet or check_hold)
+                     if matches is None or matches() else None)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             raise notes.NotesError(CLOSE_FAILED, 503) from exc
+        if found is None:
+            return None
+        stamp, identity, entry, bound = found
+        if entry is not None and ((require_quiet and bound) or (check_hold and entry.get('agent') == 'claude')):
+            try:
+                info = runtime.status(entry)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                raise notes.NotesError(CLOSE_FAILED, 503) from exc
+            if require_quiet and bound and not helper_close.is_quiet(info, entry):
+                raise notes.NotesError(
+                    helper_close.background_work_reason(info, entry) or 'The draft chat is still working.', 409)
+            if check_hold and entry.get('agent') == 'claude':
+                if reason := helper_close.background_work_reason(info, entry):
+                    raise notes.NotesError(reason, 409)
+        return stamp, identity
 
     with runtime.lock:
         before = target()
@@ -281,6 +299,8 @@ def _end(chat, runtime, *, stamp_only=False, matches=None):
             if gone:
                 return False
             raise
+        except notes.NotesError:
+            raise
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             if target() is None:
                 return False
@@ -294,7 +314,9 @@ def close_chat(draft, now, *, runtime, swept=False):
     if notes._open_chat(draft):
         # A blank thread or a restart-stale job has only its creation stamp as proof.
         # Otherwise a verified thread or the creation stamp suffices. With neither the chat is gone.
-        ended = _end(draft['chat'], runtime, stamp_only=draft['error'] == notes.DRAFT_STOPPED)
+        stale_job = draft['error'] == notes.DRAFT_STOPPED
+        ended = _end(draft['chat'], runtime, stamp_only=stale_job,
+                     require_quiet=swept and not stale_job, check_hold=swept)
         if swept and not ended:
             draft['error'] = 'The draft chat was already gone.'
     draft.update(state='closed', updated=now)

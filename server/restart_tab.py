@@ -15,6 +15,7 @@ import auto_resume
 import codex_provider
 import codex_tasks
 import delegate
+import helper_close
 import paths
 import procinfo
 import projects
@@ -167,6 +168,11 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
         raise Refused(409, 'Wait until the agent finishes its turn.')
     if status.get('tasks'):
         raise Refused(409, 'Stop its background tasks first: a restart ends them.')
+    hold = helper_close.background_work_hold(status, entry)
+    if hold == 'background':
+        raise Refused(409, 'Stop its background tasks first: a restart ends them.')
+    if hold == 'unreadable':
+        raise Refused(409, 'Tether could not confirm that the tab is idle. Try again.')
     if status.get('crons'):
         raise Refused(409, 'This tab has scheduled jobs. A restart ends them.')
     try:

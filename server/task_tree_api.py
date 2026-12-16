@@ -200,11 +200,17 @@ def prepare_close(pane, tree):
     kind, server = auto_resume.server_id(run=tree.run)
     if kind != 'up':
         raise helper_tabs.Stale(CLOSE_CHANGED)
-    plan = {'task': {'pane': pane, 'name': name(root), 'state': task_tree.state(tree.status_row(pane))},
+    def close_state(entry, row):
+        if entry.get('sleeping'):
+            return 'idle'
+        state = task_tree.state(row)
+        return 'working' if state == 'idle' and helper_close.has_background_work(row, entry) else state
+
+    plan = {'task': {'pane': pane, 'name': name(root), 'state': close_state(root, tree.status_row(pane))},
             'idle': [], 'working': []}
     for child in tree.children(pane):
         entry = tree.entries[child]
-        state = 'idle' if entry.get('sleeping') else task_tree.state(tree.status_row(child))
+        state = close_state(entry, tree.status_row(child))
         plan['idle' if state == 'idle' else 'working'].append({
             'pane': child, 'thread': _close_thread(entry), 'name': name(entry),
             'role': tree.fields[child]['task_role'], 'state': state})
@@ -250,6 +256,8 @@ def close(body, tree):
         pane_transition.check(child)
     try:
         return close_task(pane, tree, idle | also, plan, captured, server)
+    except helper_close.BackgroundWork:
+        raise
     except helper_tabs.Stale as exc:
         raise helper_tabs.Stale(CLOSE_CHANGED) from exc
 
@@ -294,7 +302,11 @@ def close_task(pane, tree, close_children, plan, snapshots, server, *, recheck=N
     def close_status(entry):
         return {'state': 'Shell'} if entry.get('sleeping') else tree.fresh_status_row(entry)
 
-    if any(helper_close.close_bucket(close_status(entry)) != buckets[member]
+    statuses = {member: close_status(entry) for member, entry in entries.items()}
+    for member in order:
+        if reason := helper_close.background_work_reason(statuses[member], entries[member], name=name(entries[member])):
+            raise helper_close.BackgroundWork(reason)
+    if any(helper_close.close_bucket(statuses[member], entry) != buckets[member]
            for member, entry in entries.items()):
         raise helper_tabs.Stale(CLOSE_CHANGED)
     if recheck is not None:
@@ -370,7 +382,7 @@ def close_task(pane, tree, close_children, plan, snapshots, server, *, recheck=N
             pass  # the staged kill already has a durable record when it can be undone
         stale = isinstance(exc, helper_tabs.Stale)
         if stale:
-            error = str(exc) if recheck else CLOSE_CHANGED
+            error = str(exc) if (recheck or isinstance(exc, helper_close.BackgroundWork)) else CLOSE_CHANGED
         elif isinstance(exc, helper_close.CloseUnconfirmed) and not killed:
             error = 'Tether could not confirm that the tabs closed. Reload the task tree.'
         elif killed or detached or journal.pending:

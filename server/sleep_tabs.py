@@ -20,6 +20,7 @@ import audit
 import auto_resume
 import continuations
 import delegate
+import helper_close
 import helper_tabs
 import live
 import needs
@@ -139,6 +140,11 @@ def _reason(key):
 def _status_blockers(status):
     if status.get('state') == 'Working':
         yield 'busy'
+    hold = helper_close.background_work_hold(status)
+    if hold == 'unreadable':
+        yield 'busy'
+    elif hold == 'background':
+        yield 'tasks'
     for item, key in (('approval', 'permission'), ('attention', 'prompt'), ('tasks', 'tasks'), ('crons', 'crons')):
         if status.get(item):
             yield key
@@ -538,6 +544,8 @@ def _bounded_binding(entry, check_time):
             raise Refused(CHANGED)
         if registry.get('status') == 'busy':
             raise Refused(_reason('busy'))
+        if registry.get('status') in terminal_input.CLAUDE_BACKGROUND_STATUSES:
+            raise Refused(_reason('tasks'))
         if registry.get('status') == 'waiting':
             blocker = 'permission' if terminal_input.waiting_approval(registry, now=float('inf')) else 'prompt'
             raise Refused(_reason(blocker))

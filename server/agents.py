@@ -754,6 +754,18 @@ def claude_registries(processes):
     return claude
 
 
+def _claude_registry_unreadable(owner):
+    """True when Claude's registry file exists (or cannot be checked) and discovery could not bind it (B1372)."""
+    path = HOME / '.claude/sessions' / f'{owner}.json'
+    try:
+        registry = json.loads(path.read_text())
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    return not isinstance(registry, dict) or (registry.get('kind') == 'interactive' and registry.get('pid') == owner)
+
+
 def codex_recheck(entry, run):
     """The conversation the pane of `entry` shows now, by the same binding as discovery over every live Codex pane:
     one pane's evidence can rule out another pane's thread. None when the pane no longer runs that Codex process."""
@@ -951,6 +963,8 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 entry.update(agent='claude', thread=pending, transcript=str(transcript),
                              writable=True, owner_pid=owner, process_start=started,
                              pending_conversation=True)
+                if _claude_registry_unreadable(owner):
+                    entry['registry_unreadable'] = True
             elif agent == 'codex':
                 entry['codex_profile'] = codex_provider.pane_profile(owner)  # 'foundry' for `codex -p foundry`; None = the plan
                 # bind_codex (below) chooses the conversation once every pane is known: one pane's evidence can rule out another's guess.

@@ -3032,6 +3032,8 @@ def friday_close_refusal(entry):
         return f'{name} needs you, so it stays open.'
     if row.get('state') == 'Working':
         return f'{name} is working, so it stays open.'
+    if reason := helper_close.background_work_reason(row, entry, name=name):
+        return reason
     if row.get('state') != 'Idle':
         return f'{name} is not idle, so it stays open.'
     return None
@@ -6428,7 +6430,20 @@ class Handler(BaseHTTPRequestHandler):
                             return
                     closed = undo.capture_safe(pane, entries=current_sessions if entries is None else entries)
                     name = (closed or {}).get('name') or delegate.source_title(entry or {}, fallback=pane)
-                    undo.close_tab(pane, subprocess.run, closed, name)
+                    close_fn = None
+                    if if_idle:
+                        expected = helper_close.close_identity(entry)
+
+                        def if_idle_guard():
+                            forget_sessions()
+                            current = next((item for item in current_sessions() if item['id'] == pane), None)
+                            if current is None or helper_close.close_identity(current) != expected:
+                                raise helper_tabs.Stale(sleep_tabs.CHANGED)
+                            if reason := friday_close_refusal(current):
+                                raise helper_tabs.Stale(reason)
+
+                        close_fn = lambda: helper_close.close_pane(pane, subprocess.run, guard=if_idle_guard)
+                    undo.close_tab(pane, subprocess.run, closed, name, close=close_fn)
                     audit.record('tab.close', f'Closed tab {name}', pane=pane)
                 self.respond(200, {'closed': pane})
                 return

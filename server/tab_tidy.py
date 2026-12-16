@@ -178,6 +178,8 @@ def close_case(target, info, screen, record, run, *, server, role, timeline, las
         raise RuntimeError('Someone views that tab now. Try again later.')
     if info['state'] == 'Working':
         raise RuntimeError('That tab is working. Close it after its work is done.')
+    if reason := helper_close.background_work_reason(info, target):
+        raise RuntimeError(reason)
     if (target.get('codex_unresolved') or target.get('codex_candidates')) and not (
             # The first-run command center comes before any session: another client's thread of another folder,
             # loaded in the shared daemon, is not this pane's conversation (B1374).
@@ -472,7 +474,7 @@ def close(caller, target, record, role, detail, *, fresh, run, status, capture, 
 
     def guarded_close():
         helper_close.close_matching_pane(pane, run, expected=helper_close.close_identity(target),
-                                        bucket=helper_close.close_bucket(info), server=server, fresh=fresh,
+                                        bucket=helper_close.close_bucket(info, target), server=server, fresh=fresh,
                                         status=close_status, recheck=recheck, hold=hold)
 
     try:
