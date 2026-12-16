@@ -1,0 +1,45 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;248mv2.1.349[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;248mOpus 5.5 · API Usage Billing[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;248m/…/permission-47[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mRun the canary command[39m
+
+[38;5;248m[49m [39m Canary
+[38;5;248m  ⎿  $ mkdir -p canary-out && true[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;153m───────────────────────────────────────────────
+[39m [1m[38;5;153mBash command[0m
+ [38;5;248mCanary[39m
+
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+[39m mkdir -p canary-out && true
+[38;5;239m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+[39m Do you want to proceed?
+ [38;5;153m❯[39m [38;5;248m1. [38;5;153mYes[39m
+   [38;5;248m2. [39mYes, and always allow access to
+      [1m/srv/user/.tether/claude-canary/work-o1-[0m
+      [1mrecap/screens-abcdefgh/permission-47[0m
+      from this project
+   [38;5;248m3. [39mYes, and switch to auto mode[38;5;248m · auto mode[39m
+      [38;5;248mhandles these prompts for you[39m
+   [38;5;248m4. [39mNo
+
+ [38;5;248mtab to amend · esc to cancel[39m

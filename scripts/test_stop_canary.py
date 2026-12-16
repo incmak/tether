@@ -663,6 +663,22 @@ class StopCanaryTests(unittest.TestCase):
         self.assertIn('Use Bash with command "sleep 600", run_in_background true', literal[end:])
         self.assertIn('Use Monitor with description "Stop canary monitor", command "sleep 599"', literal[end:])
 
+    def test_2_1_349_running_agent_is_ready_once_its_own_shell_runs(self):
+        # 2.1.349 keeps a waiting subagent running instead of finished and waiting.
+        agent = {'id': 'a1', 'background': True, 'description': AGENT, 'state': 'running'}
+        shell = {'kind': 'shell', 'command': COMMANDS['shell'], 'state': 'running', 'parent': None}
+        monitor = {'kind': 'monitor', 'description': MONITOR, 'command': COMMANDS['monitor'],
+                   'state': 'running', 'parent': None}
+        child = {'kind': 'shell', 'command': 'sleep 601', 'state': 'running', 'parent': 'a1'}
+        listed = {'agents': [agent], 'tasks': [shell, monitor, child]}
+        self.assertIsNone(canary.expected_tasks({**listed, 'tasks': [shell, monitor]}, agent_shell=True))
+        self.assertIsNone(canary.expected_tasks({**listed, 'tasks': [shell, monitor, {**child, 'parent': 'other'}]},
+                                                agent_shell=True))
+        # 2.1.330 to 2.1.348 run the child shell before the agent turns waiting; only waiting counts there.
+        self.assertIsNone(canary.expected_tasks(listed, waiting_agent=True))
+        tasks = canary.expected_tasks(listed, agent_shell=True)
+        self.assertEqual(tasks, {'agent': agent, 'shell': shell, 'monitor': monitor})
+
     def test_cleanup_stops_claude_then_tmux_and_waits_for_descendants(self):
         events = []
         live = {PID, PID + 1, PID + 2}

@@ -33,7 +33,8 @@ AGENT_NAME = 'Stop canary agent'
 MONITOR_NAME = 'Stop canary monitor'
 SHELL_COMMAND = 'sleep 600'
 MONITOR_COMMAND = 'sleep 599'
-AGENT_PROMPT = 'Run Bash `sleep 601` with run_in_background true and timeout 600000. Wait for that shell to finish before you reply. Then reply done.'
+AGENT_SHELL_COMMAND = 'sleep 601'
+AGENT_PROMPT = f'Run Bash `{AGENT_SHELL_COMMAND}` with run_in_background true and timeout 600000. Wait for that shell to finish before you reply. Then reply done.'
 PROMPT = (
     f'Start exactly three background tasks for a local Stop test. Use Agent with description '
     f'"{AGENT_NAME}", subagent_type general-purpose, model haiku, and run_in_background true. '
@@ -236,7 +237,7 @@ class TmuxClaude:
         return subagents.listing(entry)
 
 
-def expected_tasks(listed, *, waiting_agent=False):
+def expected_tasks(listed, *, waiting_agent=False, agent_shell=False):
     matches = {
         'agent': [item for item in listed['agents'] if item['background'] and item['description'] == AGENT_NAME],
         'shell': [item for item in listed['tasks'] if item['kind'] == 'shell' and item['command'] == SHELL_COMMAND],
@@ -244,7 +245,11 @@ def expected_tasks(listed, *, waiting_agent=False):
                     item['description'] == MONITOR_NAME and item['command'] == MONITOR_COMMAND],
     }
     if all(len(matches[kind]) == 1 and matches[kind][0]['state'] == 'running' for kind in KINDS):
-        if not waiting_agent or 'waiting' in matches['agent'][0]:
+        agent = matches['agent'][0]
+        # 2.1.330 to 2.1.348 mark the agent finished and waiting; 2.1.349 keeps it running while its child shell runs.
+        child = any(item['kind'] == 'shell' and item['command'] == AGENT_SHELL_COMMAND and item['state'] == 'running'
+                    and item['parent'] == agent['id'] for item in listed['tasks'])
+        if (not waiting_agent or 'waiting' in agent) and (not agent_shell or child):
             return {kind: matches[kind][0] for kind in KINDS}
     return None
 
@@ -402,7 +407,8 @@ def write_atomic(path, content, *, expected=None):
 def exercise(adapter, entry, report, save, trace, sleep, clock):
     version = tuple(map(int, re.match(r'\d+\.\d+\.\d+', report['version'])[0].split('.')))
     # A live 2.1.330 agent briefly appears in /tasks before it waits on its child shell.
-    while (tasks := expected_tasks(adapter.listing(entry), waiting_agent=version >= (2, 1, 330))) is None:
+    ready = {'waiting_agent': (2, 1, 330) <= version < (2, 1, 349), 'agent_shell': version >= (2, 1, 349)}
+    while (tasks := expected_tasks(adapter.listing(entry), **ready)) is None:
         sleep(0.5)
     registry = json.loads(Path(entry['registry']).read_text())
     if registry.get('version') != report['version']:
