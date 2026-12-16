@@ -136,6 +136,9 @@ def build(call, result=None):
 
 def lookup(config, identifier):
     """Use only the selected session's transcript; never accept a client path."""
+    if config.get('agent') == 'antigravity':
+        import antigravity
+        return antigravity.tool_detail(config, identifier)
     call, result = find(config, identifier)
     return dict(build(call, result), images=len(images(result)))
 

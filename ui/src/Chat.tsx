@@ -56,6 +56,7 @@ import { OfficeViewer } from './OfficeViewer'
 import type { OfficeFile } from './OfficeViewer'
 import type { ToolSummary } from './api'
 import { StatusStack } from './StatusStack'
+import { stepListItems } from './StepList'
 import { PaneTabs, movePill } from './PaneTabs'
 import type { StackTabs } from './PaneTabs'
 import { HEADER, PARENTS, SKIP, STRIPS, boxOf, createStripWheel, scrollsItself } from './stripScroll'
@@ -1950,6 +1951,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
           </small>
         </div>
       }) },
+      ...stepListItems(data?.steps, shown === 'Working', { stale: !!data?.steps_stale, phone: !compactChrome }),
       ...codexRunItems(codexRuns),
       { id: 'codex-trust', label: codexTrust.status?.state === 'untrusted' ? 'Codex read-only' : 'Folder trusted', active: codexTrust.status?.state === 'untrusted' || codexTrust.status?.state === 'restart' || codexTrust.justTrusted, content: <CodexTrustCard trust={codexTrust} running /> },
       ...agentBrowserItems(api, agentBrowser, activePane.id),

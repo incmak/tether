@@ -246,7 +246,7 @@ class ToolTests(unittest.TestCase):
             ({'CommandLine': '"pwd\nls"', 'toolAction': 'Inspect directory'}, 'Ran pwd'),
             ({'toolAction': '"Inspect file"', 'toolSummary': 'Read it'}, 'Inspect file'),
             ({'toolSummary': '"Read it"'}, 'Read it'),
-            ({'AbsolutePath': '/repo/test_factory.py'}, 'view_file'),
+            ({'AbsolutePath': '/repo/test_factory.py'}, 'Read /repo/test_factory.py'),
             ({}, 'view_file'),
         ]:
             with self.subTest(args=args):

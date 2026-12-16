@@ -177,7 +177,7 @@ async function main() {
     './Skeleton': { CodeBones: 'loading', SkeletonRows: 'loading' }, './skeletonCounts': { rememberCount() {}, rememberedCount: n => n }, 'lucide-react': {}, './panelProps': {},
   }, {}, '\nexport { FileDiffView }')
   await hostCycle('ToolGroup.tsx', 'ToolRow', { tool: { id: 'tool', name: 'Read', title: '', status: 'complete' }, session: 'fixture', onOpen() {} }, {
-    './Skeleton': { Loading: 'loading' }, 'lucide-react': {}, './ImageViewer': {}, './preview': { PreviewOpener: {} }, './Notices': {}, './toolSummary': { toolSeconds: () => null, toolKind: () => 'read' },
+    './Skeleton': { Loading: 'loading' }, 'lucide-react': {}, './ImageViewer': {}, './preview': { PreviewOpener: {} }, './Notices': {}, './toolSummary': { toolSeconds: () => null, toolKind: () => 'read', toolLabel: name => name },
   }, {}, '\nexport { ToolRow }')
   await hostCycle('TerminalPanel.tsx', 'TerminalPanel', { pane: { id: '%fake' }, item: { id: 'fixture' }, onItem() {} }, { './Terminal': { LiveTerminal: 'terminal' } })
   // Terminal availability comes from the iframe itself. A failed attempt must remount it on retry.

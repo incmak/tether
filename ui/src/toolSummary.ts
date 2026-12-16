@@ -5,7 +5,8 @@ export type ToolKind = 'command' | 'edit' | 'read' | 'search' | 'web' | 'agent' 
 
 export function toolKind(name: string): ToolKind {
   const key = name.toLowerCase()
-  if (/todo|plan/.test(key)) return 'plan'
+  if (/todo|plan|update_steps/.test(key)) return 'plan'
+  if (key === 'manage_task') return 'other'
   if (/bash|shell|exec|command|run/.test(key)) return 'command'
   if (/edit|write|patch|notebook/.test(key)) return 'edit'
   if (/^read|view|open/.test(key)) return 'read'
@@ -13,6 +14,32 @@ export function toolKind(name: string): ToolKind {
   if (/grep|glob|search|find|ls\b/.test(key)) return 'search'
   if (/task|agent/.test(key)) return 'agent'
   return 'other'
+}
+
+const TOOL_LABELS: Record<string, string> = {
+  read_file: 'Read',
+  view_file: 'Read',
+  edit_file: 'Edit',
+  write_file: 'Write',
+  run_command: 'Run',
+  search_web: 'Web search',
+  manage_task: 'Task',
+  update_steps: 'Update steps',
+  call_mcp_tool: 'MCP',
+  list_resources: 'List resources',
+  read_resource: 'Read resource',
+  invoke_subagent: 'Subagent',
+  define_subagent: 'Define agent',
+  manage_subagents: 'Subagents',
+  send_message: 'Message agent',
+  ask_question: 'Ask question',
+  schedule: 'Schedule',
+  run_workflow: 'Workflow',
+  swarm: 'Swarm',
+}
+
+export function toolLabel(name: string) {
+  return TOOL_LABELS[name] ?? name
 }
 
 const fileName = (path: string) => path.split('/').pop() || path

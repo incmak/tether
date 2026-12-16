@@ -1213,6 +1213,19 @@ button.live-chip:active { background: var(--line); }
 .status-content { padding: 4px 0; font-size: 13px; overflow-wrap: anywhere; }
 .status-content[hidden] { display: none; }
 .status-content .choice-dock, .status-content .heads-up, .status-content .agents-strip, .status-content .cli-update, .status-content .prompt-suggestion { margin: 0; }
+.chat-steps { list-style: none; margin: 0; padding: 8px 12px; display: flex; flex-direction: column; gap: 4px; border: 1px solid var(--line); border-radius: var(--radius-lg, 12px); background: var(--surface); }
+.chat-step { display: flex; align-items: flex-start; gap: 8px; min-width: 0; font-size: 13px; line-height: 1.45; color: var(--text); }
+.chat-step .step-icon { flex: none; margin-top: 2px; color: var(--muted); }
+.chat-step .step-icon.done { color: var(--muted); }
+.chat-step .step-icon.active { color: var(--accent-ink); }
+.chat-step .step-icon.spin { animation: spin 1.2s linear infinite; }
+.chat-step .step-icon.failed { color: var(--error); }
+.chat-step-title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.chat-step.done { color: var(--muted); }
+.chat-step.in_progress { font-weight: 500; }
+.chat-step.skipped { color: var(--muted); text-decoration: line-through; }
+.chat-step.failed { color: var(--error); }
+@media (prefers-reduced-motion: reduce) { .chat-step .step-icon.spin { animation: none; } }
 .status-content .choice-dock { max-height: none; overflow: visible; box-shadow: none; }
 .status-content .choice-head { display: none; }
 .status-content .plan-text { padding: 8px 12px; }

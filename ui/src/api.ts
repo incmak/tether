@@ -250,6 +250,11 @@ const cleanAdvisor = (item: unknown) => {
   return rest
 }
 const isStringList = (item: unknown) => Array.isArray(item) && item.every(entry => typeof entry === 'string')
+const STEP_STATUSES = new Set(['pending', 'in_progress', 'done', 'skipped', 'failed'])
+const cleanStep = (item: unknown): ChatStep | null =>
+  isObject(item) && typeof item.title === 'string' && item.title.trim()
+    && typeof item.status === 'string' && STEP_STATUSES.has(item.status)
+    ? item as unknown as ChatStep : null
 function isStatusTabs(item: unknown): item is StatusTab[] {
   if (!Array.isArray(item)) return false
   for (const tab of item) {
@@ -294,16 +299,26 @@ export const chatMessages = (data: { messages?: unknown } | null | undefined): C
   const list: unknown = data?.messages
   return Array.isArray(list) ? cleanList(list) : []
 }
-/** The same chat data with a clean transcript. Valid data comes back as the same object. */
-export const cleanChat = <T extends { messages?: unknown }>(data: T | undefined): T | undefined => {
+/** The same chat data with a clean transcript and step list. Valid data comes back as the same object. */
+export const cleanChat = <T extends { messages?: unknown; steps?: unknown; steps_stale?: unknown }>(data: T | undefined): T | undefined => {
   if (!data) return data
   const messages = chatMessages(data)
-  return messages === data.messages ? data : { ...data, messages }
+  const steps = data.steps === undefined ? undefined : Array.isArray(data.steps) ? cleanEach(data.steps, cleanStep) : undefined
+  const stepsStale = data.steps_stale === undefined ? undefined : typeof data.steps_stale === 'boolean' ? data.steps_stale : undefined
+  if (messages === data.messages && steps === data.steps && stepsStale === data.steps_stale) return data
+  const next = { ...data, messages }
+  if (steps === undefined) delete next.steps
+  else next.steps = steps
+  if (stepsStale === undefined) delete next.steps_stale
+  else next.steps_stale = stepsStale
+  return next
 }
 /** The rows as the terminal shows them. `complete` is false when part of the text is scrolled away or collapsed;
  * `command` is true when the text starts with / or !, where Enter would run a command. Actions send `token` back. */
 // `keys` is false when Tether does not send or clear from the chat for this agent yet (Antigravity): Open terminal only.
 export interface InputDraft { text: string; rows: string[]; complete: boolean; command: boolean; keys: boolean; token: string }
+export type ChatStepStatus = 'pending' | 'in_progress' | 'done' | 'skipped' | 'failed'
+export interface ChatStep { title: string; status: ChatStepStatus }
 export interface ChatData {
   holdEpoch?: string
   /** A hash of this payload. The chat stream takes it as `have` and skips sending the same payload again (B63). */
@@ -313,6 +328,8 @@ export interface ChatData {
   // A `!` shell command that is still running in Claude Code, read from the screen (the transcript gets it only at the end).
   bang?: { command: string; output: string; seconds: number | null }
   messages: ChatMessage[]
+  steps?: ChatStep[]
+  steps_stale?: boolean
   busy: boolean
   thread: string | null
   pending_thread?: string | null  // Antigravity's process-bound identity before the first conversation.

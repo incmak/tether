@@ -1435,7 +1435,7 @@ class TranscriptParsingTests(unittest.TestCase):
         entry = {'transcript': self.write(rows), 'thread': 'none-thread', 'id': 'x', 'writable': True}
         messages = antigravity.snapshot(entry, server.display_text, agents.records, agents.usage)['messages']
         self.assertEqual([(m.get('kind'), m['text']) for m in messages], [
-            (None, 'go'), ('actions', 'view_file'), ('notice', 'Context compacted.'), ('notice', 'Error: The stream was interrupted.')])
+            (None, 'go'), ('actions', 'Read /x.md'), ('notice', 'Context compacted.'), ('notice', 'Error: The stream was interrupted.')])
 
 
 class ActionGroupTests(unittest.TestCase):

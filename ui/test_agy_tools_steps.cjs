@@ -1,0 +1,204 @@
+// Antigravity tool summary labels/kinds, step list sanitization, and StatusStack autoOpen behavior (B1509).
+const { strict: assert } = require('node:assert')
+const { readFileSync } = require('node:fs')
+const { runInNewContext } = require('node:vm')
+const path = require('node:path')
+const ts = require('typescript')
+
+const ROOT = __dirname
+const compile = text => ts.transpileModule(text, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+}).outputText
+
+function load(file, mocks = {}) {
+  const exports = {}
+  runInNewContext(compile(readFileSync(path.join(ROOT, 'src', file), 'utf8')), {
+    exports,
+    require: name => {
+      if (name in mocks) return mocks[name]
+      return new Proxy({}, { get: (_, key) => key })
+    },
+    window: { innerHeight: 800 },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame() {},
+  })
+  return exports
+}
+
+// 1. toolSummary: agy tool kinds, display labels, and group headlines.
+const summary = load('toolSummary.ts')
+assert.equal(summary.toolKind('read_file'), 'read')
+assert.equal(summary.toolKind('edit_file'), 'edit')
+assert.equal(summary.toolKind('write_file'), 'edit')
+assert.equal(summary.toolKind('run_command'), 'command')
+assert.equal(summary.toolKind('search_web'), 'web')
+assert.equal(summary.toolKind('update_steps'), 'plan')
+assert.equal(summary.toolKind('manage_task'), 'other')
+assert.equal(summary.toolKind('invoke_subagent'), 'agent')
+assert.equal(summary.toolKind('call_mcp_tool'), 'other')
+
+assert.equal(summary.toolLabel('read_file'), 'Read')
+assert.equal(summary.toolLabel('edit_file'), 'Edit')
+assert.equal(summary.toolLabel('write_file'), 'Write')
+assert.equal(summary.toolLabel('run_command'), 'Run')
+assert.equal(summary.toolLabel('search_web'), 'Web search')
+assert.equal(summary.toolLabel('update_steps'), 'Update steps')
+assert.equal(summary.toolLabel('call_mcp_tool'), 'MCP')
+assert.equal(summary.toolLabel('Bash'), 'Bash')
+
+assert.equal(summary.toolHeadline([
+  { id: '1.t0', name: 'update_steps', title: '1/4 steps', is_error: false, status: 'complete' },
+]), 'Updated the plan')
+assert.equal(summary.toolHeadline([
+  { id: '1.t1', name: 'read_file', title: 'src/greet.py', is_error: false, status: 'complete' },
+]), 'Read greet.py')
+assert.equal(summary.toolHeadline([
+  { id: '1.t1', name: 'read_file', title: 'src/greet.py', is_error: false, status: 'complete' },
+  { id: '6.t1', name: 'edit_file', title: 'src/greet.py', is_error: false, status: 'complete' },
+  { id: '10.t0', name: 'run_command', title: 'python3 tests/test_greet.py', description: 'Run greeting test', is_error: false, status: 'complete' },
+]), 'Edited greet.py, ran a command, read greet.py')
+console.log('toolSummary classifies and labels Antigravity tools cleanly')
+
+// 2. api.ts: cleanChat validates steps and preserves identity when clean.
+const api = load('api.ts')
+const validSteps = [
+  { title: 'Read file', status: 'done' },
+  { title: 'Edit file', status: 'in_progress' },
+  { title: 'Run tests', status: 'pending' },
+]
+const goodData = { messages: [], steps: validSteps, steps_stale: true }
+assert.equal(api.cleanChat(goodData), goodData, 'valid steps and steps_stale keep object identity')
+
+const badStale = api.cleanChat({ messages: [], steps: validSteps, steps_stale: 'yes' })
+assert.equal(badStale.steps_stale, undefined, 'non-boolean steps_stale drops out')
+
+const mixedSteps = [null, { title: '', status: 'done' }, { title: 'Bad', status: 'unknown' }, validSteps[0]]
+const cleaned = api.cleanChat({ messages: [], steps: mixedSteps })
+assert.equal(JSON.stringify(cleaned.steps), JSON.stringify([validSteps[0]]), 'malformed steps drop out')
+
+const nonArray = api.cleanChat({ messages: [], steps: 'not-a-list' })
+assert.equal(nonArray.steps, undefined, 'non-array steps drop out')
+console.log('cleanChat validates Antigravity steps safely')
+
+// 3. StatusStack: autoOpen opens unfinished steps, yields to action, honors manual toggle, and folds when done.
+function createHooks() {
+  const states = []
+  let cursor = 0
+  return {
+    reset() { cursor = 0 },
+    useId: () => 'ss',
+    useRef: initial => ({ current: initial }),
+    useLayoutEffect() {},
+    useState(initial) {
+      const idx = cursor++
+      if (!(idx in states)) states[idx] = typeof initial === 'function' ? initial() : initial
+      return [states[idx], value => { states[idx] = typeof value === 'function' ? value(states[idx]) : value }]
+    },
+  }
+}
+
+const jsx = (type, props) => ({ type, props })
+const hooks = createHooks()
+const { StatusStack } = load('StatusStack.tsx', {
+  react: hooks,
+  'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: Symbol('Fragment') },
+})
+
+function findAll(node, pred, out = []) {
+  if (!node || typeof node !== 'object') return out
+  if (Array.isArray(node)) { node.forEach(item => findAll(item, pred, out)); return out }
+  if (pred(node)) out.push(node)
+  if (node.props?.children) findAll(node.props.children, pred, out)
+  return out
+}
+
+const renderStack = props => { hooks.reset(); return StatusStack(props) }
+
+// Open by default while steps have unfinished work.
+let tree = renderStack({
+  priorityKey: '',
+  chips: null,
+  items: [
+    { id: 'action', label: 'Approval', active: false, content: 'approval-card' },
+    { id: 'steps', label: '1/3 steps', active: true, autoOpen: true, content: 'steps-card' },
+  ],
+})
+let chip = findAll(tree, n => n.type === 'button' && n.props?.children === '1/3 steps')[0]
+assert.equal(chip.props['aria-expanded'], true, 'unfinished steps auto-open')
+
+// User collapses steps manually; stays collapsed when progress updates.
+chip.props.onClick({ currentTarget: { focus() {} } })
+tree = renderStack({
+  priorityKey: '',
+  chips: null,
+  items: [
+    { id: 'action', label: 'Approval', active: false, content: 'approval-card' },
+    { id: 'steps', label: '2/3 steps', active: true, autoOpen: true, content: 'steps-card' },
+  ],
+})
+chip = findAll(tree, n => n.type === 'button' && n.props?.children === '2/3 steps')[0]
+assert.equal(chip.props['aria-expanded'], false, 'manual collapse persists across step updates')
+
+// An approval overrides steps automatically.
+tree = renderStack({
+  priorityKey: 'approval:1',
+  chips: null,
+  items: [
+    { id: 'action', label: 'Approval', active: true, content: 'approval-card' },
+    { id: 'steps', label: '2/3 steps', active: true, autoOpen: true, content: 'steps-card' },
+  ],
+})
+const approvalChip = findAll(tree, n => n.type === 'button' && n.props?.children === 'Approval')[0]
+chip = findAll(tree, n => n.type === 'button' && n.props?.children === '2/3 steps')[0]
+assert.equal(approvalChip.props['aria-expanded'], true, 'approval opens on arrival')
+assert.equal(chip.props['aria-expanded'], false, 'steps yield to approval')
+
+// When all steps finish (autoOpen=false) and no approval is active, steps fold into the chip.
+tree = renderStack({
+  priorityKey: '',
+  chips: null,
+  items: [
+    { id: 'action', label: 'Approval', active: false, content: 'approval-card' },
+    { id: 'steps', label: '3/3 steps', active: true, autoOpen: false, content: 'steps-card' },
+  ],
+})
+chip = findAll(tree, n => n.type === 'button' && n.props?.children === '3/3 steps')[0]
+assert.equal(chip.props['aria-expanded'], false, 'completed steps fold into chip')
+console.log('StatusStack autoOpen handles steps lifecycle and approval priority')
+
+// 4. StepList: autoOpen requires live && !stale && !phone, no spinner when stale, phone chip includes active step.
+const stepMod = load('StepList.tsx', {
+  'lucide-react': { Check: 'Check', Circle: 'Circle', CircleDot: 'CircleDot', LoaderCircle: 'LoaderCircle', Minus: 'Minus', X: 'X' },
+  'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: Symbol('Fragment') },
+})
+const openSteps = [
+  { title: 'Read helper', status: 'done' },
+  { title: 'Edit helper', status: 'done' },
+  { title: 'Run unit tests', status: 'in_progress' },
+  { title: 'Check preview', status: 'pending' },
+]
+
+// Idle desktop tab: stays folded, no active step spinner.
+let [item] = stepMod.stepListItems(openSteps, false, { stale: false, phone: false })
+assert.equal(item.autoOpen, false, 'idle tab never auto-opens steps')
+assert.equal(item.content.props.live, false, 'idle tab does not spin')
+
+// Working desktop tab with fresh open steps: auto-opens and spins.
+;[item] = stepMod.stepListItems(openSteps, true, { stale: false, phone: false })
+assert.equal(item.autoOpen, true, 'working desktop tab with fresh steps auto-opens')
+assert.equal(item.label, '2/4 steps · Run unit tests', 'fresh active chip names the active step')
+assert.equal(item.content.props.live, true, 'working fresh list spins')
+
+// Working phone tab with fresh open steps: starts folded with active step in the chip label.
+;[item] = stepMod.stepListItems(openSteps, true, { stale: false, phone: true })
+assert.equal(item.autoOpen, false, 'phone tab starts folded')
+assert.equal(item.label, '2/4 steps · Run unit tests', 'phone chip shows progress and active step')
+assert.equal(item.content.props.live, true, 'opened phone list spins while working')
+
+// Working desktop tab with stale steps from an earlier turn: starts folded, no spinner, no stale active label.
+;[item] = stepMod.stepListItems(openSteps, true, { stale: true, phone: false })
+assert.equal(item.autoOpen, false, 'stale steps never auto-open')
+assert.equal(item.label, '2/4 steps', 'stale chip omits old active step')
+assert.equal(item.content.props.live, false, 'stale list never spins in the next turn')
+console.log('stepListItems handles idle, stale, desktop, and phone states cleanly')

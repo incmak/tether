@@ -7,7 +7,7 @@ import type { Api, ToolSummary, ToolDetail } from './api'
 import { ImageViewer } from './ImageViewer'
 import { PreviewOpener } from './preview'
 import { Elapsed, formatElapsed } from './Notices'
-import { groupSeconds, liveTail, slowestStep, toolHeadline, toolKind, toolSeconds } from './toolSummary'
+import { groupSeconds, liveTail, slowestStep, toolHeadline, toolKind, toolLabel, toolSeconds } from './toolSummary'
 
 // Tool icons and the live-edge detail scroller follow T3 Code's TimelineToolActivityIcon and WorkLogDetails
 // (github.com/pingdotgg/t3code, MIT License, Copyright (c) 2026 T3 Tools Inc.).
@@ -35,7 +35,7 @@ function LiveDetail({ children, label }: { children: React.ReactNode; label: str
 }
 
 // `path` reads the detail from another endpoint (a subagent's transcript); the default is the pane's own transcript.
-const FILE_TOOLS = new Set(['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
+const FILE_TOOLS = new Set(['Read', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'read_file', 'edit_file', 'write_file', 'view_file'])
 
 // `compact` is the agent map's one-line row: the tool name, then what it did (a file tool shows the file name).
 export function ToolRow({ tool, api, session, live, onOpen, path, compact = false }: { tool: ToolSummary; api: Api; session: string; live: boolean; onOpen: () => void; path?: string; compact?: boolean }) {
@@ -59,8 +59,8 @@ export function ToolRow({ tool, api, session, live, onOpen, path, compact = fals
   return <li className="tool-item">
     <button type="button" className="tool-toggle" aria-expanded={open} aria-controls={id} onClick={() => { setOpen(!open); onOpen() }}>
       {compact
-        ? <span className="tool-inline"><strong>{tool.name}</strong>{FILE_TOOLS.has(tool.name) && tool.title ? <code title={tool.title}>{tool.title.split('/').pop()}</code> : <span>{tool.description || tool.title}</span>}</span>
-        : <><ToolIcon name={tool.name} failed={!!(tool.is_error || detail?.is_error)} running={live && tool.status === 'pending'} /><span className="tool-text"><strong>{tool.description || tool.name}</strong>{tool.title && tool.title !== tool.description && <span className="tool-title">{tool.title}</span>}</span></>}
+        ? <span className="tool-inline"><strong>{toolLabel(tool.name)}</strong>{FILE_TOOLS.has(tool.name) && tool.title ? <code title={tool.title}>{tool.title.split('/').pop()}</code> : <span>{tool.description || tool.title}</span>}</span>
+        : <><ToolIcon name={tool.name} failed={!!(tool.is_error || detail?.is_error)} running={live && tool.status === 'pending'} /><span className="tool-text"><strong>{tool.description || toolLabel(tool.name)}</strong>{tool.title && tool.title !== tool.description && <span className="tool-title">{tool.title}</span>}</span></>}
       {!compact && <StepTime tool={tool} live={live} />}{(tool.is_error || detail?.is_error) && <span className="tool-error">Error</span>}<ChevronRight className="chevron" size={15} aria-hidden="true" />
     </button>
     {open && <div id={id}>

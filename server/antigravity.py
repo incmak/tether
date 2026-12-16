@@ -1,6 +1,7 @@
 """Antigravity live conversation identity, history, and official usage data."""
 from contextlib import closing, contextmanager, ExitStack
 from datetime import datetime, timezone
+import difflib
 from functools import cache
 import hashlib
 import json
@@ -360,31 +361,510 @@ def pending_mcp_call(snapshot):
     return (server, tool) if server and tool else None
 
 
+_VALID_STEP_STATUSES = frozenset({'pending', 'in_progress', 'done', 'skipped', 'failed'})
+_STEP_GLYPHS = {'done': '✓', 'in_progress': '●', 'pending': '○', 'skipped': '–', 'failed': '✗'}
+_COMPLETED_AT = re.compile(r'^Completed At:\s*(\S+)\s*$', re.M)
+_STEP_META_LINE = re.compile(r'^(?:Created At|Completed At):\s*\S+\s*$')
+_AGY_TOOL_ID = re.compile(r'^(?:(\d+)|row-(\d+))\.t(\d+)$')
+_MANAGE_TASK_VERBS = {'list': 'List tasks', 'status': 'Check task', 'kill': 'Stop task', 'send_input': 'Send task input'}
+_ARG_TRUNCATED = re.compile(r'\n<truncated [0-9]+ bytes>\Z')
+_TRAILING_INCOMPLETE_UNICODE = re.compile(r'\\u[0-9a-fA-F]{0,3}\Z')
+_CUT_ARG_NOTE = 'Antigravity kept only the start of this in its transcript.'
+
+
+def _decode_agy_arg(raw):
+    """Decode one transcript tool argument, returning (value, cut).
+
+    Antigravity cuts long argument values with `\\n<truncated N bytes>`, leaving JSON strings or arrays unclosed.
+    """
+    if not isinstance(raw, str):
+        return raw, False
+    marker = _ARG_TRUNCATED.search(raw)
+    if marker is not None:
+        prefix = raw[:marker.start()]
+        if prefix.startswith('"'):
+            body = prefix[1:]
+            # Drop a dangling odd trailing backslash (which would escape our closing quote).
+            slashes = len(body) - len(body.rstrip('\\'))
+            if slashes % 2 == 1:
+                body = body[:-1]
+            # Drop a trailing incomplete \uXXXX escape when its backslash is unescaped.
+            if incomplete := _TRAILING_INCOMPLETE_UNICODE.search(body):
+                before = body[:incomplete.start()]
+                if (len(before) - len(before.rstrip('\\'))) % 2 == 0:
+                    body = before
+            try:
+                decoded = json.loads('"' + body + '"', strict=False)
+            except ValueError:
+                return body, True
+            if isinstance(decoded, str):
+                # Strip a dangling high surrogate so downstream UTF-8 encoding never raises.
+                if decoded and 0xD800 <= ord(decoded[-1]) <= 0xDBFF:
+                    decoded = decoded[:-1]
+                return decoded, True
+            return body, True
+        return prefix, True
+    text = raw.strip()
+    if text and text[0] in '"{[':
+        try:
+            return json.loads(text, strict=False), False
+        except ValueError:
+            pass
+    return raw, False
+
+
+def _agy_arg_cut(args, key):
+    return _decode_agy_arg(args.get(key))
+
+
+def _agy_arg(args, key):
+    return _agy_arg_cut(args, key)[0]
+
+
+def _agy_str_arg_cut(args, key):
+    raw = args.get(key, '')
+    if raw is None or raw == '':
+        return '', False
+    value, cut = _decode_agy_arg(raw)
+    if isinstance(value, str):
+        return (value.strip() if cut or (isinstance(raw, str) and raw.startswith('"')) else value.strip().strip('"')), cut
+    return str(value).strip().strip('"'), cut
+
+
+def _agy_str_arg(args, key):
+    return _agy_str_arg_cut(args, key)[0]
+
+
+def _short_path(path, cwd=None):
+    if not isinstance(path, str) or not path:
+        return ''
+    if isinstance(cwd, str) and cwd.startswith('/'):
+        base = cwd.rstrip('/') or '/'
+        if path == base:
+            return '.'
+        if base != '/' and path.startswith(base + '/'):
+            return path[len(base) + 1:]
+    home = str(paths.HOME).rstrip('/')
+    if home.startswith('/') and len(home) > 1:
+        if path == home:
+            return '~'
+        if path.startswith(home + '/'):
+            return '~/' + path[len(home) + 1:]
+    return path
+
+
+def _short_command(command, cwd=None):
+    if not isinstance(command, str):
+        return ''
+    line = command.strip().split('\n', 1)[0].strip()
+    if not line:
+        return ''
+    if isinstance(cwd, str) and cwd.startswith('/'):
+        base = cwd.rstrip('/')
+        if len(base) > 1:
+            escaped = re.escape(base)
+            line = re.sub(rf'(^|[\s"\'=:]){escaped}/', r'\1', line)
+            line = re.sub(rf'(^|[\s"\'=:]){escaped}(?=$|[\s"\':;&|)])', r'\1.', line)
+    home = str(paths.HOME).rstrip('/')
+    if home.startswith('/') and len(home) > 1:
+        escaped = re.escape(home)
+        line = re.sub(rf'(^|[\s"\'=:]){escaped}/', r'\1~/', line)
+        line = re.sub(rf'(^|[\s"\'=:]){escaped}(?=$|[\s"\':;&|)])', r'\1~', line)
+    return line
+
+
+def parse_steps(call):
+    """Parse an `update_steps` tool call into a list of {'title', 'status'}, or None when malformed."""
+    if not isinstance(call, dict) or call.get('name') != 'update_steps':
+        return None
+    args = call.get('args') if isinstance(call.get('args'), dict) else {}
+    raw = _agy_arg(args, 'steps')
+    if not isinstance(raw, list):
+        return None
+    steps = []
+    for item in raw[:50]:
+        if not isinstance(item, dict):
+            continue
+        title = item.get('title')
+        if not isinstance(title, str):
+            continue
+        title = ' '.join(title.split())[:240]
+        if not title:
+            continue
+        status = item.get('status')
+        status = status if isinstance(status, str) and status in _VALID_STEP_STATUSES else 'pending'
+        steps.append({'title': title, 'status': status})
+    return steps
+
+
 def _agy_tool_parts(call):
     args = call.get('args') if isinstance(call, dict) and isinstance(call.get('args'), dict) else {}
-
-    def value(key):
-        raw = args.get(key, '')
-        if isinstance(raw, str) and raw.startswith('"') and raw.endswith('"'):
-            try:
-                decoded = json.loads(raw, strict=False)
-            except json.JSONDecodeError:
-                pass
-            else:
-                if isinstance(decoded, str):
-                    return decoded.strip()
-        return str(raw).strip().strip('"')
-
     name = call.get('name', 'tool') if isinstance(call, dict) else 'tool'
-    command = value('CommandLine')
+    command = _agy_str_arg(args, 'CommandLine')
     first_line = command.split('\n', 1)[0] if command else None
-    return name, first_line, value('toolAction') or value('toolSummary'), value('AbsolutePath') or value('Path')
+    return name, first_line, _agy_str_arg(args, 'toolAction') or _agy_str_arg(args, 'toolSummary'), _agy_str_arg(args, 'AbsolutePath') or _agy_str_arg(args, 'Path')
 
 
-def agy_tool_line(call):
+def _mcp_hint(args, cwd=None):
+    parsed = _agy_arg(args, 'Arguments')
+    if not isinstance(parsed, dict):
+        return ''
+    for key in ('url', 'URL', 'uri', 'Uri', 'path', 'Path', 'file_path', 'query', 'Query', 'text', 'element', 'ref'):
+        value = parsed.get(key)
+        if isinstance(value, str) and value.strip():
+            hint = ' '.join(value.split())
+            if key in ('path', 'Path', 'file_path'):
+                hint = _short_path(hint, cwd)
+            return hint[:160]
+    return ''
+
+
+def _agy_tool_info(call, cwd=None):
+    """Return (line, name, description, title) for one Antigravity tool call."""
+    args = call.get('args') if isinstance(call, dict) and isinstance(call.get('args'), dict) else {}
+    name = call.get('name', 'tool') if isinstance(call, dict) and isinstance(call.get('name'), str) and call.get('name') else 'tool'
+    command = _agy_str_arg(args, 'CommandLine')
+    short_cmd = _short_command(command, cwd) if command else None
+    action = _agy_str_arg(args, 'toolAction') or _agy_str_arg(args, 'toolSummary')
+    raw_path = _agy_str_arg(args, 'AbsolutePath') or _agy_str_arg(args, 'Path')
+    short_path = _short_path(raw_path, cwd)
+
+    if short_cmd is not None:
+        return 'Ran ' + short_cmd, name, action or None, short_cmd
+
+    if name in ('read_file', 'view_file'):
+        line = f'Read {short_path}' if short_path else (action or name)
+        return line, name, action or None, short_path or action
+
+    if name == 'edit_file':
+        line = f'Edited {short_path}' if short_path else (action or name)
+        return line, name, action or None, short_path or action
+
+    if name == 'write_file':
+        line = f'Wrote {short_path}' if short_path else (action or name)
+        return line, name, action or None, short_path or action
+
+    if name == 'search_web':
+        query = _agy_str_arg(args, 'query') or _agy_str_arg(args, 'Query')
+        domain = _agy_str_arg(args, 'domain')
+        title = f'{query} ({domain})' if query and domain else (query or domain)
+        line = f'Searched web: {title}' if title else (action or name)
+        return line, name, action or None, title or action
+
+    if name == 'manage_task':
+        act = _agy_str_arg(args, 'Action')
+        tid = _agy_str_arg(args, 'TaskId')
+        verb = _MANAGE_TASK_VERBS.get(act.lower(), f'Task {act}' if act else '')
+        line = f'{verb} {tid}'.strip() if verb else (action or name)
+        return line, name, action or verb or None, tid or ('' if verb else act)
+
+    if name == 'update_steps':
+        steps = parse_steps(call)
+        if steps:
+            done = sum(1 for item in steps if item['status'] == 'done')
+            active = next((item['title'] for item in steps if item['status'] == 'in_progress'), '')
+            title = f'{done}/{len(steps)} steps' + (f' · {active}' if active else '')
+            return f'Updated steps ({done}/{len(steps)})', name, None, title
+        return action or 'Updated steps', name, None, ''
+
+    if name == 'call_mcp_tool':
+        server_name = _agy_str_arg(args, 'ServerName')
+        tool_name = _agy_str_arg(args, 'ToolName')
+        hint = _mcp_hint(args, cwd)
+        target = f'{server_name}/{tool_name}' if server_name and tool_name else (tool_name or server_name)
+        desc = action or (f'{server_name} · {tool_name}' if server_name and tool_name else target)
+        line = f'MCP {target} {hint}'.strip() if target else (action or name)
+        return line, name, desc or None, hint or target
+
+    if name == 'list_resources':
+        server_name = _agy_str_arg(args, 'ServerName')
+        return (f'Listed resources {server_name}'.strip() if server_name else (action or name)), name, action or None, server_name
+
+    if name == 'read_resource':
+        server_name = _agy_str_arg(args, 'ServerName')
+        uri = _agy_str_arg(args, 'Uri')
+        target = uri or server_name
+        return (f'Read resource {target}' if target else (action or name)), name, action or None, target
+
+    if name == 'invoke_subagent':
+        role = _agy_str_arg(args, 'Role') or _agy_str_arg(args, 'TypeName')
+        prompt = _agy_str_arg(args, 'Prompt').split('\n', 1)[0]
+        line = f'Agent: {role or prompt}' if (role or prompt) else (action or name)
+        return line, name, action or role or None, prompt or role
+
+    if name == 'define_subagent':
+        sub = _agy_str_arg(args, 'Name')
+        return (f'Defined agent {sub}' if sub else (action or name)), name, action or None, sub
+
+    if name == 'manage_subagents':
+        act = _agy_str_arg(args, 'Action')
+        return (f'Subagents {act}' if act else (action or name)), name, action or None, act
+
+    if name == 'send_message':
+        recipient = _agy_str_arg(args, 'Recipient')
+        msg = _agy_str_arg(args, 'Message').split('\n', 1)[0]
+        return (f'Messaged {recipient}' if recipient else (action or name)), name, action or None, msg or recipient
+
+    if name == 'ask_question':
+        questions = _agy_arg(args, 'questions')
+        first = questions[0].get('question', '') if isinstance(questions, list) and questions and isinstance(questions[0], dict) else ''
+        first = ' '.join(first.split()) if isinstance(first, str) else ''
+        return (f'Asked: {first}' if first else (action or 'Asked a question')), name, action or None, first
+
+    if name == 'schedule':
+        cron = _agy_str_arg(args, 'CronExpression')
+        duration = _agy_str_arg(args, 'DurationSeconds')
+        prompt = _agy_str_arg(args, 'Prompt').split('\n', 1)[0]
+        when = cron or (f'{duration}s' if duration else '')
+        title = f'{when} · {prompt}' if when and prompt else (when or prompt)
+        return (f'Scheduled {when}'.strip() if when else (action or name)), name, action or None, title
+
+    if name == 'run_workflow':
+        desc = _agy_str_arg(args, 'Description')
+        script = _short_path(_agy_str_arg(args, 'ScriptPath'), cwd)
+        return (f'Workflow: {desc or script}' if (desc or script) else (action or name)), name, action or desc or None, script or desc
+
+    if name == 'swarm':
+        act = _agy_str_arg(args, 'action')
+        target = _agy_str_arg(args, 'name') or _agy_str_arg(args, 'title')
+        title = f'{act} {target}'.strip()
+        return (f'Swarm {title}' if title else (action or name)), name, action or None, title
+
+    query = _agy_str_arg(args, 'Query') or _agy_str_arg(args, 'query')
+    if action:
+        return action, name, action, short_path or query or action
+    if short_path:
+        return f'{name} {short_path}', name, None, short_path
+    if query:
+        return f'{name} {query}', name, None, query
+    return name, name, None, ''
+
+
+def agy_tool_line(call, *, cwd=None):
     """A short description of one Antigravity tool call."""
-    name, command, action, _ = _agy_tool_parts(call)
-    return 'Ran ' + command if command is not None else action or name
+    return _agy_tool_info(call, cwd=cwd)[0]
+
+
+def _iso_timestamp(value):
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        datetime.fromisoformat(value[:-1] + '+00:00' if value.endswith('Z') else value)
+        return value
+    except ValueError:
+        return None
+
+
+def _strip_generic_headers(text):
+    if not isinstance(text, str):
+        return ''
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines) and _STEP_META_LINE.match(lines[index]):
+        index += 1
+    return '\n'.join(lines[index:]).strip('\n')
+
+
+def _generic_result_meta(record):
+    """Return (status, is_error, started, ended) for a paired GENERIC result record."""
+    raw_status = record.get('status')
+    status = 'complete' if raw_status in ('DONE', 'ERROR') else 'pending'
+    exit_code = record.get('exit_code')
+    is_error = bool(raw_status == 'ERROR' or record.get('error') or (type(exit_code) is int and exit_code != 0))
+    started = _iso_timestamp(record.get('created_at'))
+    content = record.get('content')
+    completed = None
+    if isinstance(content, str):
+        matches = _COMPLETED_AT.findall(content)
+        if matches:
+            completed = _iso_timestamp(matches[-1])
+    ended = completed or (started if status == 'complete' else None)
+    return status, is_error, started, ended
+
+
+def _agy_tool_summary(call, identifier, *, started=None, result=None, cwd=None):
+    _, name, description, title = _agy_tool_info(call, cwd=cwd)
+    item = {
+        'id': str(identifier),
+        'name': name[:160],
+        'title': ' '.join(title.split())[:240],
+        'is_error': False,
+        'status': 'pending',
+    }
+    if description:
+        item['description'] = ' '.join(description.split())[:160]
+    if started:
+        item['started'] = started
+    if isinstance(result, dict):
+        status, is_error, res_started, ended = _generic_result_meta(result)
+        item['status'] = status
+        item['is_error'] = is_error
+        if res_started:
+            item['started'] = res_started
+        if ended:
+            item['ended'] = ended
+    return item
+
+
+def _decoded_args_cut(call):
+    args = call.get('args') if isinstance(call, dict) and isinstance(call.get('args'), dict) else {}
+    decoded = {}
+    any_cut = False
+    for key in args:
+        value, cut = _agy_arg_cut(args, key)
+        decoded[key] = value
+        any_cut = any_cut or cut
+    return decoded, any_cut
+
+
+def tool_detail(config, identifier):
+    """On-demand bounded detail for one Antigravity tool call in the selected session's transcript."""
+    import tool_details
+
+    match = _AGY_TOOL_ID.fullmatch(identifier or '')
+    if not match:
+        raise ValueError('Tool call is no longer available.')
+    step_num = int(match[1]) if match[1] is not None else None
+    row_num = int(match[2]) if match[2] is not None else None
+    call_index = int(match[3])
+
+    records_by_key = {}
+    numbered_records = {}
+    with open(config['transcript'], 'rb') as stream:
+        for index, line in enumerate(stream):
+            try:
+                record = json.loads(line)
+            except (ValueError, UnicodeError, RecursionError):
+                continue
+            if not isinstance(record, dict):
+                continue
+            step = record.get('step_index')
+            numbered = type(step) is int
+            key = (step, False) if numbered else (index, True)
+            records_by_key[key] = record
+            if numbered:
+                numbered_records[step] = record
+
+    target_key = (step_num, False) if step_num is not None else (row_num, True)
+    record = records_by_key.get(target_key)
+    calls = record.get('tool_calls') if isinstance(record, dict) and record.get('type') == 'PLANNER_RESPONSE' else None
+    if not isinstance(calls, list) or not (0 <= call_index < len(calls)) or not isinstance(calls[call_index], dict):
+        raise ValueError('Tool call is no longer available.')
+
+    call = calls[call_index]
+    result = None
+    if step_num is not None:
+        candidate = numbered_records.get(step_num + 1 + call_index)
+        if isinstance(candidate, dict) and candidate.get('type') == 'GENERIC':
+            result = candidate
+
+    cwd = config.get('cwd') or config.get('dir')
+    summary = _agy_tool_summary(call, identifier, started=record.get('created_at'), result=result, cwd=cwd)
+    args = call.get('args') if isinstance(call.get('args'), dict) else {}
+    name = summary['name']
+    output = _strip_generic_headers(result.get('content', '')) if isinstance(result, dict) else ''
+    if not output and isinstance(result, dict) and isinstance(result.get('error'), str):
+        output = result['error'].strip()
+
+    def _with_cut_note(body, max_lines=tool_details.MAX_LINES, max_bytes=tool_details.MAX_BYTES):
+        note_bytes = len(('\n\n' + _CUT_ARG_NOTE).encode('utf-8'))
+        head, _ = tool_details.bounded(body, max_lines=max(1, max_lines - 2), max_bytes=max(256, max_bytes - note_bytes))
+        return (head + '\n\n' + _CUT_ARG_NOTE) if head else _CUT_ARG_NOTE
+
+    kind = 'text'
+    if name == 'edit_file':
+        path = _short_path(_agy_str_arg(args, 'Path'), cwd) or 'file'
+        raw_edits, edits_cut = _agy_arg_cut(args, 'Edits')
+        if edits_cut:
+            body = _CUT_ARG_NOTE + ('\n\nResult:\n' + output if output else '')
+            detail, _ = tool_details.bounded(body)
+            kind = 'text'
+            cut = True
+        else:
+            arg_cut = False
+            if isinstance(raw_edits, list) and raw_edits:
+                edits = [e for e in raw_edits if isinstance(e, dict)]
+            else:
+                target_val, target_cut = _agy_arg_cut(args, 'Target')
+                repl_val, repl_cut = _agy_arg_cut(args, 'Replacement')
+                arg_cut = target_cut or repl_cut
+                edits = [{'Target': target_val, 'Replacement': repl_val}]
+            chunks = []
+            for edit in edits:
+                before = str(edit.get('Target') or '').splitlines()
+                after = str(edit.get('Replacement') or '').splitlines()
+                diff = '\n'.join(difflib.unified_diff(before, after, fromfile='a/' + path, tofile='b/' + path, lineterm=''))
+                if diff:
+                    chunks.append(diff)
+            detail = '\n'.join(chunks) or output or 'No diff available.'
+            kind = 'diff'
+            if arg_cut:
+                detail = _with_cut_note(detail)
+                cut = True
+            else:
+                detail, cut = tool_details.bounded(detail)
+    elif name == 'write_file':
+        content, content_cut = _agy_arg_cut(args, 'Content')
+        detail = content if isinstance(content, str) else tool_details.text(content)
+        if content_cut:
+            detail = _with_cut_note(detail)
+            cut = True
+        else:
+            detail, cut = tool_details.bounded(detail)
+    elif name == 'run_command':
+        command_raw, cmd_cut_arg = _agy_str_arg_cut(args, 'CommandLine')
+        cmd_part, cmd_cut = tool_details.bounded(command_raw, max_lines=20, max_bytes=2048)
+        if cmd_cut_arg:
+            cmd_part = (cmd_part + '\n' + _CUT_ARG_NOTE) if cmd_part else _CUT_ARG_NOTE
+        out_part, out_cut = tool_details.bounded(
+            output, tail=True, max_lines=175,
+            max_bytes=max(512, tool_details.MAX_BYTES - len(cmd_part.encode('utf-8')) - 100),
+        )
+        detail = cmd_part + '\n\n' + (out_part or 'Result pending or unavailable.')
+        cut = cmd_cut or cmd_cut_arg or out_cut
+    elif name == 'update_steps':
+        parsed = parse_steps(call)
+        if parsed:
+            body = '\n'.join(f"{_STEP_GLYPHS.get(item['status'], '○')} {item['title']}" for item in parsed)
+        else:
+            body = output or 'Steps cleared.'
+        detail, cut = tool_details.bounded(body)
+    elif name == 'call_mcp_tool':
+        server_name = _agy_str_arg(args, 'ServerName')
+        tool_name = _agy_str_arg(args, 'ToolName')
+        header = f'{server_name} / {tool_name}' if server_name and tool_name else (tool_name or server_name or name)
+        mcp_args, mcp_cut = _agy_arg_cut(args, 'Arguments')
+        body = header
+        if mcp_args not in (None, '', {}):
+            body += '\n' + (json.dumps(mcp_args, ensure_ascii=False, indent=2) if isinstance(mcp_args, (dict, list)) else str(mcp_args))
+        if mcp_cut:
+            body += '\n\n' + _CUT_ARG_NOTE
+        body += '\n\nResult:\n' + output if output else '\n\nResult pending or unavailable.'
+        detail, cut = tool_details.bounded(body)
+        cut = cut or mcp_cut
+    elif name in ('read_file', 'view_file'):
+        path = _short_path(_agy_str_arg(args, 'AbsolutePath') or _agy_str_arg(args, 'Path'), cwd)
+        start_line = _agy_str_arg(args, 'StartLine')
+        end_line = _agy_str_arg(args, 'EndLine')
+        header = path
+        if start_line or end_line:
+            header = f'{path} (lines {start_line or 1}-{end_line or "end"})'
+        body = (header + '\n\n' if header else '') + (output or 'Result pending or unavailable.')
+        detail, cut = tool_details.bounded(body)
+    else:
+        decoded, any_cut = _decoded_args_cut(call)
+        arg_text = json.dumps(decoded, ensure_ascii=False, indent=2) if decoded else ''
+        if any_cut:
+            arg_text = (arg_text + '\n\n' + _CUT_ARG_NOTE) if arg_text else _CUT_ARG_NOTE
+        body = (arg_text + '\n\n' if arg_text else '') + ('Result:\n' + output if output else 'Result pending or unavailable.')
+        detail, cut = tool_details.bounded(body)
+        cut = cut or any_cut
+
+    if summary['is_error'] and (kind == 'diff' or name == 'write_file') and output:
+        detail, extra_cut = tool_details.bounded(detail + '\n\nError:\n' + output)
+        cut = cut or extra_cut
+
+    return dict(summary, detail=detail, format=kind, truncated=cut, images=0)
 
 
 def factory_state():
@@ -900,17 +1380,32 @@ def transcript_message(record, index, clean):
 
 
 def snapshot(entry, clean, read_records, normalize_usage):
+    cwd = entry.get('cwd') or entry.get('dir')
+    records_by_key = {}
+    numbered_records = {}
+    for index, record in read_records(entry['transcript']):
+        if not isinstance(record, dict):
+            continue
+        step = record.get('step_index')
+        numbered = type(step) is int
+        position = step if numbered else index
+        records_by_key[(position, not numbered)] = (index, record)
+        if numbered:
+            numbered_records[step] = record
+
     steps = {}
+    latest_steps = None
+    steps_stale = False
     with full_user_inputs(entry['thread'], root=entry.get('agy_root')) as read_full:
-        for index, record in read_records(entry['transcript']):
-            if not isinstance(record, dict):
-                continue
+        for step_key in sorted(records_by_key):
+            index, record = records_by_key[step_key]
+            position, unnumbered = step_key
+            numbered = not unnumbered
             kind = record.get('type')
-            step = record.get('step_index')
-            numbered = type(step) is int
-            position = step if numbered else index
-            identifier = str(step) if numbered else f'row-{index}'
+            identifier = str(position) if numbered else f'row-{index}'
             extras = []
+            if kind == 'USER_INPUT' and latest_steps is not None:
+                steps_stale = True
             if kind == 'CHECKPOINT':
                 extras.append(notice_item(f'{identifier}.c', record.get('created_at'), 'Context compacted.'))
             elif kind == 'ERROR_MESSAGE':
@@ -919,17 +1414,27 @@ def snapshot(entry, clean, read_records, normalize_usage):
                     extras.append(notice_item(f'{identifier}.e', record.get('created_at'), text))
             if kind == 'PLANNER_RESPONSE' and isinstance(record.get('tool_calls'), list):
                 for number, call in enumerate(record['tool_calls']):
-                    extras.append(activity_action(f'{identifier}.t{number}', record.get('created_at'), agy_tool_line(call)))
+                    if not isinstance(call, dict):
+                        continue
+                    call_id = f'{identifier}.t{number}'
+                    result = numbered_records.get(position + 1 + number) if numbered else None
+                    if not (isinstance(result, dict) and result.get('type') == 'GENERIC'):
+                        result = None
+                    action = activity_action(call_id, record.get('created_at'), agy_tool_line(call, cwd=cwd))
+                    action['tool'] = _agy_tool_summary(call, call_id, started=record.get('created_at'), result=result, cwd=cwd)
+                    extras.append(action)
+                    if call.get('name') == 'update_steps':
+                        parsed = parse_steps(call)
+                        if parsed is not None:
+                            latest_steps = parsed
+                            steps_stale = False
             message = transcript_message(record, index, clean)
             if message:
                 message['id'] = identifier
                 if numbered and kind == 'USER_INPUT' and (key := native_input_key(record, read_full)):
                     message['agy_input'] = key
-            step_key = (position, not numbered)
             if message or extras:
                 steps[step_key] = (message, extras)
-            else:
-                steps.pop(step_key, None)
 
     timeline = [(position, message) for (position, _), (message, _) in steps.items() if message]
     next_position = max((position for position, _ in timeline), default=0) + 1
@@ -938,6 +1443,7 @@ def snapshot(entry, clean, read_records, normalize_usage):
         timeline.append((position if position is not None else next_position, notice))
     timeline.extend((position, extra) for (position, _), (_, extras) in steps.items() for extra in extras)
     timeline.sort(key=lambda item: item[0])
+    extra_fields = {'steps': latest_steps, **({'steps_stale': True} if steps_stale else {})} if latest_steps else {}
 
     if entry.get('agent_channel') == 'acp':
         import agy_acp
@@ -954,7 +1460,7 @@ def snapshot(entry, clean, read_records, normalize_usage):
                 'usage': usage, 'thread': entry['thread'], 'agent': 'antigravity', 'agent_channel': agy_acp.CHANNEL,
                 'acp_note': agy_acp.FILE_EDITS_LABEL, 'session': entry['id'], 'writable': entry['writable'],
                 'pending_thread': entry.get('pending_thread'), **({'mode': mode} if mode else {}),
-                **({'agy_launch_notice': launch_notice} if launch_notice else {}), 'messaging_note': ''}
+                **({'agy_launch_notice': launch_notice} if launch_notice else {}), **extra_fields, 'messaging_note': ''}
 
     metrics = {}
     try:
@@ -969,7 +1475,7 @@ def snapshot(entry, clean, read_records, normalize_usage):
     return {'messages': group_actions(merge_activity([message for _, message in timeline])), 'busy': busy, 'usage': usage,
             'thread': entry['thread'], 'agent': 'antigravity', 'session': entry['id'], 'writable': entry['writable'],
             'pending_thread': entry.get('pending_thread'), **({'mode': mode} if mode else {}),
-            **({'agy_launch_notice': launch_notice} if launch_notice else {}), 'messaging_note': ''}
+            **({'agy_launch_notice': launch_notice} if launch_notice else {}), **extra_fields, 'messaging_note': ''}
 
 
 def finite_number(value):
