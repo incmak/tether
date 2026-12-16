@@ -5966,6 +5966,9 @@ class Handler(BaseHTTPRequestHandler):
                                 subprocess.run([paths.TMUX, 'set-option', '-p', '-u', '-t', config['id'],
                                                 '@agy_launch_notice'],
                                                check=False, capture_output=True, timeout=5)
+                            subprocess.run([paths.TMUX, 'set-option', '-p', '-u', '-t', config['id'],
+                                            '@agy_launch_notice_proc'],
+                                           check=False, capture_output=True, timeout=5)
                             try:
                                 agy_acp.record_project_revision(config['id'], run=subprocess.run)
                                 subprocess.run([paths.TMUX, 'send-keys', '-t', config['id'], '-l', cmd],

@@ -1974,7 +1974,9 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
           title: data?.acp_note || data?.acp?.note || activePane.acp_note || '', wrap: true }]
         : []),
       ...(agyLaunchNotice && dismissedLaunchNotice !== agyLaunchKey
-        ? [{ id: 'agy-launch-notice', group: 'environment' as const, variant: 'warning' as const, icon: <ShieldAlert size={15} />,
+        ? [{ id: 'agy-launch-notice', group: 'environment' as const,
+          variant: (agyLaunchNotice.startsWith('Sandbox check could not run:') ? 'info' : 'warning') as NoticeVariant,
+          icon: agyLaunchNotice.startsWith('Sandbox check could not run:') ? <Info size={15} /> : <ShieldAlert size={15} />,
           title: agyLaunchNotice, wrap: true, dismissLabel: `Hide notice: ${agyLaunchNotice}`,
           onDismiss: () => setDismissedLaunchNotice(agyLaunchKey) }]
         : []),

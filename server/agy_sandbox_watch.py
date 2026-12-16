@@ -26,7 +26,8 @@ import push
 
 SANDBOX_UNAVAILABLE = 'Terminal sandbox unavailable'
 SANDBOX_FAILED_PREFIX = 'Sandbox failed after start:'
-CLI_LOG_RE = re.compile(r'^cli-\d{8}_\d{6}\.log$')
+SANDBOX_UNCHECKED_PREFIX = 'Sandbox check could not run:'
+CLI_LOG_RE = re.compile(r'^cli-(\d{8}_\d{6})\.log$')
 _GLOG_PREFIX = r'^[IWEF]\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\S+:\d+\]\s+'
 PID_LINE_RE = re.compile(
     _GLOG_PREFIX + r'(?:Starting language server process with pid (\d+)|Starting ACP server \(pid (\d+),)'
@@ -54,9 +55,9 @@ _MAX_DIR_SCAN = 25
 _NOTICE_REASON_LIMIT = 200
 _ASK_LIMIT = 160
 _BIND_TIMEOUT = 30.0
-_WATCH_WINDOW = 120.0
 _MAX_INITIAL_AGE = 120.0
 _MTIME_SKEW = 5.0
+_NAME_STAMP_SKEW = 3660.0  # 1 hour + 60 s margin for DST fall-back and clock skew
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,7 @@ class _WatchState:
     partial: bytes = b''
     skip_until_newline: bool = False
     done: bool = False
+    missing_ticks: int = 0
 
 
 def _acp_log_re(pid):
@@ -177,10 +179,10 @@ def parse_sandbox_unavailable(text):
     return found
 
 
-def _sanitize_reason(reason, *, limit=_NOTICE_REASON_LIMIT):
+def _sanitize_reason(reason, *, limit=_NOTICE_REASON_LIMIT, default='terminal sandbox unavailable'):
     raw = reason if isinstance(reason, str) else ''
     cleaned = ''.join(ch if ord(ch) >= 32 and ord(ch) != 127 else ' ' for ch in raw)
-    text = ' '.join(cleaned.split()) or 'terminal sandbox unavailable'
+    text = ' '.join(cleaned.split()) or default
     if len(text) > limit:
         text = text[:limit - 1].rstrip() + '…'
     return text
@@ -191,6 +193,19 @@ def sandbox_failed_notice(reason, *, auto_approved=True):
     detail = _sanitize_reason(reason, limit=_NOTICE_REASON_LIMIT)
     tail = 'commands run unsandboxed and auto-approved.' if auto_approved else 'commands run unsandboxed.'
     return f'{SANDBOX_FAILED_PREFIX} {detail} — {tail}'
+
+
+def sandbox_unchecked_notice(reason):
+    """Quiet single-line tab notice for @agy_launch_notice when the sandbox watch could not run (B1523)."""
+    detail = _sanitize_reason(reason, limit=_NOTICE_REASON_LIMIT, default='could not verify sandbox status')
+    return f'{SANDBOX_UNCHECKED_PREFIX} {detail}'
+
+
+def is_watch_notice(notice):
+    """True for notices written by agy_sandbox_watch (as opposed to launch-path Default fallback notices)."""
+    return isinstance(notice, str) and (
+        notice.startswith(SANDBOX_FAILED_PREFIX) or notice.startswith(SANDBOX_UNCHECKED_PREFIX)
+    )
 
 
 def sandbox_failed_alert_text(reason, *, auto_approved=True):
@@ -328,18 +343,29 @@ def bind_log(pid, expected_start, agy_root, *, acp=False, proc=None, wall_clock=
         return 'pending', None
 
     # Fallback: bounded PID-verified scan of recent logs in log_dir (e.g. macOS or ACP without an open FD).
+    wall_now = wall_clock()
     try:
-        proc_start_sec = procinfo.start_ms(expected_start, proc, now=wall_clock()) / 1000.0
+        proc_start_sec = procinfo.start_ms(expected_start, proc, now=wall_now) / 1000.0
     except (OSError, ValueError):
         return 'pending', None
+
+    # Filter cli-YYYYMMDD_HHMMSS.log by filename timestamp before stat() to avoid stat'ing thousands of old logs.
+    local_min = time.strftime('%Y%m%d_%H%M%S', time.localtime(proc_start_sec - _NAME_STAMP_SKEW))
+    utc_min = time.strftime('%Y%m%d_%H%M%S', time.gmtime(proc_start_sec - _NAME_STAMP_SKEW))
+    utc_max = time.strftime('%Y%m%d_%H%M%S', time.gmtime(wall_now + _NAME_STAMP_SKEW))
 
     uid = os.getuid()
     candidates = []
     try:
         with os.scandir(log_dir_real) as entries:
             for entry in entries:
-                if not name_re.fullmatch(entry.name):
+                match = name_re.fullmatch(entry.name)
+                if not match:
                     continue
+                if not acp:
+                    stamp = match.group(1)
+                    if stamp < local_min and not (utc_min <= stamp <= utc_max):
+                        continue
                 try:
                     if entry.is_symlink():
                         continue
@@ -451,7 +477,7 @@ class Watcher:
     def __init__(self, *, run=subprocess.run, raise_alert=None, notify=None,
                  delivery=lambda: push.DEFAULT_DELIVERY, was_alerted=lambda pane, process_key: False,
                  on_notice_set=lambda: None, clock=time.monotonic, wall_clock=time.time,
-                 stderr=None, proc=None, bind_timeout=_BIND_TIMEOUT, watch_window=_WATCH_WINDOW,
+                 stderr=None, proc=None, bind_timeout=_BIND_TIMEOUT, watch_window=None,
                  max_initial_age=_MAX_INITIAL_AGE):
         self.run = run
         self.raise_alert = raise_alert
@@ -467,6 +493,8 @@ class Watcher:
         self.watch_window = watch_window
         self.max_initial_age = max_initial_age
         self._states = {}  # (pane, pid, process_start) -> _WatchState
+        self._pane_proc = {}  # pane -> last confirmed agy process_key ('pid:start')
+        self._stale_notice_ticks = {}  # pane -> consecutive ticks with a changed agy process while old is still alive
 
     def _log(self, message):
         try:
@@ -484,16 +512,69 @@ class Watcher:
             return False
         return (self.wall_clock() - started_sec) > self.max_initial_age
 
+    def _set_pane_notice(self, pane, notice, process_key):
+        try:
+            self.run([paths.TMUX, 'set-option', '-p', '-t', pane, '@agy_launch_notice', notice],
+                     check=False, capture_output=True, timeout=5)
+            self.run([paths.TMUX, 'set-option', '-p', '-t', pane, '@agy_launch_notice_proc', process_key],
+                     check=False, capture_output=True, timeout=5)
+            self.on_notice_set()
+        except Exception as exc:  # noqa: BLE001 - still deliver Needs you and push
+            self._log(f'agy sandbox watch: could not set @agy_launch_notice on {pane}: {exc!r}')
+
+    def _clear_pane_notice(self, pane):
+        try:
+            self.run([paths.TMUX, 'set-option', '-p', '-u', '-t', pane, '@agy_launch_notice'],
+                     check=False, capture_output=True, timeout=5)
+            self.run([paths.TMUX, 'set-option', '-p', '-u', '-t', pane, '@agy_launch_notice_proc'],
+                     check=False, capture_output=True, timeout=5)
+            self.on_notice_set()
+        except Exception as exc:  # noqa: BLE001
+            self._log(f'agy sandbox watch: could not clear @agy_launch_notice on {pane}: {exc!r}')
+
+    def _maybe_clear_stale_notice(self, entry, pane, process_key):
+        """Clear a sandbox-watch notice left over from an earlier agy process in the same pane (B1523).
+
+        Returns True when the notice was cleared on this tick.
+        """
+        notice = entry.get('agy_launch_notice') or ''
+        notice_proc = entry.get('agy_launch_notice_proc') or ''
+        if not is_watch_notice(notice):
+            self._stale_notice_ticks.pop(pane, None)
+            return False
+        owner_proc = notice_proc or self._pane_proc.get(pane) or ''
+        if not owner_proc or owner_proc == process_key:
+            self._stale_notice_ticks.pop(pane, None)
+            return False
+        proc = Path(procinfo.ROOT) if self.proc is None else Path(self.proc)
+        old_pid_s, _, old_start = owner_proc.partition(':')
+        old_alive = old_pid_s.isdigit() and bool(old_start) and _verify_process(int(old_pid_s), old_start, proc)
+        if old_alive:
+            ticks = self._stale_notice_ticks.get(pane, 0) + 1
+            if ticks < 2:
+                self._stale_notice_ticks[pane] = ticks
+                return False
+        self._stale_notice_ticks.pop(pane, None)
+        self._log(f'agy sandbox watch: cleared stale notice on pane {pane} '
+                  f'(process changed from {owner_proc} to {process_key})')
+        self._clear_pane_notice(pane)
+        return True
+
+    def _emit_unchecked(self, entry, state, reason, *, notice_cleared=False):
+        existing = '' if notice_cleared else (entry.get('agy_launch_notice') or '')
+        existing_proc = '' if notice_cleared else (entry.get('agy_launch_notice_proc') or '')
+        if existing.startswith(SANDBOX_FAILED_PREFIX) and (not existing_proc or existing_proc == state.process_key):
+            return
+        notice = sandbox_unchecked_notice(reason)
+        if existing == notice and existing_proc == state.process_key:
+            return
+        self._set_pane_notice(state.pane, notice, state.process_key)
+
     def _emit_alert(self, entry, state, reason, *, loud):
         notice = sandbox_failed_notice(reason, auto_approved=state.auto_approved)
         ask_text = sandbox_failed_alert_text(reason, auto_approved=state.auto_approved)
         self._log(f'agy sandbox watch: pane {state.pane} (pid {state.pid}): {notice}')
-        try:
-            self.run([paths.TMUX, 'set-option', '-p', '-t', state.pane, '@agy_launch_notice', notice],
-                     check=False, capture_output=True, timeout=5)
-            self.on_notice_set()
-        except Exception as exc:  # noqa: BLE001 - still deliver Needs you and push
-            self._log(f'agy sandbox watch: could not set @agy_launch_notice on {state.pane}: {exc!r}')
+        self._set_pane_notice(state.pane, notice, state.process_key)
         if not loud:
             return
         if self.raise_alert is not None:
@@ -525,6 +606,7 @@ class Watcher:
         """Check all live sandboxed Antigravity panes. Safe to call on every monitor tick."""
         now = self.clock()
         live_keys = set()
+        all_panes = {entry.get('id') for entry in entries if entry.get('id')}
         for entry in entries:
             if (entry.get('agent') != 'antigravity' or entry.get('sleeping') or entry.get('dead')
                     or entry.get('canary')):
@@ -544,6 +626,9 @@ class Watcher:
                         # Process may still be transient (e.g. ACP python host before agy spawns); don't cache permanently.
                         continue
                     process_key = f'{pid}:{started}'
+                    notice_cleared = self._maybe_clear_stale_notice(entry, pane, process_key)
+                    if pane not in self._stale_notice_ticks:
+                        self._pane_proc[pane] = process_key
                     agy_root = Path(entry.get('agy_root') or paths.ANTIGRAVITY)
                     state = _WatchState(
                         pane=pane,
@@ -555,9 +640,19 @@ class Watcher:
                         auto_approved=flags['dangerously_skip_permissions'],
                         first_seen=now,
                     )
-                    if not flags['sandbox'] or self._is_too_old(str(started)) or self.was_alerted(pane, process_key):
+                    if not flags['sandbox'] or self.was_alerted(pane, process_key):
+                        state.done = True
+                    elif self._is_too_old(str(started)):
+                        reason = f'tab started more than {int(self.max_initial_age)}s before Tether began watching'
+                        self._log(f'agy sandbox watch: pane {state.pane} (pid {state.pid}): {reason}; check did not run')
+                        self._emit_unchecked(entry, state, reason, notice_cleared=notice_cleared)
                         state.done = True
                     self._states[key] = state
+                else:
+                    state.missing_ticks = 0
+                    notice_cleared = self._maybe_clear_stale_notice(entry, pane, state.process_key)
+                    if pane not in self._stale_notice_ticks:
+                        self._pane_proc[pane] = state.process_key
                 if state.done:
                     continue
                 if state.bound is None:
@@ -568,6 +663,7 @@ class Watcher:
                     elif outcome == 'ambiguous':
                         self._log(f'agy sandbox watch: could not tie a log to pane {state.pane} '
                                   f'(pid {state.pid}): {detail}; check did not run')
+                        self._emit_unchecked(entry, state, detail, notice_cleared=notice_cleared)
                         state.done = True
                         continue
                     elif outcome == 'gone':
@@ -575,8 +671,10 @@ class Watcher:
                         continue
                     else:
                         if now - state.first_seen >= self.bind_timeout:
+                            reason = f'could not tie this tab to its log within {int(self.bind_timeout)}s'
                             self._log(f'agy sandbox watch: could not tie a log to pane {state.pane} '
                                       f'(pid {state.pid}) within {int(self.bind_timeout)}s; check did not run')
+                            self._emit_unchecked(entry, state, reason, notice_cleared=notice_cleared)
                             state.done = True
                         continue
                 scan_outcome, detail = _scan_bound_log(state)
@@ -587,18 +685,27 @@ class Watcher:
                 elif scan_outcome == 'ambiguous':
                     self._log(f'agy sandbox watch: stopped watching pane {state.pane} '
                               f'(pid {state.pid}): {detail}')
+                    self._emit_unchecked(entry, state, detail, notice_cleared=notice_cleared)
                     state.done = True
-                elif scan_outcome == 'limit' or (now - state.first_seen >= self.watch_window):
+                elif scan_outcome == 'limit' or (self.watch_window is not None and now - state.first_seen >= self.watch_window):
                     state.done = True
             except Exception as exc:  # noqa: BLE001 - one failing pane must never block other panes or pruning
                 self._log(f'agy sandbox watch: error watching pane {pane} (pid {pid}): {exc!r}')
                 if state is not None:
                     state.done = True
 
-        # Prune panes/processes that have disappeared.
+        # Prune panes/processes that have disappeared (tolerating a one-tick discovery flicker).
         for key in list(self._states):
             if key not in live_keys:
-                old = self._states.pop(key)
+                old = self._states[key]
+                old.missing_ticks += 1
+                if old.missing_ticks < 2:
+                    continue
+                self._states.pop(key)
                 if not old.done and old.bound is None and (now - old.first_seen) >= 1.0:
                     self._log(f'agy sandbox watch: pane {old.pane} (pid {old.pid}) exited before '
                               f'a log could be tied; check did not run')
+        for pane in list(self._pane_proc):
+            if pane not in all_panes and not any(key[0] == pane for key in self._states):
+                self._pane_proc.pop(pane, None)
+                self._stale_notice_ticks.pop(pane, None)

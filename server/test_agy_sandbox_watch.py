@@ -113,6 +113,12 @@ class ParserAndFlagTests(unittest.TestCase):
         self.assertIn('unsandboxed and auto-approved', notice)
         self.assertLessEqual(len(notice), 290)
 
+        unchecked = agy_sandbox_watch.sandbox_unchecked_notice(long_reason)
+        self.assertTrue(unchecked.startswith(agy_sandbox_watch.SANDBOX_UNCHECKED_PREFIX))
+        self.assertNotIn('\t', unchecked)
+        self.assertNotIn('\n', unchecked)
+        self.assertLessEqual(len(unchecked), 250)
+
         ask = agy_sandbox_watch.sandbox_failed_alert_text(long_reason, auto_approved=True)
         self.assertLessEqual(len(ask), 160)
 
@@ -212,6 +218,74 @@ class BindLogTests(unittest.TestCase):
             status, _ = agy_sandbox_watch.bind_log(42002, '9000', self.agy_root, proc=self.proc)
         self.assertEqual(status, 'gone')
 
+    def test_fallback_scandir_filters_cli_logs_by_name_timestamp_before_stat(self):
+        import time as _time
+        now = 1_796_900_000.0
+        proc_start_sec = now - 1.0
+        # Populate 40 historical cli logs from months earlier that must never be stat'd.
+        for idx in range(40):
+            old = self.log_dir / f'cli-20260101_0000{idx:02d}.log'
+            old.write_text('old\n', encoding='utf-8')
+        local_name = 'cli-' + _time.strftime('%Y%m%d_%H%M%S', _time.localtime(proc_start_sec)) + '.log'
+        own_log = self.log_dir / local_name
+        shutil.copy(FIXTURES / 'cli-20261216_091625.log', own_log)
+        os.utime(own_log, (now, now))
+        _make_fake_proc(self.proc, 42002, argv=['agy', '--dangerously-skip-permissions', '--sandbox'],
+                        start_ticks='9900', uptime='100.0 0.0', fds={})
+
+        statted = []
+        real_scandir = os.scandir
+
+        class _SpyEntry:
+            def __init__(self, inner):
+                self._inner = inner
+                self.name = inner.name
+                self.path = inner.path
+
+            def is_symlink(self):
+                return self._inner.is_symlink()
+
+            def stat(self, *, follow_symlinks=True):
+                statted.append(self.name)
+                return self._inner.stat(follow_symlinks=follow_symlinks)
+
+        class _SpyScan:
+            def __init__(self, path):
+                self._cm = real_scandir(path)
+
+            def __enter__(self):
+                return (_SpyEntry(e) for e in self._cm.__enter__())
+
+            def __exit__(self, *exc):
+                return self._cm.__exit__(*exc)
+
+        with mock.patch.object(procinfo, 'DARWIN', False), \
+                mock.patch.object(os, 'sysconf', return_value=100), \
+                mock.patch.object(agy_sandbox_watch.os, 'scandir', side_effect=_SpyScan):
+            status, bound = agy_sandbox_watch.bind_log(
+                42002, '9900', self.agy_root, acp=False, proc=self.proc, wall_clock=lambda: now,
+            )
+        self.assertEqual(status, 'bound')
+        self.assertEqual(bound.path.name, local_name)
+        self.assertEqual(statted, [local_name])
+
+        # Also verify a UTC-stamped cli log matches without stat'ing historical logs.
+        own_log.unlink()
+        utc_name = 'cli-' + _time.strftime('%Y%m%d_%H%M%S', _time.gmtime(proc_start_sec)) + '.log'
+        utc_log = self.log_dir / utc_name
+        shutil.copy(FIXTURES / 'cli-20261216_091625.log', utc_log)
+        os.utime(utc_log, (now, now))
+        statted.clear()
+        with mock.patch.object(procinfo, 'DARWIN', False), \
+                mock.patch.object(os, 'sysconf', return_value=100), \
+                mock.patch.object(agy_sandbox_watch.os, 'scandir', side_effect=_SpyScan):
+            status_utc, bound_utc = agy_sandbox_watch.bind_log(
+                42002, '9900', self.agy_root, acp=False, proc=self.proc, wall_clock=lambda: now,
+            )
+        self.assertEqual(status_utc, 'bound')
+        self.assertEqual(bound_utc.path.name, utc_name)
+        self.assertEqual(statted, [utc_name])
+
 
 class WatcherEndToEndTests(unittest.TestCase):
     def setUp(self):
@@ -246,12 +320,11 @@ class WatcherEndToEndTests(unittest.TestCase):
             stderr=self.err,
             proc=self.proc,
             bind_timeout=10.0,
-            watch_window=60.0,
             max_initial_age=120.0,
         )
 
     def _entry(self, *, pane='%51', pid=42002, start='9900', thread='pending-42002-9900',
-               pending=True, channel=None):
+               pending=True, channel=None, notice=None, notice_proc=None):
         entry = {
             'id': pane,
             'label': 'tether:1.0',
@@ -266,7 +339,14 @@ class WatcherEndToEndTests(unittest.TestCase):
         }
         if channel:
             entry['agent_channel'] = channel
+        if notice is not None:
+            entry['agy_launch_notice'] = notice
+        if notice_proc is not None:
+            entry['agy_launch_notice_proc'] = notice_proc
         return entry
+
+    def _tmux_argvs(self):
+        return [call.args[0] for call in self.run.call_args_list]
 
     def test_detects_post_start_failure_alerts_once_and_survives_pending_to_real_thread(self):
         own_log = self.log_dir / 'cli-20261216_091625.log'
@@ -289,13 +369,15 @@ class WatcherEndToEndTests(unittest.TestCase):
                 stream.write(''.join(lines[4:]))
             self.watcher.observe([entry], loud_panes={'%51'})
 
-            # Must have set @agy_launch_notice, invalidated cache, raised urgent Needs you ask, and sent /chat/open/51 push.
-            self.assertEqual(self.run.call_count, 1)
-            tmux_argv = self.run.call_args[0][0]
-            self.assertIn('@agy_launch_notice', tmux_argv)
-            notice = tmux_argv[-1]
+            # Must have set @agy_launch_notice + @agy_launch_notice_proc, invalidated cache, raised urgent Needs you ask, and sent /chat/open/51 push.
+            argvs = self._tmux_argvs()
+            self.assertEqual(len(argvs), 2)
+            self.assertIn('@agy_launch_notice', argvs[0])
+            notice = argvs[0][-1]
             self.assertTrue(notice.startswith(agy_sandbox_watch.SANDBOX_FAILED_PREFIX))
             self.assertIn('unsandboxed and auto-approved', notice)
+            self.assertIn('@agy_launch_notice_proc', argvs[1])
+            self.assertEqual(argvs[1][-1], '42002:9900')
             self.assertEqual(self.invalidated, 1)
             self.assertIn('agy sandbox watch: pane %51 (pid 42002):', self.err.getvalue())
 
@@ -325,7 +407,7 @@ class WatcherEndToEndTests(unittest.TestCase):
             self.now += 2.0
             self.watcher.observe([real_entry], loud_panes={'%51'})
             self.assertEqual(len(self.pushes), 1)
-            self.assertEqual(self.run.call_count, 1)
+            self.assertEqual(self.run.call_count, 2)
 
             # Even a brand new Watcher (simulating a Tether server restart) must NOT double-alert the same process.
             restarted = agy_sandbox_watch.Watcher(
@@ -350,11 +432,14 @@ class WatcherEndToEndTests(unittest.TestCase):
         entry = self._entry(pane='%52')
         with mock.patch.object(procinfo, 'DARWIN', False), mock.patch.object(os, 'sysconf', return_value=100):
             self.watcher.observe([entry], loud_panes=set())  # %52 is a test tab (not in loud_panes)
-        self.assertEqual(self.run.call_count, 1)
+        argvs = self._tmux_argvs()
+        self.assertEqual(len(argvs), 2)
+        self.assertIn('@agy_launch_notice', argvs[0])
+        self.assertTrue(argvs[0][-1].startswith(agy_sandbox_watch.SANDBOX_FAILED_PREFIX))
         self.assertEqual(self.pushes, [])
         self.assertIsNone(self.store.ask('%52', 'pending-42002-9900'))
 
-    def test_refuses_to_guess_and_logs_when_no_log_ties_within_bind_timeout(self):
+    def test_refuses_to_guess_and_sets_quiet_notice_when_no_log_ties_within_bind_timeout(self):
         # Put a failing log for a DIFFERENT pid in log_dir and point cli.log at it!
         other_log = self.log_dir / 'cli-20261216_091625.log'
         shutil.copy(FIXTURES / 'cli-20261216_091625.log', other_log)
@@ -371,10 +456,17 @@ class WatcherEndToEndTests(unittest.TestCase):
             self.now += 11.0  # past bind_timeout=10.0
             self.watcher.observe([entry], loud_panes={'%53'})
         self.assertEqual(self.pushes, [])
-        self.assertEqual(self.run.call_count, 0)
+        self.assertIsNone(self.store.ask('%53', 'pending-45555-9900'))
+        argvs = self._tmux_argvs()
+        self.assertEqual(len(argvs), 2)
+        self.assertIn('@agy_launch_notice', argvs[0])
+        self.assertTrue(argvs[0][-1].startswith(agy_sandbox_watch.SANDBOX_UNCHECKED_PREFIX))
+        self.assertIn('within 10s', argvs[0][-1])
+        self.assertIn('@agy_launch_notice_proc', argvs[1])
+        self.assertEqual(argvs[1][-1], '45555:9900')
         self.assertIn('could not tie a log to pane %53 (pid 45555)', self.err.getvalue())
 
-    def test_late_same_second_collision_stops_watching_without_false_alert(self):
+    def test_late_same_second_collision_stops_watching_with_quiet_notice_and_no_alert(self):
         own_log = self.log_dir / 'cli-20261216_091625.log'
         own_log.write_text(
             'I1216 09:16:25.100045      45 server.go:3502] Starting language server process with pid 42002\n',
@@ -395,7 +487,12 @@ class WatcherEndToEndTests(unittest.TestCase):
             self.now += 3.0
             self.watcher.observe([entry], loud_panes={'%54'})
         self.assertEqual(self.pushes, [])
-        self.assertEqual(self.run.call_count, 0)
+        self.assertIsNone(self.store.ask('%54', 'pending-42002-9900'))
+        argvs = self._tmux_argvs()
+        self.assertEqual(len(argvs), 2)
+        self.assertIn('@agy_launch_notice', argvs[0])
+        self.assertTrue(argvs[0][-1].startswith(agy_sandbox_watch.SANDBOX_UNCHECKED_PREFIX))
+        self.assertIn('shared with agy pid 49999', argvs[0][-1])
         self.assertIn('shared with agy pid 49999', self.err.getvalue())
 
     def test_healthy_tab_quoting_phrase_in_prompt_never_alerts(self):
@@ -421,12 +518,196 @@ class WatcherEndToEndTests(unittest.TestCase):
         self.assertEqual(self.pushes, [])
         self.assertEqual(self.run.call_count, 0)
 
-    def test_alert_clears_when_pane_restarts_with_new_process(self):
+    def test_alert_tolerates_one_tick_flicker_and_clears_after_restart(self):
         self.store.raise_alert('%57', 'conv-1', 'Sandbox failed', process_key='42002:9900', urgent=True)
         self.assertIsNotNone(self.store.ask('%57', 'conv-1'))
+        orig_entry = self._entry(pane='%57', pid=42002, start='9900', thread='conv-1', pending=False)
         restarted_entry = self._entry(pane='%57', pid=43000, start='12000', thread='conv-1', pending=False)
+
+        # Single-tick owner_pid flicker (e.g. ACP host PID) keeps both the alert and was_alerted.
+        self.store.observe([restarted_entry], lambda _: {'state': 'Idle'}, lambda _: ('', None))
+        self.assertIsNotNone(self.store.ask('%57', 'conv-1'))
+        self.assertTrue(self.store.was_alerted('%57', '42002:9900'))
+
+        # Returning to the original process resets the flicker counter.
+        self.store.observe([orig_entry], lambda _: {'state': 'Idle'}, lambda _: ('', None))
+        self.assertIsNotNone(self.store.ask('%57', 'conv-1'))
+
+        # Single-tick missing pane also keeps the alert.
+        self.store.observe([], lambda _: {'state': 'Idle'}, lambda _: ('', None))
+        self.assertIsNotNone(self.store.ask('%57', 'conv-1'))
+        self.store.observe([orig_entry], lambda _: {'state': 'Idle'}, lambda _: ('', None))
+
+        # Two consecutive ticks with a new process clear the alert and was_alerted.
+        self.store.observe([restarted_entry], lambda _: {'state': 'Idle'}, lambda _: ('', None))
+        self.assertIsNotNone(self.store.ask('%57', 'conv-1'))
         self.store.observe([restarted_entry], lambda _: {'state': 'Idle'}, lambda _: ('', None))
         self.assertIsNone(self.store.ask('%57', 'conv-1'))
+        self.assertFalse(self.store.was_alerted('%57', '42002:9900'))
+
+    def test_refusal_notices_for_same_second_bind_and_old_tab_at_restart(self):
+        # 1. Same-second collision during bind_log -> quiet notice, no alert/push.
+        shared = self.log_dir / 'cli-20261216_091625.log'
+        shared.write_text(
+            (FIXTURES / 'cli-20261216_091625.log').read_text(encoding='utf-8')
+            + 'I1216 09:16:25.999999      45 server.go:3502] Starting language server process with pid 49999\n',
+            encoding='utf-8',
+        )
+        _make_fake_proc(self.proc, 42002,
+                        argv=['agy', '--mode', 'auto', '--dangerously-skip-permissions', '--sandbox'],
+                        start_ticks='9900', uptime='100.0 0.0', fds={1: shared})
+        entry = self._entry(pane='%62', pid=42002, start='9900', thread='conv-c', pending=False)
+        with mock.patch.object(procinfo, 'DARWIN', False), mock.patch.object(os, 'sysconf', return_value=100):
+            self.watcher.observe([entry], loud_panes={'%62'})
+        self.assertEqual(self.pushes, [])
+        self.assertIsNone(self.store.ask('%62', 'conv-c'))
+        argvs = self._tmux_argvs()
+        self.assertEqual(len(argvs), 2)
+        self.assertTrue(argvs[0][-1].startswith(agy_sandbox_watch.SANDBOX_UNCHECKED_PREFIX))
+        self.assertIn('another agy PID', argvs[0][-1])
+
+        # 2. Tab older than 120s at server restart -> logs + sets quiet notice, no alert/push.
+        self.run.reset_mock()
+        _make_fake_proc(self.proc, 42009,
+                        argv=['agy', '--mode', 'auto', '--dangerously-skip-permissions', '--sandbox'],
+                        start_ticks='100', uptime='500.0 0.0', fds={})
+        old_entry = self._entry(pane='%63', pid=42009, start='100', thread='conv-old', pending=False)
+        with mock.patch.object(procinfo, 'DARWIN', False), mock.patch.object(os, 'sysconf', return_value=100):
+            self.watcher.observe([old_entry], loud_panes={'%63'})
+        self.assertEqual(self.pushes, [])
+        self.assertIsNone(self.store.ask('%63', 'conv-old'))
+        argvs = self._tmux_argvs()
+        self.assertEqual(len(argvs), 2)
+        self.assertTrue(argvs[0][-1].startswith(agy_sandbox_watch.SANDBOX_UNCHECKED_PREFIX))
+        self.assertIn('more than 120s', argvs[0][-1])
+        self.assertIn('more than 120s', self.err.getvalue())
+
+        # 3. Old tab that ALREADY carries a real Sandbox failed notice must NOT be overwritten on restart.
+        self.run.reset_mock()
+        existing_fail = agy_sandbox_watch.sandbox_failed_notice('AppArmor blocked')
+        old_failed = self._entry(pane='%64', pid=42009, start='100', thread='conv-old2', pending=False,
+                                 notice=existing_fail, notice_proc='42009:100')
+        with mock.patch.object(procinfo, 'DARWIN', False), mock.patch.object(os, 'sysconf', return_value=100):
+            self.watcher.observe([old_failed], loud_panes={'%64'})
+        self.assertEqual(self.run.call_count, 0)
+
+    def test_stale_notice_cleared_after_manual_relaunch_and_kept_on_flicker(self):
+        stale = agy_sandbox_watch.sandbox_failed_notice('AppArmor blocked')
+        # Case A: old pid 42002 exited (not in /proc), new healthy non-sandbox agy 43000 runs in same pane.
+        _make_fake_proc(self.proc, 43000, argv=['agy', '--mode', 'auto'],
+                        start_ticks='12000', uptime='200.0 0.0', fds={})
+        entry = self._entry(pane='%65', pid=43000, start='12000', thread='conv-new', pending=False,
+                            notice=stale, notice_proc='42002:9900')
+        with mock.patch.object(procinfo, 'DARWIN', False), mock.patch.object(os, 'sysconf', return_value=100):
+            self.watcher.observe([entry], loud_panes={'%65'})
+        argvs = self._tmux_argvs()
+        self.assertEqual(len(argvs), 2)
+        self.assertEqual(argvs[0][-3:], ['-t', '%65', '@agy_launch_notice'])
+        self.assertIn('-u', argvs[0])
+        self.assertEqual(argvs[1][-3:], ['-t', '%65', '@agy_launch_notice_proc'])
+        self.assertIn('-u', argvs[1])
+
+        # Case B: ACP host PID flicker (process_flags returns None) must NOT clear the notice.
+        self.run.reset_mock()
+        _make_fake_proc(self.proc, 42002,
+                        argv=['agy', '--mode', 'auto', '--dangerously-skip-permissions', '--sandbox'],
+                        start_ticks='9900', uptime='200.0 0.0', fds={})
+        _make_fake_proc(self.proc, 42000, comm='python3', argv=['python3', 'agy_acp_host.py'],
+                        start_ticks='9890', uptime='200.0 0.0', fds={})
+        flicker_entry = self._entry(pane='%66', pid=42000, start='9890', thread='conv-acp', pending=False,
+                                    channel='acp', notice=stale, notice_proc='42002:9900')
+        with mock.patch.object(procinfo, 'DARWIN', False), mock.patch.object(os, 'sysconf', return_value=100):
+            self.watcher.observe([flicker_entry], loud_panes={'%66'})
+        self.assertEqual(self.run.call_count, 0)
+
+        # Case C: Default-fallback notice is owned by launch paths and is NOT cleared by the watcher.
+        self.run.reset_mock()
+        default_notice = 'Started in Default: AppArmor blocked'
+        entry_default = self._entry(pane='%65', pid=43000, start='12000', thread='conv-new', pending=False,
+                                    notice=default_notice)
+        with mock.patch.object(procinfo, 'DARWIN', False), mock.patch.object(os, 'sysconf', return_value=100):
+            self.watcher.observe([entry_default], loud_panes={'%65'})
+        self.assertEqual(self.run.call_count, 0)
+
+        # Case D: Legacy watch notice without @agy_launch_notice_proc while old process is still alive
+        # waits for 2 consecutive ticks of the new process before clearing.
+        self.run.reset_mock()
+        _make_fake_proc(self.proc, 42010,
+                        argv=['agy', '--mode', 'auto', '--dangerously-skip-permissions', '--sandbox'],
+                        start_ticks='9900', uptime='200.0 0.0', fds={})
+        _make_fake_proc(self.proc, 42011, argv=['agy', '--mode', 'auto'],
+                        start_ticks='12000', uptime='200.0 0.0', fds={})
+        old_p = self._entry(pane='%70', pid=42010, start='9900', thread='conv-leg', pending=False, notice=stale)
+        new_p = self._entry(pane='%70', pid=42011, start='12000', thread='conv-leg', pending=False, notice=stale)
+        with mock.patch.object(procinfo, 'DARWIN', False), mock.patch.object(os, 'sysconf', return_value=100):
+            self.watcher.observe([old_p], loud_panes={'%70'})
+            self.assertEqual(self.run.call_count, 0)
+            # Tick 1 of new process while old is still alive -> wait 1 tick.
+            self.watcher.observe([new_p], loud_panes={'%70'})
+            self.assertEqual(self.run.call_count, 0)
+            # Tick 2 of new process -> clears stale notice!
+            self.watcher.observe([new_p], loud_panes={'%70'})
+        argvs = self._tmux_argvs()
+        self.assertEqual(len(argvs), 2)
+        self.assertIn('-u', argvs[0])
+        self.assertIn('@agy_launch_notice', argvs[0])
+
+    def test_lifetime_scan_detects_failure_after_120s_and_stops_at_512kb_cap(self):
+        # Default watch_window is None: scan continues past 120s under the 512 KB cap.
+        own_log = self.log_dir / 'cli-20261216_091625.log'
+        lines = (FIXTURES / 'cli-20261216_091625.log').read_text(encoding='utf-8').splitlines(keepends=True)
+        own_log.write_text(''.join(lines[:4]), encoding='utf-8')
+        _make_fake_proc(self.proc, 42002,
+                        argv=['agy', '--mode', 'auto', '--dangerously-skip-permissions', '--sandbox'],
+                        start_ticks='9900', uptime='100.0 0.0', fds={1: own_log})
+        entry = self._entry(pane='%67', pid=42002, start='9900', thread='conv-late', pending=False)
+
+        with mock.patch.object(procinfo, 'DARWIN', False), mock.patch.object(os, 'sysconf', return_value=100):
+            self.watcher.observe([entry], loud_panes={'%67'})
+            # Advance 10 minutes (600 s, well beyond the old 120 s watch_window).
+            self.now += 600.0
+            self.watcher.observe([entry], loud_panes={'%67'})
+            self.assertEqual(self.pushes, [])
+            with own_log.open('a', encoding='utf-8') as stream:
+                stream.write(''.join(lines[4:]))
+            self.now += 2.0
+            self.watcher.observe([entry], loud_panes={'%67'})
+        self.assertEqual(len(self.pushes), 1)
+        self.assertIsNotNone(self.store.ask('%67', 'conv-late'))
+
+        # A noisy log that crosses 512 KB marks state.done = True and stops scanning.
+        big_log = self.log_dir / 'cli-20261216_091620.log'
+        big_log.write_text(
+            'I1216 09:16:20.750045      45 server.go:3502] Starting language server process with pid 42001\n'
+            + ('I1216 09:16:21.000000       1 app.go:1] ' + ('a' * 100) + '\n') * 4000,
+            encoding='utf-8',
+        )
+        _make_fake_proc(self.proc, 42001,
+                        argv=['agy', '--mode', 'auto', '--dangerously-skip-permissions', '--sandbox'],
+                        start_ticks='9900', uptime='100.0 0.0', fds={1: big_log})
+        big_entry = self._entry(pane='%68', pid=42001, start='9900', thread='conv-big', pending=False)
+        with mock.patch.object(procinfo, 'DARWIN', False), mock.patch.object(os, 'sysconf', return_value=100):
+            self.watcher.observe([big_entry], loud_panes={'%68'})
+        self.assertTrue(self.watcher._states[('%68', 42001, '9900')].done)
+
+    def test_watcher_tolerates_one_tick_flicker_without_dropping_bound_state(self):
+        own_log = self.log_dir / 'cli-20261216_091620.log'
+        shutil.copy(FIXTURES / 'cli-20261216_091620.log', own_log)
+        _make_fake_proc(self.proc, 42001,
+                        argv=['agy', '--mode', 'auto', '--dangerously-skip-permissions', '--sandbox'],
+                        start_ticks='9900', uptime='100.0 0.0', fds={1: own_log})
+        entry = self._entry(pane='%69', pid=42001, start='9900', thread='conv-flk', pending=False)
+        with mock.patch.object(procinfo, 'DARWIN', False), mock.patch.object(os, 'sysconf', return_value=100):
+            self.watcher.observe([entry], loud_panes={'%69'})
+            state_before = self.watcher._states[('%69', 42001, '9900')]
+            self.assertIsNotNone(state_before.bound)
+            # Missing for 1 tick -> preserved.
+            self.watcher.observe([], loud_panes=set())
+            self.assertIn(('%69', 42001, '9900'), self.watcher._states)
+            # Back on next tick -> same bound state retained and missing_ticks reset.
+            self.watcher.observe([entry], loud_panes={'%69'})
+            self.assertIs(self.watcher._states[('%69', 42001, '9900')], state_before)
+            self.assertEqual(state_before.missing_ticks, 0)
 
     def test_replaced_log_inode_closes_fd_once_returns_ambiguous_and_second_pane_still_alerts(self):
         # B1514 r1 finding (a)1: replacing a bound log on disk must close the fd once, return ('ambiguous', ...),
@@ -533,17 +814,21 @@ class NoticeVisibilityTests(unittest.TestCase):
     def test_launch_notice_visible_rules(self):
         fallback = 'Started in Default: AppArmor blocked'
         failed = 'Sandbox failed after start: AppArmor blocked — commands run unsandboxed and auto-approved.'
+        unchecked = 'Sandbox check could not run: log cli-20261216_091625.log contains another agy PID'
         self.assertEqual(antigravity_provider.launch_notice_visible(fallback, 'default'), fallback)
         self.assertIsNone(antigravity_provider.launch_notice_visible(fallback, 'auto'))
         self.assertEqual(antigravity_provider.launch_notice_visible(fallback, None, is_acp=True), fallback)
         self.assertEqual(antigravity_provider.launch_notice_visible(failed, 'auto'), failed)
         self.assertEqual(antigravity_provider.launch_notice_visible(failed, 'default'), failed)
         self.assertEqual(antigravity_provider.launch_notice_visible(failed, None, is_acp=True), failed)
+        self.assertEqual(antigravity_provider.launch_notice_visible(unchecked, 'auto'), unchecked)
+        self.assertEqual(antigravity_provider.launch_notice_visible(unchecked, 'default'), unchecked)
+        self.assertEqual(antigravity_provider.launch_notice_visible(unchecked, None, is_acp=True), unchecked)
 
     def test_discover_session_row_and_snapshot_expose_sandbox_alert_in_auto_mode(self):
         alert = 'Sandbox failed after start: AppArmor blocked — commands run unsandboxed and auto-approved.'
         listing = (f'%9\t$1\twork\t1.0\t200\t/tmp\t0\tTab\t\t\t\t\t\t0'
-                   f'\t@tether_sleep:\t0\t0\t\t{alert}\n')
+                   f'\t@tether_sleep:\t0\t0\t\t{alert}\t201:42\n')
 
         def fake_run(argv, **kwargs):
             return subprocess.CompletedProcess(argv, 0, stdout=listing, stderr='')
@@ -560,6 +845,7 @@ class NoticeVisibilityTests(unittest.TestCase):
                 mock.patch.object(antigravity_provider, 'pane_mode', return_value='auto'):
             entry, = agents.discover({}, fake_run, repair_zoom=False)
             self.assertEqual(entry.get('agy_launch_notice'), alert)
+            self.assertEqual(entry.get('agy_launch_notice_proc'), '201:42')
 
         with mock.patch.object(server, 'cached_status', return_value=({'state': 'Idle', 'approval': None}, False)), \
                 mock.patch.object(server, 'session_context_percent', return_value=None), \

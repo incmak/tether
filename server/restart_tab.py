@@ -278,6 +278,8 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
         else:
             run([paths.TMUX, 'set-option', '-p', '-u', '-t', pane, '@agy_launch_notice'],
                 check=False, capture_output=True, timeout=5)
+        run([paths.TMUX, 'set-option', '-p', '-u', '-t', pane, '@agy_launch_notice_proc'],
+            check=False, capture_output=True, timeout=5)
         agy_acp.record_project_revision(pane, run=run)
         python_names = ('python3', f'python{sys.version_info.major}.{sys.version_info.minor}')
         ready_sess = []

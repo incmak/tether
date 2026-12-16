@@ -7974,6 +7974,8 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
         else:
             run([paths.TMUX, 'set-option', '-p', '-u', '-t', entry['id'], '@agy_launch_notice'],
                 check=False, capture_output=True, timeout=5)
+        run([paths.TMUX, 'set-option', '-p', '-u', '-t', entry['id'], '@agy_launch_notice_proc'],
+            check=False, capture_output=True, timeout=5)
     elif agent != 'antigravity':
         agy_hooks.clear_launch(entry['id'], run=run, only_if_present=True)
     return agy_fallback_notice

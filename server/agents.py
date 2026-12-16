@@ -829,7 +829,7 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
     pane_filter = ['-f', '#{==:#{pane_id},' + pane_id + '}'] if pane_id else []
     result = run([paths.TMUX, 'list-panes', '-a', *pane_filter, '-F',
                   '#{pane_id}\t#{session_id}\t#{session_name}\t#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_current_path}\t#{@chat_name_at}\t#{@chat_name}\t#{@chat_icon}\t#{@worktree}\t#{@group}\t#{@zoom_for}\t#{@tether_role}\t#{pane_dead}'
-                  '\t@tether_sleep:\t#{?@tether_sleep,1,0}\t#{==:#{@tether_keep_awake},1}\t#{@agent_channel}\t#{@agy_launch_notice}'],
+                  '\t@tether_sleep:\t#{?@tether_sleep,1,0}\t#{==:#{@tether_keep_awake},1}\t#{@agent_channel}\t#{@agy_launch_notice}\t#{@agy_launch_notice_proc}'],
                  capture_output=True, text=True, timeout=5)
     if result.returncode:
         if pane_id:
@@ -841,9 +841,11 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
         prefix, sep, suffix = line.rpartition('\t@tether_sleep:\t')
         marked, _, options = suffix.partition('\t')
         keep_awake, _, extra_opts = options.partition('\t')
-        agent_channel, _, launch_notice = extra_opts.partition('\t') if sep else ('', '', '')
+        agent_channel, _, notice_opts = extra_opts.partition('\t') if sep else ('', '', '')
+        launch_notice, _, launch_notice_proc = notice_opts.partition('\t')
         agent_channel = agent_channel.strip()
         launch_notice = launch_notice.strip()
+        launch_notice_proc = launch_notice_proc.strip()
         if sep:
             line = prefix
         fields = line.split('\t')
@@ -858,14 +860,14 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
         if zoom_for:
             positions[(fields[1], zoom_for)] = fields[3]
             continue  # @zoom_for identifies the placeholder, never a chat.
-        panes.append((fields, role, marked, keep_awake, dead, agent_channel, launch_notice))
+        panes.append((fields, role, marked, keep_awake, dead, agent_channel, launch_notice, launch_notice_proc))
     processes = procinfo.table(run, fresh=True, strict=True) if pane_id else procinfo.table(run)
     claude = claude_registries(processes)
     children = _process_children(processes)
     connection = codex_database()
     entries = []
     try:
-        for fields, role, marked, keep_awake, dead, agent_channel, launch_notice in panes:
+        for fields, role, marked, keep_awake, dead, agent_channel, launch_notice, launch_notice_proc in panes:
             group = fields.pop() if len(fields) > 10 else ''  # @group (groups.py); older callers send no such field
             worktree = fields.pop() if len(fields) > 9 else ''
             pane, tmux_session, label, position, pid = fields[:5]
@@ -987,12 +989,16 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 if visible_notice := antigravity_provider.launch_notice_visible(
                         launch_notice, entry.get('agy_mode'), is_acp=True):
                     entry['agy_launch_notice'] = visible_notice
+                    if launch_notice_proc:
+                        entry['agy_launch_notice_proc'] = launch_notice_proc
             elif agent in ANTIGRAVITY_PROCESS_NAMES:
                 entry['agent'] = 'antigravity'
                 entry['agy_credential'] = antigravity_provider.pane_credential(owner)
                 entry['agy_mode'] = antigravity_provider.pane_mode(owner)
                 if visible_notice := antigravity_provider.launch_notice_visible(launch_notice, entry['agy_mode']):
                     entry['agy_launch_notice'] = visible_notice
+                    if launch_notice_proc:
+                        entry['agy_launch_notice_proc'] = launch_notice_proc
                 agy_root = antigravity_provider.pane_root(owner)
                 entry['agy_root'] = str(agy_root)
                 # The native binary can hold the conversation lock inside the agy wrapper.

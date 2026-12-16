@@ -434,6 +434,7 @@ def resolve_sandbox(credential=None, *, full_auto=False, checks=3, pause=.5, sle
 
 DEFAULT_FALLBACK_PREFIX = 'Started in Default:'
 SANDBOX_FAILED_PREFIX = 'Sandbox failed after start:'
+SANDBOX_UNCHECKED_PREFIX = 'Sandbox check could not run:'
 
 
 def default_fallback_notice(status):
@@ -449,7 +450,7 @@ def default_fallback_notice(status):
 def launch_notice_visible(notice, mode, *, is_acp=False):
     """Return `notice` when it applies to the pane's current mode, else None.
     A Default-mode fallback notice ("Started in Default: ...") hides once the user switches out of Default.
-    A post-start sandbox failure alert ("Sandbox failed after start: ...") stays visible in any mode (B1514)."""
+    Post-start sandbox notices ("Sandbox failed after start: ..." / "Sandbox check could not run: ...") stay visible in any mode (B1514, B1523)."""
     if not isinstance(notice, str) or not notice.strip():
         return None
     if notice.startswith(DEFAULT_FALLBACK_PREFIX):

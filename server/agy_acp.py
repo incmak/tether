@@ -268,7 +268,7 @@ def clear_pane_markers(pane, *, run=subprocess.run):
     """Remove Tether ACP pane markers (`@agent_channel`, `@acp_socket`, `@project_rev`) after a failed start."""
     if not isinstance(pane, str) or not _PANE.fullmatch(pane):
         return
-    for opt in ('@agent_channel', '@acp_socket', '@project_rev', '@agy_launch_notice'):
+    for opt in ('@agent_channel', '@acp_socket', '@project_rev', '@agy_launch_notice', '@agy_launch_notice_proc'):
         try:
             run([paths.TMUX, 'set-option', '-p', '-u', '-t', pane, opt],
                 check=False, capture_output=True, timeout=5)
