@@ -166,7 +166,7 @@ export interface Ask { pane: string; thread: string | null; since: number; next:
 // images: how many images the tool result holds (Claude's Read of a screenshot). GET tool-image serves them.
 // artifact: a page Claude published with its Artifact tool. url: the claude.ai link; path: the local HTML file it came from.
 export interface ToolArtifact { url: string; path: string; title: string }
-export interface ToolSummary { id: string; name: string; title: string; is_error: boolean; status: 'pending' | 'complete'; images?: number; description?: string; started?: string; ended?: string; artifact?: ToolArtifact }
+export interface ToolSummary { id: string; name: string; title: string; is_error: boolean; status: 'pending' | 'complete'; images?: number; description?: string; note?: string; started?: string; ended?: string; artifact?: ToolArtifact }
 export interface ToolDetail extends ToolSummary { detail: string; format: 'text' | 'diff'; truncated: boolean }
 export interface AdvisorCall { id: string; model?: string; status: 'pending' | 'answered' | 'error' | 'unknown'; error?: string; result_type?: string; started?: string; ended?: string }
 export type StatusTab = { pane: string; session: string; thread: string | null }
@@ -213,7 +213,7 @@ const MESSAGE_FIELDS: Record<string, 'string' | 'number' | 'boolean'> = {
   rearmed: 'boolean', reported: 'boolean', agy_input: 'string',
 }
 const TOOL_FIELDS: Record<string, 'string' | 'number' | 'boolean'> = {
-  is_error: 'boolean', status: 'string', images: 'number', description: 'string', started: 'string', ended: 'string',
+  is_error: 'boolean', status: 'string', images: 'number', description: 'string', note: 'string', started: 'string', ended: 'string',
 }
 const isObject = (item: unknown): item is Record<string, unknown> => !!item && typeof item === 'object' && !Array.isArray(item)
 const hasStrings = (item: Record<string, unknown>, keys: string[]) => keys.every(key => typeof item[key] === 'string')

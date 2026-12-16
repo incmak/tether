@@ -36,9 +36,11 @@ export function StepList({ steps, live }: { steps: ChatStep[]; live: boolean }) 
 export function stepListItems(steps: ChatStep[] | undefined, live: boolean, { stale = false, phone = false }: { stale?: boolean; phone?: boolean } = {}) {
   const list = steps ?? []
   const done = list.filter(step => step.status === 'done').length
+  const skipped = list.filter(step => step.status === 'skipped').length
   const hasOpen = list.some(step => step.status === 'in_progress' || step.status === 'pending')
   const active = !stale ? list.find(step => step.status === 'in_progress') : undefined
-  const label = active ? `${done}/${list.length} steps · ${active.title}` : `${done}/${list.length} steps`
+  const base = skipped ? `${done}/${list.length} · ${skipped} skipped` : `${done}/${list.length} steps`
+  const label = active ? `${base} · ${active.title}` : base
   return [{
     id: 'steps',
     label,

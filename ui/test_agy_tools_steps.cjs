@@ -79,7 +79,21 @@ assert.equal(JSON.stringify(cleaned.steps), JSON.stringify([validSteps[0]]), 'ma
 
 const nonArray = api.cleanChat({ messages: [], steps: 'not-a-list' })
 assert.equal(nonArray.steps, undefined, 'non-array steps drop out')
-console.log('cleanChat validates Antigravity steps safely')
+
+// cleanChat keeps string tool.note (e.g. Background) and drops wrong-type notes.
+const withNote = {
+  messages: [{ id: '1', role: 'assistant', text: 'Ran watch', time: '2026-12-16T04:00:00Z', kind: 'actions', tools: [
+    { id: '1.t0', name: 'run_command', title: 'python3 watch.py', is_error: false, status: 'complete', note: 'Background' },
+  ] }],
+}
+assert.equal(api.cleanChat(withNote), withNote, 'valid tool.note keeps identity')
+const badNote = api.cleanChat({
+  messages: [{ id: '1', role: 'assistant', text: 'Ran watch', time: '2026-12-16T04:00:00Z', kind: 'actions', tools: [
+    { id: '1.t0', name: 'run_command', title: 'python3 watch.py', is_error: false, status: 'complete', note: 123 },
+  ] }],
+})
+assert.equal(badNote.messages[0].tools[0].note, undefined, 'non-string tool.note drops out')
+console.log('cleanChat validates Antigravity steps and tool notes safely')
 
 // 3. StatusStack: autoOpen opens unfinished steps, yields to action, honors manual toggle, and folds when done.
 function createHooks() {
@@ -201,4 +215,64 @@ assert.equal(item.content.props.live, true, 'opened phone list spins while worki
 assert.equal(item.autoOpen, false, 'stale steps never auto-open')
 assert.equal(item.label, '2/4 steps', 'stale chip omits old active step')
 assert.equal(item.content.props.live, false, 'stale list never spins in the next turn')
-console.log('stepListItems handles idle, stale, desktop, and phone states cleanly')
+
+// Skipped steps show clearly in the chip (finished, active, and stale).
+const finishedWithSkip = [
+  { title: 'Read helper', status: 'done' },
+  { title: 'Edit helper', status: 'done' },
+  { title: 'Run unit tests', status: 'done' },
+  { title: 'Check preview', status: 'skipped' },
+]
+;[item] = stepMod.stepListItems(finishedWithSkip, true, { stale: false, phone: false })
+assert.equal(item.autoOpen, false, 'finished list with skipped step folds')
+assert.equal(item.label, '3/4 · 1 skipped', 'finished chip names skipped count')
+
+const activeWithSkip = [
+  { title: 'Read helper', status: 'done' },
+  { title: 'Skip old probe', status: 'skipped' },
+  { title: 'Run unit tests', status: 'in_progress' },
+  { title: 'Check preview', status: 'pending' },
+]
+;[item] = stepMod.stepListItems(activeWithSkip, true, { stale: false, phone: false })
+assert.equal(item.autoOpen, true, 'active list with skipped step auto-opens on desktop')
+assert.equal(item.label, '1/4 · 1 skipped · Run unit tests', 'active chip preserves skipped count and active step')
+
+;[item] = stepMod.stepListItems(activeWithSkip, true, { stale: true, phone: false })
+assert.equal(item.label, '1/4 · 1 skipped', 'stale chip keeps skipped count without old active step')
+console.log('stepListItems handles idle, stale, skipped, desktop, and phone states cleanly')
+
+// 5. ToolRow / liveTail: backgrounded RUNNING and failed CANCELED rows are settled (never spin, liveTail does not hide them).
+const bgAndCanceled = [
+  { id: '1.t0', name: 'run_command', description: 'Start watcher', title: 'python3 watch.py', is_error: false, status: 'complete', note: 'Background', started: '2026-12-16T04:00:01Z', ended: '2026-12-16T04:00:01Z' },
+  { id: '1.t1', name: 'run_command', description: 'Slow check', title: 'python3 slow.py', is_error: true, status: 'complete', started: '2026-12-16T04:00:02Z', ended: '2026-12-16T04:00:05Z' },
+]
+assert.equal(JSON.stringify(summary.liveTail(bgAndCanceled, true, 4)), JSON.stringify({ steps: bgAndCanceled, offset: 0, earlier: 0 }), 'settled background/canceled tools stay visible in liveTail')
+
+const rowHooks = {
+  ...createHooks(),
+  useContext: () => null,
+  useEffect() {},
+}
+const { ToolRow } = load('ToolGroup.tsx', {
+  react: rowHooks,
+  'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: Symbol('Fragment') },
+  'lucide-react': new Proxy({}, { get: (_, key) => key }),
+  './api': api,
+  './toolSummary': summary,
+  './Notices': { Elapsed: 'Elapsed', formatElapsed: s => `${Math.round(s)}s` },
+  './Retry': { RetryButton: 'RetryButton' },
+  './Skeleton': { Loading: 'Loading' },
+  './ImageViewer': { ImageViewer: 'ImageViewer' },
+  './preview': { PreviewOpener: {} },
+})
+rowHooks.reset()
+const bgTree = ToolRow({ tool: bgAndCanceled[0], api: async () => ({}), session: '%1', live: true, onOpen() {} })
+assert.equal(findAll(bgTree, n => n.props?.className === 'tool-icon spin').length, 0, 'backgrounded row never spins while live')
+assert.equal(findAll(bgTree, n => n.type === 'small' && n.props?.children === 'Background').length, 1, 'backgrounded row renders Background note')
+assert.equal(findAll(bgTree, n => n.type === 'Elapsed').length, 0, 'backgrounded row shows no running elapsed timer')
+
+rowHooks.reset()
+const canceledTree = ToolRow({ tool: bgAndCanceled[1], api: async () => ({}), session: '%1', live: true, onOpen() {} })
+assert.equal(findAll(canceledTree, n => n.props?.className === 'tool-icon spin').length, 0, 'canceled row never spins while live')
+assert.equal(findAll(canceledTree, n => n.props?.className === 'tool-error' && n.props?.children === 'Error').length, 1, 'canceled row renders Error badge')
+console.log('ToolRow and liveTail render backgrounded and canceled tools as settled')

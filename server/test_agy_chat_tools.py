@@ -73,6 +73,61 @@ class AgyToolFormattingTests(unittest.TestCase):
             call = {'name': 'read_file', 'args': {'Path': '"/users/alice/work/repo-extra/file.py"'}}
             self.assertEqual(antigravity.agy_tool_line(call, cwd=cwd), 'Read ~/work/repo-extra/file.py')
 
+    def test_home_paths_shortened_across_delimiters_prompts_and_summaries(self):
+        fake_home = Path('/users/alice')
+        cwd = '/users/alice/work/repo'
+        with patch.object(paths, 'HOME', fake_home):
+            cases = [
+                # _short_command after backtick, (, |, \| and before =, \|, $
+                ({'name': 'run_command', 'args': {
+                    'CommandLine': '"grep -E \\"a|/users/alice/apps/tether$\\" && echo `/users/alice/bin/run` (/users/alice/notes/a.md)"',
+                    'toolSummary': '"Find tabs working in /users/alice/apps/tether"',
+                }}, 'Ran grep -E "a|~/apps/tether$" && echo `~/bin/run` (~/notes/a.md)',
+                    'Find tabs working in ~/apps/tether',
+                    'grep -E "a|~/apps/tether$" && echo `~/bin/run` (~/notes/a.md)'),
+                ({'name': 'run_command', 'args': {
+                    'CommandLine': '"grep -n \\"foo\\\\|/users/alice\\\\|bar\\" && python3 -c \'print(\\"/users/alice=\\")\'"',
+                }}, 'Ran grep -n "foo\\|~\\|bar" && python3 -c \'print("~=")\'',
+                    None,
+                    'grep -n "foo\\|~\\|bar" && python3 -c \'print("~=")\''),
+                # invoke_subagent prompt with backticks
+                ({'name': 'invoke_subagent', 'args': {
+                    'Role': '"Auditor"',
+                    'Prompt': '"Audit failures in `/users/alice/apps/tether` (read-only)."',
+                }}, 'Agent: Auditor', 'Auditor', 'Audit failures in `~/apps/tether` (read-only).'),
+                # schedule prompt
+                ({'name': 'schedule', 'args': {
+                    'DurationSeconds': '30',
+                    'Prompt': '"Check sibling in /users/alice/apps/tether-wt/demo."',
+                }}, 'Scheduled 30s', None, '30s · Check sibling in ~/apps/tether-wt/demo.'),
+                # send_message title
+                ({'name': 'send_message', 'args': {
+                    'Recipient': '"conv-1"',
+                    'Message': '"# Audit in `/users/alice/apps/tether`\\nDetails"',
+                }}, 'Messaged conv-1', None, '# Audit in `~/apps/tether`'),
+                # update_steps with skipped steps
+                ({'name': 'update_steps', 'args': {'steps': json.dumps([
+                    {'status': 'done', 'title': 'One'},
+                    {'status': 'done', 'title': 'Two'},
+                    {'status': 'done', 'title': 'Three'},
+                    {'status': 'skipped', 'title': 'Four'},
+                ])}}, 'Updated steps (3/4, 1 skipped)', None, '3/4 · 1 skipped'),
+                ({'name': 'update_steps', 'args': {'steps': json.dumps([
+                    {'status': 'done', 'title': 'One'},
+                    {'status': 'skipped', 'title': 'Two'},
+                    {'status': 'in_progress', 'title': 'Check /users/alice/notes'},
+                    {'status': 'pending', 'title': 'Four'},
+                ])}}, 'Updated steps (1/4, 1 skipped)', None, '1/4 · 1 skipped · Check ~/notes'),
+            ]
+            for call, exp_line, exp_desc, exp_title in cases:
+                with self.subTest(call=call['name'], exp_title=exp_title):
+                    summary = antigravity._agy_tool_summary(call, '1.t0', cwd=cwd)
+                    self.assertEqual(antigravity.agy_tool_line(call, cwd=cwd), exp_line)
+                    self.assertEqual(summary.get('description'), exp_desc)
+                    self.assertEqual(summary['title'], exp_title)
+                    for field in (exp_line, summary.get('description') or '', summary['title']):
+                        self.assertNotIn('/users/alice', field)
+
 
 class AgySnapshotToolsAndStepsTests(unittest.TestCase):
     def test_1531_fixture_builds_structured_tool_group_and_latest_steps(self):
@@ -229,6 +284,72 @@ class AgySnapshotToolsAndStepsTests(unittest.TestCase):
             snap = antigravity.snapshot(entry, server.display_text, agents.records, agents.usage)
             self.assertEqual(snap['steps'], [{'status': 'in_progress', 'title': 'New step'}])
             self.assertNotIn('steps_stale', snap)
+
+    def test_running_and_canceled_generic_results_complete_without_spinning(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'transcript.jsonl'
+            rows = [
+                {'step_index': 1, 'type': 'PLANNER_RESPONSE', 'created_at': '2026-12-16T04:00:00Z', 'tool_calls': [
+                    {'name': 'run_command', 'args': {
+                        'CommandLine': '"python3 scripts/watch.py"',
+                        'toolSummary': '"Start background watcher"',
+                    }},
+                    {'name': 'run_command', 'args': {
+                        'CommandLine': '"python3 scripts/slow.py"',
+                        'toolSummary': '"Run slow check"',
+                    }},
+                    {'name': 'call_mcp_tool', 'args': {
+                        'ServerName': '"tether_browser"',
+                        'ToolName': '"browser_click"',
+                    }},
+                ]},
+                {'step_index': 2, 'type': 'GENERIC', 'status': 'RUNNING', 'created_at': '2026-12-16T04:00:01Z',
+                 'content': 'Created At: 2026-12-16T04:00:01Z\nTool is running as a background task with task id: conv/task-7\nTask Description: python3 scripts/watch.py'},
+                {'step_index': 3, 'type': 'GENERIC', 'status': 'CANCELED', 'created_at': '2026-12-16T04:00:02Z',
+                 'content': 'Created At: 2026-12-16T04:00:02Z\nCompleted At: 2026-12-16T04:00:05Z\nStep was canceled'},
+                {'step_index': 4, 'type': 'GENERIC', 'status': 'CANCELED', 'created_at': '2026-12-16T04:00:06Z',
+                 'content': 'Created At: 2026-12-16T04:00:06Z'},
+            ]
+            path.write_text('\n'.join(json.dumps(r) for r in rows) + '\n')
+            entry = {'id': '%5', 'agent': 'antigravity', 'thread': 't5', 'transcript': str(path), 'writable': True}
+            snap = antigravity.snapshot(entry, server.display_text, agents.records, agents.usage)
+            actions = [m for m in snap['messages'] if m.get('kind') == 'actions']
+            tools = {t['id']: t for t in actions[0]['tools']}
+
+            # RUNNING = complete, not error, Background note, ended == started (no fake timer).
+            self.assertEqual(tools['1.t0']['status'], 'complete')
+            self.assertFalse(tools['1.t0']['is_error'])
+            self.assertEqual(tools['1.t0']['note'], 'Background')
+            self.assertEqual(tools['1.t0']['started'], '2026-12-16T04:00:01Z')
+            self.assertEqual(tools['1.t0']['ended'], '2026-12-16T04:00:01Z')
+
+            # CANCELED = complete and failed.
+            self.assertEqual(tools['1.t1']['status'], 'complete')
+            self.assertTrue(tools['1.t1']['is_error'])
+            self.assertNotIn('note', tools['1.t1'])
+            self.assertEqual(tools['1.t1']['ended'], '2026-12-16T04:00:05Z')
+
+            self.assertEqual(tools['1.t2']['status'], 'complete')
+            self.assertTrue(tools['1.t2']['is_error'])
+
+            # tool_detail explains both clearly and never reports pending.
+            config = {'agent': 'antigravity', 'transcript': path}
+            bg_detail = tool_details.lookup(config, '1.t0')
+            self.assertEqual(bg_detail['status'], 'complete')
+            self.assertFalse(bg_detail['is_error'])
+            self.assertEqual(bg_detail['note'], 'Background')
+            self.assertIn('Continued in the background.', bg_detail['detail'])
+            self.assertNotIn('Result pending or unavailable.', bg_detail['detail'])
+
+            canceled_detail = tool_details.lookup(config, '1.t1')
+            self.assertEqual(canceled_detail['status'], 'complete')
+            self.assertTrue(canceled_detail['is_error'])
+            self.assertIn('Step was canceled', canceled_detail['detail'])
+
+            empty_canceled = tool_details.lookup(config, '1.t2')
+            self.assertEqual(empty_canceled['status'], 'complete')
+            self.assertTrue(empty_canceled['is_error'])
+            self.assertIn('Step was canceled.', empty_canceled['detail'])
 
 
 class AgyToolDetailLookupTests(unittest.TestCase):

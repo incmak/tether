@@ -370,6 +370,7 @@ _MANAGE_TASK_VERBS = {'list': 'List tasks', 'status': 'Check task', 'kill': 'Sto
 _ARG_TRUNCATED = re.compile(r'\n<truncated [0-9]+ bytes>\Z')
 _TRAILING_INCOMPLETE_UNICODE = re.compile(r'\\u[0-9a-fA-F]{0,3}\Z')
 _CUT_ARG_NOTE = 'Antigravity kept only the start of this in its transcript.'
+_BACKGROUND_NOTE = 'Continued in the background. Antigravity does not update this record when it finishes.'
 
 
 def _decode_agy_arg(raw):
@@ -453,24 +454,32 @@ def _short_path(path, cwd=None):
     return path
 
 
+def _short_paths_in_text(text, cwd=None, *, dot_cwd=False):
+    """Shorten cwd and home-folder paths embedded in commands, prompts, and tool descriptions."""
+    if not isinstance(text, str) or not text:
+        return ''
+    if isinstance(cwd, str) and cwd.startswith('/'):
+        base = cwd.rstrip('/')
+        if len(base) > 1:
+            escaped = re.escape(base)
+            text = re.sub(rf'(^|[\s"\'=:`(|\[{{,;]){escaped}/', r'\1', text)
+            if dot_cwd:
+                text = re.sub(rf'(^|[\s"\'=:`(|\[{{,;]){escaped}(?=$|[\s"\'`=:;&|)\]}},\\$]|\.(?=$|\s))', r'\1.', text)
+    home = str(paths.HOME).rstrip('/')
+    if home.startswith('/') and len(home) > 1:
+        escaped = re.escape(home)
+        text = re.sub(rf'(^|[\s"\'=:`(|\[{{,;]){escaped}/', r'\1~/', text)
+        text = re.sub(rf'(^|[\s"\'=:`(|\[{{,;]){escaped}(?=$|[\s"\'`=:;&|)\]}},\\$]|\.(?=$|\s))', r'\1~', text)
+    return text
+
+
 def _short_command(command, cwd=None):
     if not isinstance(command, str):
         return ''
     line = command.strip().split('\n', 1)[0].strip()
     if not line:
         return ''
-    if isinstance(cwd, str) and cwd.startswith('/'):
-        base = cwd.rstrip('/')
-        if len(base) > 1:
-            escaped = re.escape(base)
-            line = re.sub(rf'(^|[\s"\'=:]){escaped}/', r'\1', line)
-            line = re.sub(rf'(^|[\s"\'=:]){escaped}(?=$|[\s"\':;&|)])', r'\1.', line)
-    home = str(paths.HOME).rstrip('/')
-    if home.startswith('/') and len(home) > 1:
-        escaped = re.escape(home)
-        line = re.sub(rf'(^|[\s"\'=:]){escaped}/', r'\1~/', line)
-        line = re.sub(rf'(^|[\s"\'=:]){escaped}(?=$|[\s"\':;&|)])', r'\1~', line)
-    return line
+    return _short_paths_in_text(line, cwd=cwd, dot_cwd=True)
 
 
 def parse_steps(call):
@@ -515,6 +524,8 @@ def _mcp_hint(args, cwd=None):
             hint = ' '.join(value.split())
             if key in ('path', 'Path', 'file_path'):
                 hint = _short_path(hint, cwd)
+            else:
+                hint = _short_paths_in_text(hint, cwd)
             return hint[:160]
     return ''
 
@@ -525,7 +536,7 @@ def _agy_tool_info(call, cwd=None):
     name = call.get('name', 'tool') if isinstance(call, dict) and isinstance(call.get('name'), str) and call.get('name') else 'tool'
     command = _agy_str_arg(args, 'CommandLine')
     short_cmd = _short_command(command, cwd) if command else None
-    action = _agy_str_arg(args, 'toolAction') or _agy_str_arg(args, 'toolSummary')
+    action = _short_paths_in_text(_agy_str_arg(args, 'toolAction') or _agy_str_arg(args, 'toolSummary'), cwd)
     raw_path = _agy_str_arg(args, 'AbsolutePath') or _agy_str_arg(args, 'Path')
     short_path = _short_path(raw_path, cwd)
 
@@ -545,7 +556,7 @@ def _agy_tool_info(call, cwd=None):
         return line, name, action or None, short_path or action
 
     if name == 'search_web':
-        query = _agy_str_arg(args, 'query') or _agy_str_arg(args, 'Query')
+        query = _short_paths_in_text(_agy_str_arg(args, 'query') or _agy_str_arg(args, 'Query'), cwd)
         domain = _agy_str_arg(args, 'domain')
         title = f'{query} ({domain})' if query and domain else (query or domain)
         line = f'Searched web: {title}' if title else (action or name)
@@ -562,9 +573,12 @@ def _agy_tool_info(call, cwd=None):
         steps = parse_steps(call)
         if steps:
             done = sum(1 for item in steps if item['status'] == 'done')
-            active = next((item['title'] for item in steps if item['status'] == 'in_progress'), '')
-            title = f'{done}/{len(steps)} steps' + (f' · {active}' if active else '')
-            return f'Updated steps ({done}/{len(steps)})', name, None, title
+            skipped = sum(1 for item in steps if item['status'] == 'skipped')
+            active = _short_paths_in_text(next((item['title'] for item in steps if item['status'] == 'in_progress'), ''), cwd)
+            base = f'{done}/{len(steps)} · {skipped} skipped' if skipped else f'{done}/{len(steps)} steps'
+            title = f'{base} · {active}' if active else base
+            line_count = f'{done}/{len(steps)}, {skipped} skipped' if skipped else f'{done}/{len(steps)}'
+            return f'Updated steps ({line_count})', name, None, title
         return action or 'Updated steps', name, None, ''
 
     if name == 'call_mcp_tool':
@@ -582,13 +596,13 @@ def _agy_tool_info(call, cwd=None):
 
     if name == 'read_resource':
         server_name = _agy_str_arg(args, 'ServerName')
-        uri = _agy_str_arg(args, 'Uri')
+        uri = _short_paths_in_text(_agy_str_arg(args, 'Uri'), cwd)
         target = uri or server_name
         return (f'Read resource {target}' if target else (action or name)), name, action or None, target
 
     if name == 'invoke_subagent':
         role = _agy_str_arg(args, 'Role') or _agy_str_arg(args, 'TypeName')
-        prompt = _agy_str_arg(args, 'Prompt').split('\n', 1)[0]
+        prompt = _short_paths_in_text(_agy_str_arg(args, 'Prompt').split('\n', 1)[0], cwd)
         line = f'Agent: {role or prompt}' if (role or prompt) else (action or name)
         return line, name, action or role or None, prompt or role
 
@@ -602,35 +616,35 @@ def _agy_tool_info(call, cwd=None):
 
     if name == 'send_message':
         recipient = _agy_str_arg(args, 'Recipient')
-        msg = _agy_str_arg(args, 'Message').split('\n', 1)[0]
+        msg = _short_paths_in_text(_agy_str_arg(args, 'Message').split('\n', 1)[0], cwd)
         return (f'Messaged {recipient}' if recipient else (action or name)), name, action or None, msg or recipient
 
     if name == 'ask_question':
         questions = _agy_arg(args, 'questions')
         first = questions[0].get('question', '') if isinstance(questions, list) and questions and isinstance(questions[0], dict) else ''
-        first = ' '.join(first.split()) if isinstance(first, str) else ''
+        first = _short_paths_in_text(' '.join(first.split()), cwd) if isinstance(first, str) else ''
         return (f'Asked: {first}' if first else (action or 'Asked a question')), name, action or None, first
 
     if name == 'schedule':
         cron = _agy_str_arg(args, 'CronExpression')
         duration = _agy_str_arg(args, 'DurationSeconds')
-        prompt = _agy_str_arg(args, 'Prompt').split('\n', 1)[0]
+        prompt = _short_paths_in_text(_agy_str_arg(args, 'Prompt').split('\n', 1)[0], cwd)
         when = cron or (f'{duration}s' if duration else '')
         title = f'{when} · {prompt}' if when and prompt else (when or prompt)
         return (f'Scheduled {when}'.strip() if when else (action or name)), name, action or None, title
 
     if name == 'run_workflow':
-        desc = _agy_str_arg(args, 'Description')
+        desc = _short_paths_in_text(_agy_str_arg(args, 'Description'), cwd)
         script = _short_path(_agy_str_arg(args, 'ScriptPath'), cwd)
         return (f'Workflow: {desc or script}' if (desc or script) else (action or name)), name, action or desc or None, script or desc
 
     if name == 'swarm':
         act = _agy_str_arg(args, 'action')
-        target = _agy_str_arg(args, 'name') or _agy_str_arg(args, 'title')
+        target = _short_paths_in_text(_agy_str_arg(args, 'name') or _agy_str_arg(args, 'title'), cwd)
         title = f'{act} {target}'.strip()
         return (f'Swarm {title}' if title else (action or name)), name, action or None, title
 
-    query = _agy_str_arg(args, 'Query') or _agy_str_arg(args, 'query')
+    query = _short_paths_in_text(_agy_str_arg(args, 'Query') or _agy_str_arg(args, 'query'), cwd)
     if action:
         return action, name, action, short_path or query or action
     if short_path:
@@ -668,9 +682,10 @@ def _strip_generic_headers(text):
 def _generic_result_meta(record):
     """Return (status, is_error, started, ended) for a paired GENERIC result record."""
     raw_status = record.get('status')
-    status = 'complete' if raw_status in ('DONE', 'ERROR') else 'pending'
+    # Antigravity never rewrites a RUNNING background-task record or a CANCELED record, so both are settled.
+    status = 'complete' if raw_status in ('DONE', 'ERROR', 'CANCELED', 'RUNNING') else 'pending'
     exit_code = record.get('exit_code')
-    is_error = bool(raw_status == 'ERROR' or record.get('error') or (type(exit_code) is int and exit_code != 0))
+    is_error = bool(raw_status in ('ERROR', 'CANCELED') or record.get('error') or (type(exit_code) is int and exit_code != 0))
     started = _iso_timestamp(record.get('created_at'))
     content = record.get('content')
     completed = None
@@ -699,6 +714,8 @@ def _agy_tool_summary(call, identifier, *, started=None, result=None, cwd=None):
         status, is_error, res_started, ended = _generic_result_meta(result)
         item['status'] = status
         item['is_error'] = is_error
+        if result.get('status') == 'RUNNING':
+            item['note'] = 'Background'
         if res_started:
             item['started'] = res_started
         if ended:
@@ -765,6 +782,12 @@ def tool_detail(config, identifier):
     output = _strip_generic_headers(result.get('content', '')) if isinstance(result, dict) else ''
     if not output and isinstance(result, dict) and isinstance(result.get('error'), str):
         output = result['error'].strip()
+    if isinstance(result, dict):
+        raw_status = result.get('status')
+        if raw_status == 'RUNNING':
+            output = (output + '\n\n' + _BACKGROUND_NOTE) if output else _BACKGROUND_NOTE
+        elif raw_status == 'CANCELED' and not output:
+            output = 'Step was canceled.'
 
     def _with_cut_note(body, max_lines=tool_details.MAX_LINES, max_bytes=tool_details.MAX_BYTES):
         note_bytes = len(('\n\n' + _CUT_ARG_NOTE).encode('utf-8'))

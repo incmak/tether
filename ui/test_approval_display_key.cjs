@@ -105,6 +105,7 @@ test('approval cards preserve local state by text and submit the latest instance
       ...approvalMocks(state, dock, () => data),
       '@assistant-ui/react': { ThreadPrimitive: { Root: 'div', Messages: 'div' }, useExternalStoreRuntime: noop },
       './StatusStack': { StatusStack },
+      './StepList': { stepListItems: () => [] },
       './AgentBrowser': { useAgentBrowser: noop, agentBrowserItems: () => [] },
       './words': { useWords: () => ({}) },
       './host': { useHost: noop },
