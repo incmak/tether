@@ -1726,8 +1726,10 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   }, [noticeConfirm])
   const [hiddenNotices, setHiddenNotices] = useState<string[]>([])
   const [dismissedLaunchNotice, setDismissedLaunchNotice] = useState('')
-  const agyLaunchNotice = activePane.agent === 'antigravity' && (agyModeRaw || 'default') === 'default'
-    ? (data?.agy_launch_notice || activePane.agy_launch_notice || '')
+  const rawLaunchNotice = data?.agy_launch_notice || activePane.agy_launch_notice || ''
+  const agyLaunchNotice = activePane.agent === 'antigravity' && rawLaunchNotice
+    && (!rawLaunchNotice.startsWith('Started in Default:') || (agyModeRaw || 'default') === 'default')
+    ? rawLaunchNotice
     : ''
   const agyLaunchKey = agyLaunchNotice ? `${activePane.id}:${agyLaunchNotice}` : ''
   const visibleNotices = (footer.notices ?? []).filter(note => !hiddenNotices.includes(note))

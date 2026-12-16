@@ -970,14 +970,15 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 entry['agy_credential'] = antigravity_provider.pane_credential(acp_owner)
                 entry['agy_root'] = str(agy_root)
                 entry.update(agy_acp.discover_pane(pane, allowed_pids=tree, agy_root=agy_root))
-                if launch_notice and (entry.get('agy_mode') or 'default') == 'default':
-                    entry['agy_launch_notice'] = launch_notice
+                if visible_notice := antigravity_provider.launch_notice_visible(
+                        launch_notice, entry.get('agy_mode'), is_acp=True):
+                    entry['agy_launch_notice'] = visible_notice
             elif agent in ANTIGRAVITY_PROCESS_NAMES:
                 entry['agent'] = 'antigravity'
                 entry['agy_credential'] = antigravity_provider.pane_credential(owner)
                 entry['agy_mode'] = antigravity_provider.pane_mode(owner)
-                if launch_notice and entry['agy_mode'] == 'default':
-                    entry['agy_launch_notice'] = launch_notice
+                if visible_notice := antigravity_provider.launch_notice_visible(launch_notice, entry['agy_mode']):
+                    entry['agy_launch_notice'] = visible_notice
                 agy_root = antigravity_provider.pane_root(owner)
                 entry['agy_root'] = str(agy_root)
                 # The native binary can hold the conversation lock inside the agy wrapper.

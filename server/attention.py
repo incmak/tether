@@ -167,7 +167,8 @@ class Attention:
             data = {}
         data = data if isinstance(data, dict) else {}
         asks = {pane: ask for pane, ask in (data.get('asks') or {}).items()
-                if isinstance(ask, dict) and PANE.match(str(pane)) and ask.get('kind') in ('reply', 'approval', 'plan', 'question')
+                if isinstance(ask, dict) and PANE.match(str(pane))
+                and ask.get('kind') in ('reply', 'approval', 'plan', 'question', 'alert')
                 and isinstance(ask.get('since'), (int, float))}
         seen = {pane: value for pane, value in (data.get('seen') or {}).items() if isinstance(value, dict)}
         turns = {thread: value for thread, value in (data.get('turns') or {}).items()
@@ -281,13 +282,22 @@ class Attention:
                     urgent=ask.get('urgent', False),
                     later={key: later.get(key) for key in ('at', 'by', 'entry')} if later else None)
 
+    @staticmethod
+    def _matches_thread(ask, thread):
+        stored = ask.get('thread') or None
+        given = thread or None
+        if stored == given:
+            return True
+        return ask.get('kind') == 'alert' and stored is None and (
+            given is None or (isinstance(given, str) and given.startswith('pending-')))
+
     def ask(self, pane, thread=None, *, nonblocking=False):
         """The pane's ask for the session list, or None. Snoozed asks are included; snoozed_until says until when."""
         if not self.lock.acquire(blocking=not nonblocking):
             raise RuntimeError('Tether could not check the open question. Try again.')
         try:
             ask = self.asks.get(pane)
-            return self.public(ask) if ask and (ask.get('thread') or None) == (thread or None) else None
+            return self.public(ask) if ask and self._matches_thread(ask, thread) else None
         finally:
             self.lock.release()
 
@@ -300,7 +310,7 @@ class Attention:
         now = self.clock() if due else None
         with self.lock:
             ask = self.asks.get(pane)
-            current = ask is not None and (ask.get('thread') or None) == (thread or None) and ask['id'] == ask_id
+            current = ask is not None and self._matches_thread(ask, thread) and ask['id'] == ask_id
             if current and due:
                 current = not ask.get('later') and (ask.get('snoozed_until') or 0) <= now
             yield current
@@ -336,6 +346,35 @@ class Attention:
                            'since': now, 'next': _clip(text), 'kind': kind, 'opened': False, 'snoozed_until': None,
                            'later': None, 'stay': False, 'back_at': None}
 
+    def raise_alert(self, pane, thread, text, *, process_key=None, urgent=True, now=None):
+        """Raise a persistent security/runtime alert ask on a pane (e.g. post-start sandbox failure, B1514)."""
+        if not PANE.fullmatch(str(pane or '')):
+            return None
+        now = self.clock() if now is None else now
+        thread = thread or None
+        with self.lock:
+            if process_key:
+                seen = self.seen.setdefault(pane, {'thread': thread})
+                seen['sandbox_alert'] = process_key
+                if thread is not None:
+                    seen['thread'] = thread
+            self._start(pane, thread, 'alert', text, now)
+            ask = self.asks[pane]
+            ask['urgent'] = bool(urgent)
+            if process_key:
+                ask['process'] = process_key
+            if urgent:
+                ask.update(ping_due=now + URGENT_GRACE, pinged=False)
+            self._save(now)
+            return self.public(ask)
+
+    def was_alerted(self, pane, process_key):
+        """True when this pane+process already raised a sandbox alert (survives restarts)."""
+        if not process_key:
+            return False
+        with self.lock:
+            return self.seen.get(pane, {}).get('sandbox_alert') == process_key
+
     @staticmethod
     def _end_snooze(ask, now):
         if ask.get('snoozed_until') and ask['snoozed_until'] <= now:
@@ -353,11 +392,14 @@ class Attention:
         """
         now = self.clock()
         live = {}
+        live_proc = {}
         moved, followups = False, []
         for entry in entries:
             pane = entry['id']
             if entry.get('agent') in AGENTS and PANE.fullmatch(pane) and not (entry.get('ambiguous') or entry.get('canary')):
                 live[pane] = None if entry.get('pending_conversation') else (entry.get('thread') or None)
+                if entry.get('owner_pid') is not None and entry.get('process_start'):
+                    live_proc[pane] = f"{entry['owner_pid']}:{entry['process_start']}"
         with self.lock:
             changed = self._needs_save
             for thread in live.values():
@@ -373,6 +415,24 @@ class Attention:
                     thread = live.get(pane, False)
                     value = store[pane]
                     previous_thread = value.get('thread') or None
+                    if store is self.asks and value.get('kind') == 'alert':
+                        proc_key = live_proc.get(pane)
+                        alert_proc = value.get('process')
+                        if thread is not False and (not alert_proc or not proc_key or alert_proc == proc_key):
+                            if thread is not None and thread != previous_thread:
+                                value['thread'] = thread
+                                changed = True
+                            continue
+                        del store[pane]
+                        changed = True
+                        continue
+                    if store is self.seen and thread is not False and value.get('sandbox_alert'):
+                        proc_key = live_proc.get(pane)
+                        if not proc_key or value['sandbox_alert'] == proc_key:
+                            if thread is not None and thread != previous_thread:
+                                value['thread'] = thread
+                                changed = True
+                            continue
                     # The pane went away, or it now runs another conversation.
                     if thread is not False and (thread is None or thread == previous_thread):
                         continue
@@ -394,7 +454,7 @@ class Attention:
             summary = needs.summary(status)
             with self.lock:
                 ask, seen = self.asks.get(pane), self.seen.setdefault(pane, {'thread': thread})
-                if not summary and ask and ask['kind'] != 'reply':
+                if not summary and ask and ask['kind'] not in ('reply', 'alert'):
                     del self.asks[pane]  # the prompt left the screen: it was answered, here or in the terminal
                     ask = None
                     changed = True
@@ -406,6 +466,8 @@ class Attention:
                     self.asks[pane] = ask
                     changed = True
                 if summary:
+                    if ask and ask['kind'] == 'alert':
+                        continue
                     replaces_reply = ask and ask['kind'] == 'reply' and ask.get('later')
                     if ask and ask['kind'] != 'reply' and (ask['next'] != summary['text'] or ask['kind'] != summary['kind']):
                         ask.update(kind=summary['kind'], next=summary['text'])
@@ -620,6 +682,8 @@ class Attention:
                     return True
                 if ask and ask.get('turn') == turn_id:
                     return True  # An open ask can outlast the stored turn's retention period.
+            if ask and ask['kind'] == 'alert':
+                return True
             status, text = reply_ask(reply)
             if status == 'yes':
                 urgent = urgent_text(reply)
@@ -713,10 +777,10 @@ class Attention:
         now = self.clock()
         with self.lock:
             ask = self.asks.get(pane)
-            if ask_id is not None and (not ask or ask['id'] != ask_id or ask.get('thread') != thread):
+            if ask_id is not None and (not ask or ask['id'] != ask_id or not self._matches_thread(ask, thread)):
                 return False
             self.quiet[pane] = now + QUIET
-            if not ask or (thread is not None and (ask.get('thread') or None) != (thread or None)):
+            if not ask or (thread is not None and not self._matches_thread(ask, thread)):
                 return False
             self._forget(pane, ask)
             if save:
@@ -724,7 +788,7 @@ class Attention:
         return True
 
     def _forget(self, pane, ask):
-        if ask['kind'] != 'reply':
+        if ask['kind'] not in ('reply', 'alert'):
             # The prompt may stay on screen a moment longer (or for good, after Handled): do not raise it again.
             self.seen.setdefault(pane, {'thread': ask.get('thread')})['dismissed'] = ask['next']
         del self.asks[pane]
@@ -736,7 +800,7 @@ class Attention:
             ask = self.asks.get(pane)
             if not ask:
                 return False if ask_id is not None else None
-            if (ask.get('thread') or None) != (thread or None) or ask_id is not None and ask_id != ask['id']:
+            if not self._matches_thread(ask, thread) or ask_id is not None and ask_id != ask['id']:
                 return False
             before = ask.copy()
             seen = self.seen.get(pane)

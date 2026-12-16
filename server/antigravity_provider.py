@@ -432,6 +432,10 @@ def resolve_sandbox(credential=None, *, full_auto=False, checks=3, pause=.5, sle
     return status
 
 
+DEFAULT_FALLBACK_PREFIX = 'Started in Default:'
+SANDBOX_FAILED_PREFIX = 'Sandbox failed after start:'
+
+
 def default_fallback_notice(status):
     """Single-line notice when an agy launch falls back from Auto to Default mode, or None."""
     if not isinstance(status, dict) or status.get('mode') == 'auto':
@@ -439,7 +443,18 @@ def default_fallback_notice(status):
     raw = status.get('reason')
     cleaned = ''.join(ch if ord(ch) >= 32 and ord(ch) != 127 else ' ' for ch in (raw if isinstance(raw, str) else ''))
     reason = ' '.join(cleaned.split()) or 'terminal sandbox unavailable'
-    return f'Started in Default: {reason}'
+    return f'{DEFAULT_FALLBACK_PREFIX} {reason}'
+
+
+def launch_notice_visible(notice, mode, *, is_acp=False):
+    """Return `notice` when it applies to the pane's current mode, else None.
+    A Default-mode fallback notice ("Started in Default: ...") hides once the user switches out of Default.
+    A post-start sandbox failure alert ("Sandbox failed after start: ...") stays visible in any mode (B1514)."""
+    if not isinstance(notice, str) or not notice.strip():
+        return None
+    if notice.startswith(DEFAULT_FALLBACK_PREFIX):
+        return notice if (mode == 'default' or (is_acp and mode is None)) else None
+    return notice
 
 
 def _status():

@@ -17,7 +17,7 @@ import type { Session } from './Sidebar'
 import type { ReviewEntry } from './Attention'
 import './ActionDeck.css'
 
-const KIND: Record<string, string> = { reply: 'Asks you', approval: 'Needs approval', plan: 'Plan to approve', question: 'Asks a question' }
+const KIND: Record<string, string> = { reply: 'Asks you', approval: 'Needs approval', plan: 'Plan to approve', question: 'Asks a question', alert: 'Security alert' }
 
 // A card's identity: its pane and its ask. Handled ends this card only; a later card of the same tab still shows.
 const cardKey = (item: Waiting) => `${item.pane.id} ${item.state ? 'state' : item.ask.since}`
@@ -89,7 +89,7 @@ export function ActionDeck({ api, items, sessions, review, onOpen, onClose, onUp
       <p className="deck-question">{ask.next || (card.state ? `${pane.state === 'Approval' ? 'A permission prompt' : 'A prompt'} waits in this tab. Open the tab to answer it.` : 'Open the tab to see what it needs.')}</p>
       {ask.kind === 'reply' && !card.state
         ? <ReplyBox key={`${pane.id} ${ask.since}`} name={name} busy={busy} onSend={send} />
-        : !card.state && <p className="deck-hint">This prompt waits in the tab. Open the tab to answer it.</p>}
+        : !card.state && <p className="deck-hint">{ask.kind === 'alert' ? 'Open the tab to check it, or mark Handled once you have reviewed it.' : 'This prompt waits in the tab. Open the tab to answer it.'}</p>}
     </article>
     {status && <p className="deck-status" role="status">{status}</p>}
     <div className="deck-actions">

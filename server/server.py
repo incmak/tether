@@ -41,6 +41,7 @@ import pane_icons
 import parser_store
 import antigravity
 import agy_acp
+import agy_sandbox_watch
 import antigravity_accounts
 import antigravity_models
 import antigravity_provider
@@ -290,6 +291,14 @@ NOTIFIER = push.Notifier(notify, watching, levels=push.pane_levels, delivery=pus
 WORK_WATCHER = work_api.Watcher(notify, delivery=push.delivery_settings)
 # The worktree sweep (B210), the weekly clean-up check (B211) and the daily ops report (B212).
 UPKEEP = upkeep_api.Upkeep(notify, push.delivery_settings)
+AGY_SANDBOX_WATCH = agy_sandbox_watch.Watcher(
+    run=subprocess.run,
+    raise_alert=lambda *args, **kwargs: attention.STORE.raise_alert(*args, **kwargs),
+    notify=lambda payload, urgent: notify(payload, urgent),
+    delivery=push.delivery_settings,
+    was_alerted=lambda pane, key: attention.STORE.was_alerted(pane, key),
+    on_notice_set=lambda: forget_sessions(),
+)
 
 
 def review_alert(title, body, session, review=None):
@@ -1160,6 +1169,10 @@ def monitor_notices():
         except Exception as exc:  # Attention mode must never stop the monitor
             print(f'attention observe failed: {exc!r}', file=sys.stderr)
         try:
+            AGY_SANDBOX_WATCH.observe(entries, loud_panes={e['id'] for e in loud})
+        except Exception as exc:  # post-start sandbox watch must never stop the monitor
+            print(f'agy sandbox watch failed: {exc!r}', file=sys.stderr)
+        try:
             latest_outcome = coordinator.FEED.latest_outcome
             deliver = partial(coordinator.deliver, lock=SEND_LOCK, fresh=fresh_sessions, fresh_status=fresh_status,
                               latest_outcome=latest_outcome, submit_locked=submit_locked,
@@ -1683,9 +1696,10 @@ def session_row(entry):
         context = None if codex_fresh else session_context_percent(entry)
     thread = sleep_state.identity(entry)[1]
     agy_mode = antigravity.active_mode(entry) if entry.get('agent') == 'antigravity' else None
-    agy_launch_notice = (entry.get('agy_launch_notice')
-                         if agy_mode == 'default' or (entry.get('agent_channel') == agy_acp.CHANNEL and agy_mode is None)
-                         else None)
+    agy_launch_notice = (antigravity_provider.launch_notice_visible(
+                             entry.get('agy_launch_notice'), agy_mode,
+                             is_acp=entry.get('agent_channel') == agy_acp.CHANNEL)
+                         if entry.get('agent') == 'antigravity' else None)
     return dict({key: entry.get(key) for key in ('id', 'tmux_session', 'label', 'agent', 'thread', 'writable', 'pane_name', 'tmux_pane_name', 'pane_icon', 'agent_name', 'codex_profile', 'worktree', 'group', 'role')},
                 **({'agent_channel': entry['agent_channel'], 'acp_note': entry.get('acp_note') or agy_acp.FILE_EDITS_LABEL}
                    if entry.get('agent_channel') == agy_acp.CHANNEL else {}),
@@ -2588,10 +2602,10 @@ def snapshot(config=None):
         if billing := antigravity_provider.CREDENTIAL_BILLING.get(config.get('agy_credential')):
             metrics['billing'] = billing
         mode = antigravity.active_mode(config) if config.get('agent') == 'antigravity' else None
-        agy_launch_notice = (config.get('agy_launch_notice')
-                             if config.get('agent') == 'antigravity'
-                             and (mode == 'default' or (config.get('agent_channel') == agy_acp.CHANNEL and mode is None))
-                             else None)
+        agy_launch_notice = (antigravity_provider.launch_notice_visible(
+                                 config.get('agy_launch_notice'), mode,
+                                 is_acp=config.get('agent_channel') == agy_acp.CHANNEL)
+                             if config.get('agent') == 'antigravity' else None)
         return {'messages': [], 'thread': None, 'agent': config['agent'], 'busy': False,
                 'writable': False, 'session': config['id'], 'usage': metrics,
                 **({'agent_channel': config['agent_channel'], 'acp_note': config.get('acp_note') or agy_acp.FILE_EDITS_LABEL}
