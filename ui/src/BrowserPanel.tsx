@@ -7,7 +7,8 @@ import { AppWindow, ArrowLeft, ArrowRight, Bot, Check, ChevronDown, Crosshair, F
 import { errorText } from './api'
 import { useBackStep } from './backNav'
 import type { Api, BrowserAvailability, BrowserId, Pane } from './api'
-import { usePaneLabel, useSignedAuto, WATCH_EVENT } from './AgentBrowser'
+import { useAgentBrowser, usePaneLabel, useSignedAuto, WATCH_EVENT } from './AgentBrowser'
+import type { AgentBrowserStatus } from './AgentBrowser'
 import { useHost } from './host'
 import { MacPairing } from './MacPairing'
 import { openLive } from './liveStream'
@@ -231,15 +232,45 @@ const BROWSERS: { id: BrowserId; label: string; note: string; icon: typeof UserR
   { id: 'chrome', label: 'Your Chrome', note: 'Your own Chrome, through the Tether extension. Settings › Shared browser sets agent access.', icon: AppWindow },
 ]
 
+interface AgentBrowserTarget { browser: BrowserId; tab: string; key: string }
+function agentTargetForPane(status: AgentBrowserStatus | null, paneId: string): AgentBrowserTarget | null {
+  if (!status || !paneId) return null
+  // Grants created without a strict chat id report mcp: false (MCP stays on Test; script uses grant URL).
+  const grant = status.signed.grants.find(item => item.pane === paneId && item.mcp !== false)
+  if (grant) return { browser: grant.browser === 'chrome' ? 'chrome' : 'signed', tab: grant.tab, key: `grant:${grant.id}` }
+  const testTabs = status.agents.filter(agent => agent.pane === paneId).flatMap(agent => agent.tabs)
+  if (!testTabs.length) return null
+  const chosen = testTabs.find(item => item.url && item.url !== 'about:blank') ?? testTabs[0]
+  return { browser: 'test', tab: chosen.id, key: 'test' }
+}
+
 /** The Test and Signed-in server browsers and the extension view for Your Chrome.
- * Each choice mounts its own view, so a switch closes the old stream and keeps tab choices apart. */
+ * Each choice mounts its own view, so a switch closes the old stream and keeps tab choices apart.
+ * WHICH_KEY persists the active browser across panels and lastFollowed is per mounted panel so switching
+ * chats or reopening the panel shows that tab's active agent browser once without fighting manual switches. */
 export function BrowserPanel(props: BrowserPanelProps) {
   const [which, setWhich] = useState<BrowserId>(() => { try { return asBrowser(localStorage.getItem(WHICH_KEY)) } catch { return 'test' } })
-  const change = (id: BrowserId) => { setWhich(id); try { localStorage.setItem(WHICH_KEY, id) } catch { /* private mode */ } }
+  const [followTab, setFollowTab] = useState<{ browser: BrowserId; tab: string; seq: number } | null>(null)
+  const [announcement, setAnnouncement] = useState('')
+  const change = useCallback((id: BrowserId) => { setFollowTab(null); setWhich(id); try { localStorage.setItem(WHICH_KEY, id) } catch { /* private mode */ } }, [])
   const [pictureChoice, setPictureChoice] = useState(savedPicture)
   const [sharpSupported, setSharpSupported] = useState<boolean | null>(null)
+  const followSeq = useRef(0)
+  const busyRef = useRef(false)
+  const lastFollowed = useRef<string | null>(null)
+  const returnAfterGrant = useRef<{ pane: string; from: BrowserId; grantBrowser: BrowserId } | null>(null)
+  const manualSwitch = useCallback((id: BrowserId) => {
+    returnAfterGrant.current = null
+    change(id)
+  }, [change])
   const hasPicture = which !== 'chrome'
-  const { active, api } = props
+  const { active, api, pane } = props
+  const agentStatus = useAgentBrowser(api)
+  const agentTarget = agentTargetForPane(agentStatus, pane.id)
+  const agentKey = agentTarget ? `${pane.id}:${agentTarget.key}` : null
+  const agentBrowser = agentTarget?.browser ?? null
+  const agentTab = agentTarget?.tab ?? null
+  const statusKnown = agentStatus !== null && agentStatus.signedFresh !== false
   useEffect(() => {
     if (!hasPicture || !active || sharpSupported !== null) return
     let cancelled = false
@@ -251,11 +282,59 @@ export function BrowserPanel(props: BrowserPanelProps) {
     setPictureChoice(id)
     try { localStorage.setItem(PICTURE_KEY, id) } catch { /* private mode */ }
   }
+  const switchToTarget = useCallback((target: BrowserId, tab: string, announce = false) => {
+    try { localStorage.setItem(tabKey(target), tab) } catch { /* private mode */ }
+    if (target === which) {
+      setFollowTab({ browser: target, tab, seq: ++followSeq.current })
+      return
+    }
+    if (target === 'test') returnAfterGrant.current = null
+    else returnAfterGrant.current = { pane: pane.id, from: which, grantBrowser: target }
+    const label = target === 'signed' ? 'Signed in' : target === 'chrome' ? 'Your Chrome' : 'Test'
+    const finish = () => {
+      if (announce) setAnnouncement(`Switched to ${label} browser.`)
+      change(target)
+    }
+    if (target === 'chrome') { finish(); return }
+    void api('browser/show', { tab, browser: target }).then(finish, finish)
+  }, [which, pane.id, api, change])
+  // Follow this tab's agent when it starts or switches between Test, Signed in and Your Chrome, and return when a
+  // followed signed grant ends before the agent opens a new Test tab. Never yank away after a manual browser switch,
+  // during typing/noting, or across a failed status poll.
+  useEffect(() => {
+    if (!statusKnown) return
+    if (!agentKey) {
+      const back = returnAfterGrant.current
+      lastFollowed.current = null
+      returnAfterGrant.current = null
+      if (active && back && back.pane === pane.id && which === back.grantBrowser && back.from !== which) {
+        let cancelled = false
+        void Promise.resolve().then(() => {
+          if (cancelled || busyRef.current) return
+          const label = back.from === 'signed' ? 'Signed in' : back.from === 'chrome' ? 'Your Chrome' : 'Test'
+          setAnnouncement(`Switched to ${label} browser.`)
+          change(back.from)
+        })
+        return () => { cancelled = true }
+      }
+      return
+    }
+    if (!active || !agentBrowser || !agentTab) return
+    let cancelled = false
+    void Promise.resolve().then(() => {
+      if (cancelled || busyRef.current || lastFollowed.current === agentKey) return
+      lastFollowed.current = agentKey
+      switchToTarget(agentBrowser, agentTab, true)
+    })
+    return () => { cancelled = true }
+  }, [statusKnown, active, pane.id, which, agentKey, agentBrowser, agentTab, switchToTarget, change])
   // "Watch" opens an agent tab: in the test browser, or in the signed-in browser when Mak allowed it (detail.browser).
   useEffect(() => {
     const onWatch = (event: Event) => {
       const detail = (event as CustomEvent<{ tab: string; browser?: BrowserId }>).detail
       const target = asBrowser(detail.browser)
+      returnAfterGrant.current = null
+      if (agentKey) lastFollowed.current = agentKey
       if (which === target) return
       try { localStorage.setItem(tabKey(target), detail.tab) } catch { /* private mode */ }
       if (target === 'chrome') { change(target); return }
@@ -264,12 +343,18 @@ export function BrowserPanel(props: BrowserPanelProps) {
     }
     window.addEventListener(WATCH_EVENT, onWatch)
     return () => window.removeEventListener(WATCH_EVENT, onWatch)
-  }, [which, api])
-  return <BrowserView key={which} {...props} which={which} onSwitch={change} picture={picture} sharpSupported={sharpSupported} onPicture={changePicture} />
+  }, [which, api, change, agentKey])
+  const onBusyChange = useCallback((value: boolean) => { busyRef.current = value }, [])
+  return <>
+    <span className="visually-hidden" role="status" aria-live="polite">{announcement}</span>
+    <BrowserView key={which} {...props} which={which} onSwitch={manualSwitch} picture={picture} sharpSupported={sharpSupported} onPicture={changePicture}
+      agentTarget={agentTarget} onFollowAgent={switchToTarget} followTab={followTab} onBusyChange={onBusyChange} />
+  </>
 }
 
-function BrowserView({ api: baseApi, pane, active, docked, fullControls, onPopOut, onAttach, which, onSwitch, picture: localPicture, sharpSupported, onPicture }: BrowserPanelProps & {
+function BrowserView({ api: baseApi, pane, active, docked, fullControls, onPopOut, onAttach, which, onSwitch, picture: localPicture, sharpSupported, onPicture, agentTarget, onFollowAgent, followTab, onBusyChange }: BrowserPanelProps & {
   which: BrowserId; onSwitch: (id: BrowserId) => void; picture: Picture; sharpSupported: boolean | null; onPicture: (id: Picture) => void
+  agentTarget: AgentBrowserTarget | null; onFollowAgent: (target: BrowserId, tab: string) => void; followTab: { browser: BrowserId; tab: string; seq: number } | null; onBusyChange: (busy: boolean) => void
 }) {
   const host = useHost()
   const auto = useSignedAuto(baseApi) ?? true
@@ -400,7 +485,8 @@ function BrowserView({ api: baseApi, pane, active, docked, fullControls, onPopOu
   const frameRef = useRef(frame)
   useLayoutEffect(() => { frameRef.current = frame }, [frame])
   const notingRef = useRef(noting)
-  useLayoutEffect(() => { notingRef.current = noting }, [noting])
+  useLayoutEffect(() => { notingRef.current = noting; onBusyChange(noting || typing) }, [noting, typing, onBusyChange])
+  useEffect(() => () => onBusyChange(false), [onBusyChange])
 
   function apply(state: BrowserState, fallback?: string) {
     const previous = selected.current
@@ -468,6 +554,10 @@ function BrowserView({ api: baseApi, pane, active, docked, fullControls, onPopOu
     window.addEventListener(WATCH_EVENT, onWatch)
     return () => window.removeEventListener(WATCH_EVENT, onWatch)
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!followTab || followTab.browser !== which) return
+    void pickTab(followTab.tab).then(load)
+  }, [followTab, which]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Stage size: the page is scaled to fit it, and a Desktop tab takes its size.
   useEffect(() => {
@@ -1186,6 +1276,20 @@ function BrowserView({ api: baseApi, pane, active, docked, fullControls, onPopOu
     </div>}
   </div>
 
+  const otherBrowserNotice = agentTarget && agentTarget.browser !== which ? (() => {
+    const name = agentTarget.browser === 'test' ? 'the Test browser'
+      : agentTarget.browser === 'signed' ? 'the Signed-in browser' : 'Your Chrome'
+    const buttonLabel = agentTarget.browser === 'test' ? 'Switch to Test'
+      : agentTarget.browser === 'signed' ? 'Switch to Signed in' : 'Switch to Your Chrome'
+    return <div className="browser-agent-other">
+      <Bot size={13} aria-hidden="true" />
+      <div className="browser-agent-other-body">
+        <span>This agent uses {name}.</span>
+        <button type="button" className="browser-text-button" onClick={() => onFollowAgent(agentTarget.browser, agentTarget.tab)}>{buttonLabel}</button>
+      </div>
+    </div>
+  })() : null
+
   if (!loaded) return <div className="browser-panel"><p className="browser-empty">{active ? (which === 'chrome' ? 'Connecting to your Chrome…' : 'Starting the browser…') : ''}</p></div>
   if (failure && !tabs.length) return <div className="browser-panel"><div className="browser-empty"><p>{failure}</p><RetryButton className="browser-text-button" onRetry={load} />
     {which !== 'test' && <button type="button" className="browser-text-button" onClick={() => onSwitch('test')}>Use the test browser</button>}</div></div>
@@ -1193,6 +1297,7 @@ function BrowserView({ api: baseApi, pane, active, docked, fullControls, onPopOu
   // Your Chrome opens tabs only through Allow, so an empty Chrome view is the pairing card.
   if (which === 'chrome' && !tabs.length) return <div className="browser-panel">
     <div ref={wheelSideways} className="browser-tabs" role="toolbar" aria-label="Browser">{switcher}</div>
+    <div className="browser-popup-status" role="status">{otherBrowserNotice}</div>
     <MacPairing api={baseApi} connected={!!browsers.find(row => row.id === 'chrome')?.available} />
   </div>
 
@@ -1303,6 +1408,7 @@ function BrowserView({ api: baseApi, pane, active, docked, fullControls, onPopOu
         <span>The view shows a page from {coverOwner ?? 'an agent'}, not this tab.</span>
         <button type="button" className="browser-text-button" onClick={() => { if (tabId) void pickTab(tabId) }}>Show this tab</button>
       </p>}
+      {otherBrowserNotice}
     </div>
     {!popupNotice && (windowView || tab?.mode === 'saved') && <p className="browser-saved">{which === 'signed' ? <><UserRound size={13} aria-hidden="true" />
       <span>{windowView ? "Whole Chrome window · use Chrome's own toolbar and dialogs" : signedNote(host, auto)}</span>

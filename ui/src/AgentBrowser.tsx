@@ -27,6 +27,8 @@ export interface AgentBrowserStatus extends Omit<AgentBrowserWire, 'agents'> {
   // Signed-in browser: agents' requests waiting for Mak, the grants running now, and grants that ended
   // without Mak's End (server/signed_access.py).
   signed: Pick<SignedBrowserAccess, 'requests' | 'grants' | 'ended' | 'auto'>
+  // False when the latest signed-access poll failed after a prior good read (do not flip auto-follow on a blip).
+  signedFresh?: boolean
 }
 const NO_SIGNED = { requests: [], grants: [], ended: [] }
 const pickSigned = (access: SignedBrowserAccess) => ({ requests: access.requests ?? [], grants: access.grants ?? [], ended: access.ended ?? [], auto: access.auto })
@@ -42,6 +44,8 @@ const listeners = new Set<() => void>()
 function emit() { listeners.forEach(listener => listener()) }
 let known: Record<string, AgentTab> = {}
 let signed: AgentBrowserStatus['signed'] = NO_SIGNED
+let signedKnown = false
+let signedFresh = true
 async function accept(api: Api, wire: AgentBrowserWire | null, priority?: RequestPriority) {
   // Older servers answer 404: treat that as "no agent browser".
   if (!wire || !Array.isArray(wire.agents)) { status = null; emit(); return }
@@ -53,7 +57,7 @@ async function accept(api: Api, wire: AgentBrowserWire | null, priority?: Reques
       known = Object.fromEntries(rows.map(row => [row.id, { id: row.id, url: row.url, title: row.title }]))
     } catch { /* keep the old titles */ }
   }
-  status = { ...wire, signed, agents: wire.agents.map(agent => ({ ...agent, tabs: agent.tabs.map(id => known[id] ?? { id, url: '', title: '' }) })) }
+  status = { ...wire, signed, signedFresh, agents: wire.agents.map(agent => ({ ...agent, tabs: agent.tabs.map(id => known[id] ?? { id, url: '', title: '' }) })) }
   emit()
 }
 // Background status: low fetch priority, so on a slow link it does not hold up chat requests (B67).
@@ -65,9 +69,16 @@ async function poll(api: Api) {
   const previous = signed
   try {
     const access = await api<SignedBrowserAccess>('browser/signed/access', undefined, undefined, undefined, undefined, 'low')
+    signedKnown = true
+    signedFresh = true
     if (signed === previous) signed = pickSigned(access)
   } catch {
-    if (signed === previous) signed = { ...NO_SIGNED, auto: previous.auto }
+    if (signedKnown) {
+      // Keep the last known grants on a transient poll error so auto-follow does not bounce.
+      signedFresh = false
+    } else if (signed === previous) {
+      signed = { ...NO_SIGNED, auto: previous.auto }
+    }
   }
   await accept(api, wire, 'low')
 }
@@ -106,8 +117,10 @@ async function answerSigned(api: Api, path: 'allow' | 'deny' | 'end' | 'dismiss'
 }
 async function changeSigned(api: Api, path: 'allow' | 'deny' | 'end' | 'dismiss' | 'policy', body: { id: string } | { auto: boolean }) {
   const access = await api<SignedBrowserAccess>(`browser/signed/${path}`, body)
+  signedKnown = true
+  signedFresh = true
   signed = pickSigned(access)
-  if (status) status = { ...status, signed }
+  if (status) status = { ...status, signed, signedFresh }
   emit()
 }
 export async function changeAgentBrowser(api: Api, path: 'browser/agents' | 'browser/ask/dismiss' | 'browser/agents/setup', body: unknown) {

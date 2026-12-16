@@ -33,6 +33,10 @@ class NoteTests(unittest.TestCase):
                       '"reused":true: same tab and end time; --url and --minutes do not apply, '
                       'so navigate the tab yourself.', text)
         self.assertIn('Before a risky or destructive step, stop and ask Mak in chat, then wait for a yes', text)
+        self.assertIn("For a site that needs Mak's login, run", text)
+        self.assertIn('then use the browser tools as normal', text)
+        self.assertIn('acts in the granted signed-in tab while the grant is live and returns to the Test browser when it ends.', text)
+        self.assertIn('any process in this tab using `PLAYWRIGHT_MCP_CDP_ENDPOINT` reaches that granted tab', text)
 
     def test_note_contains_absolute_ask_command(self):
         text = agent_browser_cli.note()

@@ -19,6 +19,7 @@ from urllib.parse import urlsplit, urlunsplit
 def note():
     cli = shlex.join([sys.executable, str(Path(__file__).resolve())])
     command, status = cli + ' ask "<what you need>"', cli + ' status'
+    ask_signed_cmd = cli + ' ask-signed "<why>"'
     return f'''## Tether shared browser
 Tether runs one shared browser that the user can watch from desktop or phone.
 - Playwright MCP already uses it. Do not pass --isolated or launch another browser.
@@ -28,10 +29,10 @@ Tether runs one shared browser that the user can watch from desktop or phone.
   another port and prints the export for scripts. Playwright MCP keeps the old URL until the agent restarts.
 - This command and the UI test helper send the token only after the listener proves that it is Tether. Playwright
   then opens its own connection, so a program that takes the port in that moment can still get the token (B1420).
-- `ask-signed "<why>" [--minutes N] [--url URL] [--browser auto|server|chrome]`
-  gives you one tab with Mak's sign-ins. The default (`auto`) uses the
-  Signed-in browser on the Tether server. Use `--browser chrome` (alias `mac`)
-  for Your Chrome. It prints JSON with a CDP URL.
+- For a site that needs Mak's login, run `{ask_signed_cmd}` (`[--minutes N] [--url URL] [--browser auto|server|chrome]`), then use the browser tools as normal: this tab's Playwright MCP acts in the granted signed-in tab while the grant is live and returns to the Test browser when it ends. If it returns `"mcp":false`, use the `cdp` URL in its JSON output from a script instead.
+  While a grant is live, any process in this tab using `PLAYWRIGHT_MCP_CDP_ENDPOINT` reaches that granted tab; scripts using `TETHER_CDP_URL` stay on the Test browser.
+  The default (`auto`) uses the Signed-in browser on the Tether server. Use `--browser chrome` (alias `mac`)
+  for Your Chrome. Scripts can also connect to the CDP URL in its JSON output.
   When Mak allows agents in Settings, it answers at once. Otherwise Mak approves on the phone.
   If this chat already has a live grant, you get that grant again with
   "reused":true: same tab and end time; --url and --minutes do not apply,
@@ -46,7 +47,7 @@ Tether runs one shared browser that the user can watch from desktop or phone.
   When Mak ended it, tell Mak and do not ask again unless Mak says so.
   After Mak ends a grant, this chat's next ask waits for Mak's Allow on the phone.
 - If you need the user in the browser (2FA code, captcha, a password you must not see), run `{command}`, then wait for the user to reply in chat.
-- Sign-ins: the test browser is headless. Ask for signed-in access when the task needs Mak's account; Mak signs in through the panel.'''
+- Sign-ins: the test browser is headless. For a site that needs Mak's account, run ask-signed first, then use the browser tools as normal; Mak signs in through the panel.'''
 
 
 def endpoint(cdp, action):

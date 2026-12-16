@@ -23,6 +23,7 @@ export interface SignedBrowserGrant {
   browser: SignedBrowserSource
   id: string; pane: string; agent: string; tab: string; expires: number; reason: string
   auto?: boolean
+  mcp?: boolean
 }
 export interface SignedBrowserEnded {
   id: string; pane: string; agent: string; browser: SignedBrowserSource; reason: string; message: string; at: number
@@ -31,11 +32,12 @@ export interface SignedBrowserEnded {
 export interface SignedBrowserAccess {
   browser: 'signed'; requests: SignedBrowserRequest[]; grants: SignedBrowserGrant[]; ended: SignedBrowserEnded[]
   auto?: boolean
+  mcp?: boolean
 }
 /** POST signed/dismiss {id} removes an ended row and returns SignedBrowserAccess. */
 export interface SignedBrowserDismiss { id: string }
 export interface SignedBrowserDecision { id: string; minutes?: number }
-export type SignedBrowserAskResult = { ok: true; browser: SignedBrowserSource; cdp: string; tab: string; expires: number }
+export type SignedBrowserAskResult = { ok: true; browser: SignedBrowserSource; cdp: string; tab: string; expires: number; mcp?: boolean }
   | { ok: false; reason: 'denied' | 'timeout' | 'request failed' }
 /** POST extension/pair {}, authenticated with the normal Tether cookie, Origin and write header. */
 export interface BrowserExtensionPair { code: string; expires: number }

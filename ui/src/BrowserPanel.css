@@ -4,11 +4,20 @@
 .browser-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .browser-switch > svg:last-child { color: var(--muted); }
 .browser-menu button:is(:disabled, [aria-disabled="true"]) { opacity: .55; cursor: not-allowed; }
-.browser-signed .browser-saved { flex-wrap: wrap; }
-.browser-signed .browser-saved > svg { flex: none; }
-.browser-signed .browser-saved > span { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; }
+.browser-signed .browser-saved { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 2px 6px; line-height: 1.4; }
+.browser-signed .browser-saved > svg { grid-row: 1; margin-top: 2px; }
+.browser-signed .browser-saved > span { grid-column: 2; min-width: 0; overflow-wrap: anywhere; }
+.browser-signed .browser-saved > .browser-window-link { grid-column: 2; justify-self: start; }
 .browser-window-link { min-height: 24px !important; padding: 2px 0; color: var(--accent-ink); text-align: left; text-decoration: underline; text-underline-offset: 2px; }
 .browser-popup-status { flex: none; }
+.browser-agent-other { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 2px 6px; margin: 2px 10px 6px; font-size: 12px; line-height: 1.4; color: var(--attention-ink); }
+.browser-agent-other > svg { grid-row: 1; margin-top: 2px; color: var(--attention); }
+.browser-agent-other-body { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 8px; min-width: 0; }
+.browser-agent-other-body > span { min-width: 0; overflow-wrap: anywhere; }
+.browser-panel .browser-agent-other .browser-text-button { flex: none; min-height: 24px; padding: 2px 0; font-size: 12px; text-align: left; }
+@media (pointer: coarse) {
+  .browser-panel .browser-agent-other .browser-text-button { min-height: var(--control); }
+}
 .browser-popup-note > svg { flex: none; }
 .browser-popup-note > span { display: flex; flex: 1; flex-wrap: wrap; align-items: center; column-gap: 8px; min-width: 0; overflow-wrap: anywhere; }
 .browser-panel .browser-popup-dismiss { display: grid; flex: none; place-items: center; width: 24px; height: 24px; border-radius: var(--radius); }

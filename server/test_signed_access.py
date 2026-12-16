@@ -25,6 +25,7 @@ import agent_browser_cli
 import browser
 import browser_api
 import browser_cdp
+import caller_pane
 import mac_browser
 import paths
 import signed_access as signed
@@ -305,7 +306,8 @@ class AccessTests(Requests, unittest.TestCase):
         self.access.allow(ident, 5)
         thread.join(timeout=2)
         result = results[0]
-        self.assertEqual(set(result), {'ok', 'cdp', 'tab', 'expires', 'browser'})
+        self.assertEqual(set(result), {'ok', 'cdp', 'tab', 'expires', 'browser', 'mcp'})
+        self.assertIs(result['mcp'], False)
         self.assertAlmostEqual(result['expires'], time.time() + 300, delta=3)
         self.assertRegex(result['cdp'], r'^ws://127\.0\.0\.1:\d+/cdp-signed/[A-Za-z0-9_-]{43}$')
         grant = self.access.grants[ident]
@@ -505,14 +507,17 @@ class AccessTests(Requests, unittest.TestCase):
         session = self.command(client, 'Target.attachToTarget', {'targetId': target, 'flatten': True})['result']['sessionId']
         entered, release = threading.Event(), threading.Event()
 
-        def call(method, params, real):
+        def slow_forward(message, reply):
             entered.set()
-            self.assertTrue(release.wait(5))
-            return {'value': 42}
+            def deliver():
+                self.assertTrue(release.wait(5))
+                reply({'id': 1, 'result': {'value': 42}})
+            threading.Thread(target=deliver, daemon=True).start()
+            return 1
 
         states = []
         reader = threading.Thread(target=lambda: states.append(self.real.state()))
-        with patch.object(client.conn, 'call', side_effect=call), ThreadPoolExecutor(max_workers=2) as workers:
+        with patch.object(client.conn, 'forward', side_effect=slow_forward), ThreadPoolExecutor(max_workers=2) as workers:
             command = workers.submit(client.handle, {'id': 100, 'method': 'Runtime.evaluate', 'sessionId': session})
             try:
                 self.assertTrue(entered.wait(1))
@@ -1268,6 +1273,664 @@ class AutomaticAccessTests(unittest.TestCase):
             self.assertTrue(signed.agents_allowed())
 
 
+def _ws_open(test, port, path):
+    sock = socket.create_connection(('127.0.0.1', port), timeout=3)
+    test.addCleanup(sock.close)
+    stream = sock.makefile('rb')
+    test.addCleanup(stream.close)
+    sock.sendall((f'GET {path} HTTP/1.1\r\n'
+                  f'Host: 127.0.0.1:{port}\r\n'
+                  'Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n'
+                  'Sec-WebSocket-Key: YWJjZGVmZ2hpamtsbW5vcA==\r\n\r\n').encode())
+    status = stream.readline()
+    test.assertIn(b'101', status, f'Expected 101, got {status!r}')
+    while stream.readline() != b'\r\n':
+        pass
+    return sock, stream
+
+
+def _ws_send_json(sock, payload):
+    raw = json.dumps(payload).encode('utf-8')
+    mask = b'\x12\x34\x56\x78'
+    size = len(raw)
+    if size < 126:
+        head = bytes([0x81, 0x80 | size])
+    elif size < 65536:
+        head = bytes([0x81, 0x80 | 126]) + struct.pack('!H', size)
+    else:
+        head = bytes([0x81, 0x80 | 127]) + struct.pack('!Q', size)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(raw))
+    sock.sendall(head + mask + masked)
+
+
+def _ws_read_frame(stream):
+    head = stream.read(2)
+    if len(head) < 2:
+        return None, b''
+    opcode = head[0] & 0x0f
+    size = head[1] & 0x7f
+    if size == 126:
+        size = struct.unpack('!H', stream.read(2))[0]
+    elif size == 127:
+        size = struct.unpack('!Q', stream.read(8))[0]
+    return opcode, stream.read(size)
+
+
+def _ws_call(sock, stream, ident, method, params=None, session=None):
+    msg = {'id': ident, 'method': method, 'params': params or {}}
+    if session:
+        msg['sessionId'] = session
+    _ws_send_json(sock, msg)
+    while True:
+        opcode, data = _ws_read_frame(stream)
+        if opcode is None:
+            raise EOFError('WebSocket closed before reply')
+        if opcode == 1:
+            parsed = json.loads(data.decode('utf-8'))
+            if parsed.get('id') == ident:
+                return parsed
+
+
+class SignedMcpRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory(prefix='tether-signed-mcp-')
+        self.addCleanup(self.folder.cleanup)
+        self.test_chrome = Chrome()
+        self.addCleanup(self.test_chrome.close)
+        self.test_browser = browser.Browser(chrome_finder=lambda: '/fake/chrome', launcher=self.test_chrome.launcher)
+        self.addCleanup(self.test_browser.stop)
+
+        self.signed_chrome = SignedChrome()
+        self.addCleanup(self.signed_chrome.close)
+        self.signed_browser = browser.Browser(signed=True, profile=Path(self.folder.name) / 'signed-profile',
+                                              chrome_finder=lambda: '/fake/chrome', launcher=self.signed_chrome.launcher)
+        self.addCleanup(self.signed_browser.stop)
+
+        self.now = [1000.0]
+        self.identity = ('agy', 100, 'start-1', 'thread-A')
+        self.auto = True
+        self.server_access = signed.Access(
+            self.signed_browser,
+            agent_finder=lambda pane: 'agy',
+            clock=lambda: self.now[0],
+            identity_finder=lambda pane: self.identity,
+            auto=lambda: self.auto,
+            request_seconds=3,
+        )
+        self.mac_broker = mac_browser.Broker()
+        self.mac_access = mac_browser.MacAccess(
+            self.mac_broker,
+            agent_finder=lambda pane: 'agy',
+            clock=lambda: self.now[0],
+            identity_finder=lambda pane: self.identity,
+            auto=lambda: self.auto,
+            request_seconds=3,
+        )
+        self.routed = mac_browser.RoutedAccess(self.server_access, self.mac_access)
+
+        self.located = [(555, '%12')]
+        self.pane_finder_value = ['%12']
+        self.proxy = browser_cdp.Proxy(
+            self.test_browser,
+            config_path=Path(self.folder.name) / 'agent-browser.json',
+            env_runner=Mock(),
+            caller_check=Mock(),
+            pane_finder=lambda *a: self.pane_finder_value[0],
+            pane_locator=self._locate,
+        )
+        self.proxy.signed_access = self.routed
+        self.routed.set_on_grant_started(self.proxy.disconnect_mcp_pane)
+        self.proxy.start()
+        self.addCleanup(self.proxy.stop)
+
+    def _locate(self, handler):
+        value = self.located[0]
+        if isinstance(value, type) and issubclass(value, BaseException):
+            raise value
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    def _mcp_path(self):
+        return f"/cdp?token={self.proxy.config['token']}"
+
+    def _script_path(self):
+        return f"/cdp/{self.proxy.config['token']}"
+
+    def _ask_signed_http(self, pane='%12', text='Work in Scrut', **extra):
+        url = self.proxy.url.replace('ws:', 'http:').replace('/cdp/', '/ask-signed/')
+        body = json.dumps({'text': text, 'pane': pane, **extra}).encode()
+        with urlopen(Request(url, data=body), timeout=5) as response:
+            return json.load(response)
+
+    def test_mcp_routes_to_signed_grant_switches_existing_socket_and_returns_to_test(self):
+        # 1. Before any grant, MCP connects to the Test browser (private context, no signed tabs).
+        sock1, stream1 = _ws_open(self, self.proxy.live_port, self._mcp_path())
+        wait_for(lambda: len(self.proxy.clients) == 1)
+        self.assertEqual(len(self.server_access.clients), 0)
+        reply = _ws_call(sock1, stream1, 1, 'Target.createTarget', {'url': 'https://test-only.example'})
+        self.assertIn('targetId', reply['result'])
+        self.assertEqual(self.signed_browser.tabs, {})
+
+        # Add an unrelated saved tab in the signed browser: it must never become visible to the agent.
+        self.signed_browser.new_tab('https://private-mail.example', 'saved')
+        unrelated = set(self.signed_browser.tabs)
+
+        # 2. ask-signed succeeds -> existing Test MCP socket for %12 is closed automatically.
+        result = self._ask_signed_http(pane='%12', url='https://scrut.example')
+        self.assertTrue(result['ok'])
+        granted_tab = result['tab']
+        self.assertNotIn(granted_tab, unrelated)
+
+        opcode, close_data = _ws_read_frame(stream1)
+        self.assertEqual(opcode, 8)
+        self.assertEqual(struct.unpack('!H', close_data[:2])[0], 1000)
+        self.assertIn('signed-in browser', close_data[2:].decode())
+        wait_for(lambda: len(self.proxy.clients) == 0)
+
+        # 3. Reconnect on the SAME PLAYWRIGHT_MCP_CDP_ENDPOINT -> routes to the granted Signed-in tab!
+        sock2, stream2 = _ws_open(self, self.proxy.live_port, self._mcp_path())
+        wait_for(lambda: len(self.server_access.clients) == 1)
+        self.assertEqual(len(self.proxy.clients), 0)
+
+        targets = _ws_call(sock2, stream2, 2, 'Target.getTargets')
+        infos = targets['result']['targetInfos']
+        self.assertEqual([info['targetId'] for info in infos], [granted_tab])
+        self.assertEqual(infos[0]['browserContextId'], 'signed-default')
+
+        attached = _ws_call(sock2, stream2, 3, 'Target.attachToTarget', {'targetId': granted_tab, 'flatten': True})
+        session = attached['result']['sessionId']
+        nav = _ws_call(sock2, stream2, 4, 'Page.navigate', {'url': 'https://scrut.example/dashboard'}, session=session)
+        self.assertIn('result', nav)
+        # Signed-access allowlist is still enforced.
+        denied = _ws_call(sock2, stream2, 5, 'Browser.close')
+        self.assertEqual(denied['error']['code'], -32601)
+
+        # 4. End the grant -> MCP WebSocket closes with 4000 "Access ended", direct signed URL returns 410,
+        # and next MCP reconnect cleanly returns to the Test browser.
+        grant_id = self.server_access.state()['grants'][0]['id']
+        self.routed.end(grant_id)
+        assert_grant_close(self, stream2, 'It was ended in Tether.')
+        assert_ended_http(self, result['cdp'], 'tether_end', 'It was ended in Tether.')
+
+        sock3, stream3 = _ws_open(self, self.proxy.live_port, self._mcp_path())
+        wait_for(lambda: len(self.proxy.clients) == 1)
+        self.assertEqual(len(self.server_access.clients), 0)
+        test_targets = _ws_call(sock3, stream3, 6, 'Target.getTargets')
+        self.assertNotIn(granted_tab, [info['targetId'] for info in test_targets['result']['targetInfos']])
+
+    def test_cross_pane_and_unproven_pane_cannot_reach_signed_grant(self):
+        result = self._ask_signed_http(pane='%12', url='https://scrut.example')
+        self.assertTrue(result['ok'])
+        granted_tab = result['tab']
+
+        for case, locator_value in (
+            ('other-pane', (777, '%99')),
+            ('no-pane', (777, None)),
+            ('none', None),
+            ('mismatch', caller_pane.Mismatch()),
+            ('unknown', caller_pane.Unknown()),
+        ):
+            with self.subTest(case=case):
+                self.located[0] = locator_value
+                # Even if unhardened pane_finder would say %12, signed routing MUST fail closed!
+                self.pane_finder_value[0] = '%12'
+                sock, stream = _ws_open(self, self.proxy.live_port, self._mcp_path())
+                wait_for(lambda: len(self.proxy.clients) >= 1)
+                self.assertEqual(len(self.server_access.clients), 0)
+                targets = _ws_call(sock, stream, 1, 'Target.getTargets')
+                self.assertNotIn(granted_tab, [info['targetId'] for info in targets['result']['targetInfos']])
+                stream.close()
+                sock.close()
+                wait_for(lambda: len(self.proxy.clients) == 0)
+
+    def test_stale_identity_rejected_at_mcp_upgrade(self):
+        result = self._ask_signed_http(pane='%12', url='https://scrut.example')
+        self.assertTrue(result['ok'])
+        granted_tab = result['tab']
+
+        for case, new_identity in (
+            ('cleared-chat', ('agy', 100, 'start-1', 'thread-B')),
+            ('restarted-agent', ('agy', 200, 'start-2', 'thread-A')),
+            ('different-agent', ('claude', 100, 'start-1', 'thread-A')),
+            ('gone', ('gone',)),
+            ('unknown-identity', None),
+        ):
+            with self.subTest(case=case):
+                self.identity = new_identity
+                sock, stream = _ws_open(self, self.proxy.live_port, self._mcp_path())
+                wait_for(lambda: len(self.proxy.clients) >= 1)
+                self.assertEqual(len(self.server_access.clients), 0)
+                targets = _ws_call(sock, stream, 1, 'Target.getTargets')
+                self.assertNotIn(granted_tab, [info['targetId'] for info in targets['result']['targetInfos']])
+                stream.close()
+                sock.close()
+                wait_for(lambda: len(self.proxy.clients) == 0)
+
+    def test_tether_cdp_url_path_auth_stays_on_test_browser_and_not_disconnected(self):
+        # A script connected via TETHER_CDP_URL (/cdp/<token>) stays in Test browser even when %12 gets a grant.
+        script_sock, script_stream = _ws_open(self, self.proxy.live_port, self._script_path())
+        wait_for(lambda: len(self.proxy.clients) == 1)
+
+        result = self._ask_signed_http(pane='%12', url='https://scrut.example')
+        self.assertTrue(result['ok'])
+        granted_tab = result['tab']
+
+        # Script socket was NOT closed when the grant started, and still talks to Test browser.
+        reply = _ws_call(script_sock, script_stream, 1, 'Target.getTargets')
+        self.assertNotIn(granted_tab, [info['targetId'] for info in reply['result']['targetInfos']])
+
+        # A brand-new TETHER_CDP_URL script connection also stays on Test browser.
+        script_sock2, script_stream2 = _ws_open(self, self.proxy.live_port, self._script_path())
+        reply2 = _ws_call(script_sock2, script_stream2, 2, 'Target.getTargets')
+        self.assertNotIn(granted_tab, [info['targetId'] for info in reply2['result']['targetInfos']])
+        self.assertEqual(len(self.server_access.clients), 0)
+
+    def test_denied_ask_signed_keeps_test_mcp_and_no_token_in_version_route(self):
+        self.auto = False
+        sock, stream = _ws_open(self, self.proxy.live_port, self._mcp_path())
+        wait_for(lambda: len(self.proxy.clients) == 1)
+
+        results = []
+        waiter = threading.Thread(target=lambda: results.append(self._ask_signed_http(pane='%12')), daemon=True)
+        waiter.start()
+        wait_for(lambda: self.server_access.state()['requests'])
+        self.routed.deny(self.server_access.state()['requests'][0]['id'])
+        waiter.join(timeout=3)
+        self.assertEqual(results, [{'ok': False, 'reason': 'denied'}])
+
+        # Existing Test MCP socket stays alive and usable.
+        reply = _ws_call(sock, stream, 1, 'Browser.getVersion')
+        self.assertIn('result', reply)
+        self.assertEqual(len(self.server_access.clients), 0)
+
+        # Even with a live grant, /cdp/json/version?token=... never exposes the signed grant token.
+        self.auto = True
+        granted = self._ask_signed_http(pane='%12')
+        self.assertTrue(granted['ok'])
+        grant_token = granted['cdp'].rsplit('/', 1)[-1]
+        version_url = f"http://127.0.0.1:{self.proxy.live_port}/cdp/json/version?token={self.proxy.config['token']}"
+        with urlopen(Request(version_url), timeout=3) as response:
+            body = json.load(response)
+        self.assertEqual(body['webSocketDebuggerUrl'], self.proxy.cdp_endpoint)
+        self.assertNotIn(grant_token, json.dumps(body))
+
+    def test_expired_grant_retires_at_mcp_upgrade_and_returns_to_test(self):
+        result = self._ask_signed_http(pane='%12', minutes=1)
+        self.assertTrue(result['ok'])
+        granted_tab = result['tab']
+        # Advance clock past expiry without waiting for the timer thread.
+        self.now[0] += 120
+
+        sock, stream = _ws_open(self, self.proxy.live_port, self._mcp_path())
+        wait_for(lambda: len(self.proxy.clients) == 1)
+        self.assertEqual(len(self.server_access.clients), 0)
+        targets = _ws_call(sock, stream, 1, 'Target.getTargets')
+        self.assertNotIn(granted_tab, [info['targetId'] for info in targets['result']['targetInfos']])
+
+    def test_mcp_routes_to_chrome_grant_too(self):
+        # Register a fake connected Chrome extension grant in MacAccess and verify MCP routes to it.
+        device = Mock(closed=False, ended=set(), close_reason=None)
+        device.busy.return_value = False
+        device.request.return_value = {'tab': 7, 'target': 'CHROME_T7', 'expires': (self.now[0] + 600) * 1000}
+        self.mac_broker.connected = lambda: device
+        self.mac_access.browser.conn.call = Mock(side_effect=lambda method, params=None, session=None, **kw: (
+            {'targetInfo': {'targetId': 'CHROME_T7', 'type': 'page', 'url': 'https://chrome.example', 'title': 'Chrome'}}
+            if method == 'Target.getTargetInfo' else {'sessionId': 'real-s1'} if method == 'Target.attachToTarget' else {}
+        ))
+        self.mac_access.browser.refresh = Mock()
+
+        result = self._ask_signed_http(pane='%12', browser='chrome', url='https://chrome.example')
+        self.assertTrue(result['ok'])
+        self.assertEqual(result['browser'], 'chrome')
+
+        sock, stream = _ws_open(self, self.proxy.live_port, self._mcp_path())
+        wait_for(lambda: len(self.mac_access.clients) == 1)
+        self.assertEqual(len(self.proxy.clients), 0)
+        targets = _ws_call(sock, stream, 1, 'Target.getTargets')
+        self.assertEqual([info['targetId'] for info in targets['result']['targetInfos']], ['CHROME_T7'])
+
+        grant_id = self.mac_access.state()['grants'][0]['id']
+        self.routed.end(grant_id)
+        assert_grant_close(self, stream, 'It was ended in Tether.')
+
+    def _is_routed_to_signed(self):
+        before = len(self.server_access.clients)
+        before_proxy = len(self.proxy.clients)
+        sock, stream = _ws_open(self, self.proxy.live_port, self._mcp_path())
+        wait_for(lambda: len(self.server_access.clients) + len(self.proxy.clients) > before + before_proxy)
+        routed = len(self.server_access.clients) > before
+        stream.close()
+        sock.close()
+        wait_for(lambda: len(self.server_access.clients) == before and len(self.proxy.clients) == before_proxy)
+        return routed
+
+    def test_grant_without_identity_never_routes_mcp_but_explicit_url_still_works(self):
+        # Finding 1 (probe_r1 case 1): discovery fails at ask time -> grant stores identity=None (phone Allow).
+        self.auto = False
+        self.identity = None
+        results = []
+        waiter = threading.Thread(target=lambda: results.append(self._ask_signed_http(pane='%12')), daemon=True)
+        waiter.start()
+        wait_for(lambda: self.server_access.state()['requests'])
+        self.routed.allow(self.server_access.state()['requests'][0]['id'])
+        waiter.join(timeout=5)
+        self.assertTrue(results and results[0]['ok'], results)
+        self.assertIs(results[0]['mcp'], False)
+        grant = next(iter(self.server_access.grants.values()))
+        self.assertIsNone(grant.identity)
+        self.assertIsNone(grant.mcp_identity)
+        self.assertIs(grant.row['mcp'], False)
+        for now in (('claude', 999, 'start-9', 'thread-Z'), ('gone',), None, ('agy', 100, 'start-1', 'thread-A')):
+            with self.subTest(now=now):
+                self.identity = now
+                self.assertFalse(self._is_routed_to_signed())
+        # Explicit grant capability URL still works for that grant.
+        explicit = open_grant_socket(self, self.server_access, grant)
+        self.assertEqual(len(self.server_access.clients), 1)
+        explicit.close()
+
+    def test_pending_grant_never_routes_even_after_watch_adopts_id_and_strict_recovers(self):
+        # Finding r2 a1 (probe_r2 test A): grant asked while chat id is unknown returns mcp:false and NEVER routes
+        # MCP even after _check adopts a chat id (adopted id is for the watch only).
+        self.auto = False
+        self.identity = ('codex', 100, 'start-1', None)
+        test_sock, test_stream = _ws_open(self, self.proxy.live_port, self._mcp_path())
+        wait_for(lambda: any(c.transport for c in self.proxy.clients))
+        results = []
+        waiter = threading.Thread(target=lambda: results.append(self._ask_signed_http(pane='%12')), daemon=True)
+        waiter.start()
+        wait_for(lambda: self.server_access.state()['requests'])
+        self.routed.allow(self.server_access.state()['requests'][0]['id'])
+        waiter.join(timeout=5)
+        self.assertTrue(results and results[0]['ok'], results)
+        self.assertIs(results[0]['mcp'], False)
+        grant = next(iter(self.server_access.grants.values()))
+        self.assertIs(grant.row['mcp'], False)
+        self.assertFalse(self._is_routed_to_signed())
+        # Watch adopts a newly seen chat id (could be a new chat after /new) -> MUST NOT route MCP or drop Test MCP.
+        self.identity = ('codex', 100, 'start-1', 'thread-NEW-CHAT')
+        self.server_access._check(grant)
+        self.assertEqual(grant.identity, ('codex', 100, 'start-1', 'thread-NEW-CHAT'))
+        self.assertIsNone(grant.mcp_identity)
+        self.assertFalse(self._is_routed_to_signed())
+        # Existing Test MCP socket stays alive.
+        self.assertIn('result', _ws_call(test_sock, test_stream, 1, 'Browser.getVersion'))
+        test_stream.close()
+        test_sock.close()
+        wait_for(lambda: len(self.proxy.clients) == 0)
+        self.routed.end(grant.row['id'])
+
+        # Strict grant at creation returns mcp:true; pending tick disconnects routed MCP, and returning to the
+        # SAME strict identity recovers by closing Test MCP so MCP moves back to the signed tab (r2 b1).
+        self.auto = True
+        self.identity = ('agy', 100, 'start-1', 'thread-A')
+        result = self._ask_signed_http(pane='%12', url='https://scrut.example')
+        self.assertTrue(result['ok'])
+        self.assertIs(result['mcp'], True)
+        grant2 = next(iter(self.server_access.grants.values()))
+        sock, stream = _ws_open(self, self.proxy.live_port, self._mcp_path())
+        wait_for(lambda: any(c.transport for c in self.server_access.clients))
+        # Pending chat id refused at connect AND watch closes routed socket on first non-strict tick.
+        self.identity = ('agy', 100, 'start-1', None)
+        self.server_access._check(grant2)
+        opcode, close_data = _ws_read_frame(stream)
+        self.assertEqual((opcode, struct.unpack('!H', close_data[:2])[0]), (8, 1000))
+        wait_for(lambda: len(self.server_access.clients) == 0)
+        # Reconnect while still pending lands on Test browser.
+        sock_test, stream_test = _ws_open(self, self.proxy.live_port, self._mcp_path())
+        wait_for(lambda: any(c.transport for c in self.proxy.clients))
+        self.assertEqual(len(self.server_access.clients), 0)
+        # Same strict chat id returns -> watch closes Test MCP socket so MCP moves back to the signed tab.
+        self.identity = ('agy', 100, 'start-1', 'thread-A')
+        self.server_access._check(grant2)
+        opcode2, close_data2 = _ws_read_frame(stream_test)
+        self.assertEqual((opcode2, struct.unpack('!H', close_data2[:2])[0]), (8, 1000))
+        wait_for(lambda: len(self.proxy.clients) == 0)
+        self.assertTrue(self._is_routed_to_signed())
+
+    def test_watch_closes_routed_socket_on_first_non_strict_tick_with_zero_per_command_lookups(self):
+        # Finding r2 a2.3: zero per-command identity lookups; watch closes routed sockets on the first non-strict tick.
+        result = self._ask_signed_http(pane='%12', url='https://scrut.example')
+        self.assertTrue(result['ok'])
+        grant = next(iter(self.server_access.grants.values()))
+        sock, stream = _ws_open(self, self.proxy.live_port, self._mcp_path())
+        wait_for(lambda: any(c.transport for c in self.server_access.clients))
+        lookups = []
+        original_identity = self.server_access._identity
+        self.server_access._identity = lambda pane: (lookups.append(pane), original_identity(pane))[1]
+        for ident in range(1, 6):
+            reply = _ws_call(sock, stream, ident, 'Target.getTargets')
+            self.assertEqual([i['targetId'] for i in reply['result']['targetInfos']], [result['tab']])
+        self.assertEqual(lookups, [])
+
+        # First miss (chat changed to thread-B): routed socket closes at once while grant waits for miss 2.
+        self.identity = ('agy', 100, 'start-1', 'thread-B')
+        self.server_access._check(grant)
+        opcode, close_data = _ws_read_frame(stream)
+        self.assertEqual((opcode, struct.unpack('!H', close_data[:2])[0]), (8, 1000))
+        wait_for(lambda: len(self.server_access.clients) == 0)
+        self.assertIn(grant.row['id'], self.server_access.grants)
+        # Reconnect after chat change lands on Test (never routed to thread-A's grant).
+        self.assertFalse(self._is_routed_to_signed())
+        # Second miss ends the grant as conversation_changed.
+        self.server_access._check(grant)
+        wait_for(lambda: grant.row['id'] not in self.server_access.grants)
+        self.assertEqual(self.server_access.history.state()[-1]['reason'], 'conversation_changed')
+
+    def test_routed_socket_revoked_on_tab_closed_and_browser_stopped(self):
+        # tab_closed revokes routed socket with 4000.
+        result = self._ask_signed_http(pane='%12', url='https://scrut.example')
+        self.assertTrue(result['ok'])
+        sock, stream = _ws_open(self, self.proxy.live_port, self._mcp_path())
+        wait_for(lambda: any(c.transport for c in self.server_access.clients))
+        self.server_access.target_event('Target.targetDestroyed', {'targetId': result['tab']})
+        assert_grant_close(self, stream, 'The tab was closed.')
+        wait_for(lambda: not self.server_access.grants)
+
+        # browser_stopped revokes routed socket with 4000.
+        result2 = self._ask_signed_http(pane='%12', url='https://scrut.example')
+        self.assertTrue(result2['ok'])
+        sock2, stream2 = _ws_open(self, self.proxy.live_port, self._mcp_path())
+        wait_for(lambda: any(c.transport for c in self.server_access.clients))
+        self.server_access.browser_stopped()
+        assert_grant_close(self, stream2, 'The browser stopped.')
+
+    def test_in_flight_mcp_connect_race_and_grant_end_race(self):
+        # Race 1 (b2): grant starts AFTER signed_route() returned None and BEFORE clients.add() -> recheck routes to signed.
+        original_route = self.proxy.signed_route
+        raced = [False]
+        def racing_route(handler):
+            if not raced[0]:
+                raced[0] = True
+                ask = self.routed.ask('Race grant', '%12', 15, 'https://scrut.example', browser='server', verified=True)
+                self.assertTrue(ask['ok'])
+                return None, None, '%12'  # Simulate signed_route having returned before the grant started.
+            return original_route(handler)
+        with patch.object(self.proxy, 'signed_route', side_effect=racing_route):
+            sock, stream = _ws_open(self, self.proxy.live_port, self._mcp_path())
+            wait_for(lambda: len(self.server_access.clients) == 1)
+            self.assertEqual(len(self.proxy.clients), 0)
+            stream.close()
+            sock.close()
+            wait_for(lambda: len(self.server_access.clients) == 0)
+
+        # Race 2 (b4): grant ends AFTER signed_route() returned it and BEFORE _attach_signed_client -> falls back to Test.
+        grant_id = self.server_access.state()['grants'][0]['id']
+        def ending_route(handler):
+            host, grant, pane = original_route(handler)
+            if grant is not None:
+                self.routed.end(grant_id)
+            return host, grant, pane
+        with patch.object(self.proxy, 'signed_route', side_effect=ending_route):
+            sock2, stream2 = _ws_open(self, self.proxy.live_port, self._mcp_path())
+            wait_for(lambda: len(self.proxy.clients) == 1)
+            self.assertEqual(len(self.server_access.clients), 0)
+            stream2.close()
+            sock2.close()
+            wait_for(lambda: len(self.proxy.clients) == 0)
+
+    def test_real_caller_pane_locate_routes_own_pane_and_blocks_other_pane(self):
+        # Exercise the real /proc + socket-inode caller_pane.locate path (not stubbed).
+        result = self._ask_signed_http(pane='%12', url='https://scrut.example')
+        self.assertTrue(result['ok'])
+        pane_map = [f'%12 {os.getpid()}\n']
+        self.proxy.pane_locator = lambda handler: caller_pane.locate(handler, pane_reader=lambda timeout: pane_map[0])
+
+        self.assertTrue(self._is_routed_to_signed())
+        pane_map[0] = f'%99 {os.getpid()}\n'
+        self.assertFalse(self._is_routed_to_signed())
+        pane_map[0] = ''
+        self.assertFalse(self._is_routed_to_signed())
+
+    def _open_routed_signed_session(self):
+        result = self._ask_signed_http(pane='%12', url='https://scrut.example')
+        self.assertTrue(result['ok'])
+        sock, stream = _ws_open(self, self.proxy.live_port, self._mcp_path())
+        wait_for(lambda: any(c.transport for c in self.server_access.clients))
+        client = next(c for c in self.server_access.clients if c.transport)
+        attached = _ws_call(sock, stream, 1, 'Target.attachToTarget', {'targetId': result['tab'], 'flatten': True})
+        session = attached['result']['sessionId']
+        return result, sock, stream, client, session
+
+    def _stall_signed_forward(self, methods):
+        stalled = []
+        conn = self.signed_browser.conn
+        original_forward = conn.forward
+
+        def wrapped(message, reply):
+            if message.get('method') in methods:
+                with conn.lock:
+                    conn.next_id += 1
+                    ident = conn.next_id
+                    with conn.pending_lock:
+                        conn.waiting[ident] = reply
+                        if message.get('sessionId') is not None:
+                            conn.pending_sessions[ident] = message['sessionId']
+                stalled.append((ident, reply))
+                return ident
+            return original_forward(message, reply)
+
+        return stalled, wrapped
+
+    def test_routed_signed_socket_times_out_stalled_command_and_closes_1011(self):
+        # B1530 reaper applies to routed signed sockets: stalled command cancels conn.waiting and closes 1011.
+        _result, sock, stream, client, session = self._open_routed_signed_session()
+        client.command_timeout = 0.05
+        stalled, wrapped = self._stall_signed_forward({'Runtime.evaluate'})
+        with patch.object(self.signed_browser.conn, 'forward', side_effect=wrapped):
+            reply = _ws_call(sock, stream, 2, 'Runtime.evaluate', {'expression': '1+1'}, session=session)
+            opcode, close_data = _ws_read_frame(stream)
+        self.assertEqual(reply.get('sessionId'), session)
+        self.assertIn('timed out', reply['error']['message'].lower())
+        self.assertIn('Runtime.evaluate', reply['error']['message'])
+        self.assertEqual((opcode, struct.unpack('!H', close_data[:2])[0]), (8, 1011))
+        self.assertEqual(len(stalled), 1)
+        pipe_id = stalled[0][0]
+        with self.signed_browser.conn.pending_lock:
+            self.assertNotIn(pipe_id, self.signed_browser.conn.waiting)
+            self.assertNotIn(pipe_id, self.signed_browser.conn.pending_sessions)
+
+    def test_routed_signed_socket_pauses_timeout_during_js_dialog_and_rearms_on_close(self):
+        # B1530 dialog pause on routed signed sockets: opening pauses timer, handleJavaScriptDialog passes, closing rearms.
+        _result, sock, stream, client, session = self._open_routed_signed_session()
+        client.command_timeout = 0.06
+        stalled, wrapped = self._stall_signed_forward({'Runtime.evaluate'})
+        with patch.object(self.signed_browser.conn, 'forward', side_effect=wrapped):
+            client.event({'method': 'Page.javascriptDialogOpening', 'sessionId': session,
+                          'params': {'type': 'alert', 'message': 'hi'}})
+            _ws_send_json(sock, {'id': 10, 'sessionId': session, 'method': 'Runtime.evaluate',
+                                 'params': {'expression': 'alert(1)'}})
+            wait_for(lambda: len(stalled) == 1)
+            time.sleep(0.12)  # Exceeds command_timeout while dialog is open -> must NOT time out.
+            self.assertFalse(client.closed)
+            # Reader thread is free to accept Page.handleJavaScriptDialog while Runtime.evaluate is pending.
+            handled = _ws_call(sock, stream, 11, 'Page.handleJavaScriptDialog', {'accept': True}, session=session)
+            self.assertIn('result', handled)
+            # Closing the dialog re-arms the pending Runtime.evaluate timer -> now it expires with 1011.
+            client.event({'method': 'Page.javascriptDialogClosed', 'sessionId': session,
+                          'params': {'result': True}})
+            deadline = time.monotonic() + 2.0
+            got_err = None
+            while time.monotonic() < deadline:
+                opcode, payload = _ws_read_frame(stream)
+                if opcode == 1:
+                    msg = json.loads(payload.decode('utf-8'))
+                    if msg.get('id') == 10:
+                        got_err = msg
+                elif opcode == 8:
+                    self.assertEqual(struct.unpack('!H', payload[:2])[0], 1011)
+                    break
+        self.assertIsNotNone(got_err)
+        self.assertIn('timed out', got_err['error']['message'].lower())
+
+    def test_routed_signed_socket_await_promise_timeout_and_cleanup_cancel(self):
+        # B1530 awaitPromise longer bound + cleanup cancels pending commands and stops reaper.
+        _result, sock, stream, client, session = self._open_routed_signed_session()
+        client.command_timeout = 0.05
+        client.await_promise_timeout = 0.30
+        stalled, wrapped = self._stall_signed_forward({'Runtime.evaluate'})
+        with patch.object(self.signed_browser.conn, 'forward', side_effect=wrapped):
+            _ws_send_json(sock, {'id': 20, 'sessionId': session, 'method': 'Runtime.evaluate',
+                                 'params': {'expression': 'new Promise(() => {})', 'awaitPromise': True}})
+            wait_for(lambda: len(stalled) == 1)
+            time.sleep(0.10)  # Survives past command_timeout (0.05s) because awaitPromise=True.
+            self.assertFalse(client.closed)
+            reaper = client._reaper
+            self.assertIsNotNone(reaper)
+            # Disconnecting cancels pending pipe entry and stops the reaper thread cleanly.
+            stream.close()
+            sock.close()
+            wait_for(lambda: len(self.server_access.clients) == 0)
+        reaper.join(timeout=2)
+        self.assertFalse(reaper.is_alive())
+        with self.signed_browser.conn.pending_lock:
+            self.assertNotIn(stalled[0][0], self.signed_browser.conn.waiting)
+
+
+REAL_MCP_SWITCH_CLIENT = r'''
+process.on('uncaughtException', error => {console.log(JSON.stringify({error:error.stack})); process.exit(1)});
+const {chromium} = require('playwright-core');
+(async () => {
+  const endpoint = process.env.E2E_MCP_ENDPOINT;
+  const pageUrl = process.env.E2E_PAGE_URL;
+
+  // 1. Before grant: connects to Test browser (no signed cookie).
+  const testConn = await chromium.connectOverCDP(endpoint, {noDefaults: true, timeout: 15000});
+  const testPage = await testConn.contexts()[0].newPage();
+  await testPage.goto(pageUrl);
+  const before = await testPage.textContent('body');
+  const testClosed = new Promise(resolve => testConn.on('disconnected', resolve));
+  console.log(JSON.stringify({phase: 'before', text: before.trim()}));
+
+  // Wait for parent to grant signed access -> server must disconnect Test MCP socket.
+  await testClosed;
+  console.log(JSON.stringify({phase: 'switched'}));
+
+  // 2. Reconnect to the EXACT SAME PLAYWRIGHT_MCP_CDP_ENDPOINT -> now drives the granted Signed-in tab!
+  const signedConn = await chromium.connectOverCDP(endpoint, {noDefaults: true, timeout: 15000});
+  const pages = signedConn.contexts()[0].pages();
+  if (pages.length !== 1) throw Error('Expected 1 granted page, got ' + pages.length);
+  await pages[0].goto(pageUrl);
+  const during = await pages[0].textContent('body');
+  const signedClosed = new Promise(resolve => signedConn.on('disconnected', resolve));
+  console.log(JSON.stringify({phase: 'during', pages: pages.length, text: during.trim()}));
+
+  // Wait for parent to end grant -> server must disconnect Signed MCP socket.
+  await signedClosed;
+  console.log(JSON.stringify({phase: 'ended'}));
+
+  // 3. Reconnect to the EXACT SAME endpoint -> back to Test browser (no signed cookie).
+  const afterConn = await chromium.connectOverCDP(endpoint, {noDefaults: true, timeout: 15000});
+  const afterPage = await afterConn.contexts()[0].newPage();
+  await afterPage.goto(pageUrl);
+  const after = await afterPage.textContent('body');
+  await afterConn.close();
+  console.log(JSON.stringify({phase: 'after', text: after.trim()}));
+})().catch(error => {console.log(JSON.stringify({error:error.stack})); process.exit(1)});
+'''
+
+
 REAL_CLIENT = r'''
 process.on('uncaughtException', error => {console.log(JSON.stringify({error:error.stack})); process.exit(1)});
 const {chromium} = require('playwright-core');
@@ -1345,6 +2008,88 @@ class RealSignedAccessTests(Requests, unittest.TestCase):
                 self.real.stop()
                 if self.real.watcher:
                     self.real.watcher.join(timeout=2)
+                for waiter in self.waiters:
+                    waiter.join(timeout=2)
+                page_server.shutdown()
+                page_server.server_close()
+                page_thread.join(timeout=2)
+
+    def test_mcp_endpoint_switches_between_test_and_signed_with_real_chrome(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        class Page(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_GET(self):
+                if self.path == '/login':
+                    data = b'logged-in'
+                    self.send_response(200)
+                    self.send_header('Set-Cookie', 'session=mak-secret; Path=/')
+                    self.send_header('Content-Length', str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                cookie = self.headers.get('Cookie', '')
+                data = b'SIGNED-IN' if 'session=mak-secret' in cookie else b'ANONYMOUS'
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+        with tempfile.TemporaryDirectory(prefix='tether-signed-mcp-real-') as folder:
+            test_browser = browser.Browser(chrome_finder=lambda: shutil.which('google-chrome'))
+            self.real = browser.Browser(signed=True, profile=Path(folder) / 'profile',
+                                        chrome_finder=lambda: shutil.which('google-chrome'))
+            self.access = signed.Access(self.real, identity_finder=lambda pane: ('agy', 100, 's1', 't1'))
+            routed = mac_browser.RoutedAccess(self.access, mac_browser.MacAccess(mac_browser.Broker()))
+            proxy = browser_cdp.Proxy(test_browser, config_path=Path(folder) / 'agent-browser.json',
+                                      env_runner=Mock(), caller_check=Mock(),
+                                      pane_locator=lambda handler: (100, '%12'))
+            proxy.signed_access = routed
+            routed.set_on_grant_started(proxy.disconnect_mcp_pane)
+            proxy.start()
+            self.waiters = []
+            page_server = ThreadingHTTPServer(('127.0.0.1', 0), Page)
+            page_thread = threading.Thread(target=page_server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+            page_thread.start()
+            node = None
+            try:
+                # Sign into the Signed-in browser profile on an unrelated saved tab (must stay hidden from the agent).
+                base_url = f'http://127.0.0.1:{page_server.server_port}'
+                self.real.new_tab(base_url + '/login')
+                node = subprocess.Popen(
+                    ['timeout', '45', 'node', '-e', REAL_MCP_SWITCH_CLIENT],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, start_new_session=True,
+                    env=dict(os.environ, NODE_PATH=playwright_modules(),
+                             E2E_MCP_ENDPOINT=proxy.cdp_endpoint,
+                             E2E_PAGE_URL=base_url + '/'),
+                )
+                lines = queue.Queue()
+                def read():
+                    for line in node.stdout:
+                        lines.put(line)
+                reader = threading.Thread(target=read, daemon=True)
+                reader.start()
+                self.assertEqual(json.loads(lines.get(timeout=25)), {'phase': 'before', 'text': 'ANONYMOUS'})
+                grant, _ = self.grant(pane='%12')
+                self.assertEqual(json.loads(lines.get(timeout=10)), {'phase': 'switched'})
+                self.assertEqual(json.loads(lines.get(timeout=20)), {'phase': 'during', 'pages': 1, 'text': 'SIGNED-IN'})
+                self.access.end(grant.row['id'])
+                self.assertEqual(json.loads(lines.get(timeout=10)), {'phase': 'ended'})
+                self.assertEqual(json.loads(lines.get(timeout=20)), {'phase': 'after', 'text': 'ANONYMOUS'})
+                self.assertEqual(node.wait(timeout=5), 0)
+            finally:
+                if node:
+                    if node.poll() is None:
+                        os.killpg(node.pid, signal.SIGTERM)
+                        node.wait(timeout=5)
+                    reader.join(timeout=2)
+                    node.stdout.close()
+                proxy.stop()
+                test_browser.stop()
+                self.real.stop()
+                for inst in (test_browser, self.real):
+                    if inst.watcher:
+                        inst.watcher.join(timeout=2)
                 for waiter in self.waiters:
                     waiter.join(timeout=2)
                 page_server.shutdown()

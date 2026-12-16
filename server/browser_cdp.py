@@ -341,8 +341,9 @@ SWALLOWED = {'Browser.close', 'Browser.crash', 'Browser.crashGpuProcess'}
 
 
 class AgentClient:
-    def __init__(self, proxy, transport, pane):
+    def __init__(self, proxy, transport, pane, *, via_mcp=False):
         self.proxy, self.transport, self.pane = proxy, transport, pane
+        self.via_mcp = via_mcp
         self.since = time.time()
         self.lock = threading.RLock()
         self.conn = None
@@ -356,6 +357,7 @@ class AgentClient:
         self.pending_pages = 0
         self.closed = False
         self._aborted = False
+        self.disconnect_requested = False
         self.command_timeout = COMMAND_TIMEOUT
         self.await_promise_timeout = AWAIT_PROMISE_TIMEOUT
         self._clock = time.monotonic
@@ -385,6 +387,18 @@ class AgentClient:
                 rearmed = True
         if rearmed:
             self._pending_wake.notify()
+
+    def disconnect(self, code=1000, reason=''):
+        with self.lock:
+            self.disconnect_requested = True
+            transport = self.transport
+        if transport:
+            transport.close(code, reason)
+            abort = getattr(transport, 'abort', None)
+            if abort:
+                timer = threading.Timer(1, abort)
+                timer.daemon = True
+                timer.start()
 
     def open(self):
         self.proxy.browser.ensure()
@@ -736,14 +750,14 @@ class AgentClient:
 class Proxy:
     def __init__(self, the_browser=None, config_path=CONFIG, notifier=lambda *args, **kwargs: None,
                  env_runner=subprocess.run, pane_finder=peer_pane, caller_check=caller_pane.verify,
-                 clock=time.monotonic, sleep=time.sleep):
+                 pane_locator=caller_pane.locate, clock=time.monotonic, sleep=time.sleep):
         self.browser = the_browser or browser.BROWSER
         if self.browser.signed:
             raise ValueError('Agents cannot access the signed-in browser.')
         self.config_path = Path(config_path)
         self.config = load_config(self.config_path, write=False)  # start() loads it again under the owner lock
         self.notifier, self.env_runner, self.pane_finder = notifier, env_runner, pane_finder
-        self.caller_check = caller_check
+        self.caller_check, self.pane_locator = caller_check, pane_locator
         self.clock, self.sleep = clock, sleep
         self.port_wait = PORT_WAIT
         # config['port'] is the home port that every start binds first; self.port is where this run listens.
@@ -1088,6 +1102,43 @@ class Proxy:
     def owns_target(self, target_id):
         return False  # Test browser agent pages are identified by context.
 
+    def signed_grant_for_pane(self, pane):
+        access = self.signed_access
+        if access is None:
+            return None, None
+        grant_for_pane = getattr(access, 'grant_for_pane', None)
+        if not callable(grant_for_pane):
+            return None, None
+        match = grant_for_pane(pane)
+        if match is None:
+            return None, None
+        if isinstance(match, tuple) and len(match) == 2:
+            return match[0], match[1]
+        return access, match
+
+    def signed_route(self, handler):
+        """Prove the caller pane via caller_pane.locate and resolve its live signed grant, if any.
+        Fails closed: returns (None, None, proven_pane_or_None) when pane or identity is unproven."""
+        try:
+            found = self.pane_locator(handler)
+        except (caller_pane.Mismatch, caller_pane.Unknown):
+            return None, None, None
+        if (not isinstance(found, tuple) or len(found) != 2
+                or not isinstance(found[1], str) or not _PANE_ID.fullmatch(found[1])):
+            return None, None, None
+        pane = found[1]
+        signed_host, grant = self.signed_grant_for_pane(pane)
+        return signed_host, grant, pane
+
+    def disconnect_mcp_pane(self, pane):
+        """Close open Test-browser MCP sockets for pane so Playwright MCP reconnects to its signed grant."""
+        if not isinstance(pane, str) or not _PANE_ID.fullmatch(pane):
+            return
+        with self.lock:
+            clients = [client for client in self.clients if client.via_mcp and client.pane == pane and not client.closed]
+        for client in clients:
+            client.disconnect(1000, 'Switching to signed-in browser.')
+
     def browser_stopped(self):
         with self.lock:
             clients = list(self.clients)
@@ -1301,6 +1352,16 @@ class Handler(BaseHTTPRequestHandler):
     def client_pane(self, proxy):
         return proxy.pane_finder(self.client_address[1], proxy.live_port)
 
+    def _attach_signed_client(self, signed_host, grant):
+        with signed_host.lock:
+            if signed_host.grants.get(grant.row['id']) is grant and signed_host.valid(grant):
+                if len(signed_host.clients) >= MAX_CLIENTS:
+                    return 'full'
+                client = signed_host.create_client(grant, routed=True)
+                signed_host.clients.add(client)
+                return client
+        return None
+
     def upgrade(self, proxy):
         key = self.headers.get('Sec-WebSocket-Key', '')
         try:
@@ -1312,12 +1373,40 @@ class Handler(BaseHTTPRequestHandler):
                 or self.headers.get('Sec-WebSocket-Version') != '13' or not valid_key):
             self.respond(400, {})
             return
-        with proxy.lock:
-            if len(proxy.clients) >= MAX_CLIENTS:
-                self.respond(503, {})
-                return
-            client = self.create_client(proxy)
-            proxy.clients.add(client)  # reserve a slot before Chromium starts
+        via_mcp = self.serves_proof and bool(getattr(self, '_query_auth', False))
+        client = None
+        proven_pane = None
+        if via_mcp and getattr(proxy, 'signed_access', None) is not None:
+            signed_host, grant, proven_pane = proxy.signed_route(self)
+            if signed_host is not None and grant is not None:
+                attached = self._attach_signed_client(signed_host, grant)
+                if attached == 'full':
+                    self.respond(503, {})
+                    return
+                client = attached
+        if client is None:
+            with proxy.lock:
+                if len(proxy.clients) >= MAX_CLIENTS:
+                    self.respond(503, {})
+                    return
+                client = self.create_client(proxy)
+                if via_mcp:
+                    client.via_mcp = True
+                if proven_pane is not None and client.pane is None:
+                    client.pane = proven_pane
+                proxy.clients.add(client)  # reserve a slot before Chromium starts
+            if via_mcp and proven_pane is not None and getattr(proxy, 'signed_access', None) is not None:
+                # Close the in-flight race: a grant may have started between signed_route() and clients.add().
+                signed_host, grant = proxy.signed_grant_for_pane(proven_pane)
+                if signed_host is not None and grant is not None:
+                    attached = self._attach_signed_client(signed_host, grant)
+                    if attached is not None:
+                        with proxy.lock:
+                            proxy.clients.discard(client)
+                        if attached == 'full':
+                            self.respond(503, {})
+                            return
+                        client = attached
         transport = None
         try:
             if client.pane is None:
@@ -1335,7 +1424,9 @@ class Handler(BaseHTTPRequestHandler):
             transport = Transport(self.connection)
             with client.lock:
                 client.transport = transport
-                dead = client.closed or client._aborted or (client.conn is not None and client.conn.closed)
+                dead = (client.closed or getattr(client, '_aborted', False)
+                        or getattr(client, 'disconnect_requested', False)
+                        or (client.conn is not None and getattr(client.conn, 'closed', False)))
             if dead:
                 raise browser.BrowserError('That connection has ended.')
             for raw in websocket_messages(self.rfile, transport.send):
@@ -1387,9 +1478,12 @@ class Handler(BaseHTTPRequestHandler):
                 access = proxy.signed_access
                 if access is None:
                     raise ValueError('Signed browser access is unavailable.')
-                self.respond(200, access.ask(body.get('text'), pane, body.get('minutes', 15), body.get('url'),
-                                            verified=True,
-                                            **({'browser': body['browser']} if 'browser' in body else {})))
+                result = access.ask(body.get('text'), pane, body.get('minutes', 15), body.get('url'),
+                                    verified=True,
+                                    **({'browser': body['browser']} if 'browser' in body else {}))
+                if isinstance(result, dict) and result.get('ok') and result.get('mcp', True) is not False:
+                    proxy.disconnect_mcp_pane(pane)
+                self.respond(200, result)
             else:
                 self.respond(200, proxy.ask(body.get('text'), pane))
         except (ValueError, UnicodeError) as exc:
@@ -1445,4 +1539,5 @@ def start(notifier, agent_finder=lambda pane: 'agent', identity_finder=lambda pa
                    auto=signed_access.agents_allowed)
     PROXY.signed_access = mac_browser.RoutedAccess(
         signed_access.Access(**options), mac_browser.MacAccess(mac_browser.BROKER, **options))
+    PROXY.signed_access.set_on_grant_started(PROXY.disconnect_mcp_pane)
     return PROXY
