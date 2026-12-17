@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import uuid
@@ -674,10 +675,25 @@ class StopCanaryTests(unittest.TestCase):
         self.assertIsNone(canary.expected_tasks({**listed, 'tasks': [shell, monitor]}, agent_shell=True))
         self.assertIsNone(canary.expected_tasks({**listed, 'tasks': [shell, monitor, {**child, 'parent': 'other'}]},
                                                 agent_shell=True))
-        # 2.1.330 to 2.1.348 run the child shell before the agent turns waiting; only waiting counts there.
+        # 2.1.330 to 2.1.348 and 2.1.352 run the child shell before the agent turns waiting; only waiting counts there.
         self.assertIsNone(canary.expected_tasks(listed, waiting_agent=True))
         tasks = canary.expected_tasks(listed, agent_shell=True)
         self.assertEqual(tasks, {'agent': agent, 'shell': shell, 'monitor': monitor})
+
+    def test_each_version_waits_for_its_own_agent_ready_state(self):
+        class Ready(Exception):
+            pass
+
+        registry = self.fixtures.parent / 'registry.json'
+        for version, waiting in (('2.1.327', False), ('2.1.330', True), ('2.1.348', True), ('2.1.349', False),
+                                 ('2.1.351', False), ('2.1.352', True), ('2.1.353', True)):
+            registry.write_text(json.dumps({'version': version}))
+            with self.subTest(version=version), \
+                    patch.object(canary, 'expected_tasks', side_effect=Ready) as expected, self.assertRaises(Ready):
+                canary.exercise(SimpleNamespace(listing=lambda _entry: {}), {'registry': registry},
+                                {'version': version}, None, None, None, None)
+            self.assertEqual(expected.call_args.kwargs,
+                             {'waiting_agent': waiting, 'agent_shell': version in ('2.1.349', '2.1.351')})
 
     def test_cleanup_stops_claude_then_tmux_and_waits_for_descendants(self):
         events = []

@@ -246,7 +246,8 @@ def expected_tasks(listed, *, waiting_agent=False, agent_shell=False):
     }
     if all(len(matches[kind]) == 1 and matches[kind][0]['state'] == 'running' for kind in KINDS):
         agent = matches['agent'][0]
-        # 2.1.330 to 2.1.348 mark the agent finished and waiting; 2.1.349 keeps it running while its child shell runs.
+        # 2.1.330 to 2.1.348 and 2.1.352 mark the agent finished and waiting; 2.1.349 and 2.1.351 keep it running
+        # while its child shell runs.
         child = any(item['kind'] == 'shell' and item['command'] == AGENT_SHELL_COMMAND and item['state'] == 'running'
                     and item['parent'] == agent['id'] for item in listed['tasks'])
         if (not waiting_agent or 'waiting' in agent) and (not agent_shell or child):
@@ -407,7 +408,8 @@ def write_atomic(path, content, *, expected=None):
 def exercise(adapter, entry, report, save, trace, sleep, clock):
     version = tuple(map(int, re.match(r'\d+\.\d+\.\d+', report['version'])[0].split('.')))
     # A live 2.1.330 agent briefly appears in /tasks before it waits on its child shell.
-    ready = {'waiting_agent': (2, 1, 330) <= version < (2, 1, 349), 'agent_shell': version >= (2, 1, 349)}
+    runs_on = (2, 1, 349) <= version < (2, 1, 352)  # the agent stays in /tasks while its own shell runs
+    ready = {'waiting_agent': version >= (2, 1, 330) and not runs_on, 'agent_shell': runs_on}
     while (tasks := expected_tasks(adapter.listing(entry), **ready)) is None:
         sleep(0.5)
     registry = json.loads(Path(entry['registry']).read_text())
