@@ -1,0 +1,13 @@
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  Stop canary agent
+  general-purpose · 5s · 11.2k tokens · 2 tools · Haiku 5.5
+
+  Progress
+    Bash(sleep 601)
+  › Waiting for background work…
+
+  Prompt
+  Run Bash `sleep 601` with run_in_background true and timeout 600000. Wait for that shell to finish before you reply.
+  Then reply done.
+
+  ← to go back · x to stop · f to foreground · enter/space to close · esc to close

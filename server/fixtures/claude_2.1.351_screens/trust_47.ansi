@@ -1,0 +1,45 @@
+
+[38;5;220m───────────────────────────────────────────────
+[39m [1m[38;5;220mAccessing[0m [1m[38;5;220mworkspace:[0m
+
+ [1m/srv/user/.tether/claude-canary/work-o1-recap[0m
+ [1m/screens-abcdefgh/trust-47[0m
+
+ Quick safety check: Is this a project you
+ created or one you trust? (Like your own
+ code, a well-known open source project, or
+ work from your team). If not, take a moment
+ to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and
+ execute files here.
+
+ Files here can run code and change settings
+ without asking.
+ [38;5;248m]8;id=zaxmda;https://code.claude.com/docs/en/security\Security guide[39m]8;;\
+
+ This folder is part of the repository at:
+ [1m/srv/user/.tether[0m
+ This repository holds your home folder.
+ Saying yes trusts every folder in it,
+ including anything added later, but not other
+ repositories. This repository's settings can
+ run commands.
+
+ [38;5;153m❯[39m [38;5;153mNo,[39m [38;5;153mexit
+[39m   Yes, I trust this folder and its repository
+
+ [38;5;248menter[39m [38;5;248mto[39m [38;5;248mconfirm[39m [38;5;248m·[39m [38;5;248mesc[39m [38;5;248mto[39m [38;5;248mcancel[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
