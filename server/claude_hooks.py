@@ -1004,8 +1004,8 @@ def agy_hook_output(data, *, launch_dir, env=os.environ, tmux=None, base=None, f
         commits.append(lambda d=hook_data: prompt_context.forget(d))
         if env.get('TETHER_CDP_URL'):
             try:
-                from agent_browser_cli import note
-                browser_text = note()
+                from agent_browser_cli import agy_note
+                browser_text = agy_note()
                 if browser_text:
                     parts.append(browser_text)
             except Exception:  # noqa: BLE001 - fail open per builder

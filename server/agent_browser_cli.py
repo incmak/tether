@@ -50,6 +50,14 @@ Tether runs one shared browser that the user can watch from desktop or phone.
 - Sign-ins: the test browser is headless. For a site that needs Mak's account, run ask-signed first, then use the browser tools as normal; Mak signs in through the panel.'''
 
 
+def agy_note():
+    """note() for Antigravity. Its terminal sandbox cannot reach any port on this machine and has no setting for one
+    port (agy 1.5.32: the sandbox proxy refuses 127.0.0.1), so only this command asks to run outside it (B1534)."""
+    cli = shlex.join([sys.executable, str(Path(__file__).resolve())])
+    return note() + f'''
+- Your terminal sandbox cannot reach the shared browser. Run each `{cli} ...` command above as its own run_command call with `BypassSandbox` set to true on the first try, not chained with other commands. Keep every other command in the sandbox, and use the browser tools instead of a script where you can: they already work.'''
+
+
 def endpoint(cdp, action):
     url = urlsplit(cdp)
     if (url.scheme not in ('ws', 'wss', 'http', 'https') or not url.hostname
@@ -178,8 +186,11 @@ def untrusted(cdp):
     except ValueError:
         port = None
     where = f'at port {port}' if port else 'in TETHER_CDP_URL'
+    # agy sets this variable for its commands; it does not say whether this one ran in the sandbox.
+    hint = ('If this ran in the Antigravity sandbox, it cannot reach Tether: run this command again with BypassSandbox '
+            'set to true. Otherwise ' if os.environ.get('ANTIGRAVITY_AGENT') else '')
     return (f'the shared browser {where} did not prove that it is Tether\'s, so the token was not sent. '
-            'Tether may be restarting: try again in a minute.')
+            f'{hint}Tether may be restarting: try again in a minute.')
 
 
 def main(args=None):

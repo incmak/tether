@@ -599,6 +599,7 @@ class AgyHookContextTests(unittest.TestCase):
         self.assertIn(str(self.launch_dir), text)
         self.assertIn("Tether's hook folder, not a project workspace", text)
         self.assertIn('## Tether shared browser', text)
+        self.assertIn('`BypassSandbox` set to true on the first try', text)
         b_mock.assert_called_once_with(str(self.work_dir))
         self.assertEqual(state['rev'], [])
 
