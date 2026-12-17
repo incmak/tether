@@ -1150,8 +1150,10 @@ def _agy_chooser(spec, frame, lines, start, question_end, choices, options, sele
         return False
     # The last row: "esc to cancel" alone, or with a known status (mode, model, effort, task count) that ends at the
     # pane's right edge, as in every capture. Other right-aligned text refuses (B1359 review r1 #2, r2 #1 and #2).
+    # agy 1.6.0 adds AGY_NEEDS_YOU at that edge.
     end = tail[2]
-    return end == AGY_BUSY_HINT or _antigravity_menu_footer(end) and _terminal_columns(end) == width
+    return end == AGY_BUSY_HINT or _terminal_columns(end) == width and (_antigravity_menu_footer(end)
+                                                                        or _agy_needs_you_footer(end, width))
 
 
 def _agy_mcp_rows(spec, frame, lines, start, choices, matches, last):
@@ -6810,6 +6812,25 @@ def _antigravity_menu_footer(row):
     if not row.startswith(AGY_BUSY_HINT + '  '):
         return False
     return _antigravity_known_status(row[len(AGY_BUSY_HINT):].strip())
+
+
+# agy 1.6.0 ends the last row of its own open chooser with this text, after the mode, model and effort or, on a narrow
+# pane, in their place. Below 43 columns it cuts "esc to cancel" to keep the text whole (live, every width from 30 to
+# 60 columns). Two agy programs that both wait each show 1, so the count is of this program's conversations: another
+# count means a question this chooser does not show, and refuses.
+AGY_NEEDS_YOU = '⚑ 1 needs you · alt+[ agents'
+
+
+def _agy_needs_you_footer(row, width):
+    """True for the last row of an agy 1.6.0 chooser exactly as captured, in a pane of this width. Only _agy_chooser
+    takes it: the slash menu and the composer never showed it."""
+    room = width - len('  ' + AGY_NEEDS_YOU)
+    if 0 <= room < len(AGY_BUSY_HINT):
+        return row == AGY_BUSY_HINT[:room] + '  ' + AGY_NEEDS_YOU
+    if not row.startswith(AGY_BUSY_HINT + '  ') or not row.endswith(AGY_NEEDS_YOU):
+        return False
+    status = row[len(AGY_BUSY_HINT):-len(AGY_NEEDS_YOU)]
+    return not status.strip() or status.endswith(' · ') and status.strip().removesuffix(' ·') in AGY_MENU_STATUS
 
 
 def _antigravity_draft_footer(row):
