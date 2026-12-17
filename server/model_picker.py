@@ -149,10 +149,11 @@ def ordered_rows(lines):
         if not match:
             continue
         body = match['body'].rstrip()
-        label = re.split(r'\s{2,}', body)[0]
+        label, *rest = re.split(r'\s{2,}', body)
         current = '✔' in label or '(current)' in label
         label = re.sub(r'\s*(✔|\(current\))', '', label).strip()
-        rows.append({'id': match['number'], 'label': label, 'current': current, 'selected': match['mark'] in ('❯', '›', '>')})
+        rows.append({'id': match['number'], 'label': label, 'current': current, 'selected': match['mark'] in ('❯', '›', '>'),
+                     'detail': rest[0] if rest else ''})
     return rows
 
 
@@ -172,6 +173,14 @@ def claude_rows(lines):
             rows.append({'id': CLAUDE_MORE_ID, 'label': 'More models', 'current': False, 'selected': bool(match['mark'])})
             break
     return rows
+
+
+def claude_model_name(row):
+    """The name that Claude's "Switch model?" dialog and receipt use for this row. When Claude has no served model list, it
+    draws a built-in one: "Haiku   Haiku 5.5 · Fastest for quick answers" (live on 2.1.351 and 2.1.352, B1543). There the
+    label has no version, and the exact name starts the second column."""
+    name = row['detail'].split(' · ')[0]
+    return name if name.startswith(row['label'] + ' ') else row['label']
 
 
 def parse_claude(text, on_screen=None):
@@ -1449,7 +1458,7 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
         raise PickerError('The picker selection changed before confirmation. Choose again.')
     if antigravity:
         check_antigravity_plan(antigravity, row)
-    model_label = expected.get('model_label', expected['selected'])
+    model_label = claude_model_name(row) if agent == 'claude' else expected.get('model_label', expected['selected'])
     if kind == 'effort' and (row['label'] == CODEX_MORE or codex_effort_model(before) != model_label):
         raise PickerError('The selected model changed before confirmation. Choose again.')
     # The whole visible panel (rows, numbers, labels, marks, cursor) must be the one the last key landed on.

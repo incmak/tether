@@ -1,0 +1,40 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;248mv2.1.352[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;248mHaiku 5.5 with medium effort · Claude Ultra[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;248m/work/fx352[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mReply with the single word ok. Use no tools.[39m
+
+[38;5;231m[49m●[39m ok
+
+[38;5;248m✻[39m [38;5;248mSautéed for 2s · done 12:18 AM[39m
+
+[38;5;248m[48;5;236m❯[39m [38;5;231m/model[39m [49m
+[38;5;248m  ⎿  [39mKept model as [38;5;153mHaiku 5.5[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;220m▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+[39m  [1m[38;5;220mSwitch model?[0m
+  [38;5;248mYour next response will be slower and use more tokens[39m
+
+  This conversation is cached for the current model. Switching to [1mSonnet 5.5[0m means the full history gets re-read.
+
+  [38;5;153m❯[39m [38;5;248m1. [38;5;153mYes, switch to Sonnet 5.5[39m
+    [38;5;248m2. [39mNo, go back
+
+  [38;5;248menter to confirm · esc to cancel[39m

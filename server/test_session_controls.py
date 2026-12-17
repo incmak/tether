@@ -4166,6 +4166,52 @@ class ModelPickerTests(unittest.TestCase):
         self.assertTrue(model_picker.confirmation_matches(
             'claude', model_picker.claude_receipt_output(records[0]), 'Default (recommended)'))
 
+    def built_in_list_frames(self, width):
+        # Live on 2.1.352 with no served model list: the label is "Sonnet", the second column starts with "Sonnet 5.5".
+        folder = Path(__file__).with_name('fixtures') / 'claude_2.1.352_model_switch'
+        return [terminal.ANSI_SGR.sub('', (folder / f'{name}-{width}.ansi').read_text())
+                for name in ('picker', 'switch', 'receipt')]
+
+    def test_claude_built_in_list_confirms_the_exact_name_beside_a_short_label(self):
+        # B1543, canary model-120 on 2.1.352: the row said "Haiku", the receipt "Haiku 5.5". Tether refused a switch
+        # that worked.
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.352'}
+        for width in (120, 60):
+            with self.subTest(width=width), patch.object(model_picker, 'open_picker'):
+                run, keys = self.replay_picker(*self.built_in_list_frames(width))
+                self.assertEqual(model_picker.apply(entry, '4', run=run, sleep=lambda _: None, label='Sonnet'), {
+                    'applied': True,
+                    'message': 'Set model to Sonnet 5.5 for this session only',
+                    'note': 'Claude re-reads the whole conversation on the next reply.',
+                })
+                self.assertEqual(keys, ['s', 'Enter'])
+
+    def test_claude_built_in_list_refuses_another_version_or_a_cut_name(self):
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.352'}
+        picker, dialog, receipt = self.built_in_list_frames(120)
+        old_dialog = dialog.replace('Sonnet 5.5', 'Sonnet 4.5')
+        row = 'Sonnet 5.5 · Most efficient for simpler tasks'
+        self.assertIn(row, picker)
+        cancelled = ['s', 'Escape', 'Escape']
+        for shown, asked, named, message in (
+                (picker, old_dialog, 'Sonnet 4.5', 'not Sonnet 5.5'),
+                (picker.replace(row, 'Sonnet 5.…'), dialog, 'Sonnet 5.5', 'not Sonnet 5.…'),
+                (picker.replace(row, 'Sonnet'), dialog, 'Sonnet 5.5', 'not Sonnet'),
+                (picker.replace(row, 'Most efficient for simpler tasks'), dialog, 'Sonnet 5.5', 'not Sonnet')):
+            with self.subTest(message=message), patch.object(model_picker, 'open_picker'):
+                run, keys = self.replay_slow_escape(shown, asked, stale_reads=0)
+                with self.assertRaises(model_picker.PickerError) as error:
+                    model_picker.apply(entry, '4', run=run, sleep=lambda _: None)
+                self.assertEqual(str(error.exception), f'Claude asked to switch to {named}, {message}. Nothing changed.')
+                self.assertEqual(keys, cancelled)
+        run, keys = self.replay_picker(picker, dialog, receipt.replace('Sonnet 5.5', 'Sonnet 4.5'))
+        with patch.object(model_picker, 'open_picker'), self.assertRaisesRegex(
+                model_picker.PickerError, 'The terminal confirmed a different model'):
+            model_picker.apply(entry, '4', run=run, sleep=lambda _: None)
+        self.assertEqual(keys, ['s', 'Enter'])
+
     def replay_slow_escape(self, picker, dialog, stale_reads):
         """Frames by key count, except that the dialog stays drawn for `stale_reads` reads after the first Escape."""
         keys, reads = [], []
