@@ -234,7 +234,7 @@ const BROWSERS: { id: BrowserId; label: string; note: string; icon: typeof UserR
 
 interface AgentBrowserTarget { browser: BrowserId; tab: string; key: string }
 function agentTargetForPane(status: AgentBrowserStatus | null, paneId: string): AgentBrowserTarget | null {
-  if (!status || !paneId) return null
+  if (!status || !paneId || status.signedUnknown) return null
   // Grants created without a strict chat id report mcp: false (MCP stays on Test; script uses grant URL).
   const grant = status.signed.grants.find(item => item.pane === paneId && item.mcp !== false)
   if (grant) return { browser: grant.browser === 'chrome' ? 'chrome' : 'signed', tab: grant.tab, key: `grant:${grant.id}` }
@@ -252,15 +252,20 @@ export function BrowserPanel(props: BrowserPanelProps) {
   const [which, setWhich] = useState<BrowserId>(() => { try { return asBrowser(localStorage.getItem(WHICH_KEY)) } catch { return 'test' } })
   const [followTab, setFollowTab] = useState<{ browser: BrowserId; tab: string; seq: number } | null>(null)
   const [announcement, setAnnouncement] = useState('')
-  const change = useCallback((id: BrowserId) => { setFollowTab(null); setWhich(id); try { localStorage.setItem(WHICH_KEY, id) } catch { /* private mode */ } }, [])
+  // Each switch sets the announcement, and a manual one clears it: a live region does not repeat equal text.
+  const change = useCallback((id: BrowserId, said = '') => { setAnnouncement(said); setFollowTab(null); setWhich(id); try { localStorage.setItem(WHICH_KEY, id) } catch { /* private mode */ } }, [])
   const [pictureChoice, setPictureChoice] = useState(savedPicture)
   const [sharpSupported, setSharpSupported] = useState<boolean | null>(null)
   const followSeq = useRef(0)
-  const busyRef = useRef(false)
+  const [busy, setBusy] = useState(false)  // typing or noting: follow waits until it ends
   const lastFollowed = useRef<string | null>(null)
   const returnAfterGrant = useRef<{ pane: string; from: BrowserId; grantBrowser: BrowserId } | null>(null)
+  // The pane whose grant ended while the panel showed a browser that the person chose: the agent's move back to Test
+  // does not move the panel.
+  const keepChoice = useRef<string | null>(null)
   const manualSwitch = useCallback((id: BrowserId) => {
     returnAfterGrant.current = null
+    keepChoice.current = null
     change(id)
   }, [change])
   const hasPicture = which !== 'chrome'
@@ -282,27 +287,26 @@ export function BrowserPanel(props: BrowserPanelProps) {
     setPictureChoice(id)
     try { localStorage.setItem(PICTURE_KEY, id) } catch { /* private mode */ }
   }
-  const switchToTarget = useCallback((target: BrowserId, tab: string, announce = false) => {
+  const switchToTarget = useCallback((target: BrowserId, tab: string, auto = false) => {
     try { localStorage.setItem(tabKey(target), tab) } catch { /* private mode */ }
     if (target === which) {
       setFollowTab({ browser: target, tab, seq: ++followSeq.current })
       return
     }
-    if (target === 'test') returnAfterGrant.current = null
+    if (target === 'test' || !auto) returnAfterGrant.current = null
     else returnAfterGrant.current = { pane: pane.id, from: which, grantBrowser: target }
     const label = target === 'signed' ? 'Signed in' : target === 'chrome' ? 'Your Chrome' : 'Test'
-    const finish = () => {
-      if (announce) setAnnouncement(`Switched to ${label} browser.`)
-      change(target)
-    }
+    const finish = () => change(target, auto ? `Switched to ${label} browser.` : '')
     if (target === 'chrome') { finish(); return }
     void api('browser/show', { tab, browser: target }).then(finish, finish)
   }, [which, pane.id, api, change])
   // Follow this tab's agent when it starts or switches between Test, Signed in and Your Chrome, and return when a
   // followed signed grant ends before the agent opens a new Test tab. Never yank away after a manual browser switch,
-  // during typing/noting, or across a failed status poll.
+  // across a failed status poll, or during typing/noting (it waits for the end of that).
   useEffect(() => {
-    if (!statusKnown) return
+    if (!statusKnown || busy) return
+    const grantKey = `${pane.id}:grant:`
+    if (lastFollowed.current?.startsWith(grantKey) && !agentKey?.startsWith(grantKey) && !returnAfterGrant.current) keepChoice.current = pane.id
     if (!agentKey) {
       const back = returnAfterGrant.current
       lastFollowed.current = null
@@ -310,10 +314,9 @@ export function BrowserPanel(props: BrowserPanelProps) {
       if (active && back && back.pane === pane.id && which === back.grantBrowser && back.from !== which) {
         let cancelled = false
         void Promise.resolve().then(() => {
-          if (cancelled || busyRef.current) return
+          if (cancelled) return
           const label = back.from === 'signed' ? 'Signed in' : back.from === 'chrome' ? 'Your Chrome' : 'Test'
-          setAnnouncement(`Switched to ${label} browser.`)
-          change(back.from)
+          change(back.from, `Switched to ${label} browser.`)
         })
         return () => { cancelled = true }
       }
@@ -322,18 +325,21 @@ export function BrowserPanel(props: BrowserPanelProps) {
     if (!active || !agentBrowser || !agentTab) return
     let cancelled = false
     void Promise.resolve().then(() => {
-      if (cancelled || busyRef.current || lastFollowed.current === agentKey) return
+      if (cancelled || lastFollowed.current === agentKey) return
       lastFollowed.current = agentKey
+      if (agentBrowser === 'test' && keepChoice.current === pane.id) return
+      keepChoice.current = null
       switchToTarget(agentBrowser, agentTab, true)
     })
     return () => { cancelled = true }
-  }, [statusKnown, active, pane.id, which, agentKey, agentBrowser, agentTab, switchToTarget, change])
+  }, [statusKnown, busy, active, pane.id, which, agentKey, agentBrowser, agentTab, switchToTarget, change])
   // "Watch" opens an agent tab: in the test browser, or in the signed-in browser when Mak allowed it (detail.browser).
   useEffect(() => {
     const onWatch = (event: Event) => {
       const detail = (event as CustomEvent<{ tab: string; browser?: BrowserId }>).detail
       const target = asBrowser(detail.browser)
       returnAfterGrant.current = null
+      keepChoice.current = null
       if (agentKey) lastFollowed.current = agentKey
       if (which === target) return
       try { localStorage.setItem(tabKey(target), detail.tab) } catch { /* private mode */ }
@@ -344,11 +350,10 @@ export function BrowserPanel(props: BrowserPanelProps) {
     window.addEventListener(WATCH_EVENT, onWatch)
     return () => window.removeEventListener(WATCH_EVENT, onWatch)
   }, [which, api, change, agentKey])
-  const onBusyChange = useCallback((value: boolean) => { busyRef.current = value }, [])
   return <>
     <span className="visually-hidden" role="status" aria-live="polite">{announcement}</span>
     <BrowserView key={which} {...props} which={which} onSwitch={manualSwitch} picture={picture} sharpSupported={sharpSupported} onPicture={changePicture}
-      agentTarget={agentTarget} onFollowAgent={switchToTarget} followTab={followTab} onBusyChange={onBusyChange} />
+      agentTarget={agentTarget} onFollowAgent={switchToTarget} followTab={followTab} onBusyChange={setBusy} />
   </>
 }
 

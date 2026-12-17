@@ -364,6 +364,43 @@ class AntigravityProviderTest(unittest.TestCase):
             self.assertEqual(live['agy_root'], str(root))
             self.assertTrue(live['pending_conversation'])
 
+    @unittest.skipIf(provider.procinfo.DARWIN, 'agy on macOS gives no direct id')
+    def test_live_chat_reads_the_presence_lock_of_one_process(self):
+        root = self.folder / '.gemini/antigravity-cli/presence'
+        fds = self.folder / 'proc/123/fd'
+        fds.mkdir(parents=True)
+        (fds / '0').symlink_to('/dev/null')
+        (fds / '7').symlink_to(root / 'thread-1.lock')
+        identity = ('antigravity', 123, '42', 'thread-0')
+        with (patch.object(antigravity.procinfo, 'ROOT', self.folder / 'proc'),
+              patch.object(agents, 'process_start', return_value='42')):
+            self.assertEqual(agents.live_chat(identity), 'thread-1')
+            self.assertIsNone(agents.live_chat(('antigravity', 123, '41', 'thread-1')))  # the pid was reused
+            self.assertIsNone(agents.live_chat(('antigravity', 124, '42', 'thread-1')))  # the process ended
+            (fds / '8').symlink_to(root / 'thread-2.lock')
+            self.assertIsNone(agents.live_chat(identity))  # two locks: no guess
+
+    def test_live_chat_reads_the_claude_registry_and_retries_half_a_file(self):
+        folder = self.folder / '.claude/sessions'
+        folder.mkdir(parents=True)
+        path = folder / '123.json'
+        identity = ('claude', 123, '42', 'old')
+        row = {'pid': 123, 'kind': 'interactive', 'sessionId': 'new'}
+        with (patch.object(agents, 'HOME', self.folder), patch.object(agents, 'process_start', return_value='42')):
+            self.assertIsNone(agents.live_chat(identity))
+            path.write_text(json.dumps(row))
+            self.assertEqual(agents.live_chat(identity), 'new')
+            path.write_text('{"pid": 123, "ki')
+            with patch.object(agents.time, 'sleep', side_effect=lambda _: path.write_text(json.dumps(row))) as sleep:
+                self.assertEqual(agents.live_chat(identity), 'new')
+            sleep.assert_called_once()
+            for bad in ('{"pid"', '[]', json.dumps({**row, 'kind': 'sdk'}), json.dumps({**row, 'pid': 9})):
+                path.write_text(bad)
+                self.assertIsNone(agents.live_chat(identity))
+            path.write_text(json.dumps(row))
+            self.assertIsNone(agents.live_chat(('codex', 123, '42', 'new')))
+            self.assertIsNone(agents.live_chat(('gone',) * 4))
+
     def test_presence_fallback_uses_reports_from_the_same_home(self):
         cwd = str(self.folder / 'work')
         root = self.folder / 'vertex/.gemini/antigravity-cli'

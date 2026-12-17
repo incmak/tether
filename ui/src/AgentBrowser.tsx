@@ -29,6 +29,9 @@ export interface AgentBrowserStatus extends Omit<AgentBrowserWire, 'agents'> {
   signed: Pick<SignedBrowserAccess, 'requests' | 'grants' | 'ended' | 'auto'>
   // False when the latest signed-access poll failed after a prior good read (do not flip auto-follow on a blip).
   signedFresh?: boolean
+  // True after SIGNED_POLL_LIMIT failed polls in a row: the old grants and requests are gone, and whether one is live
+  // is not known. This is not "no grant".
+  signedUnknown?: boolean
 }
 const NO_SIGNED = { requests: [], grants: [], ended: [] }
 const pickSigned = (access: SignedBrowserAccess) => ({ requests: access.requests ?? [], grants: access.grants ?? [], ended: access.ended ?? [], auto: access.auto })
@@ -36,6 +39,7 @@ const pickSigned = (access: SignedBrowserAccess) => ({ requests: access.requests
 export const WATCH_EVENT = 'tether-browser-watch'
 export const TAB_KEY = 'tether-browser-tab'
 const POLL_MS = 4000
+const SIGNED_POLL_LIMIT = 5
 
 // One poll for the whole app, however many chats show the card.
 let status: AgentBrowserStatus | null = null
@@ -46,6 +50,9 @@ let known: Record<string, AgentTab> = {}
 let signed: AgentBrowserStatus['signed'] = NO_SIGNED
 let signedKnown = false
 let signedFresh = true
+let signedFailures = 0
+let signedUnknown = false
+function signedRead() { signedKnown = true; signedFresh = true; signedFailures = 0; signedUnknown = false }
 async function accept(api: Api, wire: AgentBrowserWire | null, priority?: RequestPriority) {
   // Older servers answer 404: treat that as "no agent browser".
   if (!wire || !Array.isArray(wire.agents)) { status = null; emit(); return }
@@ -57,7 +64,7 @@ async function accept(api: Api, wire: AgentBrowserWire | null, priority?: Reques
       known = Object.fromEntries(rows.map(row => [row.id, { id: row.id, url: row.url, title: row.title }]))
     } catch { /* keep the old titles */ }
   }
-  status = { ...wire, signed, signedFresh, agents: wire.agents.map(agent => ({ ...agent, tabs: agent.tabs.map(id => known[id] ?? { id, url: '', title: '' }) })) }
+  status = { ...wire, signed, signedFresh, signedUnknown, agents: wire.agents.map(agent => ({ ...agent, tabs: agent.tabs.map(id => known[id] ?? { id, url: '', title: '' }) })) }
   emit()
 }
 // Background status: low fetch priority, so on a slow link it does not hold up chat requests (B67).
@@ -69,13 +76,17 @@ async function poll(api: Api) {
   const previous = signed
   try {
     const access = await api<SignedBrowserAccess>('browser/signed/access', undefined, undefined, undefined, undefined, 'low')
-    signedKnown = true
-    signedFresh = true
+    signedRead()
     if (signed === previous) signed = pickSigned(access)
   } catch {
     if (signedKnown) {
-      // Keep the last known grants on a transient poll error so auto-follow does not bounce.
+      // Keep the last known grants on a transient poll error so auto-follow does not bounce. After several errors in
+      // a row they are too old to show: a grant can have ended, and a request can have timed out.
       signedFresh = false
+      if (++signedFailures >= SIGNED_POLL_LIMIT && signed === previous) {
+        signedUnknown = true
+        signed = { ...NO_SIGNED, auto: previous.auto }
+      }
     } else if (signed === previous) {
       signed = { ...NO_SIGNED, auto: previous.auto }
     }
@@ -117,10 +128,9 @@ async function answerSigned(api: Api, path: 'allow' | 'deny' | 'end' | 'dismiss'
 }
 async function changeSigned(api: Api, path: 'allow' | 'deny' | 'end' | 'dismiss' | 'policy', body: { id: string } | { auto: boolean }) {
   const access = await api<SignedBrowserAccess>(`browser/signed/${path}`, body)
-  signedKnown = true
-  signedFresh = true
+  signedRead()
   signed = pickSigned(access)
-  if (status) status = { ...status, signed, signedFresh }
+  if (status) status = { ...status, signed, signedFresh, signedUnknown }
   emit()
 }
 export async function changeAgentBrowser(api: Api, path: 'browser/agents' | 'browser/ask/dismiss' | 'browser/agents/setup', body: unknown) {

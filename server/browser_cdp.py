@@ -1530,13 +1530,14 @@ def sync_session(target, run=None, mark=True):
         proxy.sync_session(target, run=run, mark=mark)
 
 
-def start(notifier, agent_finder=lambda pane: 'agent', identity_finder=lambda pane: None):
+def start(notifier, agent_finder=lambda pane: 'agent', identity_finder=lambda pane: None,
+          chat_finder=lambda identity: None):
     global PROXY
     import signed_access
     import mac_browser
     PROXY = Proxy(notifier=notifier).start(shutdown_hooks=True)
     options = dict(notifier=notifier, agent_finder=agent_finder, identity_finder=identity_finder,
-                   auto=signed_access.agents_allowed)
+                   chat_finder=chat_finder, auto=signed_access.agents_allowed)
     PROXY.signed_access = mac_browser.RoutedAccess(
         signed_access.Access(**options), mac_browser.MacAccess(mac_browser.BROKER, **options))
     PROXY.signed_access.set_on_grant_started(PROXY.disconnect_mcp_pane)

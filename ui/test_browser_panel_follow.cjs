@@ -213,6 +213,102 @@ async function main() {
       },
     })
     console.log('User already on Signed in stays on Signed in after grant ends: OK')
+
+    const grant = id => ({ id, pane: '%1', agent: 'claude', reason: 'Scrut', tab: 'signed-1', expires: Date.now() / 1000 + 600, browser: 'server', mcp: true })
+    const testAgent = [{ pane: '%1', tabs: ['test-1'], since: 1 }]
+    const quiet = { agents: [], grants: [], failAgents: false, failSigned: false }
+    const on = (panel, name) => panel.getByRole('button', { name: `Browser: ${name}`, exact: true }).waitFor()
+    const choose = async (panel, from, to) => {
+      await panel.getByRole('button', { name: `Browser: ${from}`, exact: true }).click()
+      await panel.getByRole('menuitemradio', { name: new RegExp(`^${to} browser`) }).click()
+      await on(panel, to)
+    }
+
+    // B1533: a grant that starts or ends while the person types waits, and runs when the typing ends.
+    await runScenario(env, {
+      which: 'test',
+      initialState: { ...quiet, agents: testAgent },
+      async test({ page, panel, setState, waitPolls }) {
+        await on(panel, 'Test')
+        const blur = () => page.evaluate(() => document.activeElement.blur())
+        await panel.locator('textarea.browser-keys').focus()
+        setState({ grants: [grant('g-type')] })
+        await waitPolls('signed', 3)
+        await on(panel, 'Test')
+        await blur()
+        await on(panel, 'Signed in')
+        await panel.locator('textarea.browser-keys').focus()
+        setState({ agents: [], grants: [] })
+        await waitPolls('signed', 3)
+        await on(panel, 'Signed in')
+        await blur()
+        await on(panel, 'Test')
+      },
+    })
+    console.log('Typing defers the follow and the return until it ends: OK')
+
+    // B1533: the person was on Signed in before the grant: the agent's Test tabs do not move the panel after it ends.
+    await runScenario(env, {
+      which: 'signed',
+      initialState: { ...quiet, grants: [grant('g-keep')] },
+      async test({ panel, setState, waitPolls }) {
+        await on(panel, 'Signed in')
+        await waitPolls('signed', 2)
+        setState({ grants: [] })
+        await waitPolls('signed', 3)
+        setState({ agents: testAgent })
+        await panel.locator('.browser-agent-other').getByText('This agent uses the Test browser.').waitFor()
+        await waitPolls('signed', 3)
+        await on(panel, 'Signed in')
+      },
+    })
+    console.log('Signed in chosen before the grant stays after it, also with agent Test tabs: OK')
+
+    // B1533: the notice's Switch button is the person's choice: no automatic return. The announcement repeats.
+    await runScenario(env, {
+      which: 'test',
+      initialState: { ...quiet, grants: [grant('g-1')] },
+      async test({ page, panel, setState, waitPolls }) {
+        const said = page.locator('.visually-hidden[role=status]', { hasText: 'Switched to' })
+        await on(panel, 'Signed in')
+        assert.equal(await said.textContent(), 'Switched to Signed in browser.')
+        await choose(panel, 'Signed in', 'Test')
+        assert.equal(await said.count(), 0)
+        setState({ grants: [grant('g-2')] })
+        await on(panel, 'Signed in')
+        assert.equal(await said.textContent(), 'Switched to Signed in browser.')
+        await choose(panel, 'Signed in', 'Test')
+        await panel.getByRole('button', { name: 'Switch to Signed in', exact: true }).click()
+        await on(panel, 'Signed in')
+        assert.equal(await said.count(), 0)
+        setState({ grants: [] })
+        await waitPolls('signed', 3)
+        await on(panel, 'Signed in')
+      },
+    })
+    console.log('Manual Switch does not return by itself; an equal announcement is made again: OK')
+
+    // B1533: after several failed polls in a row the old grant is unknown: no claim, no move, and it comes back.
+    await runScenario(env, {
+      which: 'test',
+      initialState: { ...quiet, agents: testAgent, grants: [grant('g-old')] },
+      async test({ panel, setState, waitPolls }) {
+        await on(panel, 'Signed in')
+        await choose(panel, 'Signed in', 'Test')
+        const notice = panel.locator('.browser-agent-other')
+        await notice.getByText('This agent uses the Signed-in browser.').waitFor()
+        setState({ failSigned: true })
+        await waitPolls('signed', 2)
+        assert.equal(await notice.count(), 1)
+        await waitPolls('signed', 6)
+        assert.equal(await notice.count(), 0)
+        await on(panel, 'Test')
+        setState({ failSigned: false })
+        await notice.getByText('This agent uses the Signed-in browser.').waitFor()
+        await on(panel, 'Test')
+      },
+    })
+    console.log('Old grants become unknown after several failed polls, without a move: OK')
   } finally {
     if (browser) await browser.close().catch(() => {})
     rmSync(buildDir, { recursive: true, force: true })

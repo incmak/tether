@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import time
 from datetime import datetime
-from antigravity import live_entry as antigravity_entry, process_start
+from antigravity import held_chat as antigravity_held_chat, live_entry as antigravity_entry, process_start
 from quota_notices import error_message, merge as merge_quota_notices
 import antigravity_provider
 import agy_acp
@@ -752,6 +752,34 @@ def claude_registries(processes):
         except (OSError, ValueError):
             continue
     return claude
+
+
+def live_chat(identity):
+    """The chat id that the agent process of (agent, pid, start, thread) shows right now, or None when the process is
+    gone or gives no id. It reads what discovery reads, for one process and with no cache, so it sees /clear at once and
+    is cheap enough for each browser command (0.1 ms Claude, 0.5 ms agy on Linux). Codex gives no id this way. On macOS
+    agy needs lsof, too slow here."""
+    agent, pid, started = identity[:3]
+    if agent not in ('claude', 'antigravity') or type(pid) is not int:
+        return None
+    found = None
+    try:
+        if agent == 'claude':
+            for attempt in range(3):
+                try:
+                    registry = json.loads((HOME / '.claude/sessions' / f'{pid}.json').read_text())
+                    break
+                except ValueError:  # Claude rewrites this file in place, so a read can meet half of it
+                    if attempt == 2:
+                        return None
+                    time.sleep(0.005)
+            if isinstance(registry, dict) and registry.get('kind') == 'interactive' and registry.get('pid') == pid:
+                found = registry.get('sessionId')
+        elif not procinfo.DARWIN:
+            found = antigravity_held_chat(pid)
+        return found if isinstance(found, str) and found and process_start(pid) == started else None
+    except (OSError, ValueError):
+        return None
 
 
 def _claude_registry_unreadable(owner):

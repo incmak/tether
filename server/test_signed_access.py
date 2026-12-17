@@ -1348,12 +1348,14 @@ class SignedMcpRoutingTests(unittest.TestCase):
 
         self.now = [1000.0]
         self.identity = ('agy', 100, 'start-1', 'thread-A')
+        self.chat = None  # What the agent process itself shows (agents.live_chat); None: it gives no id, as Codex.
         self.auto = True
         self.server_access = signed.Access(
             self.signed_browser,
             agent_finder=lambda pane: 'agy',
             clock=lambda: self.now[0],
             identity_finder=lambda pane: self.identity,
+            chat_finder=lambda identity: self.chat,
             auto=lambda: self.auto,
             request_seconds=3,
         )
@@ -1363,6 +1365,7 @@ class SignedMcpRoutingTests(unittest.TestCase):
             agent_finder=lambda pane: 'agy',
             clock=lambda: self.now[0],
             identity_finder=lambda pane: self.identity,
+            chat_finder=lambda identity: self.chat,
             auto=lambda: self.auto,
             request_seconds=3,
         )
@@ -1717,6 +1720,111 @@ class SignedMcpRoutingTests(unittest.TestCase):
         self.server_access._check(grant)
         wait_for(lambda: grant.row['id'] not in self.server_access.grants)
         self.assertEqual(self.server_access.history.state()[-1]['reason'], 'conversation_changed')
+
+    def test_new_chat_command_is_refused_before_any_watch_tick(self):
+        # B1533 (1): /clear, then a command at once, while the cached identity still names the old chat.
+        self.chat = 'thread-A'
+        with patch.object(signed, 'CHAT_SECONDS', 60):
+            result, sock, stream, client, session = self._open_routed_signed_session()
+            grant = client.grant
+            self.assertTrue(grant.direct)
+            self.chat = 'thread-B'
+            with patch.object(self.signed_browser.conn, 'forward') as forward:
+                _ws_send_json(sock, {'id': 2, 'sessionId': session, 'method': 'Runtime.evaluate',
+                                     'params': {'expression': '1'}})
+                opcode, close_data = _ws_read_frame(stream)
+            self.assertEqual((opcode, struct.unpack('!H', close_data[:2])[0]), (8, 1000))
+            forward.assert_not_called()
+            # The grant waits for the 3 s check, and a reconnect goes to Test although discovery still says thread-A.
+            self.assertIn(grant.row['id'], self.server_access.grants)
+            self.assertEqual(grant.misses, 0)
+            wait_for(lambda: not self.server_access.clients)
+            self.assertFalse(self._is_routed_to_signed())
+            self.server_access._check(grant)
+            self.server_access._check(grant)
+            self.assertEqual(self.server_access.history.state()[-1]['reason'], 'conversation_changed')
+
+    def test_chat_watch_closes_an_idle_routed_socket_of_a_new_chat(self):
+        # No command arrives: page events must stop too. A later socket of the same grant gets a watch again.
+        self.chat = 'thread-A'
+        with patch.object(signed, 'CHAT_SECONDS', 0.02):
+            _result, sock, stream, client, _session = self._open_routed_signed_session()
+            grant = client.grant
+            self.chat = None  # a missing id refuses as well
+            opcode, close_data = _ws_read_frame(stream)
+            self.assertEqual((opcode, struct.unpack('!H', close_data[:2])[0]), (8, 1000))
+            wait_for(lambda: not self.server_access.clients and not grant.chat_watched)
+            self.assertFalse(self._is_routed_to_signed())
+            self.chat = 'thread-A'
+            sock2, stream2 = _ws_open(self, self.proxy.live_port, self._mcp_path())
+            wait_for(lambda: len(self.server_access.clients) == 1)
+            self.assertTrue(grant.chat_watched)
+            self.chat = 'thread-B'
+            self.assertEqual(_ws_read_frame(stream2)[0], 8)
+
+    def test_missing_discovery_id_keeps_the_socket_when_the_process_still_shows_the_chat(self):
+        # B1533 (2): one discovery tick without an id moved a working agent Signed -> Test -> Signed.
+        self.chat = 'thread-A'
+        result, sock, stream, client, _session = self._open_routed_signed_session()
+        self.identity = ('agy', 100, 'start-1', None)
+        for _ in range(3):
+            self.server_access._check(client.grant)
+        targets = _ws_call(sock, stream, 5, 'Target.getTargets')
+        self.assertEqual([i['targetId'] for i in targets['result']['targetInfos']], [result['tab']])
+        self.assertTrue(client.grant.mcp_strict)
+
+    def test_chrome_grant_refuses_a_new_chat_command_too(self):
+        self.chat = 'thread-A'
+        device = Mock(closed=False, ended=set(), close_reason=None)
+        device.busy.return_value = False
+        device.request.return_value = {'tab': 7, 'target': 'CHROME_T7', 'expires': (self.now[0] + 600) * 1000}
+        self.mac_broker.connected = lambda: device
+        self.mac_access.browser.conn.call = Mock(side_effect=lambda method, params=None, session=None, **kw: (
+            {'targetInfo': {'targetId': 'CHROME_T7', 'type': 'page', 'url': 'https://chrome.example', 'title': 'Chrome'}}
+            if method == 'Target.getTargetInfo' else {}))
+        self.mac_access.browser.refresh = Mock()
+        self.assertTrue(self._ask_signed_http(pane='%12', browser='chrome', url='https://chrome.example')['ok'])
+        with patch.object(signed, 'CHAT_SECONDS', 60):
+            sock, stream = _ws_open(self, self.proxy.live_port, self._mcp_path())
+            _ws_call(sock, stream, 1, 'Target.getTargets')
+            self.chat = 'thread-B'
+            _ws_send_json(sock, {'id': 2, 'method': 'Target.getTargets'})
+            self.assertEqual(_ws_read_frame(stream)[0], 8)
+
+    def test_one_tick_without_an_id_returns_to_the_grant_once(self):
+        # Without a direct id (Codex): Test while the id is unknown, then the grant again, and no second close.
+        result = self._ask_signed_http(pane='%12', url='https://scrut.example')
+        grant = next(iter(self.server_access.grants.values()))
+        self.assertFalse(grant.direct)
+        _ws_open(self, self.proxy.live_port, self._mcp_path())
+        wait_for(lambda: len(self.server_access.clients) == 1)
+        self.identity = ('agy', 100, 'start-1', None)
+        self.server_access._check(grant)
+        wait_for(lambda: not self.server_access.clients)
+        _ws_open(self, self.proxy.live_port, self._mcp_path())
+        wait_for(lambda: len(self.proxy.clients) == 1)
+        self.identity = ('agy', 100, 'start-1', 'thread-A')
+        self.server_access._check(grant)
+        wait_for(lambda: not self.proxy.clients)
+        sock, stream = _ws_open(self, self.proxy.live_port, self._mcp_path())
+        wait_for(lambda: len(self.server_access.clients) == 1)
+        self.server_access._check(grant)
+        targets = _ws_call(sock, stream, 1, 'Target.getTargets')
+        self.assertEqual([i['targetId'] for i in targets['result']['targetInfos']], [result['tab']])
+
+    def test_reply_that_arrives_after_the_grant_ended_is_dropped(self):
+        _result, sock, stream, client, session = self._open_routed_signed_session()
+        stalled, wrapped = self._stall_signed_forward({'Runtime.evaluate'})
+        with patch.object(self.signed_browser.conn, 'forward', side_effect=wrapped):
+            _ws_send_json(sock, {'id': 2, 'sessionId': session, 'method': 'Runtime.evaluate',
+                                 'params': {'expression': 'document.cookie'}})
+            wait_for(lambda: len(stalled) == 1)
+            with patch.object(client, 'result') as result, patch.object(client, 'error') as error:
+                self.server_access.end(client.grant.row['id'])
+                stalled[0][1]({'result': {'result': {'value': 'private'}}})
+                result.assert_not_called()
+                error.assert_not_called()
+        self.assertEqual(_ws_read_frame(stream)[0], 8)  # the first frame after the end is the close
 
     def test_routed_socket_revoked_on_tab_closed_and_browser_stopped(self):
         # tab_closed revokes routed socket with 4000.

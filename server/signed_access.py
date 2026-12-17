@@ -73,6 +73,7 @@ END_MESSAGES = {
     'conversation_changed': "The agent's chat changed or ended.",
 }
 IDENTITY_SECONDS = 3  # How often a grant checks that its pane still runs the chat that asked.
+CHAT_SECONDS = 0.25  # How often an open routed MCP socket reads the agent's own chat id (agents.live_chat).
 IDENTITY_MISSES = 2  # Discovery can miss a pane once; end only after this many checks in a row disagree.
 USER_END_REASONS = {'tether_end', 'action_stop', 'local_stop', 'debugger_canceled'}
 
@@ -204,6 +205,8 @@ class Grant:
         self.identity = None
         self.mcp_identity = None  # Strict identity captured at grant creation only; never adopted later.
         self.mcp_strict = False
+        self.direct = False  # The agent process itself gave its chat id at creation (chat_finder).
+        self.chat_watched = False
         self.misses = 0
         self.emulation = {}  # Shared across reconnects and concurrent sockets; used by the p12 handoff.
         # Serialize this grant's agent commands in arrival order. End, expiry, the panel and the reader never take it.
@@ -218,7 +221,8 @@ class Access:
     page_allowed = PAGE_ALLOWED
     def __init__(self, the_browser=None, notifier=lambda *a, **k: None, agent_finder=lambda pane: 'agent',
                  clock=time.time, request_seconds=REQUEST_SECONDS, identity_finder=lambda pane: None,
-                 identity_seconds=IDENTITY_SECONDS, auto=lambda: False):
+                 identity_seconds=IDENTITY_SECONDS, auto=lambda: False,
+                 chat_finder=lambda identity: None):
         self.browser = the_browser or browser.SIGNED_BROWSER
         if not self.browser.signed:
             raise ValueError('Signed access requires the signed-in browser.')
@@ -226,6 +230,9 @@ class Access:
         # identity_finder(pane): the chat that runs in the pane now (agent, thread, process), or None when unknown.
         # A grant belongs to the chat that asked: it ends when the pane's chat changes (/clear, a new agent) or ends.
         self.identity_finder, self.identity_seconds = identity_finder, identity_seconds
+        # chat_finder(identity): the chat id the agent process shows now, read from the process with no cache, or None
+        # when it gives none. identity_finder can lag /clear by a second; this cannot.
+        self.chat_finder = chat_finder
         self.request_seconds = request_seconds
         self.auto = auto
         self.lock = threading.RLock()
@@ -255,6 +262,10 @@ class Access:
             return bool(self.grants)
 
     def create_client(self, grant, *, routed=False):
+        # Call under Access.lock.
+        if routed and grant.direct and not grant.chat_watched:
+            grant.chat_watched = True
+            threading.Thread(target=self._watch_chat, args=(grant,), daemon=True, name='signed-chat-watch').start()
         return Client(self, None, grant, routed=routed)
 
     def grant_for_pane(self, pane):
@@ -283,7 +294,7 @@ class Access:
         if candidate is None or expected_identity is None:
             return None
         now_identity = self._identity(pane)
-        if not strict_same_chat(expected_identity, now_identity):
+        if not strict_same_chat(expected_identity, now_identity) or not self.chat_holds(candidate):
             return None
         with self.lock:
             if (self.grants.get(candidate_id) is candidate and self.valid(candidate)
@@ -387,9 +398,46 @@ class Access:
 
     def _identity(self, pane):
         try:
-            return self.identity_finder(pane)
+            identity = self.identity_finder(pane)
         except Exception:
             return None
+        chat = self._chat(identity)
+        return (*identity[:3], chat) if chat else identity
+
+    def _chat(self, identity):
+        if not isinstance(identity, tuple) or len(identity) != 4:
+            return None
+        try:
+            return self.chat_finder(identity)
+        except Exception:
+            return None
+
+    def chat_holds(self, grant):
+        """False when the agent process no longer shows the chat that got the grant. A process that gave its id when the
+        grant started must keep giving that id: a missing id refuses too. Without a direct id (Codex) the 3 s identity
+        check decides alone."""
+        return not grant.direct or self._chat(grant.mcp_identity) == grant.mcp_identity[3]
+
+    def suspend_mcp(self, grant):
+        """Close the grant's routed MCP sockets. The grant stays: only _check ends it or routes MCP again."""
+        with self.lock:
+            grant.mcp_strict = False
+            clients = [client for client in self.clients if client.grant is grant and client.routed]
+        for client in clients:
+            client.disconnect_routed('Chat changed or unverified; reconnecting.')
+
+    def _watch_chat(self, grant):
+        # Each command checks the chat itself (Client._handle). This also stops page events, and it frees an idle
+        # socket before the new chat's first command, so that command does not fail.
+        while True:
+            time.sleep(CHAT_SECONDS)
+            with self.lock:
+                if (self.grants.get(grant.row['id']) is not grant
+                        or not any(client.grant is grant and client.routed for client in self.clients)):
+                    grant.chat_watched = False
+                    return
+            if not self.chat_holds(grant):
+                self.suspend_mcp(grant)
 
     def _watch(self, grant, identity):
         # Call under Access.lock when the grant starts. No identity at ask time: nothing to compare, so no watch.
@@ -406,8 +454,8 @@ class Access:
                 return
             expected = grant.identity
         now = self._identity(grant.row['pane'])
-        reconnect_mcp = False
-        close_routed = []
+        reconnect_mcp = suspend = False
+        holds = self.chat_holds(grant)
         if same_chat(expected, now):
             with self.lock:
                 if self.grants.get(grant.row['id']) is not grant:
@@ -419,27 +467,24 @@ class Access:
                     # Adopted id is for the watch only: grant.mcp_identity stays None so MCP never routes it.
                     grant.identity = now
                 if grant.mcp_identity is not None:
-                    if strict_same_chat(grant.mcp_identity, now):
+                    if holds and strict_same_chat(grant.mcp_identity, now):
                         if not grant.mcp_strict:
                             grant.mcp_strict = True
                             reconnect_mcp = True
                     else:
-                        grant.mcp_strict = False
-                        close_routed = [c for c in self.clients if c.grant is grant and c.routed]
+                        suspend = True
         else:
             with self.lock:
                 if self.grants.get(grant.row['id']) is not grant:
                     return
                 grant.misses += 1
                 misses = grant.misses
-                if grant.mcp_identity is not None:
-                    grant.mcp_strict = False
-                close_routed = [c for c in self.clients if c.grant is grant and c.routed]
+                suspend = True
             if misses >= IDENTITY_MISSES:
                 self.end(grant.row['id'], 'conversation_changed')
                 return
-        for client in close_routed:
-            client.disconnect_routed('Chat changed or unverified; reconnecting.')
+        if suspend:
+            self.suspend_mcp(grant)
         if reconnect_mcp and self.on_grant_started:
             self.on_grant_started(grant.row['pane'])
         with self.lock:
@@ -563,6 +608,7 @@ class Access:
         grant.mcp_identity = identity if is_strict_identity(identity) else None
         grant.mcp_strict = grant.mcp_identity is not None
         grant.row['mcp'] = grant.mcp_identity is not None
+        grant.direct = grant.mcp_identity is not None and self._chat(grant.mcp_identity) is not None
         self._watch(grant, identity)
         grant.row['browser'] = self.browser_id
         if not slot['auto']:
@@ -773,6 +819,9 @@ class Client(cdp.AgentClient):
             return
         if self.closed or not self.proxy.valid(self.grant):
             self.revoke()
+            return
+        if self.routed and not self.proxy.chat_holds(self.grant):
+            self.proxy.suspend_mcp(self.grant)  # a new chat: this command must not reach Mak's signed-in tab
             return
         method, params, session = message['method'], dict(message.get('params') or {}), message.get('sessionId')
         if (session is not None and (not isinstance(session, str) or session not in self.sessions)) or not self._references_allowed(params):

@@ -176,6 +176,20 @@ def locked_elsewhere(pids):
     return held
 
 
+def held_chat(pid):
+    """The one conversation whose presence lock this process holds now, or None. Linux only: it reads the fd links
+    without resolving them, which costs a tenth of resolved_fds."""
+    folder, held = Path(procinfo.ROOT) / str(pid) / 'fd', set()
+    for name in os.listdir(folder):
+        try:
+            target = Path(os.readlink(folder / name))
+        except OSError:
+            continue  # agy closed this file after the listing
+        if _presence_root(target) is not None:
+            held.add(target.stem)
+    return held.pop() if len(held) == 1 else None
+
+
 def pending_thread(pid, started):
     return f'pending-{pid}-{started}'
 
