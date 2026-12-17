@@ -695,6 +695,96 @@ class ProxyTests(unittest.TestCase):
                 time.sleep(0.01)
         self.assertEqual(self.client.transport.closes, [1011])
 
+    def _page(self):
+        target = self.request('Target.createTarget')['result']['targetId']
+        return self.request('Target.attachToTarget', {'targetId': target, 'flatten': True})['result']['sessionId']
+
+    def _child(self, parent, session, kind='iframe'):
+        self.client.event({'method': 'Target.attachedToTarget', 'sessionId': parent, 'params': {
+            'sessionId': session, 'waitingForDebugger': False,
+            'targetInfo': {'targetId': 'T-' + session, 'type': kind, 'browserContextId': self.client.default}}})
+
+    def _closes_within(self, seconds):
+        deadline = time.monotonic() + seconds
+        while not self.client.transport.closes and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return self.client.transport.closes
+
+    def test_a_dialog_reported_on_the_page_pauses_the_iframe_that_opened_it(self):
+        # Captured from Chromium 147 (B1532): a cross-site iframe's alert() is reported on the page's session, and the
+        # commands that stall are the iframe's.
+        page, other = self._page(), self._page()
+        self._child(page, 'S-frame')
+        self._child('S-frame', 'S-nested')
+        self.client.command_timeout = 0.06
+        _, wrapped = self._stall_forward({'Runtime.releaseObject', 'DOM.getDocument'})
+        with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+            self.client.handle({'id': 801, 'sessionId': 'S-frame', 'method': 'Runtime.releaseObject', 'params': {}})
+            self.client.event({'method': 'Page.javascriptDialogOpening', 'sessionId': page,
+                               'params': {'type': 'alert', 'message': 'hi'}})
+            self.client.handle({'id': 802, 'sessionId': 'S-nested', 'method': 'DOM.getDocument', 'params': {}})
+            time.sleep(0.16)
+            self.assertEqual(self.client.transport.closes, [])
+            self.client.event({'method': 'Page.javascriptDialogClosed', 'sessionId': page, 'params': {'result': True}})
+            # The full time starts again at the close, so nothing expires at once.
+            self.assertEqual(self.client.transport.closes, [])
+            self.assertEqual(self._closes_within(1), [1011])
+        self.assertNotEqual(other, page)
+
+    def test_a_dialog_does_not_pause_another_page(self):
+        page, other = self._page(), self._page()
+        self._child(page, 'S-frame')
+        self.client.command_timeout = 0.05
+        _, wrapped = self._stall_forward({'DOM.getDocument'})
+        with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+            self.client.event({'method': 'Page.javascriptDialogOpening', 'sessionId': page,
+                               'params': {'type': 'alert', 'message': 'hi'}})
+            self.client.handle({'id': 811, 'sessionId': other, 'method': 'DOM.getDocument', 'params': {}})
+            self.assertEqual(self._closes_within(1), [1011])
+
+    def test_a_detached_iframe_or_page_ends_the_pause_with_a_full_deadline(self):
+        for gone in ('frame', 'page'):
+            with self.subTest(gone):
+                client = self.client = self.connect('%12')
+                page = self._page()
+                self._child(page, 'S-' + gone)
+                client.command_timeout = 0.08
+                _, wrapped = self._stall_forward({'DOM.getDocument'})
+                with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+                    client.event({'method': 'Page.javascriptDialogOpening', 'sessionId': page,
+                                  'params': {'type': 'alert', 'message': 'hi'}})
+                    client.handle({'id': 821, 'sessionId': 'S-' + gone, 'method': 'DOM.getDocument', 'params': {}})
+                    time.sleep(0.14)
+                    parent, child = (page, 'S-frame') if gone == 'frame' else (client.root, page)
+                    client.event({'method': 'Target.detachedFromTarget', 'sessionId': parent, 'params': {'sessionId': child}})
+                    time.sleep(0.02)
+                    self.assertEqual(client.transport.closes, [])
+                    self.assertEqual(self._closes_within(1), [1011])
+                client.cleanup()
+
+    def test_a_page_that_never_answers_keeps_the_connection(self):
+        page = self._page()
+        self.client.command_timeout = 0.05
+        _, wrapped = self._stall_forward({'Page.navigate'})
+        with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+            reply = self.request('Page.navigate', {'url': 'http://127.0.0.1:9/'}, session=page)
+        self.assertIn('timed out', reply['error']['message'])
+        self.assertIn('The page did not answer', reply['error']['message'])
+        self.assertEqual(self.client.transport.closes, [])
+        self.assertIn('result', self.request('Target.getTargets'))
+
+    def test_commands_that_expire_together_close_once(self):
+        page = self._page()
+        self.client.command_timeout = 0.05
+        _, wrapped = self._stall_forward({'DOM.getDocument'})
+        with patch.object(self.browser.conn, 'forward', side_effect=wrapped):
+            for ident in (831, 832, 833):
+                self.client.handle({'id': ident, 'sessionId': page, 'method': 'DOM.getDocument', 'params': {}})
+            self.assertEqual(self._closes_within(1), [1011])
+            time.sleep(0.05)
+        self.assertEqual(self.client.transport.closes, [1011])
+        self.assertEqual({m['id'] for m in self.client.transport.messages if 'error' in m}, {831, 832, 833})
+
     def test_cleanup_cancels_pending_forwarded_commands_and_stops_reaper(self):
         self.client.command_timeout = 5.0
         stalled_ids = []

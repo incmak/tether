@@ -6618,6 +6618,15 @@ class BrowserLiveOriginHandler(Handler):
     do_POST = do_PUT = do_HEAD = do_DELETE = do_OPTIONS = do_PATCH = do_GET
 
 
+def add_agy_browser_permissions():
+    import agy_hooks
+    try:
+        if antigravity_provider.agy_binary() and agy_hooks.shared_browser_available():
+            agy_hooks.ensure_browser_permissions()
+    except Exception as exc:  # noqa: BLE001 - startup settings helper must never abort server boot
+        agy_hooks._warn(f'agy_hooks browser permissions setup skipped: {type(exc).__name__}')
+
+
 def start_browser_live_origin(host, panel_browser):
     if panel_browser.container is None:
         return None
@@ -6714,11 +6723,7 @@ if __name__ == '__main__':
     threading.Thread(target=monitor_notices, daemon=True).start()
     threading.Thread(target=friday_proxy.check_stores, name='friday-stores', daemon=True).start()
     antigravity.ensure_status_line()
-    try:
-        if antigravity_provider.agy_binary() and agy_hooks.shared_browser_available():
-            agy_hooks.ensure_browser_permissions()
-    except Exception as exc:  # noqa: BLE001 - startup settings helper must never abort server boot
-        agy_hooks._warn(f'agy_hooks browser permissions setup skipped: {type(exc).__name__}')
+    add_agy_browser_permissions()
     antigravity_models.warm()
     codex_models.serve()  # this process runs `codex debug models`; hooks and CLIs only read its answers (B1322)
     roles.configure(usage=usage_summary, notify=roles_alert)

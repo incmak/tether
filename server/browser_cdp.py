@@ -46,6 +46,9 @@ COMMAND_TIMEOUT = 60
 AWAIT_PROMISE_TIMEOUT = 300
 _AWAIT_PROMISE_METHODS = frozenset({'Runtime.evaluate', 'Runtime.callFunctionOn'})
 _DIALOG_UNBLOCK_METHOD = 'Page.handleJavaScriptDialog'
+# Chromium answers Page.navigate only when the page commits, so a server that never answers keeps it open after
+# Playwright's own navigation timeout. A plain CDP error ends it; a 1011 close would drop the agent's tabs (B1532).
+_PLAIN_TIMEOUT_METHODS = frozenset({'Page.navigate'})
 ENV_NAMES = ('PLAYWRIGHT_MCP_CDP_ENDPOINT', 'TETHER_CDP_URL')
 SESSION_OPTION = '@tether_session'
 # Legacy pane-level options recognized only during the one-time startup migration (never inherited).
@@ -351,6 +354,7 @@ class AgentClient:
         self.contexts = set()
         self.created_contexts = set()
         self.sessions = {}  # child session -> target id
+        self.session_parents = {}  # auto-attached child session -> the session it was attached from
         self.emulation = {}  # target -> successful viewport commands; guarded by Browser.lock
         self.targets = {}  # live owned targets
         self.known_targets = set()  # retain ids until disconnect to filter destruction events
@@ -365,6 +369,7 @@ class AgentClient:
         self._dialog_sessions = set()  # CDP session ids paused by an open JS dialog
         self._pending_wake = threading.Condition(self.lock)
         self._reaper = None
+        self._timed_out = False
 
     def _timeout_for(self, method, params):
         base = self.command_timeout
@@ -375,14 +380,30 @@ class AgentClient:
             return max(base, extra) if extra and extra > 0 else base
         return base
 
-    def _rearm_session_locked(self, session):
-        if session not in self._dialog_sessions:
-            return
+    def _paused_locked(self, session, method):
+        """A dialog blocks the frame that opened it, but Chromium reports it only on the page's session. So an open
+        dialog pauses the page's session and every session below it: cross-site iframes and workers (B1532)."""
+        if method == _DIALOG_UNBLOCK_METHOD:
+            return False
+        seen = set()
+        while session is not None and session not in seen:
+            if session in self._dialog_sessions:
+                return True
+            seen.add(session)
+            session = self.session_parents.get(session)
+        return False
+
+    def _rearm_session_locked(self, session, *, gone=False):
+        """The session's dialog closed, or the session is gone: commands that it paused get their full time again."""
+        paused = [ident for ident, entry in self._pending.items() if self._paused_locked(entry[2], entry[3])]
         self._dialog_sessions.discard(session)
+        if gone:
+            self.session_parents.pop(session, None)
         now = self._clock()
         rearmed = False
-        for ident, (_deadline, timeout, entry_session, method, on_timeout) in list(self._pending.items()):
-            if entry_session == session and method != _DIALOG_UNBLOCK_METHOD:
+        for ident in paused:
+            _deadline, timeout, entry_session, method, on_timeout = self._pending[ident]
+            if not self._paused_locked(entry_session, method):
                 self._pending[ident] = (now + timeout, timeout, entry_session, method, on_timeout)
                 rearmed = True
         if rearmed:
@@ -524,13 +545,18 @@ class AgentClient:
                 if state['done'] or self.closed:
                     return
                 state['done'] = True
-                if is_create:
-                    self.pending_pages -= 1
                 transport = self.transport
-            if completed:
-                completed.set()
-            if transport:
-                self.error(message, f'Tether browser timed out waiting for Chromium ({method}). Close stuck tabs or retry.')
+            if not transport:
+                return
+            if method in _PLAIN_TIMEOUT_METHODS:
+                self.error(message, f'Tether browser timed out waiting for Chromium ({method}). The page did not answer. '
+                                    'Retry or open another page.')
+                return
+            self.error(message, f'Tether browser timed out waiting for Chromium ({method}). Tether closes this connection '
+                                'and its tabs. Retry to open a new one.')
+            with self.lock:
+                first, self._timed_out = not self._timed_out, True
+            if first:  # several commands can expire together; one close frame is enough
                 transport.close(1011, f'Timed out waiting for Chromium ({method}).')
 
         try:
@@ -578,7 +604,7 @@ class AgentClient:
                 next_deadline = None
                 for ident, entry in list(self._pending.items()):
                     deadline, _timeout, entry_session, entry_method, _on_timeout = entry
-                    if entry_session in self._dialog_sessions and entry_method != _DIALOG_UNBLOCK_METHOD:
+                    if self._paused_locked(entry_session, entry_method):
                         continue
                     if deadline <= now:
                         expired.append((ident, self._pending.pop(ident)))
@@ -685,6 +711,7 @@ class AgentClient:
                     return
                 self.remember(info)
                 self.sessions[child] = info['targetId']
+                self.session_parents[child] = parent
                 self.conn.register_sink(child, self.event)
             elif method in ('Target.targetCreated', 'Target.targetInfoChanged'):
                 info = params.get('targetInfo') or {}
@@ -704,7 +731,7 @@ class AgentClient:
                 if child not in self.sessions:
                     return
                 self.sessions.pop(child)
-                self._rearm_session_locked(child)
+                self._rearm_session_locked(child, gone=True)
                 self.conn.unregister_sink(child)
             elif method == 'Page.javascriptDialogOpening' and parent:
                 self._dialog_sessions.add(parent)

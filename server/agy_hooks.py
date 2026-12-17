@@ -12,6 +12,7 @@ time (refusing every hook while that identity is unknown), binds to its first
 conversation id, and verifies birth inodes before any cleanup chmod or unlink.
 """
 from contextlib import ExitStack, contextmanager
+import errno
 import hmac
 import json
 import math
@@ -646,129 +647,171 @@ def ensure_browser_permissions(home=None, *, create_dir=True):
     - Serializes writes with .settings.json.tether-writer.lock (0200).
     - Preserves all other settings keys and existing permissions.allow/deny/ask entries.
     - Never overrides explicit deny/ask entries (per-tool or wildcard) and never duplicates wildcard allow.
+      agy itself decides Deny > Ask > Allow (antigravity.google/docs/cli/permissions), so an entry that this code
+      does not recognize, for example with other spacing, still wins over the added allow rule.
+    - A deleted allow rule comes back at the next launch. To opt out, add a deny or ask entry for the tool.
+    - The rules stay when the shared browser is turned off. They name only Tether's own server.
     - Backs up an existing settings.json once to settings.json.tether-bak (O_CREAT|O_EXCL) before writing.
-    Returns True only when settings.json was updated.
+    - agy does not take the writer lock. Compares the file just before the replace and starts again once when agy
+      wrote it meanwhile.
+    Returns True only when settings.json was updated. A refusal logs one line with its reason.
     """
     dir_fd = _open_agy_settings_dir(home, create_dir=create_dir)
     if dir_fd is None:
+        if create_dir:
+            _warn('agy_hooks: browser permissions not added: the settings folder is a symlink, not yours or not readable')
         return False
-    uid = os.getuid()
     try:
         with _SETTINGS_THREAD_LOCK, file_lock.exclusive(_AGY_SETTINGS_LOCK_FILE, legacy=False, dir_fd=dir_fd):
-            original = None
-            mode = 0o600
-            file_fd = -1
-            try:
-                file_fd = os.open(_AGY_SETTINGS_NAME, _OPEN_RO_FILE, dir_fd=dir_fd)
-            except FileNotFoundError:
-                data = {}
-            else:
+            for _attempt in range(2):
                 try:
-                    st = os.fstat(file_fd)
-                    if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_size > _MAX_SETTINGS_BYTES:
-                        return False
-                    mode = stat.S_IMODE(st.st_mode)
-                    with os.fdopen(file_fd, 'rb') as stream:
-                        file_fd = -1
-                        original = stream.read(_MAX_SETTINGS_BYTES + 1)
-                finally:
-                    if file_fd >= 0:
-                        os.close(file_fd)
-                if len(original) > _MAX_SETTINGS_BYTES:
-                    return False
-                try:
-                    data = json.loads(
-                        original.decode('utf-8'),
-                        object_pairs_hook=_no_duplicate_keys,
-                        parse_constant=_reject_json_constant,
-                        parse_float=_parse_finite_float,
-                    )
-                except (ValueError, UnicodeError, RecursionError):
-                    return False
-                if not isinstance(data, dict):
-                    return False
-
-            perm_keys = [k for k in data if k.casefold() == 'permissions']
-            if not perm_keys:
-                perms = {}
-            elif perm_keys == ['permissions']:
-                raw_perms = data['permissions']
-                if raw_perms is None:
-                    perms = {}
-                elif isinstance(raw_perms, dict):
-                    perms = raw_perms
-                else:
-                    return False
-            else:
-                return False
-
-            allow = _permission_rule_list(perms, 'allow')
-            deny = _permission_rule_list(perms, 'deny')
-            ask = _permission_rule_list(perms, 'ask')
-            if allow is None or deny is None or ask is None:
-                return False
-
-            allow_set = {rule.strip() for rule in allow}
-            blocked_set = {rule.strip() for rule in deny} | {rule.strip() for rule in ask}
-            if blocked_set & _BROWSER_MCP_WILDCARDS or allow_set & _BROWSER_MCP_WILDCARDS:
-                return False
-            to_add = [rule for rule in BROWSER_MCP_ALLOW_RULES if rule not in allow_set and rule not in blocked_set]
-            if not to_add:
-                return False
-
-            updated_perms = dict(perms)
-            updated_perms['allow'] = [*allow, *to_add]
-            updated = dict(data)
-            updated['permissions'] = updated_perms
-            encoded = (json.dumps(updated, indent=2, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
-
-            if original is not None:
-                try:
-                    bak_fd = os.open(
-                        _AGY_SETTINGS_BACKUP,
-                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
-                        mode,
-                        dir_fd=dir_fd,
-                    )
-                except FileExistsError:
-                    pass
-                else:
-                    try:
-                        os.fchmod(bak_fd, mode)
-                        _write_all_fd(bak_fd, original)
-                        os.fsync(bak_fd)
-                    except BaseException:
-                        try:
-                            os.unlink(_AGY_SETTINGS_BACKUP, dir_fd=dir_fd)
-                        except OSError:
-                            pass
-                        raise
-                    finally:
-                        os.close(bak_fd)
-
-            tmp_name = f'.{_AGY_SETTINGS_NAME}.{secrets.token_hex(8)}.tmp'
-            tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, mode, dir_fd=dir_fd)
-            replaced = False
-            try:
-                try:
-                    os.fchmod(tmp_fd, mode)
-                    _write_all_fd(tmp_fd, encoded)
-                    os.fsync(tmp_fd)
-                finally:
-                    os.close(tmp_fd)
-                os.replace(tmp_name, _AGY_SETTINGS_NAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                replaced = True
-            finally:
-                if not replaced:
-                    try:
-                        os.unlink(tmp_name, dir_fd=dir_fd)
-                    except OSError:
-                        pass
-            return True
-    except OSError:
+                    return _add_browser_permissions(dir_fd)
+                except _SettingsChanged:
+                    continue
+            raise _SettingsRefused('settings.json changed during the update')
+    except _SettingsRefused as exc:
+        _warn(f'agy_hooks: browser permissions not added: {exc}')
+        return False
+    except OSError as exc:
+        _warn(f'agy_hooks: browser permissions not added: {type(exc).__name__} {errno.errorcode.get(exc.errno, "")}'.rstrip())
         return False
     finally:
         os.close(dir_fd)
+
+
+class _SettingsRefused(Exception):
+    """settings.json is not safe to change. The text is the reason and never quotes the file."""
+
+
+class _SettingsChanged(Exception):
+    """Another program wrote settings.json after this code read it."""
+
+
+def _settings_version(dir_fd):
+    try:
+        st = os.stat(_AGY_SETTINGS_NAME, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _add_browser_permissions(dir_fd):
+    uid = os.getuid()
+    read_version = _settings_version(dir_fd)
+    original = None
+    mode = 0o600
+    file_fd = -1
+    try:
+        file_fd = os.open(_AGY_SETTINGS_NAME, _OPEN_RO_FILE, dir_fd=dir_fd)
+    except FileNotFoundError:
+        data = {}
+    else:
+        try:
+            st = os.fstat(file_fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_size > _MAX_SETTINGS_BYTES:
+                raise _SettingsRefused('settings.json is not your own regular file, or it is too large')
+            mode = stat.S_IMODE(st.st_mode)
+            with os.fdopen(file_fd, 'rb') as stream:
+                file_fd = -1
+                original = stream.read(_MAX_SETTINGS_BYTES + 1)
+        finally:
+            if file_fd >= 0:
+                os.close(file_fd)
+        if len(original) > _MAX_SETTINGS_BYTES:
+            raise _SettingsRefused('settings.json is too large')
+        try:
+            data = json.loads(
+                original.decode('utf-8'),
+                object_pairs_hook=_no_duplicate_keys,
+                parse_constant=_reject_json_constant,
+                parse_float=_parse_finite_float,
+            )
+        except (ValueError, UnicodeError, RecursionError):
+            raise _SettingsRefused('settings.json is not valid JSON') from None
+        if not isinstance(data, dict):
+            raise _SettingsRefused('settings.json is not a JSON object')
+
+    perm_keys = [k for k in data if k.casefold() == 'permissions']
+    if not perm_keys:
+        perms = {}
+    elif perm_keys == ['permissions']:
+        raw_perms = data['permissions']
+        if raw_perms is None:
+            perms = {}
+        elif isinstance(raw_perms, dict):
+            perms = raw_perms
+        else:
+            raise _SettingsRefused('"permissions" is not an object')
+    else:
+        raise _SettingsRefused('"permissions" has another spelling')
+
+    allow = _permission_rule_list(perms, 'allow')
+    deny = _permission_rule_list(perms, 'deny')
+    ask = _permission_rule_list(perms, 'ask')
+    if allow is None or deny is None or ask is None:
+        raise _SettingsRefused('a permission list is not a list of strings')
+
+    allow_set = {rule.strip() for rule in allow}
+    blocked_set = {rule.strip() for rule in deny} | {rule.strip() for rule in ask}
+    if blocked_set & _BROWSER_MCP_WILDCARDS:
+        raise _SettingsRefused('a deny or ask entry covers every tool')
+    if allow_set & _BROWSER_MCP_WILDCARDS:
+        return False  # already allowed
+    to_add = [rule for rule in BROWSER_MCP_ALLOW_RULES if rule not in allow_set and rule not in blocked_set]
+    if not to_add:
+        return False
+
+    updated_perms = dict(perms)
+    updated_perms['allow'] = [*allow, *to_add]
+    updated = dict(data)
+    updated['permissions'] = updated_perms
+    encoded = (json.dumps(updated, indent=2, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
+
+    if original is not None:
+        try:
+            bak_fd = os.open(
+                _AGY_SETTINGS_BACKUP,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
+                mode,
+                dir_fd=dir_fd,
+            )
+        except FileExistsError:
+            pass
+        else:
+            try:
+                os.fchmod(bak_fd, mode)
+                _write_all_fd(bak_fd, original)
+                os.fsync(bak_fd)
+            except BaseException:
+                try:
+                    os.unlink(_AGY_SETTINGS_BACKUP, dir_fd=dir_fd)
+                except OSError:
+                    pass
+                raise
+            finally:
+                os.close(bak_fd)
+
+    tmp_name = f'.{_AGY_SETTINGS_NAME}.{secrets.token_hex(8)}.tmp'
+    tmp_fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, mode, dir_fd=dir_fd)
+    replaced = False
+    try:
+        try:
+            os.fchmod(tmp_fd, mode)
+            _write_all_fd(tmp_fd, encoded)
+            os.fsync(tmp_fd)
+        finally:
+            os.close(tmp_fd)
+        if _settings_version(dir_fd) != read_version:
+            raise _SettingsChanged
+        os.replace(tmp_name, _AGY_SETTINGS_NAME, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+    return True
 
 
 def _write_readonly_json(agents_fd, filename, payload, partial_birth, dev_key, ino_key):

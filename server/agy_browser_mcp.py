@@ -4,7 +4,7 @@
 Resolves and proves Tether's live shared-browser CDP proxy at MCP start (never trusting
 stale/missing shell env and never writing tokens to argv, launch files, or logs), injects
 PLAYWRIGHT_MCP_CDP_ENDPOINT (with ?token= query auth so Playwright strips it from errors)
-into the child environment only, and execs `npx -y @playwright/mcp@latest`. Refuses non-zero
+into the child environment only, and execs the pinned `npx -y @playwright/mcp`. Refuses non-zero
 when Tether's browser is off or unproven so Playwright never launches a standalone browser.
 """
 from http.client import HTTPException
@@ -27,9 +27,13 @@ PLAYWRIGHT_COMMAND = 'npx'
 CDP_TIMEOUT_MS = 45000
 NAVIGATION_TIMEOUT_MS = 30000
 ACTION_TIMEOUT_MS = 5000
+# Pinned: agy_hooks.BROWSER_MCP_ALLOW_TOOLS lets these tools run without a question, so a new release must not add a
+# file or code argument to one of them unseen. To upgrade, save its tools/list in the fixture that
+# test_agy_browser_mcp.py names, read the differences, then change this version.
+PLAYWRIGHT_VERSION = '0.0.87'
 PLAYWRIGHT_ARGS = (
     '-y',
-    '@playwright/mcp@latest',
+    f'@playwright/mcp@{PLAYWRIGHT_VERSION}',
     '--cdp-timeout', str(CDP_TIMEOUT_MS),
     '--timeout-navigation', str(NAVIGATION_TIMEOUT_MS),
     '--timeout-action', str(ACTION_TIMEOUT_MS),
