@@ -81,6 +81,16 @@ def _pane(run, pane_id):
     return _session(run, session_id)[0]
 
 
+def _folder(run, pane):
+    """The pane's folder. tmux gives no current path for a live pane whose process has not run setsid yet, or has
+    exited (remain-on-exit). Then the folder the pane started in applies. Only a missing id means a missing pane."""
+    result = _tmux(run, 'display-message', '-p', '-t', pane, '#{pane_id}\t#{pane_current_path}\t#{pane_start_path}')
+    fields = result.stdout.rstrip('\n').split('\t')
+    if result.returncode or len(fields) != 3 or fields[0] != pane:
+        raise ValueError(GONE)
+    return fields[1] or fields[2]
+
+
 def _check(result, message):
     if result is None:
         raise RuntimeError(message)
@@ -426,7 +436,7 @@ def break_out(pane, run=subprocess.run):
     _check(count, GONE)
     if len(count.stdout.split()) < 2:
         raise ValueError('That pane is already a session of its own.')
-    folder = _info(run, pane, '#{pane_current_path}')[0]
+    folder = _folder(run, pane)
     wanted = _names(run, source).get(pane, '')
     name = _free_name(run, wanted)
     token = secrets.token_hex(8)
