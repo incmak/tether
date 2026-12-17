@@ -375,6 +375,24 @@ def pending_mcp_call(snapshot):
     return (server, tool) if server and tool else None
 
 
+def _one_value_per_key(pairs):
+    if len({key for key, _ in pairs}) != len(pairs):
+        raise ValueError('duplicate key')
+    return dict(pairs)
+
+
+def pending_mcp_url(snapshot):
+    """The `url` argument of the MCP call agy waits on, or None (B1532). Arguments is a JSON object in a string, not a
+    JSON string like the names (live, 1.5.32). A cut, invalid or ambiguous value is None."""
+    raw = (_pending_call(snapshot, 'call_mcp_tool') or {}).get('Arguments')
+    try:
+        args = json.loads(raw, object_pairs_hook=_one_value_per_key) if isinstance(raw, str) else None
+    except ValueError:
+        return None
+    url = args.get('url') if isinstance(args, dict) else None
+    return url if isinstance(url, str) else None
+
+
 _VALID_STEP_STATUSES = frozenset({'pending', 'in_progress', 'done', 'skipped', 'failed'})
 _STEP_GLYPHS = {'done': '✓', 'in_progress': '●', 'pending': '○', 'skipped': '–', 'failed': '✗'}
 _COMPLETED_AT = re.compile(r'^Completed At:\s*(\S+)\s*$', re.M)

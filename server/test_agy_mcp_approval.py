@@ -214,7 +214,7 @@ class McpChooserParseTests(unittest.TestCase):
                 self.assertIsNone(terminal._claude_approval(mcp(name)))
 
 
-class McpChooserKeyTests(ChooserHarness):
+class AgyPane(ChooserHarness):
     """A mocked pane with agy 13 under its shell 12: agy holds the presence lock of the entry's conversation, whose
     transcript waits on tetherprobe/noop (the lock and process reads as in test_agy_short_command)."""
     process = short_tests.ShortCommandTests.process
@@ -240,6 +240,12 @@ class McpChooserKeyTests(ChooserHarness):
         records = [{'type': 'USER_INPUT', 'content': 'call noop'}, *records]
         self.transcript.write_text(''.join(json.dumps(row) + '\n' for row in records))
 
+    def frames_from(self, text, start):
+        """One frame for each cursor row the arrows reach, from row `start` (Down) or back to row 1 (Up)."""
+        return [cursor_at(text, row) for row in range(start, 7)]
+
+
+class McpChooserKeyTests(AgyPane):
     def assert_deny_only(self, shown):
         """Deny only: no Allow anywhere, Allow sends no key and says why, and Deny still answers."""
         self.assertTrue(shown['actionable'])
@@ -257,10 +263,6 @@ class McpChooserKeyTests(ChooserHarness):
         self.captures = 0
         terminal.respond_approval(self.entry, shown['id'], choice=4, run=self.run_tmux)
         self.assertEqual(self.keys, ['Down', 'Down', 'Down', 'Enter'])
-
-    def frames_from(self, text, start):
-        """One frame for each cursor row the arrows reach, from row `start` (Down) or back to row 1 (Up)."""
-        return [cursor_at(text, row) for row in range(start, 7)]
 
     def card_of(self, name, text=None):
         shown = self.show(name, text or mcp(name))

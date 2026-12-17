@@ -660,9 +660,10 @@ AGY_DIFF_FOOTERS = tuple((f'  ↑/↓ Navigate{amend} · f full diff{review}', b
 # request: the path with the whole diff, or "Read: PATH". `footers` holds each known footer row with whether it names
 # "tab Amend": a diff chooser does exactly while its No row is selected (None: the chooser has no such rule). Its
 # footer may gain one known row (`extra`). agy 1.5.30 has no file-delete tool: a delete is a "Run this command?"
-# request. The 2-row command chooser is AGY_SHORT_COMMAND. The MCP tool chooser is AGY_MCP_QUESTION (B1360). Other agy
-# questions (a URL) were not captured: they stay read-only.
+# request. The 2-row command chooser is AGY_SHORT_COMMAND. The MCP tool chooser is AGY_MCP_QUESTION (B1360), the URL
+# chooser AGY_HOST_QUESTION (B1532). Any other agy question was not captured: it stays read-only.
 AGY_MCP_QUESTION = 'Allow calling this tool?'
+AGY_HOST_QUESTION = 'Allow access to this URL?'
 AGY_CHOOSERS = {
     AGY_COMMAND_QUESTION: {
         'title': None, 'head': None,
@@ -699,6 +700,19 @@ AGY_CHOOSERS = {
                  re.compile(r"No, and always deny tool '([^'\n]+)' \(Persist to settings\.json\)")),
         'footers': tuple((f'  ↑/↓ Navigate · tab Amend{review}', None) for review in ('', ' · ctrl+r Review')),
         'extra': None},
+    # B1532 (fixtures/antigravity_1.5.32_url): agy asks before an MCP tool opens a URL. The same six-row chooser and the
+    # same rules ('mcp'); the request row is the host, not the whole URL (_agy_url_has_host).
+    AGY_HOST_QUESTION: {
+        'title': 'Browser action', 'mcp': True,
+        'head': re.compile(r'(?P<path>[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?(?::\d{1,5})?)'),
+        'rows': (re.compile(r'Yes, allow access'),
+                 re.compile(r"Yes, and always allow access to '([^'\n]+)' in this conversation"),
+                 re.compile(r"Yes, and always allow access to '([^'\n]+)' \(Persist to settings\.json\)"),
+                 re.compile(r'No, deny access'),
+                 re.compile(r"No, and always deny access to '([^'\n]+)' in this conversation"),
+                 re.compile(r"No, and always deny access to '([^'\n]+)' \(Persist to settings\.json\)")),
+        'footers': tuple((f'  ↑/↓ Navigate · tab Amend{review}', None) for review in ('', ' · ctrl+r Review')),
+        'extra': None},
 }
 AGY_MCP_KEYS = ('Answer Antigravity\'s "Allow calling this tool?" with Allow or Deny on its card: Tether checks the '
                 'chooser before each key. A key sent from here could choose a row that changes Antigravity\'s standing '
@@ -709,6 +723,18 @@ AGY_MCP_ROWS = ('This row changes Antigravity\'s standing permissions for the to
 # Kept short: at 320 px a longer text pushes Deny under the composer.
 AGY_MCP_UNCONFIRMED = ('Tether cannot confirm this tool call in Antigravity\'s transcript, so it offers only Deny: '
                        'it answers whichever call is on screen when it arrives. To allow, open the terminal.')
+AGY_HOST_KEYS = ('Answer Antigravity\'s "Allow access to this URL?" with Allow or Deny on its card: Tether checks the '
+                 'chooser before each key. A key sent from here could choose a row that changes Antigravity\'s standing '
+                 'permissions. To always allow or always deny the site, open the terminal.')
+AGY_HOST_ROWS = ('This row changes Antigravity\'s standing permissions for the site and its subdomains, so Tether does '
+                 'not send it. Tether answers this request only: Allow or Deny. To choose this row, open the terminal.')
+AGY_HOST_UNCONFIRMED = ('Tether cannot confirm this URL in Antigravity\'s transcript, so it offers only Deny: it answers '
+                        'whichever request is on screen when it arrives. To allow, open the terminal.')
+# For each six-row chooser ('mcp'): the refusal for a row that changes standing permissions, and for Allow unproved.
+AGY_MCP_REFUSALS = {AGY_MCP_QUESTION: (AGY_MCP_ROWS, AGY_MCP_UNCONFIRMED),
+                    AGY_HOST_QUESTION: (AGY_HOST_ROWS, AGY_HOST_UNCONFIRMED)}
+# A card shows this much of a longer URL: at 320 px a longer text pushes Deny under the composer. agy shows only the host.
+AGY_URL_SHOWN = 90
 # The 2-row "Run this command?" chooser (B1391, fixtures/antigravity_1.5.30_approval/command_short_*): agy asks it to
 # run a command outside the sandbox after the sandboxed run failed, and in accept-edits mode. Its request is
 # "Requesting permission for:", then the command (first row indented 3 spaces, wrapped rows at the left edge), under
@@ -735,17 +761,18 @@ AGY_FILE_KEYS = ('Answer Antigravity\'s file question with the buttons on its ca
 # The agy version Tether captured each chooser on: the 2-row and 4-row command choosers, the file choosers and the MCP
 # chooser (fixtures/antigravity_1.5.30_approval, antigravity_1.5.30_mcp).
 AGY_SHORT_VERSION = '1.5.30'
+AGY_HOST_VERSION = '1.5.32'  # the URL chooser (fixtures/antigravity_1.5.32_url)
 
 
-def agy_short_note(entry):
-    """The version note for every refusal on an agy chooser Tether knows (B1391 r1 #7, r2 #4, B1415): Tether captured
-    each one on agy 1.5.30. The note names the version agy reports for this tab, or says it is unknown."""
+def agy_short_note(entry, checked=AGY_SHORT_VERSION):
+    """The version note for every refusal on an agy chooser Tether knows (B1391 r1 #7, r2 #4, B1415): `checked` is the
+    agy version Tether captured it on. The note names the version agy reports for this tab, or says it is unknown."""
     version = _agent_version(entry) if entry else None
     if not version:
         return (f' The Antigravity CLI version of this tab is unknown. '
-                f'Tether checked this question on Antigravity CLI {AGY_SHORT_VERSION}.')
-    other = f' This tab runs Antigravity CLI {version}.' if version != AGY_SHORT_VERSION else ''
-    return f' Tether knows this question from Antigravity CLI {AGY_SHORT_VERSION}.{other}'
+                f'Tether checked this question on Antigravity CLI {checked}.')
+    other = f' This tab runs Antigravity CLI {version}.' if version != checked else ''
+    return f' Tether knows this question from Antigravity CLI {checked}.{other}'
 
 
 def agy_other_question_note(entry):
@@ -788,6 +815,8 @@ def agy_question_refusal(entry, screen):
     card = approval(screen, agent='antigravity')
     if card and card.get('_trust'):
         return AntigravityTrustRequired(entry)
+    if card and card['_agy_question'] == AGY_HOST_QUESTION or agy_mcp_question_screen(lines, AGY_HOST_QUESTION):
+        return AntigravityHostKeyRefused(entry)
     if card and card['_agy_mcp'] or agy_mcp_question_screen(lines):
         return AntigravityMcpKeyRefused(entry)
     if card and card['_agy_run_question'] or agy_run_question_screen(lines):
@@ -848,13 +877,13 @@ def _agy_question_rows(lines, at):
     return numbered or gutter, False
 
 
-def agy_mcp_question_screen(lines):
-    """True when the screen shows agy's "Allow calling this tool?" question at any indent, at least one row under it,
-    numbered or not, and agy's "esc to cancel" row further down: the MCP chooser, known or not (B1360). No raw key
-    answers it, and its refusals name agy 1.5.30."""
+def agy_mcp_question_screen(lines, question=AGY_MCP_QUESTION):
+    """True when the screen shows agy's "Allow calling this tool?" (or AGY_HOST_QUESTION) at any indent, at least one row
+    under it, numbered or not, and agy's "esc to cancel" row further down: that chooser, known or not (B1360, B1532). No
+    raw key answers it, and its refusals name the agy version Tether captured it on."""
     lines = [line.rstrip() for line in lines]
     for at, line in enumerate(lines):
-        if line.strip() == AGY_MCP_QUESTION:
+        if line.strip() == question:
             rows, cancel = _agy_question_rows(lines, at)
             if rows and cancel:
                 return True
@@ -881,6 +910,8 @@ def agy_question_words(entry, screen):
     words = ' '.join(screen.split())
     if AGY_MCP_WORDS.search(words):
         return AntigravityMcpKeyRefused(entry)
+    if AGY_HOST_WORDS.search(words):
+        return AntigravityHostKeyRefused(entry)  # before the file words: both choosers say "Yes, allow access"
     if AGY_RUN_WORDS.search(words):
         return AntigravityCommandKeyRefused(entry)
     if AGY_FILE_WORDS.search(words):
@@ -899,6 +930,7 @@ AGY_LIST_KEYS = ('Tether knows no Antigravity list that these keys answer, so it
 # (B1360 r3 #3): the refusal then names agy 1.5.30, as on the chooser itself.
 AGY_MCP_WORDS = re.compile(r'allow calling|calling this tool|allow tool call|deny tool call|always (?:allow|deny) tool',
                            re.IGNORECASE)
+AGY_HOST_WORDS = re.compile(r'allow access to this url|always (?:allow|deny) access to', re.IGNORECASE)
 AGY_RUN_WORDS = re.compile(r'run this command|yes, run command|no, cancel', re.IGNORECASE)
 AGY_FILE_WORDS = re.compile(r'allow creation of this file|accept this file edit|allow access to this file'
                             r'|yes, allow creation|no, deny creation|yes, accept this change|no, reject this change'
@@ -1045,16 +1077,46 @@ def agy_confirm_mcp(entry, pending):
     card's name has no character it cannot show (_agy_mcp_rows), so the exact match holds the transcript's names to
     that too. A pending conversation, another conversation's transcript or none: Deny only.
     A caller that sends a key reads the screen and this proof again right before it (respond_approval).
-    The proof and the card's id come from one read of the transcript (agy_bind_call, B1360 r3 #1)."""
+    The proof and the card's id come from one read of the transcript (agy_bind_call, B1360 r3 #1).
+    The URL chooser (B1532) names only a host, so its proof is the `url` argument of that one call: the URL must be on
+    the host agy shows (_agy_url_has_host), and the card then shows the tool and the URL."""
     tool = pending.get('_agy_mcp_tool')
     if not tool or not pending['actionable'] or not pending['_agy_chooser']:
         return pending
     snapshot = antigravity.pending_snapshot(entry)
     pending = agy_bind_call(pending, snapshot)
     call = antigravity.pending_mcp_call(snapshot)
-    if not call or '/' in call[0] or f'{call[0]}/{call[1]}' != tool:
+    if not call or '/' in call[0]:
         return pending
-    return dict(pending, _once=0, answers=dict(pending['answers'], approve=pending['_numbers'][0]))
+    name, text = f'{call[0]}/{call[1]}', pending['text']
+    if pending['_agy_chooser'] == AGY_HOST_QUESTION:
+        url = antigravity.pending_mcp_url(snapshot)
+        if not url or _unshown(name) or not _agy_url_has_host(url, tool):
+            return pending
+        shown = url if len(url) <= AGY_URL_SHOWN else url[:AGY_URL_SHOWN] + '…'
+        # The site first: a long subdomain could fill the part of the URL that the card shows.
+        text = f'MCP tool: {name}\nSite: {tool}\nURL: {shown}\n{AGY_HOST_QUESTION}'
+    elif name != tool:
+        return pending
+    return dict(pending, text=text, _once=0, answers=dict(pending['answers'], approve=pending['_numbers'][0]))
+
+
+def _agy_url_has_host(url, shown):
+    """B1532: True when `shown`, the host on agy's URL chooser, names the host of `url`. agy 1.5.32 shows the registrable
+    domain without the port ("example.com" for https://www.example.com:8443/), an IP address or localhost with its port,
+    and an internationalized name in its xn-- form. A URL that a browser could read another way than Tether (a
+    backslash, a blank, a user name, a character the card cannot show) is never a match."""
+    if _unshown(url) or re.search(r'[\s\\]', url):
+        return False
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or '').encode('idna').decode()
+        port = parts.port
+    except ValueError:  # UnicodeError too
+        return False
+    if parts.scheme not in ('http', 'https') or '@' in parts.netloc or not re.fullmatch(r'[a-z0-9._-]+', host):
+        return False
+    return shown in (host, f'{host}:{port}') or '.' in shown and host.endswith('.' + shown)
 
 
 def _agy_chooser(spec, frame, lines, start, question_end, choices, options, selected, last):
@@ -1093,13 +1155,13 @@ def _agy_chooser(spec, frame, lines, start, question_end, choices, options, sele
 
 
 def _agy_mcp_rows(spec, frame, lines, start, choices, matches, last):
-    """The MCP chooser's own rules (B1360): the question at the left edge; the request row names the tool with only
-    characters a card can show (r1 #6); rows 2, 3, 5 and 6 name that tool. No row is wider than the pane. A row may wrap
-    only as agy wraps it (live, 50 columns): each wrapped line starts at the left edge, and its first word would not
+    """The rules of the MCP chooser (B1360) and the URL chooser (B1532): the question at the left edge; the request row
+    names the tool or host with only characters a card can show (r1 #6); rows 2, 3, 5 and 6 name it too. No row is wider than the
+    pane. A row may wrap only as agy wraps it (live, 50 columns): each wrapped line starts at the left edge, and its first word would not
     fit on the line above (r1 #3). Any other split refuses: a split in the middle of a word joins with a space, so the
     row or the name does not match."""
     width = _agy_pane_width(lines, start)
-    if lines[start].rstrip() != AGY_MCP_QUESTION or not frame or width is None:
+    if AGY_CHOOSERS.get(lines[start].rstrip()) is not spec or not frame or width is None:
         return False
     head = spec['head'].fullmatch(lines[frame + 2].rstrip())
     if not head or _unshown(head['path']):
@@ -1174,9 +1236,9 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     # 1.5.30 family: its refusals name agy 1.5.30, and it takes no raw key (B1391 r1 #3, #7). A changed 4-row chooser
     # (one with an extra row) keeps the 1.5.29 note.
     run_question = agent == 'antigravity' and not claude and agy_question == AGY_COMMAND_QUESTION and len(choices) < 4
-    # agy's "Allow calling this tool?", known or not (B1360): Tether answers Allow once and Deny only, on the chooser
-    # exactly as captured; it takes no raw key, and its refusals name agy 1.5.30.
-    mcp_question = agent == 'antigravity' and not claude and agy_question == AGY_MCP_QUESTION
+    # agy's "Allow calling this tool?" (B1360) or "Allow access to this URL?" (B1532), known or not: Tether answers
+    # Allow once and Deny only, on the chooser exactly as captured; it takes no raw key.
+    mcp_question = bool(agy and agy.get('mcp'))
     frame = _agy_frame(lines, start, agy['title']) if agy and agy['title'] else None
     if frame:
         begin = frame + 1  # agy keeps a long diff's frame and path on top, more than 15 rows up (B1359)
@@ -1272,7 +1334,7 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
         agy_once=options[0]['text'] if agy_chooser and agy is not AGY_SHORT_COMMAND else None)
     mcp_tool = agy['head'].fullmatch(lines[frame + 2].rstrip())['path'] if mcp_question and agy_chooser else None
     if mcp_tool:
-        text = f"MCP tool: {mcp_tool}\n\n{AGY_MCP_QUESTION}"
+        text = f"{'Site' if agy_question == AGY_HOST_QUESTION else 'MCP tool'}: {mcp_tool}\n\n{agy_question}"
     # The rows a 1.5.30 chooser's id binds: from the title (or the rule of a short pane) to the status row, without
     # the cursor mark.
     bound_from = short['from'] if short else frame - 1 if mcp_question and agy_chooser else None
@@ -1307,7 +1369,7 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
             '_agy_file': bool(agy and agy['title'] and agy is not AGY_SHORT_COMMAND and not agy.get('mcp')),
             '_agy_short': {'command': short['command'], 'whole': short['whole'], 'rows': short_rows} if short else None,
             '_agy_run_question': run_question,
-            '_agy_mcp': mcp_question, '_agy_mcp_tool': mcp_tool,
+            '_agy_mcp': mcp_question, '_agy_mcp_tool': mcp_tool,  # the request row: the tool, or the host
             # The line of each row's cursor mark, for the redraw rule in respond_approval (B1360 r3 #2): every agy
             # card has it, the folder-trust card too (B1415 r1 #4).
             '_agy_rows_at': tuple(choice[0] for choice in choices) if agent == 'antigravity' else None,
@@ -1799,6 +1861,12 @@ class AntigravityMcpKeyRefused(ScreenPromptChanged):
     def __init__(self, entry):
         self.note = agy_short_note(entry)
         RuntimeError.__init__(self, AGY_MCP_KEYS + self.note)
+
+
+class AntigravityHostKeyRefused(ScreenPromptChanged):
+    def __init__(self, entry):
+        self.note = agy_short_note(entry, AGY_HOST_VERSION)
+        RuntimeError.__init__(self, AGY_HOST_KEYS + self.note)
 
 
 class AntigravityFileKeyRefused(ScreenPromptChanged):
@@ -4109,7 +4177,7 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
             card['options'] = [option for at, option in enumerate(card['options'])
                                if at in (pending['_once'], pending['_reject'])]
             if pending['_once'] is None:
-                card['text'] += '\n\n' + AGY_MCP_UNCONFIRMED
+                card['text'] += '\n\n' + AGY_MCP_REFUSALS[pending['_agy_question']][1]
         return {'state': 'Approval', 'approval': card}
     center = None
     center_unread = None
@@ -7467,9 +7535,10 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
         # No only: row 1 runs a command the card does not show whole
         raise RuntimeError(AGY_COMMAND_NOT_WHOLE + agy_note())
     if pending.get('_agy_mcp') and pending['_once'] is None and (target == 0 or target is None and action == 'approve'):
-        raise RuntimeError(AGY_MCP_UNCONFIRMED + agy_note())  # row 1 waits for the transcript proof (r1 #1)
+        # Row 1 waits for the transcript proof (r1 #1).
+        raise RuntimeError(AGY_MCP_REFUSALS[pending['_agy_question']][1] + agy_note())
     if pending.get('_agy_mcp') and (target is None or target not in (pending['_once'], pending['_reject'])):
-        raise RuntimeError(AGY_MCP_ROWS + agy_note())
+        raise RuntimeError(AGY_MCP_REFUSALS[pending['_agy_question']][0] + agy_note())
     if target is None:
         if claude:
             raise ScreenPromptChanged(entry)
