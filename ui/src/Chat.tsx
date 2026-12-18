@@ -68,6 +68,7 @@ import { State } from './NewSession'
 import { Linked, Message as ChatMessageRow, convertMessage, SelectionCopy } from './Messages'
 import { INTERRUPTED } from './injectedPrompt'
 import type { WatchRun } from './Messages'
+import type { PrefillDraft } from './NeedsYouCard'
 import { foldWatchCycles } from './watchCycles'
 import { antigravityNativeCommand } from './commandMatch'
 import { Composer } from './Composer'
@@ -183,14 +184,16 @@ function saveDock(id: string, page: HTMLElement | null) {
 // The runtime retains its children callback. Keep the composer and App closures out
 // of it, and let unchanged rows skip a streamed update to their neighbor.
 const Message = memo(ChatMessageRow)
-const Transcript = memo(function Transcript({ api, session, pane, onUpdate, setToast, stoppedReview, stallNotices, liveWork, runningShown, turnEnds }: {
+const Transcript = memo(function Transcript({ api, session, pane, onUpdate, setToast, stoppedReview, stallNotices, liveWork, runningShown, turnEnds, activeNeedsId, onPrefill }: {
   api: Api; session: string; pane: Pane; onUpdate: () => void; setToast: (text: string) => void
   stoppedReview?: string; stallNotices: Map<string, NonNullable<Pane['review_stalls']>[number]>
   liveWork: string | null; runningShown: boolean; turnEnds: Set<string>
+  activeNeedsId: string | null; onPrefill?: PrefillDraft
 }) {
   return <ThreadPrimitive.Messages>{({ message }) => <Message api={api} session={session}
     reviewAction={message.id === stoppedReview ? <ReviewGrantButton api={api} pane={pane} onChanged={onUpdate} onToast={setToast} /> : stallNotices.has(message.id) ? <StalledReview api={api} worker={pane.id} stall={stallNotices.get(message.id)!} onChanged={onUpdate} onToast={setToast} /> : undefined}
     live={message.id === liveWork} runningShown={runningShown} actions={turnEnds.has(message.id)}
+    highlightNeeds={message.id === activeNeedsId} onPrefill={message.id === activeNeedsId ? onPrefill : undefined}
     tools={message.metadata.custom.tools as ToolSummary[] | undefined} advisor={message.metadata.custom.advisor as AdvisorCall | undefined}
     id={message.id} role={message.role} kind={message.metadata.custom.kind} title={message.metadata.custom.title ? String(message.metadata.custom.title) : undefined}
     count={message.metadata.custom.count} text={String(message.metadata.custom.text ?? '')} source={message.metadata.custom.source as ChatMessage['source']}
@@ -970,6 +973,26 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // Hands-free: when the reading ends, ask the composer to start the mic.
   const [listenRequest, setListenRequest] = useState(0)
   const lastReply = useMemo(() => [...messages].reverse().find(message => message.role === 'assistant' && !message.kind), [messages])
+  let activeNeedsId: string | null = null
+  if (shown !== 'Working' && !activePane.done && messages.length) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i]
+      if (msg.kind === 'notice' || msg.kind === 'watch') continue
+      if (msg.role === 'assistant' && !msg.kind) activeNeedsId = msg.id
+      break
+    }
+  }
+  const setDraftRef = useRef(setDraft)
+  useLayoutEffect(() => { setDraftRef.current = setDraft })
+  const prefillNeeds = useCallback<PrefillDraft>((edit, focus = false) => {
+    setDraftRef.current(edit)
+    if (!focus) return
+    requestAnimationFrame(() => {
+      const box = panelRef.current?.querySelector<HTMLTextAreaElement>('.composer textarea')
+      box?.focus()
+      box?.setSelectionRange(box.value.length, box.value.length)
+    })
+  }, [])
   const readUpTo = useRef<string | null | undefined>(undefined)
   const cachedAtOpen = useRef(chatCache.get(pane.id))
   useEffect(() => {
@@ -1904,7 +1927,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         </div>}</div>}
 
       {activePane.agent === 'shell' ? <ShellOutput key={activePane.id} folder={activePane.dir} text={messages.map(message => message.text).join('\n')} /> : <Transcript api={api} session={activePane.id} pane={pane} onUpdate={onUpdate} setToast={setToast}
-        stoppedReview={stoppedReview} stallNotices={stallNotices} liveWork={liveWork} runningShown={!!footer.running} turnEnds={turnEnds} />}
+        stoppedReview={stoppedReview} stallNotices={stallNotices} liveWork={liveWork} runningShown={!!footer.running} turnEnds={turnEnds}
+        activeNeedsId={activeNeedsId} onPrefill={writable ? prefillNeeds : undefined} />}
       {bang && <><div className="user-message"><span>{bangItem?.text ?? `!${bang.command}`}</span></div>
         <div className="assistant-message bang-run" role="status"><small><Terminal size={12} />Running{bang.seconds != null ? ` · ${bang.seconds}s` : ''}<button type="button" className="bang-stop" aria-label="Stop this command" disabled={!writable || acting} onClick={() => void sendKey('C-c')}><X size={13} />Stop</button></small><pre>{bang.output ? <Linked text={bang.output} /> : 'No output yet'}</pre></div></>}
       {shown === 'Working' && preview && <div className="assistant-message reply-preview"><small>typing</small><div>{preview}</div></div>}

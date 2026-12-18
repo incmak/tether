@@ -2,6 +2,8 @@ import { terminalText } from './terminalText'
 import { parseReview, type Review } from './reviewText'
 import { parseStatus } from './statusText'
 import { StatusCard } from './StatusCard'
+import { parseNeedsYou } from './needsYouBlock'
+import { NeedsYouCard, type PrefillDraft } from './NeedsYouCard'
 import { COORDINATOR_RULES, INTERRUPTED } from './injectedPrompt'
 import { shellCommand } from './shellCommand'
 import { copyText } from './clipboard'
@@ -117,7 +119,7 @@ function WatchGroup({ id, run, time, api, session }: { id: string; run: WatchRun
       : <div key={item.id} className="watch-reply" data-msg-id={item.id}>{item.text.split(/\n\s*\n/).map((part, at) => <p key={at}><Linked text={part.trim()} /></p>)}<MessageActions text={item.text} time={item.time} worked={item.worked_ms} /></div>)}</div>
   </details>
 }
-export function Message({ id, role, kind, title, text, source, legacy, tabs, prompt, sender, unavailable, count, time, worked, tools, api, session, actions = true, images, imageKey, live, runningShown, watch, advisor, reviewAction }: { reviewAction?: ReactNode; watch?: WatchRun; live?: boolean; runningShown?: boolean; images?: number; imageKey?: string; actions?: boolean; id: string; role: string; kind?: unknown; title?: string; text: string; source?: ChatMessage['source']; legacy?: ChatMessage['legacy']; tabs?: ChatMessage['tabs']; prompt?: ChatMessage['prompt']; sender?: string; unavailable?: boolean; count?: unknown; time?: string; worked?: number; tools?: ToolSummary[]; advisor?: AdvisorCall; api: Api; session: string }) {
+export function Message({ id, role, kind, title, text, source, legacy, tabs, prompt, sender, unavailable, count, time, worked, tools, api, session, actions = true, images, imageKey, live, runningShown, watch, advisor, reviewAction, highlightNeeds, onPrefill }: { reviewAction?: ReactNode; watch?: WatchRun; live?: boolean; runningShown?: boolean; images?: number; imageKey?: string; actions?: boolean; id: string; role: string; kind?: unknown; title?: string; text: string; source?: ChatMessage['source']; legacy?: ChatMessage['legacy']; tabs?: ChatMessage['tabs']; prompt?: ChatMessage['prompt']; sender?: string; unavailable?: boolean; count?: unknown; time?: string; worked?: number; tools?: ToolSummary[]; advisor?: AdvisorCall; api: Api; session: string; highlightNeeds?: boolean; onPrefill?: PrefillDraft }) {
   if (kind === 'watch' && watch) return <WatchGroup id={id} run={watch} time={time} api={api} session={session} />
   // Before the text rules below: the body of an agent's message can look like a review, a status or a shell command.
   if (role === 'user' && !kind && source === 'tether' && prompt === 'agent-message') return <AgentMessage id={id} text={text} sender={sender} unavailable={unavailable} time={time} />
@@ -187,8 +189,9 @@ export function Message({ id, role, kind, title, text, source, legacy, tabs, pro
   if (teams) return <div className="user-message via-teams" data-msg-id={id}><span className="via-label"><MessageSquareReply size={13} aria-hidden="true" />Answered from Teams</span>{teams[1]}</div>
   const sent = role === 'user' && !kind ? sentContent(text, session, images, imageKey) : null
   if (sent?.shots.length) return <MessagePrimitive.Root className="user-message" data-msg-id={id}><SentContent {...sent} /></MessagePrimitive.Root>
+  const needsBlock = role === 'assistant' && !kind && highlightNeeds ? parseNeedsYou(text) : null
   return <MessagePrimitive.Root className={role === 'user' ? 'user-message' : 'assistant-message'} data-msg-id={id}>
-    {role === 'user' ? <MessagePrimitive.Parts /> : <><MessagePrimitive.Parts components={{ Text: Markdown }} />{actions && <MessageActions id={id} text={text} time={time} worked={worked} />}</>}
+    {role === 'user' ? <MessagePrimitive.Parts /> : <>{needsBlock ? <NeedsYouCard block={needsBlock} onPrefill={onPrefill} /> : <MessagePrimitive.Parts components={{ Text: Markdown }} />}{actions && <MessageActions id={id} text={text} time={time} worked={worked} />}</>}
   </MessagePrimitive.Root>
 }
 // A long message from another tab (agent_tab_cli send). Claude got one line that points to its file; the chat shows the

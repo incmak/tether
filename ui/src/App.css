@@ -534,6 +534,44 @@ kbd { font-size: 12px; color: var(--muted); }
 .quote-block { margin: 18px 0; }
 .assistant-message .quote-block > blockquote { margin: 0; }
 .quote-block > .copy-chip { display: flex; width: fit-content; margin-top: 8px; }
+/* Active "What I need from you:" callout inside the latest unanswered assistant turn. */
+.needs-you-block { margin: 18px 0 10px; padding: 18px 20px; border-radius: var(--radius); background: color-mix(in srgb, var(--attention) 6%, var(--surface)); border: 1px solid color-mix(in srgb, var(--attention) 22%, var(--line)); color: var(--text); }
+.assistant-message .needs-you-heading { margin: 0 0 12px; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 13px; font-weight: 600; line-height: 1.3; color: var(--attention-ink); }
+.assistant-message .needs-you-block > ol { margin: 0; padding-left: 20px; }
+.assistant-message .needs-you-block > ol > li { margin: 0 0 14px; }
+.assistant-message .needs-you-block > ol > li:last-child { margin-bottom: 0; }
+.needs-you-item-lead { display: block; font-weight: 600; color: var(--text); margin-bottom: 6px; }
+.ny-inline-md, .ny-inline-md div, .ny-inline-md p { display: inline; margin: 0; }
+.ny-choices { display: flex; flex-direction: column; gap: 3px; margin-left: -8px; }
+.ny-choice { display: grid; grid-template-columns: 18px minmax(0, 1fr); align-items: start; gap: 8px; width: 100%; padding: 7px 10px; border-radius: var(--radius-sm); border: 1px solid transparent; text-align: left; font-family: ui-serif, Georgia, serif; font-size: var(--chat-text); line-height: 1.56; color: var(--text); cursor: pointer; touch-action: manipulation; transition: background-color 110ms ease, border-color 110ms ease; }
+.ny-choice:has(> input.ny-radio:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
+.ny-choice:hover { background-color: color-mix(in srgb, var(--attention) 8%, transparent); }
+.ny-choice:has(> input.ny-radio:checked), .ny-choice:has(> input.ny-radio:checked):hover { background-color: color-mix(in srgb, var(--attention) 12%, var(--surface)); border-color: color-mix(in srgb, var(--attention) 36%, var(--line)); }
+input.ny-radio { appearance: none; -webkit-appearance: none; width: 15px; height: 15px; margin: 6px 0 0; padding: 0; border-radius: 50%; border: 1.5px solid color-mix(in srgb, var(--muted) 70%, transparent); background: transparent; display: grid; place-items: center; flex: none; cursor: pointer; outline: none; transition: border-color 110ms ease; }
+.ny-choice:hover input.ny-radio, input.ny-radio:checked { border-color: var(--attention); }
+input.ny-radio:checked::after { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--attention); }
+.ny-choice-text { min-width: 0; }
+.needs-you-opt { font-weight: 600; }
+.ny-choice:has(> input.ny-radio:checked) .needs-you-opt { color: var(--attention-ink); }
+.needs-you-rec { color: var(--attention-ink); font-weight: 500; }
+.assistant-message .ny-static-options { margin: 6px 0 0; padding-left: 20px; list-style: disc; }
+.needs-you-extra { margin-top: 6px; }
+.needs-you-urgent { margin: 12px 0 0; font-size: calc(var(--chat-text) - 0.5px); }
+.needs-you-urgent strong { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 13px; font-weight: 600; color: var(--attention-ink); }
+.needs-you-next { margin: 16px 0 0; padding-top: 12px; border-top: 1px solid color-mix(in srgb, var(--attention) 16%, transparent); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 14px; font-size: calc(var(--chat-text) - 0.5px); line-height: 1.5; }
+.needs-you-next-copy { flex: 1; min-width: 180px; }
+.needs-you-next-copy strong { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 13px; font-weight: 600; color: var(--attention-ink); margin-right: 4px; }
+button.ny-fill-btn { flex: none; min-height: 32px; padding: 4px 12px; border-radius: var(--radius-sm); border: 1px solid color-mix(in srgb, var(--attention) 42%, var(--line)); background: var(--surface); color: var(--attention-ink); font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 12.5px; font-weight: 600; transition: background-color 110ms ease, border-color 110ms ease; }
+button.ny-fill-btn:not(:disabled):hover { background-color: color-mix(in srgb, var(--attention) 12%, var(--surface)); border-color: var(--attention); }
+@media (max-width: 480px) {
+  .needs-you-block { padding: 14px 14px; }
+  .ny-choices { margin-left: -18px; }
+  .ny-choice { min-height: 44px; padding: 8px 8px; }
+  button.ny-fill-btn { min-height: 40px; width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ny-choice, .ny-radio, button.ny-fill-btn { transition: none; }
+}
 .assistant-message table { display: block; overflow-x: auto; border-collapse: collapse; max-width: 100%; font-family: inherit; margin: 16px 0; }
 .assistant-message td, .assistant-message th { padding: 8px 12px; border: 1px solid var(--line); text-align: left; }
 .assistant-message hr { border: 0; border-top: 1px solid var(--line); margin: 24px 0; }
