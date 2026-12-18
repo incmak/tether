@@ -206,6 +206,69 @@ class ClaudeApprovalKeysTests(unittest.TestCase):
         self.assertEqual(terminal.approval_keys(approval(trust)), MOVEMENT + ['Escape'])
         self.assertEqual(terminal.approval_keys(approval(trust.replace('and its repository', 'and its files'))), [])
 
+    TRUST_353 = {
+        'trust': ('Trust this repository and your home folder?', 'Yes, I trust this repository and my home folder'),
+        'trust_folder': ('Trust this folder?', 'Yes, I trust this folder'),
+        'trust_home': ('Trust this folder?', 'Yes, I trust this folder'),
+        'trust_home_repository': (
+            'Trust this repository and your home folder?', 'Yes, I trust this repository and my home folder'),
+        'trust_home_repository_long': (
+            'Trust this repository and your home folder?', 'Yes, I trust this repository and my home folder'),
+        'trust_long_folder': ('Trust this folder?', 'Yes, I trust this folder'),
+        'trust_long_repository': ('Trust this repository?', 'Yes, I trust this repository'),
+        'trust_repository': ('Trust this repository?', 'Yes, I trust this repository'),
+        'trust_spaces': ('Trust this folder?', 'Yes, I trust this folder'),
+    }
+
+    def test_353_trust_cards_give_keys(self):
+        # B1556: the title names what Yes trusts and the path moved below it. The repository card read as a plain picker.
+        folder = 'claude_2.1.353_screens'
+        for name, (title, yes) in self.TRUST_353.items():
+            for width in (120, 47):
+                with self.subTest(name=name, width=width):
+                    plain, styled = (frame(f'{name}_{width}.{kind}', folder) for kind in ('txt', 'ansi'))
+                    self.check_capture(plain, styled, MOVEMENT + ['Escape'])
+                    card = approval(styled)
+                    self.assertTrue(card['_trust'])
+                    self.assertTrue(card['text'].startswith(title))
+                    self.assertEqual([option['text'] for option in card['options']], ['No, exit', yes])
+                    self.assertEqual(card['options'][card['_selected']]['text'], 'No, exit')
+                    self.assertEqual(card['answers'], {'approve': None, 'reject': 1})  # no one-tap Yes
+                    self.assertEqual(terminal.screen_key_prompt(ENTRY, styled)[0], 'approval')
+
+    def test_353_trust_card_with_any_other_row_is_read_only(self):
+        folder = 'claude_2.1.353_screens'
+        wide, narrow, home, both = (frame(name + '.txt', folder)
+                              for name in ('trust_repository_120', 'trust_long_folder_47', 'trust_home_47',
+                                           'trust_home_repository_47'))
+        path = ' /srv/tmp/screens-abcdefgh/repo\n'
+        mutations = (
+            (wide, 'Yes, I trust this repository', 'Yes, I trust this folder'),
+            (wide, 'Yes, I trust this repository', 'Yes, I trust this repository and my home folder'),
+            (wide, 'No, exit', 'No, continue without trusting the repository'),
+            (wide, 'Trust this repository?', 'Trust this repository and its submodules?'),
+            (wide, path, path + ' Project settings come from /srv/other\n'),
+            (wide, path, path + '\n An earlier Yes doesn’t cover it.\n'),
+            (wide, path, ''),
+            (wide, 'can run code', 'can change settings'),
+            (wide, 'enter to confirm', 'enter to continue'),
+            (wide, ' Trust this repository?', ' Claude Code\n Trust this repository?'),
+            (narrow, ' │ t-wraps-here\n', ' │ t-wraps-here\n │ Project settings come from /srv/other\n'),
+            (narrow, ' │ t-wraps-here\n', ' t-wraps-here\n'),
+            (home, 'this session only.', 'every session.'),
+            (both, ' │ Opened from\n', ' │ Opened from\n │ Opened from\n'),
+            (both, ' │ Opened from\n', ' │ Opened by\n'),
+            (both, ' │ /srv/tmp/screens-abcdefgh/homerepo/sub\n', ''),
+            (both, '/homerepo/sub\n', '/homerepo/sub\n │ and /srv/other\n'),
+        )
+        for plain, old, new in mutations:
+            with self.subTest(old=old, new=new):
+                self.assertIn('Enter', terminal.approval_keys(approval(plain)))
+                changed = plain.replace(old, new, 1)
+                self.assertNotEqual(changed, plain)
+                # Still an approval, so it never falls to the picker, whose Enter would answer it.
+                self.assertEqual(terminal.screen_key_prompt(ENTRY, changed), ('approval', {}))
+
     def test_permission_choice_requires_allow_once_first_and_reject_last(self):
         plain = OLD_BASH.replace('1. Yes', '1. Yes, allow once')
         once, rule = 'Yes, allow once', "Yes, and don't ask again for rm commands in /work"

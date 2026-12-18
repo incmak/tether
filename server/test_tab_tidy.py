@@ -57,6 +57,9 @@ class StuckScreenTests(unittest.TestCase):
             ('claude', 'claude-trust', 'claude_2.1.337_trust',
              ('trust_50.txt', 'trust_50.ansi', 'trust_80.txt', 'trust_80.ansi',
               'tether_tab_120.txt', 'tether_tab_120.ansi')),
+            ('claude', 'claude-trust', 'claude_2.1.353_screens',
+             ('trust_47.ansi', 'trust_120.txt', 'trust_folder_47.txt', 'trust_home_120.ansi',
+              'trust_repository_120.ansi')),
             ('codex', 'codex-command-center', 'codex_0.172.0_command_center',
              ('no_thread_120.ansi', 'reference_no_thread_120.ansi')),
             ('codex', 'codex-app-signin', 'codex_0.172.0_app_signin', ('calling-bullet.ansi', 'calling-circle.ansi')),
@@ -88,6 +91,8 @@ class StuckScreenTests(unittest.TestCase):
                 # A quoted card in a chat has the input box below it.
                 ('claude', '● The prompt says\n' + plain_trust + '\n' + '─' * 40 + '\n❯ \n' + '─' * 40 + '\n'),
                 ('claude', plain_trust.replace('Accessing workspace:', 'Workspace:')),
+                ('claude', read('claude_2.1.353_screens', 'trust_repository_120.txt').replace(
+                    'Yes, I trust this repository', 'Yes, I trust this folder')),
                 ('claude', ''),
                 ('codex', center_quote),
                 ('codex', read('codex_0.172.0_command_center', 'thread_locked_120.ansi')),

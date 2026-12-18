@@ -1,0 +1,45 @@
+
+───────────────────────────────────────────────
+ Trust this folder?
+
+ │ /srv/tmp/screens-abcdefgh/a-long-folder-nam
+ │ e-for-the-wrap/another-long-folder-name-tha
+ │ t-wraps-here
+
+ Files here can run code without asking.
+ Learn more
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ enter to confirm · esc to cancel
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

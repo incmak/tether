@@ -71,18 +71,20 @@ def handles(body):
 
 def _claude_trust(plain):
     # A Tether tab shows the shell's launch command above the card, so the card starts at its own rule row:
-    # the last rule directly above "Accessing workspace:". The footer check below makes the card the screen's end.
+    # the last rule directly above "Accessing workspace:" or a 2.1.353 title. The footer check below makes the card the screen's end.
     rows = plain.splitlines()
+    yes_rows = {'Accessing workspace:': 'Yes, I trust this folder', **terminal_input.CLAUDE_TRUST_CARDS}
     start = next((i for i in reversed(range(len(rows) - 1)) if re.fullmatch(r'\s*─{10,}\s*', rows[i])
-                  and rows[i + 1].strip() == 'Accessing workspace:'), None)
+                  and rows[i + 1].strip() in yes_rows), None)
     if start is None:
         return False
+    title = rows[start + 1].strip()
     card = terminal_input.approval('\n'.join(rows[start:]), claude=True)
     return (card and card['_trust'] and card['actionable']
-            and card['text'].startswith('Accessing workspace:\n')
+            and card['text'].startswith(title + '\n')
             and card['_footer'] == 'Enter to confirm · Esc to cancel'
             and len(card['options']) == 2
-            and {option['text'] for option in card['options']} == {'No, exit', 'Yes, I trust this folder'})
+            and {option['text'] for option in card['options']} == {'No, exit', yes_rows[title]})
 
 
 def stuck_screen(entry, styled):

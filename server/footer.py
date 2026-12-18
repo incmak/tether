@@ -249,12 +249,13 @@ MODE_LABELS = {'⏸ manual mode on': 'default', '⏵⏵ accept edits on': 'accep
 # The labels set_mode acts on: each was captured on screen and switched live (server/fixtures/claude_2.1.337_modes).
 SWITCH_LABELS = {label: key for label, key in MODE_LABELS.items() if key != 'bypass'}
 # The newest Claude Code version whose mode labels were captured and switched live.
-CHECKED_MODES = '2.1.337'
+CHECKED_MODES = '2.1.353'
 # The whole mode row as shown: a label, the cycle hint only right after it, then ' · ' parts.
 MODE_ROW = re.compile('(?P<label>' + '|'.join(map(re.escape, SWITCH_LABELS)) +
                       r')(?: \(shift\+tab to cycle\))?(?P<rest>(?: · .*)?)')
 # The parts seen after the mode row's label in server/fixtures. Counts use the words of subagent_stop.TASK_COUNT.
-MODE_SUFFIX_ACTIONS = ('esc to interrupt', '← for agents', '↓ to manage', '↓ to resume subagent', 'enter to view tasks')
+MODE_SUFFIX_ACTIONS = ('esc to interrupt', '← for agents', '↓ to manage', '↓ to resume subagent', 'enter to view tasks',
+                       '? for shortcuts', '/plan to plan first')
 MODE_SUFFIX_COUNT = r'\d+ (?:shells?|monitors?|(?:local |background )?agents?)'
 MODE_SUFFIX_COUNTS = re.compile(rf'{MODE_SUFFIX_COUNT}(?:, {MODE_SUFFIX_COUNT})*')
 
@@ -273,8 +274,10 @@ def known_mode_suffix(part, clipped):
     if part in MODE_SUFFIX_ACTIONS or MODE_SUFFIX_COUNTS.fullmatch(part):
         return True
     stem = part.removesuffix('…').rstrip()
-    if not clipped or stem == part or not stem:
+    if not clipped or stem == part:
         return False
+    if not stem:
+        return part == '…'  # no room for even one letter of the part (2.1.353 at 47 columns)
     # The start of a known action, or whole counts then the start of one more.
     if any(action.startswith(stem) for action in MODE_SUFFIX_ACTIONS):
         return True

@@ -564,6 +564,21 @@ class ModeTests(unittest.TestCase):
                         self.assertTrue(result['mode_row'].startswith(result['mode']))
                         self.assertNotIn('mode_problem', result)
 
+    def test_claude_353_mode_screens_and_cycle(self):
+        # B1556: "? for shortcuts", "/plan to plan first" and a part cut to a bare "…" refused every mode switch.
+        screens = Path(__file__).parent / 'fixtures/claude_2.1.353_modes'
+        for width in (120, 47):
+            cycle = [footer.mode_screen((screens / f'{mode}_{width}.ansi').read_text())
+                     for mode in ('default', 'accept', 'plan', 'auto')]
+            for start, target, presses in ((0, 'auto', 3), (1, 'default', 3), (3, 'default', 1)):
+                with self.subTest(width=width, start=start, target=target):
+                    self.assertEqual(self.run_cycle(cycle, start, target), ({'mode': target}, presses))
+        hint = footer.mode_screen((screens / 'auto_plan_hint_120.ansi').read_text())
+        self.assertIn('/plan to plan first', hint['mode_row'])
+        press = Mock()
+        self.assertEqual(footer.set_mode(lambda: hint, press, 'auto'), {'mode': 'auto'})
+        press.assert_not_called()
+
     def test_manual_mode_label_is_exact_after_parsing(self):
         for suffix in (' · esc to interrupt', ' · ← for agents'):
             with self.subTest(suffix=suffix):
@@ -585,17 +600,17 @@ class ModeTests(unittest.TestCase):
         cases = (
             (screen('❯', below='  ⏸ foo mode on'), None,
              "Unknown permission mode '⏸ foo mode on'. A newer Claude Code version may have changed it; "
-             'Tether checked the modes on 2.1.337. Use the terminal view.'),
+             'Tether checked the modes on 2.1.353. Use the terminal view.'),
             (screen('❯', below='  ⏸ foo mode on'), '2.1.340',
              "Unknown permission mode '⏸ foo mode on'. Claude Code 2.1.340 may have changed it; "
-             'Tether checked the modes on 2.1.337. Use the terminal view.'),
-            (screen('❯', below='  ⏸ foo mode on'), '2.1.337',
-             "Unknown permission mode '⏸ foo mode on'. Tether does not know this label on Claude Code 2.1.337. "
+             'Tether checked the modes on 2.1.353. Use the terminal view.'),
+            (screen('❯', below='  ⏸ foo mode on'), '2.1.353',
+             "Unknown permission mode '⏸ foo mode on'. Tether does not know this label on Claude Code 2.1.353. "
              'Use the terminal view.'),
             ('No input box', '2.1.340', 'Cannot read the permission mode. Claude Code 2.1.340 may have changed it; '
-             'Tether checked the modes on 2.1.337. Widen the pane or use the terminal view.'),
+             'Tether checked the modes on 2.1.353. Widen the pane or use the terminal view.'),
             ('No input box', None, 'Cannot read the permission mode. A newer Claude Code version may have changed it; '
-             'Tether checked the modes on 2.1.337. Widen the pane or use the terminal view.'),
+             'Tether checked the modes on 2.1.353. Widen the pane or use the terminal view.'),
         )
         for frame, version, message in cases:
             with self.subTest(frame=frame, version=version):
@@ -721,7 +736,7 @@ class ModeTests(unittest.TestCase):
              '^Tether cannot verify the Claude input box.'),
             (manual.replace('⏸ manual mode on', 'Manual permissions active'),
              '^Cannot read the permission mode. Claude Code 2.1.340 may have changed it; Tether checked the modes on '
-             '2.1.337.'),
+             '2.1.353.'),
         )
         for frame, message in refused:
             self.assertNotEqual(frame, manual)
@@ -781,7 +796,7 @@ class ModeTests(unittest.TestCase):
     def test_cut_last_part_only_at_the_pane_edge(self):
         manual = (MODE_SCREENS / 'idle_manual_60col.txt').read_text()
         for cut in ('← for …', '↓ to r…', 'enter to view tas…', 'esc to interrupt …', '1 shell, 1 mon…',
-                    'esc to interrupt · ← for …'):
+                    'esc to interrupt · ← for …', '…', '? for shortcuts · …'):
             row = '  ⏸ manual mode on · ' + cut
             width = footer.terminal_columns(row)
             for pane, accepted in ((width, True), (width + 1, True), (width + 2, True), (width + 3, False),
@@ -796,10 +811,11 @@ class ModeTests(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, '^Unknown text after the permission mode'):
                             footer.set_mode(lambda: footer.mode_screen(frame), press, 'default')
                     press.assert_not_called()
-        for part in ('…', '1 shell extra…', 'e x…', '⧉ 3 lines selected', 'esc to'):
+        for part in (' …', 'x…', '1 shell extra…', 'e x…', '⧉ 3 lines selected', 'esc to'):
             with self.subTest(part=part):
                 self.assertFalse(footer.known_mode_suffix(part, True))
-        self.assertFalse(footer.known_mode_suffix('← for …', False))
+        for part in ('← for …', '…'):
+            self.assertFalse(footer.known_mode_suffix(part, False))
 
     def test_mode_screen_accepts_every_captured_footer(self):
         fixtures = Path(__file__).parent / 'fixtures'

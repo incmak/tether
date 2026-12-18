@@ -401,6 +401,17 @@ class DraftTests(unittest.TestCase):
         wrapped = screen.replace(' /srv/user/.tether/friday-drafts\n', ' /srv/user/.tether/fri\n day-drafts\n')
         self.assertFalse(drafts._is_trust_dialog(wrapped, '/srv/user/.tether/friday-drafts'))
 
+    def test_2_1_353_trust_dialog_is_recognized_for_the_folder_or_its_repository(self):
+        screens = Path(__file__).parent / 'fixtures/claude_2.1.353_screens'
+        root = '/srv/tmp/screens-abcdefgh'
+        for name, trusted, other in (('trust_folder_47', root + '/plain', root + '/plain/below'),
+                                     ('trust_repository_47', root + '/repo/sub', root + '/repository')):
+            screen = (screens / f'{name}.txt').read_text()
+            with self.subTest(name=name):
+                self.assertTrue(drafts._is_trust_dialog(screen, trusted))
+                self.assertFalse(drafts._is_trust_dialog(screen, other))
+                self.assertFalse(drafts._is_trust_dialog(screen.replace('Yes, I trust', 'Yes'), trusted))
+
     def test_partial_or_wrong_folder_trust_dialog_keeps_the_generic_timeout(self):
         self.register = False
         expected = TRUST_SCREEN.replace('/srv/user', str(self.fallback))
