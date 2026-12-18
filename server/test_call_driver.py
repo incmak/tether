@@ -67,6 +67,8 @@ class Bot:
         return 'test-call-id'
 
     def poll(self, call_id, after, timeout):
+        if timeout < 1:
+            raise briskbot_calls.BotError()  # A real request cannot finish in this time.
         batch = []
         while self.pending and self.pending[0][0] <= self.clock.now:
             _, event = self.pending.pop(0)
@@ -140,6 +142,7 @@ class DriverTests(unittest.TestCase):
         self.approve = mock.Mock()
         self.summary = mock.Mock()
         self.log = mock.Mock()
+        self.render_at = 0
 
     def make(self, name='run'):
         self.bot = Bot(self.clock, name)
@@ -152,9 +155,27 @@ class DriverTests(unittest.TestCase):
     def run_session(self):
         fixed = {key: self.worker.fixed(key) for key in FIXED}
         self.session = Session(self.driver, 'test-call-id', [self.ask], fixed, False)
-        self.session.run()
+        self.run_on_clock(self.session)
         self.assertNotIn('session_error', [call.args[0] for call in self.log.call_args_list])
         return [data.decode() for data in self.bot.sent]
+
+    def run_on_clock(self, session):
+        """Render the voicemail sentence at render_at on the test clock, in the session thread."""
+        poll, render = self.driver.poll, session._render_voicemail
+        waiting = [render]
+
+        def polled(*args):
+            if waiting and self.clock.now >= self.render_at:
+                waiting.pop()()
+            return poll(*args)
+
+        self.driver.poll = polled
+        with mock.patch.object(session, '_render_voicemail'):
+            session.run()
+        self.driver.poll = poll
+
+    def events(self):
+        return [call.args[0] for call in self.log.call_args_list]
 
     def decision(self, **result):
         self.worker.decide.return_value = result
@@ -170,23 +191,95 @@ class DriverTests(unittest.TestCase):
         self.live['approval'] = dict(id='digest', actionable=True, text='Read private queue status',
                                      options=[{'text': 'Yes'}, {'text': 'No'}])
 
-    def test_declined_only_plays_the_gate(self):
+    SENTENCE = 'From The tab: Fix the private queue?'
+
+    def test_declined_call_leaves_the_question_and_starts_the_hold(self):
         self.make('declined')
-        self.assertEqual(set(self.run_session()), {'gate'})
+        self.assertEqual(self.run_session()[:3], ['gate', self.SENTENCE, 'gate'])
         self.planner.finish.assert_called_once_with('test-call-id', 'declined', told=[])
+        self.log.assert_any_call('ended', call_id='test-call-id', outcome='declined', subcode=5002, ring=8, up=46)
         self.summary.assert_not_called()
 
-    def test_unanswered_only_plays_the_gate(self):
+    def test_voicemail_gets_the_question_once_and_counts_as_unanswered(self):
         self.make('unanswered')
-        self.assertEqual(set(self.run_session()), {'gate'})
-        self.assertGreaterEqual(self.bot.sent.count(b'gate'), 2)
+        heard = self.run_session()
+        self.assertEqual(heard[:3], ['gate', self.SENTENCE, 'gate'])
+        self.assertEqual(heard.count(self.SENTENCE), 1)
+        self.planner.finish.assert_called_once_with('test-call-id', 'unanswered', told=[])
+        self.log.assert_any_call('voicemail', call_id='test-call-id', ask='ask-a')
+        self.assertNotIn('private queue', str(self.log.call_args_list))
+
+    def test_decline_code_after_a_full_ring_is_unanswered(self):
+        self.make('unanswered')
+        self.bot.pending = [(at, dict(event, resultInfo={'subcode': 5002}) if event['state'] == 'terminated' else event)
+                            for at, event in self.bot.pending]
+        self.run_session()
         self.planner.finish.assert_called_once_with('test-call-id', 'unanswered', told=[])
 
-    def test_hung_up_without_a_key_uses_declined_fallback(self):
+    def test_hung_up_before_the_question_is_unanswered(self):
         self.make('hungup')
         self.assertEqual(self.run_session(), ['gate'])
         self.assertNotIn(('hangup', None), self.bot.requests)
-        self.planner.finish.assert_called_once_with('test-call-id', 'declined', told=[])
+        self.planner.finish.assert_called_once_with('test-call-id', 'unanswered', told=[])
+
+    def test_late_render_waits_for_the_next_repeat(self):
+        self.make('unanswered')
+        self.render_at = 55  # Established at 35, so after the repeat at 50.
+        self.assertEqual(self.run_session()[:3], ['gate', 'gate', self.SENTENCE])
+
+    def test_question_that_cannot_be_spoken_keeps_the_gate(self):
+        def fail():
+            self.worker.speak.side_effect = WorkerError()
+
+        def close():
+            self.live = None
+
+        def replace():
+            self.attention.ask.return_value = dict(self.ask, id='ask-new')
+
+        def break_state():
+            self.driver.pane_state = mock.Mock(side_effect=RuntimeError('private text'))
+
+        for change, at, error in ((fail, 0, 'WorkerError'), (close, 0, None), (close, 40, None),
+                                  (replace, 40, None), (break_state, 40, 'RuntimeError')):
+            with self.subTest(change=change.__name__, at=at):
+                self.setUp()
+                self.make('unanswered')
+                poll = self.bot.poll
+
+                def polled(*args):
+                    if self.clock.now >= at:
+                        change()
+                    return poll(*args)
+
+                self.driver.poll = polled
+                if at == 0:
+                    change()
+                self.assertEqual(set(self.run_session()), {'gate'})
+                self.assertNotIn('voicemail', self.events())
+                self.assertEqual(self.events().count('voicemail_error'), 1 if error else 0)
+                if error:
+                    self.log.assert_any_call('voicemail_error', call_id='test-call-id', error=error)
+                self.planner.finish.assert_called_once_with('test-call-id', 'unanswered', told=[])
+
+    def test_key_during_the_question_opens_the_ask(self):
+        self.make()
+        self.bot.gate_tones.clear()
+        self.bot.play_after[self.SENTENCE.encode()] = [(.05, tone(1, '1'))]
+        self.bot.records = [self.keypad('0')]
+        heard = self.run_session()
+        self.assertEqual(heard[:2], ['gate', self.SENTENCE])
+        self.assertIn("Say your answer, then press hash.", heard[2])
+        self.planner.finish.assert_called_once_with('test-call-id', 'answered', told=['ask-a'])
+
+    def test_session_renders_the_question_in_its_own_thread(self):
+        self.make('hungup')
+        done = threading.Event()
+        session = Session(self.driver, 'test-call-id', [self.ask], {'gate': b'gate'}, False)
+        with mock.patch.object(session, '_render_voicemail', side_effect=lambda: done.set()) as render:
+            session.run()
+            self.assertTrue(done.wait(5))
+        render.assert_called_once_with()
 
     def test_end_keys_at_the_gate_hang_up_without_opening_the_ask(self):
         for key in ('#', '0'):
@@ -606,8 +699,10 @@ class DriverTests(unittest.TestCase):
         self.make()
         self.bot.gate_tones.clear()
         heard = self.run_session()
-        self.assertEqual(heard, ['gate'] * 10)
-        self.assertEqual(self.clock.now, self.session.established + 150)
+        self.assertEqual(heard, ['gate', self.SENTENCE] + ['gate'] * 8)
+        self.assertGreaterEqual(self.clock.now, self.session.established + 150)
+        self.assertNotIn('bot_error', self.events())
+        self.planner.finish.assert_called_once_with('test-call-id', 'unanswered', told=[])
         self.assertEqual(self.bot.requests[-1], ('hangup', None))
 
     def test_snooze_and_summary(self):
@@ -736,6 +831,13 @@ class DriverTests(unittest.TestCase):
                 self.assertEqual([entry.args[0] for entry in self.log.call_args_list],
                                  ['started', 'recorded', 'ask_end', 'ended'])
                 self.assertEqual(self.log.call_args_list[1], mock.call('recorded', call_id='test-call-id', **fields))
+
+    def test_test_call_leaves_its_own_voicemail(self):
+        self.make('unanswered')
+        session = Session(self.driver, 'test-call-id', [call_driver.TEST_ASK], {'gate': b'gate'}, True)
+        self.run_on_clock(session)
+        self.assertEqual(self.bot.sent[:3], [b'gate', b'This was a Tether test call.', b'gate'])
+        self.planner.finish.assert_not_called()
 
     def test_long_speech_keeps_all_words_and_obeys_worker_limit(self):
         first = 'A short sentence.'

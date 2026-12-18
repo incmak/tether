@@ -18,6 +18,11 @@ POLL_INTERVAL = 0.5
 CALL_SECONDS = 15 * 60
 GATE_SECONDS = 150
 GATE_REPEAT = 15
+# A ring-out reaches voicemail after 34 s or more. A tapped Decline reaches it sooner, with subcode 5002.
+DECLINE_SECONDS = 25
+DECLINED = 5002
+# A request that starts just before a deadline still needs time for the network.
+MIN_TIMEOUT = 5
 PIN_SECONDS = 20
 APPROVAL_SECONDS = 30
 # Delayed keypad tones can pass approval until BriskBot supplies receive timestamps.
@@ -117,6 +122,10 @@ def sentence(text):
     return text if text.endswith(('.', '?', '!')) else text + '.'
 
 
+def ask_line(ask):
+    return ask['call'] if 'call' in ask else ask['next']
+
+
 class Driver:
     def __init__(self, bot, worker, planner, attention, pins, *, clock=time.time, pane_state, send_reply,
                  approve, summary, log, monotonic=time.monotonic, poll=None, pause=time.sleep):
@@ -207,6 +216,7 @@ class Session:
         self.counts = Counter()
         self.snoozes = Counter()
         self.dnd_until = None
+        self.voicemail = None
 
     def log(self, event, **fields):
         self.driver.log(event, call_id=self.call_id, **fields)
@@ -236,7 +246,7 @@ class Session:
             if now < self.poll_at:
                 self.driver.pause(min(self.poll_at, deadline) - now)
                 continue
-            batch = self.driver.poll(self.call_id, self.seq, min(10, deadline - now))
+            batch = self.driver.poll(self.call_id, self.seq, min(10, max(MIN_TIMEOUT, deadline - now)))
             events, seq = batch.get('events'), batch.get('seq')
             if not isinstance(events, list) or type(seq) is not int or seq < self.seq:
                 raise BotError()
@@ -264,7 +274,7 @@ class Session:
 
     def _timeout(self, limit):
         self._check()
-        return max(.001, min(limit, self.deadline - self.driver.monotonic()))
+        return min(limit, max(MIN_TIMEOUT, self.deadline - self.driver.monotonic()))
 
     def _request(self, action, payload=None):
         return self.driver.bot.request(action, self.call_id, payload=payload, timeout=self._timeout(10))
@@ -313,6 +323,36 @@ class Session:
             if key is not None and key in allowed and (after is None or event['toneInfo']['sequenceId'] > after):
                 return key
 
+    def _render_voicemail(self):
+        """Render ahead, beside the ring: speech takes seconds and voicemail ends the call after about 34 s."""
+        try:
+            ask, text = TEST_ASK, 'This was a Tether test call.'
+            if not self.test:
+                for ask in list(self.urgent.values()):
+                    state = self._state(ask)
+                    if state is not None and self._current(ask):
+                        text = f'From {state["name"]}: {sentence(ask_line(ask))}'
+                        break
+                else:
+                    return
+            self.voicemail = ask, self.driver.worker.speak(next(speech_parts(text)), timeout=30)
+        except Exception as exc:
+            self.log('voicemail_error', error=type(exc).__name__)
+
+    def _voicemail_message(self):
+        """Return the rendered question once, if it still waits."""
+        if self.voicemail is None:
+            return None
+        (ask, wav), self.voicemail = self.voicemail, None
+        try:
+            if not self.test and (self._state(ask) is None or not self._current(ask)):
+                return None
+        except Exception as exc:
+            self.log('voicemail_error', error=type(exc).__name__)
+            return None
+        self.log('voicemail', ask=ask['id'])
+        return wav
+
     def _gate(self):
         while self.established is None:
             event, _ = self._event(self.deadline)
@@ -321,6 +361,7 @@ class Session:
         self._request('tones')
         expires = self.established + GATE_SECONDS
         chosen = None
+        played = False
 
         def choose(key):
             nonlocal chosen
@@ -332,7 +373,10 @@ class Session:
         try:
             while self.driver.monotonic() < expires:
                 repeat = self.driver.monotonic() + GATE_REPEAT
-                self._play(self.fixed['gate'], choose)
+                # Voicemail records only after its greeting, so the first play is always the gate.
+                message = self._voicemail_message() if played else None
+                self._play(message or self.fixed['gate'], choose)
+                played = True
                 while chosen is None and (key := self._key(TONE_KEYS.values(), min(repeat, expires))):
                     choose(key)
                 if chosen is not None:
@@ -417,7 +461,7 @@ class Session:
             return None
         tab = state['name']
         self.close_names[ask['id']] = tab
-        line = ask['call'] if 'call' in ask else ask['next']
+        line = ask_line(ask)
         reply = state.get('last_reply') or ''
         context = '' if self.test else context_sentence(reply)
         opening = f'From {tab}: {sentence(line)}'
@@ -677,6 +721,7 @@ class Session:
     def run(self):
         self.log('started')
         try:
+            threading.Thread(target=self._render_voicemail, daemon=True, name='urgent-call-voicemail').start()
             if self._gate():
                 self._agenda()
             if self.answered:
@@ -700,8 +745,12 @@ class Session:
             try:
                 self.hangup()
             finally:
-                outcome = 'answered' if self.answered else 'unanswered' if self.subcode == 1020009 else 'declined'
-                self.log('ended', outcome=outcome)
+                ended = self.driver.monotonic()
+                connected = ended if self.established is None else self.established
+                ring = connected - self.started
+                declined = self.subcode == DECLINED and ring < DECLINE_SECONDS
+                outcome = 'answered' if self.answered else 'declined' if declined else 'unanswered'
+                self.log('ended', outcome=outcome, subcode=self.subcode, ring=round(ring), up=round(ended - connected))
                 if not self.test:
                     try:
                         if not self.driver.planner.finish(self.call_id, outcome, told=self.told):
