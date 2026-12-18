@@ -1,5 +1,6 @@
 """O1: agy 1.6.0 ends the last row of an open chooser with "⚑ 1 needs you · alt+[ agents". Tether answers the choosers
-again, on that row exactly as captured (fixtures/antigravity_1.6.0_approval)."""
+again, on that row exactly as captured (fixtures/antigravity_1.6.0_approval). agy 1.6.1 renamed its models in that row
+("Gemini Neon", before "Gemini 4 Neon"; fixtures/antigravity_1.6.1_approval)."""
 import unittest_isolated  # noqa: F401
 
 from pathlib import Path
@@ -10,6 +11,7 @@ import terminal_input as terminal
 from prompt_actions import plain
 
 FOLDER = Path(__file__).with_name('fixtures') / 'antigravity_1.6.0_approval'
+RENAMED = FOLDER.with_name('antigravity_1.6.1_approval')
 FLAG = '⚑ 1 needs you · alt+[ agents'
 STATUS = 'auto · Gemini 4 Neon · medium'
 # The MCP, URL and 2-row command choosers get Approve from the transcript, not from the screen alone.
@@ -17,8 +19,8 @@ REJECT = {'create': 2, 'edit': 2, 'access': 2, 'command_four': 4, 'command_short
 FROM_SCREEN = ('create', 'edit', 'access', 'command_four')
 
 
-def screen(name):
-    return '\n'.join(line.rstrip() for line in plain((FOLDER / f'{name}.ansi').read_text()).splitlines())
+def screen(name, folder=FOLDER):
+    return '\n'.join(line.rstrip() for line in plain((folder / f'{name}.ansi').read_text()).splitlines())
 
 
 def card(text):
@@ -33,13 +35,24 @@ def last_row(text, row):
 
 class NeedsYouRowTests(unittest.TestCase):
     def test_every_captured_chooser_is_answerable(self):
-        for name, reject in REJECT.items():
-            for width in (120, 50):
-                with self.subTest(name=name, width=width):
-                    found = card(screen(f'{name}_{width}'))
-                    self.assertTrue(found['actionable'])
-                    self.assertEqual(found['answers']['reject'], reject)
-                    self.assertEqual(found['answers']['approve'], 1 if name in FROM_SCREEN else None)
+        for folder in (FOLDER, RENAMED):
+            for name, reject in REJECT.items():
+                for width in (120, 50):
+                    with self.subTest(folder=folder.name, name=name, width=width):
+                        found = card(screen(f'{name}_{width}', folder))
+                        self.assertTrue(found['actionable'])
+                        self.assertEqual(found['answers']['reject'], reject)
+                        self.assertEqual(found['answers']['approve'], 1 if name in FROM_SCREEN else None)
+
+    def test_each_model_name_from_1_6_1_is_known_and_no_other(self):
+        text = screen('command_four_85', RENAMED)
+        self.assertEqual(card(text)['answers']['approve'], 1)
+        for model, approve in (('Hydrogen', 1), ('Carbon', 1), ('Neon', 1), ('Helium', 1), ('Argon', None),
+                               ('5 Neon', None), ('Neon 4', None), ('', None)):
+            with self.subTest(model=model):
+                status = f'Gemini {model} · low · {FLAG}'
+                row = 'esc to cancel' + status.rjust(85 - len('esc to cancel'))
+                self.assertEqual(card(last_row(text, row))['answers']['approve'], approve)
 
     def test_a_narrow_pane_cuts_the_hint(self):
         for width, approve in ((43, 1), (42, 1), (30, 1), (28, None)):

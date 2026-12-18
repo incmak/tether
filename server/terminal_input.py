@@ -6838,7 +6838,9 @@ AGY_MENU_MORE = re.compile(r'   [↑↓] \d+ more')
 # show (B878 review 3, B1304: a closed list, never free text). A new model or mode refuses with the version hint.
 # Gemini 4 Carbon: Vertex AI test tabs (B1145, carbon_help_settled_w*).
 # Gemini 4 Neon and auto/plan modes: agy 1.5.28 captures (fixtures/antigravity_1.5.28_menus/).
-AGY_KNOWN_MODELS = ('Gemini 4 Hydrogen', 'Gemini 4 Carbon', 'Gemini 4 Neon')
+# Names without the 4, and Helium: agy 1.6.1, live (O1). agy takes the names from its server, so both forms stay.
+AGY_KNOWN_MODELS = ('Gemini 4 Hydrogen', 'Gemini 4 Carbon', 'Gemini 4 Neon',
+                    'Gemini Hydrogen', 'Gemini Carbon', 'Gemini Neon', 'Gemini Helium')
 AGY_KNOWN_EFFORTS = ('low', 'medium', 'high', 'xhigh')
 AGY_KNOWN_MODES = ('', 'accept-edits · ', 'auto · ', 'plan · ')
 AGY_MENU_STATUS = frozenset(f'{mode}{model} · {effort}' for mode in AGY_KNOWN_MODES
