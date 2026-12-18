@@ -52,6 +52,9 @@ LEAD = r'(?:(?:[-•>]|\d{1,2}[.)])\s*)?'  # a bullet, quote or list number befo
 NEXT = re.compile(r'^' + LEAD + r'Next:\s*(.+)$', re.I)
 URGENT = re.compile(r'^' + LEAD + r'\**Urgent:\**\s*(.+)$', re.I)
 BLOCKING_HEADING = 'what i need from you:'
+# B1546: a line that says what a partial check skipped. A quote, code span or a mid-sentence phrase is not one.
+NOT_CHECKED = re.compile(r'^' + LEAD + r'(?:\*\*|__)?Not checked(?:\*\*|__)?\s*:(?:\*\*|__)?\s*(.*)$', re.I)
+LIST_ITEM = re.compile(r'^(?:[-*+•]|\d{1,2}[.)])\s+(.+)$')
 ORDERED_ITEM = re.compile(r'^\d+[.)]\s+\S')
 FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
 
@@ -109,6 +112,36 @@ def urgent_text(reply):
         match = URGENT.match(line.strip().replace('`', ''))
         if match:
             return _clip(re.sub(r'[*`]', '', match[1])) or None
+    return None
+
+
+def not_checked_text(reply):
+    """What the reply's first "Not checked:" line says it skipped, or None. A bare label takes the list below it."""
+    lines, fence = [], ''
+    for line in str(reply or '').splitlines():
+        if match := FENCE.match(line):
+            if not fence:
+                fence = match[1]
+            elif match[1].startswith(fence) and not match[2].strip():
+                fence = ''
+            lines.append('')
+        else:
+            lines.append('' if fence else line.strip())
+    for at, line in enumerate(lines):
+        if not (match := NOT_CHECKED.match(line)):
+            continue
+        text = match[1]
+        if not text.strip():
+            rest = lines[at + 1:]
+            while rest and not rest[0]:
+                rest.pop(0)
+            items = []
+            for item in rest:
+                if not (found := LIST_ITEM.match(item)):
+                    break
+                items.append(found[1])
+            text = '; '.join(items) if items else (rest[0] if rest else '')
+        return _clip(re.sub(r'[*`]', '', text)) or None
     return None
 
 

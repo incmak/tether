@@ -485,6 +485,8 @@ class Notifier:
                 else:
                     _, question = attention.reply_ask(reply)
                     payload['body'] = 'Needs you: ' + question if question else 'Needs you'
+            elif skipped := attention.not_checked_text(reply):
+                payload['body'] = 'Not checked: ' + skipped  # B1546: a partial check never reads as a full one
             elif summary := reply_summary(preview):
                 payload['body'] = summary
         else:

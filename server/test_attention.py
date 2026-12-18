@@ -180,6 +180,23 @@ class AttentionTest(unittest.TestCase):
             self.assertIsNone(attention.urgent_text(text))
         self.assertEqual(attention.urgent_text('Urgent: ' + 'x' * 200), 'x' * (attention.LIMIT - 1) + '…')
 
+    def test_not_checked_text_reads_the_line_or_the_list_below_it(self):
+        for prefix in ('Not checked:', '**Not checked:**', '**Not checked**:', '- Not checked:', '> not checked:', '1. Not checked:'):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(attention.not_checked_text(f'Summary.\n{prefix} checked **5** of 70; `rules` 6-70\nNeeds you: no'),
+                                 'checked 5 of 70; rules 6-70')
+        for label in ('Not checked:\n- logs\n- `metrics`\n\nMore text.', 'Not checked:\n\n1. logs\n2. metrics'):
+            with self.subTest(label=label):
+                self.assertEqual(attention.not_checked_text(label), 'logs; metrics')
+        self.assertEqual(attention.not_checked_text('**Not checked:**\nthe Codex screens'), 'the Codex screens')
+        self.assertEqual(attention.not_checked_text('Not checked: first\nNot checked: second'), 'first')
+        for text in (None, '', 'All checked.', 'I have not checked: the logs', '"Not checked:" marks a gap',
+                     '`Not checked:` marks a gap', 'Not checked:', '```\nNot checked: inside a fence\n```',
+                     'Not checked thing: x'):
+            with self.subTest(text=text):
+                self.assertIsNone(attention.not_checked_text(text))
+        self.assertEqual(attention.not_checked_text('Not checked: ' + 'x' * 200), 'x' * (attention.LIMIT - 1) + '…')
+
     def test_call_text_requires_urgent_just_above_final_yes(self):
         for urgent, gap, status in (
             ('Urgent: Pick  one?', '\n', 'Needs you: yes'),

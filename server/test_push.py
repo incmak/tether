@@ -569,6 +569,15 @@ class ReplyPreviewTests(unittest.TestCase):
             with self.subTest(reply=reply):
                 self.assertEqual(self.notify('Idle', Mock(return_value=reply + '\nNeeds you: yes')), expected)
 
+    def test_done_body_shows_not_checked_after_urgent_and_needs_you(self):
+        partial = 'Compared the article.\nNot checked: checked 5 of 70 practices\n'
+        self.assertEqual(self.notify('Idle', Mock(return_value=partial + 'Needs you: no')),
+                         'Not checked: checked 5 of 70 practices')
+        self.assertEqual(self.notify('Idle', Mock(return_value=partial + 'Next: Check the rest?\nNeeds you: yes')),
+                         'Needs you: Check the rest?')
+        self.assertEqual(self.notify('Idle', Mock(return_value=partial + 'Urgent: Prod is down.\nNeeds you: yes')),
+                         'Urgent: Prod is down.')
+
     def test_input_prefers_question_then_attention_text_then_reply(self):
         reply = Mock(return_value='Which **file**?')
         self.assertEqual(self.notify('Input needed', reply, attention={'question': 'Which branch?', 'text': 'Menu'}),

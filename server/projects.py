@@ -855,7 +855,7 @@ def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=
                  'not from memory, a title or a pane id. If none prints, describe the tab.\n')
     fixed.append('\n## Claims of absence\nRead the exact version’s source, official docs or config before you say something is absent, cannot work or has no fix. '
                  'A failed search for guessed names or a page that did not load is not evidence of absence. '
-                 'If you skipped the primary source, write "not checked" and name what you skipped. Keep looking if the answer affects what the user does.\n')
+                 'If you skipped the primary source, add a "Not checked:" line that names it. Keep looking if the answer affects what the user does.\n')
     fixed.append('\n## Watchers\nFor messages, CI, logs over 30 min, run `tether watch add --name N --cmd \'SCRIPT\'` (see `--help`). '
                  'It wakes this tab only on events. Monitor: under 30 min. CronCreate: schedules only, never to poll.\n'
                  'Standing project/stack outcomes: `tether outcome --help` (list, show, add, attach, report).\n')

@@ -1291,6 +1291,7 @@ sys.exit(verify_server.main())
         messages = json.loads(body)['messages']
         self.assertEqual([(message['role'], message.get('kind')) for message in messages], [
             ('user', None), ('user', None), ('assistant', None), ('user', None), ('assistant', None),
+            ('user', None), ('assistant', None),  # B1546: the partial audit with its Not checked list
             ('assistant', 'advisor'), ('assistant', 'actions'), ('assistant', 'advisor'), ('user', None), ('user', None),
         ])
         self.assertEqual([message['advisor']['status'] for message in messages if message.get('kind') == 'advisor'],

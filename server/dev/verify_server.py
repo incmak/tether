@@ -593,13 +593,21 @@ def seed(root, pane, pane_pid, session):
               "This diff changes the UI (1 file(s), for example ui/src/Messages.tsx). Do not approve without before and "
               "after screenshots at 320 px and 1280 px for each changed screen: the worker's reply must name the folder "
               "that holds them. Open the screenshots and check them against the claims. "
-              "Its last reply:\n\nThe review card now shows the commit and the reply format.\n\n"
+              "Its last reply:\n\nThe review card now shows the commit and the reply format.\n"
+              "Not checked: the tablet layout (checked 2 of 3 widths).\n\n"
               "Transcript: /work/.codex/sessions/fixture.jsonl")
     entry = {'agent': 'claude', 'transcript': transcript}
     with injected_prompts.track_send(entry, review, 'review') as delivery, transcript.open('w') as stream:
         turns = [('user', delivery),
                  ('user', 'Check the Settings page at phone width.'),
                  ('assistant', 'The Settings page fits a 320 px screen. Each control keeps a 44 px touch target.'),
+                 ('user', 'Audit the chat against the style guide.'),
+                 # B1546: a partial audit names what it skipped; the chat shows it as a red callout.
+                 ('assistant', 'Compared the chat with the first sections of the style guide. Spacing and color match.\n'
+                               '**Not checked:** checked 5 of 70 rules. These sections are left:\n'
+                               '- Motion and reduced motion\n- Error states and empty states, including the long '
+                               '`ExtremelyLongComponentNameThatMustWrapOnAPhone` component\n\n'
+                               'The 5 rules I checked all pass.'),
                  ('user', 'Where does this conversation go?'),
                  ('assistant', CHAT_LINE)]
         for index, (role, text) in enumerate(turns):

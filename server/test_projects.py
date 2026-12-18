@@ -109,6 +109,7 @@ class ProjectTests(unittest.TestCase):
         self.assertLess(text.index('## Claims of absence'), text.index('## Watchers'))
         self.assertLess(text.index('## Watchers'), text.index('## New tabs and reviewers'))
         self.assertIn('not evidence of absence', text)
+        self.assertIn('add a "Not checked:" line that names it', text)  # B1546: the same marker as the autonomy rule
         self.assertLess(text.index('## Naming tabs'), text.index('## Claims of absence'))
         self.assertLess(text.index('## Claims of absence'), text.index('## New tabs and reviewers'))
         self.assertLess(text.index('## Tab icon'), text.index('## New tabs and reviewers'))

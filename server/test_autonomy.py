@@ -405,8 +405,8 @@ class Hook(Base):
         normalized = normalized.replace(paths.AGENT_PYTHON, '/usr/bin/python3')
         normalized = normalized.replace(sys.executable, '/usr/bin/python3')
         # B1269: the named message cases took the worst case from about 8980 to 9170. Keep it under the 10,000
-        # characters of a hook's output (projects.BUDGET_MAX).
-        self.assertLess(len(normalized), 9400)
+        # characters of a hook's output (projects.BUDGET_MAX). B1546: the Not checked rule took it to about 9615.
+        self.assertLess(len(normalized), 9700)
         self.assertIn('Autonomy level 5', text)
         self.assertIn('second advisor (Codex, GPT New (latest), high effort)', text)
         self.assertIn('The user saved answers', text)

@@ -109,6 +109,10 @@ URGENT = ('When you ask the user or wait for the user (a question, a plan approv
           'now: production is down or broken for users, a security issue, data or money at risk, or a deadline today; '
           'the notification then shows the Urgent line. A question that only pauses this task (a choice, a priority, '
           'a follow-up with another person) is not urgent: write "Needs you: yes" without the Urgent line.')
+# B1546 (Mak 2026-12-18): a partial audit must never read as a full one. Tether shows the line in red.
+NOT_CHECKED = ('If a check, audit, review or test you were asked for covers only part of its scope, or you read a source only '
+               'as a summary, put a line near the top that starts with "Not checked:". Name what you skipped, with "checked N '
+               'of M" when you can count it. Tether shows it in red. Leave it out when you checked everything.')
 DECISIONS = ('The user saved answers for this project in {path}. Reuse one only when it answers the same question; '
              'if in doubt, ask.')
 LAST = 'Do not change the level. The user sets it in Tether.'
@@ -340,6 +344,7 @@ def rules(resolved, pid=None, agent='claude', prompt='', helper=False, tab_advis
     lines.append(SAFETY)
     lines.append(FINAL_LINE)
     lines.append(URGENT)  # every level: Tether reads the Needs you line to notify the user
+    lines.append(NOT_CHECKED)  # every level and agent: Tether marks partial coverage in red
     if level >= 3 and pid is not None:
         try:
             if decisions.entries(pid):

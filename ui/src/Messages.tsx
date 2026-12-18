@@ -9,7 +9,7 @@ import { shellCommand } from './shellCommand'
 import { copyText } from './clipboard'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { Blocks, CalendarClock, RefreshCw, Clock3, Layers, Check, Copy, Share, ChevronRight, X, MessageSquare, MessageSquareReply, MessageCircleQuestion, Info, ShieldAlert, Square, Play, Eye, ClipboardPlus, Radio } from 'lucide-react'
+import { Blocks, CalendarClock, RefreshCw, Clock3, Layers, Check, Copy, Share, ChevronRight, X, MessageSquare, MessageSquareReply, MessageCircleQuestion, Info, ShieldAlert, Square, Play, Eye, ClipboardPlus, Radio, TriangleAlert } from 'lucide-react'
 import { MessagePrimitive } from '@assistant-ui/react'
 import type { ThreadMessageLike } from '@assistant-ui/react'
 import { MarkdownTextPrimitive } from '@assistant-ui/react-markdown'
@@ -23,6 +23,7 @@ import { ToolGroup } from './ToolGroup'
 import { SentContent, sentContent } from './SentImages'
 import { InlineCode, Link, remarkPaths } from './MediaLink'
 import { remarkTabs } from './tabLinks'
+import { notCheckedText, remarkNotChecked, separateNotChecked } from './notChecked'
 import { canReadAloud, speak, stopSpeaking, useReadAloudHeld, useSpeaking } from './speech'
 import { RateButtons } from './ReplyFeedback'
 
@@ -230,11 +231,13 @@ function reviewHead(review: Review): { title: string; meta: React.ReactNode; ope
 function ReviewCard({ id, review, action }: { id: string; review: Review; action?: ReactNode }) {
   const preview = review.reply.split('\n').find(line => line.trim())?.replace(/^#+\s*/, '')
   const { title, meta, open } = reviewHead(review)
+  const skipped = notCheckedText(review.reply)
   const Icon = review.kind === 'approved' ? Check : Eye
   return <details className={`peer-message review-message review-${review.kind}`} data-msg-id={id} open={open}>
     <summary><Icon size={15} /><strong>{title}</strong>{review.last && <span className="badge">Last round</span>}<span className="peer-preview">{preview}</span><ChevronRight size={15} /></summary>
     <p className="review-meta">{meta}</p>
     {review.terms && <p className="review-meta review-terms">{review.terms.map((part, index) => part.code ? <code key={index}>{part.text}</code> : part.text)}</p>}
+    {skipped && <p className="not-checked not-checked-line" role="note"><TriangleAlert size={15} aria-hidden="true" /><span><strong>Not checked:</strong> <Linked text={skipped} /></span></p>}
     <div className="review-quote"><Linked text={review.reply} /></div>
     {action}
     {review.transcript && <p className="review-meta review-path" title={review.transcript}>{review.transcript}</p>}
@@ -367,7 +370,12 @@ function QuoteBlock(props: React.ComponentProps<'blockquote'>) {
   const quote = useRef<HTMLQuoteElement>(null)
   return <div className="quote-block"><blockquote ref={quote} {...props} /><CopyButton text={() => quote.current ? visibleText(quote.current) : ''} label="Copy quote" className="copy-chip" /></div>
 }
-export function Markdown() { return <MarkdownTextPrimitive remarkPlugins={[remarkGfm, remarkPaths, remarkTabs]} smooth={false} components={{ CodeHeader, code: InlineCode, a: Link, blockquote: QuoteBlock }} /> }
+// B1546: "Not checked:" and the list below it (notChecked.ts). Red, with an icon and a label, so it never reads as plain prose.
+function NotCheckedNote({ className, children, ...props }: React.ComponentProps<'aside'>) {
+  if (className !== 'not-checked') return <aside className={className} {...props}>{children}</aside>
+  return <aside className="not-checked" role="note" {...props}><div className="not-checked-label"><TriangleAlert size={15} aria-hidden="true" />Not checked</div>{children}</aside>
+}
+export function Markdown() { return <MarkdownTextPrimitive remarkPlugins={[remarkGfm, remarkNotChecked, remarkPaths, remarkTabs]} preprocess={separateNotChecked} smooth={false} components={{ CodeHeader, code: InlineCode, a: Link, blockquote: QuoteBlock, aside: NotCheckedNote }} /> }
 export const convertMessage = (message: ChatMessage): ThreadMessageLike => ({
   id: message.id, role: message.role, content: message.text,
   metadata: { custom: { kind: message.kind, title: message.title, count: message.count, tools: message.tools, advisor: message.advisor, text: message.text, source: message.source, legacy: message.legacy, tabs: message.tabs, prompt: message.prompt, sender: message.sender, unavailable: message.unavailable, time: message.time, worked: message.worked_ms, images: message.images, imageKey: message.image_key,

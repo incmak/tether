@@ -629,11 +629,47 @@ function showNotice(text, transient = false) {
 }
 const nearBottom = () => document.documentElement.scrollHeight - (scrollY + innerHeight) < 220;
 function bottom() { scrollTo({top: document.documentElement.scrollHeight, behavior: 'instant'}); latest.hidden = true; }
-function format(container, text, foldCode = false) {
+// B1546: a reply line that starts with "Not checked:", and the list below it, shows as a red callout (ui/src/notChecked.ts).
+const NOT_CHECKED_LINE = /^ {0,3}(?:\*\*|__)?Not checked(?:\*\*|__)?\s*:/i, NOT_CHECKED_START = /^\s*Not checked\s*:\s*/i;
+function separateNotChecked(text) {
+  let fence = '';
+  return text.split('\n').flatMap((line, at, lines) => {
+    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (match) {
+      if (!fence) fence = match[1]; else if (match[1].startsWith(fence) && !match[2].trim()) fence = '';
+    } else if (!fence && at > 0 && lines[at - 1].trim() && NOT_CHECKED_LINE.test(line)) return ['', line];
+    return [line];
+  }).join('\n');
+}
+function markNotChecked(block) {
+  for (const p of [...block.querySelectorAll('p')]) {
+    const first = p.firstChild;
+    if (first?.nodeType === Node.TEXT_NODE && NOT_CHECKED_START.test(first.data)) first.data = first.data.replace(NOT_CHECKED_START, '');
+    else if (first?.matches?.('strong, em') && /^\s*Not checked\s*:?\s*$/i.test(first.textContent)) {
+      const after = first.nextSibling;
+      if (!/:\s*$/.test(first.textContent) && !(after?.nodeType === Node.TEXT_NODE && /^\s*:/.test(after.data))) continue;
+      first.remove();
+      if (p.firstChild?.nodeType === Node.TEXT_NODE) p.firstChild.data = p.firstChild.data.replace(/^\s*:?\s*/, '');
+      if (p.firstChild?.nodeName === 'BR') p.firstChild.remove();
+    } else continue;
+    const note = document.createElement('div'), label = document.createElement('div'), icon = document.createElement('span');
+    note.className = 'not-checked'; note.setAttribute('role', 'note');
+    label.className = 'not-checked-label'; icon.textContent = '⚠'; icon.setAttribute('aria-hidden', 'true');
+    label.append(icon, ' Not checked');
+    p.before(note);
+    const bare = !p.textContent.trim(), next = p.nextElementSibling;
+    note.append(label);
+    if (bare) p.remove(); else note.append(p);
+    let follow = bare ? next : note.nextElementSibling;
+    if (bare && follow?.matches('p')) { note.append(follow); follow = note.nextElementSibling; }
+    if (follow?.matches('ul, ol')) note.append(follow);
+  }
+}
+function format(container, text, foldCode = false, notChecked = false) {
   const block = document.createElement('div');
   block.className = 'markdown';
   if (window.marked && window.DOMPurify) {
-    const html = marked.parse(text, {gfm: true, breaks: false, async: false});
+    const html = marked.parse(notChecked ? separateNotChecked(text) : text, {gfm: true, breaks: false, async: false});
     block.innerHTML = DOMPurify.sanitize(html, {USE_PROFILES: {html: true},
       FORBID_TAGS: ['img', 'style', 'form', 'iframe', 'object', 'embed', 'video', 'audio']});
     // Prose must stay visible even when the original Markdown contains details.
@@ -652,6 +688,7 @@ function format(container, text, foldCode = false) {
         pre.replaceWith(details); details.append(summary, pre);
       }
     }
+    if (notChecked) markNotChecked(block);
     for (const link of block.querySelectorAll('a[href]')) {
       link.target = '_blank'; link.rel = 'noopener noreferrer';
     }
@@ -986,7 +1023,7 @@ async function refresh(pushed) {
         details.append(summary, list); article.append(details);
       } else if (message.kind === 'terminal') {
         const output = document.createElement('pre'); output.className = 'terminal-output'; output.textContent = message.text; article.append(output);
-      } else format(article, message.text, agent === 'codex' && message.role === 'assistant');
+      } else format(article, message.text, agent === 'codex' && message.role === 'assistant', message.role === 'assistant' && !message.kind);
       if (existing) existing.element.replaceWith(article);
       else if (next) next.before(article);
       else chat.append(article);
