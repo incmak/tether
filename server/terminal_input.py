@@ -1257,14 +1257,20 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     if short:
         begin = short['begin']  # the reason and the whole command: a wrapped row may start with "Command" or "$ "
     complete = True
+    trust_title = None
     if claude:
         begin, complete = claude_approval_request(lines, start, tops, plan)
         width = max((_terminal_columns(line.rstrip()) for line in lines[max(0, begin - 1):start]
                      if re.fullmatch(r'\s*[─╌]{10,}\s*', line)), default=0)
         if not trust and any(line.strip() for line in lines[question_end:choices[0][0]]):
             complete = False
-        if question in CLAUDE_TRUST_CARDS:
-            complete = claude_trust_request(lines[begin:choices[0][0]], question, width)
+        # The title at the top decides, not the last question: a path or a new warning below it can read as one.
+        body = lines[tops[-1] + 1 if tops else begin:choices[0][0]]
+        trust_title = claude_card_title(body)
+        unnumbered = trust and not any(NUMBERED_ITEM.match(lines[choice[0]]) for choice in choices)
+        older = trust_title.startswith('Accessing workspace:') or 'Quick safety check' in question
+        if {question, trust_title} & set(CLAUDE_TRUST_CARDS) or unnumbered and not older:
+            complete = bool(tops) and claude_trust_request(body, trust_title, width)
     # The card shows the request, not the dialog frame: drop rule lines and the generic question (the card title says it).
     shown = [line for line in lines[begin:choices[0][0]] if not DIALOG_FRAME.match(line)]
     text = re.sub(r'\n{3,}', '\n\n', '\n'.join(shown)).strip()
@@ -1334,8 +1340,8 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     # trust option. The question names files the agent chose, so its words alone never decide this.
     trust_card = bool(trust and (claude or not any(NUMBERED_ITEM.match(lines[c[0]]) for c in choices)) and any(
         re.match(r'(?:Yes, I trust this (?:folder|repository)|Trust)\b', c[2]) for c in choices))
-    if claude and question in CLAUDE_TRUST_CARDS and (
-            {option['text'] for option in options} != {'No, exit', CLAUDE_TRUST_CARDS[question]}):
+    if trust_title in CLAUDE_TRUST_CARDS and (
+            {option['text'] for option in options} != {'No, exit', CLAUDE_TRUST_CARDS[trust_title]}):
         complete = False  # the Yes row must trust exactly what the title names
     if trust_card and claude and footer and footer[0] == 'Tab to amend · Esc to cancel':
         complete = False  # 2.1.346 leads only a permission footer with Tab; the trust card has "enter to confirm"
@@ -1426,6 +1432,17 @@ def claude_approval_request(lines, question, tops, plan):
                       and not CLAUDE_APPROVAL_TITLE.fullmatch(line) for line in lines[begin:question])
 
 
+def claude_card_title(rows):
+    """The first paragraph under the dialog's rule, joined."""
+    title = []
+    for row in rows:
+        if row.strip():
+            title.append(row)
+        elif title:
+            break
+    return joined_lines(title)
+
+
 def claude_trust_request(rows, title, width):
     """Whether the rows between the rule and the first choice are exactly the 2.1.353 trust card: the title, the path
     (a repository card may add "Opened from PATH"), then the known warning. When a path wraps, Claude draws "│ " before
@@ -1438,11 +1455,11 @@ def claude_trust_request(rows, title, width):
         elif blocks[-1]:
             blocks.append([])
     blocks = [block for block in blocks if block]
-    if len(blocks) != 3 or joined_lines(blocks[0]) != title:
+    if not width or title not in CLAUDE_TRUST_CARDS or len(blocks) != 3 or joined_lines(blocks[0]) != title:
         return False
     gutter = blocks[1][0].startswith(' │ ')
     path = [row.rstrip() for row in blocks[1]]
-    if any(row.startswith(' │ ') != gutter for row in path):
+    if any(row.startswith(' │ ') != gutter or not row.startswith(' ') for row in path):
         return False
     texts = [row[3 if gutter else 1:] for row in path]
     opened = 0

@@ -2,6 +2,7 @@
 import unittest_isolated  # noqa: F401
 
 from pathlib import Path
+import re
 import unittest
 
 import permissions_dialog
@@ -268,6 +269,47 @@ class ClaudeApprovalKeysTests(unittest.TestCase):
                 self.assertNotEqual(changed, plain)
                 # Still an approval, so it never falls to the picker, whose Enter would answer it.
                 self.assertEqual(terminal.screen_key_prompt(ENTRY, changed), ('approval', {}))
+
+    def test_353_trust_title_decides_not_a_later_row_that_reads_as_a_question(self):
+        # Review of B1556: a row below the title became the question, and the card's own checks were skipped.
+        folder = 'claude_2.1.353_screens'
+        wide = frame('trust_repository_120.txt', folder)
+        narrow = frame('trust_long_folder_47.txt', folder)
+        warning = 'Files here can run code without asking. Learn more\n'
+        self.assertIn(warning, wide)
+        path = re.compile(r'(?m)(?:^ │ .*\n)+')
+        named = path.sub(lambda _: ' │ /srv/tmp/screens-abcdefgh/some-long-dir-to-\n │ trust-this-folder/sub\n', narrow)
+        self.assertIn('Enter', terminal.approval_keys(approval(named)))  # the words are part of the path
+        wrong_yes = wide.replace('Yes, I trust this repository', 'Yes, I trust this folder')
+        screens = {
+            'extra row after that path': named.replace('folder/sub\n', 'folder/sub\n │ Extra unknown warning row\n'),
+            'title and Yes differ under that path': named.replace('Trust this folder?', 'Trust this repository?'),
+        }
+        for row in ('Do you trust the hooks in this folder?', 'Trust this folder only if you recognize its author.',
+                    'Trust this folder?', 'Trust this repository?'):
+            screens[f'{row} below'] = wide.replace(warning, f'{warning}\n {row}\n')
+            screens[f'{row} below, other Yes'] = wrong_yes.replace(warning, f'{warning}\n {row}\n')
+            screens[f'{row} below, new title'] = screens[f'{row} below'].replace(
+                'Trust this repository?', 'Open this repository?', 1)
+        for name, text in screens.items():
+            with self.subTest(name=name):
+                self.assertEqual(terminal.approval_keys(approval(text)), [])
+                self.assertEqual(terminal.screen_key_prompt(ENTRY, text), ('approval', {}))
+
+    def test_353_trust_card_needs_its_rule_and_indent(self):
+        folder = 'claude_2.1.353_screens'
+        for name in ('trust_folder_120', 'trust_long_folder_47'):
+            rows = frame(f'{name}.txt', folder).splitlines()
+            title = next(i for i, row in enumerate(rows) if row.strip() == 'Trust this folder?')
+            card = '\n'.join(rows[title:])
+            self.assertIn('Enter', terminal.approval_keys(approval('\n'.join(rows))))
+            for above in ('', '● Look at this dialog:\n\n'):
+                with self.subTest(name=name, above=above):
+                    self.assertEqual(terminal.approval_keys(approval(above + card)), [])
+        wide = frame('trust_folder_120.txt', folder)
+        changed = re.sub(r'(?m)^ (?=[/~])', '!', wide, count=1)
+        self.assertNotEqual(changed, wide)
+        self.assertEqual(terminal.approval_keys(approval(changed)), [])
 
     def test_permission_choice_requires_allow_once_first_and_reject_last(self):
         plain = OLD_BASH.replace('1. Yes', '1. Yes, allow once')

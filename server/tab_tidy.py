@@ -106,7 +106,7 @@ def stuck_screen(entry, styled):
 def _screen_refusal(entry, version):
     agent = {'claude': 'Claude Code', 'codex': 'Codex', 'antigravity': 'Antigravity'}.get(entry['agent'], entry['agent'])
     return (f'Tether cannot verify this screen in {agent} {version or "(version unknown)"}. '
-            'It was checked against Claude Code 2.1.337 and Codex 0.172.0.')
+            'It was checked against Claude Code 2.1.353 and Codex 0.172.0.')
 
 
 def _agent_exited(target, run):
