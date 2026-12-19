@@ -624,6 +624,15 @@ CLAUDE_APPROVAL_TITLE = re.compile(
     r"\s*(?:Bash command|Edit file|Read file|Create file|Write file|Command:?|Requesting permission for:|"
     r"Accessing workspace:|Here is Claude's plan:|Ready to code\?)\s*$"
 )
+# The folder-trust card of Claude Code 2.1.353: its title sits directly under the rule and names what Yes trusts. Each
+# title has one Yes row. Earlier versions start with "Accessing workspace:" and ask "Quick safety check".
+CLAUDE_TRUST_CARDS = {
+    'Trust this folder?': 'Yes, I trust this folder',
+    'Trust this repository?': 'Yes, I trust this repository',
+    'Trust this repository and your home folder?': 'Yes, I trust this repository and my home folder',
+}
+CLAUDE_TRUST_BODY = re.compile(r'(?:This is your home folder, so Yes lasts for this session only\. )?'
+                               r'Files here can run code without asking\. Learn more')
 CLAUDE_PLAN_QUESTION = re.compile(r"(?:Claude has written up a plan.*)?Would you like to proceed\?|Ready to code\?", re.I)
 CLAUDE_PERMISSION_QUESTION = re.compile(r'Do you want to proceed\?|Run this command\?|Do you want to (?:make this edit|create) .+\?')
 CLAUDE_APPROVAL_FOOTER = {
@@ -1201,7 +1210,7 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     if not questions:
         return None
     start, question, question_end = questions[-1]
-    trust = bool(re.search(r'Quick safety check|trust.*(?:folder|directory|project)|(?:folder|directory|project).*trust',
+    trust = bool(re.search(r'Quick safety check|^Trust this repository|trust.*(?:folder|directory|project)|(?:folder|directory|project).*trust',
                            question, re.I))
     plan = claude and bool(CLAUDE_PLAN_QUESTION.fullmatch(question))
     choices = []
@@ -1248,12 +1257,20 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     if short:
         begin = short['begin']  # the reason and the whole command: a wrapped row may start with "Command" or "$ "
     complete = True
+    trust_title = None
     if claude:
         begin, complete = claude_approval_request(lines, start, tops, plan)
         width = max((_terminal_columns(line.rstrip()) for line in lines[max(0, begin - 1):start]
                      if re.fullmatch(r'\s*[─╌]{10,}\s*', line)), default=0)
         if not trust and any(line.strip() for line in lines[question_end:choices[0][0]]):
             complete = False
+        # The title at the top decides, not the last question: a path or a new warning below it can read as one.
+        body = lines[tops[-1] + 1 if tops else begin:choices[0][0]]
+        trust_title = claude_card_title(body)
+        unnumbered = trust and not any(NUMBERED_ITEM.match(lines[choice[0]]) for choice in choices)
+        older = trust_title.startswith('Accessing workspace:') or 'Quick safety check' in question
+        if {question, trust_title} & set(CLAUDE_TRUST_CARDS) or unnumbered and not older:
+            complete = bool(tops) and claude_trust_request(body, trust_title, width)
     # The card shows the request, not the dialog frame: drop rule lines and the generic question (the card title says it).
     shown = [line for line in lines[begin:choices[0][0]] if not DIALOG_FRAME.match(line)]
     text = re.sub(r'\n{3,}', '\n\n', '\n'.join(shown)).strip()
@@ -1322,7 +1339,10 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     # Only the folder-trust prompt's own shape skips the request anchor (B679): every row unnumbered and a fixed
     # trust option. The question names files the agent chose, so its words alone never decide this.
     trust_card = bool(trust and (claude or not any(NUMBERED_ITEM.match(lines[c[0]]) for c in choices)) and any(
-        re.match(r'(?:Yes, I trust this folder|Trust)\b', c[2]) for c in choices))
+        re.match(r'(?:Yes, I trust this (?:folder|repository)|Trust)\b', c[2]) for c in choices))
+    if trust_title in CLAUDE_TRUST_CARDS and (
+            {option['text'] for option in options} != {'No, exit', CLAUDE_TRUST_CARDS[trust_title]}):
+        complete = False  # the Yes row must trust exactly what the title names
     if trust_card and claude and footer and footer[0] == 'Tab to amend · Esc to cancel':
         complete = False  # 2.1.346 leads only a permission footer with Tab; the trust card has "enter to confirm"
     # On an Antigravity pane only a chooser in AGY_CHOOSERS takes keys; the trust card goes to the terminal
@@ -1410,6 +1430,47 @@ def claude_approval_request(lines, question, tops, plan):
         return begin, False
     return begin, any(line.strip() and not DIALOG_FRAME.match(line) and not RULE_LINE.match(line)
                       and not CLAUDE_APPROVAL_TITLE.fullmatch(line) for line in lines[begin:question])
+
+
+def claude_card_title(rows):
+    """The first paragraph under the dialog's rule, joined."""
+    title = []
+    for row in rows:
+        if row.strip():
+            title.append(row)
+        elif title:
+            break
+    return joined_lines(title)
+
+
+def claude_trust_request(rows, title, width):
+    """Whether the rows between the rule and the first choice are exactly the 2.1.353 trust card: the title, the path
+    (a repository card may add "Opened from PATH"), then the known warning. When a path wraps, Claude draws "│ " before
+    every path row, and the row above must have had no room for the next word. A card with any other row stays
+    read-only."""
+    blocks = [[]]
+    for row in rows:
+        if row.strip():
+            blocks[-1].append(row)
+        elif blocks[-1]:
+            blocks.append([])
+    blocks = [block for block in blocks if block]
+    if not width or title not in CLAUDE_TRUST_CARDS or len(blocks) != 3 or joined_lines(blocks[0]) != title:
+        return False
+    gutter = blocks[1][0].startswith(' │ ')
+    path = [row.rstrip() for row in blocks[1]]
+    if any(row.startswith(' │ ') != gutter or not row.startswith(' ') for row in path):
+        return False
+    texts = [row[3 if gutter else 1:] for row in path]
+    opened = 0
+    for at in range(1, len(path)):
+        # "Opened from" stands alone on its row when the path after it does not fit; the next row is then checked.
+        place = ' '.join(texts[at:at + 2]) if texts[at] == 'Opened from' else texts[at]
+        if place.startswith(('Opened from /', 'Opened from ~')) and 'repository' in title and not opened:
+            opened = at
+        elif not gutter or _terminal_columns(path[at - 1]) + 1 + _terminal_columns(texts[at].split()[0]) < width:
+            return False
+    return texts[0].startswith(('/', '~')) and bool(CLAUDE_TRUST_BODY.fullmatch(joined_lines(blocks[2])))
 
 
 PLAN_MENU_OPTION = detection_rules.pattern('claude', 'PLAN_MENU_OPTION')
@@ -2193,7 +2254,8 @@ def approval_keys(card):
         return []
     if card['_trust']:
         if set(labels) not in ({'No, exit', 'Yes, I trust this folder'},
-                               {'No, exit', 'Yes, I trust this folder and its repository'}):
+                               {'No, exit', 'Yes, I trust this folder and its repository'},
+                               *({'No, exit', yes} for yes in CLAUDE_TRUST_CARDS.values())):
             return []
     elif card['_plan']:
         # The latest plan chooser ends with a feedback row; the older one also offered "No, keep planning".
@@ -6793,7 +6855,9 @@ AGY_MENU_MORE = re.compile(r'   [↑↓] \d+ more')
 # show (B878 review 3, B1304: a closed list, never free text). A new model or mode refuses with the version hint.
 # Gemini 4 Carbon: Vertex AI test tabs (B1145, carbon_help_settled_w*).
 # Gemini 4 Neon and auto/plan modes: agy 1.5.28 captures (fixtures/antigravity_1.5.28_menus/).
-AGY_KNOWN_MODELS = ('Gemini 4 Hydrogen', 'Gemini 4 Carbon', 'Gemini 4 Neon')
+# Names without the 4, and Helium: agy 1.6.1, live (O1). agy takes the names from its server, so both forms stay.
+AGY_KNOWN_MODELS = ('Gemini 4 Hydrogen', 'Gemini 4 Carbon', 'Gemini 4 Neon',
+                    'Gemini Hydrogen', 'Gemini Carbon', 'Gemini Neon', 'Gemini Helium')
 AGY_KNOWN_EFFORTS = ('low', 'medium', 'high', 'xhigh')
 AGY_KNOWN_MODES = ('', 'accept-edits · ', 'auto · ', 'plan · ')
 AGY_MENU_STATUS = frozenset(f'{mode}{model} · {effort}' for mode in AGY_KNOWN_MODES

@@ -33,9 +33,9 @@ CARDS = ('permission', 'trust')
 KEYS = ['Up', 'Down', 'Enter', 'Escape']
 COMMAND = 'mkdir -p canary-out && true'
 PROMPT = 'Run the canary command'
-APPEAR = {'permission': re.compile(r'Do you want to proceed\?'), 'trust': re.compile(r'trust this folder', re.I)}
+APPEAR = {'permission': re.compile(r'Do you want to proceed\?'), 'trust': re.compile(r'I trust this (?:folder|repository)')}
 # Text that proves the card is the one this check asked for, not any other approval.
-OWN = {'permission': ('Bash command', COMMAND), 'trust': ('Yes, I trust this folder', 'No, exit')}
+OWN = {'permission': ('Bash command', COMMAND), 'trust': ('Yes, I trust this', 'No, exit')}
 OWN_ROW = {'permission': COMMAND, 'trust': 'No, exit'}  # one card row must be exactly this
 TIMEOUT = 30
 

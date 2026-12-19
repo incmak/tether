@@ -71,18 +71,20 @@ def handles(body):
 
 def _claude_trust(plain):
     # A Tether tab shows the shell's launch command above the card, so the card starts at its own rule row:
-    # the last rule directly above "Accessing workspace:". The footer check below makes the card the screen's end.
+    # the last rule directly above "Accessing workspace:" or a 2.1.353 title. The footer check below makes the card the screen's end.
     rows = plain.splitlines()
+    yes_rows = {'Accessing workspace:': 'Yes, I trust this folder', **terminal_input.CLAUDE_TRUST_CARDS}
     start = next((i for i in reversed(range(len(rows) - 1)) if re.fullmatch(r'\s*─{10,}\s*', rows[i])
-                  and rows[i + 1].strip() == 'Accessing workspace:'), None)
+                  and rows[i + 1].strip() in yes_rows), None)
     if start is None:
         return False
+    title = rows[start + 1].strip()
     card = terminal_input.approval('\n'.join(rows[start:]), claude=True)
     return (card and card['_trust'] and card['actionable']
-            and card['text'].startswith('Accessing workspace:\n')
+            and card['text'].startswith(title + '\n')
             and card['_footer'] == 'Enter to confirm · Esc to cancel'
             and len(card['options']) == 2
-            and {option['text'] for option in card['options']} == {'No, exit', 'Yes, I trust this folder'})
+            and {option['text'] for option in card['options']} == {'No, exit', yes_rows[title]})
 
 
 def _agy_trust(plain):
@@ -96,7 +98,10 @@ def _agy_trust(plain):
             and [option['text'].strip() for option in card['options']] == ['Yes, I trust this folder', 'No, exit']
             and 'Do you trust the contents of this project?' in ' '.join(card['text'].split())):
         return False
-    tail = rows[next(i for i, row in enumerate(rows) if row.lstrip('> ') == 'No, exit') + 1:]
+    last = next((i for i, row in enumerate(rows) if row in ('No, exit', '> No, exit')), None)
+    if last is None:
+        return False
+    tail = rows[last + 1:]
     return (tail[:1] == ['↑/↓ Navigate · enter Confirm']
             and (len(tail) == 1 or len(tail) == 2 and ' · ' in tail[1]))
 
@@ -122,7 +127,7 @@ def stuck_screen(entry, styled):
 def _screen_refusal(entry, version):
     agent = {'claude': 'Claude Code', 'codex': 'Codex', 'antigravity': 'Antigravity'}.get(entry['agent'], entry['agent'])
     return (f'Tether cannot verify this screen in {agent} {version or "(version unknown)"}. '
-            'It was checked against Claude Code 2.1.337, Codex 0.172.0 and Antigravity 1.6.1.')
+            'It was checked against Claude Code 2.1.353, Codex 0.172.0 and Antigravity 1.6.1.')
 
 
 def _agent_exited(target, run):

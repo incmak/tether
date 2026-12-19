@@ -1,0 +1,40 @@
+
+ ▐▛███▛█   Claude Code v2.1.353
+▝▜██████▀  Opus 5.5 with medium effort · Claude Ultra
+ ▝▝   ▝▝   ~/probe-repo
+
+
+❯ Screen test. Use the AskUserQuestion tool to ask one question, 'Pick a color', with the options Red and Blue. After 
+  the answer, reply with only the chosen color. Do not read or change any file.
+
+● Answered Claude's questions:
+  ⎿  · Pick a color → Blue
+  ⎿  11 skills available
+
+● Blue
+
+✻ Churned for 3s · done 2:33 AM
+
+❯ /model 
+  ⎿  Kept model as Opus 5.5
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Opus 5.5 | ctx 35% (70k/1000k) | 7d 75% | probe-repo | master
+  ⏵⏵ auto mode on (shift+tab to cycle) · /plan to plan first

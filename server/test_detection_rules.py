@@ -19,7 +19,7 @@ ORIGINALS = [
      r"^[✻✶✽✢·*]\s+[^\W\d_](?:[^\W\d_]|[-'’ ])*…(?:\s*\((?:\d+(?:h|m|s)\b|[↑↓]\s*\d)|\s*$)", 0),
     ('terminal_input', ('common', 'APPROVAL_QUESTION'), 'APPROVAL_QUESTION', (r'^(?:Claude has written up a plan.*Would you like to proceed|Ready to code\?|Quick safety check|'
     r'Run this command\?|Would you like to \w+|Do you want to (?:proceed|allow|approve|make this edit|create)|'
-    r'Do you trust|Trust this (?:folder|directory|project)|Allow access to|Allow this|'
+    r'Do you trust|Trust this (?:folder|directory|project|repository)|Allow access to|Allow this|'
     r'trust.{0,100}(?:folder|directory|project)|(?:folder|directory|project).{0,100}trust)'), re.I),
     ('terminal_input', ('common', 'DIALOG_FRAME'), 'DIALOG_FRAME', (r'^\s*(?:[─━═╌╍┄┅\-_]{3,}|Do you want to proceed\?)\s*$'), 0),
     ('terminal_input', ('common', 'NUMBERED_ITEM'), 'NUMBERED_ITEM', (r'^\s*[>❯›]?\s*\d+[.)]\s+\S'), 0),

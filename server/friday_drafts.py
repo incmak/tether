@@ -353,6 +353,13 @@ def _launch_folder(target, cwd, *, scratch=None):
 
 def _is_trust_dialog(screen, launch_folder):
     lines = [line.strip() for line in screen.splitlines() if line.strip()]
+    for at, title in enumerate(lines):  # Claude Code 2.1.353: a repository card names the repository above the folder
+        yes = terminal_input.CLAUDE_TRUST_CARDS.get(title)
+        if yes and at + 1 < len(lines):
+            path = lines[at + 1].removeprefix('│ ')
+            return ((path == launch_folder or 'repository' in title and path.startswith('/')
+                     and Path(launch_folder).is_relative_to(path))
+                    and any(line.removeprefix('❯ ').strip() == yes for line in lines[at + 2:]))
     try:
         header = lines.index('Accessing workspace:')
     except ValueError:
