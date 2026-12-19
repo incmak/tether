@@ -534,7 +534,7 @@ def _validate_head_file(dir_fd, *, expected_ref=None):
 
 
 def _verify_linked_worktree(worktree_path, wt_fd, wt_identity, *, expected_main=None, expected_branch=None):
-    """Verify a newly created linked worktree on its held open O_DIRECTORY fd and identity.
+    """Verify a linked worktree on its held open O_DIRECTORY fd and identity.
 
     Returns (realpath(wt), realpath(main)) or None on any doubt. Never normalizes git metadata paths
     before traversing them with O_NOFOLLOW, requires exact Git 2.43.0 'gitdir: ' syntax, checks
@@ -1465,7 +1465,7 @@ def verify_worktree(worktree, expected_wt=None, *, dir_fd=None, identity=None,
 
 def session_settings(worktree, *, credential=None, home=None, dir_fd=None, identity=None,
                      expected_main=None, expected_branch=None):
-    """Return {'trustedWorkspaces': [realpath(wt)]} for a newly Tether-created linked worktree whose
+    """Return {'trustedWorkspaces': [realpath(wt)]} for a linked worktree (new, or existing: B1539) whose
     main checkout is trusted in the launch's agy home, or {} on any doubt. Never writes agy files.
 
     Re-checks the held worktree identity and Git linkage AFTER reading agy's trust stores, right before

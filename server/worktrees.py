@@ -4,6 +4,7 @@ import errno
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 
 import worktree_deps
@@ -43,7 +44,7 @@ def info(folder):
 
 
 class Worktree(dict):
-    """A newly created worktree dict (`branch`, `path`, `deps`) that retains an open O_DIRECTORY fd
+    """A worktree dict (`path`; a newly created one also has `branch` and `deps`) that retains an open O_DIRECTORY fd
     and identity metadata (`dir_fd`, `identity`, `main`) until closed by `keeping()` or `close()`."""
 
     def __init__(self, data, *, dir_fd=None, identity=None, main=None):
@@ -63,6 +64,26 @@ class Worktree(dict):
 
     def __del__(self):
         self.close()
+
+
+def hold(folder):
+    """Hold an existing linked worktree open for the agy trust check (B1539), or None when `folder` is not the root of one.
+    antigravity_trust verifies the Git links of the held folder. The caller closes the handle."""
+    fd = None
+    try:
+        if not stat.S_ISREG(os.lstat(os.path.join(folder, '.git')).st_mode):
+            return None
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0))
+        info = os.fstat(fd)
+        if info.st_uid == os.geteuid():
+            held, fd = Worktree({'path': str(folder)}, dir_fd=fd, identity=(info.st_dev, info.st_ino)), None
+            return held
+    except (OSError, TypeError, ValueError):
+        pass
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return None
 
 
 def _create_worktree_dir(base, name):

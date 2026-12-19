@@ -23,6 +23,7 @@ import review_links
 import review_scope
 import sleep_state
 import terminal_input
+import worktrees
 from terminal_input import PROFILE_NAME, UUID, antigravity_command, new_window_after
 
 
@@ -609,6 +610,7 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         agy_hooks.clear_launch(pane, run=run)
         hooks_dir = None
     fallback_notice = None
+    held = None
     try:
         start_head = review_scope.head(folder) if review == 'source' else None
         agent_started = owner is not None or review == 'new'
@@ -623,6 +625,8 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
             if fallback_notice:
                 run([paths.TMUX, 'set-option', '-p', '-t', pane, '@agy_launch_notice', fallback_notice],
                     check=False, capture_output=True, timeout=5)
+            if worktree_handle is None:  # B1539: an existing worktree follows the trust of its main checkout too
+                worktree_handle = held = worktrees.hold(folder)
             if worktree_handle is not None:
                 agy_settings = antigravity_trust.session_settings(worktree_handle, credential=credential, home=agy_home) or None
                 agy_binary = antigravity_trust.session_binary(agy_settings)
@@ -663,6 +667,9 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
             except Exception as close_error:
                 raise RuntimeError(f'{exc} Tether could not close the new pane ({pane}): {close_error}') from close_error
         raise
+    finally:
+        if held is not None:
+            held.close()
     if launch_info is not None and fallback_notice:
         launch_info['fallback_notice'] = fallback_notice
     return pane, name

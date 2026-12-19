@@ -38,6 +38,15 @@ def trust():
     return read('claude_2.1.337_trust', 'trust_80.ansi')
 
 
+def select_no(frame, glyph):
+    return frame.replace('> Yes, I trust', '  Yes, I trust').replace('  No, exit', f'{glyph} No, exit')
+
+
+def agy_trust():
+    # The close reads agy with wrapped rows joined (tmux -J), which keeps the spaces after "No, exit".
+    return read('antigravity_1.6.1_trust', 'trust_120_joined.ansi')
+
+
 def center(name='no_thread_120.ansi'):
     return read('codex_0.172.0_command_center', name)
 
@@ -57,6 +66,9 @@ class StuckScreenTests(unittest.TestCase):
             ('claude', 'claude-trust', 'claude_2.1.337_trust',
              ('trust_50.txt', 'trust_50.ansi', 'trust_80.txt', 'trust_80.ansi',
               'tether_tab_120.txt', 'tether_tab_120.ansi')),
+            ('antigravity', 'agy-trust', 'antigravity_1.6.1_trust',
+             tuple(f'trust_{width}{kind}' for width in (120, 50, 36) for kind in ('.txt', '.ansi', '_joined.ansi'))),
+            ('antigravity', 'agy-trust', 'antigravity_1.5.25_trust', ('trust_120.ansi', 'trust_50.ansi', 'trust_36.ansi')),
             ('claude', 'claude-trust', 'claude_2.1.353_screens',
              ('trust_47.ansi', 'trust_120.txt', 'trust_folder_47.txt', 'trust_home_120.ansi',
               'trust_repository_120.ansi')),
@@ -82,6 +94,7 @@ class StuckScreenTests(unittest.TestCase):
                            ' Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n')
         center_quote = '• ' + center().splitlines()[0] + '\n\n› Continue\n'
         plain_trust = prompt_actions.plain(trust())
+        agy = prompt_actions.plain(read('antigravity_1.6.1_trust', 'trust_120.ansi'))
         self.assertTrue(terminal_input.approval(normal_approval, claude=True)['actionable'])
         for agent, frame in [
                 ('claude', normal_approval),
@@ -101,7 +114,23 @@ class StuckScreenTests(unittest.TestCase):
                 # A real 59-column frame: the URL wraps onto two rows. Tether refuses it (live-checked 2026-12-06).
                 ('codex', signin('narrow_59.ansi')),
                 ('codex', ''),
-                ('antigravity', trust())]:
+                ('antigravity', trust()),
+                ('claude', agy),
+                ('antigravity', ''),
+                ('antigravity', read('antigravity_1.5.25_trust', 'after_yes_120.txt')),
+                ('antigravity', agy.replace('No, exit', 'No, keep going')),
+                ('antigravity', agy.replace('  No, exit\n', '  No, exit\n  Yes, always\n')),
+                ('antigravity', agy.replace('Yes, I trust this folder', 'Yes, I trust this folder forever')),
+                ('antigravity', agy.replace('enter Confirm', 'enter Select')),
+                # A selector this code does not know refuses; it does not raise.
+                ('antigravity', select_no(agy, '❯')),
+                ('antigravity', select_no(agy, '›')),
+                ('antigravity', select_no(agy, '>>>')),
+                ('antigravity', agy.replace('Accessing workspace:', 'Workspace:')),
+                ('antigravity', agy.replace('contents of this project', 'plugins of this project')),
+                # A quoted card in a chat has other rows above it and the input box below it.
+                ('antigravity', '  The prompt says\n' + agy),
+                ('antigravity', agy + '─' * 40 + '\n> \n' + '─' * 40 + '\n? for shortcuts\n')]:
             with self.subTest(agent=agent, frame=frame[:30]):
                 self.assertIsNone(tab_tidy.stuck_screen({'agent': agent}, frame))
 
@@ -348,10 +377,10 @@ class TidyTests(unittest.TestCase):
 
     def first_run(self, agent):
         self.target.update(agent=agent, thread=None, pending_conversation=True,
-                           agent_version='2.1.337' if agent == 'claude' else '0.172.0')
+                           agent_version={'claude': '2.1.337', 'antigravity': '1.6.1'}.get(agent, '0.172.0'))
         self.record.update(helper_thread=None)
-        self.status.return_value = {'state': 'Approval' if agent == 'claude' else 'Input needed'}
-        self.capture.return_value = trust() if agent == 'claude' else center()
+        self.status.return_value = {'state': 'Input needed' if agent == 'codex' else 'Approval'}
+        self.capture.return_value = {'claude': trust, 'antigravity': agy_trust, 'codex': center}[agent]()
 
     def app_signin(self):
         self.target.update(agent='codex', agent_version='0.172.0', codex_binding='open')
@@ -459,9 +488,9 @@ class TidyTests(unittest.TestCase):
         self.assertEqual(self.events[1], 'kill')
         self.assertEqual(self.record_detail('done')['case'], 'crashed')
 
-    def test_owner_and_coordinator_close_verified_first_run_on_both_agents(self):
+    def test_owner_and_coordinator_close_verified_first_run_on_each_agent(self):
         for via in ('owner', 'coordinator'):
-            for agent in ('claude', 'codex'):
+            for agent in ('claude', 'codex', 'antigravity'):
                 with self.subTest(via=via, agent=agent):
                     self.events.clear()
                     self.audit.reset_mock()
