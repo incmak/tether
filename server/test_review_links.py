@@ -8648,6 +8648,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertEqual(review_links.LOSS_TICKS, 30)
         for entries, reason in cases:
             with self.subTest(reason=reason):
+                self.file.write_text('[]')
                 self.add(seen_working=True)
                 link, = self.links()
                 link.update(created=0, worker_thread=WORKER_THREAD, awaiting=True)
@@ -8660,7 +8661,10 @@ class ReviewLinksTests(unittest.TestCase):
                     self.alert.assert_not_called()
                 with patch('review_links.sys.stderr', new_callable=io.StringIO) as stderr:
                     self.observe(entries=entries)
-                self.assertEqual(self.links(), [])
+                self.assertEqual(review_links.reviewed_by(), {})
+                # B1539: only a lost reviewer leaves a notice for the worker.
+                notice = self.lost_notice()
+                self.assertEqual(notice and notice['reason'], reason if reason.startswith('reviewer') else None)
                 self.assertEqual(stderr.getvalue(),
                     f'review link removed: worker=%13 reviewer=%12 name=Fix the bug reason={reason}\n')
                 self.alert.assert_called_once_with('Review link lost',
@@ -8708,6 +8712,126 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertIn('reason=reviewer never started', stderr.getvalue())
         self.alert.assert_called_once_with('Review link lost',
             '“Fix the bug”: reviewer never started. Tether no longer reviews this tab.', '%13')
+
+    def lost_notice(self):
+        """B1539: the pending notice on the worker's cap."""
+        return next((row.get('reviewer_lost') for row in self.rows() if row.get('cap') is True), None)
+
+    def later(self, seconds):
+        real = time.time
+        return own_time(review_links, time=lambda: real() + seconds)
+
+    def worker_texts(self):
+        return [call.args[1] for call in self.send.call_args_list if call.args[0]['id'] == '%13']
+
+    def stuck_reviewer(self):
+        """A reviewer that waits on a startup screen has no conversation. Its link expires while the worker works."""
+        self.add(reviewer_thread=None, worker_thread=WORKER_THREAD, seen_working=True)
+        self.reviewer['thread'] = None
+        with self.later(review_links.START_WAIT + 1), patch('review_links.sys.stderr', new_callable=io.StringIO):
+            self.observe(**{'%13': 'Working'})
+        self.assertEqual(review_links.reviewed_by(), {})
+
+    def test_worker_is_told_once_that_its_reviewer_never_started(self):
+        self.stuck_reviewer()
+        self.assertEqual(self.lost_notice()['reason'], 'reviewer never started')
+        with self.later(review_links.START_WAIT + 60):
+            self.observe()
+            self.assertEqual(self.worker_texts(), [])  # the worker is in a turn
+            self.observe(**{'%13': 'Idle'})
+            self.observe()
+            self.observe()
+        text, = self.worker_texts()
+        self.assertIn('[Tether review] Reviewer tab %12 no longer reviews this tab: it started no conversation', text)
+        self.assertIn('do not push, deploy or merge', text)
+        self.assertIn('agent_tab_cli.py start --reviews-me', text)
+        self.assertNotIn('\n', text)
+        self.assertIsNone(review_links._relay_source(text))
+        self.assertIsNone(self.lost_notice())
+
+    def test_reviewer_started_in_the_notice_turn_gets_the_finished_work(self):
+        self.stuck_reviewer()
+        with self.later(review_links.START_WAIT + 60):
+            self.observe(**{'%13': 'Idle'})
+            self.assertEqual(len(self.worker_texts()), 1)
+            self.send.reset_mock()
+            self.request_send = Mock(side_effect=lambda entry, text, state, **guard: guard['ready']())
+            self.turn_source = lambda entry: 'tether'
+            self.reviewer['thread'] = THREAD
+            self.bind()
+            self.observe(**{'%13': 'Working'})
+            self.add(reviewer_thread=None, worker_thread=WORKER_THREAD, seen_working=True, reset=False)
+            self.observe(**{'%13': 'Working'})
+            self.observe(**{'%13': 'Idle'})
+        link, = self.links()
+        self.assertTrue(link['awaiting'])
+        self.assertEqual(link['review_commit'], self.HASH)
+
+    def test_closed_reviewer_tells_the_worker_only_while_a_review_is_open(self):
+        def told(closer='%77', **fields):
+            self.add(worker_thread=WORKER_THREAD)
+            rows = self.rows()
+            next(row for row in rows if row.get('reviewer')).update(fields)
+            self.file.write_text(json.dumps(rows))
+            with review_links.audit.acting('agent-cli', pane=closer):
+                review_links.close('%12')
+            return self.lost_notice() is not None
+
+        answered = dict(last_review_request='0123abcd')
+        self.assertTrue(told())  # never asked
+        self.assertTrue(told(closer=None))
+        self.assertTrue(told(**answered, awaiting=True, request_id='0123abcd'))
+        self.assertTrue(told(**answered, findings_open=True))
+        self.assertFalse(told(**answered))
+        self.assertFalse(told(closer='%13'))  # the worker closed it
+
+    def test_closed_reviewer_notice_waits_and_a_new_link_or_undo_drops_it(self):
+        self.add(worker_thread=WORKER_THREAD)
+        snapshot = review_links.capture_close('%12')
+        review_links.close('%12')
+        self.observe(entries=[self.worker])
+        self.assertEqual(self.worker_texts(), [])
+        self.assertTrue(review_links.restore_close([snapshot], {'%12': ('%21', THREAD)}, {'%13': WORKER_THREAD}))
+        self.assertIsNone(self.lost_notice())
+        self.assertEqual(review_links.reviewed_by(), {'%13': ['%21']})
+        review_links.close('%21')
+        self.assertIsNotNone(self.lost_notice())
+        self.add(worker_thread=WORKER_THREAD, reset=False)
+        self.assertIsNone(self.lost_notice())
+        self.add(worker_thread=WORKER_THREAD)
+        self.assertTrue(review_links.remove('%13'))  # an explicit stop stays silent
+        self.assertIsNone(self.lost_notice())
+
+    def test_lost_reviewer_notice_retries_a_refused_send_and_names_the_remaining_reviewer(self):
+        self.add(worker_thread=WORKER_THREAD)
+        self.add(worker_thread=WORKER_THREAD, reviewer='%21', reviewer_thread=WORKER_THREAD, reset=False)
+        review_links.close('%12')
+        self.send.return_value = False
+        with self.later(review_links.GRACE + 1):
+            self.observe(entries=[self.worker])
+            self.assertIsNotNone(self.lost_notice())
+            self.send.return_value = None
+            self.observe(entries=[self.worker])
+        self.assertIn('Still linked: reviewer tab %21.', self.worker_texts()[-1])
+        self.assertNotIn('start --reviews-me', self.worker_texts()[-1])
+        self.assertIsNone(self.lost_notice())
+
+    def test_lost_reviewer_notice_is_dropped_at_the_round_limit(self):
+        self.capped_worker()
+        review_links.close('%12')
+        self.assertIsNotNone(self.lost_notice())
+        with self.later(review_links.GRACE + 1):
+            self.observe(entries=[self.worker])
+        self.assertEqual(self.worker_texts(), [])
+        self.assertIsNone(self.lost_notice())
+
+    def test_malformed_lost_reviewer_notice_is_dropped(self):
+        good = {'reviewer': '%12', 'reason': review_links.CLOSED_REASON, 'at': 1.0}
+        cap = {'cap': True, 'worker': '%13', 'worker_thread': WORKER_THREAD, 'name': 'x'}
+        self.assertEqual(review_links._sanitize({**cap, 'reviewer_lost': good})['reviewer_lost'], good)
+        for bad in (True, {}, {**good, 'reviewer': 'x'}, {**good, 'reason': 'words from a screen'},
+                    {**good, 'reason': []}, {**good, 'at': None}):
+            self.assertNotIn('reviewer_lost', review_links._sanitize({**cap, 'reviewer_lost': bad}), bad)
 
     def test_pause_alerts_once_and_explicit_remove_does_not_alert(self):
         self.add(seen_working=True)

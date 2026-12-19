@@ -34,7 +34,7 @@ import undo
 import undo_store
 
 SHELLS = ('zsh', 'bash', 'sh', 'dash', 'fish', 'ksh', 'tcsh')
-FIRST_RUN = ('claude-trust', 'codex-command-center')
+FIRST_RUN = ('claude-trust', 'agy-trust', 'codex-command-center')
 NO_AUTHORITY = 'That tab is not a helper of this tab, and this tab is not the coordinator of its session.'
 ENDED = 'That session has ended. Select another tab.'
 ERRORS = (*undo.CLOSE_ERRORS, projects.ProjectError)
@@ -85,11 +85,29 @@ def _claude_trust(plain):
             and {option['text'] for option in card['options']} == {'No, exit', 'Yes, I trust this folder'})
 
 
+def _agy_trust(plain):
+    # Agy draws the card on its own screen (B1539): the card's title is the first row, and only the footer and, since
+    # 1.6, one status row follow the options.
+    rows = [row.strip() for row in plain.splitlines() if row.strip()]
+    if not rows or rows[0] != 'Accessing workspace:':
+        return False
+    card = terminal_input.approval(plain)
+    if not (card and card['_trust'] and card['actionable']
+            and [option['text'].strip() for option in card['options']] == ['Yes, I trust this folder', 'No, exit']
+            and 'Do you trust the contents of this project?' in ' '.join(card['text'].split())):
+        return False
+    tail = rows[next(i for i, row in enumerate(rows) if row.lstrip('> ') == 'No, exit') + 1:]
+    return (tail[:1] == ['↑/↓ Navigate · enter Confirm']
+            and (len(tail) == 1 or len(tail) == 2 and ' · ' in tail[1]))
+
+
 def stuck_screen(entry, styled):
     plain = prompt_actions.plain(styled)
     agent = entry['agent']
     if agent == 'claude' and _claude_trust(plain):
         kind = 'claude-trust'
+    elif agent == 'antigravity' and _agy_trust(plain):
+        kind = 'agy-trust'
     elif agent == 'codex' and (center := codex_command_center.parse(styled, allow_clipped=True)) and (
             center['state'] == 'list' and center['back'] is False):
         kind = 'codex-command-center'
@@ -104,7 +122,7 @@ def stuck_screen(entry, styled):
 def _screen_refusal(entry, version):
     agent = {'claude': 'Claude Code', 'codex': 'Codex', 'antigravity': 'Antigravity'}.get(entry['agent'], entry['agent'])
     return (f'Tether cannot verify this screen in {agent} {version or "(version unknown)"}. '
-            'It was checked against Claude Code 2.1.337 and Codex 0.172.0.')
+            'It was checked against Claude Code 2.1.337, Codex 0.172.0 and Antigravity 1.6.1.')
 
 
 def _agent_exited(target, run):
