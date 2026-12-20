@@ -496,7 +496,9 @@ The server log names both paths.
 
 `TETHER_FRIDAY_PORT`, `TETHER_LLM_URL`, and `TETHER_FRIDAY_MODELS` override the worker defaults.
 `TETHER_FRIDAY_URL` sets the server's signaling proxy destination.
-Set `TETHER_FRIDAY_BRAIN=gemini` for Vertex AI; `local` is the default. STT, VAD, Smart Turn, and TTS stay local.
+Set `TETHER_FRIDAY_BRAIN=claude` for Claude through the Anthropic API, or `gemini` for Vertex AI; `local` is the default. STT, VAD, Smart Turn, and TTS stay local.
+The Claude brain needs the `anthropic` package in the venv (`uv pip install --python ~/.local/share/tether/friday-venv/bin/python anthropic`) and `ANTHROPIC_API_KEY` in `~/.config/tether/friday.env` (mode 600).
+It drives both in-app Friday and urgent calls. `TETHER_FRIDAY_CLAUDE_MODEL` defaults to `claude-haiku-5-5`; `TETHER_FRIDAY_CLAUDE_EFFORT` is `low` (default), `medium`, or `high`.
 `TETHER_FRIDAY_GCP_PROJECT` uses the ADC project if unset; `TETHER_FRIDAY_GEMINI_MODEL` defaults to `google/gemini-3.5-flash-lite`.
 `TETHER_FRIDAY_GEMINI_EFFORT` defaults to `low`; `default` omits it. `TETHER_FRIDAY_VAD_STOP` defaults to 0.5 seconds with Smart Turn.
 Use [`gcloud auth application-default login`](https://docs.cloud.google.com/sdk/gcloud/reference/auth/application-default/login) for credentials. The service reads optional settings from `~/.config/tether/friday.env`.

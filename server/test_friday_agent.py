@@ -900,8 +900,29 @@ class FridayRulesTests(unittest.TestCase):
         brain = friday.brain_config(env | {'TETHER_FRIDAY_GCP_PROJECT': 'explicit-project'}, 'adc-project')
         self.assertIn('/projects/explicit-project/', brain.base_url)
 
+    def test_claude_brain_defaults_and_overrides(self):
+        brain = friday.brain_config({'TETHER_FRIDAY_BRAIN': 'claude'})
+        self.assertEqual((brain.kind, brain.model, brain.base_url, brain.max_tokens),
+                         ('claude', 'claude-haiku-5-5', None, 1024))
+        self.assertEqual(brain.extra, {'thinking': {'type': 'disabled'}, 'output_config': {'effort': 'low'}})
+        brain = friday.brain_config({'TETHER_FRIDAY_BRAIN': 'claude', 'TETHER_FRIDAY_CLAUDE_MODEL': 'claude-test',
+                                     'TETHER_FRIDAY_CLAUDE_EFFORT': 'high'})
+        self.assertEqual((brain.model, brain.extra['output_config']), ('claude-test', {'effort': 'high'}))
+
+    def test_claude_needs_key_and_never_shows_it(self):
+        with self.assertRaisesRegex(ValueError, '^Claude needs ANTHROPIC_API_KEY in ~/.config/tether/friday.env.$'):
+            friday.load_brain({'TETHER_FRIDAY_BRAIN': 'claude', 'ANTHROPIC_API_KEY': '  '})
+        brain, auth = friday.load_brain({'TETHER_FRIDAY_BRAIN': 'claude', 'ANTHROPIC_API_KEY': ' sk-ant-secret\n'})
+        self.assertEqual((brain.kind, auth.key, auth.refresh_ok), ('claude', 'sk-ant-secret', True))
+        self.assertEqual(asyncio.run(auth.token()), 'sk-ant-secret')
+        self.assertNotIn('secret', repr(auth) + str(auth))
+        exc = SimpleNamespace(body={'message': 'bad key sk-ant-api03-Ab_c-9 here'})
+        self.assertEqual(friday.provider_error_detail(exc, ''), 'bad key [REDACTED] here')
+
     def test_invalid_brain_settings(self):
-        for env, error in [({'TETHER_FRIDAY_BRAIN': 'other'}, 'TETHER_FRIDAY_BRAIN'),
+        for env, error in [({'TETHER_FRIDAY_BRAIN': 'other'}, 'local, claude, or gemini'),
+                           ({'TETHER_FRIDAY_BRAIN': 'claude', 'TETHER_FRIDAY_CLAUDE_EFFORT': 'max'},
+                            'TETHER_FRIDAY_CLAUDE_EFFORT'),
                            ({'TETHER_FRIDAY_BRAIN': 'gemini'}, 'TETHER_FRIDAY_GCP_PROJECT'),
                            ({'TETHER_FRIDAY_BRAIN': 'gemini', 'TETHER_FRIDAY_GCP_PROJECT': 'test-project',
                              'TETHER_FRIDAY_GEMINI_EFFORT': 'other'}, 'TETHER_FRIDAY_GEMINI_EFFORT')]:
@@ -10681,6 +10702,123 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(request['reasoning_effort'], 'low')
             finally:
                 await service._client.close()
+
+    def claude_service(self):
+        brain, auth = friday.load_brain({'TETHER_FRIDAY_BRAIN': 'claude', 'ANTHROPIC_API_KEY': 'sk-ant-test'})
+        models = friday.Models.__new__(friday.Models)
+        models.brain, models.auth, models.warmup_tasks = brain, auth, set()
+        session = SimpleNamespace(models=models, prepare_messages=lambda m: m, offline_notice=AsyncMock())
+        return self.rt.FridayLLM(session, brain), session
+
+    @unittest.skipUnless(importlib.util.find_spec('anthropic'), 'anthropic is only installed in the Friday venv')
+    async def test_claude_request_maps_openai_params(self):
+        from pipecat.processors.aggregators.llm_context import LLMContext
+        service, _ = self.claude_service()
+        try:
+            self.assertIsInstance(service._client, friday.ClaudeChatClient)
+            self.assertEqual(service._client.api_key, 'sk-ant-test')
+            messages = friday.llm_prefix()['messages'] + [
+                {'role': 'user', 'content': 'List tabs'},
+                {'role': 'assistant', 'content': None, 'tool_calls': [{'id': 'call_1', 'type': 'function',
+                    'function': {'name': 'list_tabs', 'arguments': '{}'}}]},
+                {'role': 'tool', 'tool_call_id': 'call_1', 'content': '{"tabs": []}'}]
+            service._compose_system_instruction()
+            params = await service.get_llm_adapter().get_llm_invocation_params(
+                LLMContext(messages), convert_developer_to_user=not service.supports_developer_role)
+            params['tools'] = [{'type': 'function', 'function': {'name': 'list_tabs', 'description': 'List tabs.',
+                                                                 'parameters': {'type': 'object', 'properties': {}}}}]
+            params['tool_choice'] = 'auto'
+            request = await friday.claude_request(service.build_chat_completion_params(params))
+            self.assertEqual(set(request), {'model', 'max_tokens', 'messages', 'stream', 'thinking', 'output_config',
+                                            'system', 'tools', 'tool_choice'})
+            self.assertEqual((request['model'], request['max_tokens'], request['stream']), ('claude-haiku-5-5', 1024, True))
+            self.assertEqual(request['thinking'], {'type': 'disabled'})
+            self.assertEqual(request['output_config'], {'effort': 'low'})
+            self.assertEqual(request['tools'], [{'name': 'list_tabs', 'description': 'List tabs.',
+                                                 'input_schema': {'type': 'object', 'properties': {}}}])
+            self.assertEqual(request['tool_choice'], {'type': 'auto'})
+            self.assertTrue(request['system'])
+            roles = [m['role'] for m in request['messages']]
+            self.assertEqual(roles[-2:], ['assistant', 'user'])
+            self.assertEqual(request['messages'][-2]['content'][-1]['type'], 'tool_use')
+            self.assertEqual(request['messages'][-1]['content'][0]['type'], 'tool_result')
+        finally:
+            await service._client.close()
+
+    @unittest.skipUnless(importlib.util.find_spec('anthropic'), 'anthropic is only installed in the Friday venv')
+    async def test_claude_stream_becomes_openai_chunks(self):
+        from anthropic.types import (InputJSONDelta, Message, MessageDeltaUsage, RawContentBlockDeltaEvent,
+            RawContentBlockStartEvent, RawContentBlockStopEvent, RawMessageDeltaEvent, RawMessageStartEvent,
+            RawMessageStopEvent, TextBlock, TextDelta, ToolUseBlock, Usage)
+        from anthropic.types.raw_message_delta_event import Delta
+        usage = Usage(input_tokens=10, output_tokens=1, cache_read_input_tokens=90, cache_creation_input_tokens=5)
+        events = [
+            RawMessageStartEvent(type='message_start', message=Message(id='msg_1', type='message', role='assistant',
+                model='claude-haiku-5-5', content=[], stop_reason=None, stop_sequence=None, usage=usage)),
+            RawContentBlockStartEvent(type='content_block_start', index=0, content_block=TextBlock(type='text', text='')),
+            RawContentBlockDeltaEvent(type='content_block_delta', index=0, delta=TextDelta(type='text_delta', text='On it.')),
+            RawContentBlockStopEvent(type='content_block_stop', index=0),
+            RawContentBlockStartEvent(type='content_block_start', index=1, content_block=ToolUseBlock(
+                type='tool_use', id='toolu_1', name='list_tabs', input={})),
+            RawContentBlockDeltaEvent(type='content_block_delta', index=1, delta=InputJSONDelta(
+                type='input_json_delta', partial_json='{"all"')),
+            RawContentBlockDeltaEvent(type='content_block_delta', index=1, delta=InputJSONDelta(
+                type='input_json_delta', partial_json=': true}')),
+            RawContentBlockStopEvent(type='content_block_stop', index=1),
+            RawMessageDeltaEvent(type='message_delta', delta=Delta(stop_reason='tool_use', stop_sequence=None),
+                                 usage=MessageDeltaUsage(output_tokens=7)),
+            RawMessageStopEvent(type='message_stop')]
+
+        class Stream:
+            closed = False
+            async def __aiter__(self):
+                for event in events:
+                    yield event
+            async def close(self):
+                Stream.closed = True
+
+        service, _ = self.claude_service()
+        try:
+            with patch.object(service._client.client.messages, 'create', AsyncMock(return_value=Stream())) as create:
+                chunks = [c async for c in await service._client.chat.completions.create(
+                    model='claude-haiku-5-5', max_tokens=1024, messages=[{'role': 'user', 'content': 'Hi'}])]
+            self.assertTrue(create.await_args.kwargs['stream'])
+            self.assertTrue(Stream.closed)
+            self.assertEqual(chunks[0].choices[0].delta.content, 'On it.')
+            first, *rest = [c.choices[0].delta.tool_calls[0] for c in chunks[1:-1]]
+            self.assertEqual((first.index, first.id, first.function.name, first.function.arguments),
+                             (0, 'toolu_1', 'list_tabs', ''))
+            self.assertEqual(''.join(call.function.arguments for call in rest), '{"all": true}')
+            self.assertTrue(all(call.index == 0 and call.id is None for call in rest))
+            final = chunks[-1]
+            self.assertEqual((final.choices, final.model), ([], 'claude-haiku-5-5'))
+            self.assertEqual((final.usage.prompt_tokens, final.usage.completion_tokens,
+                              final.usage.prompt_tokens_details.cached_tokens), (105, 7, 90))
+        finally:
+            await service._client.close()
+
+    @unittest.skipUnless(importlib.util.find_spec('anthropic'), 'anthropic is only installed in the Friday venv')
+    async def test_claude_auth_error_goes_offline_and_hides_key(self):
+        import anthropic
+        import httpx
+        from pipecat.processors.aggregators.llm_context import LLMContext
+        service, session = self.claude_service()
+        response = httpx.Response(401, request=httpx.Request('POST', 'https://api.anthropic.com/v1/messages'))
+        error = anthropic.AuthenticationError('invalid x-api-key sk-ant-test', response=response,
+                                              body={'message': 'invalid x-api-key sk-ant-test'})
+        try:
+            self.assertTrue(await session.models.llm_health())
+            stderr = io.StringIO()
+            with patch.object(self.rt.OpenAILLMService, '_process_context', AsyncMock(side_effect=error)), \
+                    redirect_stderr(stderr):
+                await service._process_context(LLMContext([{'role': 'user', 'content': 'Hello'}]))
+            self.assertFalse(session.models.auth.refresh_ok)
+            self.assertFalse(await session.models.llm_health())
+            session.offline_notice.assert_awaited_once()
+            self.assertIn('Friday LLM error: 401 ', stderr.getvalue())
+            self.assertNotIn('sk-ant-test', stderr.getvalue())
+        finally:
+            await service._client.close()
 
     def gemini_models(self, credentials):
         models = friday.Models.__new__(friday.Models)
