@@ -2392,6 +2392,11 @@ def codex_metrics(config, reported_usage, model='', effort='', credits=None, *, 
         newest['windows']
     except (OSError, ValueError, KeyError, TypeError):
         newest = None
+    live = plan_usage.latest('codex')
+    if live and live['windows'] and live['reported_at'] > ((plan_usage.epoch(newest.get('reported_at')) or 0) if newest else 0):
+        # A turn under a model's own limit writes no account-wide figure (account_rates), so the saved file can stay
+        # days old while the sidebar's live check is current. The tab rings show the same newest report.
+        newest = {'windows': live['windows'], 'reported_at': live['reported_at']}
     if windows and newest and newest['windows'] and (plan_usage.epoch(newest.get('reported_at')) or 0) > (plan_usage.epoch(reported) or 0):
         # An idle tab still holds the report from its last turn, maybe days old. The newest report wins, for the saved
         # file and for this tab's allowance rings; the context ring stays this tab's own.

@@ -2394,10 +2394,38 @@ class CodexMetricsTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.rates = patch.object(server, 'RATES_FILE', Path(self.directory.name) / 'rates.json')
         self.rates.start()
+        self.cache = patch.object(paths, 'CACHE', Path(self.directory.name) / 'cache')  # the live plan-usage report
+        self.cache.start()
 
     def tearDown(self):
+        self.cache.stop()
         self.rates.stop()
         self.directory.cleanup()
+
+    def test_a_newer_live_check_replaces_an_old_saved_figure(self):
+        # Recent turns ran under a model's own limit, so the saved file is days old and from the last weekly period.
+        # The app-server check behind the sidebar is newer: the tab rings must show it too.
+        old = [{'label': '168h', 'percent': 80.0, 'resets_at': '2099-01-02T00:00:00Z'}]
+        server.RATES_FILE.write_text(json.dumps({'windows': old, 'reported_at': '2026-11-10T02:35:00Z'}))
+        now = time.time()
+        live = {'windows': [{'label': '5h', 'percent': 4.0, 'resets_at': now + 3600, 'period': 'five_hour'},
+                            {'label': '7d', 'percent': 12.0, 'resets_at': now + 86400, 'period': 'weekly'}],
+                'reported_at': now, 'source': 'live'}
+        (paths.CACHE / 'plan-usage').mkdir(parents=True)
+        (paths.CACHE / 'plan-usage' / 'codex.json').write_text(json.dumps(live))
+        with patch.object(server, 'capture', return_value=''):
+            idle = server.codex_metrics({'id': '%1'}, ({'percent': 30.0}, old, '2026-11-09T00:00:00Z'))
+            fresh = server.codex_metrics({'id': '%2'}, None)
+        for report in (idle, fresh):
+            self.assertEqual((report['five_hour']['percent'], report['weekly']['percent']), (4.0, 12.0))
+            self.assertTrue(report['allowance_inherited'])
+        self.assertEqual(idle['context']['percent'], 30.0)
+        # A tab whose own turn is newer than the live check keeps its own figure.
+        mine = [{'label': '168h', 'percent': 13.0, 'resets_at': now + 86400}]
+        with patch.object(server, 'capture', return_value=''):
+            report = server.codex_metrics({'id': '%3'}, ({'percent': 5.0}, mine, now + 60))
+        self.assertEqual(report['weekly']['percent'], 13.0)
+        self.assertFalse(report.get('allowance_inherited'))
 
     def test_fresh_session_reads_context_from_the_footer_and_reuses_saved_allowances(self):
         future = time.time() + 3600
