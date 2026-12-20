@@ -956,8 +956,8 @@ class UnitTests(unittest.TestCase):
             self.assertEqual(out.returncode, 0, out.stderr)
             ctx = json.loads(out.stdout)['hookSpecificOutput']['additionalContext']
             self.assertEqual('## Shared lessons and wins' in ctx, expect_shared, source)
-        # Delivery matches exposure 1:1; duplicate startup for same session_id counts once.
-        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 1)
+        # Delivery matches exposure 1:1: each startup render that shows the text counts (B1475).
+        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 2)
 
         # Codex resume/fork omits the shared section and logs no exposure.
         for argv in (['resume', '--last'], ['fork', '--last']):
@@ -967,11 +967,21 @@ class UnitTests(unittest.TestCase):
         callbacks = []
         args = project_launch.codex_args(PID, [], on_shared=callbacks.append)
         self.assertIn('## Shared lessons and wins', tomllib.loads(args[1])['developer_instructions'])
-        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 1)
+        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 2)
         self.assertEqual(len(callbacks), 1)
         # Firing the deferred callback right before exec records the exposure.
         callbacks[0]()
-        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 2)
+        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 3)
+
+        # B1475: when exec fails, Codex never saw the text, so launch() removes the row it logged.
+        with mock.patch.object(project_launch.shutil, 'which', return_value='/bin/codex-missing'), \
+                mock.patch.object(project_launch, 'current_project', return_value=PID), \
+                mock.patch.object(project_launch, 'current_group', return_value=None), \
+                mock.patch.object(project_launch.os, 'execv', side_effect=OSError(8, 'Exec format error')), \
+                mock.patch.dict(os.environ, {project_launch.GUARD: ''}):
+            with self.assertRaises(OSError):
+                project_launch.launch('codex', [])
+        self.assertEqual(lessons.measure(days=14)['exposures']['count'], 3)
 
     def test_codex_browser_note_with_and_without_project(self):
         for pid in (None, PID):

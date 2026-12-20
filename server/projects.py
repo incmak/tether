@@ -924,7 +924,7 @@ def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=
         if shown_items:
             def log_shared(p=pid, a=agent, items=shown_items, size=len(shared_text), s=session, pn=pane):
                 import lessons  # lessons imports this module
-                lessons.record_exposure(p, a, items, size, session=s, pane=pn)
+                return lessons.record_exposure(p, a, items, size, session=s, pane=pn)
             if on_shared is not None:
                 on_shared(log_shared)
             else:

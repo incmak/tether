@@ -347,7 +347,7 @@ def _change(file, identifier, change, fallback=None, after_save=None):
     return None
 
 
-def reinforce(pid, identifier, pane=''):
+def reinforce(pid, identifier, pane='', session=''):
     if not _pane(pane, empty=True):
         raise ValueError('Choose a writing pane.')
     def change(kind, row):
@@ -367,7 +367,7 @@ def reinforce(pid, identifier, pane=''):
         return None
     kind, target, row = matched
     if ((target == global_path() and row['kind'] == 'keep') or target == global_wins_path()):
-        _record_attributed_feedback('reuse', pid, identifier, pane)
+        _record_attributed_feedback('reuse', pid, identifier, pane, session)
     return row
 
 
@@ -391,7 +391,7 @@ def edit(pid, identifier, text):
     return _change(path(pid), identifier, change, after_save=lambda row, _: _audit_lesson('lesson.add', 'Edited', pid, row))
 
 
-def dispute(pid, identifier, pane, reason):
+def dispute(pid, identifier, pane, reason, session=''):
     if not _pane(pane):
         raise ValueError('Choose a writing pane.')
     reason = _text(reason, 200)
@@ -414,7 +414,7 @@ def dispute(pid, identifier, pane, reason):
         return None
     _, target, row = matched
     if ((target == global_path() and row['kind'] == 'keep') or target == global_wins_path()):
-        _record_attributed_feedback('dispute', pid, identifier, pane)
+        _record_attributed_feedback('dispute', pid, identifier, pane, session)
     return row
 
 
@@ -1010,7 +1010,7 @@ def _parse_events(file, since, now):
 
 
 def _append_event(row, *, now, check=None):
-    """Best-effort, non-blocking append to the shared-wins metrics log. Never raises."""
+    """Best-effort, non-blocking append to the shared-wins metrics log. Never raises. True when it wrote the row."""
     file = exposure_path()
     lock_file = file.with_name(file.name + '.lock')
     try:
@@ -1019,30 +1019,62 @@ def _append_event(row, *, now, check=None):
             if check is not None:
                 existing = _parse_events(file, now - EXPOSURE_RETENTION * DAY, now + DAY)
                 if not check(existing):
-                    return
+                    return False
             flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0)
             fd = os.open(file, flags, 0o600)
             with os.fdopen(fd, 'w', encoding='utf-8') as handle:
                 handle.write(json.dumps(row, separators=(',', ':')) + '\n')
             if file.stat().st_size > EXPOSURE_TRIM_BYTES:
                 kept = _parse_events(file, now - EXPOSURE_RETENTION * DAY, now + DAY)[-EXPOSURE_MAX_LINES:]
-                fd_tmp, temporary = tempfile.mkstemp(prefix='.exposures-', dir=file.parent)
-                try:
-                    with os.fdopen(fd_tmp, 'w', encoding='utf-8') as stream:
-                        os.fchmod(stream.fileno(), 0o600)
-                        for entry in kept:
-                            stream.write(json.dumps(entry, separators=(',', ':')) + '\n')
-                    os.replace(temporary, file)
-                finally:
-                    Path(temporary).unlink(missing_ok=True)
+                _rewrite_events(file, kept)
+        return True
     except (OSError, BlockingIOError, UnicodeError, ValueError):
-        pass
+        return False
+
+
+def _rewrite_events(file, rows):
+    fd_tmp, temporary = tempfile.mkstemp(prefix='.exposures-', dir=file.parent)
+    try:
+        with os.fdopen(fd_tmp, 'w', encoding='utf-8') as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            for entry in rows:
+                stream.write(json.dumps(entry, separators=(',', ':')) + '\n')
+        os.replace(temporary, file)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def remove_exposure(row):
+    """Remove one row that record_exposure wrote, when its delivery failed (Codex exec). Best effort, never raises."""
+    file = exposure_path()
+    lock_file = file.with_name(file.name + '.lock')
+    for _ in range(20):  # appends hold the lock for milliseconds; wait up to about a second
+        try:
+            with file_lock.exclusive(lock_file, legacy=False, blocking=False):
+                kept, removed = [], False
+                for line in file.read_bytes().decode('utf-8', errors='replace').splitlines():
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not removed and entry == row:
+                        removed = True
+                    elif _valid_event(entry):
+                        kept.append(entry)
+                if removed:
+                    _rewrite_events(file, kept)
+                return
+        except BlockingIOError:
+            time.sleep(0.05)
+        except (OSError, UnicodeError, ValueError):
+            return
 
 
 def record_exposure(pid, agent, items, chars, *, session='', pane='', now=None):
-    """Best-effort, non-blocking log of one new tab that received shared items."""
+    """Best-effort, non-blocking log of one render that delivered shared items. Every render counts, also a second
+    one for the same session: the agent saw the text twice (B1475). The row it wrote, or None."""
     if not items:
-        return
+        return None
     now = time.time() if now is None else now
     row = {'type': 'exposure', 'at': math.floor(now * 1000) / 1000, 'pid': pid, 'agent': agent,
            'ids': [item['id'] for item in items], 'chars': int(chars)}
@@ -1050,31 +1082,33 @@ def record_exposure(pid, agent, items, chars, *, session='', pane='', now=None):
         row['session'] = session
     if _pane(pane):
         row['pane'] = pane
-    check = None
-    if row.get('session'):
-        check = lambda events: not any(entry.get('type', 'exposure') == 'exposure'
-                                       and entry.get('pid') == pid
-                                       and entry.get('session') == row['session'] for entry in events)
-    _append_event(row, now=now, check=check)
+    return row if _append_event(row, now=now) else None
 
 
-def _record_attributed_feedback(kind, pid, identifier, pane, *, now=None):
-    """Record reuse or dispute at most once per (pid, pane, identifier), only if that tab saw it."""
+def _record_attributed_feedback(kind, pid, identifier, pane, session='', *, now=None):
+    """Record reuse or dispute at most once per (pid, pane, session, identifier), only if that conversation saw it.
+    An exposure row with a session matches only feedback from that session; a row without one (Codex logs before
+    it has a thread id) matches any conversation in that pane (B1475)."""
     if not _pane(pane):
         return
+    session = session if isinstance(session, str) else ''
     now = time.time() if now is None else now
 
     def eligible(events):
         saw = any(entry.get('type', 'exposure') == 'exposure'
                   and entry.get('pid') == pid and entry.get('pane') == pane
+                  and entry.get('session', session) == session
                   and identifier in entry.get('ids', ()) for entry in events)
         already = any(entry.get('type') == kind
                       and entry.get('pid') == pid and entry.get('pane') == pane
+                      and entry.get('session', '') == session
                       and entry.get('id') == identifier for entry in events)
         return saw and not already
 
-    _append_event({'type': kind, 'at': math.floor(now * 1000) / 1000, 'pid': pid, 'pane': pane, 'id': identifier},
-                  now=now, check=eligible)
+    row = {'type': kind, 'at': math.floor(now * 1000) / 1000, 'pid': pid, 'pane': pane, 'id': identifier}
+    if session:
+        row['session'] = session
+    _append_event(row, now=now, check=eligible)
 
 
 def measure(days=14, now=None):

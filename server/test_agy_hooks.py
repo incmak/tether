@@ -609,6 +609,34 @@ class AgyHookContextTests(unittest.TestCase):
             fn()
         self.assertEqual(state['rev'], [f'{pid}:{rev_rendered}'])
 
+    def test_each_session_start_render_with_shared_text_logs_one_exposure(self):
+        # B1475: two renders for one conversation both deliver the shared text, so both count.
+        import lessons
+        self.enterContext(patch.object(paths, 'CONFIG', self.tmp / 'config'))
+        pid, other = 'abcdef012345', '012345abcdef'
+        projects.set_name(pid, 'Demo')
+        (paths.TETHER / 'projects' / other).mkdir(parents=True, exist_ok=True)
+        win = lessons.add_win(other, 'Span matching raised recall from 21% to 88%.', '344 prompts')['win']
+        lessons.promote_win(other, win['id'])
+        tmux, _ = self._tmux(pid=pid)
+        data = {
+            'hookEventName': 'SessionStart',
+            'conversationId': self.cid,
+            'workspacePaths': [str(self.work_dir), str(self.launch_dir)],
+        }
+        with patch.object(projects, 'session_project', return_value=(pid, None)), \
+                patch.object(groups, 'group_of_pane', return_value=('$1', None)), \
+                patch.object(backlog, 'project_name', return_value='demo-repo'):
+            for render in (1, 2):
+                out, commits = claude_hooks.agy_hook_output(data, **self._verify_kw(tmux))
+                text = json.loads(out)['injectSteps'][0]['systemMessage']['systemMessage']
+                self.assertIn('## Shared lessons and wins', text)
+                for fn in commits:
+                    fn()
+                exposures = lessons.measure(days=14)['exposures']
+                self.assertEqual(exposures['count'], render)
+                self.assertEqual(exposures['by_id'], {win['id']: render})
+
     def test_pre_invocation_injects_once_per_turn_skips_followups_and_refuses_second_conversation(self):
         tmux, _ = self._tmux()
         first = {

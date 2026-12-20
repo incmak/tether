@@ -1061,10 +1061,17 @@ def launch(agent, args):
             print(f'tether-{agent}: project not loaded ({exc.__class__.__name__}). Starting plain {agent}.', file=sys.stderr)
             final = args
             deferred_shared.clear()
-    for log_shared in deferred_shared:
-        log_shared()
+    logged = [row for row in (log_shared() for log_shared in deferred_shared) if row]
     os.environ[GUARD] = '1'
-    os.execv(real, [agent, *final])
+    try:
+        os.execv(real, [agent, *final])
+    except OSError:
+        # The agent never started, so it never saw the shared text: take back its exposure (B1475).
+        if logged:
+            import lessons
+            for row in logged:
+                lessons.remove_exposure(row)
+        raise
 
 
 MOVED_NOTE = ('This tab moved here from another project. Until it restarts, it may not have file access to this '
