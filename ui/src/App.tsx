@@ -1770,7 +1770,7 @@ function App() {
       onOpenPane={id => { const target = panes.find(item => item.id === id); if (target) openPane(target, 'chats'); else openById(id) }} />
     {workSheet && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening work board…" />}><WorkSheet api={api} board={work.data} error={work.error} panes={panes} answers={decisionAnswers} start={workSheet} find={workFind} onRefresh={work.refresh} onOpen={openPane} onClose={() => { setWorkSheet(false); setWorkFind(undefined) }}
       onBacklog={query => setBacklog({ mode: 'page', query })} /></Suspense>}
-    {factory && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening factory…" />}><Factory api={api} panes={data ? panes : undefined} groups={data?.groups} onOpen={openPane} onClose={() => setFactory(false)} /></Suspense>}
+    {factory && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening factory…" />}><Factory api={api} panes={data ? panes : undefined} sessions={sessions} groups={data?.groups} board={work.data} onOpen={openPane} onRefresh={() => { void refresh(); work.refresh() }} onOpenLive={openLive} onClose={() => setFactory(false)} /></Suspense>}
     {agentsPage && <AgentsPage api={api} sessions={sessions} seen={prefs.seen} selected={readingId} onOpen={openPane} onMarkRead={markRead} startMessaging={agentsPage === 'message'} onClose={() => setAgentsPage(false)} />}
     {updated && !updateDismissed && <UpdateReadyBanner
       release={updateVersion ? updateRelease : null}

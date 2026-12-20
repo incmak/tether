@@ -299,6 +299,33 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(data['commits'], [{'hash': 'abc1234', 'at': 1794884700, 'subject': 'Launch: pass folders (B188)', 'refs': ['B188'], 'repo': 'repo'}])
         self.assertEqual(sum('log' in command for command in runs), 1)
         self.assertIn('deployed', data)
+        self.assertEqual(data['days'], factory.DEPLOYED_DAYS)
+
+    def test_days_window_expands_deploys_and_commits_and_clamps_bounds(self):
+        self.assertEqual(factory.parse_days(None), 2)
+        self.assertEqual(factory.parse_days('bad'), 2)
+        self.assertEqual(factory.parse_days('0'), 1)
+        self.assertEqual(factory.parse_days('7'), 7)
+        self.assertEqual(factory.parse_days('30'), 7)
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log = root / 'DEPLOYED.md'
+        log.write_text('- 2026-11-17 09:00 UTC · 1111111 five days ago\n'
+                       '- 2026-11-21 09:00 UTC · 2222222 yesterday\n')
+        now = datetime(2026, 11, 22, 12, tzinfo=timezone.utc).timestamp()
+        self.assertEqual([item['commit'] for item in factory.deployed(now, log, days=2)], ['2222222'])
+        self.assertEqual([item['commit'] for item in factory.deployed(now, log, days=7)], ['2222222', '1111111'])
+
+        runs = []
+        def run(command, **kwargs):
+            runs.append(command)
+            if 'rev-parse' in command:
+                return SimpleNamespace(returncode=0, stdout='/srv/repo7/.git\n')
+            return SimpleNamespace(returncode=0, stdout='')
+        factory._root_cache.clear(); factory._commit_cache.clear()
+        data = factory.payload([{'id': '%1', 'agent': 'claude', 'transcript': ''}], lambda _e: '/srv/repo7', {}, run=run, now=now, days=7)
+        self.assertEqual(data['days'], 7)
+        self.assertTrue(any('--since=168.hours' in cmd for cmd in runs))
 
 
 if __name__ == '__main__':
