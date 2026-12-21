@@ -843,6 +843,18 @@ def _codex_project_args(pid, args, options, group, cwd, *, on_shared=None):
         from agent_browser_cli import note
         parts.append(note())
         browser_args = codex_browser_env_args(options)
+    try:
+        import codex_skills
+        skill_cwd = _instruction_cwd(options, cwd)
+        skills_text = codex_skills.render(
+            cwd=skill_cwd,
+            cli_overrides=_option(options, '-c', '--config'),
+            ignore_user_config='--ignore-user-config' in options,
+        )
+        if skills_text:
+            parts.append(skills_text)
+    except Exception:  # noqa: BLE001 - a broken skill file never blocks Codex startup
+        pass
     parts.append(block)
     override = 'developer_instructions=' + toml_string('\n\n'.join(parts))
     args = list(args)
