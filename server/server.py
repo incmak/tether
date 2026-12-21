@@ -4771,7 +4771,9 @@ class Handler(BaseHTTPRequestHandler):
                 config = choose(query.get('session', [None])[0])
                 self.respond(200, tool_details.lookup(sleep_state.read_entry(config), query.get('id', [''])[0]))
             elif path == factory.PATH:
-                self.respond(200, factory.payload(sessions(), tab_folder, FACTORY_READERS))
+                query = parse_qs(urlsplit(self.path).query)
+                days = factory.parse_days(query.get('days', [None])[0])
+                self.respond(200, factory.payload(sessions(), tab_folder, FACTORY_READERS, days=days))
             elif path == '/mobile/api/subagents':
                 query = parse_qs(urlsplit(self.path).query)
                 config = choose(query.get('session', [None])[0])

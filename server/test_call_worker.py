@@ -2,8 +2,10 @@
 import unittest_isolated  # noqa: F401
 from concurrent.futures import Future
 from email.message import Message
+import asyncio
 import io
 import json
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -149,3 +151,50 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.request('/command', self.command), (200, {'action': 'calls_on'}, 'application/json'))
         brain.lock.acquire.assert_called_with(timeout=3)
         brain.lock.release.assert_called_once_with()
+        brain._request.assert_called_with(call_worker.COMMAND_PROMPT, self.command, 4, True)
+
+    def test_json_schema_shapes_pass_decision_schema(self):
+        samples = dict(until='2026-11-22T11:00:00+05:30', minutes=60, text='Yes.', say='It passed.', question='Pause?')
+        for command in (False, True):
+            shapes = call_worker.decision_json_schema(command)['anyOf']
+            for shape in shapes:
+                self.assertFalse(shape['additionalProperties'])
+                self.assertEqual(shape['required'], list(shape['properties']))
+                fields = {name: samples[name] for name in shape['properties'] if name != 'action'}
+                for action in shape['properties']['action']['enum']:
+                    with self.subTest(command=command, action=action, fields=fields):
+                        raw = json.dumps({'action': action, **fields})
+                        self.assertEqual(call_worker.decision_schema(raw, command), json.loads(raw))
+            actions = {a for shape in shapes for a in shape['properties']['action']['enum']}
+            self.assertEqual(actions, set(call_worker.COMMANDS if command else call_worker.ACTIONS))
+
+    def claude_brain(self, reply):
+        import friday_agent
+        env = {'TETHER_FRIDAY_BRAIN': 'claude', 'ANTHROPIC_API_KEY': 'sk-ant-test'}
+        brain = object.__new__(call_worker.Brain)
+        brain.config, brain.auth = friday_agent.load_brain(env)
+        client = mock.MagicMock()
+        client.__aenter__.return_value = client
+        client.messages.create = mock.AsyncMock(return_value=reply)
+        sdk = SimpleNamespace(AsyncAnthropic=mock.Mock(return_value=client))
+        return brain, client, sdk
+
+    def test_claude_brain_sends_schema_and_returns_finished_text(self):
+        text = SimpleNamespace(type='text', text='{"action":"more","say":"It passed."}')
+        brain, client, sdk = self.claude_brain(SimpleNamespace(stop_reason='end_turn', content=[text]))
+        with mock.patch.dict(sys.modules, anthropic=sdk):
+            self.assertEqual(asyncio.run(brain._request('Prompt.', {'transcript': 'more'}, 5)), text.text)
+            sdk.AsyncAnthropic.assert_called_once_with(api_key='sk-ant-test', max_retries=0, timeout=5)
+            kwargs = client.messages.create.await_args.kwargs
+            self.assertNotIn('temperature', kwargs)
+            self.assertEqual((kwargs['model'], kwargs['system'], kwargs['max_tokens']), ('claude-haiku-5-5', 'Prompt.', 1024))
+            self.assertEqual(kwargs['thinking'], {'type': 'disabled'})
+            self.assertEqual(kwargs['output_config'], {'effort': 'low', 'format': {
+                'type': 'json_schema', 'schema': call_worker.decision_json_schema(False)}})
+            self.assertEqual(kwargs['messages'], [{'role': 'user', 'content': '{"transcript": "more"}'}])
+            asyncio.run(brain._request('Prompt.', {}, 4, True))
+            self.assertEqual(client.messages.create.await_args.kwargs['output_config']['format']['schema'],
+                             call_worker.decision_json_schema(True))
+            for stop in ('max_tokens', 'refusal'):
+                client.messages.create.return_value = SimpleNamespace(stop_reason=stop, content=[text])
+                self.assertIsNone(asyncio.run(brain._request('Prompt.', {}, 5)))

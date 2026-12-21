@@ -818,6 +818,32 @@ class SharedWins(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'wins file is invalid'):
             lessons.dispute(PID, 'deadbeef', '%8', 'Missing.')
 
+    def test_reuse_counts_only_in_the_conversation_that_saw_the_item(self):
+        # B1475: a pane that saw an item in one conversation must not credit a later conversation in it.
+        win = lessons.add_win(self.other, 'Span matching raised recall from 21% to 88%.', '344 prompts')['win']
+        lessons.promote_win(self.other, win['id'])
+        items = lessons.shared_for_project(PID)
+        lessons.record_exposure(PID, 'claude', items, 200, session='sess-a', pane='%5')
+
+        def counts():
+            found = lessons.measure(days=14)['exposures']
+            return found['reuses'], found['disputes']
+
+        lessons.reinforce(PID, win['id'], pane='%5', session='sess-b')
+        lessons.reinforce(PID, win['id'], pane='%5')
+        self.assertEqual(counts(), (0, 0))
+        lessons.reinforce(PID, win['id'], pane='%5', session='sess-a')
+        lessons.reinforce(PID, win['id'], pane='%5', session='sess-a')
+        self.assertEqual(counts(), (1, 0))
+        # The later conversation that gets its own render counts once too.
+        lessons.record_exposure(PID, 'claude', items, 200, session='sess-b', pane='%5')
+        lessons.reinforce(PID, win['id'], pane='%5', session='sess-b')
+        self.assertEqual(counts(), (2, 0))
+        # Codex logs before it has a thread id: its row matches any conversation in that pane.
+        lessons.record_exposure(PID, 'codex', items, 200, pane='%6')
+        lessons.dispute(PID, win['id'], '%6', 'Not general.', session='thread-1')
+        self.assertEqual(counts(), (2, 1))
+
     def test_exposures_dedupe_utf8_recovery_and_attributed_reuse_metrics(self):
         now = 100 * lessons.DAY
         with own_time(lessons, time=Mock(return_value=now - 20 * lessons.DAY)):
@@ -844,7 +870,7 @@ class SharedWins(unittest.TestCase):
         self.assertEqual(lessons.measure(days=14, now=now)['exposures']['reuses'], 0)
 
         items = lessons.shared_for_project(PID)
-        # Same (pid, session) dedupes so duplicate hook invocations count once.
+        # Every render that delivers the text counts, even two for one session (B1475).
         lessons.record_exposure(PID, 'claude', items, 240, session='sess-1', pane='%5', now=now - 2 * lessons.DAY)
         lessons.record_exposure(PID, 'claude', items, 240, session='sess-1', pane='%5', now=now - 2 * lessons.DAY)
         lessons.record_exposure(self.third, 'codex', [items[0]], 120, pane='%6', now=now - lessons.DAY)
@@ -859,10 +885,10 @@ class SharedWins(unittest.TestCase):
 
         # Feedback from the RECEIVING pane (%5) counts at most ONCE per item, for both Keep lessons and Wins.
         with own_time(lessons, time=Mock(return_value=now - 10)):
-            lessons.reinforce(PID, k['id'], pane='%5')
-            lessons.reinforce(PID, k['id'], pane='%5')  # repeat in same pane: still 1 reuse
-            lessons.reinforce(PID, w_ok['id'], pane='%5')  # reinforcing displayed global win works and counts!
-            lessons.dispute(PID, w_bad['id'], '%5', 'Not general.')
+            lessons.reinforce(PID, k['id'], pane='%5', session='sess-1')
+            lessons.reinforce(PID, k['id'], pane='%5', session='sess-1')  # repeat in same pane: still 1 reuse
+            lessons.reinforce(PID, w_ok['id'], pane='%5', session='sess-1')  # displayed global win counts too
+            lessons.dispute(PID, w_bad['id'], '%5', 'Not general.', session='sess-1')
 
         # Invalid UTF-8 bytes above trim threshold must never raise during record_exposure or measure.
         with open(lessons.exposure_path(), 'ab') as stream:
@@ -879,13 +905,13 @@ class SharedWins(unittest.TestCase):
         self.assertEqual(stats['balance']['previous'], {'avoid': 2, 'keep': 0, 'wins': 0, 'keep_or_win_pct': 0.0})
         self.assertEqual(stats['balance']['recent'], {'avoid': 1, 'keep': 2, 'wins': 3, 'keep_or_win_pct': 83.3})
         self.assertEqual(stats['balance']['all_time'], {'avoid': 3, 'keep': 2, 'wins': 3, 'keep_or_win_pct': 62.5})
-        self.assertEqual(stats['exposures']['count'], 3)
+        self.assertEqual(stats['exposures']['count'], 4)
         self.assertEqual(stats['exposures']['projects_reached'], 2)
-        self.assertEqual(stats['exposures']['avg_chars'], 220.0)
+        self.assertEqual(stats['exposures']['avg_chars'], 225.0)
         self.assertEqual(stats['exposures']['reuses'], 2)
         self.assertEqual(stats['exposures']['disputes'], 1)
-        self.assertEqual(stats['exposures']['by_id'][k['id']], 3)
-        self.assertEqual(stats['exposures']['by_id'][w_ok['id']], 2)
+        self.assertEqual(stats['exposures']['by_id'][k['id']], 4)
+        self.assertEqual(stats['exposures']['by_id'][w_ok['id']], 3)
         self.assertIn('>= 50 exposures', stats['decision_rule'])
         self.assertIsNotNone(w_pending['id'])
         with self.assertRaises(ValueError):

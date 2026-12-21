@@ -154,17 +154,21 @@ test('Factory uses the end of a 25-hour deploy day for an open item', () => {
 })
 
 test('Factory proof renders an untimed deploy from an older backend without day', () => {
-  const { TaskLevel } = load('src/Factory.tsx', {
-    './backlogItems': items, './backlogNews': {}, './backNav': {}, './paneState': paneState,
-    './factoryModel': m, './zone': zone, './Factory.css': {},
-  }, '\nexport { TaskLevel }')
+  const fm = load('src/factoryFloorModel.ts', { './factoryModel': m, './paneState': paneState, './sleep': sleep })
+  const { TaskView } = load('src/FactoryViews.tsx', {
+    './factoryModel': m, './factoryFloorModel': fm, './paneState': paneState, './sleep': sleep, './zone': zone,
+    './api': { errorText: () => '' },
+  })
   const line = { at: Date.parse('2026-11-20T18:30Z') / 1000, timed: false, text: 'old backend deploy', refs: ['B15'] }
-  const task = byId(floor([], {}, { deployed: [line] }), 'B15')
+  const raw = floor([], {}, { deployed: [line] })
+  const cmd = fm.buildCommandModel({ floor: raw, rows: items.parseBacklog(backlog), panes: [], data: { now: NOW / 1000, tools: {}, deployed: [line], commits: [], history: {} }, filters: fm.DEFAULT_FILTERS, now: NOW })
+  const task = cmd.allTasks.find(entry => entry.id === 'B15')
   assert.ok(task)
-  const html = renderToStaticMarkup(React.createElement(TaskLevel, { task, history: [], now: NOW }))
+  const noop = () => {}
+  const html = renderToStaticMarkup(React.createElement(TaskView, { api: () => Promise.resolve({}), task, history: [], now: NOW, onOpenPane: noop, onAnswer: noop, onTarget: noop, onRefresh: noop, onBack: noop }))
   assert.ok(html.includes(`<b>DEPLOYED.md</b> ${zone.fmtDate(line.at * 1000)}: old backend deploy`))
   const modern = { ...line, day: '2026-11-21', text: 'date-only deploy' }
-  const dated = renderToStaticMarkup(React.createElement(TaskLevel, { task: { ...task, deploys: [modern] }, history: [], now: NOW }))
+  const dated = renderToStaticMarkup(React.createElement(TaskView, { api: () => Promise.resolve({}), task: { ...task, deploys: [modern] }, history: [], now: NOW, onOpenPane: noop, onAnswer: noop, onTarget: noop, onRefresh: noop, onBack: noop }))
   assert.ok(dated.includes(`<b>DEPLOYED.md</b> ${zone.fmtDay(modern.day)}: date-only deploy`))
 })
 

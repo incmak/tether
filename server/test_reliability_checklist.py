@@ -95,6 +95,8 @@ class ParseTests(unittest.TestCase):
         for command in ('npm run build', 'pnpm run build', 'pnpm build'):
             with self.subTest(command=command):
                 self.assertEqual(ids({'scripts/build.sh': [f'cd ui && {command}']}), ['R5'])
+        self.assertEqual(ids({'server/fixtures/claude_2.1.360_screens/card.ansi': ['Approve?']}), ['R20'])
+        self.assertEqual(ids({'server/fixtures/README.md': ['Notes on fixtures']}), [])
         self.assertEqual(ids({'ui/src/Composer.tsx': ['const label = "Send"'], 'server/push.py': ['count += 1'],
                               'README.md': ['Tether is a browser chat UI.']}), [])
 

@@ -31,6 +31,7 @@ PATH = '/mobile/api/factory'
 TAIL_BYTES = 262144
 TOOLS = 12           # latest tool calls per tab
 DEPLOYED_DAYS = 2
+MAX_DAYS = 7
 COMMIT_HOURS = 48
 COMMITS = 300        # per repository
 COMMIT_TTL = 30      # seconds
@@ -100,15 +101,27 @@ def parse_deployed_line(line):
             'text': rest[:400], 'refs': refs(rest)}
 
 
-def deployed(now=None, file=None):
-    """DEPLOYED.md lines from the last DEPLOYED_DAYS days, newest first. A missing file gives none."""
+def parse_days(value, default=DEPLOYED_DAYS):
+    """Clamp an optional ?days= query parameter to 1..MAX_DAYS; invalid values fall back to default."""
+    if value is None or value == '':
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(MAX_DAYS, parsed))
+
+
+def deployed(now=None, file=None, days=DEPLOYED_DAYS):
+    """DEPLOYED.md lines from the last `days` days (default DEPLOYED_DAYS), newest first. A missing file gives none."""
     now = time.time() if now is None else now
+    days = parse_days(days)
     try:
         lines = (file or deployed_file()).read_text(encoding='utf-8', errors='replace').splitlines()
     except OSError:
         return []
     today = tether_zone.now(now).date()
-    since = today - timedelta(days=DEPLOYED_DAYS)
+    since = today - timedelta(days=days)
     first_day, last_day = since.isoformat(), today.isoformat()
     first_at = tether_zone.day_start(since)
     found = []
@@ -222,12 +235,13 @@ def repository(folder, run=subprocess.run, deadline=None):
     return root
 
 
-def commits_of(root, run=subprocess.run, now=None, deadline=None):
-    """Commits of the last COMMIT_HOURS hours on every branch of one repository, newest first.
+def commits_of(root, run=subprocess.run, now=None, deadline=None, hours=COMMIT_HOURS):
+    """Commits of the last `hours` hours on every branch of one repository, newest first.
     Past the deadline it answers from the cache only, even an old entry."""
     clock = time.monotonic()
+    key = (root, hours)
     with _lock:
-        cached = _commit_cache.get(root)
+        cached = _commit_cache.get(key)
         if cached and clock - cached[0] < COMMIT_TTL:
             return cached[1]
     left = _time_left(deadline)
@@ -235,7 +249,7 @@ def commits_of(root, run=subprocess.run, now=None, deadline=None):
         return cached[1] if cached else []
     found = []
     try:
-        result = run(['git', '-C', root, 'log', '--all', f'--since={COMMIT_HOURS}.hours', f'-n{COMMITS}', '--format=%h%x09%ct%x09%s'],
+        result = run(['git', '-C', root, 'log', '--all', f'--since={hours}.hours', f'-n{COMMITS}', '--format=%h%x09%ct%x09%s'],
                      capture_output=True, text=True, timeout=left)
         if result.returncode == 0:
             for line in result.stdout.splitlines():
@@ -245,13 +259,15 @@ def commits_of(root, run=subprocess.run, now=None, deadline=None):
     except (OSError, subprocess.SubprocessError):
         found = []
     with _lock:
-        _commit_cache[root] = (clock, found)
+        _commit_cache[key] = (clock, found)
     return found
 
 
-def payload(entries, folder_of, readers, run=subprocess.run, now=None):
+def payload(entries, folder_of, readers, run=subprocess.run, now=None, days=DEPLOYED_DAYS):
     """The Factory view's extra facts. entries: the live tabs (server.sessions()); folder_of(entry): a tab's folder."""
     now = now or time.time()
+    days = parse_days(days)
+    hours = max(COMMIT_HOURS, days * 24)
     agents = [entry for entry in entries if entry.get('agent') in AGENTS]
     tools = {entry['id']: recent_tools(entry, readers) for entry in agents}
     deadline = time.monotonic() + GIT_BUDGET
@@ -266,7 +282,7 @@ def payload(entries, folder_of, readers, run=subprocess.run, now=None):
         root = repository(folder, run, deadline) if folder else None
         if root and root not in roots:
             roots.append(root)
-    commits = sorted((commit for root in roots for commit in commits_of(root, run, deadline=deadline)), key=lambda item: item['at'], reverse=True)
+    commits = sorted((commit for root in roots for commit in commits_of(root, run, deadline=deadline, hours=hours)), key=lambda item: item['at'], reverse=True)
     try:
         swept = sweep.public({entry['id'] for entry in entries})
     except Exception:  # noqa: BLE001 - the sweep file must never break the view
@@ -275,5 +291,5 @@ def payload(entries, folder_of, readers, run=subprocess.run, now=None):
         shared = factory_history.history()
     except OSError:  # an unreadable history file must never break the view; the next write replaces it
         shared = {}
-    return {'now': int(now), 'tools': tools, 'deployed': deployed(now), 'commits': commits[:COMMITS],
+    return {'now': int(now), 'days': days, 'tools': tools, 'deployed': deployed(now, days=days), 'commits': commits[:COMMITS],
             'sweep': swept, 'history': shared}

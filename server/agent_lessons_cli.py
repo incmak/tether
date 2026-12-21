@@ -72,6 +72,27 @@ def context():
     return pid, agent, pane, tab
 
 
+SESSION = re.compile(r'[A-Za-z0-9_-]{1,80}')
+
+
+def session_id(pane):
+    """The conversation this tab runs now, so feedback credits the conversation that saw a shared item (B1475).
+    Claude and Codex pass it to tool processes; Antigravity's is in the pane's launch record. '' when unknown."""
+    for name in ('CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID'):
+        value = os.environ.get(name, '')
+        if SESSION.fullmatch(value):
+            return value
+    try:
+        import agy_hooks
+        done = subprocess.run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{' + agy_hooks.OPTION + '}'],
+                              capture_output=True, text=True, timeout=5)
+        record = agy_hooks._parse_record(done.stdout.strip()) if not done.returncode else None
+    except (OSError, subprocess.SubprocessError):
+        record = None
+    value = (record or {}).get('conversation_id') or ''
+    return value if SESSION.fullmatch(value) else ''
+
+
 def main(argv=None):
     try:
         args = arguments(argv)
@@ -99,9 +120,9 @@ def main(argv=None):
             if not re.fullmatch(r'[0-9a-f]{8}', args.id):
                 raise ValueError('Choose a lesson ID.')
             if args.action == 'reinforce':
-                row = lessons.reinforce(pid, args.id, pane=pane)
+                row = lessons.reinforce(pid, args.id, pane=pane, session=session_id(pane))
             elif args.action == 'dispute':
-                row = lessons.dispute(pid, args.id, pane, args.reason)
+                row = lessons.dispute(pid, args.id, pane, args.reason, session=session_id(pane))
             else:
                 row = lessons.propose_global(pid, args.id)
             if row is None:

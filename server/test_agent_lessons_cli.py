@@ -25,13 +25,15 @@ class Cli(unittest.TestCase):
         for name in ('CONFIG', 'TETHER'):
             self.enterContext(patch.object(paths, name, root / name.lower()))
         (paths.TETHER / 'projects' / PID).mkdir(parents=True)
-        self.enterContext(patch.dict(os.environ, TMUX_PANE='%7'))
+        self.enterContext(patch.dict(os.environ, TMUX_PANE='%7', CLAUDE_CODE_SESSION_ID='', CODEX_THREAD_ID=''))
         self.enterContext(patch.object(audit, '_TABS', {}))
-        self.values = {'#{@project}': PID, '#{@tether_helper}': '', '#{pane_current_command}': 'codex', '#{@chat_name}': 'Review'}
+        self.values = {'#{@project}': PID, '#{@tether_helper}': '', '#{pane_current_command}': 'codex', '#{@chat_name}': 'Review',
+                       '#{@tether_agy_launch}': ''}
         self.run = self.enterContext(patch.object(cli.subprocess, 'run', side_effect=self.process))
 
     def process(self, command, **options):
-        self.assertEqual(command[:5], [paths.TMUX, 'display-message', '-p', '-t', '%7'])
+        # %8: a test that patches context() to another pane; the session lookup then reads that pane.
+        self.assertIn(command[:5], ([paths.TMUX, 'display-message', '-p', '-t', pane] for pane in ('%7', '%8')))
         combined = command[-1] == '#{@chat_name}\t#{pane_current_command}'
         timeout = 1 if combined else 5
         self.assertEqual(options, dict(capture_output=True, text=True, timeout=timeout))
@@ -124,6 +126,29 @@ class Cli(unittest.TestCase):
         with patch.object(cli, 'context', return_value=(PID, 'codex', '%8', 'Other tab')):
             self.assertEqual(self.invoke(['reinforce', identifier])[1]['lesson']['status'], 'confirmed')
         self.assertTrue(lessons.entries(PID)[0]['disputed'])
+
+    def test_feedback_names_the_conversation_it_came_from(self):
+        # B1475: reuse is credited per conversation, so feedback carries the tab's current session.
+        record = {'nonce': 'a' * 32, 'dir_dev': 1, 'dir_ino': 2, 'agents_dev': 1, 'agents_ino': 3, 'hooks_dev': 1,
+                  'hooks_ino': 4, 'agy_pid': 2000, 'agy_start': '200',
+                  'conversation_id': '11111111-2222-3333-4444-555555555555'}
+        seen = []
+
+        def capture(*args, **options):
+            seen.append(options['session'])
+            return {'id': 'abcd1234'}
+
+        with patch.object(cli.lessons, 'reinforce', side_effect=capture), \
+                patch.object(cli.lessons, 'dispute', side_effect=capture):
+            with patch.dict(os.environ, CLAUDE_CODE_SESSION_ID='claude-1'):
+                self.invoke(['reinforce', 'abcd1234'])
+            with patch.dict(os.environ, CODEX_THREAD_ID='thread-1'):
+                self.invoke(['dispute', 'abcd1234', 'Not general.'])
+            self.values['#{@tether_agy_launch}'] = json.dumps(record)
+            self.invoke(['reinforce', 'abcd1234'])
+            self.values['#{@tether_agy_launch}'] = json.dumps(dict(record, nonce='bad'))
+            self.invoke(['reinforce', 'abcd1234'])
+        self.assertEqual(seen, ['claude-1', 'thread-1', record['conversation_id'], ''])
 
     def test_helper_refuses_every_write(self):
         self.values['#{@tether_helper}'] = 'review'
