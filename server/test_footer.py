@@ -566,14 +566,14 @@ class ModeTests(unittest.TestCase):
 
     def test_claude_353_mode_screens_and_cycle(self):
         # B1556: "? for shortcuts", "/plan to plan first" and a part cut to a bare "…" refused every mode switch.
-        screens = Path(__file__).parent / 'fixtures/claude_2.1.353_modes'
-        for width in (120, 47):
-            cycle = [footer.mode_screen((screens / f'{mode}_{width}.ansi').read_text())
+        fixtures = Path(__file__).parent / 'fixtures'
+        for version, width in ((v, w) for v in ('2.1.353', '2.1.354') for w in (120, 47)):
+            cycle = [footer.mode_screen((fixtures / f'claude_{version}_modes/{mode}_{width}.ansi').read_text())
                      for mode in ('default', 'accept', 'plan', 'auto')]
             for start, target, presses in ((0, 'auto', 3), (1, 'default', 3), (3, 'default', 1)):
-                with self.subTest(width=width, start=start, target=target):
+                with self.subTest(version=version, width=width, start=start, target=target):
                     self.assertEqual(self.run_cycle(cycle, start, target), ({'mode': target}, presses))
-        hint = footer.mode_screen((screens / 'auto_plan_hint_120.ansi').read_text())
+        hint = footer.mode_screen((fixtures / 'claude_2.1.353_modes/auto_plan_hint_120.ansi').read_text())
         self.assertIn('/plan to plan first', hint['mode_row'])
         press = Mock()
         self.assertEqual(footer.set_mode(lambda: hint, press, 'auto'), {'mode': 'auto'})
@@ -600,17 +600,17 @@ class ModeTests(unittest.TestCase):
         cases = (
             (screen('❯', below='  ⏸ foo mode on'), None,
              "Unknown permission mode '⏸ foo mode on'. A newer Claude Code version may have changed it; "
-             'Tether checked the modes on 2.1.353. Use the terminal view.'),
+             'Tether checked the modes on 2.1.354. Use the terminal view.'),
             (screen('❯', below='  ⏸ foo mode on'), '2.1.340',
              "Unknown permission mode '⏸ foo mode on'. Claude Code 2.1.340 may have changed it; "
-             'Tether checked the modes on 2.1.353. Use the terminal view.'),
-            (screen('❯', below='  ⏸ foo mode on'), '2.1.353',
-             "Unknown permission mode '⏸ foo mode on'. Tether does not know this label on Claude Code 2.1.353. "
+             'Tether checked the modes on 2.1.354. Use the terminal view.'),
+            (screen('❯', below='  ⏸ foo mode on'), '2.1.354',
+             "Unknown permission mode '⏸ foo mode on'. Tether does not know this label on Claude Code 2.1.354. "
              'Use the terminal view.'),
             ('No input box', '2.1.340', 'Cannot read the permission mode. Claude Code 2.1.340 may have changed it; '
-             'Tether checked the modes on 2.1.353. Widen the pane or use the terminal view.'),
+             'Tether checked the modes on 2.1.354. Widen the pane or use the terminal view.'),
             ('No input box', None, 'Cannot read the permission mode. A newer Claude Code version may have changed it; '
-             'Tether checked the modes on 2.1.353. Widen the pane or use the terminal view.'),
+             'Tether checked the modes on 2.1.354. Widen the pane or use the terminal view.'),
         )
         for frame, version, message in cases:
             with self.subTest(frame=frame, version=version):
@@ -736,7 +736,7 @@ class ModeTests(unittest.TestCase):
              '^Tether cannot verify the Claude input box.'),
             (manual.replace('⏸ manual mode on', 'Manual permissions active'),
              '^Cannot read the permission mode. Claude Code 2.1.340 may have changed it; Tether checked the modes on '
-             '2.1.353.'),
+             '2.1.354.'),
         )
         for frame, message in refused:
             self.assertNotEqual(frame, manual)
