@@ -2405,9 +2405,9 @@ class CodexMetricsTests(unittest.TestCase):
     def test_a_newer_live_check_replaces_an_old_saved_figure(self):
         # Recent turns ran under a model's own limit, so the saved file is days old and from the last weekly period.
         # The app-server check behind the sidebar is newer: the tab rings must show it too.
-        old = [{'label': '168h', 'percent': 80.0, 'resets_at': '2099-01-02T00:00:00Z'}]
-        server.RATES_FILE.write_text(json.dumps({'windows': old, 'reported_at': '2026-11-10T02:35:00Z'}))
         now = time.time()
+        old = [{'label': '168h', 'percent': 80.0, 'resets_at': now + 86400}]
+        server.RATES_FILE.write_text(json.dumps({'windows': old, 'reported_at': '2026-11-10T02:35:00Z'}))
         live = {'windows': [{'label': '5h', 'percent': 4.0, 'resets_at': now + 3600, 'period': 'five_hour'},
                             {'label': '7d', 'percent': 12.0, 'resets_at': now + 86400, 'period': 'weekly'}],
                 'reported_at': now, 'source': 'live'}
