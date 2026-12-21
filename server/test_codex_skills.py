@@ -89,12 +89,49 @@ class CodexSkillsTests(unittest.TestCase):
         write_skill(self.home / '.agents' / 'skills', 'wayfinder', 'wayfinder', 'Plan a huge chunk of work.')
         (self.codex / 'config.toml').write_text('[features]\nomit_skill_descriptions = false\n', encoding='utf-8')
         self.assertEqual(codex_skills.render(), '')
-        # CLI override turning it back on restores injection.
+        # CLI -c override or --enable turning it back on restores injection.
         self.assertIn('`wayfinder`: Plan a huge chunk of work.',
                       codex_skills.render(cli_overrides=['features.omit_skill_descriptions=true']))
-        # CLI override turning it off suppresses injection even without config.
+        self.assertIn('`wayfinder`: Plan a huge chunk of work.',
+                      codex_skills.render(cli_args=['--enable', 'omit_skill_descriptions']))
+        self.assertIn('`wayfinder`: Plan a huge chunk of work.',
+                      codex_skills.render(cli_args=['--enable=omit_skill_descriptions']))
+        # CLI -c or --disable turning it off suppresses injection even without config.
         (self.codex / 'config.toml').write_text('', encoding='utf-8')
         self.assertEqual(codex_skills.render(cli_overrides=['features.omit_skill_descriptions=false']), '')
+        self.assertEqual(codex_skills.render(cli_args=['--disable', 'omit_skill_descriptions']), '')
+        self.assertEqual(codex_skills.render(cli_args=['--disable=omit_skill_descriptions']), '')
+        # Left-to-right CLI precedence: last flag wins.
+        self.assertIn('`wayfinder`: Plan a huge chunk of work.',
+                      codex_skills.render(cli_args=['--disable', 'omit_skill_descriptions',
+                                                    '--enable', 'omit_skill_descriptions']))
+        self.assertEqual(
+            codex_skills.render(cli_args=['--enable', 'omit_skill_descriptions',
+                                          '--disable', 'omit_skill_descriptions']),
+            '',
+        )
+
+    def test_profile_features_disable_skill_index(self):
+        write_skill(self.home / '.agents' / 'skills', 'wayfinder', 'wayfinder', 'Plan a huge chunk of work.')
+        (self.codex / 'config.toml').write_text(
+            '[profiles.verbose.features]\nomit_skill_descriptions = false\n',
+            encoding='utf-8',
+        )
+        self.assertIn('`wayfinder`:', codex_skills.render())
+        self.assertEqual(codex_skills.render(cli_args=['-p', 'verbose']), '')
+        self.assertIn('`wayfinder`:',
+                      codex_skills.render(cli_args=['-p', 'verbose', '--enable', 'omit_skill_descriptions']))
+
+    def test_project_launch_respects_disable_omit_skill_descriptions_flag(self):
+        write_skill(self.home / '.agents' / 'skills', 'wait-what', 'wait-what',
+                    'Stop. That last message did not land: re-pitch it.')
+        with mock.patch.object(project_launch, 'codex_writable', return_value=True):
+            argv = project_launch.codex_args(None, ['--disable', 'omit_skill_descriptions'], cwd=self.temp)
+        overrides = [arg for arg in project_launch._option(argv, '-c', '--config')
+                     if arg.startswith('developer_instructions=')]
+        self.assertEqual(len(overrides), 1)
+        instructions = tomllib.loads('v = ' + overrides[0].split('=', 1)[1])['v']
+        self.assertNotIn('## Available skills (when to use each)', instructions)
 
     def test_truncates_long_descriptions_at_word_boundary_and_caps_total_length(self):
         shared = self.home / '.agents' / 'skills'

@@ -62,22 +62,94 @@ def _load_config(codex_home):
         return {}
 
 
-def _omit_descriptions_disabled(config, cli_overrides=()):
-    """True only when omit_skill_descriptions is explicitly set to false in config or CLI overrides."""
+def _cli_feature_tokens(cli_args):
+    """Yield ('config', 'k=v') | ('enable', feat) | ('disable', feat) | ('profile', name) in CLI order."""
+    idx = 0
+    while idx < len(cli_args):
+        arg = cli_args[idx]
+        if arg == '--':
+            break
+        if arg in ('-c', '--config') and idx + 1 < len(cli_args):
+            yield 'config', cli_args[idx + 1]
+            idx += 2
+        elif arg.startswith('--config='):
+            yield 'config', arg[len('--config='):]
+            idx += 1
+        elif arg.startswith('-c') and len(arg) > 2 and not arg.startswith('--'):
+            yield 'config', arg[3:] if arg.startswith('-c=') else arg[2:]
+            idx += 1
+        elif arg == '--enable' and idx + 1 < len(cli_args):
+            yield 'enable', cli_args[idx + 1]
+            idx += 2
+        elif arg.startswith('--enable='):
+            yield 'enable', arg[len('--enable='):]
+            idx += 1
+        elif arg == '--disable' and idx + 1 < len(cli_args):
+            yield 'disable', cli_args[idx + 1]
+            idx += 2
+        elif arg.startswith('--disable='):
+            yield 'disable', arg[len('--disable='):]
+            idx += 1
+        elif arg in ('-p', '--profile') and idx + 1 < len(cli_args):
+            yield 'profile', cli_args[idx + 1]
+            idx += 2
+        elif arg.startswith('--profile='):
+            yield 'profile', arg[len('--profile='):]
+            idx += 1
+        elif arg.startswith('-p') and len(arg) > 2 and not arg.startswith('--'):
+            yield 'profile', arg[3:] if arg.startswith('-p=') else arg[2:]
+            idx += 1
+        else:
+            idx += 1
+
+
+def _omit_descriptions_disabled(config, cli_overrides=(), cli_args=()):
+    """True only when omit_skill_descriptions is explicitly set to false in config, profile, or CLI flags.
+
+    Handles `[features]`, `[profiles.<name>.features]`, `-c/--config features.omit_skill_descriptions=...`,
+    and `--disable/--enable omit_skill_descriptions`. Note: separate `<profile>.config.toml` profile files
+    are not loaded here.
+    """
     disabled = None
     features = config.get('features')
     if isinstance(features, dict) and isinstance(features.get('omit_skill_descriptions'), bool):
         disabled = not features['omit_skill_descriptions']
+
+    tokens = list(_cli_feature_tokens(cli_args))
+    profile = None
+    for kind, value in tokens:
+        if kind == 'profile':
+            profile = value
+    if profile:
+        profiles = config.get('profiles')
+        prof_table = profiles.get(profile) if isinstance(profiles, dict) else None
+        prof_features = prof_table.get('features') if isinstance(prof_table, dict) else None
+        if isinstance(prof_features, dict) and isinstance(prof_features.get('omit_skill_descriptions'), bool):
+            disabled = not prof_features['omit_skill_descriptions']
+
     for item in cli_overrides:
         key, sep, value = item.partition('=')
-        if not sep:
-            continue
-        if key.strip() == 'features.omit_skill_descriptions':
+        if sep and key.strip() == 'features.omit_skill_descriptions':
             val = value.strip().strip('"\'').lower()
             if val == 'false':
                 disabled = True
             elif val == 'true':
                 disabled = False
+
+    for kind, value in tokens:
+        if kind == 'config':
+            key, sep, val_raw = value.partition('=')
+            if sep and key.strip() == 'features.omit_skill_descriptions':
+                val = val_raw.strip().strip('"\'').lower()
+                if val == 'false':
+                    disabled = True
+                elif val == 'true':
+                    disabled = False
+        elif kind == 'disable' and value.strip() == 'omit_skill_descriptions':
+            disabled = True
+        elif kind == 'enable' and value.strip() == 'omit_skill_descriptions':
+            disabled = False
+
     return bool(disabled)
 
 
@@ -121,12 +193,12 @@ def _skill_folders(cwd, codex_home, home):
     return out
 
 
-def collect(cwd=None, *, codex_home=None, home=None, cli_overrides=(), ignore_user_config=False):
+def collect(cwd=None, *, codex_home=None, home=None, cli_overrides=(), cli_args=(), ignore_user_config=False):
     """Return [(name, short_description)] for enabled skills, or [] when descriptions are not omitted."""
     codex_home = Path(codex_home or os.environ.get('CODEX_HOME') or paths.CODEX)
     home = Path(home or paths.HOME)
     config = {} if ignore_user_config else _load_config(codex_home)
-    if _omit_descriptions_disabled(config, cli_overrides):
+    if _omit_descriptions_disabled(config, cli_overrides=cli_overrides, cli_args=cli_args):
         return []
     disabled = _disabled_paths(config)
     seen = set()
@@ -158,13 +230,14 @@ def collect(cwd=None, *, codex_home=None, home=None, cli_overrides=(), ignore_us
     return items
 
 
-def render(cwd=None, *, codex_home=None, home=None, cli_overrides=(), ignore_user_config=False, max_chars=MAX_CHARS):
+def render(cwd=None, *, codex_home=None, home=None, cli_overrides=(), cli_args=(), ignore_user_config=False, max_chars=MAX_CHARS):
     """Render the compact skill index for Codex `developer_instructions`, or '' when empty/not needed."""
     items = collect(
         cwd=cwd,
         codex_home=codex_home,
         home=home,
         cli_overrides=cli_overrides,
+        cli_args=cli_args,
         ignore_user_config=ignore_user_config,
     )
     if not items:

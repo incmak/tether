@@ -848,7 +848,7 @@ def _codex_project_args(pid, args, options, group, cwd, *, on_shared=None):
         skill_cwd = _instruction_cwd(options, cwd)
         skills_text = codex_skills.render(
             cwd=skill_cwd,
-            cli_overrides=_option(options, '-c', '--config'),
+            cli_args=options,
             ignore_user_config='--ignore-user-config' in options,
         )
         if skills_text:
