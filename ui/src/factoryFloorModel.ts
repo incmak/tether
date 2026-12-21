@@ -9,7 +9,7 @@ import type { Item, Row } from './backlogItems'
 import type { Agent, Commit, Deploy, FactoryData, Floor, Phase, SweepLine, Task } from './factoryModel'
 import { DAY, doneAt, paneName, toMs } from './factoryModel'
 import type { Stage, WorkBoard, WorkItem, WorkProject } from './work'
-import { needsYou } from './paneState'
+import { needsYou, shownWorking } from './paneState'
 import { isAsleep } from './sleep'
 
 export const STATIONS = ['triage', 'ready', 'building', 'review', 'done', 'hold'] as const
@@ -88,8 +88,10 @@ export interface FloorTask {
   projectId: string
   projectName: string
   bayId: string
+  origBayId: string
   bayName: string
   origBayName: string
+  overriddenBay?: boolean
   stage: Station | null    // null -> Unsorted entrance (no stage yet)
   rawPhase?: Phase
   phaseWhy: string
@@ -116,6 +118,7 @@ export interface FloorBay {
   origName: string
   projectId: string
   projectName: string
+  custom?: boolean
   health: BayHealth
   tasks: FloorTask[]
   byStage: Record<Station, FloorTask[]>
@@ -149,6 +152,11 @@ export interface FloorModel {
   parked: number
 }
 
+export interface CustomBaySpec {
+  name: string
+  project: string
+}
+
 export interface BuildCommandModelInput {
   floor: Floor
   rows: Row[]
@@ -158,9 +166,14 @@ export interface BuildCommandModelInput {
   sessions?: FloorSession[]
   filters: FloorFilters
   goalRenames?: Record<string, string>
+  goalMoves?: Record<string, string>
+  customBays?: Record<string, CustomBaySpec>
   now: number
   zone?: string
 }
+
+const own = <T,>(map: Record<string, T> | undefined, key: string): T | undefined =>
+  map && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined
 
 const SLUG_BAD = /[^a-z0-9]+/g
 export const slugOf = (text: string) => (text || 'general').toLowerCase().replace(SLUG_BAD, '-').replace(/^-|-$/g, '') || 'general'
@@ -310,7 +323,7 @@ export function matchesFilters(task: FloorTask, filters: FloorFilters, now: numb
   if (filters.agent === 'review') {
     if (task.stage !== 'review' && !task.agents.some(a => a.role === 'reviewer')) return false
   } else if (filters.agent !== 'all') {
-    if (!task.agents.some(a => a.pane.agent === filters.agent)) return false
+    if (!task.agents.some(a => (a.pane.sleeping?.agent ?? a.pane.agent) === filters.agent)) return false
   }
 
   const q = filters.query.trim().toLowerCase()
@@ -348,6 +361,8 @@ export function buildCommandModel({
   sessions = [],
   filters,
   goalRenames = {},
+  goalMoves = {},
+  customBays = {},
   now,
   zone,
 }: BuildCommandModelInput): FloorModel {
@@ -361,8 +376,8 @@ export function buildCommandModel({
     seenIds.add(task.id)
     const proj = projectForTask(task, workProjects, sessions)
     const origBayName = task.group && task.group !== 'Inbox' ? prettyProjectName(task.group) : proj.name
-    const bayId = `${proj.id}::${slugOf(origBayName)}`
-    const bayName = goalRenames[bayId] || origBayName
+    const origBayId = `${proj.id}::${slugOf(origBayName)}`
+    const bayName = own(goalRenames, origBayId) || origBayName
     const { active, later } = extractPaneAsk(task.agents, now)
     const stage = mapBuildPhaseToStation(task)
     const failedTool = task.agents.some(a => a.tools.slice(-2).some(tool => tool.error))
@@ -377,9 +392,11 @@ export function buildCommandModel({
       shortTitle: shortTitleOf(task.title),
       projectId: proj.id,
       projectName: proj.name,
-      bayId,
+      bayId: origBayId,
+      origBayId,
       bayName,
       origBayName,
+      overriddenBay: false,
       stage,
       rawPhase: task.phase,
       phaseWhy: task.why,
@@ -411,7 +428,7 @@ export function buildCommandModel({
     const projName = prettyProjectName(heading || 'General')
     const projId = slugOf(projName)
     const origBayName = projName
-    const bayId = `${projId}::${slugOf(origBayName)}`
+    const origBayId = `${projId}::${slugOf(origBayName)}`
     allTasks.push({
       id: row.ref,
       ref: row.ref,
@@ -419,9 +436,11 @@ export function buildCommandModel({
       shortTitle: shortTitleOf(row.text),
       projectId: projId,
       projectName: projName,
-      bayId,
-      bayName: goalRenames[bayId] || origBayName,
+      bayId: origBayId,
+      origBayId,
+      bayName: own(goalRenames, origBayId) || origBayName,
       origBayName,
+      overriddenBay: false,
       stage: 'done',
       rawPhase: 'done',
       phaseWhy: row.status?.text ? `Done: ${row.status.text}` : 'Checked off in backlog',
@@ -447,17 +466,17 @@ export function buildCommandModel({
     const projName = prettyProjectName(wp?.name || item.project || 'Work')
     const projId = slugOf(projName)
     const origBayName = projName
-    const bayId = `${projId}::${slugOf(origBayName)}`
+    const origBayId = `${projId}::${slugOf(origBayName)}`
     const linkedAgents: Agent[] = []
     for (const tab of item.tabs) {
       const pane = panesById.get(tab.pane)
-      if (!pane || pane.agent === 'shell') continue
+      if (!pane || (pane.agent === 'shell' && !isAsleep(pane))) continue
       const tools = data?.tools[pane.id] ?? []
       linkedAgents.push({
         pane,
         name: paneName(pane),
         role: tab.role === 'review' ? 'reviewer' : 'worker',
-        state: isAsleep(pane) ? 'asleep' : needsYou(pane.state) ? 'prompt' : pane.state === 'Working' ? 'working' : 'idle',
+        state: isAsleep(pane) ? 'asleep' : needsYou(pane.state) ? 'prompt' : shownWorking(pane) ? 'working' : 'idle',
         step: pane.needs?.text || tools[tools.length - 1]?.title || tools[tools.length - 1]?.name || '',
         tools,
         last: Math.max(toMs(pane.finished ?? 0), item.updated * 1000),
@@ -465,12 +484,18 @@ export function buildCommandModel({
       })
     }
     const { active: paneActive, later: paneLater } = extractPaneAsk(linkedAgents, now)
+    const explicitAskPane = item.ask?.pane ? panesById.get(item.ask.pane) : undefined
+    const awakeLinkedPane = linkedAgents.find(a => !isAsleep(a.pane))?.pane
+    const workAskPane = (explicitAskPane && !isAsleep(explicitAskPane) ? explicitAskPane : undefined)
+      ?? awakeLinkedPane
+      ?? explicitAskPane
+      ?? linkedAgents[0]?.pane
     const workAsk: FloorAsk | null = item.ask ? {
       kind: 'asks',
       since: toMs(item.ask.at) || now,
       urgent: false,
       text: item.ask.q,
-      pane: item.ask.pane ? panesById.get(item.ask.pane) : linkedAgents[0]?.pane,
+      pane: workAskPane,
       workItem: item,
       options: item.ask.options,
       inLater: false,
@@ -490,9 +515,11 @@ export function buildCommandModel({
       shortTitle: shortTitleOf(item.title),
       projectId: projId,
       projectName: projName,
-      bayId,
-      bayName: goalRenames[bayId] || origBayName,
+      bayId: origBayId,
+      origBayId,
+      bayName: own(goalRenames, origBayId) || origBayName,
       origBayName,
+      overriddenBay: false,
       stage,
       phaseWhy: `Work board stage: ${STATION_LABEL[stage]}`,
       agents: linkedAgents,
@@ -523,6 +550,78 @@ export function buildCommandModel({
     else if (t.ask) entry.asks += 1
     projMap.set(t.projectId, entry)
   }
+
+  // Build Goal Bay metadata registry (natural bays + custom bays) and apply manual task moves before filtering.
+  interface BayMeta {
+    id: string
+    origName: string
+    name: string
+    projectId: string
+    projectName: string
+    custom: boolean
+  }
+  const bayMeta = new Map<string, BayMeta>()
+  for (const t of allTasks) {
+    if (!bayMeta.has(t.origBayId)) {
+      bayMeta.set(t.origBayId, {
+        id: t.origBayId,
+        origName: t.origBayName,
+        name: own(goalRenames, t.origBayId) || t.origBayName,
+        projectId: t.projectId,
+        projectName: t.projectName,
+        custom: false,
+      })
+    }
+  }
+  for (const [bayId, spec] of Object.entries(customBays)) {
+    if (!bayId || !spec || typeof spec.name !== 'string') continue
+    const origName = spec.name.trim() || prettyProjectName(bayId)
+    const rawProj = (spec.project || 'all').trim()
+    let projectId = 'all'
+    let projectName = 'All projects'
+    if (rawProj && rawProj.toLowerCase() !== 'all') {
+      const slug = slugOf(rawProj)
+      const known = projMap.get(slug)
+      projectId = known?.id ?? slug
+      projectName = known?.name ?? prettyProjectName(rawProj)
+    }
+    bayMeta.set(bayId, {
+      id: bayId,
+      origName,
+      name: own(goalRenames, bayId) || origName,
+      projectId,
+      projectName,
+      custom: true,
+    })
+  }
+  for (const t of allTasks) {
+    const rawTarget = own(goalMoves, t.id)
+    const targetBayId = typeof rawTarget === 'string' ? rawTarget.trim() : ''
+    if (!targetBayId) continue
+    let meta = bayMeta.get(targetBayId)
+    if (!meta) {
+      const sep = targetBayId.indexOf('::')
+      const rawProj = sep > 0 ? targetBayId.slice(0, sep) : ''
+      const rawBay = sep > 0 ? targetBayId.slice(sep + 2) : targetBayId
+      const origName = prettyProjectName(rawBay || targetBayId)
+      const projSlug = rawProj && rawProj !== 'custom' && rawProj !== 'all' ? slugOf(rawProj) : t.projectId
+      const knownProj = projMap.get(projSlug)
+      meta = {
+        id: targetBayId,
+        origName,
+        name: own(goalRenames, targetBayId) || origName,
+        projectId: knownProj?.id ?? projSlug,
+        projectName: knownProj?.name ?? (projSlug === t.projectId ? t.projectName : prettyProjectName(rawProj)),
+        custom: targetBayId.startsWith('custom::'),
+      }
+      bayMeta.set(targetBayId, meta)
+    }
+    t.bayId = targetBayId
+    t.bayName = meta.name
+    t.overriddenBay = true
+    t.phaseWhy = t.phaseWhy ? `${t.phaseWhy} · Moved by your override` : 'Moved by your override'
+  }
+
   const realProjects = [...projMap.values()]
     .filter(p => p.total > 0)
     .sort((a, b) => (b.blocked - a.blocked) || (b.asks - a.asks) || (b.total - a.total) || a.name.localeCompare(b.name))
@@ -553,7 +652,20 @@ export function buildCommandModel({
     else bayMap.set(t.bayId, [t])
   }
 
+  // Include empty custom bays matching the project scope when no narrowing task filter is active.
+  const hasNarrowTaskFilter = effectiveFilters.state !== 'all'
+    || effectiveFilters.agent !== 'all'
+    || Boolean(effectiveFilters.query.trim())
+  if (!hasNarrowTaskFilter) {
+    for (const meta of bayMeta.values()) {
+      if (!meta.custom || bayMap.has(meta.id)) continue
+      if (effectiveProject !== 'all' && meta.projectId !== 'all' && meta.projectId !== effectiveProject) continue
+      bayMap.set(meta.id, [])
+    }
+  }
+
   const allBays: FloorBay[] = [...bayMap.entries()].map(([id, tasks]) => {
+    const meta = bayMeta.get(id)
     const first = tasks[0]
     const byStage: Record<Station, FloorTask[]> = { triage: [], ready: [], building: [], review: [], done: [], hold: [] }
     for (const t of tasks) if (t.stage) byStage[t.stage].push(t)
@@ -566,10 +678,11 @@ export function buildCommandModel({
     }
     return {
       id,
-      name: first.bayName,
-      origName: first.origBayName,
-      projectId: first.projectId,
-      projectName: first.projectName,
+      name: meta?.name ?? first?.bayName ?? id,
+      origName: meta?.origName ?? first?.origBayName ?? id,
+      projectId: meta?.projectId ?? first?.projectId ?? 'general',
+      projectName: meta?.projectName ?? first?.projectName ?? 'General',
+      ...(meta?.custom ? { custom: true } : {}),
       health: bayHealthOf(tasks),
       tasks,
       byStage,
@@ -635,15 +748,104 @@ export type ParsedFloorCommand =
   | { kind: 'status'; query: string; hint: string }
   | { kind: 'bad-target'; ref: string; hint: string }
   | { kind: 'empty-body'; ref: string; hint: string }
-  | { kind: 'send'; task: FloorTask; body: string; explicit: boolean; hint: string }
+  | { kind: 'send'; task: FloorTask; body: string; explicit: boolean; asleep?: boolean; hint: string }
   | { kind: 'confirm-guess'; task: FloorTask; body: string; hint: string }
 
-const REF_TOKEN = /^@([A-Z]{1,3}-?\d{1,6})\b\s*(.*)$/i
+const AT_QUOTED = /^@(["'])(.*?)\1(?:\s*[:,]?\s*([\s\S]*))?$/
+const AT_PLAIN = /^@(\S+)(?:\s+([\s\S]*))?$/
 const REPLY_LEAD = /^(yes|approve|allow|ship|ok|go|skip|no|deny|continue)\b/i
 
+function normalizeRef(raw: string): string {
+  const cleaned = raw.trim().replace(/^#/, '').toUpperCase()
+  return /^B-\d+$/.test(cleaned) ? cleaned.replace('-', '') : cleaned
+}
+
+function parseAtCommand(s: string): { ref: string; body: string } {
+  const quoted = AT_QUOTED.exec(s)
+  if (quoted) {
+    return { ref: quoted[2].trim(), body: (quoted[3] ?? '').trim() }
+  }
+  const plain = AT_PLAIN.exec(s)
+  if (!plain) return { ref: '', body: '' }
+  const ref = plain[1].replace(/[:,]+$/, '').trim()
+  const body = (plain[2] ?? '').trim()
+  return { ref, body }
+}
+
+function paneMatchesExactName(pane: Pane, lower: string, displayName?: string): boolean {
+  const names = [displayName, paneName(pane), pane.pane_name, pane.brief?.name, pane.agent_name]
+  return names.some(name => typeof name === 'string' && name.trim().toLowerCase() === lower)
+}
+
 export function findTaskByRef(tasks: FloorTask[], ref: string): FloorTask | undefined {
-  const up = ref.toUpperCase()
-  return tasks.find(t => t.id.toUpperCase() === up || t.ref?.toUpperCase() === up)
+  const cleaned = ref.trim()
+  if (!cleaned) return undefined
+  if (cleaned.startsWith('%')) {
+    return tasks.find(t =>
+      t.id === cleaned
+      || t.agents.some(a => a.pane.id === cleaned)
+      || t.ask?.pane?.id === cleaned,
+    )
+  }
+  const up = cleaned.toUpperCase()
+  const norm = normalizeRef(cleaned)
+  const byRef = tasks.find(t =>
+    t.id.toUpperCase() === up
+    || t.ref?.toUpperCase() === up
+    || normalizeRef(t.id) === norm
+    || (t.ref ? normalizeRef(t.ref) === norm : false),
+  )
+  if (byRef) return byRef
+
+  const byPaneId = tasks.find(t =>
+    t.agents.some(a => a.pane.id.toUpperCase() === up)
+    || t.ask?.pane?.id.toUpperCase() === up,
+  )
+  if (byPaneId) return byPaneId
+
+  const lower = cleaned.toLowerCase()
+  return tasks.find(t =>
+    t.agents.some(a => paneMatchesExactName(a.pane, lower, a.name))
+    || (t.ask?.pane ? paneMatchesExactName(t.ask.pane, lower) : false),
+  )
+}
+
+function buildTargetCommand(task: FloorTask, body: string, fromAt: boolean): ParsedFloorCommand {
+  const awakeAskPane = task.ask?.pane && !isAsleep(task.ask.pane) ? task.ask.pane : undefined
+  const awakeAgent = task.agents.find(a => !isAsleep(a.pane) && a.pane.writable)
+    ?? task.agents.find(a => !isAsleep(a.pane))
+  const awakeLead = awakeAskPane ? paneName(awakeAskPane) : awakeAgent?.name
+  if (awakeLead) {
+    return {
+      kind: 'send',
+      task,
+      body,
+      explicit: true,
+      hint: `Send to ${task.id} · ${awakeLead} (bound thread)`,
+    }
+  }
+  const allAgentsAsleep = task.agents.length > 0 && task.agents.every(a => isAsleep(a.pane))
+  const askPaneAsleep = Boolean(task.ask?.pane && isAsleep(task.ask.pane))
+  if (allAgentsAsleep || askPaneAsleep) {
+    const asleepLead = task.agents[0]?.name ?? (task.ask?.pane ? paneName(task.ask.pane) : undefined)
+    return {
+      kind: 'send',
+      task,
+      body,
+      explicit: true,
+      asleep: true,
+      hint: asleepLead
+        ? `${task.id} · ${asleepLead} is asleep — wake the tab first before sending`
+        : `${task.id} is asleep — wake the tab first before sending`,
+    }
+  }
+  return {
+    kind: 'send',
+    task,
+    body,
+    explicit: true,
+    hint: fromAt ? `${task.id} has no live tab — open task to start one` : `${task.id} has no live tab`,
+  }
 }
 
 export function parseFloorCommand(
@@ -662,33 +864,24 @@ export function parseFloorCommand(
   if (s.startsWith('?')) {
     return { kind: 'status', query: s.slice(1).trim(), hint: 'Read-only status question (nothing sent to any tab)' }
   }
-  const at = REF_TOKEN.exec(s)
-  if (at) {
-    const ref = at[1].toUpperCase()
-    const body = at[2].trim()
-    const task = findTaskByRef(model.allTasks, ref)
-    if (!task) return { kind: 'bad-target', ref, hint: `No task ${ref} on the floor right now.` }
-    if (!body) return { kind: 'empty-body', ref: task.id, hint: `Add a message after @${task.id} before sending.` }
-    const lead = task.ask?.pane ? paneName(task.ask.pane) : task.agents[0]?.name
-    return {
-      kind: 'send',
-      task,
-      body,
-      explicit: true,
-      hint: lead ? `Send to ${task.id} · ${lead} (bound thread)` : `${task.id} has no live tab — open task to start one`,
+  if (s.startsWith('@')) {
+    const { ref, body } = parseAtCommand(s)
+    if (!ref) {
+      return { kind: 'bad-target', ref: '', hint: 'Specify a target after @ (for example @B123 or @%1).' }
     }
+    const task = findTaskByRef(model.allTasks, ref)
+    if (!task) {
+      return { kind: 'bad-target', ref, hint: `No task or tab matching @${ref} on the floor right now.` }
+    }
+    if (!body) {
+      return { kind: 'empty-body', ref: task.id, hint: `Add a message after @${task.id} before sending.` }
+    }
+    return buildTargetCommand(task, body, true)
   }
   if (pinnedTaskId) {
     const task = findTaskByRef(model.allTasks, pinnedTaskId)
     if (task) {
-      const lead = task.ask?.pane ? paneName(task.ask.pane) : task.agents[0]?.name
-      return {
-        kind: 'send',
-        task,
-        body: s,
-        explicit: true,
-        hint: lead ? `Send to ${task.id} · ${lead} (bound thread)` : `${task.id} has no live tab`,
-      }
+      return buildTargetCommand(task, s, false)
     }
   }
   if (REPLY_LEAD.test(s) && model.calls.length > 0) {
@@ -709,7 +902,7 @@ export function parseFloorCommand(
 
 export function answerStatusQuery(query: string, model: FloorModel): string {
   const q = query.trim()
-  const refMatch = /\b([A-Z]{1,3}-?\d{1,6})\b/i.exec(q)
+  const refMatch = /(?<![A-Za-z0-9_])(%\d+|#?[A-Z]{1,10}-?\d{1,6})(?![A-Za-z0-9_])/i.exec(q)
   if (refMatch) {
     const task = findTaskByRef(model.allTasks, refMatch[1])
     if (task) {

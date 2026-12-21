@@ -180,14 +180,19 @@ import optimizations
 import optimizations_metrics
 import auto_merge
 import factory
+import factory_goals
 import factory_history
 import command_history
+import command_auto
+import command_router
+import write_auth
 import activity_time
 import ui_usage
 import feedback
 import codex_trust
 import autonomy
 import approval
+import approval_rules
 import custom_layouts
 import app_identity
 import backgrounds
@@ -3947,6 +3952,214 @@ def accepts_gzip(header, coding='gzip'):
     return 0 < encodings.get(coding, encodings.get('*', 0)) <= 1
 
 
+def _command_sessions(*, current=False):
+    """Live session rows for Command Center routing and identity checks."""
+    entries = current_sessions() if current else sessions()
+    out = []
+    for row in session_rows(entries):
+        item = dict(row)
+        if 'holdEpoch' in item and 'hold_epoch' not in item:
+            item['hold_epoch'] = item['holdEpoch']
+        out.append(item)
+    return out
+
+
+def _command_send(live_entry, message, expected=None):
+    """Deliver a Command Center message to one verified tab, preserving any existing terminal draft."""
+    if not isinstance(live_entry, dict):
+        raise ValueError('Select a valid tab.')
+    if not isinstance(message, str) or not message.strip():
+        raise ValueError('Enter a message first.')
+    pane = live_entry.get('id')
+    if not isinstance(pane, str) or not re.fullmatch(r'%[0-9]+', pane):
+        raise ValueError('Select a valid tab.')
+    expected_map = expected if isinstance(expected, dict) else {}
+    expected_thread = expected_map.get('thread') if expected_map.get('thread') is not None else live_entry.get('thread')
+    expected_hold_epoch = expected_map.get('hold_epoch')
+    if expected_hold_epoch is None:
+        expected_hold_epoch = expected_map.get('holdEpoch')
+    try:
+        resume_check = _prepare_resume_message(message, preload=True)
+    except pane_transition.Conflict as exc:
+        raise write_auth.StaleTarget(str(exc)) from exc
+    with SEND_LOCK:
+        try:
+            config = choose(pane, allow_stale=False)
+        except ValueError as exc:
+            raise write_auth.StaleTarget(f'Tab {pane} has ended. Reload and try again.') from exc
+        try:
+            _check_tab_write(config, expected_thread)
+        except pane_transition.Conflict as exc:
+            raise write_auth.StaleTarget(str(exc)) from exc
+        if expected_thread != config.get('thread'):
+            raise write_auth.StaleTarget(SEND_CONVERSATION_CHANGED)
+        if not config.get('writable') or config.get('agent') == 'shell':
+            raise RuntimeError('Messaging is unavailable for this session.')
+        try:
+            with ask_bridge.screen_reply(config):
+                if config.get('agent') == 'claude' and (
+                    ask_bridge.enabled() or expected_hold_epoch is not None or ask_bridge.pending.held(config['id'])
+                ):
+                    epoch_body = {'holdEpoch': expected_hold_epoch} if expected_hold_epoch is not None else {}
+                    ask_bridge.pending.check_epoch(config['id'], epoch_body)
+                delivery = send_text(config, message, user=True, held=True, resume_check=resume_check)
+        except DeliveryUnknown:
+            raise
+        except ConversationChanged as exc:
+            raise write_auth.StaleTarget(with_unsent_note(SEND_CONVERSATION_CHANGED, exc)) from exc
+        except (pane_transition.Conflict, ask_bridge.HoldConflict, agy_acp.HostStale,
+                ScreenPromptChanged, OpenTabToAnswer, TrustCardOpen) as exc:
+            raise write_auth.StaleTarget(str(exc)) from exc
+        except subprocess.SubprocessError as exc:
+            raise RuntimeError(with_unsent_note(
+                'Could not confirm delivery. Check the terminal before retrying.', exc)) from exc
+    attention.STORE.clear(config['id'], config.get('thread'))
+    return {'accepted': True, 'delivery': delivery, 'status': 'queued' if delivery == 'queued' else 'sent'}
+
+
+def _command_approval(live_entry, body, expected=None):
+    """Answer a non-showWhole permission prompt from Command Center, bound to its live approval_id."""
+    if not isinstance(live_entry, dict):
+        raise ValueError('Select a valid tab.')
+    if not isinstance(body, str) or not body.strip():
+        raise ValueError('Reply approve/yes or deny/no to answer this permission prompt.')
+    token = re.sub(r'[.!]+$', '', body.strip()).strip().casefold()
+    if token in ('yes', 'approve', 'allow'):
+        action = 'approve'
+    elif token in ('no', 'deny'):
+        action = 'reject'
+    else:
+        raise ValueError('Reply approve/yes or deny/no, or open the Answer card to respond to this permission prompt.')
+    pane = live_entry.get('id')
+    if not isinstance(pane, str) or not re.fullmatch(r'%[0-9]+', pane):
+        raise ValueError('Select a valid tab.')
+    if command_router._is_show_whole_approval(live_entry):
+        raise write_auth.StaleTarget('Open the Answer card to review and respond to this permission prompt.')
+    expected_map = expected if isinstance(expected, dict) else {}
+    expected_thread = expected_map.get('thread') if expected_map.get('thread') is not None else live_entry.get('thread')
+    expected_hold_epoch = expected_map.get('hold_epoch')
+    if expected_hold_epoch is None:
+        expected_hold_epoch = expected_map.get('holdEpoch')
+    live_approval_id = command_router._approval_id(live_entry)
+    expected_approval_id = expected_map.get('approval_id')
+    if expected_approval_id is None:
+        expected_approval_id = live_approval_id
+    if not isinstance(expected_approval_id, str) or not expected_approval_id:
+        raise write_auth.StaleTarget('This permission prompt changed. Open the Answer card to review and respond.')
+    if live_approval_id is not None and live_approval_id != expected_approval_id:
+        raise write_auth.StaleTarget('This permission prompt changed. Reload and review it again.')
+    with SEND_LOCK:
+        try:
+            config = choose(pane, allow_stale=False)
+        except ValueError as exc:
+            raise write_auth.StaleTarget(f'Tab {pane} has ended. Reload and try again.') from exc
+        try:
+            _check_tab_write(config, expected_thread)
+        except pane_transition.Conflict as exc:
+            raise write_auth.StaleTarget(str(exc)) from exc
+        if expected_thread != config.get('thread'):
+            raise write_auth.StaleTarget(SEND_CONVERSATION_CHANGED)
+        if not config.get('writable') or config.get('agent') == 'shell':
+            raise RuntimeError('Approvals are unavailable for this session.')
+        if config.get('agent_channel') == agy_acp.CHANNEL:
+            raise write_auth.StaleTarget('Open the Answer card to review and respond to this permission prompt.')
+        try:
+            with ask_bridge.screen_reply(config):
+                if config.get('agent') == 'claude' and (
+                    ask_bridge.enabled() or expected_hold_epoch is not None or ask_bridge.pending.held(config['id'])
+                ):
+                    epoch_body = {'holdEpoch': expected_hold_epoch} if expected_hold_epoch is not None else {}
+                    ask_bridge.pending.check_epoch(config['id'], epoch_body)
+                live = live_status(config)
+                approval_card = live.get('approval') if isinstance(live, dict) else None
+                if not isinstance(approval_card, dict) or not approval_card.get('id'):
+                    raise write_auth.StaleTarget('This permission prompt is no longer waiting.')
+                if approval_card.get('showWhole'):
+                    raise write_auth.StaleTarget('Open the Answer card to review and respond to this permission prompt.')
+                if approval_card.get('actionable') is False:
+                    raise write_auth.StaleTarget('Open the Answer card to review and respond to this permission prompt.')
+                if approval_card.get('id') != expected_approval_id:
+                    raise write_auth.StaleTarget('This permission prompt changed. Reload and review it again.')
+                tab = delegate.source_title(config, fallback=config['id'])
+
+                def answer_record(answered):
+                    kind = 'approval.approve' if answered == 'approve' else 'approval.deny'
+                    summary = 'Approved' if answered == 'approve' else 'Denied'
+                    audit.record(kind, f'{summary} a permission prompt in {tab}', tab=tab, action=answered)
+
+                respond_approval(config, expected_approval_id, action, on_answer=answer_record)
+        except write_auth.StaleTarget:
+            raise
+        except ConversationChanged as exc:
+            raise write_auth.StaleTarget(with_unsent_note(SEND_CONVERSATION_CHANGED, exc)) from exc
+        except (pane_transition.Conflict, ask_bridge.HoldConflict, agy_acp.HostStale,
+                ScreenPromptChanged, OpenTabToAnswer, TrustCardOpen) as exc:
+            raise write_auth.StaleTarget(str(exc)) from exc
+        except subprocess.SubprocessError as exc:
+            raise RuntimeError('Could not confirm approval delivery. Check the terminal before retrying.') from exc
+    attention.STORE.clear(config['id'], config.get('thread'))
+    return {'accepted': True, 'action': action, 'approval_id': expected_approval_id, 'status': 'answered'}
+
+
+def _command_ask_action(live_entry, action):
+    """Apply a Command Center handled/later queue action bound to one live tab and ask."""
+    if action not in ('handled', 'later'):
+        raise ValueError('Unknown queue action.')
+    pane = live_entry.get('id')
+    if not isinstance(pane, str) or not re.fullmatch(r'%[0-9]+', pane):
+        raise ValueError('Select a valid tab.')
+    expected_thread = live_entry.get('thread')
+    ask = live_entry.get('ask')
+    ask_id = ask.get('id') if isinstance(ask, dict) else live_entry.get('ask_id')
+    with SEND_LOCK:
+        try:
+            config = choose(pane, allow_stale=False)
+        except ValueError as exc:
+            raise write_auth.StaleTarget('That tab has ended. Reload the list.') from exc
+        try:
+            _check_tab_write(config, expected_thread)
+        except pane_transition.Conflict as exc:
+            raise write_auth.StaleTarget(str(exc)) from exc
+        if (expected_thread or None) != (config.get('thread') or None):
+            raise write_auth.StaleTarget('This tab changed conversations. Reload it and try again.')
+        try:
+            result = attention.STORE.act(pane, expected_thread, action, ask_id=ask_id)
+        except attention.AttentionError as exc:
+            raise RuntimeError(str(exc)) from exc
+        if result is False:
+            raise write_auth.StaleTarget('This ask changed. Reload and try again.')
+    return {'ask': result if action != 'handled' and result else None, 'waiting': len(attention.STORE.waiting())}
+
+
+def _post_approval_rules(handler):
+    """Parse POST /mobile/api/approval-rules and bind passkey verification to its exact payload."""
+    try:
+        size = int(handler.headers.get('Content-Length', '0') or 0)
+    except (TypeError, ValueError):
+        handler.respond(400, {'error': 'Invalid request.'})
+        return
+    if size <= 0:
+        handler.respond(400, {'error': 'Invalid request.'})
+        return
+    if size > approval_rules.MAX_BYTES:
+        handler.close_connection = True
+        handler.respond(413, {'error': 'Request is too large.'})
+        return
+    raw = handler.rfile.read(size)
+    if len(raw) != size:
+        handler.respond(400, {'error': 'Incomplete request.'})
+        return
+    try:
+        body = json.loads(raw.decode('utf-8'))
+    except (ValueError, UnicodeError, RecursionError):
+        handler.respond(400, {'error': 'Invalid JSON body.'})
+        return
+    if not isinstance(body, dict):
+        handler.respond(400, {'error': 'Send a JSON object.'})
+        return
+    approval_rules.post(handler, require_passkey=approval_rules.passkey_checker(body), body=body)
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 60  # a client that stalls mid-request must not hold a thread forever
 
@@ -4128,6 +4341,10 @@ class Handler(BaseHTTPRequestHandler):
         if (command_history.FRIDAY_HEADER in self.headers
                 and self.path.split('?', 1)[0] in (command_history.PATH, command_history.DELETE_PATH,
                                                   command_history.COUNT_PATH,
+                                                  write_auth.RECEIPT_PATH, write_auth.RECORD_PATH,
+                                                  command_router.ROUTE_PATH, command_router.EXECUTE_PATH,
+                                                  command_auto.PATH, factory_goals.PATH,
+                                                  approval_rules.PATH,
                                                   '/mobile/api/message', friday_notes.TARGET_PATH)):
             self.respond(403, {'error': 'Friday access refused.'})
             return True
@@ -4489,6 +4706,12 @@ class Handler(BaseHTTPRequestHandler):
                 undo_api.get(self, undo_env(), SEND_LOCK)
             elif path == command_history.PATH:
                 command_history.get(self)
+            elif command_auto.handles(path):
+                command_auto.get(self)
+            elif path == write_auth.RECEIPT_PATH:
+                write_auth.get_receipt_http(self)
+            elif factory_goals.handles(path):
+                factory_goals.get(self)
             elif path == '/mobile/api/auto-resume':
                 self.respond(200, auto_resume.notice())
             elif path == '/mobile/api/codex-provider':
@@ -4847,6 +5070,8 @@ class Handler(BaseHTTPRequestHandler):
                 autonomy.get(self)
             elif approval.handles(path):
                 approval.get(self)
+            elif approval_rules.handles(path):
+                approval_rules.get(self)
             elif custom_layouts.handles(path):
                 custom_layouts.get(self)
             elif backgrounds.handles(path):
@@ -4995,7 +5220,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(403, {'error': 'Reload the page and try again.'})
             return
         if self.path != host_actions.PATH and self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (sleep_tabs.PATH, factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', ask_bridge.ANSWER_PATH, '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
-                         '/mobile/api/input-draft', '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not roles.handles(self.path) and not agent_catalog.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not optimizations.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not saved_layouts.handles(self.path) and not friday_think.handles(self.path) and not watches.handles(self.path) and not outcomes_api.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not urgent_call_api.handles(self.path) and not command_history.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH):
+                         '/mobile/api/input-draft', '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not roles.handles(self.path) and not agent_catalog.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not optimizations.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not saved_layouts.handles(self.path) and not friday_think.handles(self.path) and not watches.handles(self.path) and not outcomes_api.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not urgent_call_api.handles(self.path) and not command_history.handles(self.path) and not factory_goals.handles(self.path) and not approval_rules.handles(self.path) and not command_router.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH, write_auth.RECORD_PATH):
             self.respond(404, {'error': 'Not found'})
             return
         # Reject unauthenticated and cross-origin submissions.
@@ -5014,8 +5239,31 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == factory_history.PATH:
             factory_history.post(self)
             return
+        if factory_goals.handles(self.path):
+            factory_goals.post(self)
+            return
+        if approval_rules.handles(self.path):
+            _post_approval_rules(self)
+            return
         if command_history.handles(self.path):
             command_history.post(self)
+            return
+        if self.path == write_auth.RECORD_PATH:
+            write_auth.post_record_http(self)
+            return
+        if command_router.handles(self.path):
+            if self.path.split('?', 1)[0] == command_router.ROUTE_PATH:
+                command_router.post_route(self, _command_sessions, write_auth.issue_token)
+            else:
+                command_router.post_execute(
+                    self,
+                    partial(_command_sessions, current=True),
+                    _command_send,
+                    _command_ask_action,
+                    write_auth_mod=write_auth,
+                    history_mod=command_history,
+                    approval_fn=_command_approval,
+                )
             return
         if browser_api.handles(self.path):
             browser_api.post(self)
@@ -6668,6 +6916,15 @@ def start_office_origin(host):
     return http
 
 
+def _load_startup_receipts():
+    """Reload persisted op_id receipts on startup so idempotent retries survive restarts."""
+    try:
+        return write_auth.load_receipts()
+    except (OSError, ValueError) as exc:
+        logging.getLogger(__name__).warning('Could not load persisted write receipts on startup: %s', exc)
+        return 0
+
+
 if __name__ == '__main__':
     import fallback_recorder
     fallback_recorder.enable(os.environ.get('TETHER_FALLBACK_RECORDER') != '0')
@@ -6679,6 +6936,7 @@ if __name__ == '__main__':
     share_api.get_store()  # Reconcile private storage before accepting requests.
     # Staging copies that a stopped delete left can hold private words.
     command_history.clear_leftovers()
+    _load_startup_receipts()
     import agy_hooks
     try:
         agy_hooks.cleanup_stale()

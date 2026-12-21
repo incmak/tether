@@ -4,7 +4,8 @@
 // - GoalsView: Goal Bay overview cards with inline bay renaming and 6-station micro-bars
 // - TaskView: rich two-column task cockpit with 6-station rail, live tabs (Wake for B577, live read-only screen), commits & proof
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import type { CSSProperties } from 'react'
 import { AlertTriangle, Check, ChevronDown, ChevronRight, ExternalLink, GitBranch, MessageSquare, MoonStar, OctagonX, Pencil, Play, Terminal } from 'lucide-react'
 import type { Api, Footer, Pane } from './api'
 import { errorText } from './api'
@@ -25,6 +26,7 @@ const agoShort = (ms: number, now: number) => {
 }
 
 const whenLabel = (ms: number) => sameDay(ms, Date.now()) ? clock(ms) : `${fmtDate(ms, { day: 'numeric', month: 'short' })} ${clock(ms)}`
+const sameLabel = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase()
 
 const HEALTH_META: Record<BayHealth, { label: string; mark: string }> = {
   blocked: { label: 'Blocked', mark: '■' },
@@ -48,16 +50,18 @@ function HealthBadge({ health }: { health: BayHealth }) {
 }
 
 function DroneDot({ agent }: { agent: Agent }) {
-  const shape = agent.state === 'asleep'
+  const asleep = agent.state === 'asleep' || isAsleep(agent.pane)
+  const displayAgent = agent.pane.sleeping?.agent ?? agent.pane.agent
+  const shape = asleep
     ? 'asleep'
     : agent.role === 'reviewer'
       ? 'reviewer'
       : agent.role === 'advisor'
         ? 'advisor'
-        : agent.pane.agent === 'codex'
+        : displayAgent === 'codex'
           ? 'codex'
           : 'worker'
-  const cls = agent.state === 'asleep'
+  const cls = asleep
     ? 'asleep'
     : agent.state === 'prompt'
       ? (agent.pane.state === 'Approval' ? 'blocked' : 'asks')
@@ -66,7 +70,7 @@ function DroneDot({ agent }: { agent: Agent }) {
         : agent.state === 'working'
           ? 'busy'
           : 'idle'
-  return <i className={`ff-drone ${shape} ${cls}`} title={`${agent.name} · ${ROLE_LABEL[agent.role]} (${agent.pane.agent}) · ${STATE_NAMES[agent.state]}`} />
+  return <i className={`ff-drone ${shape} ${cls}`} title={`${agent.name} · ${ROLE_LABEL[agent.role]} (${displayAgent}) · ${STATE_NAMES[agent.state]}`} />
 }
 
 /** Worktree sweep collapsible strip (read-only findings from server/sweep.py). */
@@ -101,6 +105,7 @@ export interface QueueViewProps {
   onLater: (task: FloorTask) => void
   onBackFromLater: (task: FloorTask) => void
   onResetFilters: () => void
+  onFocusTask?: (task: FloorTask) => void
   hasFilters: boolean
 }
 
@@ -117,6 +122,7 @@ export function QueueView({
   onLater,
   onBackFromLater,
   onResetFilters,
+  onFocusTask,
   hasFilters,
 }: QueueViewProps) {
   const scopeBay = scopeBayId ? model.allBays.find(b => b.id === scopeBayId) ?? null : null
@@ -140,7 +146,15 @@ export function QueueView({
     const stageLabel = t.stage ? STATION_LABEL[t.stage] : 'Unsorted'
     const canMarkAsk = Boolean(ask?.pane && ask.paneAsk && !isLater)
 
-    return <article key={`${kind}-${t.id}`} className={`ff-row k-${kind}`} data-task={t.id}>
+    return <article
+      key={`${kind}-${t.id}`}
+      className={`ff-row k-${kind}`}
+      tabIndex={0}
+      data-task={t.id}
+      data-focus-task={t.id}
+      aria-label={`${t.ref ? `${t.ref} ` : ''}${t.title}`}
+      onFocus={() => onFocusTask?.(t)}
+    >
       <span className="ff-stripe" aria-hidden="true" />
       <div className="ff-row-body">
         <div className="ff-row-top">
@@ -201,9 +215,12 @@ export function QueueView({
 
     {items.length === 0 && later.length === 0 ? (
       <div className="ff-empty-card" role="status">
-        <h3>No tasks match these filters</h3>
-        <p>Adjust or reset your filters to view the rest of the floor.</p>
+        <h3>{(hasFilters || Boolean(scopeBay)) ? 'No tasks match these filters' : 'No tasks yet'}</h3>
+        <p>{(hasFilters || Boolean(scopeBay))
+          ? 'Adjust or reset your filters to view the rest of the floor.'
+          : `No agent tab or backlog item is open.${model.parked ? ` ${model.parked} idle ${model.parked === 1 ? 'tab' : 'tabs'} from before today are parked.` : ''}`}</p>
         {hasFilters && <button type="button" className="ff-btn primary" onClick={onResetFilters}>Reset filters</button>}
+        {!hasFilters && scopeBay && <button type="button" className="ff-btn primary" onClick={onClearBayScope}>Show all bays</button>}
       </div>
     ) : <>
       <section className="ff-sec" aria-label="Needs you">
@@ -277,7 +294,7 @@ export function FloorView({
     ].filter(Boolean).join(' ')
     const isFirst = t.id === firstActiveId
 
-    return <div key={t.id} className="ff-ingot-wrap">
+    return <div key={t.id} className={`ff-ingot-wrap${t.ask ? ' has-beam' : ''}`}>
       {t.ask && <button
         type="button"
         className={`ff-beam is-${t.ask.kind}`}
@@ -327,7 +344,7 @@ export function FloorView({
       >
         <span className="ff-bay-title">{bay.name}</span>
         <span className="ff-bay-meta">
-          {showProjTag && <span className="ff-chip proj">{bay.projectName}</span>}
+          {showProjTag && !sameLabel(bay.name, bay.projectName) && <span className="ff-chip proj">{bay.projectName}</span>}
           <HealthBadge health={bay.health} />
           <span className="ff-bay-count">{bay.tasks.length} {bay.tasks.length === 1 ? 'task' : 'tasks'}</span>
         </span>
@@ -355,7 +372,7 @@ export function FloorView({
           <span>{bay.name}</span>
         </button>
         <span className="ff-bay-card-badges">
-          {showProjTag && <span className="ff-chip proj">{bay.projectName}</span>}
+          {showProjTag && !sameLabel(bay.name, bay.projectName) && <span className="ff-chip proj">{bay.projectName}</span>}
           <HealthBadge health={bay.health} />
         </span>
       </div>
@@ -415,31 +432,39 @@ export function FloorView({
       </div>
     ) : <>
       {/* Desktop orthographic gantry (>=1024px) */}
-      <div className="ff-gantry" aria-label="Orthographic gantry, stations left to right">
+      <div className="ff-gantry" role="region" aria-label="Orthographic gantry, stations left to right">
         <div className="ff-stations">
           <span className="ff-st-sp">Goal bay</span>
           {STATIONS.map(st => <span key={st} className={`st-${st}`}>{STATION_LABEL[st]}</span>)}
         </div>
         {model.activeBays.map(renderGantryBay)}
-        {model.quietBays.length > 0 && <div className="ff-quiet-wrap">
-          <button type="button" className="ff-quiet-toggle" aria-expanded={quietOpen || model.activeBays.length === 0} onClick={() => setQuietOpen(v => !v)}>
-            {quietOpen || model.activeBays.length === 0 ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronRight size={15} aria-hidden="true" />}
-            <span>{model.activeBays.length === 0 ? 'Bays' : 'Quiet & done bays'} ({model.quietBays.length})</span>
-          </button>
-          {(quietOpen || model.activeBays.length === 0) && model.quietBays.map(renderGantryBay)}
-        </div>}
+        {model.quietBays.length > 0 && (model.activeBays.length === 0 ? (
+          model.quietBays.map(renderGantryBay)
+        ) : (
+          <div className="ff-quiet-wrap">
+            <button type="button" className="ff-quiet-toggle" aria-expanded={quietOpen} onClick={() => setQuietOpen(v => !v)}>
+              {quietOpen ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronRight size={15} aria-hidden="true" />}
+              <span>Quiet &amp; done bays ({model.quietBays.length})</span>
+            </button>
+            {quietOpen && model.quietBays.map(renderGantryBay)}
+          </div>
+        ))}
       </div>
 
       {/* Phone & narrow Bay List (<1024px) */}
-      <div className="ff-bay-list" aria-label="Goal bays">
+      <div className="ff-bay-list" role="region" aria-label="Goal bays">
         {model.activeBays.map(renderPhoneBayCard)}
-        {model.quietBays.length > 0 && <>
-          <button type="button" className="ff-quiet-toggle" aria-expanded={quietOpen || model.activeBays.length === 0} onClick={() => setQuietOpen(v => !v)}>
-            {quietOpen || model.activeBays.length === 0 ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronRight size={15} aria-hidden="true" />}
-            <span>{model.activeBays.length === 0 ? 'Bays' : 'Quiet & done bays'} ({model.quietBays.length})</span>
-          </button>
-          {(quietOpen || model.activeBays.length === 0) && model.quietBays.map(renderPhoneBayCard)}
-        </>}
+        {model.quietBays.length > 0 && (model.activeBays.length === 0 ? (
+          model.quietBays.map(renderPhoneBayCard)
+        ) : (
+          <>
+            <button type="button" className="ff-quiet-toggle" aria-expanded={quietOpen} onClick={() => setQuietOpen(v => !v)}>
+              {quietOpen ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronRight size={15} aria-hidden="true" />}
+              <span>Quiet &amp; done bays ({model.quietBays.length})</span>
+            </button>
+            {quietOpen && model.quietBays.map(renderPhoneBayCard)}
+          </>
+        ))}
       </div>
 
       {model.parked > 0 && <p className="ff-parked-note">{model.parked} idle {model.parked === 1 ? 'tab' : 'tabs'} from before today are parked off the floor.</p>}
@@ -452,14 +477,18 @@ export interface GoalsViewProps {
   model: FloorModel
   projectName: string
   now: number
+  hasFilters?: boolean
   onOpenBay: (bayId: string) => void
   onRenameBay: (bayId: string, nextName: string) => void
+  onResetFilters?: () => void
 }
 
-export function GoalsView({ model, projectName, now, onOpenBay, onRenameBay }: GoalsViewProps) {
+export function GoalsView({ model, projectName, now, hasFilters = false, onOpenBay, onRenameBay, onResetFilters }: GoalsViewProps) {
   const [editing, setEditing] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
+  const renameBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map())
+  const committedRef = useRef<string | null>(null)
 
   useEffect(() => {
     if (editing) {
@@ -468,11 +497,13 @@ export function GoalsView({ model, projectName, now, onOpenBay, onRenameBay }: G
     }
   }, [editing])
 
-  const commit = (bay: FloorBay, save: boolean) => {
-    if (editing !== bay.id) return
+  const commit = (bay: FloorBay, save: boolean, restoreFocus = false) => {
+    if (editing !== bay.id || committedRef.current === bay.id) return
+    committedRef.current = bay.id
     const next = draft.trim()
     setEditing(null)
     if (save && next && next !== bay.name) onRenameBay(bay.id, next)
+    if (restoreFocus) renameBtnRefs.current.get(bay.id)?.focus()
   }
 
   return <div className="ff-view-inner">
@@ -483,8 +514,11 @@ export function GoalsView({ model, projectName, now, onOpenBay, onRenameBay }: G
 
     {model.allBays.length === 0 ? (
       <div className="ff-empty-card" role="status">
-        <h3>No goal bays in view</h3>
-        <p>Reset filters or switch to All projects to see all goal bays.</p>
+        <h3>{hasFilters ? 'No goal bays match these filters' : 'No goal bays yet'}</h3>
+        <p>{hasFilters
+          ? 'Reset filters or switch to All projects to see all goal bays.'
+          : 'No agent tab or backlog item is open in a goal bay yet.'}</p>
+        {hasFilters && onResetFilters && <button type="button" className="ff-btn primary" onClick={onResetFilters}>Reset filters</button>}
       </div>
     ) : <div className="ff-goals-grid">
       {model.allBays.map(bay => <article key={bay.id} className={`ff-goal-card is-${bay.health}`}>
@@ -497,10 +531,10 @@ export function GoalsView({ model, projectName, now, onOpenBay, onRenameBay }: G
               value={draft}
               onChange={e => setDraft(e.target.value)}
               onKeyDown={e => {
-                if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); commit(bay, true) }
-                else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); commit(bay, false) }
+                if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); commit(bay, true, true) }
+                else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); commit(bay, false, true) }
               }}
-              onBlur={() => commit(bay, true)}
+              onBlur={() => commit(bay, true, false)}
             />
           ) : <h3>{bay.name}</h3>}
           <HealthBadge health={bay.health} />
@@ -527,7 +561,15 @@ export function GoalsView({ model, projectName, now, onOpenBay, onRenameBay }: G
         <div className="ff-goal-foot">
           <span className="ff-muted">{bay.last ? `Last change ${agoShort(bay.last, now)}` : 'No recent movement'}</span>
           <div className="ff-goal-acts">
-            <button type="button" className="ff-btn quiet sm" onClick={() => { setEditing(bay.id); setDraft(bay.name) }}>
+            <button
+              ref={el => {
+                if (el) renameBtnRefs.current.set(bay.id, el)
+                else renameBtnRefs.current.delete(bay.id)
+              }}
+              type="button"
+              className="ff-btn quiet sm"
+              onClick={() => { committedRef.current = null; setEditing(bay.id); setDraft(bay.name) }}
+            >
               <Pencil size={13} aria-hidden="true" />Rename
             </button>
             <button type="button" className="ff-btn primary sm" onClick={() => onOpenBay(bay.id)}>Open</button>
@@ -544,6 +586,9 @@ export interface TaskViewProps {
   task: FloorTask
   history: History[string]
   now: number
+  bays?: { id: string; name: string }[]
+  onMoveTask?: (taskId: string, bayId: string) => void
+  onRemoveOverride?: (taskId: string) => void
   onOpenPane: (pane: Pane) => void
   onAnswer: (task: FloorTask) => void
   onTarget: (task: FloorTask) => void
@@ -551,35 +596,92 @@ export interface TaskViewProps {
   onBack: () => void
 }
 
-function LiveAgentScreen({ api, agent }: { api: Api; agent: Agent }) {
+const TASK_WHY_ROW_STYLE: CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  flexWrap: 'wrap',
+  gap: '0.45rem 0.85rem',
+  minWidth: 0,
+}
+
+const TASK_WHY_TEXT_STYLE: CSSProperties = {
+  minWidth: 0,
+  overflowWrap: 'anywhere',
+}
+
+const MOVE_GROUP_STYLE: CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  flexWrap: 'wrap',
+  gap: '0.4rem',
+  minWidth: 0,
+  maxWidth: '100%',
+}
+
+const MOVE_LABEL_STYLE: CSSProperties = {
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: '0.35rem',
+  minWidth: 0,
+  maxWidth: '100%',
+}
+
+const MOVE_TITLE_STYLE: CSSProperties = {
+  fontWeight: 600,
+  whiteSpace: 'nowrap',
+}
+
+const MOVE_SELECT_STYLE: CSSProperties = {
+  minHeight: '1.85rem',
+  minWidth: 0,
+  maxWidth: '100%',
+  padding: '0.15rem 0.55rem',
+  borderRadius: '8px',
+  border: '1px solid var(--ff-ctrl)',
+  backgroundColor: 'var(--ff-bg)',
+  color: 'var(--ff-ink)',
+  fontFamily: 'var(--ff-body)',
+  fontSize: '0.8125rem',
+  fontWeight: 600,
+  lineHeight: 1.35,
+}
+
+const MOVE_OPTION_STYLE: CSSProperties = {
+  backgroundColor: 'var(--ff-surface)',
+  color: 'var(--ff-ink)',
+}
+
+function LiveAgentScreen({ id, api, agent }: { id?: string; api: Api; agent: Agent }) {
   const [screen, setScreen] = useState<{ text: string; error: string }>({ text: '', error: '' })
   const [footer, setFooter] = useState<Footer | null>(null)
   const paneId = agent.pane.id
+  const paneAgent = agent.pane.agent
+  const asleep = isAsleep(agent.pane)
 
   useEffect(() => {
-    if (isAsleep(agent.pane)) return
+    if (asleep) return
     let live = true
     let timer: ReturnType<typeof setTimeout>
     const ctrl = new AbortController()
-    const id = encodeURIComponent(paneId)
+    const encodedId = encodeURIComponent(paneId)
     const load = () => {
-      api<{ text: string }>(`screen?session=${id}&lines=60`, undefined, ctrl.signal, undefined, 8000, 'low').then(
+      api<{ text: string }>(`screen?session=${encodedId}&lines=60`, undefined, ctrl.signal, undefined, 8000, 'low').then(
         res => { if (live) setScreen({ text: res.text, error: '' }) },
         err => { if (live && (err as Error).name !== 'AbortError') setScreen(old => ({ ...old, error: errorText(err) })) },
       ).finally(() => { if (live) timer = setTimeout(load, SCREEN_MS) })
     }
     load()
-    if (agent.pane.agent !== 'shell') {
-      api<Footer>(`footer?session=${id}`, undefined, ctrl.signal, undefined, 8000, 'low').then(
+    if (paneAgent !== 'shell') {
+      api<Footer>(`footer?session=${encodedId}`, undefined, ctrl.signal, undefined, 8000, 'low').then(
         res => { if (live) setFooter(res) },
         () => undefined,
       )
     }
     return () => { live = false; clearTimeout(timer); ctrl.abort() }
-  }, [api, paneId, agent.pane])
+  }, [api, paneId, paneAgent, asleep])
 
   const contextPct = footer?.context?.percent ?? agent.pane.context_percent
-  return <div className="ff-live-screen">
+  return <div id={id} className="ff-live-screen">
     <div className="ff-live-screen-head">
       <Terminal size={14} aria-hidden="true" />
       <b>Live screen</b>
@@ -593,15 +695,53 @@ function LiveAgentScreen({ api, agent }: { api: Api; agent: Agent }) {
   </div>
 }
 
-export function TaskView({ api, task, history, now, onOpenPane, onAnswer, onTarget, onRefresh, onBack }: TaskViewProps) {
+export function TaskView({
+  api,
+  task,
+  history,
+  now,
+  bays,
+  onMoveTask,
+  onRemoveOverride,
+  onOpenPane,
+  onAnswer,
+  onTarget,
+  onRefresh,
+  onBack,
+}: TaskViewProps) {
+  const moveSelectId = useId()
+  const liveScreenId = useId()
   const [inspectPaneId, setInspectPaneId] = useState<string | null>(null)
   const [waking, setWaking] = useState<string | null>(null)
   const [wakeMsg, setWakeMsg] = useState('')
   const [tabFilter, setTabFilter] = useState<'all' | 'asleep'>('all')
 
-  const asleepCount = task.agents.filter(a => a.state === 'asleep').length
-  const visibleAgents = tabFilter === 'asleep' ? task.agents.filter(a => a.state === 'asleep') : task.agents
-  const inspected = task.agents.find(a => a.pane.id === inspectPaneId) ?? null
+  const bayOptions = useMemo(() => {
+    if (!bays?.length) return []
+    const seen = new Set<string>()
+    const out: { id: string; name: string }[] = []
+    for (const bay of bays) {
+      if (!bay.id || seen.has(bay.id)) continue
+      seen.add(bay.id)
+      out.push({ id: bay.id, name: bay.name || bay.id })
+    }
+    if (task.bayId && !seen.has(task.bayId)) {
+      seen.add(task.bayId)
+      out.unshift({ id: task.bayId, name: task.bayName || task.bayId })
+    }
+    if (task.origBayId && !seen.has(task.origBayId)) {
+      seen.add(task.origBayId)
+      out.push({ id: task.origBayId, name: task.origBayName || task.origBayId })
+    }
+    return out
+  }, [bays, task.bayId, task.bayName, task.origBayId, task.origBayName])
+
+  const showMoveSelect = Boolean(onMoveTask && bayOptions.length > 0)
+  const showRemoveOverride = Boolean(task.overriddenBay && onRemoveOverride)
+
+  const asleepCount = task.agents.filter(a => a.state === 'asleep' || isAsleep(a.pane)).length
+  const visibleAgents = tabFilter === 'asleep' ? task.agents.filter(a => a.state === 'asleep' || isAsleep(a.pane)) : task.agents
+  const inspected = task.agents.find(a => a.pane.id === inspectPaneId && !isAsleep(a.pane) && a.pane.agent_channel !== 'acp') ?? null
   const proofTools = task.agents.flatMap(agent =>
     agent.tools.filter(tool => /(test|unittest|tsc -b|eslint|screenshot|SHOTS=|playwright)/i.test(`${tool.name} ${tool.title}`))
       .map(tool => ({ agent: agent.name, tool })),
@@ -626,7 +766,7 @@ export function TaskView({ api, task, history, now, onOpenPane, onAnswer, onTarg
     <div className="ff-task-crumbs">
       <button type="button" className="ff-btn quiet sm" onClick={onBack}>← Back</button>
       <span className="ff-chip proj">{task.projectName}</span>
-      <span className="ff-chip">{task.bayName}</span>
+      {!sameLabel(task.bayName, task.projectName) && <span className="ff-chip">{task.bayName}</span>}
       <span className={`ff-chip ${task.stage ? 'stage' : 'unsorted'}`}>{task.stage ? STATION_LABEL[task.stage] : 'Unsorted'}</span>
     </div>
 
@@ -635,8 +775,37 @@ export function TaskView({ api, task, history, now, onOpenPane, onAnswer, onTarg
         {task.ref && <span className="ff-task-ref">{task.ref}</span>}
         <span>{task.title}</span>
       </h2>
-      <div className="ff-task-why">
-        <span><b>Why here:</b> {task.phaseWhy}</span>
+      <div className="ff-task-why" style={(showMoveSelect || showRemoveOverride) ? TASK_WHY_ROW_STYLE : undefined}>
+        <span style={TASK_WHY_TEXT_STYLE}><b>Why here:</b> {task.phaseWhy}</span>
+        {(showMoveSelect || showRemoveOverride) && <span style={MOVE_GROUP_STYLE}>
+          {showMoveSelect && <span style={MOVE_LABEL_STYLE}>
+            <label htmlFor={moveSelectId} style={MOVE_TITLE_STYLE}>Move to:</label>
+            <select
+              id={moveSelectId}
+              style={MOVE_SELECT_STYLE}
+              value={task.bayId}
+              onChange={e => {
+                const nextBayId = e.target.value
+                if (!nextBayId || nextBayId === task.bayId) return
+                if (task.overriddenBay && nextBayId === task.origBayId && onRemoveOverride) {
+                  onRemoveOverride(task.id)
+                } else {
+                  onMoveTask?.(task.id, nextBayId)
+                }
+              }}
+            >
+              {bayOptions.map(bay => <option key={bay.id} value={bay.id} style={MOVE_OPTION_STYLE}>{bay.name}</option>)}
+            </select>
+          </span>}
+          {showRemoveOverride && <button
+            type="button"
+            className="ff-btn quiet sm"
+            title={`Return to ${task.origBayName}`}
+            onClick={() => onRemoveOverride?.(task.id)}
+          >
+            Remove override
+          </button>}
+        </span>}
       </div>
     </div>
 
@@ -685,13 +854,15 @@ export function TaskView({ api, task, history, now, onOpenPane, onAnswer, onTarg
 
         {visibleAgents.length ? <div className="ff-tab-list">
           {visibleAgents.map(agent => {
-            const asleep = agent.state === 'asleep'
-            const active = inspectPaneId === agent.pane.id
+            const asleep = agent.state === 'asleep' || isAsleep(agent.pane)
+            const isAcp = agent.pane.agent_channel === 'acp'
+            const displayAgent = agent.pane.sleeping?.agent ?? agent.pane.agent
+            const active = !asleep && !isAcp && inspectPaneId === agent.pane.id
             return <div key={agent.pane.id} className={`ff-tab-card${active ? ' is-inspected' : ''}`}>
               <div className="ff-tab-top">
                 <DroneDot agent={agent} />
                 <b>{agent.name}</b>
-                <span className="ff-chip">{ROLE_LABEL[agent.role]} · {agent.pane.agent}</span>
+                <span className="ff-chip">{ROLE_LABEL[agent.role]} · {displayAgent}</span>
                 <span className={`ff-tab-state is-${agent.state}`}>{STATE_NAMES[agent.state]}</span>
               </div>
               <p className="ff-tab-step">
@@ -707,9 +878,15 @@ export function TaskView({ api, task, history, now, onOpenPane, onAnswer, onTarg
                   <button type="button" className="ff-btn sm" disabled={waking === agent.pane.id} onClick={() => void handleWake(agent)}>
                     <Play size={13} aria-hidden="true" />{waking === agent.pane.id ? 'Waking…' : 'Wake'}
                   </button>
-                ) : (
-                  <button type="button" className="ff-btn quiet sm" aria-pressed={active} onClick={() => setInspectPaneId(active ? null : agent.pane.id)}>
-                    <Terminal size={13} aria-hidden="true" />{active ? 'Hide screen' : 'Live screen'}
+                ) : !isAcp && (
+                  <button
+                    type="button"
+                    className="ff-btn quiet sm"
+                    aria-expanded={active}
+                    aria-controls={active ? liveScreenId : undefined}
+                    onClick={() => setInspectPaneId(active ? null : agent.pane.id)}
+                  >
+                    <Terminal size={13} aria-hidden="true" />Live screen
                   </button>
                 )}
                 {!asleep && <button type="button" className="ff-btn quiet sm" onClick={() => onTarget(task)}>Reply in bar</button>}
@@ -727,7 +904,7 @@ export function TaskView({ api, task, history, now, onOpenPane, onAnswer, onTarg
           })}
         </div> : <p className="ff-muted">No tab works on this item yet.</p>}
 
-        {inspected && <LiveAgentScreen api={api} agent={inspected} />}
+        {inspected && <LiveAgentScreen key={inspected.pane.id} id={liveScreenId} api={api} agent={inspected} />}
       </section>
 
       {/* Right column: Proof, Commits, Phase history, Worktree sweep */}

@@ -67,10 +67,11 @@ POST_ROUTES = {
             'browser/bookmarks/add', 'browser/bookmarks/remove'),
     **_rows(MAK, 'decides a review: grant, stall, a link that resets the round cap, or a stop',
             'review-grant', 'review-stalled', 'review-link', 'review-stop'),
-    **_rows(MAK, 'changes what agents may do: autonomy, levels, gates, limits, launch flags, trust, roles, passkeys',
+    **_rows(MAK, 'changes what agents may do: autonomy, levels, gates, limits, launch flags, trust, roles, passkeys, '
+                 'approval rules',
             'autonomy', 'autonomy/decisions', 'autonomy/lessons', 'autonomy/review', 'autonomy/setup', 'codex-level',
             'commit-gate', 'auto-merge', 'claude-advisor', 'roles', 'optimizations', 'codex-trust', 'passkeys',
-            'coordinator-role', 'projects/instructions', 'projects/budget', 'urgent-calls', 'update'),
+            'approval-rules', 'coordinator-role', 'projects/instructions', 'projects/budget', 'urgent-calls', 'update'),
     **_rows(MAK, "acts with Mak's reach beyond a tab: stops processes or caps memory on the host (host-stats/action), "
                  'or opens the window that shows secret files (files/secrets)',
             'host-stats/action', 'files/secrets'),
@@ -82,6 +83,8 @@ POST_ROUTES = {
             'push/subscribe', 'push/unsubscribe', 'push/mute', 'push/level', 'push/settings', 'feedback',
             'friday-notes/draft-send', 'outbox/discard', 'auto-resume', 'task-tree/done', 'undo', 'activity',
             'activity/publish'),
+    **_rows(MAK, "Mak's Command Center routing, execution, records, and Factory goal bay organization",
+            'command/route', 'command/execute', 'command/record', 'factory/goals'),
     **_rows(MAK, "Mak's personal notes, todos, and later action items (agents do not edit personal notes)",
             'projects/personal-notes'),
     # --- agent-allowed ---

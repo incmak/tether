@@ -58,11 +58,14 @@ ALLOWED = {
         'browser/agents', 'browser/signed/access', 'ui-usage',
         # Settings › Command history reads the fixture's own command store (CONFIG is inside the fixture root).
         'command-history',
+        # Factory goals, approval rules (read-only), automation log and in-memory write receipts live in the fixture root/process.
+        'factory/goals', 'approval-rules', 'command/auto', 'command/receipt',
         # Saved layouts (B1211) live in the fixture cache.
         'saved-layouts',
     },
-    # Edits to the fixture's preferences, backlog, personal notes, Factory history, UI usage log, command history and saved layouts.
-    'POST': {'prefs', 'projects/backlog', 'projects/personal-notes', 'factory/history', 'ui-usage', 'command-history/count', 'command-history/delete',
+    # Edits to the fixture's preferences, backlog, personal notes, Factory history/goals, UI usage log, command history/record/route and saved layouts.
+    'POST': {'prefs', 'projects/backlog', 'projects/personal-notes', 'factory/history', 'factory/goals',
+             'ui-usage', 'command-history/count', 'command-history/delete', 'command/record', 'command/route',
              'saved-layouts/save', 'saved-layouts/rename', 'saved-layouts/update', 'saved-layouts/delete',
              'saved-layouts/restore', 'saved-layouts/opened'},
 }
@@ -148,7 +151,7 @@ REFUSED = {
         'agent-catalog', 'roles',
         # These can type into, start, stop, or reconfigure a terminal or agent.
         'approval', 'ask-answer', 'attention/back', 'attention/digest', 'attention/handled',
-        'attention/later', 'attention/opened', 'attention/rules', 'attention/snooze', 'auto-resume', 'broadcast', 'clear-draft', 'input-draft',
+        'attention/later', 'attention/opened', 'attention/rules', 'attention/snooze', 'auto-resume', 'broadcast', 'clear-draft', 'command/execute', 'input-draft',
         'continue', 'continue-preview', 'coordinator-role', 'delegate', 'dialog', 'fork', 'groups/close', 'key',
         'live/summary',
         'menu', 'merge', 'message', 'mode', 'model', 'model-options', 'pane-icon', 'pane-icon/draw',
@@ -180,7 +183,7 @@ REFUSED = {
         'share/delete', 'share/rename', 'share/restore', 'share/thumb/{}', 'share/to-chat',
         'share/upload', 'share/uploads', 'share/uploads/{}', 'share/uploads/{}/cancel', 'upload',
         # These change state outside the small set of fixture writes in ALLOWED.
-        'activity', 'activity/publish', 'auto-merge', 'autonomy', 'autonomy/decisions', 'autonomy/lessons',
+        'activity', 'activity/publish', 'approval-rules', 'auto-merge', 'autonomy', 'autonomy/decisions', 'autonomy/lessons',
         'autonomy/review', 'autonomy/setup', 'browser/bookmarks/add', 'browser/bookmarks/remove',
         'claude-advisor', 'codex-level', 'codex-provider', 'optimizations',
         'codex-trust', 'commit-gate', 'feedback', 'friday-notes/hold', 'friday-notes/drop',

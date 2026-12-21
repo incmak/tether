@@ -119,6 +119,7 @@ import { useActivityPing } from './activityPing'
 import { useUsageLog } from './uiUsage'
 import { useQuickCreate } from './QuickToast'
 import { waitingIndex } from './waitingOn'
+import { clearFactoryHash, isFactoryHash, onFactoryHashChange } from './factoryUrl'
 
 const TABLET_WIDTH = '(min-width: 1024px)'
 const TABLET_NARROW = '(min-width: 744px) and (min-height: 600px) and (pointer: coarse)'
@@ -302,7 +303,22 @@ function App() {
   // The Agents page (Active and Unread tabs). Tether's summary notification opens it with /chat/?go=agents.
   // 'message' opens it on the "Message sessions" box (sidebar button, command menu).
   const [agentsPage, setAgentsPage] = useState<false | 'list' | 'message'>(false)
-  const [factory, setFactory] = useState(false)
+  const [factory, setFactory] = useState(() => isFactoryHash(location.hash))
+  const closingFactory = useRef(false)
+  const closingFactoryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const closeFactory = useCallback(() => {
+    closingFactory.current = true
+    if (closingFactoryTimer.current) clearTimeout(closingFactoryTimer.current)
+    clearFactoryHash()
+    setFactory(false)
+    closingFactoryTimer.current = setTimeout(() => { closingFactory.current = false }, 250)
+  }, [])
+  useEffect(() => () => { if (closingFactoryTimer.current) clearTimeout(closingFactoryTimer.current) }, [])
+  useEffect(() => onFactoryHashChange(() => {
+    if (closingFactory.current) { clearFactoryHash(); return }
+    setDrawer(false)
+    setFactory(true)
+  }), [])
   const [cleanup, setCleanup] = useState(false)  // the clean-up sheet, from its weekly notification (/chat/?go=cleanup)
   // The work page (WorkBoard.tsx): the sidebar, the command menu and /chat/?go=board open it.
   const [workSheet, setWorkSheet] = useState<false | WorkView>(false)
@@ -1770,7 +1786,7 @@ function App() {
       onOpenPane={id => { const target = panes.find(item => item.id === id); if (target) openPane(target, 'chats'); else openById(id) }} />
     {workSheet && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening work board…" />}><WorkSheet api={api} board={work.data} error={work.error} panes={panes} answers={decisionAnswers} start={workSheet} find={workFind} onRefresh={work.refresh} onOpen={openPane} onClose={() => { setWorkSheet(false); setWorkFind(undefined) }}
       onBacklog={query => setBacklog({ mode: 'page', query })} /></Suspense>}
-    {factory && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening factory…" />}><Factory api={api} panes={data ? panes : undefined} sessions={sessions} groups={data?.groups} board={work.data} onOpen={openPane} onRefresh={() => { void refresh(); work.refresh() }} onOpenLive={openLive} onClose={() => setFactory(false)} /></Suspense>}
+    {factory && <Suspense fallback={<Loading as="div" className="lazy-float" label="Opening factory…" />}><Factory api={api} panes={data ? panes : undefined} panesLoaded={data !== undefined} sessions={sessions} groups={data?.groups} board={work.data} onOpen={openPane} onRefresh={() => { void refresh(); work.refresh() }} onOpenLive={openLive} onClose={closeFactory} /></Suspense>}
     {agentsPage && <AgentsPage api={api} sessions={sessions} seen={prefs.seen} selected={readingId} onOpen={openPane} onMarkRead={markRead} startMessaging={agentsPage === 'message'} onClose={() => setAgentsPage(false)} />}
     {updated && !updateDismissed && <UpdateReadyBanner
       release={updateVersion ? updateRelease : null}

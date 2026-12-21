@@ -9,15 +9,47 @@ import type { Api, Approval, Choice, Pane } from './api'
 import { errorText } from './api'
 import { askAction, splitToday } from './attention'
 import type { AutoEntry, AutoLog } from './attention'
-import { sendToTab } from './backlogSend'
 import { CommandHistory } from './CommandHistory'
+import type { CommandHistoryRoute, CommandRecordEntry } from './factoryApi'
 import type { FloorTask } from './factoryFloorModel'
+import { FactoryRulesPanel } from './FactoryRulesPanel'
 import { SOUND_SPEC, playFactoryCue, unlockFactoryAudio } from './factorySound'
 import type { AlertLogEntry, CueKind, SoundPrefs } from './factorySound'
 import { inboxItems } from './needs'
 import { answerError, captureAnswer, sendAnswer } from './useAnswers'
 import { answerItem } from './work'
 import { fmtDate, fmtTime, useTetherZone } from './zone'
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  'summary',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ')
+
+function getFocusable(container: HTMLElement): HTMLElement[] {
+  return [...container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(el => {
+    if (el.hasAttribute('disabled') || el.getAttribute('aria-hidden') === 'true') return false
+    if (el.closest('[hidden], [inert]')) return false
+    const style = window.getComputedStyle(el)
+    if (style.display === 'none' || style.visibility === 'hidden') return false
+    return el.getClientRects().length > 0
+  })
+}
+
+function hasNestedOverlay(card: HTMLElement | null): boolean {
+  if (card?.querySelector('dialog[open]')) return true
+  if (document.querySelector('dialog.shortcuts[open], dialog[open]:not(.factory)')) return true
+  try {
+    if (card?.querySelector('[popover]:popover-open') || document.querySelector('[popover]:popover-open')) return true
+  } catch {
+    /* ignore in environments without :popover-open support */
+  }
+  return false
+}
 
 function ModalFrame({
   title,
@@ -38,19 +70,63 @@ function ModalFrame({
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      const card = cardRef.current
       if (event.key === 'Escape') {
+        if (event.defaultPrevented || hasNestedOverlay(card)) return
         event.preventDefault()
         event.stopPropagation()
         onClose()
+        return
+      }
+      if (event.key === 'Tab') {
+        if (event.defaultPrevented || hasNestedOverlay(card) || !card) return
+        const items = getFocusable(card)
+        if (!items.length) {
+          event.preventDefault()
+          card.focus()
+          return
+        }
+        const first = items[0]
+        const last = items[items.length - 1]
+        const active = document.activeElement as HTMLElement | null
+        if (!active || !card.contains(active)) {
+          event.preventDefault()
+          ;(event.shiftKey ? last : first).focus()
+        } else if (
+          event.shiftKey
+          && (active === first || active === card || Boolean(active.compareDocumentPosition(first) & Node.DOCUMENT_POSITION_FOLLOWING))
+        ) {
+          event.preventDefault()
+          last.focus()
+        } else if (
+          !event.shiftKey
+          && (active === last || Boolean(last.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_FOLLOWING))
+        ) {
+          event.preventDefault()
+          first.focus()
+        }
       }
     }
-    window.addEventListener('keydown', onKey, { capture: true })
-    return () => window.removeEventListener('keydown', onKey, { capture: true })
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
 
   useEffect(() => {
-    const first = cardRef.current?.querySelector<HTMLElement>('button, textarea, input, [tabindex="0"]')
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const card = cardRef.current
+    const first = card ? (getFocusable(card)[0] ?? card.querySelector<HTMLElement>(FOCUSABLE_SELECTOR) ?? card) : null
     first?.focus()
+    return () => {
+      const cur = document.activeElement
+      const movedOutside = cur instanceof HTMLElement
+        && cur !== document.body
+        && cur !== document.documentElement
+        && !(cur.tagName === 'DIALOG' && cur.classList.contains('factory'))
+        && (!card || !card.contains(cur))
+      if (!movedOutside && prev && prev.isConnected) {
+        prev.focus()
+      }
+    }
   }, [])
 
   return <div
@@ -64,13 +140,14 @@ function ModalFrame({
       role="dialog"
       aria-modal="true"
       aria-label={title}
+      tabIndex={-1}
     >
       <div className="ff-sheet-head">
         <div className="ff-sheet-title-wrap">
           {kicker && <div className="ff-sheet-kicker">{kicker}</div>}
           <h3>{title}</h3>
         </div>
-        <button type="button" className="ff-btn quiet sm" onClick={onClose} aria-label="Close overlay">
+        <button type="button" className="ff-btn quiet sm ff-sheet-close" onClick={onClose} aria-label="Close overlay">
           <X size={15} aria-hidden="true" /><span>Close</span><kbd>Esc</kbd>
         </button>
       </div>
@@ -79,7 +156,22 @@ function ModalFrame({
   </div>
 }
 
+const EMPTY_PROJECTS: { id: string; name: string }[] = []
+const clipHistory = (value: string, max: number) => (value.length > max ? value.slice(0, max) : value)
+
 /* ==================== BOUND ANSWER CARD ==================== */
+export interface AnswerModalProps {
+  api: Api
+  task: FloorTask
+  onOpenPane: (pane: Pane) => void
+  onOpenTask: (taskId: string) => void
+  onTarget: (task: FloorTask) => void
+  onRefresh: () => void
+  onToast: (msg: string) => void
+  onRecordHistory?: (entry: CommandRecordEntry) => void
+  onClose: () => void
+}
+
 export function AnswerModal({
   api,
   task,
@@ -88,21 +180,20 @@ export function AnswerModal({
   onTarget,
   onRefresh,
   onToast,
+  onRecordHistory,
   onClose,
-}: {
-  api: Api
-  task: FloorTask
-  onOpenPane: (pane: Pane) => void
-  onOpenTask: (taskId: string) => void
-  onTarget: (task: FloorTask) => void
-  onRefresh: () => void
-  onToast: (msg: string) => void
-  onClose: () => void
-}) {
+}: AnswerModalProps) {
   const ask = task.ask
   const [replyText, setReplyText] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+  const busyRef = useRef(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   if (!ask) return null
   const pane = ask.pane
@@ -130,7 +221,40 @@ export function AnswerModal({
     pane && !safeChoices.length && !canReplyFreeText,
   )
 
+  const emitHistory = (
+    kind: string,
+    text: string,
+    answer: string,
+    status: 'sent' | 'answered',
+  ) => {
+    if (!onRecordHistory) return
+    const taskRef = task.ref ?? task.id
+    const targetName = pane ? (pane.pane_name || pane.label || pane.id) : taskRef
+    const route: CommandHistoryRoute = { kind }
+    if (taskRef) route.task = clipHistory(taskRef, 200)
+    if (targetName) route.target = clipHistory(targetName, 200)
+    if (pane?.id) route.pane = clipHistory(pane.id, 200)
+    if (pane?.thread) route.conversation = clipHistory(pane.thread, 200)
+    const askId = ask.paneAsk?.id ?? ask.workItem?.ask?.id
+    if (askId) route.ask = clipHistory(askId, 200)
+    const entry: CommandRecordEntry = {
+      channel: 'typed',
+      text: clipHistory(text, 4000),
+      answer: clipHistory(answer, 4000),
+      ...(task.projectName ? { project: clipHistory(task.projectName, 200) } : {}),
+      route,
+      result: { status },
+    }
+    try {
+      onRecordHistory(entry)
+    } catch {
+      /* recording history must not block closing after a succeeded action */
+    }
+  }
+
   const handleChoice = async (opt: (typeof safeChoices)[number]) => {
+    if (busyRef.current) return
+    busyRef.current = true
     setBusy(true)
     setErr('')
     try {
@@ -139,50 +263,74 @@ export function AnswerModal({
       } else if (opt.choice && inbox) {
         await sendAnswer(api, inbox, opt.choice, captureAnswer(inbox))
       }
+      const choiceText = opt.workChoice ?? opt.choice?.text ?? opt.label
+      const kind = opt.workChoice ? 'work_answer' : (inbox?.kind === 'approval' ? 'approval' : 'answer')
+      emitHistory(kind, choiceText, `Sent answer to ${task.ref ?? task.id}.`, 'sent')
       onRefresh()
+      if (!mountedRef.current) return
       onToast(`Sent answer to ${task.ref ?? task.id}.`)
       onClose()
     } catch (error) {
-      setErr(answerError(error))
+      if (mountedRef.current) setErr(answerError(error))
     } finally {
-      setBusy(false)
+      busyRef.current = false
+      if (mountedRef.current) setBusy(false)
     }
   }
 
   const handleSendText = async () => {
     const clean = replyText.trim()
-    if (!clean) return
+    if (!clean || busyRef.current) return
+    busyRef.current = true
     setBusy(true)
     setErr('')
     try {
       if (ask.workItem) {
         await answerItem(api, ask.workItem, { text: clean })
       } else if (pane) {
-        await sendToTab(api, pane, clean)
+        await api('message', {
+          session: pane.id,
+          thread: pane.thread ?? null,
+          message: clean,
+          ...(pane.holdEpoch ? { holdEpoch: pane.holdEpoch } : {}),
+        })
       }
+      emitHistory(ask.workItem ? 'work_answer' : 'send', clean, `Sent reply to ${task.ref ?? task.id}.`, 'sent')
       onRefresh()
+      if (!mountedRef.current) return
       onToast(`Sent reply to ${task.ref ?? task.id}.`)
       onClose()
     } catch (error) {
-      setErr(errorText(error))
+      if (mountedRef.current) setErr(errorText(error))
     } finally {
-      setBusy(false)
+      busyRef.current = false
+      if (mountedRef.current) setBusy(false)
     }
   }
 
   const handleAskAction = async (action: 'handled' | 'later') => {
-    if (!pane || !ask.paneAsk) return
+    if (!pane || !ask.paneAsk || busyRef.current) return
+    busyRef.current = true
     setBusy(true)
     setErr('')
     try {
       await askAction(api, pane, action, ask.paneAsk)
+      const label = task.ref ?? task.id
+      emitHistory(
+        'queue_action',
+        action === 'handled' ? `Mark ${label} handled` : `Move ${label} to Later`,
+        action === 'handled' ? `${label} marked handled.` : `${label} moved to Later.`,
+        'answered',
+      )
       onRefresh()
-      onToast(action === 'handled' ? `${task.ref ?? task.id} marked handled.` : `${task.ref ?? task.id} moved to Later.`)
+      if (!mountedRef.current) return
+      onToast(action === 'handled' ? `${label} marked handled.` : `${label} moved to Later.`)
       onClose()
     } catch (error) {
-      setErr(errorText(error))
+      if (mountedRef.current) setErr(errorText(error))
     } finally {
-      setBusy(false)
+      busyRef.current = false
+      if (mountedRef.current) setBusy(false)
     }
   }
 
@@ -275,7 +423,15 @@ export function SoundStudioModal({
   onClose: () => void
 }) {
   const [firing, setFiring] = useState<CueKind | null>(null)
+  const fireTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   useTetherZone()
+
+  useEffect(() => () => {
+    if (fireTimerRef.current !== null) {
+      clearTimeout(fireTimerRef.current)
+      fireTimerRef.current = null
+    }
+  }, [])
 
   const toggleMaster = () => {
     unlockFactoryAudio()
@@ -286,8 +442,12 @@ export function SoundStudioModal({
 
   const fireTest = (kind: CueKind) => {
     unlockFactoryAudio()
+    if (fireTimerRef.current !== null) clearTimeout(fireTimerRef.current)
     setFiring(kind)
-    setTimeout(() => setFiring(cur => cur === kind ? null : cur), 650)
+    fireTimerRef.current = setTimeout(() => {
+      fireTimerRef.current = null
+      setFiring(cur => cur === kind ? null : cur)
+    }, 650)
     onTestCue(kind)
   }
 
@@ -377,66 +537,97 @@ export function HistoryModal({ api, onClose }: { api: Api; onClose: () => void }
 }
 
 /* ==================== HANDLED FOR YOU (REAL B335 ATTENTION LOG + UNDO) ==================== */
-export function HandledModal({
-  api,
-  laterTasks,
-  onOpenPane,
-  onRefresh,
-  onToast,
-  onClose,
-}: {
+export interface HandledModalProps {
   api: Api
   laterTasks: FloorTask[]
+  projects?: { id: string; name: string }[]
   onOpenPane: (pane: Pane) => void
   onRefresh: () => void
   onToast: (msg: string) => void
   onClose: () => void
-}) {
+}
+
+export function HandledModal({
+  api,
+  laterTasks,
+  projects,
+  onOpenPane,
+  onRefresh,
+  onToast,
+  onClose,
+}: HandledModalProps) {
   const [log, setLog] = useState<AutoLog | null>(null)
   const [error, setError] = useState('')
   const [busyId, setBusyId] = useState('')
+  const mountedRef = useRef(true)
+  const ctrlRef = useRef<AbortController | null>(null)
+  const busyRef = useRef(false)
   useTetherZone()
 
   const load = useCallback((signal?: AbortSignal) => {
     return api<AutoLog>('attention/log', undefined, signal).then(
-      res => { setError(''); setLog(res) },
-      err => { if ((err as Error).name !== 'AbortError') setError(errorText(err)) },
+      res => {
+        if (signal?.aborted || !mountedRef.current) return
+        setError('')
+        setLog(res)
+      },
+      err => {
+        if (signal?.aborted || !mountedRef.current || (err instanceof Error && err.name === 'AbortError')) return
+        setError(errorText(err))
+      },
     )
   }, [api])
 
-  useEffect(() => {
+  const startLoad = useCallback(() => {
+    ctrlRef.current?.abort()
     const ctrl = new AbortController()
-    void load(ctrl.signal)
-    return () => ctrl.abort()
+    ctrlRef.current = ctrl
+    return load(ctrl.signal)
   }, [load])
 
+  useEffect(() => {
+    mountedRef.current = true
+    void startLoad()
+    return () => {
+      mountedRef.current = false
+      ctrlRef.current?.abort()
+      ctrlRef.current = null
+    }
+  }, [startLoad])
+
   const undoEntry = async (entry: AutoEntry) => {
-    if (!entry.undo || busyId) return
+    if (!entry.undo || busyRef.current) return
+    busyRef.current = true
     setBusyId(entry.id)
     try {
       await api('attention/back', entry.undo)
-      onToast('Restored ask back to the queue.')
       onRefresh()
-      await load()
+      if (!mountedRef.current) return
+      onToast('Restored ask back to the queue.')
+      await startLoad()
     } catch (err) {
-      setError(errorText(err))
+      if (mountedRef.current) setError(errorText(err))
     } finally {
-      setBusyId('')
+      busyRef.current = false
+      if (mountedRef.current) setBusyId('')
     }
   }
 
   const backFromLater = async (task: FloorTask) => {
     const ask = task.laterAsk
-    if (!ask?.pane || !ask.paneAsk || busyId) return
+    if (!ask?.pane || !ask.paneAsk || busyRef.current) return
+    busyRef.current = true
     setBusyId(task.id)
     try {
       await askAction(api, ask.pane, 'back', ask.paneAsk)
-      onToast(`${task.ref ?? task.id} returned to the queue.`)
       onRefresh()
+      if (!mountedRef.current) return
+      onToast(`${task.ref ?? task.id} returned to the queue.`)
     } catch (err) {
-      setError(errorText(err))
+      if (mountedRef.current) setError(errorText(err))
     } finally {
-      setBusyId('')
+      busyRef.current = false
+      if (mountedRef.current) setBusyId('')
     }
   }
 
@@ -446,7 +637,7 @@ export function HandledModal({
     : `${fmtDate(at * 1000, { day: 'numeric', month: 'short' })} ${fmtTime(at * 1000, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })}`
 
   return <ModalFrame title="Handled for you" wide onClose={onClose}>
-    <p className="ff-muted">Routine attention items Tether moved quietly (B335). Undo puts any eligible ask straight back in the queue.</p>
+    <p className="ff-muted">Routine attention items Tether moved quietly. Undo puts any eligible ask straight back in the queue.</p>
 
     <section className="ff-handled-sec">
       <h4>Later ({laterTasks.length})</h4>
@@ -463,10 +654,10 @@ export function HandledModal({
     </section>
 
     <section className="ff-handled-sec">
-      <h4>Today ({log ? log.handled_today : '…'})</h4>
+      <h4>{log ? `Today (${log.handled_today})` : error ? 'Today' : 'Today (…)'}</h4>
       {error && <div className="ff-err-row" role="alert">
         <span>{error}</span>
-        <button type="button" className="ff-btn quiet sm" onClick={() => void load()}><RotateCw size={13} aria-hidden="true" />Retry</button>
+        <button type="button" className="ff-btn quiet sm" onClick={() => void startLoad()}><RotateCw size={13} aria-hidden="true" />Retry</button>
       </div>}
       {!log && !error && <p className="ff-muted" role="status">Loading automation log…</p>}
       {log && (split.today.length ? <ul className="ff-log-list">
@@ -492,6 +683,8 @@ export function HandledModal({
         </li>)}
       </ul>
     </section>}
+
+    <FactoryRulesPanel api={api} projects={projects ?? EMPTY_PROJECTS} onToast={onToast} />
   </ModalFrame>
 }
 
@@ -507,7 +700,7 @@ export function LegendModal({ onClose }: { onClose: () => void }) {
       <div className="ff-lg"><i className="ff-drone worker busy" /><span><b>● Worker / Parent</b><small>Amber busy, steel idle.</small></span></div>
       <div className="ff-lg"><i className="ff-drone reviewer idle" /><span><b>○ Reviewer</b><small>Linked code reviewer tab.</small></span></div>
       <div className="ff-lg"><i className="ff-drone advisor idle" /><span><b>▲ Advisor</b><small>Advisory helper tab.</small></span></div>
-      <div className="ff-lg"><i className="ff-drone asleep" /><span><b>◌ Asleep (B577)</b><small>Sleeping tab; wake inside Task view.</small></span></div>
+      <div className="ff-lg"><i className="ff-drone asleep" /><span><b>◌ Asleep</b><small>Sleeping tab; wake inside Task view.</small></span></div>
     </div>
     <p className="ff-muted">
       Keys: <kbd>Cmd/Ctrl+K</kbd> command bar · <kbd>Arrows</kbd> move across ingots · <kbd>+</kbd>/<kbd>-</kbd> zoom · <kbd>/</kbd> focus command bar · <kbd>Esc</kbd> close overlay or zoom out.
