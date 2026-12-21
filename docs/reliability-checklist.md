@@ -128,5 +128,5 @@ diff is ignored.
 
 ## R20: New screen fixtures pass pane status parity
 - Paths: `^server/fixtures/.*\.(ansi|txt)$`
-- Check: Run `python3 -m unittest test_pane_status_parity` from `server/`. Every new fixture folder must either have its digests in `server/fixtures/b818_pane_status.sha256` or be listed in `test_pane_status_parity.py`.
+- Check: Run `python3 -m unittest test_pane_status_parity` from `server/`. Every new fixture file has its digest in `server/fixtures/b818_pane_status.sha256`, or its folder is on the exclude list in `fingerprints()` with a named covering test.
 - Incident: commits 640b576b (B1507), 8b600436, 66a14ef7 (new captures broke `test_pane_status_parity` on `main` three times in two days)
