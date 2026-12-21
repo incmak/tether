@@ -125,3 +125,8 @@ diff is ignored.
 - Text: `MOBILE_TMUX_PORT=|MOBILE_TMUX_PORT'|tether-selkies-`
 - Check: A private server for a live check or test sets `MOBILE_TMUX_BROWSER_SELKIES=0`, so it uses a local Chromium. The container names `tether-selkies-test` and `tether-selkies-signed` are the same for every Tether server on one Docker daemon: a private server's browser start runs `docker rm -f` on the live container and starts its own with private sockets. Run `docker inspect -f '{{.State.StartedAt}}' tether-selkies-test` before and after the check; the time must not change.
 - Incident: B1392, 2026-12-13. A private server for the restart check replaced Mak's agent-browser container about 02:55 to 03:07 IST, and agent pages in the shared browser closed. A `docker stop` of that container and the next agent connect brought back Mak's own container.
+
+## R20: New screen fixtures pass pane status parity
+- Paths: `^server/fixtures/.*\.(ansi|txt)$`
+- Check: Run `python3 -m unittest test_pane_status_parity` from `server/`. Every new fixture folder must either have its digests in `server/fixtures/b818_pane_status.sha256` or be listed in `test_pane_status_parity.py`.
+- Incident: commits 640b576b (B1507), 8b600436, 66a14ef7 (new captures broke `test_pane_status_parity` on `main` three times in two days)

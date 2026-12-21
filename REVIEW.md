@@ -52,7 +52,27 @@ Do not change files in the worker's folder. Do not commit, push or deploy.
   guess, secrets or personal paths in the repository.
 - Work that the task asked for and the change does not contain.
 
-Style preferences and optional improvements do not block. List them after the verdict as notes.
+Style preferences and optional improvements do not block. List at most 5 after the verdict as notes; drop the rest.
+
+## Repeat-bug checks
+
+Each rule below comes from bugs fixed at least twice on `main`. Check the diff against them; a match blocks approval.
+
+- **Exact conversation or request identity**: Every action, grant, claim, or feedback tied to a chat or prompt must bind to the exact conversation or request ID, not only the pane ID.
+  - **Flag**: A write, answer, grant check, claim check, or attribution matches only `pane_id` (or drops the request/session ID), so a `/clear`, new chat, or swapped prompt in the same pane inherits or receives the previous one's state.
+  - **Safe path**: Capture and verify the conversation/session ID or request ID alongside `pane_id`, and refuse or invalidate the state when the live identity changes or cannot be read.
+- **Fail closed on unreadable guard state**: Every safety gate, permission check, kill/free/scrub decision, or explicit version lookup must fail closed when its backing state cannot be read or verified.
+  - **Flag**: An unreadable file, missing record, timeout, or transient lookup error falls through to the permissive, destructive, or fallback-match branch (such as enabling full auto, freeing a claim, killing a tab, allowing an outbound post, or returning another version's data).
+  - **Safe path**: Treat an unreadable, ambiguous, or missing check as a refusal or `None`, keep the safer state, and report the failure.
+- **Single-lock multi-store mutations and exact rollback**: A mutation that updates more than one store or pairs a store write with a launch or side effect must hold one lock across the full operation and roll back only its own exact change on failure.
+  - **Flag**: A multi-store update or launch-plus-link releases the lock between steps, creates an unlinked record already active, or rolls back by diffing snapshots or restoring a whole record so concurrent writes are overwritten or deleted.
+  - **Safe path**: Hold one lock across the read-modify-write and launch/link, create linked records disabled until linked or swap them in one atomic write, and revert only the exact IDs or fields this call created or changed.
+- **Full agent and transport parity on lifecycle changes**: Any change to tab start, restart, close, mode, approval, or claim lifecycle must handle every supported agent and transport path (Claude, Codex, Antigravity TUI, and Antigravity ACP).
+  - **Flag**: A launch option, trust check, notice, guard, or cleanup is wired only into one entry point (for example TUI start or Claude/Codex only) and skipped on ACP, reviewer/delegate start, restart, or Antigravity tabs, or assumes a tmux composer or transcript shape that ACP tabs lack.
+  - **Safe path**: Put the rule in the shared helper called by every start, restart, close, and claim path, or explicitly handle and test each agent and transport variant (including ACP and reviewer starts).
+- **No runtime secrets in argv, global env, or error output**: Runtime tokens, API keys, and credentials must stay out of process `argv`, the global tmux environment, echoed URL paths, and logs or error text.
+  - **Flag**: A token or key is passed as a CLI argument, written to the global tmux environment, placed in a URL path that clients include in failure messages, or returned inside raw subprocess or SDK stdout/stderr.
+  - **Safe path**: Pass secrets through per-process or per-session environment (`tmux source-file -` on `@tether_session` only) or tightly permissioned files/stdin, keep tokens out of echoed URL paths, and redact or omit raw error bodies.
 
 ## Reliability checklist
 
