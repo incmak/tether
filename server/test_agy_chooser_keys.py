@@ -126,7 +126,7 @@ class RawKeyRouteTests(unittest.TestCase):
                         self.run.assert_not_called()
                         self.assertRegex(payload['error'], note)
                         if version != '1.5.29':
-                            self.assertNotIn('1.5.29', payload['error'])
+                            self.assertNotIn(terminal.AGY_CHECKED_VERSION, payload['error'])
 
     def test_enter_on_a_standing_permission_row_sends_nothing(self):
         # B1360 r3 #1 as reported: Enter with row 3 selected, on the 1.5.30 120-column and 1.5.29 50-column captures.
@@ -357,7 +357,7 @@ class QuestionScreenTests(RawKeyRouteTests):
                     self.run.assert_not_called()
                     self.assertRegex(payload['error'], note)
                     self.assertIn('Antigravity CLI 1.5.30', payload['error'])
-                    self.assertNotIn('1.5.29', payload['error'])
+                    self.assertNotIn(terminal.AGY_CHECKED_VERSION, payload['error'])
 
     def test_no_text_reaches_a_known_chooser(self):
         for version, note in (('1.5.30', VERSION), (None, UNKNOWN_VERSION)):
@@ -765,7 +765,7 @@ class CaptureLastTests(ChooserHarness):
 
     def test_a_cursor_move_after_observe_sends_no_key(self):
         # The capture after observe differs from the checked screen: no key, and the refusal names the version agy
-        # reports, or says it is unknown and names 1.5.30. Never 1.5.29.
+        # reports, or says it is unknown and names 1.5.30. Never AGY_CHECKED_VERSION.
         cases = (('four 120', self.command_frames(120), 3), ('four 50', self.command_frames(50), 2),
                  ('create_120', [screen('create_120'), after_down(screen('create_120'))], None),
                  ('access_120', [screen('access_120'), after_down(screen('access_120'))], None))
@@ -781,7 +781,7 @@ class CaptureLastTests(ChooserHarness):
                 self.changes = {2: (lambda text: frames[moved - 1]) if moved else after_down}
                 with self.assertRaisesRegex(RuntimeError, note) as raised:
                     terminal.respond_approval(self.entry, shown['id'], action='approve', run=self.run_tmux)
-                self.assertNotIn('1.5.29', str(raised.exception))
+                self.assertNotIn(terminal.AGY_CHECKED_VERSION, str(raised.exception))
                 self.assertEqual(self.keys, [])
                 self.assertEqual(self.events[-2:], ['observe', 'capture'])
                 self.changes = {}
@@ -968,7 +968,7 @@ class AnswerPathTests(CaptureLastTests):
 
 class VersionNoteTests(ChooserHarness):
     """B1415 r1 #6: every refusal on an agy question names agy's version report, or says it is unknown, and the
-    version Tether checked the question on. Never 1.5.29 there."""
+    version Tether checked the question on. Never AGY_CHECKED_VERSION there."""
 
     def test_stop_on_a_chooser_names_the_version(self):
         for name, text in (('four 120', plain(COMMANDS['1.5.30 four 120'])), ('four 50', plain(COMMANDS['1.5.30 four 50'])),
@@ -980,7 +980,7 @@ class VersionNoteTests(ChooserHarness):
                     self.keys.clear()
                     with self.assertRaisesRegex(terminal.AntigravityStopRefused, note) as raised:
                         terminal.stop_antigravity(self.entry, self.run_tmux)
-                    self.assertNotIn('1.5.29', str(raised.exception))
+                    self.assertNotIn(terminal.AGY_CHECKED_VERSION, str(raised.exception))
                     self.assertEqual(self.keys, [])
 
     def test_trust_refusals_name_the_version(self):
@@ -1009,13 +1009,13 @@ class VersionNoteTests(ChooserHarness):
                 with self.assertRaisesRegex(RuntimeError, note) as raised:
                     terminal.respond_approval(self.entry, shown['id'], choice=4, run=self.run_tmux)
                 self.assertIn('Antigravity CLI 1.5.30', str(raised.exception))
-                self.assertNotIn('1.5.29', str(raised.exception))
+                self.assertNotIn(terminal.AGY_CHECKED_VERSION, str(raised.exception))
                 self.assertEqual(self.keys, [])
 
 
     def test_a_scrolled_chooser_names_one_note_on_every_route(self):
         # Review r2 #5: the question scrolled off above the numbered rows. Stop, a stale bound answer and raw Enter
-        # each refuse with the same note (agy_question_refusal), never the 1.5.29 screen note.
+        # each refuse with the same note (agy_question_refusal), never the agy_screen_changed note.
         def scrolled(text):
             lines = text.splitlines()
             at = next(i for i, line in enumerate(lines) if line.rstrip().endswith('?') and not line.startswith(' '))

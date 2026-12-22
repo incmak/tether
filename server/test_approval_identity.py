@@ -33,7 +33,8 @@ SCREENS = {
 
 def agy_note(screen):
     """The version note of a refusal on this 1.5.25 tab. On any question with numbered rows (B1415) it names the
-    version agy reports and 1.5.30, the version Tether checked; on a screen with no question it names 1.5.29."""
+    version agy reports and 1.5.30, the version Tether checked; on a screen with no question it names
+    AGY_CHECKED_VERSION."""
     card = terminal.approval(screen, agent='antigravity')
     question = card or terminal.agy_question_on_screen(screen.splitlines())
     # B1415 r2 #5: a chooser Tether knows by its words, such as one with a renamed row, takes that chooser's note on
@@ -41,10 +42,12 @@ def agy_note(screen):
     if card and card['_agy_question'] or question and terminal.agy_question_words({}, screen):
         return r'Tether knows this question from Antigravity CLI 1\.5\.30\. This tab runs Antigravity CLI 1\.5\.25\.$'
     if terminal.agy_question_on_screen(screen.splitlines()):
-        # B1415 r1 #6: a question Tether does not know, such as a renamed row, names 1.5.30 too, never 1.5.29.
+        # B1415 r1 #6: a question Tether does not know, such as a renamed row, names 1.5.30 too, never
+        # AGY_CHECKED_VERSION.
         return (r"This tab runs Antigravity CLI 1\.5\.25\. "
                 r"Tether checked Antigravity's questions on Antigravity CLI 1\.5\.30\.$")
-    return r'Antigravity CLI 1\.5\.25 may have changed the screen\. Tether recognizes Antigravity CLI 1\.5\.29\.$'
+    return (r'Antigravity CLI 1\.5\.25 may have changed the screen\. Tether recognizes Antigravity CLI '
+            + re.escape(terminal.AGY_CHECKED_VERSION) + r'\.$')
 
 
 ANTIGRAVITY_COMMANDS = ('antigravity_1.5.25_approval/command_120.ansi',

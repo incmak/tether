@@ -794,7 +794,7 @@ class McpOtherRoutesTests(ChooserHarness):
                         with self.assertRaises(refusal) as refused:
                             terminal.require_antigravity_key_screen(self.entry, key, run=self.run_tmux)
                         self.assertRegex(str(refused.exception), note)
-                        self.assertNotIn('1.5.29', str(refused.exception))
+                        self.assertNotIn(terminal.AGY_CHECKED_VERSION, str(refused.exception))
 
 
 class McpRenumberedTests(McpChooserKeyTests):
@@ -807,7 +807,7 @@ class McpRenumberedTests(McpChooserKeyTests):
                 self.frames = [numbered(mcp('mcp_120'), mark)]
                 with self.assertRaisesRegex(RuntimeError, note) as refused:
                     terminal.respond_approval(self.entry, shown['id'], choice=4, run=self.run_tmux)
-                self.assertNotIn('1.5.29', str(refused.exception))
+                self.assertNotIn(terminal.AGY_CHECKED_VERSION, str(refused.exception))
                 self.assertEqual(self.keys, [])
 
 

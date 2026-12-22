@@ -850,8 +850,8 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
         import model_picker
         import paths as server_paths
 
-        self.assertEqual(terminal.AGY_CHECKED_VERSION, '1.5.29')
-        self.assertIn('Antigravity CLI 1.5.29', terminal.AGY_SCREEN_CHANGED)
+        self.assertEqual(terminal.AGY_CHECKED_VERSION, '1.6.2')
+        self.assertIn('Antigravity CLI 1.6.2', terminal.AGY_SCREEN_CHANGED)
         self.assertEqual(terminal.agy_screen_changed({'agent': 'antigravity'}), terminal.AGY_SCREEN_CHANGED)
 
         with TemporaryDirectory() as folder:
@@ -859,11 +859,11 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
             with (patch.object(server_paths, 'CACHE', root),
                   patch.object(antigravity, 'CACHE', root / 'antigravity'),
                   patch.object(antigravity.procinfo, 'start_ms', return_value=0)):
-                antigravity_status.capture({'conversation_id': self.entry['thread'], 'version': '1.5.29',
+                antigravity_status.capture({'conversation_id': self.entry['thread'], 'version': '1.6.2',
                                             'agent_state': 'idle'})
-                self.assertEqual(terminal._agent_version(self.entry), '1.5.29')
+                self.assertEqual(terminal._agent_version(self.entry), '1.6.2')
                 same_detail = terminal.agy_screen_changed(self.entry)
-                self.assertEqual(same_detail, ' Tether does not recognize this Antigravity CLI 1.5.29 screen.')
+                self.assertEqual(same_detail, ' Tether does not recognize this Antigravity CLI 1.6.2 screen.')
                 self.assertTrue(terminal.agy_unverified_box(self.entry).endswith(same_detail))
 
                 antigravity_status.capture({'conversation_id': self.entry['thread'], 'version': '1.5.30',
@@ -872,7 +872,7 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
                 detail = terminal.agy_screen_changed(self.entry)
                 self.assertEqual(
                     detail,
-                    ' Antigravity CLI 1.5.30 may have changed the screen. Tether recognizes Antigravity CLI 1.5.29.',
+                    ' Antigravity CLI 1.5.30 may have changed the screen. Tether recognizes Antigravity CLI 1.6.2.',
                 )
                 self.assertTrue(terminal.agy_unverified_box(self.entry).endswith(detail))
                 self.assertTrue(str(terminal.AntigravityStopRefused(None, self.entry)).endswith(detail))

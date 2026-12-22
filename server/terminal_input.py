@@ -853,7 +853,7 @@ def refuse_agy_question_screen(entry, screen):
 def agy_screen_note(entry, screen):
     """B1415 r1 #6, r2 #5: the version note for a refusal on an agy screen. A question takes the note of the refusal
     the raw routes give on the same screen (agy_question_refusal), so Stop, a stale bound answer and a raw key name
-    the same versions. Any other screen names 1.5.29 (agy_screen_changed)."""
+    the same versions. Any other screen names AGY_CHECKED_VERSION (agy_screen_changed)."""
     refusal = agy_question_refusal(entry, screen) if screen is not None else None
     return refusal.note if refusal else agy_screen_changed(entry)
 
@@ -903,7 +903,7 @@ def agy_run_question_screen(lines):
     """True when the screen ends with agy's "Run this command?" question at any indent, then fewer rows than the 4-row
     chooser of agy 1.5.29 (rows the parser may not know, such as "Decline", numbered or not), then agy's "esc to
     cancel" row. Its refusals name agy 1.5.30, and no raw key answers it (B1391 r2 #4, B1360 r1 #5). Wrapped lines at
-    the left edge do not count as rows, so a changed 4-row chooser keeps the 1.5.29 note."""
+    the left edge do not count as rows, so a changed 4-row chooser keeps the agy_screen_changed note."""
     lines = [line.rstrip() for line in lines]
     for at in range(len(lines) - 1, -1, -1):
         if lines[at].strip() == AGY_COMMAND_QUESTION:
@@ -1245,7 +1245,7 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
         agy = AGY_SHORT_COMMAND
     # A "Run this command?" with fewer rows than the 4-row chooser of agy 1.5.29 and older, known or not, is the
     # 1.5.30 family: its refusals name agy 1.5.30, and it takes no raw key (B1391 r1 #3, #7). A changed 4-row chooser
-    # (one with an extra row) keeps the 1.5.29 note.
+    # (one with an extra row) keeps the agy_screen_changed note.
     run_question = agent == 'antigravity' and not claude and agy_question == AGY_COMMAND_QUESTION and len(choices) < 4
     # agy's "Allow calling this tool?" (B1360) or "Allow access to this URL?" (B1532), known or not: Tether answers
     # Allow once and Deny only, on the chooser exactly as captured; it takes no raw key.
@@ -4688,7 +4688,7 @@ def codex_input_box(lines, start, end, *, slash_menu=False, width=None):
                         and not any(NUMBERED_ITEM.match(row) for row in rest[1:]))
 
 
-AGY_CHECKED_VERSION = '1.5.29'
+AGY_CHECKED_VERSION = '1.6.2'  # Stop, the composer and the model picker (B1591)
 AGY_SCREEN_CHANGED = (f' An Antigravity update may have changed the screen. '
                       f'Tether recognizes Antigravity CLI {AGY_CHECKED_VERSION}.')
 AGY_UNVERIFIED_BOX = ('Cannot verify the Antigravity input box on screen. '

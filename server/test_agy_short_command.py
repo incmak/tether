@@ -143,7 +143,7 @@ class ShortCommandTests(ChooserHarness):
         with self.assertRaisesRegex(RuntimeError, pattern) as caught:
             terminal.respond_approval(self.entry, shown['id'], run=self.run_tmux, **answer)
         self.assertEqual(self.keys, [])
-        self.assertNotIn('1.5.29', str(caught.exception))
+        self.assertNotIn(terminal.AGY_CHECKED_VERSION, str(caught.exception))
         return str(caught.exception)
 
     def assert_keys_refused(self):
@@ -430,7 +430,7 @@ class ShortCommandTests(ChooserHarness):
             with self.subTest(message=message):
                 self.assertRegex(message, VERSION)
                 self.assertIn('1.5.31', message)
-                self.assertNotIn('1.5.29', message)
+                self.assertNotIn(terminal.AGY_CHECKED_VERSION, message)
 
     def test_rows_that_look_like_a_request_keep_the_earlier_rows(self):
         # The card used to start at the last row that begins with "Command" or "$ ": a wrapped reason row hid the rows
@@ -562,7 +562,7 @@ class ShortCommandTests(ChooserHarness):
 
     def test_a_chooser_with_unknown_rows_names_agy_1_5_30(self):
         # B1391 r2 #4: rows the parser does not know give no card; each refusal still names the version agy 1.5.30
-        # drew, never the 1.5.29 note of the 4-row chooser.
+        # drew, never the agy_screen_changed note of the 4-row chooser.
         self.waits_on(HELLO)
         for name in ('command_short_reason_120', 'command_short_reason_50', 'command_short_50'):
             for row in ('Decline', 'Stop', 'No, cancel and stop'):

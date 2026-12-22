@@ -57,7 +57,7 @@ class AntigravityStopTests(unittest.TestCase):
     STOP = FIXTURES / 'antigravity_1.5.25_stop'
     IDLE = 'Antigravity already finished this turn, so Tether did not send Escape.'
     UNKNOWN = ('Tether cannot verify that Antigravity is working, so it did not send Escape. Open the tab to check. '
-               'An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.5.29.')
+               'An Antigravity update may have changed the screen. Tether recognizes Antigravity CLI 1.6.2.')
 
     def setUp(self):
         self.tmux = Mock()
@@ -98,7 +98,8 @@ class AntigravityStopTests(unittest.TestCase):
                 self.refuses(self.ENTRY, self.IDLE)
 
     def test_stop_refuses_hidden_composer_with_version_hint(self):
-        # B1415 r1 #6: on a chooser the note names the version Tether checked agy's questions on, not 1.5.29.
+        # B1415 r1 #6: on a chooser the note names the version Tether checked agy's questions on, not
+        # AGY_CHECKED_VERSION.
         # B1415 r3 #4: a question refuses before the working check, with its own message.
         on_question = ('Antigravity shows a question, so Tether did not send Escape. Answer it in the terminal. '
                        'The Antigravity CLI version of this tab is unknown. Tether checked this question on '
