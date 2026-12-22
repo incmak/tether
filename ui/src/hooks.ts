@@ -38,30 +38,42 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(initial === undefined)
   const active = useRef<AbortController | null>(null)
-  const refresh = useCallback(async () => {
+  const running = useRef<Promise<void> | null>(null)
+  // A refresh replaces the request that is running. The replaced call then settles with the newer one, so a caller that
+  // waits (Retry, the poll below) never takes a replaced request for a finished one.
+  const refresh = useCallback(() => {
     active.current?.abort()
     const controller = new AbortController()
     active.current = controller
-    try {
-      const result = await fetcher(controller.signal)
-      if (!controller.signal.aborted) { shown.current = result; setData(result); setError('') }
-    } catch (error) {
-      if (!controller.signal.aborted) setError(errorText(error))
-    } finally {
-      if (!controller.signal.aborted) setLoading(false)
+    const load = async () => {
+      try {
+        const result = await fetcher(controller.signal)
+        if (!controller.signal.aborted) { shown.current = result; setData(result); setError('') }
+      } catch (error) {
+        if (!controller.signal.aborted) setError(errorText(error))
+      } finally {
+        if (!controller.signal.aborted) setLoading(false)
+      }
     }
+    const attempt: Promise<void> = load().then(() => {
+      if (running.current !== attempt) return running.current ?? undefined
+      running.current = null
+    })
+    running.current = attempt
+    return attempt
   }, [fetcher])
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout>
     let stopped = false, received = 0, generation = 0
     let stream: EventSource | null = null
+    const cancel = () => { active.current?.abort(); running.current = null }
     const connect = () => {
       if (!streamPath || !('EventSource' in window) || document.hidden || stopped) return
       stream = new EventSource(`/mobile/api/${typeof streamPath === 'function' ? streamPath(shown.current) : streamPath}`)
       stream.onmessage = event => {
         try {
           const result = normalizeBridge(JSON.parse(event.data) as T)
-          active.current?.abort()  // an older poll must not overwrite a pushed update
+          cancel()  // an older poll must not overwrite a pushed update
           received = Date.now(); shown.current = result; setData(result); setError(''); setLoading(false)
         } catch { received = 0 }
       }
@@ -76,7 +88,7 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
           received = 0
           return
         }
-        active.current?.abort()  // an older fallback poll must not bring back an error banner
+        cancel()  // an older fallback poll must not bring back an error banner
         received = Date.now(); setError(''); setLoading(false)
       })
       // B66: only what changed since the last event. It must fit the data on screen; if not, resync like a stale `same`.
@@ -88,7 +100,7 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
           received = 0
           return
         }
-        active.current?.abort()  // an older poll must not overwrite a pushed update
+        cancel()  // an older poll must not overwrite a pushed update
         next = normalizeBridge(next)
         received = Date.now(); shown.current = next; setData(next); setError(''); setLoading(false)
       })
@@ -102,8 +114,9 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
         if (received) { stream?.close(); stream = null; received = 0 }
         // Fetch first, then open the stream with what is on screen: its first event is then a short `same`,
         // not the whole payload a second time on the same slow link.
+        // Join a request that is already running, such as Retry: a second one would only cancel it (a slow link never loads).
         const current = generation
-        await refresh()
+        await (running.current ?? refresh())
         // An aborted fetch can settle after hide, even after a new tick on restore.
         if (stopped || current !== generation || document.hidden) return
         if (!stream) connect()
@@ -113,7 +126,7 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
     const visibility = () => {
       generation++
       clearTimeout(timer); stream?.close(); stream = null; received = 0
-      if (document.hidden) active.current?.abort()
+      if (document.hidden) cancel()
       else void tick()
     }
     void tick()
@@ -121,7 +134,7 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
     return () => {
       stopped = true
       clearTimeout(timer); stream?.close()
-      active.current?.abort()
+      cancel()
       document.removeEventListener('visibilitychange', visibility)
     }
   }, [refresh, interval, streamPath])

@@ -829,9 +829,12 @@ export function noResponse(error: unknown) {
     || (typeof navigator !== 'undefined' && navigator.onLine === false)
 }
 
+/** What errorText says when no answer came: no connection, or an answer that took too long. */
+export const NO_ANSWER = 'Tether cannot reach the server.'
+
 /** A failure in words a person can act on. Deliberate cancellations and HTTP errors keep their own text. */
 export function errorText(error: unknown) {
-  if (noResponse(error)) return 'Tether cannot reach the server.'
+  if (noResponse(error)) return NO_ANSWER
   const codeError = [TypeError, ReferenceError, RangeError, SyntaxError, EvalError, URIError].some(kind => error instanceof kind)
   if (!codeError && error instanceof Error && error.message) return error.message
   console.error('Tether app error:', error)

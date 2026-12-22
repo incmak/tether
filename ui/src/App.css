@@ -484,7 +484,7 @@ button.stop-button:not(:disabled):hover { background: var(--muted); }
 .state-dot.unknown { background: var(--muted); border: 0; width: 8px; height: 8px; animation: none; }
 @keyframes breathe { 50% { opacity: .3; } }
 .sidebar-empty, .sidebar-error { padding: 12px 22px; color: var(--muted); font-size: 14px; line-height: 1.6; }
-.sidebar-error button, .inline-error button { text-decoration: underline; padding: 0 12px; }
+.sidebar-error button { text-decoration: underline; padding: 0 12px; }
 .sidebar-error .retry { display: flex; margin-top: 2px; }
 .sidebar-error .retry-button { padding: 0; text-decoration: none; }
 .chat-panel { container-type: inline-size; display: flex; flex-direction: column; position: relative; flex: 1; min-width: 0; }
@@ -672,6 +672,10 @@ a { -webkit-touch-callout: default; }
 .chat-empty > svg { color: var(--muted); margin-bottom: 22px; }
 .chat-empty h2 { font-family: ui-serif, Georgia, serif; font-size: clamp(27px, 4vw, 36px); font-weight: 400; letter-spacing: -.8px; line-height: 1.2; }
 .chat-empty p { color: var(--muted); font-size: 15px; line-height: 1.6; margin-top: 14px; }
+.chat-unloaded { padding-bottom: 12px; }
+.chat-unloaded p { overflow-wrap: anywhere; text-wrap: pretty; }
+.chat-unloaded .retry { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; margin-top: 25px; }
+@media (max-height: 700px) { .chat-unloaded { padding-top: 20px; } .chat-unloaded > svg { display: none; } }
 .start-options { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 28px; }
 .start-options button { display: flex; gap: 14px; align-items: center; border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 14px; font-size: 14px; }
 .start-options .antigravity-start { gap: 6px; text-align: left; }

@@ -97,9 +97,10 @@ async function main() {
   const timers = [], h = harness()
   const Spinner = () => null, RotateCw = () => null
   const retryImports = { 'lucide-react': { RotateCw }, './Skeleton': { Spinner }, './Retry.css': {}, './zone': zone }
+  const page = { hidden: false }
   const { RetryButton, MIN_BUSY } = load('Retry.tsx', {
     react: h.hooks, ...retryImports,
-  }, { Date: class extends Date { static now() { return now } }, setTimeout(fn, delay) { timers.push({ fn, at: now + delay }) } })
+  }, { document: page, Date: class extends Date { static now() { return now } }, setTimeout(fn, delay) { timers.push({ fn, at: now + delay }) } })
   assert.equal(MIN_BUSY, 600)
   const advance = async ms => { now += ms; for (const timer of timers.splice(0)) { if (timer.at <= now) timer.fn(); else timers.push(timer) }; await flush() }
   const request = deferred()
@@ -135,6 +136,14 @@ async function main() {
   tree = h.render(RetryButton, slowProps); assert.equal(find(tree, 'button').props.disabled, true)
   slow.resolve(); await flush()
   tree = h.render(RetryButton, slowProps); assert.match(text(tree), /Still failing/)
+  const tried = text(tree)
+
+  // A hidden page stops its requests. That try did not fail, so the note keeps the time of the last real failure.
+  now += 60000
+  find(tree, 'button').props.onClick(); page.hidden = true
+  await flush(); await advance(MIN_BUSY)
+  page.hidden = false
+  tree = h.render(RetryButton, slowProps); assert.equal(find(tree, 'button').props.disabled, false); assert.equal(text(tree), tried)
 
   h.unmount()
   const busyHost = harness()

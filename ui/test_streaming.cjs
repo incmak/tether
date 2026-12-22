@@ -103,6 +103,40 @@ async function main() {
   assert.equal(streams[opened].url, '/mobile/api/stream?have=v0', 'a failed fetch still opens the stream with the data on screen')
   cleanup()
   console.log('SSE hook B63: stream opens after the fetch with the shown version; same keeps it live')
+  // Retry while the poll waits on a stuck request: one new request, the poll joins it, and Retry settles with the answer.
+  const waiting = []
+  const settled = promise => { const seen = { done: false }; promise.then(() => { seen.done = true }); return seen }
+  const slow = output.exports.usePolling(signal => new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(new Error('aborted'))); waiting.push({ resolve, reject, signal })
+  }), 1500, 'stream?session=slow')
+  const slowError = states.length - 2
+  cleanup = effect(); await flush()
+  assert.equal(waiting.length, 1)
+  const retry = settled(slow.refresh()); await flush()
+  assert.equal(waiting[0].signal.aborted, true, 'Retry replaces the stuck request')
+  assert.equal(waiting.length, 2); assert.equal(timers.size, 0, 'the poll waits for Retry and does not schedule a request that cancels it')
+  assert.equal(retry.done, false)
+  waiting[1].reject(new Error('no answer')); await flush()
+  assert.equal(retry.done, true); assert.equal(states[slowError], 'no answer'); assert.equal(timers.size, 1)
+  // Retry between two polls: the next poll joins it too.
+  const between = settled(slow.refresh()); await flush()
+  const joined = tick(); await flush()
+  assert.equal(waiting.length, 3, 'the poll sends no second request'); assert.equal(waiting[2].signal.aborted, false)
+  assert.equal(between.done, false)
+  waiting[2].resolve({ version: 'v1' }); await joined
+  assert.equal(between.done, true); assert.equal(states[slowError], '')
+  // A replaced Retry settles with the newer request, not before it.
+  const first = settled(slow.refresh()), second = settled(slow.refresh()); await flush()
+  assert.equal(first.done, false); waiting[4].resolve({ version: 'v2' }); await flush()
+  assert.equal(first.done && second.done, true)
+  // Hiding the page stops Retry; showing it again starts a new request instead of joining the stopped one.
+  const hiddenRetry = settled(slow.refresh()); await flush()
+  document.hidden = true; events.get('visibilitychange')(); await flush()
+  assert.equal(hiddenRetry.done, true); assert.equal(waiting[5].signal.aborted, true)
+  document.hidden = false; events.get('visibilitychange')(); await flush()
+  assert.equal(waiting.length, 7)
+  cleanup()
+  console.log('Retry: a poll joins the running request and never cancels it')
   // B66: a delta that fits the data on screen updates it with no poll; one that does not fit resyncs.
   const { applyDelta } = output.exports
   const plain = value => JSON.parse(JSON.stringify(value))  // objects made inside the vm have another Object prototype
