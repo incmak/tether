@@ -1083,12 +1083,19 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
           const answered = question && data.messages.some(message => message.kind === 'side' && squash(message.title ?? '') === question)
           return data.state !== 'Working' || answered || now - next.at > BTW_TIMEOUT ? [] : [next]
         }
-        if (data.state === 'Working' || next !== item) return [next]
+        if (next !== item) return [next]
+        const fresh = dataReceivedAt.current >= item.at + SLASH_CHECK
+        if (data.state === 'Working') {
+          // Claude runs some commands at once while it works (/rename) and records only the ones it really queues (/compact).
+          // A command missing from a fresh copy of Claude's queue ran or left the queue, so it is not waiting (B1600).
+          if (data.agent !== 'claude' || !Array.isArray(data.queued) || matchQueued(data.queued, [item]).matches[0]) return [item]
+          if (fresh) return []
+        }
         // Only a confirmed Idle pane says the command ran with no output. Other states (Unknown, Unavailable, Approval) leave quietly, as before.
         // A card or a new thread shows its effect in the chat, so leave quietly too.
-        if (data.state !== 'Idle' || card || threadChanged) return []
-        if (dataReceivedAt.current >= item.at + SLASH_CHECK) return [{ ...item, terminal: { lastId: lastId() } }]
-        // An idle stream can report the same version without delivering another data object. Ask for one fresh read.
+        else if (data.state !== 'Idle' || card || threadChanged) return []
+        else if (fresh) return [{ ...item, terminal: { lastId: lastId() } }]
+        // A stream can report the same version without delivering another data object. Ask for one fresh read.
         if (!refreshedFor.current.has(item)) { refreshedFor.current.add(item); needsRefresh = true }
         return [item]
       })

@@ -136,6 +136,8 @@ async function main() {
       { name: 'idle side question', text: '/btw What now?' },
       { name: 'answered side question while working', text: '/btw What now?', data: { state: 'Working',
         messages: [{ ...record('side', 'Fixture side answer', 'assistant'), kind: 'side', title: 'What now?' }] } },
+      { name: 'instant command while Claude works', text: '/rename Fixture name', data: { state: 'Working', queued: [] } },
+      { name: 'instant command beside another queued one', text: '/rename Fixture name', data: { state: 'Working', queued: [{ id: 'q', text: '/compact' }] } },
       { name: 'expired note', item: { terminal: { lastId: null } }, age: 31 * 60 * 1000 },
     ]
     for (const scenario of clears) {
@@ -145,7 +147,9 @@ async function main() {
     }
     // A card that the command did not open (an approval, a menu) must not clear a command still queued behind the work.
     // A bare /btw is not a side question; it keeps the normal queue rule while the agent works, also after 10 s.
-    for (const scenario of [{ data: { state: 'Working' } }, { text: 'Normal prompt' }, { text: '/btw', data: { state: 'Working' }, age: 11000 }, ...unrelatedCards.map(card => ({ data: { ...card.data, state: 'Working' } }))]) {
+    // A command in Claude's own queue still waits. Codex reports no slash commands in its queue, so its bubble stays.
+    for (const scenario of [{ data: { state: 'Working', queued: [{ id: 'q', text: '/context' }] } },
+      { data: { state: 'Working', agent: 'codex', queued: [] } }, { data: { state: 'Working' } }, { text: 'Normal prompt' }, { text: '/btw', data: { state: 'Working' }, age: 11000 }, ...unrelatedCards.map(card => ({ data: { ...card.data, state: 'Working' } }))]) {
       await open(scenario)
       await queue.waitFor()
       assert.equal(await chip.count(), 0)
@@ -176,7 +180,7 @@ async function main() {
       await open({ data: { messages: [tail] } })
       await chip.waitFor()
       assert.deepEqual((await readPending())[0].terminal, { lastId: tail.id })
-      chat = { ...chat, messages }
+      chat = { ...chat, messages, version: 'changed' }  // the server gives changed chat data a new version
       await chip.waitFor({ state: 'detached' })
       await cleared()
     }
