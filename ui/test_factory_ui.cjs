@@ -1490,7 +1490,67 @@ async function main() {
       if (SHOTS && (width === 320 || width === 390 || width === 1024)) {
         await page.screenshot({ path: path.join(SHOTS, `v2-floor-${width}.png`) })
       }
+      if (width === 320 || width === 1280) {
+        await view.locator('.ff-levels button', { hasText: 'Queue' }).click()
+        await view.locator('#ff-h-queue').waitFor()
+        if ((await view.getAttribute('data-list-theme')) !== 'dark') {
+          await view.getByRole('button', { name: 'View options' }).click()
+          await view.locator('.ff-more-menu button', { hasText: 'List theme' }).click()
+          await page.waitForFunction(() => document.querySelector('dialog.factory')?.getAttribute('data-list-theme') === 'dark')
+        }
+        check(`${width}: no sideways scroll on Queue`, !(await overflow()))
+        if (width === 1280) {
+          const qLayout = await page.evaluate(() => {
+            const main = document.querySelector('dialog.factory .ff-q-main')?.getBoundingClientRect()
+            const backlog = document.querySelector('dialog.factory .ff-q-backlog')?.getBoundingClientRect()
+            const rows = document.querySelectorAll('dialog.factory .ff-backlog-row').length
+            return {
+              twoCols: Boolean(main && backlog && backlog.left >= main.right - 2 && Math.abs(backlog.top - main.top) < 40),
+              rows,
+              hasFillerText: (document.querySelector('dialog.factory .ff-q-backlog')?.textContent || '').includes('open item, no tab works on it'),
+            }
+          })
+          check('1280: Queue uses 2-column desktop grid with compact backlog rows (no filler text)',
+            qLayout.twoCols && qLayout.rows > 0 && !qLayout.hasFillerText, JSON.stringify(qLayout))
+        }
+        if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `v2-queue-dark-${width}.png`) })
+      }
     }
+
+    // 13. Installed PWA window-controls-overlay: header clears macOS traffic lights (left=96) and right controls (right=118)
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, 'windowControlsOverlay', {
+        configurable: true,
+        value: {
+          visible: true,
+          getTitlebarAreaRect: () => ({ x: 96, y: 0, width: window.innerWidth - 96 - 118, height: 42, top: 0, left: 96, right: window.innerWidth - 118, bottom: 42 }),
+          addEventListener() {},
+          removeEventListener() {},
+        },
+      })
+    })
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await page.goto(`${ORIGIN}/chat/?go=factory`)
+    await view.locator('.ff-gantry').waitFor()
+    const wcoRects = await page.evaluate(() => {
+      const dialog = document.querySelector('dialog.factory')
+      const brand = dialog?.querySelector('.ff-brand h1')?.getBoundingClientRect()
+      const closeBtn = dialog?.querySelector('button[aria-label="Close the Factory view"]')?.getBoundingClientRect()
+      const tools = [...(dialog?.querySelectorAll('.ff-top button') || [])].map(b => {
+        const r = b.getBoundingClientRect()
+        return { label: b.getAttribute('aria-label') || b.textContent?.trim(), left: Math.round(r.left), right: Math.round(r.right) }
+      })
+      return {
+        attr: dialog?.getAttribute('data-wco'),
+        brandLeft: brand ? Math.round(brand.left) : 0,
+        closeRight: closeBtn ? Math.round(closeBtn.right) : 9999,
+        allClear: tools.every(t => t.left >= 95 && t.right <= 1280 - 117),
+      }
+    })
+    check('PWA window-controls-overlay keeps Factory header clear of traffic lights and right window controls',
+      wcoRects.attr === 'true' && wcoRects.brandLeft >= 96 && wcoRects.closeRight <= 1280 - 118 + 1 && wcoRects.allClear,
+      JSON.stringify(wcoRects))
+    if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'v2-wco-1280.png') })
 
     check('no page errors', !pageErrors.length, pageErrors.join('\n'))
   } catch (error) {

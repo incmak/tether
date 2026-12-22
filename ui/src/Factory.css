@@ -20,17 +20,17 @@ dialog.factory {
   --ff-body: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --ff-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
-  /* Default: Tether native Dark for list views */
+  /* Default: cohesive obsidian dark for list views (matches Floor gantry craft) */
   color-scheme: dark;
-  --ff-bg: #1e1e1c;
-  --ff-surface: #272724;
-  --ff-raised: #31302c;
-  --ff-hover: #3b3a35;
-  --ff-border: #3f3e38;
-  --ff-ctrl: #757268;
-  --ff-ink: #eeeae1;
-  --ff-ink2: #c2beb3;
-  --ff-ink3: #aba79c;
+  --ff-bg: #10141b;
+  --ff-surface: #151b24;
+  --ff-raised: #1c2430;
+  --ff-hover: #232d3d;
+  --ff-border: #2a3648;
+  --ff-ctrl: #53667e;
+  --ff-ink: #edf2f7;
+  --ff-ink2: #b4c2d1;
+  --ff-ink3: #8fa1b5;
   --ff-heat: #ffb547;
   --ff-heat-ink: #1d1103;
   --ff-heat-bg: #3f2b12;
@@ -203,6 +203,34 @@ dialog.factory kbd {
   flex-wrap: wrap;
   padding-top: 0.45rem;
   min-width: 0;
+}
+
+/* Installed desktop PWA (window-controls-overlay): keep header controls clear of macOS traffic lights & right window buttons. */
+dialog.factory[data-wco="true"] .ff-top {
+  min-height: max(2.65rem, var(--ff-wco-h, 0px));
+  padding-top: 0.35rem;
+  padding-left: max(0px, calc(var(--ff-wco-l, 0px) - 0.15rem));
+  padding-right: max(0px, calc(var(--ff-wco-r, 0px) - 0.15rem));
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+dialog.factory[data-wco="true"] .ff-top :is(button, a, input, select, .ff-menu) {
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+@media (display-mode: window-controls-overlay) {
+  dialog.factory .ff-top {
+    min-height: max(2.65rem, var(--ff-wco-h, 0px), env(titlebar-area-height, 0px));
+    padding-top: 0.35rem;
+    padding-left: max(0px, calc(max(var(--ff-wco-l, 0px), env(titlebar-area-x, 0px)) - 0.15rem));
+    padding-right: max(0px, calc(max(var(--ff-wco-r, 0px), calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw))) - 0.15rem));
+    -webkit-app-region: drag;
+    app-region: drag;
+  }
+  dialog.factory .ff-top :is(button, a, input, select, .ff-menu) {
+    -webkit-app-region: no-drag;
+    app-region: no-drag;
+  }
 }
 
 .ff-brand { display: flex; align-items: center; gap: 0.45rem; min-width: 0; }
@@ -1210,8 +1238,42 @@ dialog.factory[data-surface="gantry"] .ff-work::before {
 .ff-mini-age { font-family: var(--ff-mono); font-size: 0.75rem; flex: none; opacity: 0.85; }
 
 /* ==================== QUEUE VIEW ==================== */
-.ff-sec { display: grid; gap: 0.55rem; }
-.ff-sec-head { display: flex; align-items: baseline; gap: 0.5rem; }
+.ff-q-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
+  min-width: 0;
+}
+@media (min-width: 1080px) {
+  .ff-q-grid:not(.is-single) {
+    grid-template-columns: minmax(0, 1.38fr) minmax(20rem, 0.88fr);
+    gap: 1.15rem;
+  }
+}
+.ff-q-main {
+  display: grid;
+  gap: 1.15rem;
+  align-content: start;
+  min-width: 0;
+}
+.ff-q-calm {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.65rem 0.9rem;
+  border-radius: 11px;
+  border: 1px solid var(--ff-border);
+  background: var(--ff-bg);
+  color: var(--ff-ink2);
+  font-size: 0.875rem;
+  width: fit-content;
+  max-width: 100%;
+}
+.ff-q-calm svg { color: var(--ff-done); flex: none; }
+
+.ff-sec { display: grid; gap: 0.55rem; min-width: 0; }
+.ff-sec-head { display: flex; align-items: baseline; gap: 0.5rem; flex-wrap: wrap; }
 .ff-sec-head h3 {
   margin: 0;
   color: var(--ff-ink);
@@ -1221,18 +1283,43 @@ dialog.factory[data-surface="gantry"] .ff-work::before {
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
-.ff-sec-head .ff-n { font-family: var(--ff-mono); font-size: 0.8125rem; color: var(--ff-ink3); }
-.ff-rows { display: grid; gap: 0.55rem; max-width: 58rem; }
+.ff-sec-head .ff-n {
+  font-family: var(--ff-mono);
+  font-size: 0.78rem;
+  padding: 0.04rem 0.42rem;
+  border-radius: 999px;
+  background: var(--ff-raised);
+  color: var(--ff-ink2);
+}
+.ff-rows { display: grid; gap: 0.65rem; min-width: 0; }
+.ff-q-active-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 21rem), 1fr));
+  gap: 0.65rem;
+  min-width: 0;
+}
 
 .ff-row {
   position: relative;
   display: grid;
-  grid-template-columns: 5px minmax(0, 1fr);
+  grid-template-columns: 4px minmax(0, 1fr);
   border-radius: 12px;
   border: 1px solid var(--ff-border);
   background: var(--ff-bg);
   color: var(--ff-ink);
   overflow: hidden;
+  min-width: 0;
+}
+.ff-row.k-blocked {
+  border-color: color-mix(in srgb, var(--ff-blk) 55%, var(--ff-border));
+  background: linear-gradient(110deg, color-mix(in srgb, var(--ff-blk) 8%, var(--ff-bg)), var(--ff-bg) 52%);
+}
+.ff-row.k-asks {
+  border-color: color-mix(in srgb, var(--ff-ask) 50%, var(--ff-border));
+  background: linear-gradient(110deg, color-mix(in srgb, var(--ff-ask) 7%, var(--ff-bg)), var(--ff-bg) 52%);
+}
+.ff-row.k-problem {
+  border-color: color-mix(in srgb, var(--ff-blk) 40%, var(--ff-border));
 }
 .ff-row:focus-visible {
   outline: 2px solid var(--ff-ask);
@@ -1240,30 +1327,177 @@ dialog.factory[data-surface="gantry"] .ff-work::before {
   border-color: var(--ff-ask);
 }
 .ff-stripe { background: var(--ff-border); }
-.ff-row.k-blocked .ff-stripe { background: repeating-linear-gradient(-45deg, var(--ff-blk) 0 6px, transparent 6px 12px); }
+.ff-row.k-blocked .ff-stripe { background: repeating-linear-gradient(-45deg, var(--ff-blk) 0 5px, transparent 5px 10px); }
 .ff-row.k-asks .ff-stripe { background: var(--ff-ask); }
 .ff-row.k-working .ff-stripe { background: var(--ff-heat); }
 .ff-row.k-problem .ff-stripe { background: var(--ff-blk); }
 .ff-row.k-done .ff-stripe { background: var(--ff-done); }
 
-.ff-row-body { padding: 0.75rem 0.95rem; display: grid; gap: 0.45rem; min-width: 0; }
-.ff-row-top { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; min-width: 0; }
+.ff-row-body { padding: 0.78rem 0.95rem; display: grid; gap: 0.42rem; min-width: 0; }
+.ff-row-card .ff-row-body { padding: 0.7rem 0.85rem; gap: 0.32rem; }
+.ff-row-head { display: flex; align-items: baseline; justify-content: space-between; gap: 0.5rem; min-width: 0; }
 .ff-row-open {
   text-align: left;
   font-weight: 700;
-  font-size: 0.95rem;
-  min-height: 1.65rem;
+  font-size: 0.94rem;
+  min-height: 1.5rem;
   display: inline-flex;
   align-items: baseline;
   gap: 0.42rem;
   color: var(--ff-ink);
+  min-width: 0;
+  max-width: 100%;
 }
-.ff-row-open .ff-id { font-family: var(--ff-mono); color: var(--ff-ink2); font-weight: 600; }
-.ff-when { margin-left: auto; font-family: var(--ff-mono); font-size: 0.75rem; color: var(--ff-ink3); }
-.ff-row-what { font-size: 0.875rem; color: var(--ff-ink2); line-height: 1.45; }
+.ff-row-title {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+.ff-row-open .ff-id { font-family: var(--ff-mono); color: var(--ff-ink2); font-weight: 600; flex: none; }
+.ff-when { flex: none; font-family: var(--ff-mono); font-size: 0.75rem; color: var(--ff-ink3); white-space: nowrap; }
+
+.ff-row-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.55rem;
+  font-size: 0.78rem;
+  color: var(--ff-ink3);
+  min-width: 0;
+}
+.ff-row-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  font-weight: 700;
+  font-size: 0.76rem;
+}
+.ff-row-badge.is-blocked { color: var(--ff-blk); }
+.ff-row-badge.is-asks { color: var(--ff-ask); }
+.ff-row-tab {
+  padding: 0.04rem 0.4rem;
+  border-radius: 5px;
+  background: var(--ff-raised);
+  color: var(--ff-ink2);
+  font-size: 0.74rem;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ff-row-crumb { color: var(--ff-ink3); overflow-wrap: anywhere; }
+
+.ff-row-prompt {
+  padding: 0.48rem 0.7rem;
+  border-radius: 8px;
+  border-left: 2px solid var(--ff-ctrl);
+  background: var(--ff-surface);
+  color: var(--ff-ink);
+  font-size: 0.875rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.ff-row.k-blocked .ff-row-prompt { border-left-color: var(--ff-blk); }
+.ff-row.k-asks .ff-row-prompt { border-left-color: var(--ff-ask); }
+.ff-row-prompt q { quotes: none; }
+
+.ff-row-what { font-size: 0.84rem; color: var(--ff-ink2); line-height: 1.42; overflow-wrap: anywhere; }
 .ff-row-what .is-blocked { color: var(--ff-blk); }
 .ff-row-what .is-asks { color: var(--ff-ask); }
-.ff-row-acts { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.15rem; }
+.ff-row-acts { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.12rem; }
+
+/* Right-hand compact backlog panel */
+.ff-q-backlog {
+  border-radius: 13px;
+  border: 1px solid var(--ff-border);
+  background: var(--ff-bg);
+  padding: 0.85rem;
+  display: grid;
+  gap: 0.55rem;
+  min-width: 0;
+  align-content: start;
+}
+.ff-backlog-head { align-items: center; }
+.ff-backlog-summary {
+  margin-left: auto;
+  font-family: var(--ff-mono);
+  font-size: 0.74rem;
+  color: var(--ff-ink3);
+}
+.ff-backlog-list {
+  display: grid;
+  min-width: 0;
+  border-top: 1px solid var(--ff-border);
+}
+.ff-backlog-row {
+  border-bottom: 1px solid color-mix(in srgb, var(--ff-border) 65%, transparent);
+  min-width: 0;
+}
+.ff-backlog-row:last-child { border-bottom: 0; }
+.ff-backlog-row:focus-visible {
+  outline: 2px solid var(--ff-ask);
+  outline-offset: -2px;
+  border-radius: 8px;
+}
+.ff-backlog-btn {
+  width: 100%;
+  min-height: 2.35rem;
+  padding: 0.48rem 0.45rem;
+  border-radius: 8px;
+  display: grid;
+  gap: 0.16rem;
+  text-align: left;
+  font-weight: 600;
+  font-size: 0.85rem;
+  color: var(--ff-ink);
+}
+.ff-backlog-main {
+  display: flex;
+  align-items: baseline;
+  gap: 0.42rem;
+  min-width: 0;
+}
+.ff-backlog-title {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+  line-height: 1.32;
+}
+.ff-backlog-sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.5rem;
+  font-size: 0.74rem;
+  font-weight: 500;
+  color: var(--ff-ink3);
+  min-width: 0;
+}
+.ff-backlog-loc { color: var(--ff-ink3); }
+.ff-backlog-stage {
+  font-family: var(--ff-mono);
+  font-size: 0.7rem;
+  color: var(--ff-ink2);
+}
+.ff-backlog-stage.is-hold { color: var(--ff-hold); }
+.ff-backlog-note {
+  color: var(--ff-ink2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.ff-backlog-more { width: 100%; margin-top: 0.15rem; }
+@media (hover: hover) and (pointer: fine) {
+  dialog.factory .ff-backlog-btn:not(:disabled):hover {
+    background-color: var(--ff-hover);
+    color: var(--ff-ink);
+  }
+}
 
 /* ==================== GOALS VIEW ==================== */
 .ff-goals-head-actions {

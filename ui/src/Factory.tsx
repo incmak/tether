@@ -7,6 +7,7 @@
 //   card over a translucent blurred scrim of the live Floor.
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import {
   ArrowRight, AudioLines, ChevronDown, ListFilter, Maximize2, MessageSquare,
@@ -88,6 +89,7 @@ import {
 } from './factoryUrl'
 import type { FactoryLocation } from './factoryUrl'
 import { FloorView, GoalsView, QueueView, TaskView } from './FactoryViews'
+import { useTitlebarGeometry } from './titlebar'
 import {
   checkVoiceStorage,
   clearVoiceDraft,
@@ -2511,6 +2513,23 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
   const dataAge = factoryPoll.at ? now - factoryPoll.at : 0
   const pinnedTask = pinnedTargetId && model ? findTaskByRef(model.allTasks, pinnedTargetId) ?? null : null
   const surface = effectiveLevel === 'floor' ? 'gantry' : 'list'
+  const titlebar = useTitlebarGeometry()
+  const titlebarStyle = useMemo<CSSProperties | undefined>(() => (titlebar ? {
+    '--ff-wco-l': `${titlebar.left}px`,
+    '--ff-wco-r': `${titlebar.right}px`,
+    '--ff-wco-h': `${titlebar.height}px`,
+  } as CSSProperties : undefined), [titlebar])
+
+  useEffect(() => {
+    if (!titlebar) return
+    const metas = Array.from(document.querySelectorAll<HTMLMetaElement>('meta[name="theme-color"]'))
+    if (!metas.length) return
+    const prev = metas.map(m => m.content)
+    const colour = surface === 'gantry' ? '#0c1015' : listTheme === 'light' ? '#f7f5f0' : '#10141b'
+    metas.forEach(m => { if (m.content !== colour) m.content = colour })
+    return () => { metas.forEach((m, i) => { m.content = prev[i] }) }
+  }, [titlebar, surface, listTheme])
+
   const isListening = dictation.listening || offlineRecording
   const isConverting = dictation.transcribing || retryingDraft
   const showVoiceBar = isListening || isConverting || Boolean(voiceDraft) || Boolean(dictation.error) || Boolean(voiceNotice)
@@ -2525,6 +2544,8 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
       data-list-theme={listTheme}
       data-wall={wallMode ? 'true' : 'false'}
       data-paused={paused ? 'true' : 'false'}
+      data-wco={titlebar ? 'true' : undefined}
+      style={titlebarStyle}
       onCancel={onDialogCancel}
       onKeyDown={onDialogKeyDown}
     >

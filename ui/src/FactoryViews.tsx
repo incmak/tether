@@ -128,6 +128,9 @@ export function QueueView({
   const scopeBay = scopeBayId ? model.allBays.find(b => b.id === scopeBayId) ?? null : null
   const items = scopeBay ? model.visibleTasks.filter(t => t.bayId === scopeBay.id) : model.visibleTasks
   const showProjChip = model.projects.length > 2
+  const scopeKey = `${projectName}::${scopeBayId ?? ''}`
+  const [backlogPage, setBacklogPage] = useState<{ key: string; limit: number }>({ key: scopeKey, limit: 20 })
+  const waitingLimit = backlogPage.key === scopeKey ? backlogPage.limit : 20
 
   const needs = items
     .filter(t => t.ask)
@@ -140,15 +143,39 @@ export function QueueView({
   const done = items.filter(t => !t.ask && t.stage === 'done').sort((a, b) => (b.doneAt || b.last) - (a.doneAt || a.last))
   const later = scopeBay ? model.laterTasks.filter(t => t.bayId === scopeBay.id) : model.laterTasks
 
-  const renderRow = (t: FloorTask, kind: 'blocked' | 'asks' | 'working' | 'problem' | 'done' | 'later', isLater = false) => {
+  const waitingSummary = useMemo(() => {
+    let hold = 0
+    let ready = 0
+    let triage = 0
+    for (const t of waiting) {
+      if (t.stage === 'hold') hold++
+      else if (t.stage === 'ready') ready++
+      else triage++
+    }
+    const parts: string[] = []
+    if (ready) parts.push(`${ready} ready`)
+    if (hold) parts.push(`${hold} on hold`)
+    if (triage) parts.push(`${triage} triage`)
+    return parts.join(' · ')
+  }, [waiting])
+
+  const metaParts = (t: FloorTask) => {
+    const parts: string[] = []
+    if (showProjChip) parts.push(t.projectName)
+    if (!showProjChip || !sameLabel(t.bayName, t.projectName)) parts.push(t.bayName)
+    parts.push(t.stage ? STATION_LABEL[t.stage] : 'Unsorted')
+    return parts
+  }
+
+  const renderAskRow = (t: FloorTask, kind: 'blocked' | 'asks' | 'later', isLater = false) => {
     const ask = isLater ? t.laterAsk : t.ask
     const lead = ask?.pane ? t.agents.find(a => a.pane.id === ask.pane!.id) ?? t.agents[0] : t.agents[0]
-    const stageLabel = t.stage ? STATION_LABEL[t.stage] : 'Unsorted'
     const canMarkAsk = Boolean(ask?.pane && ask.paneAsk && !isLater)
+    const when = agoShort(ask ? ask.since : (t.doneAt || t.last), now)
 
     return <article
       key={`${kind}-${t.id}`}
-      className={`ff-row k-${kind}`}
+      className={`ff-row ff-row-ask k-${kind}`}
       tabIndex={0}
       data-task={t.id}
       data-focus-task={t.id}
@@ -157,51 +184,116 @@ export function QueueView({
     >
       <span className="ff-stripe" aria-hidden="true" />
       <div className="ff-row-body">
-        <div className="ff-row-top">
+        <div className="ff-row-head">
           <button type="button" className="ff-row-open" data-key={`task:${t.id}`} onClick={() => onOpenTask(t.id)}>
             {t.ref && <span className="ff-id">{t.ref}</span>}
-            <span>{t.title}</span>
+            <span className="ff-row-title">{t.title}</span>
           </button>
-          {showProjChip && <span className="ff-chip proj">{t.projectName}</span>}
-          {(!showProjChip || t.bayName.toLowerCase() !== t.projectName.toLowerCase()) && <span className="ff-chip">{t.bayName}</span>}
-          <span className={`ff-chip ${t.stage ? 'stage' : 'unsorted'}`}>{stageLabel}</span>
-          <span className="ff-when">{agoShort(ask ? ask.since : (t.doneAt || t.last), now)}</span>
+          {when && <span className="ff-when">{when}</span>}
         </div>
 
-        <div className="ff-row-what">
-          {ask ? <>
-            <b className={ask.kind === 'blocked' ? 'is-blocked' : 'is-asks'}>
-              {ask.kind === 'blocked' ? 'Blocked on permission' : 'Asks you'}
-            </b>
-            {lead && <> in <span className="ff-mono">{lead.name}</span></>}: <q>{ask.text}</q>
-          </> : t.stage === 'done' ? (
-            t.deploys[0]
-              ? <>Deployed <span className="ff-mono">{t.deploys[0].commit ?? ''}</span> {deployLabel(t.deploys[0])}</>
-              : t.commits[0]
-                ? <>Committed <span className="ff-mono">{t.commits[0].hash}</span> {t.commits[0].subject}</>
-                : <>{t.phaseWhy}</>
-          ) : t.problem ? (
-            <span className="is-blocked">{t.sweep[0] ? `${SWEEP_NAMES[t.sweep[0].kind]}: ${t.sweep[0].text}` : 'Stalled or failing check — inspect task'}</span>
-          ) : lead ? (
-            <>{lead.name}: {lead.step || STATE_NAMES[lead.state]}</>
-          ) : (
-            <>{t.phaseWhy}</>
-          )}
+        <div className="ff-row-meta">
+          <span className={`ff-row-badge ${ask?.kind === 'blocked' ? 'is-blocked' : 'is-asks'}`}>
+            {ask?.kind === 'blocked'
+              ? <><OctagonX size={12} aria-hidden="true" />Blocked on permission</>
+              : <><MessageSquare size={12} aria-hidden="true" />Asks you</>}
+          </span>
+          {lead && <span className="ff-row-tab ff-mono">{lead.name}</span>}
+          <span className="ff-row-crumb">{metaParts(t).join(' · ')}</span>
         </div>
+
+        {ask && <div className="ff-row-prompt">
+          <q>{ask.text}</q>
+        </div>}
 
         {ask && <div className="ff-row-acts">
-          {!isLater && <button type="button" className={`ff-btn ${ask.kind === 'blocked' ? 'primary' : 'ask-primary'}`} onClick={() => onAnswer(t)}>
+          {!isLater && <button type="button" className={`ff-btn sm ${ask.kind === 'blocked' ? 'primary' : 'ask-primary'}`} onClick={() => onAnswer(t)}>
             Answer…
           </button>}
-          {lead && <button type="button" className="ff-btn quiet" onClick={() => onTarget(t)}>Reply in bar</button>}
-          {canMarkAsk && <button type="button" className="ff-btn quiet" onClick={() => onHandled(t)}>Handled</button>}
+          {lead && <button type="button" className="ff-btn sm quiet" onClick={() => onTarget(t)}>Reply in bar</button>}
+          {canMarkAsk && <button type="button" className="ff-btn sm quiet" onClick={() => onHandled(t)}>Handled</button>}
           {isLater
-            ? <button type="button" className="ff-btn quiet" onClick={() => onBackFromLater(t)}>Move back to queue</button>
-            : canMarkAsk && <button type="button" className="ff-btn quiet" onClick={() => onLater(t)}>Later</button>}
+            ? <button type="button" className="ff-btn sm quiet" onClick={() => onBackFromLater(t)}>Move back to queue</button>
+            : canMarkAsk && <button type="button" className="ff-btn sm quiet" onClick={() => onLater(t)}>Later</button>}
         </div>}
       </div>
     </article>
   }
+
+  const renderActiveCard = (t: FloorTask, kind: 'working' | 'problem' | 'done') => {
+    const lead = t.agents.find(a => a.state === 'working') ?? t.agents[0]
+    const when = agoShort(t.doneAt || t.last, now)
+    const statusText = kind === 'done'
+      ? (t.deploys[0]
+          ? <>Deployed <span className="ff-mono">{t.deploys[0].commit ?? ''}</span> {deployLabel(t.deploys[0])}</>
+          : t.commits[0]
+            ? <>Committed <span className="ff-mono">{t.commits[0].hash}</span> {t.commits[0].subject}</>
+            : <>{t.phaseWhy}</>)
+      : kind === 'problem'
+        ? <span className="is-blocked">{t.sweep[0] ? `${SWEEP_NAMES[t.sweep[0].kind]}: ${t.sweep[0].text}` : 'Stalled or failing check — inspect task'}</span>
+        : lead
+          ? <><span className="ff-mono">{lead.name}</span> · {lead.step || STATE_NAMES[lead.state]}</>
+          : <>{t.phaseWhy}</>
+
+    return <article
+      key={`${kind}-${t.id}`}
+      className={`ff-row ff-row-card k-${kind}`}
+      tabIndex={0}
+      data-task={t.id}
+      data-focus-task={t.id}
+      aria-label={`${t.ref ? `${t.ref} ` : ''}${t.title}`}
+      onFocus={() => onFocusTask?.(t)}
+    >
+      <span className="ff-stripe" aria-hidden="true" />
+      <div className="ff-row-body">
+        <div className="ff-row-head">
+          <button type="button" className="ff-row-open" data-key={`task:${t.id}`} onClick={() => onOpenTask(t.id)}>
+            {t.ref && <span className="ff-id">{t.ref}</span>}
+            <span className="ff-row-title">{t.title}</span>
+          </button>
+          {when && <span className="ff-when">{when}</span>}
+        </div>
+        <div className="ff-row-meta">
+          <span className="ff-row-crumb">{metaParts(t).join(' · ')}</span>
+        </div>
+        <div className="ff-row-what">{statusText}</div>
+      </div>
+    </article>
+  }
+
+  const renderBacklogRow = (t: FloorTask) => {
+    const stageLabel = t.stage ? STATION_LABEL[t.stage] : 'Unsorted'
+    const note = t.phaseWhy && !/^open item,\s*no tab works on it$/i.test(t.phaseWhy.trim()) ? t.phaseWhy : ''
+    const loc = showProjChip && !sameLabel(t.bayName, t.projectName)
+      ? `${t.projectName} · ${t.bayName}`
+      : showProjChip ? t.projectName : t.bayName
+
+    return <article
+      key={`wait-${t.id}`}
+      className="ff-backlog-row"
+      tabIndex={0}
+      data-task={t.id}
+      data-focus-task={t.id}
+      aria-label={`${t.ref ? `${t.ref} ` : ''}${t.title}`}
+      onFocus={() => onFocusTask?.(t)}
+    >
+      <button type="button" className="ff-row-open ff-backlog-btn" data-key={`task:${t.id}`} onClick={() => onOpenTask(t.id)}>
+        <div className="ff-backlog-main">
+          {t.ref && <span className="ff-id">{t.ref}</span>}
+          <span className="ff-backlog-title">{t.title}</span>
+        </div>
+        <div className="ff-backlog-sub">
+          <span className="ff-backlog-loc">{loc}</span>
+          <span className={`ff-backlog-stage${t.stage === 'hold' ? ' is-hold' : ''}`}>{stageLabel}</span>
+          {note && <span className="ff-backlog-note">{note}</span>}
+        </div>
+      </button>
+    </article>
+  }
+
+  const visibleWaiting = waiting.slice(0, waitingLimit)
+  const remainingWaiting = Math.max(0, waiting.length - visibleWaiting.length)
+  const hasWaitingCol = waiting.length > 0
 
   return <div className="ff-view-inner">
     <div className="ff-view-head">
@@ -222,34 +314,49 @@ export function QueueView({
         {hasFilters && <button type="button" className="ff-btn primary" onClick={onResetFilters}>Reset filters</button>}
         {!hasFilters && scopeBay && <button type="button" className="ff-btn primary" onClick={onClearBayScope}>Show all bays</button>}
       </div>
-    ) : <>
-      <section className="ff-sec" aria-label="Needs you">
-        <div className="ff-sec-head"><h3>Needs you</h3><span className="ff-n">{needs.length}</span></div>
-        {needs.length
-          ? <div className="ff-rows">{needs.map(t => renderRow(t, t.ask!.kind))}</div>
-          : <p className="ff-muted">Nothing needs you right now.</p>}
-      </section>
+    ) : <div className={`ff-q-grid${hasWaitingCol ? '' : ' is-single'}`}>
+      <div className="ff-q-main">
+        <section className="ff-sec" aria-label="Needs you">
+          <div className="ff-sec-head"><h3>Needs you</h3><span className="ff-n">{needs.length}</span></div>
+          {needs.length
+            ? <div className="ff-rows">{needs.map(t => renderAskRow(t, t.ask!.kind))}</div>
+            : <div className="ff-q-calm"><Check size={15} aria-hidden="true" /><span>Nothing needs you right now.</span></div>}
+        </section>
 
-      {working.length > 0 && <section className="ff-sec" aria-label="Working and active">
-        <div className="ff-sec-head"><h3>Working &amp; active</h3><span className="ff-n">{working.length}</span></div>
-        <div className="ff-rows">{working.map(t => renderRow(t, t.problem ? 'problem' : 'working'))}</div>
-      </section>}
+        {working.length > 0 && <section className="ff-sec" aria-label="Working and active">
+          <div className="ff-sec-head"><h3>Working &amp; active</h3><span className="ff-n">{working.length}</span></div>
+          <div className="ff-q-active-grid">{working.map(t => renderActiveCard(t, t.problem ? 'problem' : 'working'))}</div>
+        </section>}
 
-      {waiting.length > 0 && <section className="ff-sec" aria-label="Queued and on hold">
-        <div className="ff-sec-head"><h3>Queued &amp; waiting</h3><span className="ff-n">{waiting.length}</span></div>
-        <div className="ff-rows">{waiting.map(t => renderRow(t, 'working'))}</div>
-      </section>}
+        {done.length > 0 && <section className="ff-sec" aria-label="Done">
+          <div className="ff-sec-head"><h3>Done</h3><span className="ff-n">{done.length}</span></div>
+          <div className="ff-q-active-grid">{done.map(t => renderActiveCard(t, 'done'))}</div>
+        </section>}
 
-      {done.length > 0 && <section className="ff-sec" aria-label="Done">
-        <div className="ff-sec-head"><h3>Done</h3><span className="ff-n">{done.length}</span></div>
-        <div className="ff-rows">{done.map(t => renderRow(t, 'done'))}</div>
-      </section>}
+        {later.length > 0 && <section className="ff-sec" aria-label="Later">
+          <div className="ff-sec-head"><h3>Later</h3><span className="ff-n">{later.length}</span></div>
+          <div className="ff-rows">{later.map(t => renderAskRow(t, 'later', true))}</div>
+        </section>}
+      </div>
 
-      {later.length > 0 && <section className="ff-sec" aria-label="Later">
-        <div className="ff-sec-head"><h3>Later</h3><span className="ff-n">{later.length}</span></div>
-        <div className="ff-rows">{later.map(t => renderRow(t, 'later', true))}</div>
-      </section>}
-    </>}
+      {hasWaitingCol && <aside className="ff-q-backlog" aria-label="Queued and on hold">
+        <div className="ff-sec-head ff-backlog-head">
+          <h3>Queued &amp; waiting</h3>
+          <span className="ff-n">{waiting.length}</span>
+          {waitingSummary && <span className="ff-backlog-summary">{waitingSummary}</span>}
+        </div>
+        <div className="ff-backlog-list">
+          {visibleWaiting.map(renderBacklogRow)}
+        </div>
+        {remainingWaiting > 0 && <button
+          type="button"
+          className="ff-btn sm quiet ff-backlog-more"
+          onClick={() => setBacklogPage({ key: scopeKey, limit: waitingLimit + 30 })}
+        >
+          Show {Math.min(30, remainingWaiting)} more ({remainingWaiting} remaining)
+        </button>}
+      </aside>}
+    </div>}
   </div>
 }
 
