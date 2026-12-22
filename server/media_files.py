@@ -28,8 +28,10 @@ PRIVATE = {'.ssh', '.gnupg', '.config', '.aws', '.azure', '.claude', '.codex', '
 
 def closed_folders():
     """Tether's own folders that Files and chat links never open, also while the secret window is open: the urgent calls
-    credentials, and the small copies of pictures. A copy stays after its picture moves to a secret path."""
-    return paths.CALLS_CONFIG.parent.resolve(), paths.FILE_THUMBS.resolve()
+    credentials, and the small copies of pictures. A copy stays after its picture moves to a secret path. Tether keeps no
+    copies behind a link (file_thumbs.py), so a link at that name does not close the folder it points to."""
+    thumbs = paths.FILE_THUMBS
+    return paths.CALLS_CONFIG.parent.resolve(), thumbs.parent.resolve() / thumbs.name
 
 
 def in_closed(path, closed):

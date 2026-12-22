@@ -1143,12 +1143,53 @@ files.duplicate(sys.argv[1], sys.argv[2])
             file_thumbs.get('d' * 40, 256, lambda: b'x')
         self.assertEqual({item.name for item in folder.iterdir()}, {'d' * 40, file_thumbs.MARK})
 
+    def test_kept_copy_is_read_only_from_a_marked_folder_and_a_small_regular_file(self):
+        folder, name, good = file_thumbs.paths.FILE_THUMBS, 'c' * 40, webp(256, 1)
+        file_thumbs._write(name, good)
+        self.assertEqual(file_thumbs._read(name), good)
+        with mock.patch.object(file_thumbs, 'COPY_BYTES', len(good) - 1):
+            self.assertIsNone(file_thumbs._read(name))
+            file_thumbs._write('d' * 40, good)
+        self.assertFalse((folder / ('d' * 40)).exists())
+        (self.outside / 'copy').write_bytes(good)
+        (folder / ('e' * 40)).symlink_to(self.outside / 'copy')
+        self.assertIsNone(file_thumbs._read('e' * 40))
+        os.mkfifo(folder / ('f' * 40))
+        self.assertIsNone(file_thumbs._read('f' * 40))
+        mark = folder / file_thumbs.MARK
+        mark.unlink()
+        self.assertIsNone(file_thumbs._read(name))
+        (self.outside / 'mark').write_bytes(b'')
+        mark.symlink_to(self.outside / 'mark')
+        self.assertIsNone(file_thumbs._read(name))
+        file_thumbs._write('d' * 40, good)
+        file_thumbs.prune(0)
+        self.assertFalse((folder / ('d' * 40)).exists())
+        self.assertTrue((folder / name).exists())
+
+    def test_a_link_at_the_cache_name_is_not_used_and_closes_nothing_else(self):
+        link = self.root / 'cache/file-thumbs'
+        link.parent.mkdir()
+        (self.root / 'proj' / 'shot.png').write_bytes(b'one')
+        for target in (self.root / 'proj', self.root):
+            with self.subTest(target=target.name), mock.patch.object(file_thumbs.paths, 'FILE_THUMBS', link), \
+                    mock.patch.object(file_thumbs.image_shrink, 'thumbnail', side_effect=lambda data, side: webp(side, 1)):
+                link.symlink_to(target)
+                before = self.names('~/proj')
+                self.assertEqual(self.thumb('~/proj/shot.png').status, 200)
+                self.assertEqual(self.names('~/proj'), before)
+                self.assertEqual(files.preview('~/proj/app.py')['kind'], 'text')
+                self.assertEqual(files.media_files.resolve('app.py', self.root / 'proj', self.root)[0], self.root / 'proj/app.py')
+                self.assertFalse((target / file_thumbs.MARK).exists())
+                self.assertCode('secret', files.list_folder, '~/cache/file-thumbs')
+                link.unlink()
+
     def test_thumb_is_served_when_the_disk_refuses_every_write(self):
         (self.root / 'proj' / 'shot.png').write_bytes(b'one')
         refuse = PermissionError(13, 'Permission denied')
         with mock.patch.object(file_thumbs.image_shrink, 'thumbnail', side_effect=lambda data, side: webp(side, 1)), \
                 mock.patch.object(file_thumbs.os, 'replace', side_effect=refuse), \
-                mock.patch.object(Path, 'unlink', side_effect=refuse):
+                mock.patch.object(file_thumbs.os, 'unlink', side_effect=refuse):
             answer = self.thumb('~/proj/shot.png')
         self.assertEqual((answer.status, answer.wfile.getvalue()), (200, webp(256, 1)))
 

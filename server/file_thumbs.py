@@ -19,7 +19,8 @@ SIDES = {'small': 256, 'large': 1024}
 VERSION = 1  # raise it when the encoder settings change
 CACHE_BYTES = 256 * 1024 * 1024
 PRUNE_EVERY = 200
-# TETHER_FILE_THUMBS can name any folder. Tether writes and prunes only in one that it marked, and only its own files.
+COPY_BYTES = 4 * 1024 * 1024  # a 1024 px WebP is far smaller; a larger file is not one of ours
+# Tether reads, writes and prunes only in a real folder that it marked, and only its own regular files.
 MARK = '.tether-file-thumbs'
 COPY = re.compile(r'[0-9a-f]{40}(\.[0-9a-f]{8}\.part)?')
 # Each encode holds a whole decoded picture in memory, so only a few run at once, for all pages together.
@@ -35,42 +36,57 @@ def name_of(real, st, side):
     return hashlib.sha256(text.encode('utf-8', 'surrogateescape')).hexdigest()[:40]
 
 
+@contextlib.contextmanager
+def _folder(create=False):
+    """A descriptor for the folder with Tether's mark. OSError when it is a link or holds something else.
+    Each step uses this descriptor, so a folder that is swapped later changes nothing. create: mark a new or empty folder."""
+    if create:
+        paths.FILE_THUMBS.mkdir(mode=0o700, parents=True, exist_ok=True)
+    folder = os.open(paths.FILE_THUMBS, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if create:
+            with _lock:
+                if not os.listdir(folder):
+                    os.close(os.open(MARK, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600, dir_fd=folder))
+        if not stat.S_ISREG(os.stat(MARK, dir_fd=folder, follow_symlinks=False).st_mode):
+            raise OSError('The mark is not a file.')
+        yield folder
+    finally:
+        os.close(folder)
+
+
 def _read(name):
     try:
-        data = (paths.FILE_THUMBS / name).read_bytes()
+        with _folder() as folder:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=folder)
+            with os.fdopen(fd, 'rb') as file:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > COPY_BYTES:
+                    return None
+                data = file.read(COPY_BYTES + 1)
     except OSError:
         return None
-    return data if image_shrink.webp_size(data) else None
-
-
-def _own(folder):
-    """Mark a new or empty folder as Tether's. False for a folder that holds something else."""
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if (folder / MARK).is_file():
-        return True
-    with os.scandir(folder) as entries:
-        if any(entry.name != MARK for entry in entries):
-            return False
-    (folder / MARK).touch(mode=0o600)
-    return True
+    return data if len(data) <= COPY_BYTES and image_shrink.webp_size(data) else None
 
 
 def _write(name, data):
     """Keep a copy. A full or read-only disk, or a folder of someone else, only costs the next request another encode."""
     global _writes
-    folder = paths.FILE_THUMBS
-    part = folder / f'{name}.{secrets.token_hex(4)}.part'
+    if len(data) > COPY_BYTES:
+        return
+    part = f'{name}.{secrets.token_hex(4)}.part'
     try:
-        with _lock:
-            if not _own(folder):
+        with _folder(create=True) as folder:
+            fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600, dir_fd=folder)
+            try:
+                with os.fdopen(fd, 'wb') as out:
+                    out.write(data)
+                os.replace(part, name, src_dir_fd=folder, dst_dir_fd=folder)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.unlink(part, dir_fd=folder)
                 return
-        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
-        with os.fdopen(fd, 'wb') as out:
-            out.write(data)
-        os.replace(part, folder / name)
     except OSError:
-        with contextlib.suppress(OSError):
-            part.unlink(missing_ok=True)
         return
     with _lock:
         _writes += 1
@@ -83,33 +99,25 @@ def prune(limit=None):
     """Remove the oldest copies until the folder is under 80% of the limit."""
     limit = CACHE_BYTES if limit is None else limit
     found = []
-    try:
-        if not (paths.FILE_THUMBS / MARK).is_file():
+    with contextlib.suppress(OSError), _folder() as folder:
+        for name in os.listdir(folder):
+            if not COPY.fullmatch(name):
+                continue
+            with contextlib.suppress(OSError):
+                st = os.stat(name, dir_fd=folder, follow_symlinks=False)
+                if stat.S_ISREG(st.st_mode):
+                    found.append((st.st_mtime_ns, st.st_size, name))
+        total = sum(size for _, size, _ in found)
+        if total <= limit:
             return
-        with os.scandir(paths.FILE_THUMBS) as entries:
-            for entry in entries:
-                if not COPY.fullmatch(entry.name):
-                    continue
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                found.append((st.st_mtime_ns, st.st_size, entry.path))
-    except OSError:
-        return
-    total = sum(size for _, size, _ in found)
-    if total <= limit:
-        return
-    for _, size, path in sorted(found):
-        try:
-            os.unlink(path)
-        except OSError:
-            continue
-        total -= size
-        if total <= limit * 0.8:
-            return
+        for _, size, name in sorted(found):
+            try:
+                os.unlink(name, dir_fd=folder)
+            except OSError:
+                continue
+            total -= size
+            if total <= limit * 0.8:
+                return
 
 
 def get(name, side, load):
