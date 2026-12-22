@@ -20,7 +20,7 @@ const FOLDERS = {
   '~/docs': [folder('old'), file('notes.txt', 'text', 40), file('plan.md', 'text', 80)],
   '~/docs/old': [],
   '~/docs/a folder with a very long name that is wider than a phone': [],
-  '~/project': [folder('src'), file('README.md', 'text', 90), file('a_long_file_name_that_has_to_shorten_in_a_narrow_panel.txt', 'text', 90)],
+  '~/project': [folder('src'), file('NOTICE', 'other', 90), file('README.md', 'text', 90), file('a_long_file_name_that_has_to_shorten_in_a_narrow_panel.txt', 'text', 90)],
   '~/project/src': [file('main.py', 'code', 12)],
 }
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
@@ -40,7 +40,7 @@ async function open(browser, width, height, stored = {}) {
   const context = await browser.newContext({ serviceWorkers: 'block', hasTouch: width < 900, viewport: { width, height } })
   const page = await context.newPage()
   page.setDefaultTimeout(10000)
-  const errors = [], net = { thumbs: [], raw: [], live: new Set(), most: 0, stopped: 0, hold: false, held: [], places: null, sessions: [] }
+  const errors = [], net = { thumbs: [], raw: [], live: new Set(), most: 0, stopped: 0, hold: false, held: [], places: null, sessions: [], layouts: [] }
   page.on('pageerror', error => errors.push(error.stack))
   page.on('requestfailed', request => { if (net.live.delete(request.url())) net.stopped++ })
   const prefs = prefsStore({ prefs: { voiceOff: true } })
@@ -59,6 +59,8 @@ async function open(browser, width, height, stored = {}) {
       if (key === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
       if (key === 'sessions') return route.fulfill({ json: sessions })
       if (key === 'stream') return route.fulfill({ status: 204, body: '' })
+      if (key === 'saved-layouts/save') { const { name, snap, tabs } = request.postDataJSON(); net.layouts = [{ id: 'a00000000001', name, snap, tabs, created: 1, updated: 1, used: 1 }]; return route.fulfill({ json: { layouts: net.layouts, layout: net.layouts[0] } }) }
+      if (key.startsWith('saved-layouts')) return route.fulfill({ json: { layouts: net.layouts, layout: net.layouts[0] } })
       if (key === 'files/places') await net.places
       if (key === 'files/places') return route.fulfill({ json: { pinned: ['~/pics'], sessions: net.sessions, disk: { used: 1234, total: 12345678 }, home: '~' } })
       if (key === 'files/list') {
@@ -162,6 +164,14 @@ async function pathBar(browser) {
   await page.locator('dialog[open]').waitFor({ state: 'detached' })
   await here('project')
   await page.waitForFunction(() => document.activeElement?.getAttribute('data-path') === '~/project/README.md')
+  // A text file whose name does not say so opens too.
+  await page.keyboard.press('Alt+d')
+  await input.fill('~/project/NOTICE')
+  await page.keyboard.press('Enter')
+  await page.locator('dialog[open]').getByText('NOTICE').first().waitFor()
+  await page.keyboard.press('Escape')
+  await page.locator('dialog[open]').waitFor({ state: 'detached' })
+  await page.waitForFunction(() => document.activeElement?.getAttribute('data-path') === '~/project/NOTICE')
   // From the search box too.
   await page.locator('.fx-search input').focus()
   await page.keyboard.press('Alt+d')
@@ -210,6 +220,68 @@ async function latePlaces(browser) {
   await late.page.waitForTimeout(200)
   assert.equal(await late.page.locator('.fx-path [aria-current]').innerText(), 'docs')
   await late.context.close()
+  // A cancelled edit and a closed or new tab are visits too: the answer moves nothing.
+  const stays = async (what, tabs, act, want) => {
+    const run = await open(browser, 1280, 800, { 'tether-files': { tabs: tabs.map((at, id) => ({ id, path: at, back: [], fwd: [] })), active: 0, view: 'grid', session: '%9' } })
+    run.net.sessions = net.sessions
+    let send
+    run.net.places = new Promise(done => { send = done })
+    await toFiles(run.page)
+    await run.page.locator('.fx-tile').first().waitFor()
+    const arrive = async () => { const got = run.page.waitForResponse(/files\/places/); send(); await got; await run.page.waitForTimeout(200) }
+    await act(run.page, arrive)
+    await run.page.waitForTimeout(200)
+    assert.equal(await run.page.locator('.fx-path [aria-current]').innerText(), want, what)
+    assert.deepEqual(run.errors, [])
+    await run.context.close()
+  }
+  await stays('Escape after the answer', ['~/docs'], async (at, arrive) => { await at.keyboard.press('Alt+d'); await at.getByLabel('File or folder path').waitFor(); await arrive(); await at.keyboard.press('Escape') }, 'docs')
+  await stays('Escape before the answer', ['~/docs'], async (at, arrive) => { await at.keyboard.press('Alt+d'); await at.getByLabel('File or folder path').press('Escape'); await arrive() }, 'docs')
+  await stays('a closed tab', ['~/docs', '~/project'], async (at, arrive) => { await at.getByRole('button', { name: 'Close tab docs' }).click(); await arrive() }, 'project')
+  await stays('a new tab', ['~/docs'], async (at, arrive) => { await at.getByRole('button', { name: 'New tab' }).click(); await arrive() }, 'Home')
+  await stays('no visit: the chat folder opens', ['~/docs'], async (at, arrive) => arrive(), 'pics')
+}
+
+/** The folder is part of the layout: a saved layout and Back bring it back to the open panel. */
+async function layouts(browser) {
+  const { context, page, net, errors, settle } = await open(browser, 1280, 800, inFolder('~/docs'))
+  await toFiles(page)
+  await page.locator('.explorer:not(.in-panel)').getByRole('button', { name: 'Beside chat' }).click()
+  const side = page.locator('.panel-column .explorer'), here = name => side.locator('.fx-path [aria-current="page"]').getByText(name, { exact: true }).waitFor()
+  await here('docs')
+  await page.locator('.app-rail, .titlebar, header').getByRole('button', { name: /^Layout/ }).first().click()
+  await page.getByRole('button', { name: 'Save this layout…' }).click()
+  const sheet = page.locator('dialog.saved-layouts-sheet')
+  await sheet.getByLabel('Save this layout as').fill('Docs beside')
+  await sheet.getByRole('button', { name: 'Save', exact: true }).click()
+  await sheet.getByText('Saved “Docs beside”.').waitFor()
+  assert.deepEqual(net.layouts[0].snap.panels.cols.flatMap(col => col.items).map(item => item.folder), ['~/docs'])
+  await page.keyboard.press('Escape')
+  await sheet.waitFor({ state: 'detached' })
+  const reopen = async () => {
+    await page.keyboard.press('Control+k')
+    await page.keyboard.type('Docs beside')
+    await page.getByText('Docs beside').first().waitFor()
+    await page.keyboard.press('Enter')
+    await here('docs')
+  }
+  // Two fast moves first: the panel ends in the last folder, not in the one between.
+  await side.locator('[data-path="~/docs/old"]').dblclick()
+  await side.getByRole('button', { name: 'Parent folder' }).click()
+  await side.getByRole('button', { name: 'Parent folder' }).click()
+  await here('Home')
+  await page.waitForTimeout(500)
+  await here('Home')
+  await reopen()
+  // And again, with a move between: the same folder comes back a second time.
+  await side.locator('[data-path="~/docs/old"]').dblclick()
+  await here('old')
+  await reopen()
+  await page.waitForTimeout(1500)
+  await page.reload()
+  await settle(() => side.locator('[data-path="~/docs/notes.txt"]').isVisible(), 'the reopened folder is kept')
+  assert.deepEqual(errors, [])
+  await context.close()
 }
 
 async function panel(browser, width) {
@@ -289,7 +361,7 @@ void (async () => {
   await fs.mkdir(SHOTS, { recursive: true })
   const browser = await getBrowser({ local: true })
   let failed = 0
-  const parts = { thumbnails, 'path bar': pathBar, 'late places': latePlaces, 'panel 1280': b => panel(b, 1280), 'panel 1000': b => panel(b, 1000), phone }
+  const parts = { thumbnails, 'path bar': pathBar, 'late places': latePlaces, layouts, 'panel 1280': b => panel(b, 1280), 'panel 1000': b => panel(b, 1000), phone }
   await Promise.all(Object.entries(parts).map(async ([name, run]) => {
     try { await run(browser); console.log(`ok ${name}`) } catch (error) { failed++; console.log(`FAIL ${name}\n${error.stack}`) }
   }))

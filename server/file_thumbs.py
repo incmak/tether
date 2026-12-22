@@ -2,10 +2,14 @@
 
 The caller (files.py) checks the path and opens the file. The name of a copy is a hash of the file's identity, its last
 change, its size and the wanted side, so a changed file gets a new copy and an old one is never served for it.
+Files and chat links never open this folder (media_files.closed_folders).
 """
+import contextlib
 import hashlib
 import os
+import re
 import secrets
+import stat
 import threading
 
 import image_shrink
@@ -15,6 +19,9 @@ SIDES = {'small': 256, 'large': 1024}
 VERSION = 1  # raise it when the encoder settings change
 CACHE_BYTES = 256 * 1024 * 1024
 PRUNE_EVERY = 200
+# TETHER_FILE_THUMBS can name any folder. Tether writes and prunes only in one that it marked, and only its own files.
+MARK = '.tether-file-thumbs'
+COPY = re.compile(r'[0-9a-f]{40}(\.[0-9a-f]{8}\.part)?')
 # Each encode holds a whole decoded picture in memory, so only a few run at once, for all pages together.
 ENCODES = threading.BoundedSemaphore(4)
 
@@ -36,19 +43,34 @@ def _read(name):
     return data if image_shrink.webp_size(data) else None
 
 
+def _own(folder):
+    """Mark a new or empty folder as Tether's. False for a folder that holds something else."""
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if (folder / MARK).is_file():
+        return True
+    with os.scandir(folder) as entries:
+        if any(entry.name != MARK for entry in entries):
+            return False
+    (folder / MARK).touch(mode=0o600)
+    return True
+
+
 def _write(name, data):
-    """Keep a copy. A full or read-only disk only costs the next request another encode."""
+    """Keep a copy. A full or read-only disk, or a folder of someone else, only costs the next request another encode."""
     global _writes
     folder = paths.FILE_THUMBS
     part = folder / f'{name}.{secrets.token_hex(4)}.part'
     try:
-        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with _lock:
+            if not _own(folder):
+                return
         fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
         with os.fdopen(fd, 'wb') as out:
             out.write(data)
         os.replace(part, folder / name)
     except OSError:
-        part.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            part.unlink(missing_ok=True)
         return
     with _lock:
         _writes += 1
@@ -62,11 +84,17 @@ def prune(limit=None):
     limit = CACHE_BYTES if limit is None else limit
     found = []
     try:
+        if not (paths.FILE_THUMBS / MARK).is_file():
+            return
         with os.scandir(paths.FILE_THUMBS) as entries:
             for entry in entries:
+                if not COPY.fullmatch(entry.name):
+                    continue
                 try:
                     st = entry.stat(follow_symlinks=False)
                 except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
                     continue
                 found.append((st.st_mtime_ns, st.st_size, entry.path))
     except OSError:

@@ -97,13 +97,13 @@ interface Props {
   onPin?: { label: string; run: (path: string) => void }
   /** The full screen: show this folder in the panel beside the active chat. */
   onSplit?: (folder: string) => void
-  /** Set when this is the File manager panel beside a chat: one folder, no tabs. */
-  panel?: { folder: string | null; onFolder: (folder: string) => void; onFullScreen: (folder: string) => void }
+  /** Set when this is the File manager panel beside a chat: one folder, no tabs. saved: the folder its layout holds. start: where a panel without one opens. */
+  panel?: { saved?: string; start: string | null; onFolder: (folder: string) => void; onFullScreen: (folder: string) => void }
 }
 
 export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, onTerminalHere, onPin, onSplit, panel }: Props) {
   useTetherZone()
-  const [stored, setStored] = useState(() => panel ? { ...loadStored(PANEL_STORE), tabs: [{ ...HOME_TAB(), path: panel.folder ?? '~' }], active: 0 } : loadStored(STORE))
+  const [stored, setStored] = useState(() => panel ? { ...loadStored(PANEL_STORE), tabs: [{ ...HOME_TAB(), path: panel.saved ?? panel.start ?? '~' }], active: 0 } : loadStored(STORE))
   const [places, setPlaces] = useState<PlacesData | null>(null)
   const sessionCwd = places?.sessions.find(item => item.session === pane?.id)?.cwd
   const { tabs, view, hidden, sort, asc } = stored
@@ -112,9 +112,6 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   const cwd = tab.path
   const store = panel ? PANEL_STORE : STORE
   useEffect(() => { try { localStorage.setItem(store, JSON.stringify({ ...stored, tabs: stored.tabs.map(item => ({ path: item.path })) })) } catch { /* private window */ } }, [store, stored])
-  // Save only a move made here. Another window may move its own copy of this panel.
-  const savedFolder = useRef(cwd)
-  useEffect(() => { if (panel && savedFolder.current !== cwd) { savedFolder.current = cwd; panel.onFolder(cwd) } }, [cwd, panel])
   const patch = useCallback((change: Partial<Stored> | ((current: Stored) => Partial<Stored>)) => setStored(current => ({ ...current, ...(typeof change === 'function' ? change(current) : change) })), [])
   // A move made before the places arrive counts as this chat's visit, so the chat's folder does not replace it.
   const visited = panel ? undefined : pane?.id
@@ -136,20 +133,34 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   // Navigation. Each tab keeps its own back and forward lists.
   /** The text the path bar starts with, or null while it shows the crumbs. */
   const [typing, setTyping] = useState<string | null>(null)
+  // To open the path bar is a visit too: a cancelled edit stays in this folder.
+  const type = (text: string) => { setTyping(text); patch(current => ({ session: visited ?? current.session })) }
   const reset = () => { setTyping(null); setSelected([]); setFocusPath(''); setQuery(''); setSearch('') }
   const go = useCallback((path: string) => {
     reset()
     setTab(item => item.path === path ? item : { ...item, path, back: [...item.back, item.path].slice(-50), fwd: [] })
   }, [setTab])
+  // The layout holds the panel's folder. A move here goes into the layout. A folder that the layout brings (a saved layout,
+  // Back, another window) opens here and is not saved again. last: the layout's folder at the last look. shown: the folder both agree on.
+  const inLayout = useRef({ last: panel?.saved, shown: panel?.saved })
+  useEffect(() => {
+    if (!panel) return
+    const at = inLayout.current
+    if (panel.saved !== at.last) {
+      at.last = panel.saved
+      if (panel.saved && panel.saved !== at.shown) { at.shown = panel.saved; go(panel.saved); return }
+    }
+    if (cwd !== at.shown) { at.shown = cwd; panel.onFolder(cwd) }
+  }, [cwd, panel, go])
   const back = () => { if (!tab.back.length) return; reset(); setTab(item => ({ ...item, path: item.back[item.back.length - 1], back: item.back.slice(0, -1), fwd: [item.path, ...item.fwd] })) }
   const fwd = () => { if (!tab.fwd.length) return; reset(); setTab(item => ({ ...item, path: item.fwd[0], fwd: item.fwd.slice(1), back: [...item.back, item.path] })) }
   const up = () => { const parent = parentOf(cwd); if (parent) go(parent) }
   const pickTab = (at: number) => { if (at === active) return; reset(); patch(current => ({ session: visited ?? current.session, active: at })) }
-  const newTab = (path = sessionCwd ?? '~') => { reset(); patch(current => ({ tabs: [...current.tabs, { ...HOME_TAB(Math.max(...current.tabs.map(item => item.id)) + 1), path }], active: current.tabs.length })) }
+  const newTab = (path = sessionCwd ?? '~') => { reset(); patch(current => ({ session: visited ?? current.session, tabs: [...current.tabs, { ...HOME_TAB(Math.max(...current.tabs.map(item => item.id)) + 1), path }], active: current.tabs.length })) }
   const closeTab = (at: number) => {
     if (tabs.length < 2) return
     if (at === active) reset()
-    patch(current => { const next = current.tabs.filter((_, n) => n !== at); return { tabs: next, active: Math.min(current.active > at || current.active === next.length ? current.active - 1 : current.active, next.length - 1) } })
+    patch(current => { const next = current.tabs.filter((_, n) => n !== at); return { session: visited ?? current.session, tabs: next, active: Math.min(current.active > at || current.active === next.length ? current.active - 1 : current.active, next.length - 1) } })
   }
   // A folder in a tab: switch to the tab that shows it, or open a new tab. select: then select that item.
   const revealPathRef = useRef('')
@@ -296,10 +307,10 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
 
   // Actions.
   const copyPath = async (path: string) => setToast(await copyText(path) ? `Copied ${path}` : 'Could not copy. Select the path and copy it.')
-  const openFull = (row: Row, inRepo?: boolean) => {
+  const openFull = (row: Row, inRepo?: boolean, loaded?: FilePreview) => {
     if (row.dir) { go(row.full); return }
     const shape = shapeOf(row)
-    const preview = shownDetail?.path === row.full ? shownDetail.preview : undefined
+    const preview = loaded ?? (shownDetail?.path === row.full ? shownDetail.preview : undefined)
     if (row.secret || shownDetail?.path === row.full && shownDetail.stat?.secret) return
     if (isOffice(row.name)) { setFull({ office: { path: row.full, url: filesUrl.raw(row.full) } }); return }
     if (preview?.kind === 'none') return
@@ -316,10 +327,14 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
     if (stat.secret && !secrets.on) throw new Error(SECRET_FILE)
     const folder = stat.parent ?? parentOf(stat.path) ?? '~'
     const name = stat.name ?? baseName(stat.path)
+    const kind = stat.kind ?? 'other'
+    // The name does not say what this file is (NOTICE, .env.example): the preview does. Without one, the details pane says why.
+    const preview = kind === 'other' && !isOffice(name) ? await api<FilePreview>(filesUrl.preview(stat.path), undefined, signal).catch(() => undefined) : undefined
+    if (signal.aborted) return
     go(folder)
     if (name.startsWith('.')) patch({ hidden: true })
     reload([stat.path])
-    openFull({ name, dir: false, size: stat.size, modified: stat.modified, kind: stat.kind ?? 'other', secret: stat.secret, full: stat.path }, !!stat.git)
+    openFull({ name, dir: false, size: stat.size, modified: stat.modified, kind, secret: stat.secret, full: stat.path }, !!stat.git, preview)
   }
   const closeTyping = (refocus: boolean) => {
     setTyping(null)
@@ -473,7 +488,7 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
     if (event.shiftKey && event.key === 'F10') { event.preventDefault(); if (row) menuAtFocus(row); return }
     if (mod || event.altKey) return
     // As in a desktop file manager: / and ~ start a path.
-    const action = keys[event.key] ?? (event.key === '/' || event.key === '~' ? () => setTyping(event.key) : undefined)
+    const action = keys[event.key] ?? (event.key === '/' || event.key === '~' ? () => type(event.key) : undefined)
     if (!action) return
     // Escape with nothing selected stays free: it restores an expanded panel.
     if (event.key === 'Escape' && !selected.length) return
@@ -577,12 +592,12 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
         <button type="button" className="fx-ib" data-nav="back" aria-label="Previous folder" title="Previous folder (Alt+←)" disabled={!tab.back.length} onClick={back}><ChevronLeft size={16} /></button>
         <button type="button" className="fx-ib" data-nav="fwd" aria-label="Next folder" title="Next folder (Alt+→)" disabled={!tab.fwd.length} onClick={fwd}><ChevronRight size={16} /></button>
         <button type="button" className="fx-ib" aria-label="Parent folder" title="Parent folder (Backspace)" disabled={!parentOf(cwd)} onClick={up}><ArrowUp size={16} /></button>
-        <nav className="fx-path" aria-label="Path" data-typing={typing !== null || undefined} onClick={event => { if (typing === null && !(event.target as Element).closest('button')) setTyping(cwd) }}>
+        <nav className="fx-path" aria-label="Path" data-typing={typing !== null || undefined} onClick={event => { if (typing === null && !(event.target as Element).closest('button')) type(cwd) }}>
           {typing !== null ? <PathBar start={typing} onOpen={openTyped} onClose={closeTyping} /> : <><ol>{crumbs(cwd).map((crumb, at, all) => <li key={crumb.path}>
             {at === all.length - 1 ? <span className="fx-crumb" aria-current="page">{crumb.label}</span>
               : <button type="button" className="fx-crumb" onClick={() => go(crumb.path)}>{crumb.label}</button>}
           </li>)}</ol>
-          <button type="button" className="fx-ib fx-copy" data-nav="edit" aria-label="Type a path" title={`Type a path (${keyLabel('⌥D')})`} onClick={() => setTyping(cwd)}><Pencil size={13} /></button>
+          <button type="button" className="fx-ib fx-copy" data-nav="edit" aria-label="Type a path" title={`Type a path (${keyLabel('⌥D')})`} onClick={() => type(cwd)}><Pencil size={13} /></button>
           <button type="button" className="fx-ib fx-copy" aria-label="Copy folder path" title="Copy folder path" onClick={() => void copyPath(cwd)}><Copy size={14} /></button></>}
         </nav>
         <label className="fx-search">

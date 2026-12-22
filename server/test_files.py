@@ -227,6 +227,36 @@ class FilesTests(unittest.TestCase):
             self.assertCode('secret', files.rename, '~/config', 'new')
             self.assertCode('secret', files.duplicate, '~/config')
 
+    def test_kept_thumbs_stay_hidden_after_their_picture_becomes_secret(self):
+        folder = self.root / '.cache/tether/thumbs'
+        (self.root / 'proj' / 'shot.png').write_bytes(b'one')
+        with mock.patch.object(file_thumbs.paths, 'FILE_THUMBS', folder), \
+                mock.patch.object(file_thumbs.image_shrink, 'thumbnail', side_effect=lambda data, side: webp(side, 1)):
+            self.assertEqual(self.thumb('~/proj/shot.png').status, 200)
+            name = next(item.name for item in folder.iterdir() if item.name != file_thumbs.MARK)
+            (self.root / 'proj' / 'shot.png').rename(self.root / 'proj' / 'secret-shot.png')
+            (self.root / 'alias').symlink_to(folder)
+            self.assertEqual(self.thumb('~/proj/secret-shot.png').answer['code'], 'secret')
+            for window in (False, True):
+                files.set_secrets(window)
+                for path in ('~/.cache/tether/thumbs/' + name, '~/alias/' + name):
+                    with self.subTest(path=path, window=window):
+                        for read in (files.stat_path, files.preview):
+                            self.assertCode('secret', read, path)
+                        self.assertCode('secret', files.send_raw, FakeHandler(), path, True, self.root)
+                        self.assertCode('secret', files.zip_tops, [path], self.root)
+                        self.assertCode('secret', files.duplicate, path)
+                        self.assertEqual(self.thumb(path).answer['code'], 'secret')
+                        with self.assertRaises(ValueError):
+                            files.media_files.resolve(path.replace('~', str(self.root)), None, self.root)
+                self.assertCode('secret', files.list_folder, '~/alias')
+                self.assertNotIn('thumbs', self.names('~/.cache/tether', hidden=True))
+                self.assertEqual(files.search('~', name[:12], hidden=True)['hits'], [])
+                self.assertEqual(files.size_of(['~/.cache'])['files'], 0)
+                # A move of a parent would take the copies out of the closed folder.
+                self.assertCode('secret', files.rename, '~/.cache/tether', 'open')
+                self.assertCode('secret', files.transfer, ['~/.cache/tether'], '~/proj', True)
+
     def test_secret_paths_stay_blocked_for_raw_zip_and_writes_inside_the_window(self):
         files.set_secrets(True)
         handler = FakeHandler()
@@ -1040,7 +1070,7 @@ files.duplicate(sys.argv[1], sys.argv[2])
             picture.write_bytes(b'other')
             changed = self.thumb('~/proj/shot.png', headers={'If-None-Match': first.sent['ETag']})
             self.assertEqual((changed.status, changed.wfile.getvalue()), (200, webp(256, 5)))
-        kept = list(file_thumbs.paths.FILE_THUMBS.iterdir())
+        kept = [item for item in file_thumbs.paths.FILE_THUMBS.iterdir() if item.name != file_thumbs.MARK]
         self.assertEqual(len(kept), 3)
         self.assertEqual({stat.S_IMODE(item.stat().st_mode) for item in kept}, {0o600})
 
@@ -1081,14 +1111,46 @@ files.duplicate(sys.argv[1], sys.argv[2])
 
     def test_kept_thumbs_stay_under_the_limit(self):
         folder = file_thumbs.paths.FILE_THUMBS
-        folder.mkdir(parents=True)
-        for at in range(10):
-            (folder / str(at)).write_bytes(b'x' * 100)
-            os.utime(folder / str(at), (at + 1, at + 1))
+        names = [f'{at:040x}' for at in range(9)] + [f'{9:040x}.0123abcd.part']
+        for at, name in enumerate(names):
+            file_thumbs._write(name, b'x' * 100)
+            os.utime(folder / name, (at + 1, at + 1))
+        # Not Tether's copies: they do not count and they stay, also when they are older and larger.
+        others = [folder / 'holiday.webp', folder / ('a' * 41), folder / ('b' * 40), folder / file_thumbs.MARK]
+        for other in others[:2]:
+            other.write_bytes(b'x' * 5000)
+        others[2].mkdir()
+        for other in others:
+            os.utime(other, (0, 0))
+        kept = lambda: sorted(item.name for item in folder.iterdir() if item not in others)
         file_thumbs.prune(1000)
-        self.assertEqual(len(list(folder.iterdir())), 10)
+        self.assertEqual(kept(), names)
         file_thumbs.prune(900)
-        self.assertEqual(sorted(item.name for item in folder.iterdir()), ['3', '4', '5', '6', '7', '8', '9'])
+        self.assertEqual(kept(), names[3:])
+        self.assertTrue(all(other.exists() for other in others))
+
+    def test_thumbs_never_touch_a_folder_with_other_files(self):
+        folder, name = file_thumbs.paths.FILE_THUMBS, 'c' * 40
+        folder.mkdir(parents=True)
+        (folder / name).write_bytes(b'not a picture')
+        make = mock.patch.object(file_thumbs.image_shrink, 'thumbnail', side_effect=lambda data, side: webp(side, 1))
+        with make:
+            self.assertEqual(file_thumbs.get('d' * 40, 256, lambda: b'x'), webp(256, 1))
+        file_thumbs.prune(0)
+        self.assertEqual([item.name for item in folder.iterdir()], [name])
+        (folder / name).unlink()
+        with make:  # an empty folder is fine
+            file_thumbs.get('d' * 40, 256, lambda: b'x')
+        self.assertEqual({item.name for item in folder.iterdir()}, {'d' * 40, file_thumbs.MARK})
+
+    def test_thumb_is_served_when_the_disk_refuses_every_write(self):
+        (self.root / 'proj' / 'shot.png').write_bytes(b'one')
+        refuse = PermissionError(13, 'Permission denied')
+        with mock.patch.object(file_thumbs.image_shrink, 'thumbnail', side_effect=lambda data, side: webp(side, 1)), \
+                mock.patch.object(file_thumbs.os, 'replace', side_effect=refuse), \
+                mock.patch.object(Path, 'unlink', side_effect=refuse):
+            answer = self.thumb('~/proj/shot.png')
+        self.assertEqual((answer.status, answer.wfile.getvalue()), (200, webp(256, 1)))
 
     def test_search_limits(self):
         for number in range(30):

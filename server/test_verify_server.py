@@ -314,6 +314,7 @@ COMPUTED_ROUTES = {
     ('Explorer.tsx', 'GET', 'api', 'filesUrl.preview(detailPath)'): ('files/preview',),
     ('Explorer.tsx', 'GET', 'api', 'filesUrl.stat(cwd)'): ('files/stat',),
     ('Explorer.tsx', 'GET', 'api', 'filesUrl.stat(typedPath(text, cwd))'): ('files/stat',),
+    ('Explorer.tsx', 'GET', 'api', 'filesUrl.preview(stat.path)'): ('files/preview',),
     ('ExplorerPhone.tsx', 'GET', 'api', 'filesUrl.stat(typedPath(text, cwd))'): ('files/stat',),
     ('ExplorerPhone.tsx', 'POST', 'api', 'filesUrl.secrets()'): ('files/secrets',),
     ('ExplorerPhone.tsx', 'GET', 'api', 'filesUrl.places()'): ('files/places',),

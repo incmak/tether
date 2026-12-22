@@ -192,14 +192,14 @@ def lexical(text, root):
 def locate(text, root, allow_secret=False):
     """(lexical path, real path, is_dir, secret) for a read. A secret path passes only when allowed and the window is open."""
     lex = lexical(text, root)
-    calls = paths.CALLS_CONFIG.parent.resolve()
-    if inside(lex, calls):
+    closed = media_files.closed_folders()
+    if media_files.in_closed(lex, closed):
         raise hidden_secret()
     try:
         real = lex.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise gone() from exc
-    if inside(real, calls):
+    if media_files.in_closed(real, closed):
         raise hidden_secret()
     if not inside(real, root):
         raise outside()
@@ -273,12 +273,12 @@ def exists_at(folder, name):
 
 def claim(name, is_dir, create, *, destination=None):
     """Run create(candidate) for name, "name (2)", ... until one does not raise FileExistsError. Returns (name, result)."""
-    calls = paths.CALLS_CONFIG.parent.resolve() if destination is not None else None
+    closed = media_files.closed_folders() if destination is not None else None
     for candidate in numbered(name, is_dir):
         if len(candidate.encode()) > 255:
             break
-        if calls is not None:
-            refuse_calls_write(destination / candidate, calls)
+        if closed is not None:
+            refuse_closed_write(destination / candidate, closed)
         try:
             return candidate, create(candidate)
         except FileExistsError:
@@ -316,7 +316,7 @@ def entry_row(name, path_text, is_dir, link, st, secret):
             'git': None}
 
 
-def scan_entry(dirent, folder_lex, root, show_hidden, window, calls):
+def scan_entry(dirent, folder_lex, root, show_hidden, window, closed):
     """One list/search row for a scandir entry, or None when it is left out."""
     name = dirent.name
     if COPY_STAGE.fullmatch(name) or (name.startswith('.') and not show_hidden):
@@ -333,7 +333,7 @@ def scan_entry(dirent, folder_lex, root, show_hidden, window, calls):
             st = dirent.stat(follow_symlinks=False)
     except (OSError, RuntimeError):
         return None
-    if inside(target, calls):
+    if media_files.in_closed(target, closed):
         return None
     is_dir = stat.S_ISDIR(st.st_mode)
     secret = is_secret(folder_lex / name, root, is_dir) or is_secret(target, root, is_dir)
@@ -355,9 +355,9 @@ def git_info(folder, root):
         return shown(top, root), None, {}
     branch, changes = repo_panel.parse_status(out)
     states, top_parts = {}, parts_of(top, root)
-    calls = paths.CALLS_CONFIG.parent.resolve()
+    closed = media_files.closed_folders()
     for path, item in changes.items():
-        if (inside(top / path, calls) or in_copy_stage(top / path, root)
+        if (media_files.in_closed(top / path, closed) or in_copy_stage(top / path, root)
                 or secret_parts(top_parts + Path(path).parts, path.endswith('/'))):
             continue  # a badge must not reveal a hidden file
         if rel:
@@ -396,7 +396,7 @@ def list_folder(text='~', hidden=False, sort='name', order='asc', root=None):
     if not is_dir:
         raise invalid('That is not a folder.')
     window = window_open()
-    calls = paths.CALLS_CONFIG.parent.resolve()
+    closed = media_files.closed_folders()
     entries, leases, truncated = [], [], False
     try:
         with os.scandir(real) as items:
@@ -407,7 +407,7 @@ def list_folder(text='~', hidden=False, sort='name', order='asc', root=None):
                 if dirent.name.endswith(COPY_LEASE_SUFFIX) and COPY_STAGE.fullmatch(dirent.name):
                     leases.append(dirent.name)
                     continue
-                row = scan_entry(dirent, lex, root, hidden, window, calls)
+                row = scan_entry(dirent, lex, root, hidden, window, closed)
                 if row:
                     entries.append(row)
     except OSError as exc:
@@ -506,7 +506,7 @@ def search(text='~', q='', hidden=False, root=None):
         raise invalid('That is not a folder.')
     needle, hits, truncated, timed_out = q.lower(), [], False, False
     started = time.monotonic()
-    calls = paths.CALLS_CONFIG.parent.resolve()
+    closed = media_files.closed_folders()
     queue = [(lex, real)]
     while queue and not truncated:
         folder_lex, folder_real = queue.pop(0)
@@ -519,7 +519,7 @@ def search(text='~', q='', hidden=False, root=None):
             if time.monotonic() - started > SEARCH_SECONDS:
                 timed_out = True
                 break
-            row = scan_entry(dirent, folder_lex, root, hidden, False, calls)
+            row = scan_entry(dirent, folder_lex, root, hidden, False, closed)
             if not row:
                 continue
             if needle in row['name'].lower():
@@ -584,7 +584,7 @@ def zip_tops(texts, root):
 
 def walk_tree(real, root, counts, deadline=None):
     """(relative parts, is_dir, stat, folder fd, name) for everything below folder `real`. No symlinks, no secrets."""
-    calls = paths.CALLS_CONFIG.parent.resolve()
+    closed = media_files.closed_folders()
     for dirpath, dirnames, filenames, dirfd in os.fwalk(real, follow_symlinks=False):
         base = Path(dirpath)
         keep = []
@@ -604,7 +604,7 @@ def walk_tree(real, root, counts, deadline=None):
                 counts['links'] += 1
                 continue
             is_dir = stat.S_ISDIR(st.st_mode)
-            if inside(base / name, calls) or is_secret(base / name, root, is_dir):
+            if media_files.in_closed(base / name, closed) or is_secret(base / name, root, is_dir):
                 counts['secret'] += 1
                 continue
             if not is_dir and not stat.S_ISREG(st.st_mode):
@@ -833,9 +833,9 @@ def refuse_share_write(path, ancestors=False):
         raise FilesError(403, 'share', 'Use Share to change files in its managed folder.')
 
 
-def refuse_calls_write(path, calls):
-    """Also protect ancestors from being moved, trashed or copied with the credentials."""
-    if inside(path, calls) or inside(calls, path):
+def refuse_closed_write(path, closed):
+    """Also protect ancestors from being moved, trashed or copied with a closed folder inside."""
+    if media_files.in_closed(path, closed) or any(inside(folder, path) for folder in closed):
         raise hidden_secret()
 
 
@@ -853,15 +853,15 @@ def write_item(text, root):
     lex = lexical(text, root)
     if lex == root:
         raise invalid('Tether does not change the home folder itself.')
-    calls = paths.CALLS_CONFIG.parent.resolve()
-    refuse_calls_write(lex, calls)
+    closed = media_files.closed_folders()
+    refuse_closed_write(lex, closed)
     try:
         parent = lex.parent.resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise gone() from exc
     real = parent / lex.name
-    refuse_calls_write(real, calls)
-    refuse_calls_write(real.resolve(), calls)
+    refuse_closed_write(real, closed)
+    refuse_closed_write(real.resolve(), closed)
     if not inside(parent, root):
         raise outside()
     if in_copy_stage(parent, root):
@@ -884,7 +884,7 @@ def write_item(text, root):
 
 
 def refuse_secret_target(folder_lex, folder_real, name, is_dir, root):
-    refuse_calls_write(folder_real / name, paths.CALLS_CONFIG.parent.resolve())
+    refuse_closed_write(folder_real / name, media_files.closed_folders())
     refuse_share_write(folder_real / name, ancestors=True)
     if secret_parts(parts_of(folder_lex, root) + (name,), is_dir) or secret_parts(parts_of(folder_real, root) + (name,), is_dir):
         raise hidden_secret()
