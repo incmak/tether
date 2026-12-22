@@ -479,7 +479,7 @@ def parse(plain_screen, width=None) -> list | None:
 
 
 def for_chat(entry, plain_screen):
-    """Use the existing live-status frame and log each version/reason once."""
+    """Use the existing live-status frame and log each version/reason once. None: the queue could not be read."""
     width = None
     if VISIBLE_TITLE.search(plain_screen):
         try:
@@ -500,4 +500,4 @@ def for_chat(entry, plain_screen):
             _refusals.add(key)
             print(f'Codex {version} queue block did not match ({result}); queued prompts hidden',
                   file=sys.stderr, flush=True)
-    return []
+    return None

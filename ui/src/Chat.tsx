@@ -240,7 +240,7 @@ const MODES: Record<string, string> = { default: 'Manual', accept: 'Accept edits
 const AGY_MODES: Record<string, string> = { auto: 'Auto', 'accept-edits': 'Accept edits', plan: 'Plan', default: 'Default' }
 const modeKey = (mode?: string | null) => (['accept', 'plan', 'auto', 'bypass'].find(key => (mode ?? '').toLowerCase().includes(key)) ?? 'default')
 // What the terminal is waiting for, as a drawer above the message box: the question, then each real option.
-interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; reviewDraft?: boolean; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; terminal?: { lastId: string | null } }
+interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; reviewDraft?: boolean; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; terminal?: { lastId: string | null; unconfirmed?: boolean } }
 // Ordinary queue entries expire. Keep uncertain sends and recovered text until they are resolved.
 const PENDING_KEY = 'tether.pending'
 const PENDING_TTL = 1800000
@@ -1013,6 +1013,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const bangItem = bang ? pending.find(item => !item.failed && item.text.trim().startsWith('!') && squash(item.text.trim().slice(1)).slice(0, 40) === bangKey) : undefined
   const notes = pending.filter(item => item.terminal)
   const newestNote = notes[notes.length - 1]
+  const noteVerb = (items: Pending[]) => items.some(item => item.terminal?.unconfirmed) ? 'sent to' : 'ran in'
   const queued = pending.filter(item => !item.terminal && item !== bangItem)
   // B1172: the server reports text in the agent's input box only after it stays the same for 2 s. A message this box is
   // still sending can sit there that long (a slow paste or confirmation), so it is not shown twice.
@@ -1073,7 +1074,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         if (!next || !keepPending(next)) return []
         // A pane's first prompt starts a thread where there was none; that is a chat effect too.
         const threadChanged = changedThread(item, data) || (item.thread === null && data.thread != null)
-        if (item.terminal) return card || threadChanged || lastId() !== item.terminal.lastId ? [] : [item]
+        // An unconfirmed command may have been refused. Output of the running turn must not hide that note.
+        if (item.terminal) return card || threadChanged || (!item.terminal.unconfirmed && lastId() !== item.terminal.lastId) ? [] : [item]
         if (next.failed || !slashCommand(next.text) || now - next.at <= SLASH_CHECK) return [next]
         // These cards open at once, even while the agent works: /btw, /mcp, /config, /permissions. The command ran.
         if (['side', 'dialog', 'permissions', 'panel', 'command-center'].includes(data.attention?.reason ?? '')) return []
@@ -1088,8 +1090,10 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         if (data.state === 'Working') {
           // Claude runs some commands at once while it works (/rename) and records only the ones it really queues (/compact).
           // A command missing from a fresh copy of Claude's queue ran or left the queue, so it is not waiting (B1600).
-          if (data.agent !== 'claude' || !Array.isArray(data.queued) || matchQueued(data.queued, [item]).matches[0]) return [item]
-          if (fresh) return []
+          // Codex also runs some at once (/rename) but refuses others on its screen (/compact), so point to the terminal (B1601).
+          // Its queue is null when Tether could not read the screen. That proves nothing, so the bubble stays.
+          if (!['claude', 'codex'].includes(data.agent ?? '') || !Array.isArray(data.queued) || matchQueued(data.queued, [item]).matches[0]) return [item]
+          if (fresh) return data.agent === 'codex' ? [{ ...item, terminal: { lastId: lastId(), unconfirmed: true } }] : []
         }
         // Only a confirmed Idle pane says the command ran with no output. Other states (Unknown, Unavailable, Approval) leave quietly, as before.
         // A card or a new thread shows its effect in the chat, so leave quietly too.
@@ -1790,7 +1794,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const approval = (data?.approval ?? null) as Approval | null
   const approvalKey = approval?.id ?? approval?.text_id
   return <AssistantRuntimeProvider runtime={runtime}><MediaOpener.Provider value={openMedia}><TabOpener.Provider value={tabOpener}><FilePane.Provider value={activePane.id}><PreviewOpener.Provider value={previewActions}><ReplyFeedbackProvider value={feedback}><section ref={panelRef} className={`chat-panel${activePane.agent === 'shell' && !term ? ' shell-page' : ''}${compactChrome ? ' compact-chat' : ''}`} aria-label={`Chat with ${pane.label}`} data-ui="Chat" data-pane={activePane.id} data-task-tree={children.length ? '' : undefined} {...fileDrop}>
-    <div className="visually-hidden" role="status">{newestNote ? `${commandOf(newestNote.text)} ran in the terminal. It left no chat output.` : ''}</div>
+    <div className="visually-hidden" role="status">{newestNote ? `${commandOf(newestNote.text)} ${noteVerb([newestNote])} the terminal. ${newestNote.terminal?.unconfirmed ? 'See the result there.' : 'It left no chat output.'}` : ''}</div>
     {dropping !== null && <div className={dropping ? 'chat-drop refused' : 'chat-drop'} aria-hidden="true">{dropping ? <><Ban size={22} />{dropping}</> : <><Paperclip size={22} />Drop to attach to {chatTitle(pane, session)}</>}</div>}
     <header ref={headerRef} className={workspaceTools ? 'chat-header workspace-slot-tools' : 'chat-header'} draggable={!!slot?.onDragStart}
       onFocus={event => { headerFocus.current = event.target }}
@@ -1972,18 +1976,18 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       })}
         {otherQueued.map((entry, index) => <div key={`queued-${entry.id ?? index}`} className="user-message pending-message"><SentContent {...sentContent(entry.text, activePane.id)} /><small><Clock3 size={12} />{queuedEntryLabel(entry.kind)}{(activePane.agent === 'claude' || entry === codexLast) && <button type="button" aria-label={entry === codexLast ? 'Cancel this queued message' : cancelLabel} title={entry === codexLast ? 'Cancel this queued message' : cancelLabel} onClick={() => void unqueue(null)}><X size={12} /></button>}</small></div>)}</> },
       { id: 'input-draft', label: `Not sent · ${agentNames[activePane.agent]} input`, active: !!inputDraft, content: <>{inputDraft && <InputDraftCard draft={inputDraft} agent={agentNames[activePane.agent]} disabled={!writable || acting || state === 'Working'} onSend={() => void inputDraftAction('send')} onClear={() => void inputDraftAction('clear')} onOpenTerminal={openTerminal} />}</> },
-      { id: 'terminal-run', label: notes.length === 1 ? `${commandOf(notes[0].text)} ran in the terminal` : `${notes.length} commands ran in the terminal`, active: notes.length > 0, content: notes.map(item => {
+      { id: 'terminal-run', label: notes.length === 1 ? `${commandOf(notes[0].text)} ${noteVerb(notes)} the terminal` : `${notes.length} commands ${noteVerb(notes)} the terminal`, active: notes.length > 0, content: notes.map(item => {
         const command = commandOf(item.text)
         const dismiss = () => setPending(list => list.filter(other => other.id !== item.id))
         return <div key={item.id} className="user-message pending-message terminal-note">
           <SentContent {...sentContent(item.text, activePane.id)} />
           <small>
-            <span className="terminal-note-text"><SquareTerminal size={12} aria-hidden="true" />Ran in the terminal. No chat output.</span>
+            <span className="terminal-note-text"><SquareTerminal size={12} aria-hidden="true" />{item.terminal?.unconfirmed ? 'Sent, not queued. See the result in the terminal.' : 'Ran in the terminal. No chat output.'}</span>
             <button type="button" className="failed-action" aria-label={`Open terminal to see ${command}`} onClick={() => {
               dismiss()
               openTerminal()
             }}><SquareTerminal size={13} aria-hidden="true" />Open terminal</button>
-            <button type="button" aria-label={`Dismiss note: ${command} ran in the terminal`} onClick={dismiss}><X size={12} aria-hidden="true" /></button>
+            <button type="button" aria-label={`Dismiss note: ${command} ${noteVerb([item])} the terminal`} onClick={dismiss}><X size={12} aria-hidden="true" /></button>
           </small>
         </div>
       }) },

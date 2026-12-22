@@ -356,7 +356,8 @@ export interface ChatData {
   usage?: { billing?: 'Gemini API key' | 'Vertex AI · Friday Google Cloud project'; model?: string }
   scheduled?: Record<string, ScheduledRun>
   // Prompts waiting in Claude's input queue or Codex's pending input preview, from any sender.
-  queued?: QueueEntry[]
+  // null: Tether could not read Codex's screen, so the queue is unknown.
+  queued?: QueueEntry[] | null
   // Text left in the agent's own input box that nobody sent (B1172). Only on an idle pane, after it stays the same for 2 s.
   inputDraft?: InputDraft
   sleeping?: Sleeping | null  // a sleeping tab: the history comes from the transcript and takes no input until Wake

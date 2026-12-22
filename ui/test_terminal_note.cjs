@@ -76,7 +76,7 @@ async function main() {
     })
 
     const composer = page.locator('.composer textarea:enabled')
-    const chip = page.getByRole('button', { name: /^(\/\S+|\d+ commands) ran in the terminal$/ })
+    const chip = page.getByRole('button', { name: /^(\/\S+|\d+ commands) (?:ran in|sent to) the terminal$/ })
     const queue = page.getByRole('button', { name: '1 queued', exact: true })
     const note = page.locator('.terminal-note')
     const live = page.locator('.chat-panel > .visually-hidden[role="status"]')
@@ -147,9 +147,9 @@ async function main() {
     }
     // A card that the command did not open (an approval, a menu) must not clear a command still queued behind the work.
     // A bare /btw is not a side question; it keeps the normal queue rule while the agent works, also after 10 s.
-    // A command in Claude's own queue still waits. Codex reports no slash commands in its queue, so its bubble stays.
+    // A command in Claude's own queue still waits. An unread Codex queue (null) proves nothing.
     for (const scenario of [{ data: { state: 'Working', queued: [{ id: 'q', text: '/context' }] } },
-      { data: { state: 'Working', agent: 'codex', queued: [] } }, { data: { state: 'Working' } }, { text: 'Normal prompt' }, { text: '/btw', data: { state: 'Working' }, age: 11000 }, ...unrelatedCards.map(card => ({ data: { ...card.data, state: 'Working' } }))]) {
+      { data: { state: 'Working', agent: 'codex', queued: null } }, { data: { state: 'Working', agent: 'codex', queued: [{ kind: 'queued', text: '/context' }] } }, { data: { state: 'Working', agent: 'antigravity' } }, { data: { state: 'Working' } }, { text: 'Normal prompt' }, { text: '/btw', data: { state: 'Working' }, age: 11000 }, ...unrelatedCards.map(card => ({ data: { ...card.data, state: 'Working' } }))]) {
       await open(scenario)
       await queue.waitFor()
       assert.equal(await chip.count(), 0)
@@ -161,6 +161,22 @@ async function main() {
     assert.equal((await readPending())[0].failed, 'Offline')
     console.log('Records, cards, thread changes, /btw, and expiry clear silently. Working commands, failed sends, and normal prompts keep their queue behavior')
 
+    // Codex can run or refuse a command while it works. The note stays through new output of the turn.
+    for (const width of [320, 1280]) {
+      await page.setViewportSize({ width, height: 800 })
+      const first = record('tail', 'Working reply', 'assistant')
+      await open({ text: '/compact', data: { state: 'Working', agent: 'codex', queued: [], messages: [first] } })
+      await chip.waitFor()
+      assert.equal(await chip.textContent(), '/compact sent to the terminal')
+      assert.equal(await queue.count(), 0)
+      chat = { ...chat, messages: [first, record('next', 'More output', 'assistant')], version: 'more' }
+      await page.getByText('More output').waitFor()
+      await chip.click()
+      assert.match(await note.innerText(), /Sent, not queued\. See the result in the terminal\./)
+      if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/codex-note-${width}.png` })
+      await note.getByRole('button', { name: 'Dismiss note: /compact sent to the terminal' }).click()
+      await cleared()
+    }
     await open({ text: '/status fast', data: { agent: 'codex' } })
     assert.equal(await chip.textContent(), '/status ran in the terminal')
     await chip.click()

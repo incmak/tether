@@ -3943,7 +3943,7 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
             queued = [item for item in queued if item['id'] not in stale]
         data = dict(data, queued=queued[-50:])
     elif read_codex_queue:
-        data = dict(data, queued=codex_queue.for_chat(config, screens[-1]) if screens else [])
+        data = dict(data, queued=codex_queue.for_chat(config, screens[-1]) if screens else None)
     if not (config['agent'] == 'claude' and plan_menu(state.get('approval') or state.get('attention'))):
         data.pop('plan', None)
     ask = data.pop('ask', None) if isinstance(data, dict) else None
