@@ -17,6 +17,7 @@ TASK_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_tasks')
 TASK_1529_FIXTURES = FIXTURES.with_name('antigravity_1.5.29_tasks')
 QUEUE_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_queue')
 VERTEX_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_vertex')
+ONE_SPACE_FIXTURES = FIXTURES.with_name('antigravity_1.6.2_working')
 
 
 def capture(name, folder=FIXTURES):
@@ -28,6 +29,27 @@ def fixture_rows(name):
 
 
 class AntigravityScreenWorkingTests(unittest.TestCase):
+    def test_one_space_after_the_spinner(self):
+        # agy 1.6.2 draws "⣯ Generating..." with one space, 1.6.1 drew two (B1591).
+        busy = {'generating', 'thought', 'tool', 'queue', 'task', 'steps', 'tip'}
+        names = [f'{state}_{width}' for state in (*busy, 'stopped', 'task_idle') for width in (120, 50)]
+        self.assertCountEqual([path.stem for path in ONE_SPACE_FIXTURES.glob('*.ansi')], names)
+        for name in names:
+            screen = plain(capture(name, ONE_SPACE_FIXTURES))
+            working = name.rsplit('_', 1)[0] in busy
+            with self.subTest(frame=name):
+                self.assertIs(terminal.antigravity_screen_working(screen), working)
+                self.assertIs(terminal.antigravity_stop_state(screen), working)
+                self.assertIs(terminal.antigravity_input_box(screen.splitlines()) is None, working)
+                start, end = terminal.antigravity_input_box(screen.splitlines(), busy_ok=True)
+                self.assertEqual((screen.splitlines()[start].rstrip(), end), ('>', start + 1))
+        # A reply that quotes the row is indented, and only the row on the composer counts.
+        rows = plain(capture('stopped_120', ONE_SPACE_FIXTURES)).splitlines()
+        above = next(i for i, row in enumerate(rows) if 'Interrupted' in row)
+        for at, quote in ((above, '  ⣯ Generating...'), (above - 1, '⣯ Generating...')):
+            with self.subTest(quote=quote, row=at):
+                self.assertIs(terminal.antigravity_screen_working('\n'.join(rows[:at] + [quote] + rows[at + 1:])), False)
+
     def test_vertex_screen_status_before_during_and_after_a_turn(self):
         entry = {'id': '%42', 'agent': 'antigravity', 'thread': 'vertex-thread', 'agy_credential': 'vertex',
                  'owner_pid': 123, 'process_start': '42', 'writable': True}
@@ -758,9 +780,9 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
             status = terminal._live_status(self.entry, self.run, screen)
         self.assertEqual(status, {'state': 'Working', 'approval': None})
 
-        # Uncaptured 1-space spinner or column-0 "└" checklist layout must be refused.
+        # Uncaptured 3-space spinner or column-0 "└" checklist layout must be refused.
         for label, bad_screen in (
-            ('one-space spinner', screen.replace('⣿  1/5', '⣿ 1/5', 1)),
+            ('three-space spinner', screen.replace('⣿  1/5', '⣿   1/5', 1)),
             ('col-0 box drawing header', screen.replace('  ⎿  ✓', '└ ✓', 1).replace('\n     ', '\n  ')),
         ):
             with self.subTest(case=label):

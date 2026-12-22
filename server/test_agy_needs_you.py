@@ -1,6 +1,6 @@
 """O1: agy 1.6.0 ends the last row of an open chooser with "⚑ 1 needs you · alt+[ agents". Tether answers the choosers
 again, on that row exactly as captured (fixtures/antigravity_1.6.0_approval). agy 1.6.1 renamed its models in that row
-("Gemini Neon", before "Gemini 4 Neon"; fixtures/antigravity_1.6.1_approval)."""
+("Gemini Neon", before "Gemini 4 Neon"; fixtures/antigravity_1.6.1_approval); 1.6.2 draws the same row."""
 import unittest_isolated  # noqa: F401
 
 from pathlib import Path
@@ -12,6 +12,7 @@ from prompt_actions import plain
 
 FOLDER = Path(__file__).with_name('fixtures') / 'antigravity_1.6.0_approval'
 RENAMED = FOLDER.with_name('antigravity_1.6.1_approval')
+LATEST = FOLDER.with_name('antigravity_1.6.2_approval')
 FLAG = '⚑ 1 needs you · alt+[ agents'
 STATUS = 'auto · Gemini 4 Neon · medium'
 # The MCP, URL and 2-row command choosers get Approve from the transcript, not from the screen alone.
@@ -35,7 +36,7 @@ def last_row(text, row):
 
 class NeedsYouRowTests(unittest.TestCase):
     def test_every_captured_chooser_is_answerable(self):
-        for folder in (FOLDER, RENAMED):
+        for folder in (FOLDER, RENAMED, LATEST):
             for name, reject in REJECT.items():
                 for width in (120, 50):
                     with self.subTest(folder=folder.name, name=name, width=width):
