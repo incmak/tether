@@ -2,7 +2,7 @@ import { RetryButton } from './Retry'
 import { Loading, SkeletonRows } from './Skeleton'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { ArrowDown, ArrowUp, AtSign, BookMarked, ChevronLeft, ChevronRight, Copy, CopyPlus, Download, File, Folder, FolderInput, FolderOpen, FolderPlus, Image as ImageIcon, LayoutGrid, List, Lock, MessageCircle, MoreHorizontal, Package, Pencil, Plus, Search, SquareTerminal, Trash2, Upload, X } from 'lucide-react'
+import { ArrowDown, ArrowUp, AtSign, BookMarked, ChevronLeft, ChevronRight, Columns2, Copy, CopyPlus, Download, Eye, File, Folder, FolderInput, FolderOpen, FolderPlus, Image as ImageIcon, LayoutGrid, List, Lock, MessageCircle, MoreHorizontal, Package, Pencil, Plus, Search, SquareTerminal, Trash2, Upload, X } from 'lucide-react'
 import { ApiError, errorText } from './api'
 import type { Api, Pane } from './api'
 import { needsYou, paneTitle } from './Sidebar'
@@ -10,16 +10,20 @@ import { anchorOf } from './hooks'
 import type { Anchor } from './hooks'
 import { FolderPicker, ItemMenu, TrashConfirm, UploadPanel, ZipConfirm } from './ExplorerWrites'
 import type { MenuItem } from './ExplorerWrites'
-import { setUploadDone, startUploads, summary, writes } from './fileWrites'
+import { onUploadDone, startUploads, summary, writes } from './fileWrites'
 import { ImageViewer } from './ImageViewer'
 import type { Media } from './ImageViewer'
+import { PathBar } from './PathBar'
+import { SourceImage, Thumb } from './Thumb'
+import { holdThumbs } from './thumbQueue'
 import { TextViewer } from './TextViewer'
 import type { TextFile } from './TextViewer'
 import { OfficeViewer, isOffice } from './OfficeViewer'
 import type { OfficeFile } from './OfficeViewer'
-import { baseName, crumbs, filesUrl, formatModified, formatSize, fullDate, gitText, joinPath, kindLabel, parentOf, readSecrets, shapeOf } from './files'
+import { SECRET_FILE, baseName, crumbs, filesUrl, formatModified, formatSize, fullDate, gitText, joinPath, kindLabel, parentOf, pictureSources, readSecrets, shapeOf, thumbSources, typedPath } from './files'
 import type { FileEntry, FileList, FilePreview, FileSearch, FileStat, PlacesData, SecretsState, Shape, SortKey, ViewMode } from './files'
 import './Explorer.css'
+import { keyLabel } from './keys'
 import { wheelSideways } from './wheelSideways'
 import { useTetherZone } from './zone'
 import { shownWorking } from './paneState'
@@ -32,11 +36,14 @@ interface Tab { id: number; path: string; back: string[]; fwd: string[] }
 /** session: the chat whose folder the explorer last opened at. A different active chat moves the explorer to its folder. */
 interface Stored { tabs: Tab[]; active: number; view: ViewMode; hidden: boolean; sort: SortKey; asc: boolean; session?: string }
 const STORE = 'tether-files'
+const NO_ENTRIES: FileEntry[] = []
+/** The File manager panel beside a chat keeps its own view settings. Its folder lives in the panel layout. */
+const PANEL_STORE = 'tether-files-panel'
 const HOME_TAB = (id = 1): Tab => ({ id, path: '~', back: [], fwd: [] })
-function loadStored(): Stored {
+function loadStored(key: string): Stored {
   const base: Stored = { tabs: [HOME_TAB()], active: 0, view: 'list', hidden: false, sort: 'name', asc: true }
   try {
-    const raw = JSON.parse(localStorage.getItem(STORE) ?? 'null') as Partial<Stored> | null
+    const raw = JSON.parse(localStorage.getItem(key) ?? 'null') as Partial<Stored> | null
     if (!raw) return base
     const tabs = Array.isArray(raw.tabs) ? raw.tabs.filter(tab => typeof tab?.path === 'string').slice(0, 12).map((tab, at) => ({ id: at + 1, path: tab.path, back: [], fwd: [] })) : []
     return {
@@ -48,6 +55,7 @@ function loadStored(): Stored {
     }
   } catch { return base }
 }
+
 
 /** A row on screen: a folder entry, or a search hit with its full path. */
 interface Row extends FileEntry { full: string; where?: string }
@@ -87,20 +95,30 @@ interface Props {
   onTerminalHere: (folder: string) => void
   /** "Pin to project" for one file: the active chat's session project. */
   onPin?: { label: string; run: (path: string) => void }
+  /** The full screen: show this folder in the panel beside the active chat. */
+  onSplit?: (folder: string) => void
+  /** Set when this is the File manager panel beside a chat: one folder, no tabs. */
+  panel?: { folder: string | null; onFolder: (folder: string) => void; onFullScreen: (folder: string) => void }
 }
 
-export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, onTerminalHere, onPin }: Props) {
+export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, onTerminalHere, onPin, onSplit, panel }: Props) {
   useTetherZone()
-  const [stored, setStored] = useState(loadStored)
+  const [stored, setStored] = useState(() => panel ? { ...loadStored(PANEL_STORE), tabs: [{ ...HOME_TAB(), path: panel.folder ?? '~' }], active: 0 } : loadStored(STORE))
   const [places, setPlaces] = useState<PlacesData | null>(null)
   const sessionCwd = places?.sessions.find(item => item.session === pane?.id)?.cwd
   const { tabs, view, hidden, sort, asc } = stored
   const active = Math.min(stored.active, tabs.length - 1)
   const tab = tabs[active]
   const cwd = tab.path
-  useEffect(() => { try { localStorage.setItem(STORE, JSON.stringify({ ...stored, tabs: stored.tabs.map(item => ({ path: item.path })) })) } catch { /* private window */ } }, [stored])
+  const store = panel ? PANEL_STORE : STORE
+  useEffect(() => { try { localStorage.setItem(store, JSON.stringify({ ...stored, tabs: stored.tabs.map(item => ({ path: item.path })) })) } catch { /* private window */ } }, [store, stored])
+  // Save only a move made here. Another window may move its own copy of this panel.
+  const savedFolder = useRef(cwd)
+  useEffect(() => { if (panel && savedFolder.current !== cwd) { savedFolder.current = cwd; panel.onFolder(cwd) } }, [cwd, panel])
   const patch = useCallback((change: Partial<Stored> | ((current: Stored) => Partial<Stored>)) => setStored(current => ({ ...current, ...(typeof change === 'function' ? change(current) : change) })), [])
-  const setTab = useCallback((change: (tab: Tab) => Tab) => patch(current => ({ tabs: current.tabs.map((item, at) => at === Math.min(current.active, current.tabs.length - 1) ? change(item) : item) })), [patch])
+  // A move made before the places arrive counts as this chat's visit, so the chat's folder does not replace it.
+  const visited = panel ? undefined : pane?.id
+  const setTab = useCallback((change: (tab: Tab) => Tab) => patch(current => ({ session: visited ?? current.session, tabs: current.tabs.map((item, at) => at === Math.min(current.active, current.tabs.length - 1) ? change(item) : item) })), [patch, visited])
 
   const [query, setQuery] = useState('')
   const [search, setSearch] = useState('')
@@ -112,10 +130,13 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   const [full, setFull] = useState<{ media?: Media; text?: TextFile; office?: OfficeFile } | null>(null)
   const focusFirst = useRef(false)
   const listRef = useRef<HTMLDivElement>(null)
+  const rootRef = useRef<HTMLElement>(null)
   useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(''), 2600); return () => clearTimeout(timer) }, [toast])
 
   // Navigation. Each tab keeps its own back and forward lists.
-  const reset = () => { setSelected([]); setFocusPath(''); setQuery(''); setSearch('') }
+  /** The text the path bar starts with, or null while it shows the crumbs. */
+  const [typing, setTyping] = useState<string | null>(null)
+  const reset = () => { setTyping(null); setSelected([]); setFocusPath(''); setQuery(''); setSearch('') }
   const go = useCallback((path: string) => {
     reset()
     setTab(item => item.path === path ? item : { ...item, path, back: [...item.back, item.path].slice(-50), fwd: [] })
@@ -123,7 +144,7 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   const back = () => { if (!tab.back.length) return; reset(); setTab(item => ({ ...item, path: item.back[item.back.length - 1], back: item.back.slice(0, -1), fwd: [item.path, ...item.fwd] })) }
   const fwd = () => { if (!tab.fwd.length) return; reset(); setTab(item => ({ ...item, path: item.fwd[0], fwd: item.fwd.slice(1), back: [...item.back, item.path] })) }
   const up = () => { const parent = parentOf(cwd); if (parent) go(parent) }
-  const pickTab = (at: number) => { if (at === active) return; reset(); patch({ active: at }) }
+  const pickTab = (at: number) => { if (at === active) return; reset(); patch(current => ({ session: visited ?? current.session, active: at })) }
   const newTab = (path = sessionCwd ?? '~') => { reset(); patch(current => ({ tabs: [...current.tabs, { ...HOME_TAB(Math.max(...current.tabs.map(item => item.id)) + 1), path }], active: current.tabs.length })) }
   const closeTab = (at: number) => {
     if (tabs.length < 2) return
@@ -133,7 +154,9 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   // A folder in a tab: switch to the tab that shows it, or open a new tab. select: then select that item.
   const revealPathRef = useRef('')
   const showIn = (folder: string, select?: string) => {
-    const at = tabs.findIndex(item => item.path === folder)
+    const at = panel ? active : tabs.findIndex(item => item.path === folder)
+    // The folder already shows: load it again, so the item is there to select.
+    if (select && at === active && folder === cwd) setReloadTick(n => n + 1)
     if (at === active) go(folder); else if (at >= 0) pickTab(at); else newTab(folder)
     if (select) { setSelected([select]); setFocusPath(select); revealPathRef.current = select }
   }
@@ -142,10 +165,10 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
     if (!target) return
     onTarget()
     // eslint-disable-next-line react-hooks/set-state-in-effect -- Consume the external Files target in the same effect as navigation and focus.
-    if (pane && stored.session !== pane.id) patch({ session: pane.id })
+    if (!panel && pane && stored.session !== pane.id) patch({ session: pane.id })
     if (!target.select) { showIn(target.path); return }
     api<FileStat & { parent?: string | null }>(filesUrl.stat(target.select)).then(
-      stat => { if (stat.secret) setToast('That file is in a secret folder. Turn on “Show secret folders” to see it.'); showIn(stat.parent ?? parentOf(stat.path) ?? '~', stat.secret ? undefined : stat.path) },
+      stat => { if (stat.secret) setToast(SECRET_FILE); showIn(stat.parent ?? parentOf(stat.path) ?? '~', stat.secret ? undefined : stat.path) },
       failure => setToast(errorText(failure)))
   })
 
@@ -190,12 +213,15 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   // Keep a failed load mounted during retries; other reloads keep their loading state.
   const current = listing?.key === listKey && (listing.attempt === reloadTick || listing.error) ? listing : null
   const loadingList = !current || current.attempt !== reloadTick
-  const entries = useMemo(() => { const data = current?.data; return data ? 'hits' in data ? data.hits : data.entries : [] }, [current])
+  const data = current?.data
+  const entries = data ? 'hits' in data ? data.hits : data.entries : NO_ENTRIES
   const rows: Row[] = useMemo(() => entries.map(entry => {
     const full = entry.path ?? joinPath(cwd, entry.name)
     const where = search && entry.path ? parentOf(entry.path) ?? undefined : undefined
     return { ...entry, full, where: where && where !== cwd ? where.slice(cwd.length + 1) || undefined : undefined }
   }), [entries, cwd, search])
+  // Search results do not say whether they are in a repository.
+  const listRepo = data && 'repo' in data ? !!data.repo : undefined
   const [lastRows, setLastRows] = useState<Row[]>([])
   if (current && lastRows !== rows) setLastRows(rows)
   // Keep the old rows while the next folder loads, so the list does not flash empty.
@@ -270,17 +296,38 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
 
   // Actions.
   const copyPath = async (path: string) => setToast(await copyText(path) ? `Copied ${path}` : 'Could not copy. Select the path and copy it.')
-  const openFull = (row: Row) => {
+  const openFull = (row: Row, inRepo?: boolean) => {
     if (row.dir) { go(row.full); return }
     const shape = shapeOf(row)
     const preview = shownDetail?.path === row.full ? shownDetail.preview : undefined
     if (row.secret || shownDetail?.path === row.full && shownDetail.stat?.secret) return
     if (isOffice(row.name)) { setFull({ office: { path: row.full, url: filesUrl.raw(row.full) } }); return }
     if (preview?.kind === 'none') return
-    if (shape === 'image' || row.kind === 'video' || row.kind === 'audio') setFull({ media: { name: row.name, url: filesUrl.raw(row.full), kind: row.kind === 'video' || row.kind === 'audio' ? row.kind : 'image' } })
+    if (shape === 'image' || row.kind === 'video' || row.kind === 'audio') setFull({ media: { name: row.name, url: filesUrl.raw(row.full), kind: row.kind === 'video' || row.kind === 'audio' ? row.kind : 'image', ...(shape === 'image' && pictureSources(row.full, row).length > 1 ? { standInUrl: pictureSources(row.full, row)[0] } : {}) } })
     else if (row.kind === 'pdf') window.open(filesUrl.raw(row.full), '_blank', 'noopener')
-    else if (preview?.kind === 'text' || row.kind === 'code' || row.kind === 'text') setFull({ text: { path: row.full, url: filesUrl.raw(row.full), ...(current?.data && 'repo' in current.data ? { repo: !!current.data.repo } : {}) } })
+    else if (preview?.kind === 'text' || row.kind === 'code' || row.kind === 'text') setFull({ text: { path: row.full, url: filesUrl.raw(row.full), repo: inRepo ?? listRepo } })
   }
+  // The path bar. A folder opens in this tab; a file opens too, with its folder behind it.
+  const openTyped = async (text: string, signal: AbortSignal) => {
+    const stat = await api<FileStat & { parent?: string | null }>(filesUrl.stat(typedPath(text, cwd)), undefined, signal)
+    if (signal.aborted) return
+    focusFirst.current = !!stat.dir
+    if (stat.dir) { if (stat.path === cwd) closeTyping(true); else go(stat.path); return }
+    if (stat.secret && !secrets.on) throw new Error(SECRET_FILE)
+    const folder = stat.parent ?? parentOf(stat.path) ?? '~'
+    const name = stat.name ?? baseName(stat.path)
+    go(folder)
+    if (name.startsWith('.')) patch({ hidden: true })
+    reload([stat.path])
+    openFull({ name, dir: false, size: stat.size, modified: stat.modified, kind: stat.kind ?? 'other', secret: stat.secret, full: stat.path }, !!stat.git)
+  }
+  const closeTyping = (refocus: boolean) => {
+    setTyping(null)
+    if (refocus) requestAnimationFrame(() => (listRef.current?.querySelector<HTMLElement>('[data-path][tabindex="0"]') ?? rootRef.current?.querySelector<HTMLElement>('[data-nav="edit"]'))?.focus())
+  }
+  // A full view gets every connection: thumbnail loads wait until it closes.
+  const viewing = !!full
+  useEffect(() => viewing ? holdThumbs() : undefined, [viewing])
   const activate = (row: Row, keyboard = false) => {
     if (row.dir) { if (keyboard) focusFirst.current = true; go(row.full) }
     else { setSelected([row.full]); setFocusPath(row.full) }
@@ -306,8 +353,7 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   const cwdRef = useRef(cwd)
   useEffect(() => { cwdRef.current = cwd }, [cwd])
   useEffect(() => {
-    setUploadDone(upload => { if (upload.folder === cwdRef.current) setReloadTick(n => n + 1) })
-    return () => setUploadDone(null)
+    return onUploadDone(upload => { if (upload.folder === cwdRef.current) setReloadTick(n => n + 1) })
   }, [])
   const upload = (list: File[]) => { if (canUpload && list.length) startUploads(cwd, list) }
   const newFolder = async () => {
@@ -426,25 +472,39 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
     if (mod && event.key === 'Backspace') { event.preventDefault(); askTrash(picked.length ? picked : row ? [row] : []); return }
     if (event.shiftKey && event.key === 'F10') { event.preventDefault(); if (row) menuAtFocus(row); return }
     if (mod || event.altKey) return
-    const action = keys[event.key]
+    // As in a desktop file manager: / and ~ start a path.
+    const action = keys[event.key] ?? (event.key === '/' || event.key === '~' ? () => setTyping(event.key) : undefined)
     if (!action) return
-    event.preventDefault()
+    // Escape with nothing selected stays free: it restores an expanded panel.
+    if (event.key === 'Escape' && !selected.length) return
+    event.preventDefault(); event.stopPropagation()
     action()
   }
-  // Alt+←/→ go back and forward, as in a browser. Only while this screen shows and no dialog is open.
+  // A dialog gives the focus back to what opened it. A file opened from the path bar has no such place: use its row.
+  const closeFull = () => {
+    setFull(null)
+    requestAnimationFrame(() => { if (document.activeElement === document.body) moveFocus(focusPath, false) })
+  }
+  // Alt+←/→ go back and forward and Alt+D types a path, as in a browser. Only while this screen shows and no dialog is open.
+  const inPanel = !!panel
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if (!event.altKey || event.ctrlKey || event.metaKey || document.querySelector('dialog[open]')) return
-      if ((event.target as Element | null)?.closest('input, textarea')) return
-      if (event.key === 'ArrowLeft') { event.preventDefault(); document.querySelector<HTMLButtonElement>('.explorer [data-nav="back"]')?.click() }
-      if (event.key === 'ArrowRight') { event.preventDefault(); document.querySelector<HTMLButtonElement>('.explorer [data-nav="fwd"]')?.click() }
+      const field = (event.target as Element | null)?.closest('input, textarea')
+      const button = event.code === 'KeyD' && !event.shiftKey ? 'edit' : field ? '' : event.key === 'ArrowLeft' ? 'back' : event.key === 'ArrowRight' ? 'fwd' : ''
+      if (!button) return
+      event.preventDefault(); event.stopPropagation()
+      rootRef.current?.querySelector<HTMLButtonElement>(`[data-nav="${button}"]`)?.click()
     }
-    window.addEventListener('keydown', key)
-    return () => window.removeEventListener('keydown', key)
-  }, [])
+    // The panel takes these keys only while the focus is in it.
+    const area = inPanel ? rootRef.current : window
+    area?.addEventListener('keydown', key as EventListener)
+    return () => area?.removeEventListener('keydown', key as EventListener)
+  }, [inPanel])
 
   // Start at the active chat's folder: on the first visit, and when the active chat changed since the last visit.
-  if (places && pane && stored.session !== pane.id) {
+  // Wait while a path is typed: the move would close the path bar.
+  if (!panel && places && pane && typing === null && stored.session !== pane.id) {
     if (sessionCwd && !target) { const at = tabs.findIndex(item => item.path === sessionCwd); if (at >= 0) pickTab(at); else if (cwd !== sessionCwd) go(sessionCwd) }
     patch({ session: pane.id })
   }
@@ -475,9 +535,9 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   const failed = current?.error
   const emptyText = search ? `Nothing in ${folderName} matches “${search}”.` : 'This folder is empty.'
 
-  return <section className="explorer" aria-label="Files">
+  return <section ref={rootRef} className={panel ? 'explorer in-panel' : 'explorer'} aria-label={panel ? 'File manager' : 'Files'}>
     <aside className="fx-places" aria-label="Places">
-      <header className="fx-places-head"><h1 className="fx-title">Files</h1></header>
+      {!panel && <header className="fx-places-head"><h1 className="fx-title">Files</h1></header>}
       <div className="fx-places-scroll">
         <h2 className="fx-group">Pinned</h2>
         <ul className="fx-place-list">
@@ -505,24 +565,25 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
       onDrop={event => { if (!canUpload || !event.dataTransfer.files.length) return; event.preventDefault(); setDropping(false); upload([...event.dataTransfer.files]) }}>
       {dropping && <div className="fx-drop" aria-hidden="true"><Upload size={22} />Drop to upload to {folderName}</div>}
       <input ref={uploadInput} type="file" multiple hidden onChange={event => { upload([...event.target.files ?? []]); event.target.value = '' }} />
-      <div ref={wheelSideways} className="fx-tabs" role="tablist" aria-label="Folder tabs">
+      {!panel && <div ref={wheelSideways} className="fx-tabs" role="tablist" aria-label="Folder tabs">
         {tabs.map((item, at) => <div key={item.id} className="fx-tab" data-on={at === active || undefined}>
           <button type="button" role="tab" aria-selected={at === active} className="fx-tab-label" title={item.path} onClick={() => pickTab(at)}>{baseName(item.path)}</button>
           {tabs.length > 1 && <button type="button" className="fx-ib fx-tab-close" aria-label={`Close tab ${baseName(item.path)}`} onClick={() => closeTab(at)}><X size={12} strokeWidth={2.4} /></button>}
         </div>)}
         <button type="button" className="fx-ib fx-tab-new" aria-label="New tab" title="New tab" onClick={() => newTab()}><Plus size={15} /></button>
-      </div>
+      </div>}
 
       <div className="fx-navbar">
         <button type="button" className="fx-ib" data-nav="back" aria-label="Previous folder" title="Previous folder (Alt+←)" disabled={!tab.back.length} onClick={back}><ChevronLeft size={16} /></button>
         <button type="button" className="fx-ib" data-nav="fwd" aria-label="Next folder" title="Next folder (Alt+→)" disabled={!tab.fwd.length} onClick={fwd}><ChevronRight size={16} /></button>
         <button type="button" className="fx-ib" aria-label="Parent folder" title="Parent folder (Backspace)" disabled={!parentOf(cwd)} onClick={up}><ArrowUp size={16} /></button>
-        <nav className="fx-path" aria-label="Path">
-          <ol>{crumbs(cwd).map((crumb, at, all) => <li key={crumb.path}>
+        <nav className="fx-path" aria-label="Path" data-typing={typing !== null || undefined} onClick={event => { if (typing === null && !(event.target as Element).closest('button')) setTyping(cwd) }}>
+          {typing !== null ? <PathBar start={typing} onOpen={openTyped} onClose={closeTyping} /> : <><ol>{crumbs(cwd).map((crumb, at, all) => <li key={crumb.path}>
             {at === all.length - 1 ? <span className="fx-crumb" aria-current="page">{crumb.label}</span>
               : <button type="button" className="fx-crumb" onClick={() => go(crumb.path)}>{crumb.label}</button>}
           </li>)}</ol>
-          <button type="button" className="fx-ib fx-copy" aria-label="Copy folder path" title="Copy folder path" onClick={() => void copyPath(cwd)}><Copy size={14} /></button>
+          <button type="button" className="fx-ib fx-copy" data-nav="edit" aria-label="Type a path" title={`Type a path (${keyLabel('⌥D')})`} onClick={() => setTyping(cwd)}><Pencil size={13} /></button>
+          <button type="button" className="fx-ib fx-copy" aria-label="Copy folder path" title="Copy folder path" onClick={() => void copyPath(cwd)}><Copy size={14} /></button></>}
         </nav>
         <label className="fx-search">
           <Search size={14} aria-hidden="true" />
@@ -537,30 +598,32 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
         {picked.length > 0 ? <>
           <span className="fx-selcount">{picked.length} selected</span>
           {plain(picked) && <button type="button" className="fx-tb fx-tb-primary" title={addLabel} onClick={() => addToMessage(picked)}><AtSign size={14} aria-hidden="true" /><span className="fx-tb-text">{addLabel}</span></button>}
-          {plain(picked) && <button type="button" className="fx-tb" onClick={() => download(picked)}><Download size={14} aria-hidden="true" /><span className="fx-tb-text">Download</span></button>}
+          {plain(picked) && <button type="button" className="fx-tb" title="Download" onClick={() => download(picked)}><Download size={14} aria-hidden="true" /><span className="fx-tb-text">Download</span></button>}
           {writable(picked) && <>
-            <button type="button" className="fx-tb" onClick={() => setPicker({ move: false, rows: picked })}><Copy size={14} aria-hidden="true" /><span className="fx-tb-text">Copy to…</span></button>
-            <button type="button" className="fx-tb" onClick={() => setPicker({ move: true, rows: picked })}><FolderInput size={14} aria-hidden="true" /><span className="fx-tb-text">Move to…</span></button>
+            <button type="button" className="fx-tb" title="Copy to…" onClick={() => setPicker({ move: false, rows: picked })}><Copy size={14} aria-hidden="true" /><span className="fx-tb-text">Copy to…</span></button>
+            <button type="button" className="fx-tb" title="Move to…" onClick={() => setPicker({ move: true, rows: picked })}><FolderInput size={14} aria-hidden="true" /><span className="fx-tb-text">Move to…</span></button>
             <button type="button" className="fx-tb fx-tb-danger" title="Move to trash (Delete)" onClick={() => askTrash(picked)}><Trash2 size={14} aria-hidden="true" /><span className="fx-tb-text">Delete</span></button>
           </>}
           <button type="button" className="fx-tb fx-tb-quiet" onClick={() => setSelected([])}>Clear</button>
         </> : !search ? <>
           {canUpload && <>
-            <button type="button" className="fx-tb" onClick={() => void newFolder()}><FolderPlus size={14} aria-hidden="true" />New folder</button>
-            <button type="button" className="fx-tb" title="Upload files to this folder. You can also drop files here." onClick={() => uploadInput.current?.click()}><Upload size={14} aria-hidden="true" />Upload</button>
+            <button type="button" className="fx-tb" title="New folder" onClick={() => void newFolder()}><FolderPlus size={14} aria-hidden="true" /><span className="fx-tb-text">New folder</span></button>
+            <button type="button" className="fx-tb" title="Upload files to this folder. You can also drop files here." onClick={() => uploadInput.current?.click()}><Upload size={14} aria-hidden="true" /><span className="fx-tb-text">Upload</span></button>
           </>}
-          {!inSecret && <button type="button" className="fx-tb" title="Open a terminal in this folder, beside the chat" onClick={() => terminalHere(cwd)}><SquareTerminal size={14} aria-hidden="true" />Terminal here</button>}
+          {!inSecret && <button type="button" className="fx-tb" title="Open a terminal in this folder, beside the chat" onClick={() => terminalHere(cwd)}><SquareTerminal size={14} aria-hidden="true" /><span className="fx-tb-text">Terminal here</span></button>}
         </> : search ? <span className="fx-toolbar-note" role="status">{loadingList ? 'Searching…' : `${count}${truncated ? '+' : ''} ${count === 1 ? 'match' : 'matches'} in ${folderName} and its folders`}</span> : null}
         </div>
         <div className="fx-tb-fixed">
-        <button type="button" className="fx-tb" aria-pressed={hidden} onClick={() => patch({ hidden: !hidden })}>Hidden files</button>
+        <button type="button" className="fx-tb" aria-pressed={hidden} title="Show hidden files" onClick={() => patch({ hidden: !hidden })}>{panel && <Eye size={14} aria-hidden="true" />}<span className="fx-tb-text">Hidden files</span></button>
         <button type="button" className="fx-tb" aria-pressed={secrets.on} title="Show folders that hold keys and tokens, read only, for 10 minutes" onClick={() => void switchSecrets(!secrets.on)}>
-          <Lock size={13} aria-hidden="true" />{secrets.on ? <>Secret folders <span className="fx-tb-time">{Math.max(1, Math.ceil(secretsLeft / 60))} min left</span></> : 'Show secret folders'}
+          <Lock size={13} aria-hidden="true" /><span className="fx-tb-text">{secrets.on ? 'Secret folders' : 'Show secret folders'}</span>{secrets.on && <span className="fx-tb-time">{Math.max(1, Math.ceil(secretsLeft / 60))} min left</span>}
         </button>
         <div className="fx-viewswitch" role="group" aria-label="View">
           <button type="button" className="fx-ib" aria-label="List view" aria-pressed={view === 'list'} onClick={() => patch({ view: 'list' })}><List size={15} /></button>
           <button type="button" className="fx-ib" aria-label="Grid view" aria-pressed={view === 'grid'} onClick={() => patch({ view: 'grid' })}><LayoutGrid size={15} /></button>
         </div>
+        {onSplit && <button type="button" className="fx-tb" title="Show this folder in a panel beside the chat" onClick={() => onSplit(cwd)}><Columns2 size={14} aria-hidden="true" />Beside chat</button>}
+        {panel && <button type="button" className="fx-tb fx-full" aria-label="Open full screen" title="Open this folder on the Files screen" onClick={() => panel.onFullScreen(cwd)}><FolderOpen size={14} aria-hidden="true" /><span className="fx-tb-text">Full screen</span></button>}
         </div>
       </div>
 
@@ -608,12 +671,13 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
           : <div className="fx-grid" role="listbox" aria-label={search ? `Search results in ${folderName}` : `Contents of ${folderName}`} aria-multiselectable="true">
               {shownRows.map(row => {
                 const on = selected.includes(row.full)
-                const thumb = shapeOf(row) === 'image' && (row.size ?? 0) < 8 * 1024 * 1024 && !row.secret
+                const thumbs = shapeOf(row) === 'image' && !row.secret ? thumbSources(row.full, row) : []
+                const icon = <EntryIcon entry={row} size={40} />
                 return <div key={row.full} role="option" data-path={row.full} aria-selected={on} tabIndex={row.full === focused ? 0 : -1} title={row.where ? `${row.where}/${row.name}` : row.name}
                   className={`fx-tile${on ? ' selected' : ''}${row.hidden || row.secret ? ' dim' : ''}`}
                   onFocus={event => { if (event.target === event.currentTarget) setFocusPath(row.full) }}
                   onClick={() => { setFocusPath(row.full); activate(row) }} onDoubleClick={() => { if (!row.dir) openFull(row) }} onContextMenu={event => openMenu(event, row)}>
-                  {thumb ? <img className="fx-thumb" src={filesUrl.raw(row.full)} alt="" loading="lazy" /> : <EntryIcon entry={row} size={40} />}
+                  {thumbs.length ? <Thumb key={thumbs[0]} sources={thumbs} fallback={icon} /> : icon}
                   {renaming === row.full ? <RenameBox name={row.name} onDone={name => { if (name === null) { setRenaming(''); moveFocus(row.full, false) } else void rename(row, name) }} />
                     : <span className="fx-tile-name">{row.git && <span className="fx-git" aria-label={gitText(row.git)}>{row.git}</span>}<span>{row.name}</span></span>}
                 </div>
@@ -623,7 +687,7 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
             </div>}
         </div>
 
-        <aside className="fx-details" aria-label="Details">
+        <aside className="fx-details" aria-label="Details" data-empty={!picked.length || undefined}>
           {one ? <Details row={one} detail={shownDetail} onOpen={() => openFull(one)} onCopy={() => void copyPath(one.full)} add={plain([one]) ? { label: addLabel, run: () => addToMessage([one]) } : undefined} />
             : picked.length > 1 ? <div className="fx-details-head">
                 <h2>{picked.length} items selected</h2>
@@ -648,9 +712,9 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
       </footer>
     </div>
     {toast && <div className="toast app-toast fx-toast" role="status">{toast}</div>}
-    <ImageViewer image={full?.media ?? null} close={() => setFull(null)} />
-    <TextViewer file={full?.text ?? null} close={() => setFull(null)} />
-    <OfficeViewer file={full?.office ?? null} close={() => setFull(null)} />
+    <ImageViewer image={full?.media ?? null} close={closeFull} />
+    <TextViewer file={full?.text ?? null} close={closeFull} />
+    <OfficeViewer file={full?.office ?? null} close={closeFull} />
     <UploadPanel />
     {/* eslint-disable-next-line react-hooks/refs -- menuItems only stores event handlers; their focus and reveal refs are accessed after a user action. */}
     {menu && <ItemMenu at={menu.at} title={menu.row.name} items={menuItems(menu.row)} onClose={() => setMenu(null)} />}
@@ -702,7 +766,7 @@ function Details({ row, detail, onOpen, onCopy, add }: { row: Row; detail: { sta
             : <p className="fx-preview-note">This file is empty.</p>}
           {preview.truncated && <p className="fx-preview-note">The preview shows the start of the file.</p>}
         </div>
-      : image ? <div className="fx-preview fx-image"><img src={preview.url} alt={`Preview of ${row.name}`} /></div>
+      : image ? <div className="fx-preview fx-image"><SourceImage key={pictureSources(row.full, row)[0]} sources={pictureSources(row.full, row)} alt={`Preview of ${row.name}`} /></div>
       : media?.kind === 'video' ? <div className="fx-preview fx-image"><video src={media.url} controls preload="metadata" aria-label={`Preview of ${row.name}`} /></div>
       : media?.kind === 'audio' ? <div className="fx-preview fx-audio"><audio src={media.url} controls preload="metadata" aria-label={`Preview of ${row.name}`} /></div>
       : media ? <div className="fx-preview fx-preview-note">PDF file. Open it in full view to read it.</div>

@@ -1941,8 +1941,8 @@ button.resource-warning:hover { background: color-mix(in srgb, var(--attention) 
 .panel.active { border-color: var(--accent); }
 .panel-header { display: flex; align-items: center; gap: 6px; min-height: 40px; padding: 4px 4px 4px 12px; border-bottom: 1px solid var(--line); color: var(--muted); }
 .panel-header svg { flex: none; }
-.panel-header h2 { margin: 0; font-size: 13px; font-weight: 600; color: var(--text); white-space: nowrap; }
-.panel-sub { min-width: 0; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
+.panel-header h2 { min-width: 0; margin: 0; overflow: hidden; font-size: 13px; font-weight: 600; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
+.panel-sub { flex-shrink: 1000; min-width: 0; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
 .panel-header-tools { display: flex; flex: none; gap: 0; margin-left: auto; }
 .panel-header .icon-button { color: var(--muted); }
 .panel-header .icon-button:hover, .panel-header .icon-button[aria-pressed="true"] { color: var(--text); }

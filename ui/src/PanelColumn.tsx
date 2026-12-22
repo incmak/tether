@@ -90,10 +90,12 @@ interface ColumnProps {
   setPanels: SetPanels
   /** The app's chat for a side chat panel, or null when that pane has ended. */
   renderChat: (pane: string, panel: string) => ReactNode | null
+  /** The app's file manager for an explorer panel. */
+  renderFiles: (item: PanelItem, onItem: (patch: Partial<PanelItem>) => void) => ReactNode
 }
 
 /** The right-hand panel column: one or two columns of stacked panels, a handle to resize it, and ⤢ to let one panel fill the workspace. */
-export function PanelColumn({ hidden, api, desk, pane, setPanels, renderChat }: ColumnProps) {
+export function PanelColumn({ hidden, api, desk, pane, setPanels, renderChat, renderFiles }: ColumnProps) {
   const cols = panelCols(desk)
   const [draft, setDraft] = useState<{ width?: number; split?: number; rows?: { c: number; bounds: number[] } } | null>(null)
   const draftRef = useRef(draft)
@@ -152,7 +154,7 @@ export function PanelColumn({ hidden, api, desk, pane, setPanels, renderChat }: 
             const Icon = spec.icon, Body = spec.body
             const big = shown === item.id
             const chat = item.kind === 'chat' && item.pane ? renderChat(item.pane, item.id) : null
-            const sub = item.kind === 'chat' ? '' : item.kind === 'terminal' ? item.folder ?? pane.dir : paneTitle(pane)
+            const sub = item.kind === 'chat' ? '' : item.kind === 'terminal' ? item.folder ?? pane.dir : item.kind === 'explorer' ? '' : paneTitle(pane)
             return <section key={item.id} className={`panel${big ? ' expanded' : ''}${active === item.id ? ' active' : ''}`} aria-label={spec.title}
               onPointerDownCapture={() => setActive(item.id)} onFocusCapture={() => setActive(item.id)}>
               <header className="panel-header">
@@ -166,6 +168,7 @@ export function PanelColumn({ hidden, api, desk, pane, setPanels, renderChat }: 
               </header>
               <div className="panel-body">
                 {item.kind === 'chat' ? chat ?? <div className="panel-empty"><p><strong>This side chat has ended.</strong></p><p>Close the panel, or open a new side chat from ⋯.</p></div>
+                  : item.kind === 'explorer' ? renderFiles(item, patch => setItem(item.id, patch))
                   : <Body api={api} pane={pane} folder={pane.dir || null} active={!shown || big} item={item} onItem={patch => setItem(item.id, patch)} />}
               </div>
             </section>

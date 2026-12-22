@@ -178,7 +178,7 @@ export function splitSlot(visible: string[], stack: boolean, index: number, side
 }
 
 /* Panel column (panels.ts): at most 2 columns of stacked panels beside the slots. Stored per session in DesktopLayout.panels. */
-export const PANEL_KINDS: readonly PanelKind[] = ['terminal', 'changes', 'browser', 'files', 'chat', 'tasks', 'plan']
+export const PANEL_KINDS: readonly PanelKind[] = ['terminal', 'changes', 'browser', 'files', 'explorer', 'chat', 'tasks', 'plan']
 export type PanelCols = PanelLayout['cols']
 const MAX_PANEL_COLS = 2, MAX_PANEL_ROWS = 4
 export const PANEL_WIDTH = 0.4

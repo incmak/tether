@@ -5,7 +5,9 @@ import { holdThemeColor } from './schemes'
 import './ImageViewer.css'
 import { wheelSideways } from './wheelSideways'
 
-export type Media = { name: string; url: string; kind?: 'image' | 'video' | 'audio'; error?: string; downloadUrl?: string; thumbnailUrl?: string }
+export type Media = { name: string; url: string; kind?: 'image' | 'video' | 'audio'; error?: string; downloadUrl?: string; thumbnailUrl?: string
+  /** A fast copy, at most 1024 px on its long side. It shows until the full file loads. */
+  standInUrl?: string }
 
 // One viewer for chat images, attachments, Files and Share. Navigation stays in the caller's group.
 export function ImageViewer({ image, close, onShow, onDetails, items = [], onSelect }: {
@@ -241,13 +243,21 @@ function GalleryImage({ image, size, zoomed, active, onMeasure, onError, onDoubl
   onMeasure: (size: { width: number; height: number }) => void; onError: () => void; onDoubleClick: (event: React.MouseEvent<HTMLImageElement>) => void
 }) {
   const [natural, setNatural] = useState({ width: 0, height: 0 })
+  const [standIn, setStandIn] = useState({ width: 0, height: 0 })
   const [failed, setFailed] = useState(false)
   useLayoutEffect(() => { if (active && failed) onError() }, [active, failed, onError])
   const fit = natural.width ? Math.min(size.width / natural.width, size.height / natural.height, 1) * (zoomed ? 2.5 : 1) : 0
   useLayoutEffect(() => { if (active && natural.width) onMeasure(natural) }, [active, natural, onMeasure])
+  const waits = active && !natural.width
+  // A copy that reaches the limit was made smaller, so it may fill the stage. A smaller one is the picture's own size.
+  const room = standIn.width ? Math.min(size.width / standIn.width, size.height / standIn.height) : 0
+  const standInFit = Math.max(standIn.width, standIn.height) < 1024 ? Math.min(room, 1) : room
   return <>
-    {!natural.width && active && <span className="viewer-loading" role="status" aria-label="Loading image" />}
-    <img src={image.url} alt={active ? image.name : ''} draggable={false} decoding="async"
+    {waits && image.standInUrl && !failed && <img src={image.standInUrl} alt="" draggable={false} className="viewer-stand-in"
+      style={{ width: standIn.width * standInFit, height: standIn.height * standInFit, visibility: standIn.width ? 'visible' : 'hidden' }}
+      onLoad={event => setStandIn({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} />}
+    {waits && !standIn.width && <span className="viewer-loading" role="status" aria-label="Loading image" />}
+    <img src={image.url} alt={active ? image.name : ''} draggable={false} decoding="async" fetchPriority={active ? 'high' : undefined}
       style={{ width: natural.width * fit, height: natural.height * fit, visibility: natural.width ? 'visible' : 'hidden' }}
       onLoad={event => setNatural({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
       onError={() => setFailed(true)} onDoubleClick={onDoubleClick} />

@@ -1,4 +1,5 @@
 """Make small copies of a backdrop photo: a WebP for the page, a thumbnail and a tiny placeholder.
+thumbnail() makes one small copy of any picture, for the Files explorer (file_thumbs.py).
 
 Pillow is used when it is installed (install with --images). Otherwise ffmpeg is used when it is
 on PATH and has the libwebp encoder. Without either, shrink() returns None and the caller keeps
@@ -18,6 +19,19 @@ QUALITY = 80
 THUMB_QUALITY = 70
 PLACEHOLDER_QUALITY = 50
 TIMEOUT = 30
+# A small file can hold a huge picture. Refuse to decode more pixels than this (400 MB as RGBA).
+MAX_PIXELS = 100_000_000
+# First bytes -> (ffmpeg demuxer, Pillow format). The format is named, never guessed: ffmpeg would also open playlists,
+# which can point at other files.
+PICTURES = (
+    (b'\x89PNG\r\n\x1a\n', 'png_pipe', 'PNG'),
+    (b'\xff\xd8\xff', 'jpeg_pipe', 'JPEG'),
+    (b'GIF87a', 'gif', 'GIF'),
+    (b'GIF89a', 'gif', 'GIF'),
+    (b'BM', 'bmp_pipe', 'BMP'),
+    (b'II*\x00', 'tiff_pipe', 'TIFF'),
+    (b'MM\x00*', 'tiff_pipe', 'TIFF'),
+)
 
 
 def webp_size(data):
@@ -87,8 +101,8 @@ def _ffmpeg():
     return path if any(line.split()[1:2] == ['libwebp'] for line in encoders.splitlines()) else None
 
 
-def _ffmpeg_encode(path, data, scale, quality):
-    command = [path, '-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-frames:v', '1',
+def _ffmpeg_encode(path, data, scale, quality, source=()):
+    command = [path, '-hide_banner', '-loglevel', 'error', *source, '-i', 'pipe:0', '-frames:v', '1',
                '-vf', scale, '-c:v', 'libwebp', '-quality', str(quality), '-f', 'webp', 'pipe:1']
     try:
         done = subprocess.run(command, input=data, capture_output=True, timeout=TIMEOUT)
@@ -111,6 +125,46 @@ def _with_ffmpeg(data):
 def shrink(data):
     """Return {'image', 'thumb', 'placeholder', 'width', 'height'}, or None when no encoder works."""
     return _pillow(data) or _with_ffmpeg(data)
+
+
+def picture_format(data):
+    """(ffmpeg demuxer, Pillow format) for a picture thumbnail() can read, from its first bytes; else None."""
+    if data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return 'webp_pipe', 'WEBP'
+    return next(((demuxer, name) for magic, demuxer, name in PICTURES if data.startswith(magic)), None)
+
+
+def _pillow_thumbnail(data, side, name):
+    try:
+        from PIL import Image, ImageOps
+    except ImportError:
+        return None
+    try:
+        with Image.open(io.BytesIO(data), formats=[name]) as source:
+            if source.width * source.height > MAX_PIXELS:
+                return None
+            source.thumbnail((side, side), Image.LANCZOS)
+            picture = ImageOps.exif_transpose(source)
+            alpha = 'A' in picture.getbands() or 'transparency' in picture.info
+            out = io.BytesIO()
+            picture.convert('RGBA' if alpha else 'RGB').save(out, 'WEBP', quality=THUMB_QUALITY, method=4)
+        return out.getvalue()
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return None
+
+
+def thumbnail(data, side):
+    """One WebP that fits in side x side pixels and is never larger than the picture. None when nothing here can read it."""
+    known = picture_format(data)
+    if not known:
+        return None
+    demuxer, name = known
+    small = _pillow_thumbnail(data, side, name)
+    if small or not (path := _ffmpeg()):
+        return small
+    fit = f"scale='min({side},iw)':'min({side},ih)':force_original_aspect_ratio=decrease"
+    return _ffmpeg_encode(path, data, fit, THUMB_QUALITY,
+                          ('-protocol_whitelist', 'pipe', '-f', demuxer, '-max_pixels', str(MAX_PIXELS), '-threads', '1'))
 
 
 def encoder():

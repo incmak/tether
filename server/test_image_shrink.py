@@ -107,6 +107,41 @@ class PillowTests(RealEncodeMixin, unittest.TestCase):
             self.assertEqual(page.getpixel((60, 18))[3], 0)
 
 
+class ThumbnailTests(unittest.TestCase):
+    def test_only_known_picture_bytes_reach_an_encoder(self):
+        playlist = b'#EXTM3U\n#EXTINF:1,\nfile:///etc/hostname\n'
+        with mock.patch.object(image_shrink, '_pillow_thumbnail') as pillow, \
+                mock.patch.object(image_shrink, '_ffmpeg_encode') as ffmpeg:
+            for data in (b'', playlist, b'<svg xmlns="http://www.w3.org/2000/svg"/>', b'RIFF\0\0\0\0WAVE'):
+                self.assertIsNone(image_shrink.thumbnail(data, 64))
+        pillow.assert_not_called()
+        ffmpeg.assert_not_called()
+
+    def test_ffmpeg_gets_a_named_format_and_a_pixel_limit(self):
+        done = mock.Mock(returncode=0, stdout=b'')
+        with mock.patch.object(image_shrink, '_pillow_thumbnail', return_value=None), \
+                mock.patch.object(image_shrink, '_ffmpeg', return_value='/fake/ffmpeg'), \
+                mock.patch.object(image_shrink.subprocess, 'run', return_value=done) as run:
+            self.assertIsNone(image_shrink.thumbnail(png(4, 4), 64))
+        command = run.call_args.args[0]
+        before = command[:command.index('-i')]
+        self.assertEqual(before[before.index('-f') + 1], 'png_pipe')
+        self.assertEqual(before[before.index('-protocol_whitelist') + 1], 'pipe')
+        self.assertEqual(before[before.index('-max_pixels') + 1], str(image_shrink.MAX_PIXELS))
+
+    @unittest.skipUnless(image_shrink.encoder(), 'no encoder is installed')
+    def test_fits_the_box_and_never_grows(self):
+        self.assertEqual(image_shrink.webp_size(image_shrink.thumbnail(png(300, 150), 100)), (100, 50))
+        self.assertEqual(image_shrink.webp_size(image_shrink.thumbnail(png(80, 160), 100)), (50, 100))
+        self.assertEqual(image_shrink.webp_size(image_shrink.thumbnail(png(20, 10), 100)), (20, 10))
+
+    @unittest.skipUnless(image_shrink.encoder(), 'no encoder is installed')
+    def test_refuses_a_huge_or_broken_picture(self):
+        with mock.patch.object(image_shrink, 'MAX_PIXELS', 1000):
+            self.assertIsNone(image_shrink.thumbnail(png(40, 40), 20))
+        self.assertIsNone(image_shrink.thumbnail(png(40, 40)[:60], 20))
+
+
 @unittest.skipUnless(image_shrink._ffmpeg(), 'ffmpeg with libwebp is not installed')
 class FfmpegTests(RealEncodeMixin, unittest.TestCase):
     def encode(self, data):

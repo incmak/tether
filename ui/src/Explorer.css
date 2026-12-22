@@ -49,6 +49,8 @@
 .fx-crumb { min-width: 0; height: 26px; padding: 0 6px; border-radius: var(--radius-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); line-height: 26px; }
 span.fx-crumb { color: var(--text); font-weight: 500; }
 .fx-copy { width: 28px; height: 28px; }
+.fx-path:not([data-typing]) ol { cursor: text; }
+.fx-path:focus-within:has(input) { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .fx-search { display: flex; align-items: center; gap: 7px; width: 240px; flex: none; height: 34px; margin-left: 6px; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--muted); }
 .fx-search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .fx-search input { flex: 1; min-width: 0; border: 0; padding: 0; background: none; color: var(--text); font-size: 13px; }
@@ -165,7 +167,9 @@ a.fx-tb:hover { background: var(--hover); }
 .fx-tile.selected, .fx-tile.selected:hover { background: color-mix(in srgb, var(--accent) 14%, var(--surface)); border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
 .fx-tile:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .fx-tile.dim { opacity: .7; }
-.fx-thumb { width: 64px; height: 52px; object-fit: cover; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--bg); }
+.fx-thumb { display: block; width: 64px; height: 52px; overflow: hidden; border-radius: var(--radius-sm); border: 1px solid var(--line); background: var(--bg); }
+.fx-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.fx-thumb img:not([src]) { visibility: hidden; }
 .fx-tile-name { display: flex; align-items: center; justify-content: center; gap: 5px; max-width: 100%; font-size: 12.5px; text-align: center; }
 .fx-tile-name > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fx-grid .fx-empty { grid-column: 1 / -1; }
@@ -210,6 +214,43 @@ a.fx-tb:hover { background: var(--hover); }
   .fx-row { grid-template-columns: 36px minmax(0, 1fr) 110px 72px 36px; }
   .fx-c-kind { display: none; }
   .fx-list { min-width: 0; }
+}
+
+/* Beside a chat: the panel sets the width, not the window. */
+.explorer { container: explorer / inline-size; }
+.explorer.in-panel { position: relative; min-height: 0; }
+.in-panel .fx-places-scroll { padding-top: 8px; }
+.in-panel .fx-uploads { position: absolute; right: 8px; bottom: 8px; width: min(340px, calc(100% - 16px)); max-height: calc(100% - 16px); }
+@container explorer (max-width: 860px) {
+  .fx-row { grid-template-columns: 36px minmax(0, 1fr) 110px 72px 36px; }
+  .fx-c-kind { display: none; }
+  .fx-list { min-width: 0; }
+  .in-panel .fx-places { display: none; }
+}
+@container explorer (max-width: 640px) {
+  .fx-body { flex-direction: column; }
+  .fx-content { min-height: 0; }
+  .fx-details { width: auto; max-height: 45%; padding: 12px; border-left: 0; border-top: 1px solid var(--line); }
+  .fx-details > * { flex-shrink: 0; }
+  .fx-details[data-empty] { display: none; }
+  .fx-navbar { flex-wrap: wrap; }
+  .fx-path { flex-basis: 140px; margin-left: 0; }
+  .fx-search { flex: 1 1 100%; width: auto; min-width: 0; margin-left: 0; }
+  .fx-tb-actions, .fx-tb-fixed { flex: 1 1 100%; flex-wrap: wrap; margin-left: 0; }
+  .fx-status { flex-shrink: 0; }
+}
+@container explorer (max-width: 460px) {
+  .fx-row { grid-template-columns: 36px minmax(0, 1fr) 72px 36px; }
+  .fx-c-mod { display: none; }
+  .fx-grid { grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); padding: 8px; }
+  /* Icons only; the names stay for a screen reader and in the tooltips. The status bar still counts the selection. */
+  .fx-tb-actions, .fx-tb-fixed { flex: 0 1 auto; }
+  .in-panel .fx-toolbar .fx-tb:not(.fx-tb-primary) .fx-tb-text, .in-panel .fx-selcount { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .in-panel .fx-toolbar .fx-tb-primary { flex: 1 1 100%; max-width: none; }
+}
+@container explorer (max-width: 280px) {
+  .fx-row { grid-template-columns: 32px minmax(0, 1fr) 32px; }
+  .fx-c-size { display: none; }
 }
 
 /* A touch screen at desktop width: 44px targets. */

@@ -110,9 +110,9 @@ export interface Host { name: string; url: string }
 export interface DesktopLayout { count: 1 | 2 | 3 | 4; panes: string[]; focus: number; cols: Record<string, number[]>; row: number; inbox: boolean; sidebar: boolean; /** With 2 slots: one above the other. */ stack?: boolean; /** Panes of other sessions that the user placed in this layout. */ guests?: string[]
   /** The right-hand panel column. Absent in older prefs: no panels open. */ panels?: PanelLayout }
 /** Panels in the workspace's right-hand column (panels.ts). terminal: a separate shell; chat: a side chat; tasks and plan follow the focused pane. */
-export type PanelKind = 'terminal' | 'changes' | 'browser' | 'files' | 'chat' | 'tasks' | 'plan'
+export type PanelKind = 'terminal' | 'changes' | 'browser' | 'files' | 'explorer' | 'chat' | 'tasks' | 'plan'
 /** One open panel. pane: the shell (terminal) or the chat (chat) it shows. fresh: a + asked for another shell, not the folder's usual one.
- * folder: a terminal opened with the Files screen's "Terminal here" (~/...), instead of the focused pane's folder. */
+ * folder: the folder the File manager panel (explorer) shows, or a terminal opened with the Files screen's "Terminal here" (~/...), instead of the focused pane's folder. */
 export interface PanelItem { id: string; kind: PanelKind; pane?: string; fresh?: boolean; folder?: string }
 /** One or two columns of panels, each a vertical stack. rows: the boundaries (0..1) between its panels. width: the column's share of the workspace. split: the boundary between two columns. */
 export interface PanelLayout { cols: { items: PanelItem[]; rows?: number[] }[]; width?: number; split?: number }

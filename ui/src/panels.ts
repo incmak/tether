@@ -1,6 +1,6 @@
 import { createElement } from 'react'
 import type { ComponentType } from 'react'
-import { Diff, Folder, Globe, Layers, ListChecks, MessageSquare, Terminal } from 'lucide-react'
+import { Diff, Folder, FolderOpen, Globe, Layers, ListChecks, MessageSquare, Terminal } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { canFork } from './api'
 import type { Api, Pane } from './api'
@@ -30,17 +30,18 @@ export interface PanelSpec {
   menu?: boolean
 }
 
-// The side chat body is drawn by the column; this stands in elsewhere.
+// The column draws the side chat and the file manager; this stands in elsewhere.
 function ComingSoon({ item }: PanelBodyProps) {
   return createElement('div', { className: 'panel-empty' }, createElement('p', null, createElement('strong', null, PANELS[item.kind].title)), createElement('p', null, 'Coming in this build.'))
 }
 
-/** Every panel kind, in toolbar order. The chat body is drawn by the column, which has the app's chat. */
+/** Every panel kind, in toolbar order. The app draws the chat and file manager bodies, through the column. */
 export const PANELS: Record<PanelKind, PanelSpec> = {
   terminal: { title: 'Terminal', icon: Terminal, body: TerminalPanel, multi: true },
   changes: { title: 'Changes', icon: Diff, body: ChangesPanel },
   browser: { title: 'Browser', icon: Globe, body: BrowserDock },
   files: { title: 'Files', icon: Folder, body: FilesPanel },
+  explorer: { title: 'File manager', icon: FolderOpen, body: ComingSoon, menu: true },
   chat: { title: 'Side chat', icon: MessageSquare, body: ComingSoon, menu: true },
   tasks: { title: 'Background tasks', icon: Layers, body: TasksPanel, menu: true },
   plan: { title: 'Plan', icon: ListChecks, body: PlanPanel, menu: true },
@@ -59,6 +60,6 @@ export function togglePanelKind(setPanels: SetPanels, kind: PanelKind) {
 /** What the workspace ⋯ menu offers for this pane. Items that do nothing here stay out; an open panel can always be closed. */
 export function extraPanels(desk: DesktopLayout, pane: Pane): { kind: PanelKind; key?: string; open: boolean }[] {
   const cols = panelCols(desk)
-  const fits: Record<string, boolean> = { chat: canFork(pane), tasks: pane.agent === 'claude', plan: pane.agent === 'claude' && pane.needs?.kind === 'plan' }
-  return (['chat', 'tasks', 'plan'] as PanelKind[]).map(kind => ({ kind, key: kind === 'chat' ? '⌘;' : undefined, open: hasPanel(cols, kind) })).filter(item => item.open || fits[item.kind])
+  const fits: Record<string, boolean> = { explorer: true, chat: canFork(pane), tasks: pane.agent === 'claude', plan: pane.agent === 'claude' && pane.needs?.kind === 'plan' }
+  return (['explorer', 'chat', 'tasks', 'plan'] as PanelKind[]).map(kind => ({ kind, key: kind === 'chat' ? '⌘;' : undefined, open: hasPanel(cols, kind) })).filter(item => item.open || fits[item.kind])
 }

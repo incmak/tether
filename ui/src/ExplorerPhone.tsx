@@ -6,9 +6,10 @@ import { ArrowUpDown, BookMarked, Camera, ChevronLeft, ClipboardCopy, CopyPlus, 
 import { ApiError, errorText, reach } from './api'
 import type { Api } from './api'
 import { useModal } from './hooks'
-import { baseName, crumbs, filesUrl, formatModified, formatSize, gitText, joinPath, kindLabel, parentOf, readSecrets, shapeOf } from './files'
-import type { FileEntry, FileList, FilePreview, FileSearch, SecretsState, Shape, SortKey } from './files'
-import { clearUploads, setUploadDone, startUploads, stopUploads, useUploads } from './fileWrites'
+import { PathBar } from './PathBar'
+import { SECRET_FILE, baseName, crumbs, filesUrl, formatModified, formatSize, gitText, joinPath, kindLabel, parentOf, readSecrets, shapeOf, typedPath } from './files'
+import type { FileEntry, FileList, FilePreview, FileSearch, FileStat, SecretsState, Shape, SortKey } from './files'
+import { clearUploads, onUploadDone, startUploads, stopUploads, useUploads } from './fileWrites'
 import './ExplorerPhone.css'
 import { useHost } from './host'
 import { OfficeViewer, isOffice } from './OfficeViewer'
@@ -118,6 +119,7 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
   const [sheet, setSheet] = useState<Sheet | null>(null)
   const [dialog, setDialog] = useState<Dialog | null>(null)
   const [preview, setPreview] = useState<Row | null>(null)
+  const [typing, setTyping] = useState(false)
   const [toast, setToast] = useState('')
   const [tick, setTick] = useState(0)
   const reload = () => setTick(n => n + 1)
@@ -125,7 +127,7 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
 
   const go = useCallback((path: string) => {
     setStored(current => ({ ...current, path }))
-    setSelected([]); setQuery(''); setSearch(''); setSearchOpen(false); setPreview(null)
+    setSelected([]); setQuery(''); setSearch(''); setSearchOpen(false); setPreview(null); setTyping(false)
   }, [])
   // eslint-disable-next-line react-hooks/set-state-in-effect -- Consume the external Files target and acknowledge it after the parent commits.
   useEffect(() => { if (target) { onTarget(); go(target) } }, [target, onTarget, go])
@@ -195,6 +197,15 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
   const endSelect = () => { setSelecting(false); setSelected([]) }
   const toggle = (row: Row) => setSelected(list => list.includes(row.full) ? list.filter(path => path !== row.full) : [...list, row.full])
   const open = (row: Row) => { if (row.dir) go(row.full); else setPreview(row) }
+  // A typed path: a folder opens here, a file opens over its folder.
+  const openTyped = async (text: string, signal: AbortSignal) => {
+    const stat = await api<FileStat & { parent?: string | null }>(filesUrl.stat(typedPath(text, cwd)), undefined, signal)
+    if (signal.aborted) return
+    if (stat.dir) { go(stat.path); return }
+    if (stat.secret && !secrets.on) throw new Error(SECRET_FILE)
+    go(stat.parent ?? parentOf(stat.path) ?? '~')
+    setPreview({ name: stat.name ?? baseName(stat.path), dir: false, size: stat.size, modified: stat.modified, kind: stat.kind ?? 'other', secret: stat.secret, full: stat.path })
+  }
   const tap = (row: Row) => { if (selecting) { if (!row.secret) toggle(row) } else open(row) }
   const addToChat = (paths: string[]) => { if (onAddToChat && paths.length) { endSelect(); setPreview(null); onAddToChat(paths) } }
   const download = (list: Row[]) => {
@@ -220,8 +231,7 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
   const cwdRef = useRef(cwd)
   useEffect(() => { cwdRef.current = cwd }, [cwd])
   useEffect(() => {
-    setUploadDone(item => { if (item.folder === cwdRef.current) setTick(n => n + 1) })
-    return () => setUploadDone(null)
+    return onUploadDone(item => { if (item.folder === cwdRef.current) setTick(n => n + 1) })
   }, [])
   // When the batch ends (also when the person comes back from Chats), say what happened once, then clear the list.
   const finished = !going.length && uploads.length > 0
@@ -263,11 +273,15 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
         <input type="search" autoFocus value={query} placeholder={`Search in ${folderName}`} enterKeyHint="search" onChange={event => setQuery(event.target.value)}
           onKeyDown={event => { if (event.key === 'Enter') { setSearch(query.trim()); event.currentTarget.blur() } }} />
       </label>}
-      <nav ref={wheelSideways} className="xp-crumbs" aria-label="Path">
-        {crumbs(cwd).map((crumb, at, all) => at === all.length - 1
-          ? <span key={crumb.path} className="xp-chip" aria-current="page">{crumb.label}</span>
-          : <button key={crumb.path} type="button" className="xp-chip" onClick={() => go(crumb.path)}>{crumb.label}</button>)}
-      </nav>
+      {typing ? <div className="xp-path"><PathBar start={cwd} onOpen={openTyped} onClose={() => setTyping(false)} /></div>
+      : <div className="xp-crumb-row">
+        <nav ref={wheelSideways} className="xp-crumbs" aria-label="Path">
+          {crumbs(cwd).map((crumb, at, all) => at === all.length - 1
+            ? <span key={crumb.path} className="xp-chip" aria-current="page">{crumb.label}</span>
+            : <button key={crumb.path} type="button" className="xp-chip" onClick={() => go(crumb.path)}>{crumb.label}</button>)}
+        </nav>
+        {!selecting && <button type="button" className="xp-chip" aria-label="Type a path" onClick={() => setTyping(true)}><Pencil size={14} aria-hidden="true" /></button>}
+      </div>}
       {secrets.on && <div className="xp-secret-bar" role="status">
         <Lock size={14} aria-hidden="true" /><span>Secret folders show, read only. {minutesLeft} min left.</span>
         <button type="button" onClick={() => void switchSecrets(false)}>Hide</button>

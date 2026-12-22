@@ -55,6 +55,14 @@
 .xp .xp-search input:focus-visible { outline: none; }
 .xp-crumbs { flex-shrink: 0; display: flex; gap: 6px; padding: 2px 16px 10px; overflow-x: auto; scrollbar-width: none; }
 .xp-crumbs::-webkit-scrollbar { display: none; }
+/* The pencil stays in view beside a long path. */
+.xp-crumb-row { flex-shrink: 0; display: flex; align-items: flex-start; }
+.xp-crumb-row .xp-crumbs { flex: 0 1 auto; min-width: 0; margin-right: 6px; padding-right: 0; }
+.xp-crumb-row > .xp-chip { margin: 2px 16px 0 0; }
+.xp-path { flex-shrink: 0; display: flex; height: 46px; margin: 0 16px 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.xp-path:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.xp .xp-path input:focus-visible { outline: none; }
+.xp-path input { font-size: 16px; }
 .xp-chip { flex-shrink: 0; display: inline-flex; align-items: center; height: var(--control-sm); padding: 0 12px; border-radius: var(--radius); border: 1px solid var(--line); font-size: 13px; color: var(--muted); white-space: nowrap; position: relative; }
 /* 32px chip, 44px tap area. */
 button.xp-chip::after { content: ''; position: absolute; inset: -6px -3px; }

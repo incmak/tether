@@ -535,6 +535,8 @@ function App() {
   const readingId = documentVisible && openId && exposedIds.includes(openId) ? openId : undefined
   const revealWorkspace = useCallback(() => setScreen('chats'), [])
   const [filesTarget, setFilesTarget] = useState<FilesTarget | null>(null)
+  // The same for the File manager panel beside a chat.
+  const [panelTarget, setPanelTarget] = useState<FilesTarget | null>(null)
   const files = wide && screen === 'files'
   const phoneFiles = !wide && screen === 'files'
   const share = screen === 'share'
@@ -549,7 +551,10 @@ function App() {
   const prefetched = useRef(false)
   useEffect(() => { if (loaded && !prefetched.current) { prefetched.current = true; prefetchPanels(wide) } }, [loaded, wide])
   useEffect(() => {
-    const open = (event: Event) => { const { path, select } = (event as CustomEvent<Partial<FilesTarget>>).detail ?? {}; if (!path) return; setFilesTarget({ path, select }); setScreen('files') }
+    const open = (event: Event) => { const { path, select } = (event as CustomEvent<Partial<FilesTarget>>).detail ?? {}; if (!path) return
+      // An open File manager panel takes it, so the chat stays in view.
+      if (document.querySelector('.panel-column .explorer')?.getClientRects().length) { setPanelTarget({ path, select }); return }
+      setFilesTarget({ path, select }); setScreen('files') }
     window.addEventListener('tether:open-files', open)
     return () => window.removeEventListener('tether:open-files', open)
   }, [])
@@ -1167,6 +1172,17 @@ function App() {
     setPanels(current => ({ cols: addPanel(panelCols(current), { id: newPanelId(), kind: 'terminal', folder, fresh: true }) }))
     chooseScreen('chats')
   }
+  // Files explorer → "Beside chat": the same folder in the File manager panel.
+  const filesBeside = (folder: string) => {
+    if (!view || !pane) return setNotice('Open a chat first. The file manager opens in the panel beside it.')
+    if (hasPanel(panelCols(desk), 'explorer')) setPanelTarget({ path: folder })
+    else {
+      const item = { id: newPanelId(), kind: 'explorer' as const, folder }
+      if (!hasPanel(addPanel(panelCols(desk), item), 'explorer')) return setNotice('The panels beside the chat are full. Close one first.')
+      setPanels(current => ({ cols: addPanel(panelCols(current), item) }))
+    }
+    chooseScreen('chats')
+  }
   // The sidebar Shells list: show a shell in a Terminal panel (once), and close the panels of shells that ended.
   const openShell = (shell: string) => {
     setPanels(current => panelCols(current).some(col => col.items.some(item => item.kind === 'terminal' && item.pane === shell)) ? {}
@@ -1686,13 +1702,15 @@ function App() {
       } : undefined, showDesktopChips) : target => bareChats?.get(target.id)}
       onDropPane={dropPane} onDropSession={dropSession} onDropChat={dropChat} onSwap={swap}
       recent={tabsInTitlebar ? undefined : recentStrip}
-      panels={deskView ? hidden => <PanelColumn hidden={hidden} api={api} desk={desk} pane={pane} setPanels={setPanels} renderChat={(id, panel) => { const target = panes.find(item => item.id === id); return target ? chatFor(target, undefined, undefined, panel) : null }} /> : undefined} />}
+      panels={deskView ? hidden => <PanelColumn hidden={hidden} api={api} desk={desk} pane={pane} setPanels={setPanels} renderChat={(id, panel) => { const target = panes.find(item => item.id === id); return target ? chatFor(target, undefined, undefined, panel) : null }}
+        renderFiles={(item, onItem) => <Suspense fallback={<PanelLoading label="File manager" />}><Explorer api={api} panes={panes} pane={pane} target={panelTarget} onTarget={() => setPanelTarget(null)} onAddToMessage={addToMessage} onTerminalHere={terminalHere} onPin={pinTarget}
+          panel={{ folder: item.folder ?? (pane.dir || null), onFolder: folder => onItem({ folder }), onFullScreen: folder => { setFilesTarget({ path: folder }); setScreen('files') } }} /></Suspense>} /> : undefined} />}
     {pane && view && wide && <BrowserFloat api={api} pane={pane} onDock={dockBrowser} onClose={() => { if (hasPanel(panelCols(desk), 'browser')) togglePanelKind(setPanels, 'browser') }} />}
     {showPanel('waiting') && <WaitingPanel api={api} cards={groups.needs} asks={(prefs.attention && (waiting.length || review)) || reminderEntry ? <WaitingBox items={waiting} sessions={sessions} selected={openId} limit={0} sort={waitSort} review={prefs.attention ? review : undefined} reminder={reminderEntry} onOpen={openPane} onDeck={() => setDeck(true)} /> : undefined} edge={lookShown.grid.columns.some(column => (column.top === 'waiting' || column.bottom === 'waiting') && (column.main !== 'sessions' || desk.sidebar))} onOpen={openPane} onUpdate={() => void refresh()} />}
     {showPanel('status') && <StatusColumn groups={groups} panes={panes} sessions={sessions} selected={openId} onOpen={openPane} />}
     {home && <Home api={api} waitsOn={waitsOn} inert={tabletOverlayShown || undefined} groups={groups} asks={waiting} later={later} reminders={reminderEntry} sessions={sessions} sort={waitSort} decisions={decisionsGroup()} decisionCount={decisionCount} hasAgents={hasAgents(panes)} loaded={!!data} loading={loading} error={error} onRetry={() => void refresh()} onOpen={openPane} onMarkRead={markRead} onUpdate={() => void refresh()} onNew={() => setNewSession({})} onMenu={showSessions} onBacklog={() => setBacklog({ mode: 'sheet' })} />}
     {noTerminal && <NoTerminal inert={tabletOverlayShown || undefined} loaded={!!data} loading={loading} error={error} onRetry={() => void refresh()} onMenu={showSessions} />}
-    {files && <Suspense fallback={<PanelLoading label="Files" />}><Explorer api={api} panes={panes} pane={pane} target={filesTarget} onTarget={() => setFilesTarget(null)} onAddToMessage={addToMessage} onTerminalHere={terminalHere} onPin={pinTarget} /></Suspense>}
+    {files && <Suspense fallback={<PanelLoading label="Files" />}><Explorer api={api} panes={panes} pane={pane} target={filesTarget} onTarget={() => setFilesTarget(null)} onAddToMessage={addToMessage} onTerminalHere={terminalHere} onPin={pinTarget} onSplit={filesBeside} /></Suspense>}
     {(share || shareOpened) && <Suspense fallback={share && <PanelLoading label="Share" cover={!wide} />}><Share active={share} inert={tabletOverlayShown || undefined} openShare={() => chooseScreen('share')} wide={wide} onAddToMessage={wide ? addToMessage : pane ? paths => {
       appendMentions(pane, paths)
       choosePhoneScreen('chats', setScreen)

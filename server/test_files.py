@@ -11,11 +11,14 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import zipfile
 from pathlib import Path
 from unittest import mock
+from urllib.parse import quote
 
+import file_thumbs
 import files
 import prefs_sync
 
@@ -48,6 +51,11 @@ class FakeHandler:
 
     def end_headers(self):
         pass
+
+
+def webp(width, height):
+    """The header of a WebP picture: enough for the size check."""
+    return b'RIFF\0\0\0\0WEBPVP8X' + bytes(8) + (width - 1).to_bytes(3, 'little') + (height - 1).to_bytes(3, 'little')
 
 
 class Reader:
@@ -91,6 +99,7 @@ class FilesTests(unittest.TestCase):
         self.now = 1_000_000.0
         patches = [mock.patch.object(files, 'clock', lambda: self.now),
                    mock.patch.object(prefs_sync, 'FILE', base / 'prefs.json'),
+                   mock.patch.object(file_thumbs.paths, 'FILE_THUMBS', base / 'thumbs'),
                    mock.patch.dict(os.environ, {'MOBILE_TMUX_FILES_ROOT': str(self.root)})]
         for patch in patches:
             patch.start()
@@ -1009,6 +1018,77 @@ files.duplicate(sys.argv[1], sys.argv[2])
         files.send_raw(handler, '~/proj/naïve file.txt', False, self.root)
         self.assertEqual((handler.status, handler.wfile.getvalue(), handler.sent['Content-Disposition']), (206, b'bc', 'inline'))
         self.assertEqual(handler.sent['Content-Type'], 'text/plain; charset=utf-8')
+
+    def thumb(self, path, size='small', headers=None, action='thumb'):
+        handler = FakeHandler(f'/mobile/api/files/{action}?path={quote(path)}&size={size}', headers)
+        files.serve_get(handler, f'/mobile/api/files/{action}')
+        return handler
+
+    def test_thumb_is_small_kept_and_revalidated(self):
+        picture = self.root / 'proj' / 'shot.png'
+        picture.write_bytes(b'one')
+        with mock.patch.object(file_thumbs.image_shrink, 'thumbnail', side_effect=lambda data, side: webp(side, len(data))) as make:
+            first = self.thumb('~/proj/shot.png')
+            self.assertEqual((first.status, first.wfile.getvalue()), (200, webp(256, 3)))
+            self.assertEqual(first.sent['Content-Type'], 'image/webp')
+            self.assertEqual(first.sent['Cache-Control'], 'private, no-cache')
+            self.assertEqual(self.thumb('~/proj/shot.png').wfile.getvalue(), webp(256, 3))
+            self.assertEqual(make.call_count, 1)
+            again = self.thumb('~/proj/shot.png', headers={'If-None-Match': first.sent['ETag']})
+            self.assertEqual((again.status, again.wfile.getvalue()), (304, b''))
+            self.assertEqual(self.thumb('~/proj/shot.png', 'large').wfile.getvalue(), webp(1024, 3))
+            picture.write_bytes(b'other')
+            changed = self.thumb('~/proj/shot.png', headers={'If-None-Match': first.sent['ETag']})
+            self.assertEqual((changed.status, changed.wfile.getvalue()), (200, webp(256, 5)))
+        kept = list(file_thumbs.paths.FILE_THUMBS.iterdir())
+        self.assertEqual(len(kept), 3)
+        self.assertEqual({stat.S_IMODE(item.stat().st_mode) for item in kept}, {0o600})
+
+    def test_thumb_refuses_what_raw_refuses(self):
+        (self.root / '.ssh' / 'shot.png').write_bytes(b'x')
+        (self.root / 'proj' / 'sub' / 'big.png').write_bytes(b'x' * 20)
+        (self.outside / 'out.png').write_bytes(b'x')
+        files.set_secrets(True)
+        with mock.patch.object(file_thumbs.image_shrink, 'thumbnail', return_value=None) as make, \
+                mock.patch.object(files, 'IMAGE_LIMIT', 10):
+            for path, code in (('~/.ssh/shot.png', 'secret'), ('~/ssh-link/shot.png', 'secret'), ('~/escape/out.png', 'outside'),
+                               ('~/proj', 'no-thumb'), ('~/proj/app.py', 'no-thumb'), ('~/proj/sub/big.png', 'too-large')):
+                with self.subTest(path=path):
+                    self.assertEqual(self.thumb(path).answer['code'], code)
+            self.assertEqual(self.thumb('~/proj/app.py', 'huge').answer['code'], 'invalid')
+            make.assert_not_called()
+            (self.root / 'proj' / 'logo.svg').write_text('<svg/>')
+            answer = self.thumb('~/proj/logo.svg')
+        self.assertEqual((answer.status, answer.answer['code']), (415, 'no-thumb'))
+
+    def test_two_requests_for_one_picture_encode_it_once(self):
+        gate, calls = threading.Event(), []
+
+        def make(data, side):
+            calls.append(side)
+            gate.wait(5)
+            return webp(side, 1)
+        found = []
+        with mock.patch.object(file_thumbs.image_shrink, 'thumbnail', side_effect=make):
+            workers = [threading.Thread(target=lambda: found.append(file_thumbs.get('same', 256, lambda: b'x'))) for _ in range(3)]
+            for worker in workers:
+                worker.start()
+            gate.set()
+            for worker in workers:
+                worker.join(5)
+        self.assertEqual((calls, found), ([256], [webp(256, 1)] * 3))
+        self.assertEqual(file_thumbs._running, {})
+
+    def test_kept_thumbs_stay_under_the_limit(self):
+        folder = file_thumbs.paths.FILE_THUMBS
+        folder.mkdir(parents=True)
+        for at in range(10):
+            (folder / str(at)).write_bytes(b'x' * 100)
+            os.utime(folder / str(at), (at + 1, at + 1))
+        file_thumbs.prune(1000)
+        self.assertEqual(len(list(folder.iterdir())), 10)
+        file_thumbs.prune(900)
+        self.assertEqual(sorted(item.name for item in folder.iterdir()), ['3', '4', '5', '6', '7', '8', '9'])
 
     def test_search_limits(self):
         for number in range(30):

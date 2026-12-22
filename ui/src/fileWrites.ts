@@ -48,9 +48,12 @@ const queue = new Map<number, File>()
 let current: XMLHttpRequest | null = null
 const emit = () => listeners.forEach(listener => listener())
 const change = (id: number, patch: Partial<Upload>) => { uploads = uploads.map(item => item.id === id ? { ...item, ...patch } : item); emit() }
-/** Called after each finished file: the explorer reloads the folder it shows. */
-let onFinished: ((upload: Upload) => void) | null = null
-export const setUploadDone = (callback: ((upload: Upload) => void) | null) => { onFinished = callback }
+const finished = new Set<(upload: Upload) => void>()
+/** Runs after each finished file: every explorer on the page reloads the folder it shows. Returns the way to stop. */
+export function onUploadDone(callback: (upload: Upload) => void): () => void {
+  finished.add(callback)
+  return () => { finished.delete(callback) }
+}
 
 function send(upload: Upload, file: File) {
   return new Promise<void>(resolve => {
@@ -73,7 +76,8 @@ function send(upload: Upload, file: File) {
       try { data = JSON.parse(xhr.responseText) } catch { /* not JSON */ }
       if (xhr.status !== 200) { fail(data.error || `Upload failed (${xhr.status}).`); return }
       change(upload.id, { state: 'done', sent: upload.size, path: data.path, name: data.name || upload.name })
-      onFinished?.(uploads.find(item => item.id === upload.id) ?? upload)
+      const done = uploads.find(item => item.id === upload.id) ?? upload
+      finished.forEach(callback => callback(done))
       resolve()
     }
     change(upload.id, { state: 'sending' })

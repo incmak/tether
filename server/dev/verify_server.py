@@ -128,7 +128,7 @@ REFUSED = {
         'agent-catalog', 'roles',
         # These browse or expose files outside the fixture chat transcript.
         'file', 'files', 'files/list', 'files/places', 'files/preview', 'files/raw',
-        'files/search', 'files/size', 'files/stat', 'files/zip', 'office/copy',
+        'files/search', 'files/size', 'files/stat', 'files/thumb', 'files/zip', 'office/copy',
         'repo/changes', 'repo/diff', 'repo/tree', 'worktree-info',
         # The fixture has no Share store, generated assets, or attached media.
         'app-identity/generate', 'app-identity/preview/art.png', 'app-identity/preview/draft.png',

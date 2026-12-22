@@ -33,6 +33,7 @@ import zipfile
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+import file_thumbs
 import paths
 import media_files
 import prefs_sync
@@ -775,6 +776,43 @@ def send_raw(handler, text, download, root):
 
 # ---- writes ----
 
+def send_thumb(handler, text, size, root):
+    """A small WebP of a picture, for the grid and the details pane. The same path checks as send_raw, so no secret files.
+    415 'no-thumb' means that nothing here can shrink this picture (SVG, or no encoder); the page then uses the file itself."""
+    side = file_thumbs.SIDES.get(size)
+    if not side:
+        raise invalid('Size is small or large.')
+    _, real, is_dir, _ = locate(text, root, allow_secret=False)
+    if is_dir or kind_of(real.name, False) != 'image':
+        raise FilesError(415, 'no-thumb', 'That is not a picture.')
+    with os.fdopen(open_read(root, real), 'rb') as stream:
+        st = os.fstat(stream.fileno())
+        if st.st_size > IMAGE_LIMIT:
+            raise FilesError(413, 'too-large', 'That picture is too large for a preview.')
+        name = file_thumbs.name_of(real, st, side)
+        tag = f'"{name}"'
+        data = None
+        if handler.headers.get('If-None-Match') != tag:
+            data = file_thumbs.get(name, side, lambda: stream.read(IMAGE_LIMIT + 1))
+            if not data:
+                raise FilesError(415, 'no-thumb', 'Tether cannot make a small copy of that picture.')
+    handler.send_response(200 if data else 304)
+    if data:
+        handler.send_header('Content-Type', 'image/webp')
+        handler.send_header('Content-Length', str(len(data)))
+    handler.send_header('ETag', tag)
+    # The browser asks each time, so a signed-out page or a file that became secret gets no picture.
+    handler.send_header('Cache-Control', 'private, no-cache')
+    handler.send_header('X-Content-Type-Options', 'nosniff')
+    handler.send_header('Content-Security-Policy', 'sandbox')
+    handler.end_headers()
+    if data:
+        try:
+            handler.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
 class Item:
     """An existing item a write changes: its folder descriptor and name. Close it when done."""
 
@@ -1434,6 +1472,8 @@ def serve_get(handler, path, session_rows=None):
             handler.respond(200, preview(one('path'), root))
         elif action == 'raw':
             send_raw(handler, one('path'), one('download') == '1', root)
+        elif action == 'thumb':
+            send_thumb(handler, one('path'), one('size', 'small'), root)
         elif action == 'size':
             handler.respond(200, size_of(query.get('path', []), root))
         elif action == 'zip':

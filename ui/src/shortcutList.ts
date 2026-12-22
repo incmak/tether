@@ -9,6 +9,7 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     ['Back', BACK_KEY],
     ['Forward', FORWARD_KEY],
     ['Chats, Files or Terminals', '⌘1–3'],
+    ['Type a path in Files', '⌥D'],
     ['Next pane that needs you', '⌘J'],
     ['Focus slot 1 to 4', '⌥1–4'],
     ['Previous or next session', '⌥↑ ⌥↓'],
