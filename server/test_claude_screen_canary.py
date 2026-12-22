@@ -38,7 +38,7 @@ class ReadTests(unittest.TestCase):
     def test_every_2_1_347_card_is_actionable(self):
         """2.1.347 adds lines to the trust card ("Files here can run code…", a home-folder repository warning).
         2.1.348 draws the same cards."""
-        for version in ('2.1.347', '2.1.348', '2.1.349', '2.1.351', '2.1.352', '2.1.353', '2.1.354', '2.1.355'):
+        for version in ('2.1.347', '2.1.348', '2.1.349', '2.1.351', '2.1.352', '2.1.353', '2.1.354', '2.1.355', '2.1.356'):
             screens = SCREENS.parent / f'claude_{version}_screens'
             for card in CARDS:
                 for width in canary.WIDTHS:

@@ -249,7 +249,7 @@ MODE_LABELS = {'⏸ manual mode on': 'default', '⏵⏵ accept edits on': 'accep
 # The labels set_mode acts on: each was captured on screen and switched live (server/fixtures/claude_2.1.337_modes).
 SWITCH_LABELS = {label: key for label, key in MODE_LABELS.items() if key != 'bypass'}
 # The newest Claude Code version whose mode labels were captured and switched live.
-CHECKED_MODES = '2.1.355'
+CHECKED_MODES = '2.1.356'
 # The whole mode row as shown: a label, the cycle hint only right after it, then ' · ' parts.
 MODE_ROW = re.compile('(?P<label>' + '|'.join(map(re.escape, SWITCH_LABELS)) +
                       r')(?: \(shift\+tab to cycle\))?(?P<rest>(?: · .*)?)')

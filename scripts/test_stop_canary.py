@@ -687,7 +687,7 @@ class StopCanaryTests(unittest.TestCase):
         registry = self.fixtures.parent / 'registry.json'
         for version, waiting in (('2.1.327', False), ('2.1.330', True), ('2.1.348', True), ('2.1.349', False),
                                  ('2.1.351', False), ('2.1.352', True), ('2.1.353', True), ('2.1.354', True),
-                                 ('2.1.355', True)):
+                                 ('2.1.355', True), ('2.1.356', True)):
             registry.write_text(json.dumps({'version': version}))
             with self.subTest(version=version), \
                     patch.object(canary, 'expected_tasks', side_effect=Ready) as expected, self.assertRaises(Ready):
