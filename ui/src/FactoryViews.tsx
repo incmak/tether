@@ -6,7 +6,7 @@
 
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
-import { AlertTriangle, Check, ChevronDown, ChevronRight, ExternalLink, GitBranch, MessageSquare, MoonStar, OctagonX, Pencil, Play, Terminal } from 'lucide-react'
+import { AlertTriangle, Check, ChevronDown, ChevronRight, ExternalLink, GitBranch, MessageSquare, MoonStar, OctagonX, Pencil, Play, Sparkles, Terminal } from 'lucide-react'
 import type { Api, Footer, Pane } from './api'
 import { errorText } from './api'
 import { PHASE_NAMES, STATE_NAMES, SWEEP_NAMES, clock, deployLabel, toMs } from './factoryModel'
@@ -481,9 +481,23 @@ export interface GoalsViewProps {
   onOpenBay: (bayId: string) => void
   onRenameBay: (bayId: string, nextName: string) => void
   onResetFilters?: () => void
+  onAutoLabelBays?: () => void
+  autoLabelBusy?: boolean
+  autoLabelSource?: string
 }
 
-export function GoalsView({ model, projectName, now, hasFilters = false, onOpenBay, onRenameBay, onResetFilters }: GoalsViewProps) {
+export function GoalsView({
+  model,
+  projectName,
+  now,
+  hasFilters = false,
+  onOpenBay,
+  onRenameBay,
+  onResetFilters,
+  onAutoLabelBays,
+  autoLabelBusy = false,
+  autoLabelSource,
+}: GoalsViewProps) {
   const [editing, setEditing] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
@@ -510,6 +524,20 @@ export function GoalsView({ model, projectName, now, hasFilters = false, onOpenB
     <div className="ff-view-head">
       <h2 id="ff-h-goals">Goals</h2>
       <span className="ff-sub">{model.visibleTasks.length} matching tasks across {model.allBays.length} bays ({projectName}).</span>
+      {(onAutoLabelBays || autoLabelSource) && <div className="ff-goals-head-actions">
+        {autoLabelSource && <span className="ff-chip" title={`Bay labels from ${autoLabelSource}`}>{autoLabelSource}</span>}
+        {onAutoLabelBays && <button
+          type="button"
+          className="ff-btn sm"
+          aria-label="Auto-label bays"
+          aria-busy={autoLabelBusy || undefined}
+          disabled={autoLabelBusy || model.allBays.length === 0}
+          onClick={onAutoLabelBays}
+        >
+          <Sparkles size={13} aria-hidden="true" />
+          <span>{autoLabelBusy ? 'Labeling…' : 'Auto-label bays'}</span>
+        </button>}
+      </div>}
     </div>
 
     {model.allBays.length === 0 ? (
@@ -547,6 +575,8 @@ export function GoalsView({ model, projectName, now, hasFilters = false, onOpenB
           <span><b>{bay.working}</b> working</span>
           <span><b>{bay.done}</b> done</span>
         </div>
+
+        {bay.summary && <p className="ff-goal-summary">{bay.summary}</p>}
 
         <div className="ff-micro-bar">
           {STATIONS.map(st => {

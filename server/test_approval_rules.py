@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 import approval
 import approval_rules
+import command_auto
 import file_lock
 import paths
 
@@ -52,6 +53,8 @@ class ApprovalRulesFixture(unittest.TestCase):
         self.enterContext(patch.object(paths, 'CONFIG', self.root))
         self.enterContext(patch.object(file_lock, '_SKIP', set()))
         self.enterContext(patch.object(file_lock, '_WARNED', set()))
+        approval_rules.OBSERVER.reset()
+        self.addCleanup(approval_rules.OBSERVER.reset)
 
     def last_response(self, handler):
         self.assertEqual(len(handler.responses), 1)
@@ -1035,6 +1038,346 @@ class PersistenceTests(ApprovalRulesFixture):
 
         self.assertGreaterEqual(len(closed_fds), 1)
         self.assertEqual(list(self.command_dir.glob('.approval_rules-*.tmp')), [])
+
+
+class ApprovalObserverTests(ApprovalRulesFixture):
+    def _entry(
+        self,
+        *,
+        pane='%7',
+        thread='thr-1',
+        project='tether',
+        approval_id='appr-1',
+        tool='Bash',
+        command='pytest -q server/',
+        state='Approval',
+        extra_entry=None,
+        extra_approval=None,
+    ):
+        appr = {}
+        if approval_id is not None:
+            appr['id'] = approval_id
+        if tool is not None:
+            appr['tool'] = tool
+        if command is not None:
+            appr['command'] = command
+        if extra_approval:
+            appr.update(extra_approval)
+        entry = {
+            'id': pane,
+            'thread': thread,
+            'state': state,
+            'approval': appr,
+        }
+        if project is not None:
+            entry['project'] = project
+        if extra_entry:
+            entry.update(extra_entry)
+        return entry
+
+    def test_off_by_default_and_no_enabled_rules_fast_path_is_noop(self):
+        respond = Mock()
+        audit = Mock()
+        auto_log = Mock()
+        entries = [self._entry()]
+
+        # 1. Missing store file: returns [] and does not create store dir.
+        self.assertEqual(
+            approval_rules.observe(entries, respond_fn=respond, audit_fn=audit, auto_log_fn=auto_log, now=1700000000),
+            [],
+        )
+        self.assertFalse(self.command_dir.exists())
+        respond.assert_not_called()
+        audit.assert_not_called()
+        auto_log.assert_not_called()
+
+        # 2. Rule exists, but global toggle is still False.
+        rule = approval_rules.add_rule('tether', 'Bash', 'pytest *', 'Allow once')
+        self.assertEqual(
+            approval_rules.observe(entries, respond_fn=respond, audit_fn=audit, auto_log_fn=auto_log, now=1700000001),
+            [],
+        )
+        respond.assert_not_called()
+        auto_log.assert_not_called()
+
+        # 3. Globally enabled, but the only rule is disabled.
+        approval_rules.set_global_enabled(True)
+        approval_rules.toggle_rule(rule['id'], enabled=False)
+        self.assertEqual(
+            approval_rules.observe(entries, respond_fn=respond, audit_fn=audit, auto_log_fn=auto_log, now=1700000002),
+            [],
+        )
+        respond.assert_not_called()
+
+        # 4. Globally enabled with empty rules list.
+        approval_rules.delete_rule(rule['id'])
+        self.assertEqual(
+            approval_rules.observe(entries, respond_fn=respond, audit_fn=audit, auto_log_fn=auto_log, now=1700000003),
+            [],
+        )
+        respond.assert_not_called()
+
+        # 5. Corrupt store fails closed cleanly without raising.
+        self.store_file.write_text('{corrupt json', encoding='utf-8')
+        self.assertEqual(
+            approval_rules.observe(entries, respond_fn=respond, audit_fn=audit, auto_log_fn=auto_log, now=1700000004),
+            [],
+        )
+        respond.assert_not_called()
+
+    def test_skips_sleeping_showwhole_missing_fields_and_reserved_actions(self):
+        approval_rules.add_rule('tether', 'Bash', 'pytest *', 'Allow once')
+        approval_rules.add_rule('tether', 'Bash', 'git push *', 'Yes')
+        approval_rules.set_global_enabled(True)
+
+        entries = [
+            # Sleeping variants
+            self._entry(pane='%1', approval_id='a-sleep-1', state='sleeping'),
+            self._entry(pane='%2', approval_id='a-sleep-2', state='Asleep'),
+            self._entry(pane='%3', approval_id='a-sleep-3', extra_entry={'sleeping': True}),
+            self._entry(pane='%4', approval_id='a-sleep-4', state='', extra_entry={'status': {'state': 'sleeping'}}),
+            # B1391 safety: showWhole Antigravity full-card prompts MUST NEVER be auto-answered
+            self._entry(pane='%5', approval_id='a-whole-1', extra_approval={'showWhole': True}),
+            {
+                'id': '%6',
+                'project': 'tether',
+                'status': {'approval': {'id': 'a-whole-2', 'tool': 'Bash', 'command': 'pytest -q', 'showWhole': True}},
+            },
+            # Explicitly non-actionable or unverified prompts
+            self._entry(pane='%7', approval_id='a-unact', extra_approval={'actionable': False}),
+            self._entry(pane='%8', approval_id='a-unver', extra_approval={'screen_verified': False}),
+            # Missing approval / id / tool / command_text / pane
+            {'id': '%9', 'project': 'tether'},
+            {'id': '%10', 'project': 'tether', 'approval': 'not-a-dict'},
+            self._entry(pane='%11', approval_id=None),
+            self._entry(pane='%12', approval_id='a-notool', tool=''),
+            self._entry(pane='%13', approval_id='a-nocmd', command='   '),
+            {'project': 'tether', 'approval': {'id': 'a-nopane', 'tool': 'Bash', 'command': 'pytest -q'}},
+            # Reserved action and shell chaining must still be blocked
+            self._entry(pane='%14', approval_id='a-res', command='git push --force origin main'),
+            self._entry(pane='%15', approval_id='a-chain', command='pytest -q && whoami'),
+            'not-a-dict-entry',
+        ]
+
+        respond = Mock()
+        audit = Mock()
+        auto_log = Mock()
+        events = approval_rules.observe(entries, respond_fn=respond, audit_fn=audit, auto_log_fn=auto_log, now=1700000010)
+
+        self.assertEqual(events, [])
+        respond.assert_not_called()
+        audit.assert_not_called()
+        auto_log.assert_not_called()
+        self.assertTrue(all(r['hits'] == 0 for r in approval_rules.load_state()['rules']))
+
+    def test_logs_conflict_once_without_acting(self):
+        r1 = approval_rules.add_rule('tether', 'Bash', 'git status', 'Yes')
+        r2 = approval_rules.add_rule('*', 'Bash', 'git *', 'Allow once')
+        approval_rules.set_global_enabled(True)
+
+        entry = self._entry(pane='%12', thread='thr-c', approval_id='appr-conflict', command='git status -s')
+        respond = Mock()
+        audit = Mock()
+
+        first = approval_rules.observe(
+            [entry],
+            respond_fn=respond,
+            audit_fn=audit,
+            auto_log_fn=command_auto.record,
+            now=1700000020,
+        )
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first[0]['status'], 'conflict')
+        self.assertEqual(first[0]['pane'], '%12')
+        self.assertEqual(first[0]['rules'], [r1['id'], r2['id']])
+        respond.assert_not_called()
+        audit.assert_not_called()
+        self.assertTrue(all(r['hits'] == 0 for r in approval_rules.load_state()['rules']))
+
+        # Repeated monitor tick with the same prompt must NOT double-log or act
+        second = approval_rules.observe(
+            [entry],
+            respond_fn=respond,
+            audit_fn=audit,
+            auto_log_fn=command_auto.record,
+            now=1700000022,
+        )
+        self.assertEqual(second, [])
+        respond.assert_not_called()
+
+        log = command_auto.read_events()
+        self.assertEqual(len(log['entries']), 1)
+        logged = log['entries'][0]
+        self.assertEqual(logged['task'], '%12')
+        self.assertEqual(logged['summary'], 'Skipped conflicting rules for Bash')
+        self.assertEqual(logged['rule'], f"{r1['id']},{r2['id']}")
+        self.assertEqual(logged['status'], 'conflict')
+
+    def test_auto_answers_single_verified_match_once_increments_hits_and_logs_to_command_auto(self):
+        rule = approval_rules.add_rule('tether', 'Bash', 'pytest *', 'Allow once')
+        approval_rules.set_global_enabled(True)
+
+        # Exercise `key`, `detail`, and `label` extraction fallbacks as well
+        entry = {
+            'id': '%7',
+            'thread': 'thr-1',
+            'label': 'tether:worker',
+            'state': 'Approval',
+            'approval': {
+                'key': 'appr-key-1',
+                'tool': 'Bash',
+                'detail': 'pytest -q server/',
+            },
+        }
+        respond = Mock()
+        audit = Mock()
+
+        first = approval_rules.observe(
+            [entry],
+            respond_fn=respond,
+            audit_fn=audit,
+            auto_log_fn=command_auto.record,
+            now=1700000030,
+        )
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first[0]['status'], 'applied')
+        self.assertEqual(first[0]['approval_id'], 'appr-key-1')
+        self.assertEqual(first[0]['rule_id'], rule['id'])
+        respond.assert_called_once_with(entry, 'Allow once', 'appr-key-1')
+        audit.assert_called_once()
+        self.assertEqual(audit.call_args.args[0], 'approval.approve')
+        self.assertEqual(approval_rules.load_state()['rules'][0]['hits'], 1)
+
+        log = command_auto.read_events()
+        self.assertEqual(len(log['entries']), 1)
+        logged = log['entries'][0]
+        self.assertEqual(logged['task'], '%7')
+        self.assertEqual(logged['summary'], 'Auto-answered Bash: pytest -q server/')
+        self.assertEqual(logged['rule'], 'Bash:pytest *')
+        self.assertEqual(logged['status'], 'applied')
+        self.assertEqual(log['today_count'], 1)
+
+        # Repeated 2-second monitor ticks MUST deduplicate (no double-answer, no extra hit, no extra log)
+        for tick_now in (1700000032, 1700000034):
+            self.assertEqual(
+                approval_rules.observe(
+                    [entry],
+                    respond_fn=respond,
+                    audit_fn=audit,
+                    auto_log_fn=command_auto.record,
+                    now=tick_now,
+                ),
+                [],
+            )
+        self.assertEqual(respond.call_count, 1)
+        self.assertEqual(audit.call_count, 1)
+        self.assertEqual(approval_rules.load_state()['rules'][0]['hits'], 1)
+        self.assertEqual(len(command_auto.read_events()['entries']), 1)
+
+        # A new approval_id on the same pane/thread IS answered
+        entry_next = self._entry(pane='%7', thread='thr-1', approval_id='appr-key-2', command='pytest -v')
+        res_next = approval_rules.observe(
+            [entry_next],
+            respond_fn=respond,
+            audit_fn=audit,
+            auto_log_fn=command_auto.record,
+            now=1700000036,
+        )
+        self.assertEqual(len(res_next), 1)
+        self.assertEqual(respond.call_count, 2)
+        self.assertEqual(approval_rules.load_state()['rules'][0]['hits'], 2)
+
+        # Same approval_id on a different thread IS also a distinct key
+        entry_new_thread = self._entry(pane='%7', thread='thr-2', approval_id='appr-key-2', command='pytest -v')
+        res_thread = approval_rules.observe(
+            [entry_new_thread],
+            respond_fn=respond,
+            audit_fn=audit,
+            auto_log_fn=command_auto.record,
+            now=1700000038,
+        )
+        self.assertEqual(len(res_thread), 1)
+        self.assertEqual(respond.call_count, 3)
+        self.assertEqual(approval_rules.load_state()['rules'][0]['hits'], 3)
+
+    def test_survives_respond_fn_error_logs_failed_and_continues_loop(self):
+        approval_rules.add_rule('tether', 'Bash', 'pytest *', 'Yes')
+        approval_rules.set_global_enabled(True)
+
+        bad_entry = self._entry(pane='%20', approval_id='appr-fail', command='pytest tests/a.py')
+        good_entry = self._entry(pane='%21', approval_id='appr-ok', command='pytest tests/b.py')
+        calls = []
+
+        def flaky_respond(entry, choice, approval_id):
+            calls.append((entry['id'], choice, approval_id))
+            if entry['id'] == '%20':
+                raise RuntimeError('terminal busy')
+
+        audit = Mock()
+        with self.assertLogs(approval_rules.LOG, level='WARNING'):
+            events = approval_rules.observe(
+                [bad_entry, good_entry],
+                respond_fn=flaky_respond,
+                audit_fn=audit,
+                auto_log_fn=command_auto.record,
+                now=1700000040,
+            )
+
+        self.assertEqual([e['status'] for e in events], ['failed', 'applied'])
+        self.assertEqual(calls, [('%20', 'Yes', 'appr-fail'), ('%21', 'Yes', 'appr-ok')])
+        # Hit counter and audit only fire for the succeeded response
+        self.assertEqual(approval_rules.load_state()['rules'][0]['hits'], 1)
+        audit.assert_called_once()
+
+        log = command_auto.read_events()
+        statuses = {e['task']: e['status'] for e in log['entries']}
+        self.assertEqual(statuses, {'%20': 'failed', '%21': 'applied'})
+        self.assertEqual(log['today_count'], 1)
+
+        # Next tick does not hammer the failed prompt again
+        again = approval_rules.observe(
+            [bad_entry],
+            respond_fn=flaky_respond,
+            audit_fn=audit,
+            auto_log_fn=command_auto.record,
+            now=1700000042,
+        )
+        self.assertEqual(again, [])
+        self.assertEqual(len(calls), 2)
+
+    def test_bounded_seen_set_evicts_oldest_and_reset_clears(self):
+        approval_rules.add_rule('tether', 'Bash', 'pytest *', 'Deny')
+        approval_rules.set_global_enabled(True)
+        self.assertEqual(approval_rules.ApprovalObserver.MAX_SEEN, 500)
+
+        observer = approval_rules.ApprovalObserver(max_seen=3)
+        respond = Mock()
+        audit = Mock()
+
+        for idx in range(5):
+            entry = {
+                'id': '%30',
+                'session_name': 'tether',
+                'approval': {'id': f'a-{idx}', 'tool': 'Bash', 'prompt': f'pytest test_{idx}.py'},
+            }
+            events = observer.observe([entry], respond_fn=respond, audit_fn=audit, now=1700000050 + idx)
+            self.assertEqual(len(events), 1)
+
+        self.assertEqual(len(observer._seen), 3)
+        self.assertNotIn(('%30', '', 'a-0'), observer._seen)
+        self.assertNotIn(('%30', '', 'a-1'), observer._seen)
+        self.assertIn(('%30', '', 'a-4'), observer._seen)
+        # Deny choice maps to approval.deny audit kind
+        self.assertEqual(audit.call_args.args[0], 'approval.deny')
+
+        observer.reset()
+        self.assertEqual(len(observer._seen), 0)
+        res_after_reset = observer.observe(
+            [self._entry(pane='%30', thread='', approval_id='a-4', command='pytest test_4.py')],
+            respond_fn=respond,
+            now=1700000060,
+        )
+        self.assertEqual(len(res_after_reset), 1)
 
 
 if __name__ == '__main__':

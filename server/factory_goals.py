@@ -16,25 +16,34 @@ import stat
 from tempfile import NamedTemporaryFile
 import threading
 import time
+import unicodedata
 
 try:
-    from . import file_lock, paths
+    from . import factory_labels, file_lock, paths
 except ImportError:
+    import factory_labels
     import file_lock
     import paths
 
 
 PATH = '/mobile/api/factory/goals'
 MAX_NAME = 48
+MAX_SUMMARY = 120
+MAX_SOURCE = 32
 MAX_OVERRIDES = 500
 MAX_ID = 128
 MAX_PROJECT = 64
-MAX_BODY = 16 * 1024
+MAX_BODY = 256 * 1024
 MAX_FILE_BYTES = 1024 * 1024
 
-ACTIONS = ('rename', 'reset_rename', 'move', 'remove_move', 'create_bay', 'delete_bay')
-STATE_KEYS = frozenset({'version', 'renames', 'moves', 'custom_bays', 'updated_at'})
+ACTIONS = (
+    'rename', 'reset_rename', 'move', 'remove_move', 'create_bay', 'delete_bay',
+    'suggest_labels', 'apply_ai_labels', 'clear_ai_labels',
+)
+STATE_KEYS = frozenset({'version', 'renames', 'moves', 'custom_bays', 'ai_labels', 'updated_at'})
+_LEGACY_STATE_KEYS = frozenset({'version', 'renames', 'moves', 'custom_bays', 'updated_at'})
 CUSTOM_BAY_KEYS = frozenset({'name', 'project'})
+AI_LABEL_KEYS = frozenset({'name', 'summary', 'source', 'updated_at'})
 _ACTION_KEYS = {
     'rename': frozenset({'action', 'bay_id', 'name', 'version'}),
     'reset_rename': frozenset({'action', 'bay_id', 'version'}),
@@ -42,11 +51,15 @@ _ACTION_KEYS = {
     'remove_move': frozenset({'action', 'task_id', 'version'}),
     'create_bay': frozenset({'action', 'name', 'project', 'version'}),
     'delete_bay': frozenset({'action', 'bay_id', 'version'}),
+    'suggest_labels': frozenset({'action', 'bays', 'agent', 'version'}),
+    'apply_ai_labels': frozenset({'action', 'labels', 'clear_bay_ids', 'version'}),
+    'clear_ai_labels': frozenset({'action', 'bay_ids', 'version'}),
 }
 
 BAY_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9:._-]{0,127}')
 TASK_ID = re.compile(r'%[0-9]{1,19}|[A-Za-z0-9][A-Za-z0-9:._-]{0,127}')
 PROJECT_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
+SOURCE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,31}')
 
 STORE_DIR_NAME = 'command'
 STORE_FILE_NAME = 'groups.json'
@@ -123,6 +136,7 @@ def _empty_state():
         'renames': {},
         'moves': {},
         'custom_bays': {},
+        'ai_labels': {},
         'updated_at': 0,
     }
 
@@ -133,6 +147,7 @@ def _copy_state(state):
         'renames': dict(state['renames']),
         'moves': dict(state['moves']),
         'custom_bays': {bay_id: dict(meta) for bay_id, meta in state['custom_bays'].items()},
+        'ai_labels': {bay_id: dict(meta) for bay_id, meta in state['ai_labels'].items()},
         'updated_at': state['updated_at'],
     }
 
@@ -176,8 +191,89 @@ def _clean_version(value):
     return value
 
 
+def _clean_summary(value):
+    if not isinstance(value, str) or len(value) > MAX_SUMMARY * 4 or _has_control_chars(value):
+        raise GoalError(f'Summary must be 1 to {MAX_SUMMARY} printable characters.')
+    cleaned = ' '.join(value.split())
+    if not 1 <= len(cleaned) <= MAX_SUMMARY:
+        raise GoalError(f'Summary must be 1 to {MAX_SUMMARY} printable characters.')
+    return cleaned
+
+
+def _clean_source(value):
+    if not isinstance(value, str) or len(value) > MAX_SOURCE or not SOURCE_ID.fullmatch(value):
+        raise GoalError('Invalid AI label source.')
+    return value
+
+
+def _sanitize_ai_text(value, max_len, field_name):
+    if not isinstance(value, str):
+        raise GoalError(f'AI label {field_name} must be a non-empty string.')
+    text = factory_labels._ANSI_RE.sub(' ', value[:max(max_len * 16, 4096)])
+    chars = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat in ('Cf', 'Co', 'Cs'):
+            continue
+        if cat in ('Cc', 'Zl', 'Zp') or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F:
+            chars.append(' ')
+        else:
+            chars.append(ch)
+    cleaned = ' '.join(''.join(chars).split())[:max_len].rstrip()
+    if not cleaned:
+        raise GoalError(f'AI label {field_name} must be 1 to {max_len} printable characters.')
+    return cleaned
+
+
+def _sanitize_ai_label(entry):
+    if not isinstance(entry, dict):
+        raise GoalError('Invalid AI label entry.')
+    extra = entry.keys() - AI_LABEL_KEYS
+    if extra:
+        raise GoalError(f'Unknown AI label field: {sorted(extra)[0]}.')
+    name = _sanitize_ai_text(entry.get('name'), MAX_NAME, 'name')
+    summary = _sanitize_ai_text(entry.get('summary'), MAX_SUMMARY, 'summary')
+    raw_source = entry.get('source', 'rules')
+    if isinstance(raw_source, str):
+        raw_source = raw_source.strip()
+    source = _clean_source(raw_source)
+    raw_ts = entry.get('updated_at')
+    if raw_ts is None:
+        updated_at = None
+    elif type(raw_ts) is int and raw_ts >= 0:
+        updated_at = raw_ts if raw_ts > 0 else None
+    else:
+        raise GoalError('Invalid AI label updated_at.')
+    return {
+        'name': name,
+        'summary': summary,
+        'source': source,
+        'updated_at': updated_at,
+    }
+
+
+def _clean_bay_id_list(value, field_name='bay_ids'):
+    if value is None:
+        return None
+    if not isinstance(value, (list, tuple, set, frozenset)):
+        raise GoalError(f'{field_name} must be a list of bay IDs.')
+    if len(value) > MAX_OVERRIDES:
+        raise GoalError(f'At most {MAX_OVERRIDES} bay IDs are allowed.')
+    cleaned = []
+    seen = set()
+    for item in value:
+        bay_id = _clean_bay_id(item)
+        if bay_id not in seen:
+            seen.add(bay_id)
+            cleaned.append(bay_id)
+    return cleaned
+
+
 def _validate_loaded_state(data):
-    if not isinstance(data, dict) or set(data.keys()) != STATE_KEYS:
+    if not isinstance(data, dict):
+        raise ValueError('Invalid goals schema keys.')
+    keys = set(data.keys())
+    if keys != STATE_KEYS and keys != _LEGACY_STATE_KEYS:
         raise ValueError('Invalid goals schema keys.')
     version = data['version']
     updated_at = data['updated_at']
@@ -189,9 +285,12 @@ def _validate_loaded_state(data):
     raw_renames = data['renames']
     raw_moves = data['moves']
     raw_custom = data['custom_bays']
-    if not (isinstance(raw_renames, dict) and isinstance(raw_moves, dict) and isinstance(raw_custom, dict)):
+    raw_ai_labels = data.get('ai_labels', {})
+    if not (isinstance(raw_renames, dict) and isinstance(raw_moves, dict)
+            and isinstance(raw_custom, dict) and isinstance(raw_ai_labels, dict)):
         raise ValueError('Invalid goals maps.')
-    if len(raw_renames) > MAX_OVERRIDES or len(raw_moves) > MAX_OVERRIDES or len(raw_custom) > MAX_OVERRIDES:
+    if (len(raw_renames) > MAX_OVERRIDES or len(raw_moves) > MAX_OVERRIDES
+            or len(raw_custom) > MAX_OVERRIDES or len(raw_ai_labels) > MAX_OVERRIDES):
         raise ValueError('Goals store exceeds maximum overrides.')
 
     renames = {}
@@ -212,11 +311,27 @@ def _validate_loaded_state(data):
             'project': _clean_project(meta['project']),
         }
 
+    ai_labels = {}
+    for bay_id, meta in raw_ai_labels.items():
+        clean_id = _clean_bay_id(bay_id)
+        if not isinstance(meta, dict) or set(meta.keys()) != AI_LABEL_KEYS:
+            raise ValueError('Invalid ai_label entry.')
+        label_ts = meta['updated_at']
+        if type(label_ts) is not int or label_ts < 0:
+            raise ValueError('Invalid ai_label updated_at.')
+        ai_labels[clean_id] = {
+            'name': _clean_name(meta['name']),
+            'summary': _clean_summary(meta['summary']),
+            'source': _clean_source(meta['source']),
+            'updated_at': label_ts,
+        }
+
     return {
         'version': version,
         'renames': renames,
         'moves': moves,
         'custom_bays': custom_bays,
+        'ai_labels': ai_labels,
         'updated_at': updated_at,
     }
 
@@ -471,7 +586,7 @@ def create_bay(name, project='all', version=None):
         if len(state['custom_bays']) >= MAX_OVERRIDES:
             raise GoalError(f'At most {MAX_OVERRIDES} custom bays are allowed.')
         bay_id = f'custom::{secrets.token_hex(6)}'
-        while bay_id in state['custom_bays'] or bay_id in state['renames']:
+        while bay_id in state['custom_bays'] or bay_id in state['renames'] or bay_id in state['ai_labels']:
             bay_id = f'custom::{secrets.token_hex(6)}'
         state['custom_bays'][bay_id] = {'name': clean_name, 'project': clean_project}
         _commit(directory, dir_fd, state)
@@ -496,6 +611,7 @@ def delete_bay(bay_id, version=None):
         for task_id in cleared_moves:
             del state['moves'][task_id]
         state['renames'].pop(bay_id, None)
+        state['ai_labels'].pop(bay_id, None)
         _commit(directory, dir_fd, state)
         return {
             'state': _copy_state(state),
@@ -505,6 +621,105 @@ def delete_bay(bay_id, version=None):
                 'name': removed_bay['name'],
                 'project': removed_bay['project'],
             },
+        }
+
+
+def apply_ai_labels(labels, version=None, *, clear_bay_ids=None):
+    """Merge AI/rule labels into `state['ai_labels']` without ever modifying `state['renames']`.
+
+    Returns `{'state', 'applied', 'undo'}`.
+    """
+    if not isinstance(labels, dict):
+        raise GoalError('labels must be a JSON object.')
+    if len(labels) > MAX_OVERRIDES:
+        raise GoalError(f'At most {MAX_OVERRIDES} AI labels are allowed.')
+    expected = _clean_version(version)
+    clear_ids = _clean_bay_id_list(clear_bay_ids, 'clear_bay_ids')
+    sanitized = {}
+    for bay_id, entry in labels.items():
+        clean_id = _clean_bay_id(bay_id)
+        sanitized[clean_id] = _sanitize_ai_label(entry)
+
+    with _locked_write() as (directory, dir_fd):
+        state = _read_state_from_dir(dir_fd, strict_symlink=True)
+        _check_version(state, expected)
+
+        now = _now()
+        next_ai = {bid: dict(meta) for bid, meta in state['ai_labels'].items()}
+        removed = {}
+        if clear_ids:
+            for bid in clear_ids:
+                if bid in next_ai and bid not in sanitized:
+                    removed[bid] = next_ai.pop(bid)
+
+        applied = {}
+        previous = {}
+        added_ids = []
+        for bid, entry in sanitized.items():
+            old = state['ai_labels'].get(bid)
+            if old is not None and (old['name'], old['summary'], old['source']) == (
+                entry['name'], entry['summary'], entry['source']
+            ):
+                continue
+            final_entry = {
+                'name': entry['name'],
+                'summary': entry['summary'],
+                'source': entry['source'],
+                'updated_at': now if entry['updated_at'] is None else entry['updated_at'],
+            }
+            if old is not None:
+                previous[bid] = dict(old)
+            else:
+                added_ids.append(bid)
+            next_ai[bid] = final_entry
+            applied[bid] = dict(final_entry)
+
+        if len(next_ai) > MAX_OVERRIDES:
+            raise GoalError(f'At most {MAX_OVERRIDES} AI labels are allowed.')
+
+        if not applied and not removed:
+            return {'state': _copy_state(state), 'applied': {}, 'undo': None}
+
+        state['ai_labels'] = next_ai
+        _commit(directory, dir_fd, state)
+
+        restore = {**removed, **previous}
+        if restore and added_ids:
+            undo = {'action': 'apply_ai_labels', 'labels': restore, 'clear_bay_ids': added_ids}
+        elif restore:
+            undo = {'action': 'apply_ai_labels', 'labels': restore}
+        else:
+            undo = {'action': 'clear_ai_labels', 'bay_ids': added_ids}
+        return {
+            'state': _copy_state(state),
+            'applied': applied,
+            'undo': undo,
+        }
+
+
+def clear_ai_labels(bay_ids=None, version=None):
+    """Clear AI/rule labels for `bay_ids` (or all when `bay_ids is None`). Returns `{'state', 'undo'}`."""
+    expected = _clean_version(version)
+    target_ids = _clean_bay_id_list(bay_ids, 'bay_ids')
+    with _locked_write() as (directory, dir_fd):
+        state = _read_state_from_dir(dir_fd, strict_symlink=True)
+        _check_version(state, expected)
+        removed = {}
+        if target_ids is None:
+            if state['ai_labels']:
+                removed = {bid: dict(meta) for bid, meta in state['ai_labels'].items()}
+                state['ai_labels'].clear()
+        else:
+            for bid in target_ids:
+                prev = state['ai_labels'].pop(bid, None)
+                if prev is not None:
+                    removed[bid] = dict(prev)
+        if not removed:
+            return {'state': _copy_state(state), 'undo': None}
+        _commit(directory, dir_fd, state)
+        return {
+            'state': _copy_state(state),
+            'undo': {'action': 'apply_ai_labels', 'labels': removed},
         }
 
 
@@ -550,7 +765,33 @@ def _dispatch(body):
         return remove_move(body.get('task_id'), version=version)
     if action == 'create_bay':
         return create_bay(body.get('name'), project=body.get('project', 'all'), version=version)
-    return delete_bay(body.get('bay_id'), version=version)
+    if action == 'delete_bay':
+        return delete_bay(body.get('bay_id'), version=version)
+    if action == 'suggest_labels':
+        expected = _clean_version(version)
+        if 'bays' not in body:
+            raise GoalError('bays is required.')
+        try:
+            suggested = factory_labels.suggest_labels(body.get('bays'), agent=body.get('agent'))
+        except ValueError as exc:
+            raise GoalError(str(exc)) from None
+        persisted = apply_ai_labels(suggested['labels'], version=expected)
+        return {
+            'ok': True,
+            'state': persisted['state'],
+            'source': suggested['source'],
+            'applied': persisted['applied'],
+            'undo': persisted['undo'],
+        }
+    if action == 'apply_ai_labels':
+        persisted = apply_ai_labels(
+            body.get('labels'),
+            version=version,
+            clear_bay_ids=body.get('clear_bay_ids'),
+        )
+        return {'ok': True, **persisted}
+    cleared = clear_ai_labels(body.get('bay_ids'), version=version)
+    return {'ok': True, **cleared}
 
 
 def get(handler):

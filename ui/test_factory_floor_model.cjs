@@ -526,3 +526,67 @@ test('B577 raw sleeping panes and B1368 backgroundWait parity on WorkBoard items
   assert.ok(!workingOnly.visibleTasks.some(t => t.id === 'PAY-21'))
   assert.ok(workingOnly.visibleTasks.some(t => t.id === 'PAY-22'))
 })
+
+test('goalAiLabels populates bay name & summary while manual goalRenames always wins on bay name', () => {
+  const aiLabels = {
+    'tether::tether': {
+      name: 'Keyboard & Floor UI',
+      summary: '1 approval blocked on B288; B218 actively building.',
+      source: 'claude',
+    },
+    'payments::payments': {
+      name: 'Refunds & Webhooks',
+      summary: 'Refund retry awaits approval; 14 dead-letter events ready.',
+      source: 'rules',
+    },
+  }
+
+  // Without manual renames, AI labels supply both bay display name and summary.
+  const aiOnly = build({}, { goalAiLabels: aiLabels })
+  const tetherBay = aiOnly.allBays.find(b => b.id === 'tether::tether')
+  const payBay = aiOnly.allBays.find(b => b.id === 'payments::payments')
+  assert.ok(tetherBay && payBay)
+  assert.equal(tetherBay.name, 'Keyboard & Floor UI')
+  assert.equal(tetherBay.origName, 'Tether')
+  assert.equal(tetherBay.summary, '1 approval blocked on B288; B218 actively building.')
+  assert.equal(tetherBay.summarySource, 'claude')
+  assert.equal(payBay.name, 'Refunds & Webhooks')
+  assert.equal(payBay.origName, 'Payments')
+  assert.equal(payBay.summary, 'Refund retry awaits approval; 14 dead-letter events ready.')
+  assert.equal(payBay.summarySource, 'rules')
+
+  // Tasks inherit the AI bay name for chips and query search when not manually renamed.
+  const b218 = aiOnly.allTasks.find(t => t.id === 'B218')
+  assert.ok(b218)
+  assert.equal(b218.bayName, 'Keyboard & Floor UI')
+  const byAiName = build({ query: 'Keyboard & Floor UI' }, { goalAiLabels: aiLabels })
+  assert.ok(byAiName.visibleTasks.some(t => t.id === 'B218'))
+
+  // Manual goalRenames ALWAYS wins over goalAiLabels.name while keeping summary + summarySource intact.
+  const overridden = build({}, {
+    goalAiLabels: aiLabels,
+    goalRenames: { 'tether::tether': 'Manual Tether Name' },
+  })
+  const renamedTether = overridden.allBays.find(b => b.id === 'tether::tether')
+  const untouchedPay = overridden.allBays.find(b => b.id === 'payments::payments')
+  assert.ok(renamedTether && untouchedPay)
+  assert.equal(renamedTether.name, 'Manual Tether Name')
+  assert.equal(renamedTether.origName, 'Tether')
+  assert.equal(renamedTether.summary, '1 approval blocked on B288; B218 actively building.')
+  assert.equal(renamedTether.summarySource, 'claude')
+  assert.equal(overridden.allTasks.find(t => t.id === 'B218')?.bayName, 'Manual Tether Name')
+  assert.equal(untouchedPay.name, 'Refunds & Webhooks')
+  assert.equal(untouchedPay.summary, 'Refund retry awaits approval; 14 dead-letter events ready.')
+
+  // Blank or omitted AI name falls back cleanly to the default bay name while preserving summary.
+  const summaryOnly = build({}, {
+    goalAiLabels: {
+      'tether::tether': { name: '   ', summary: 'Summary without name override.', source: 'rules' },
+    },
+  })
+  const fallbackBay = summaryOnly.allBays.find(b => b.id === 'tether::tether')
+  assert.ok(fallbackBay)
+  assert.equal(fallbackBay.name, 'Tether')
+  assert.equal(fallbackBay.summary, 'Summary without name override.')
+  assert.equal(fallbackBay.summarySource, 'rules')
+})

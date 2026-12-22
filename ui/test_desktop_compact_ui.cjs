@@ -204,7 +204,7 @@ async function assertRailItems(rail, usageCount) {
         label.scrollWidth <= label.clientWidth && label.scrollHeight <= label.clientHeight }
   }))
   const labels = ['Home', 'Chats', 'Files', 'Terminals', 'More', 'Layout', 'Panels', 'Needs you',
-    'Backlog', 'Reminders', 'Board', 'Waiting', 'Running', ...Array(usageCount).fill('Used'), 'Settings']
+    'Backlog', 'Reminders', 'Board', 'Factory', 'Waiting', 'Running', ...Array(usageCount).fill('Used'), 'Settings']
   assert.deepEqual(items.map(item => item.label), labels)
   assert.deepEqual(items.filter(item => !(item.markGap > 0)), [], 'Every icon or meter must end above its label with space between them')
   assert.deepEqual(items.filter(item => item.width !== 54 || item.height !== 44 || !item.fits), [],
@@ -440,7 +440,7 @@ test('the 60 px desktop rail labels its destinations and opens More beside the r
   t.after(() => browser.close())
   if (process.env.SHOTS) await mkdir(SHOTS, { recursive: true })
   for (const overlay of [undefined, { left: 96, right: 118, height: 42 }]) {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, reducedMotion: 'reduce', serviceWorkers: 'block' })
+    const context = await browser.newContext({ viewport: { width: 1280, height: 768 }, reducedMotion: 'reduce', serviceWorkers: 'block' })
     try {
       const { page, errors } = await fixture(context, server, { overlay, replies: { usage: { codex: limits(84) } } })
       const rail = page.locator('.app-rail')
@@ -687,11 +687,11 @@ test('desktop rail owns workspace, tools, status and shortcuts', async t => {
   await visible(page.locator('.app-shell.screen-files'))
   await page.keyboard.press('Control+1')
 
-  await page.setViewportSize({ width: 1280, height: 720 })
+  await page.setViewportSize({ width: 1280, height: 768 })
   const scroll = rail.locator('.desktop-rail-scroll')
   await page.waitForFunction(() => {
     const scroller = document.querySelector('.desktop-rail-scroll')
-    return innerHeight === 720 && scroller.scrollHeight === scroller.clientHeight
+    return innerHeight === 768 && scroller.scrollHeight === scroller.clientHeight
   })
   await capture(page, 'rail-1280x720')
   const bottom = rail.locator('.desktop-rail-bottom')

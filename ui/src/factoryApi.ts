@@ -24,16 +24,38 @@ export interface FactoryCustomBay {
   project: string
 }
 
+export interface FactoryAiLabel {
+  name: string
+  summary: string
+  source: string
+  updated_at?: number
+}
+
+export interface BayLabelInput {
+  id: string
+  name: string
+  project: string
+  tasks: {
+    id: string
+    title: string
+    stage: string
+    blocked?: boolean
+    asking?: boolean
+    working?: boolean
+  }[]
+}
+
 export interface FactoryGoalsState {
   version: number
   renames: Record<string, string>
   moves: Record<string, string>
   custom_bays: Record<string, FactoryCustomBay>
+  ai_labels?: Record<string, FactoryAiLabel>
   updated_at?: number
 }
 
 export interface FactoryGoalUndo {
-  action: 'rename' | 'reset_rename' | 'move' | 'remove_move' | 'create_bay' | 'delete_bay'
+  action: 'rename' | 'reset_rename' | 'move' | 'remove_move' | 'create_bay' | 'delete_bay' | 'clear_ai_labels'
   bay_id?: string
   task_id?: string
   name?: string
@@ -44,6 +66,8 @@ export interface FactoryGoalsMutationResult {
   state: FactoryGoalsState
   bay_id?: string
   cleared_moves?: string[]
+  ai_labels?: Record<string, FactoryAiLabel>
+  source?: string
   undo: FactoryGoalUndo | null
 }
 
@@ -100,6 +124,26 @@ export function deleteFactoryBay(api: Api, bayId: string, version?: number): Pro
     bay_id: bayId,
     version,
   }))
+}
+
+export function suggestFactoryBayLabels(
+  api: Api,
+  bays: BayLabelInput[],
+  opts?: { agent?: string; version?: number },
+): Promise<FactoryGoalsMutationResult> {
+  return api<FactoryGoalsMutationResult>('factory/goals', {
+    action: 'suggest_labels',
+    bays,
+    ...(opts?.agent ? { agent: opts.agent } : {}),
+    ...(opts?.version !== undefined ? { version: opts.version } : {}),
+  })
+}
+
+export function clearFactoryAiLabels(api: Api, version?: number): Promise<FactoryGoalsMutationResult> {
+  return api<FactoryGoalsMutationResult>('factory/goals', {
+    action: 'clear_ai_labels',
+    ...(version !== undefined ? { version } : {}),
+  })
 }
 
 // ==================== OPERATION IDS & COMMAND ROUTER (`command/*`) ====================
@@ -223,6 +267,15 @@ export interface ExecuteResult {
   target?: RouteTarget
   candidates?: RouteTarget[]
   result?: unknown
+  started?: {
+    pane?: string
+    name?: string
+    agent?: string
+    place?: {
+      sessionName?: string
+      groupName?: string
+    }
+  }
 }
 
 export interface CommandHistoryRoute {
@@ -267,6 +320,23 @@ export interface ReceiptResult {
   receipt: CommandReceipt | null
 }
 
+export interface CommandAutoEntry {
+  id: string
+  at: number
+  task: string
+  summary: string
+  rule: string
+  status: string
+  undo?: unknown
+}
+
+export interface CommandAutoResponse {
+  entries: CommandAutoEntry[]
+  today_count: number
+  today_start?: number
+  zone?: string
+}
+
 export function routeServerCommand(
   api: Api,
   text: string,
@@ -300,6 +370,10 @@ export function recordCommandHistory(api: Api, entry: CommandRecordEntry, signal
 
 export function fetchCommandReceipt(api: Api, opId: string, signal?: AbortSignal): Promise<ReceiptResult> {
   return api<ReceiptResult>(`command/receipt?op=${encodeURIComponent(opId)}`, undefined, signal)
+}
+
+export function fetchCommandAuto(api: Api, signal?: AbortSignal): Promise<CommandAutoResponse> {
+  return api<CommandAutoResponse>('command/auto', undefined, signal)
 }
 
 // ==================== APPROVAL RULES (`approval-rules`) ====================

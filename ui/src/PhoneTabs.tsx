@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { AudioLines, Ellipsis, Folder, Globe, Home, Images, MessageCircle, SquareTerminal } from 'lucide-react'
+import { AudioLines, Ellipsis, Factory, Folder, Globe, Home, Images, MessageCircle, SquareTerminal } from 'lucide-react'
 import { ASSISTANT } from './assistant'
 import type { Screen } from './Rail'
 import './ExplorerPhone.css'
@@ -29,6 +29,7 @@ export interface PhoneNavigationProps {
   onScreen: (screen: Screen) => void
   onLive?: (event?: { currentTarget: Element | null }) => void
   onFriday?: () => void
+  onFactory?: () => void
   browser?: PhoneBrowser
 }
 
@@ -36,7 +37,7 @@ export function PhoneTabs(props: PhoneNavigationProps) {
   return <nav className="phone-tabbar" aria-label="Tether"><PhoneNavigation {...props} /></nav>
 }
 
-export function PhoneNavigation({ screen, waiting = 0, onScreen, onLive, onFriday, browser, rail = false }: PhoneNavigationProps & { rail?: boolean }) {
+export function PhoneNavigation({ screen, waiting = 0, onScreen, onLive, onFriday, onFactory, browser, rail = false }: PhoneNavigationProps & { rail?: boolean }) {
   const [moreTarget, setMoreTarget] = useState<Element | 'inline' | null>(null)
   const more = moreTarget !== null
   const moreButton = useRef<HTMLButtonElement>(null)
@@ -104,6 +105,10 @@ export function PhoneNavigation({ screen, waiting = 0, onScreen, onLive, onFrida
       {/* The assistant's page (B347), with its call button; without it, the call panel grows from the More tab. */}
       {(onFriday || onLive) && <button type="button" role="menuitem" onClick={() => choose(() => onFriday ? onFriday() : onLive?.({ currentTarget: moreButton.current }))}>
         <span className="phone-tab-icon"><AudioLines size={22} aria-hidden="true" /></span><span>{ASSISTANT}</span>
+      </button>}
+      {/* Tablet shows Factory directly on its rail, so only the phone More menu includes it. */}
+      {!rail && onFactory && <button type="button" role="menuitem" aria-label="Factory view" onClick={() => choose(onFactory)}>
+        <span className="phone-tab-icon"><Factory size={22} aria-hidden="true" /></span><span>Factory</span>
       </button>}
     </div>
   </>

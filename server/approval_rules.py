@@ -5,10 +5,12 @@ cross-process locked via file_lock.exclusive, updated atomically via os.replace
 without following symlinks).
 Off by default (`enabled: false`, `rules: []`). Zero third-party dependencies.
 """
+from collections import OrderedDict
 from contextlib import contextmanager
 import errno
 import fnmatch
 import json
+import logging
 import os
 import re
 import secrets
@@ -40,6 +42,8 @@ RESERVED_NOTE = (
 )
 
 _LOCK = threading.RLock()
+LOG = logging.getLogger(__name__)
+OBSERVER_MAX_SEEN = 500
 _LOCK_NAME = '.approval_rules.writer.lock'
 _STORE_NAME = 'approval_rules.json'
 _DIR_FLAGS = (
@@ -1333,3 +1337,307 @@ def post(handler, require_passkey=None, body=None):
         handler.respond(400, {'error': str(exc)})
     except OSError:
         handler.respond(503, {'error': 'Approval rules are unavailable.'})
+
+
+# ---- live background observer ----
+
+def _is_sleeping_entry(entry):
+    if entry.get('sleeping'):
+        return True
+    raw_state = entry.get('state')
+    if not isinstance(raw_state, str) or not raw_state.strip():
+        status = entry.get('status')
+        if isinstance(status, str):
+            raw_state = status
+        elif isinstance(status, dict):
+            raw_state = status.get('state')
+    return isinstance(raw_state, str) and raw_state.strip().lower() in ('sleeping', 'asleep')
+
+
+def _entry_pane(entry):
+    for field in ('id', 'pane'):
+        value = entry.get(field)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ''
+
+
+def _entry_thread(entry):
+    value = entry.get('thread')
+    if isinstance(value, str):
+        return value
+    return '' if value is None else str(value)
+
+
+def _entry_project(entry):
+    for field in ('project', 'session_name'):
+        value = entry.get(field)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    label = entry.get('label')
+    if isinstance(label, str) and label.strip():
+        return label.rsplit(':', 1)[0].strip()
+    return ''
+
+
+def _entry_approval(entry):
+    appr = entry.get('approval')
+    if isinstance(appr, dict):
+        return appr
+    status = entry.get('status')
+    if isinstance(status, dict) and isinstance(status.get('approval'), dict):
+        return status['approval']
+    return None
+
+
+def _is_show_whole(entry, approval_data):
+    if approval_data.get('showWhole'):
+        return True
+    status = entry.get('status')
+    if isinstance(status, dict):
+        nested = status.get('approval')
+        if isinstance(nested, dict) and nested.get('showWhole'):
+            return True
+    return False
+
+
+def _approval_id_of(approval_data):
+    for field in ('id', 'key'):
+        value = approval_data.get(field)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ''
+
+
+def _approval_tool(approval_data):
+    value = approval_data.get('tool')
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return ''
+
+
+def _approval_command_text(approval_data):
+    for field in ('command', 'detail', 'prompt', 'question'):
+        value = approval_data.get(field)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ''
+
+
+def _choice_is_deny(choice):
+    if not isinstance(choice, str):
+        return False
+    low = choice.strip().lower()
+    return (
+        low in ('no', 'deny', 'reject', 'cancel', 'decline')
+        or low.startswith(('no,', 'no ', 'deny ', 'reject '))
+    )
+
+
+class ApprovalObserver:
+    """Live background observer that auto-answers verified prompts only when explicitly enabled."""
+
+    MAX_SEEN = OBSERVER_MAX_SEEN
+
+    def __init__(self, *, max_seen=MAX_SEEN):
+        self._max_seen = max(1, int(max_seen))
+        self._lock = threading.Lock()
+        self._seen = OrderedDict()
+
+    def reset(self):
+        with self._lock:
+            self._seen.clear()
+
+    def _claim_key(self, key):
+        with self._lock:
+            if key in self._seen:
+                return False
+            while len(self._seen) >= self._max_seen:
+                self._seen.popitem(last=False)
+            self._seen[key] = True
+            return True
+
+    @staticmethod
+    def _call_auto_log(auto_log_fn, *, task, summary, rule, status):
+        if auto_log_fn is None:
+            return
+        try:
+            auto_log_fn(task=task, summary=summary, rule=rule, status=status)
+        except Exception as exc:
+            LOG.warning('Approval observer auto_log_fn failed: %s', exc)
+
+    def observe(self, entries, *, respond_fn, audit_fn=None, auto_log_fn=None, now=None):
+        """Evaluate live entries against enabled approval rules.
+
+        Off-by-default fast path: returns [] with zero side effects when rules are
+        globally disabled, unreadable, or no individual rule is enabled.
+        """
+        try:
+            state = load_state(strict=False)
+        except (OSError, ValueError):
+            return []
+        if state.get('enabled') is not True:
+            return []
+        rules = state.get('rules')
+        if not isinstance(rules, list) or not any(
+            isinstance(rule, dict) and rule.get('enabled') is True for rule in rules
+        ):
+            return []
+        if entries is None:
+            return []
+
+        moment = _now() if now is None else now
+        events = []
+
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if _is_sleeping_entry(entry):
+                continue
+            approval_data = _entry_approval(entry)
+            if not isinstance(approval_data, dict):
+                continue
+            approval_id = _approval_id_of(approval_data)
+            if not approval_id:
+                continue
+            # B1391 safety: Antigravity full-card prompts MUST NEVER be auto-answered.
+            if _is_show_whole(entry, approval_data):
+                continue
+            # Fail closed on explicitly non-actionable or unverified prompts.
+            if approval_data.get('actionable') is False or approval_data.get('screen_verified') is False:
+                continue
+            pane = _entry_pane(entry)
+            if not pane:
+                continue
+            tool = _approval_tool(approval_data)
+            command_text = _approval_command_text(approval_data)
+            if not tool or not command_text:
+                continue
+
+            thread = _entry_thread(entry)
+            key = (pane, thread, approval_id)
+            with self._lock:
+                if key in self._seen:
+                    continue
+
+            project = _entry_project(entry)
+            result = evaluate(project, tool, command_text, screen_verified=True, state=state)
+
+            if result.get('conflict'):
+                if not self._claim_key(key):
+                    continue
+                conflicting_ids = [str(rule_id) for rule_id in (result.get('rules') or []) if rule_id]
+                summary = f'Skipped conflicting rules for {tool}'[:500]
+                rule_label = (','.join(conflicting_ids) or 'conflict')[:200]
+                self._call_auto_log(
+                    auto_log_fn,
+                    task=pane[:200],
+                    summary=summary,
+                    rule=rule_label,
+                    status='conflict',
+                )
+                events.append({
+                    'status': 'conflict',
+                    'pane': pane,
+                    'thread': thread,
+                    'approval_id': approval_id,
+                    'project': project,
+                    'tool': tool,
+                    'rules': conflicting_ids,
+                    'summary': summary,
+                    'at': moment,
+                })
+                continue
+
+            if result.get('matched'):
+                rule = result['rule']
+                if not self._claim_key(key):
+                    continue
+                display_cmd = re.sub(r'[\r\n]+', ' ', command_text).strip()[:80]
+                rule_label = f"{rule['tool']}:{rule['pattern']}"[:200]
+                try:
+                    respond_fn(entry, rule['choice'], approval_id)
+                except Exception as exc:
+                    LOG.warning('Approval rule auto-answer failed for %s: %s', pane, exc)
+                    fail_summary = f'Failed to auto-answer {tool}: {display_cmd}'[:500]
+                    self._call_auto_log(
+                        auto_log_fn,
+                        task=pane[:200],
+                        summary=fail_summary,
+                        rule=rule_label,
+                        status='failed',
+                    )
+                    events.append({
+                        'status': 'failed',
+                        'pane': pane,
+                        'thread': thread,
+                        'approval_id': approval_id,
+                        'project': project,
+                        'tool': tool,
+                        'rule_id': rule['id'],
+                        'rule': rule_label,
+                        'choice': rule['choice'],
+                        'summary': fail_summary,
+                        'error': str(exc) or type(exc).__name__,
+                        'at': moment,
+                    })
+                    continue
+
+                try:
+                    record_hit(rule['id'])
+                except (OSError, ValueError) as exc:
+                    LOG.warning('Could not record hit for approval rule %s: %s', rule['id'], exc)
+
+                summary = f'Auto-answered {tool}: {display_cmd}'[:500]
+                self._call_auto_log(
+                    auto_log_fn,
+                    task=pane[:200],
+                    summary=summary,
+                    rule=rule_label,
+                    status='applied',
+                )
+                if audit_fn is not None:
+                    kind = 'approval.deny' if _choice_is_deny(rule['choice']) else 'approval.approve'
+                    try:
+                        audit_fn(
+                            kind,
+                            summary,
+                            project=project,
+                            pane=pane,
+                            thread=thread,
+                            rule_id=rule['id'],
+                            tool=tool,
+                            choice=rule['choice'],
+                            via='approval_rule',
+                        )
+                    except Exception as exc:
+                        LOG.warning('Approval rule audit_fn failed for %s: %s', pane, exc)
+                events.append({
+                    'status': 'applied',
+                    'pane': pane,
+                    'thread': thread,
+                    'approval_id': approval_id,
+                    'project': project,
+                    'tool': tool,
+                    'rule_id': rule['id'],
+                    'rule': rule_label,
+                    'choice': rule['choice'],
+                    'summary': summary,
+                    'at': moment,
+                })
+
+        return events
+
+
+OBSERVER = ApprovalObserver()
+
+
+def observe(entries, *, respond_fn, audit_fn=None, auto_log_fn=None, now=None):
+    """Run the module-level ApprovalObserver against live entries."""
+    return OBSERVER.observe(
+        entries,
+        respond_fn=respond_fn,
+        audit_fn=audit_fn,
+        auto_log_fn=auto_log_fn,
+        now=now,
+    )

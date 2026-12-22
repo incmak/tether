@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import socket
 import sqlite3
 import stat
@@ -1123,6 +1124,112 @@ def review_input_empty(entry):
     return input_draft(entry, strict=True) is None
 
 
+def _git_commit_message(repo, commit_hash):
+    """Return the full commit message for commit_hash in repo, or '' on any error."""
+    if not isinstance(repo, str) or not repo.strip() or not isinstance(commit_hash, str):
+        return ''
+    rev = commit_hash.strip()
+    if not rev or rev.startswith('-'):
+        return ''
+    try:
+        result = subprocess.run(
+            ['git', '-C', repo, 'log', '-1', '--format=%B', rev],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except Exception:
+        return ''
+    return result.stdout if result.returncode == 0 else ''
+
+
+def _deployed_lines():
+    """Return recent DEPLOYED.md text lines for finished-with-proof checks."""
+    lines = []
+    for item in factory.deployed():
+        if isinstance(item, str):
+            lines.append(item)
+        elif isinstance(item, dict) and isinstance(item.get('text'), str):
+            lines.append(item['text'])
+    return lines
+
+
+def _approval_observer_entries(entries, sampled_status):
+    """Lazily attach already-sampled status/approval/hold_epoch to loud entries with zero extra I/O."""
+    has_status = isinstance(sampled_status, dict) and bool(sampled_status)
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        status = sampled_status.get(entry.get('id')) if has_status else None
+        if isinstance(status, dict):
+            item = dict(entry, status=status)
+            if 'approval' not in item and isinstance(status.get('approval'), dict):
+                item['approval'] = status['approval']
+            if 'holdEpoch' in status and 'hold_epoch' not in item:
+                item['hold_epoch'] = status['holdEpoch']
+            yield item
+        else:
+            yield entry
+
+
+def _respond_approval_rule(entry, choice, approval_id):
+    """Answer a rule-matched permission prompt through _command_approval bound to approval_id."""
+    expected = {'approval_id': approval_id}
+    if isinstance(entry, dict):
+        hold_epoch = entry.get('hold_epoch')
+        if hold_epoch is None:
+            hold_epoch = entry.get('holdEpoch')
+        if hold_epoch is None and isinstance(entry.get('status'), dict):
+            hold_epoch = entry['status'].get('holdEpoch')
+        if hold_epoch is not None:
+            expected['hold_epoch'] = hold_epoch
+    token = re.sub(r'[.!]+$', '', choice.strip()).strip().casefold() if isinstance(choice, str) else ''
+    if token in ('allow once', 'allow_once'):
+        body = 'approve'
+    elif token in ('reject', 'cancel', 'decline'):
+        body = 'deny'
+    else:
+        body = choice
+    return _command_approval(entry, body, expected)
+
+
+def _observe_approval_rules(loud, sampled_status=None):
+    """Run approval_rules.OBSERVER against loud entries using already-sampled statuses."""
+    entries = _approval_observer_entries(loud, sampled_status) if sampled_status else loud
+    return approval_rules.OBSERVER.observe(
+        entries,
+        respond_fn=_respond_approval_rule,
+        audit_fn=audit.record,
+        auto_log_fn=command_auto.append_event,
+    )
+
+
+def _observe_command_auto(loud, *, approved_commits=None, now=None):
+    """Run command_auto.OBSERVER against reviewer-approved commits."""
+    threads_by_pane = {
+        entry['id']: entry.get('thread')
+        for entry in (loud or ())
+        if isinstance(entry, dict) and entry.get('id')
+    }
+
+    def has_open_ask(item):
+        pane = item.get('pane') if isinstance(item, dict) else None
+        if not pane:
+            return False
+        thread = item.get('thread') if item.get('thread') is not None else threads_by_pane.get(pane)
+        return bool(attention.STORE.ask(pane, thread))
+
+    commits = review_links.approved_commits() if approved_commits is None else approved_commits
+    return command_auto.OBSERVER.observe_finished(
+        loud,
+        commits,
+        git_msg_fn=_git_commit_message,
+        deployed_fn=_deployed_lines,
+        open_asks_fn=has_open_ask,
+        now=now,
+    )
+
+
 def monitor_notices():
     """Keep native quota notices even when the phone page is closed."""
     start_canary_fix = partial(canary_fix.start, folder_of=tab_folder, run=subprocess.run, lock=SEND_LOCK,
@@ -1173,6 +1280,14 @@ def monitor_notices():
                 notify(digest, False)
         except Exception as exc:  # Attention mode must never stop the monitor
             print(f'attention observe failed: {exc!r}', file=sys.stderr)
+        try:
+            _observe_approval_rules(loud, sampled_status)
+        except Exception as exc:  # Approval rules must never stop the monitor
+            print(f'approval rules observe failed: {exc!r}', file=sys.stderr)
+        try:
+            _observe_command_auto(loud)
+        except Exception as exc:  # Finished-with-proof observer must never stop the monitor
+            print(f'command auto observe failed: {exc!r}', file=sys.stderr)
         try:
             AGY_SANDBOX_WATCH.observe(entries, loud_panes={e['id'] for e in loud})
         except Exception as exc:  # post-start sandbox watch must never stop the monitor
@@ -1892,6 +2007,17 @@ def _check_pane_write(body, *, bind=False):
                 if entry is not None:
                     _check_tab_write(entry, body.get('thread'))
     return entries
+
+
+@contextmanager
+def pane_write(body=None, *, bind=False):
+    """Acquire SEND_LOCK and check pane transitions before writing to tmux."""
+    with SEND_LOCK:
+        token = LOCKED_ENTRIES.set(_check_pane_write(body, bind=bind) if isinstance(body, dict) else None)
+        try:
+            yield
+        finally:
+            LOCKED_ENTRIES.reset(token)
 
 
 CODEX_COMMAND = re.compile(r'\bcmd\s*:\s*("(?:[^"\\]|\\.)*")')
@@ -4131,6 +4257,44 @@ def _command_ask_action(live_entry, action):
     return {'ask': result if action != 'handled' and result else None, 'waiting': len(attention.STORE.waiting())}
 
 
+def _command_start(project, body, op_id=None):
+    """Start a new agent tab from Command Center in a matching session or General/Triage."""
+    req_id = (
+        op_id
+        if isinstance(op_id, str) and quick_tab.REQUEST.fullmatch(op_id)
+        else secrets.token_urlsafe(12)
+    )
+    proj = project.strip() if isinstance(project, str) else ''
+    proj_cf = proj.casefold()
+    with pane_write():
+        entries = current_sessions()
+        all_groups = quick_groups()
+        matched = None
+        if proj_cf and proj_cf != 'all':
+            matched = next(
+                (
+                    entry for entry in entries
+                    if quick_tab.usable(entry)
+                    and quick_tab.session_name(entry).casefold() == proj_cf
+                ),
+                None,
+            )
+        if matched is not None:
+            start_body = {
+                'request': req_id,
+                'session': matched['tmux_session'],
+                'group': '',
+                'message': body,
+            }
+        else:
+            start_body = {
+                'request': req_id,
+                'default': True,
+                'message': body,
+            }
+        return QUICK_STARTER.start(start_body, entries, all_groups, agent_folder)
+
+
 def _post_approval_rules(handler):
     """Parse POST /mobile/api/approval-rules and bind passkey verification to its exact payload."""
     try:
@@ -5262,6 +5426,7 @@ class Handler(BaseHTTPRequestHandler):
                     _command_ask_action,
                     write_auth_mod=write_auth,
                     history_mod=command_history,
+                    start_fn=_command_start,
                     approval_fn=_command_approval,
                 )
             return

@@ -12,6 +12,7 @@ Provides:
   (mode 0o600, `file_lock.exclusive`, max 500 lines) with HTTP GET handler at
   `/mobile/api/command/auto`.
 """
+from collections import OrderedDict
 from contextlib import contextmanager, suppress
 from datetime import datetime
 import errno
@@ -54,6 +55,7 @@ _DEPLOY_COMMIT = re.compile(r'(?<![A-Za-z0-9_/.-])([0-9a-fA-F]{7,64})(?![A-Za-z0
 _SHOTS_FIELD = re.compile(r'\s*·\s*Shots:.*$')
 _STAMP_ITEM = re.compile(r'([a-z][a-z-]*)\(([^()\n]+)\)')
 _NEGATIVE_STAMP_KINDS = frozenset({'none', 'not-checked'})
+_LOGGED_PROOF_RE = re.compile(r'\(([0-9a-fA-F]{7,64})\s+in\s+([^\r\n]+?)\)(?::|\s|$)')
 
 LOCK = threading.Lock()
 LOG = logging.getLogger(__name__)
@@ -546,6 +548,11 @@ def record(task, summary, rule, *, status='ok', undo=None, at=None, event_id=Non
     return append(payload)
 
 
+def append_event(task, summary, rule, *, status='ok', undo=None, at=None, event_id=None):
+    """Record one automation event into the bounded private auto-log store."""
+    return record(task, summary, rule, status=status, undo=undo, at=at, event_id=event_id)
+
+
 def read_events(*, limit=DEFAULT_LIMIT, task=None, rule=None, status=None, since=None, now=None):
     """Read recent automation events (newest first) and today's handled count."""
     if type(limit) is not int or limit <= 0:
@@ -621,3 +628,339 @@ def get(handler):
         handler.respond(503, {'error': 'Automation log is unavailable.'})
     else:
         handler.respond(200, result)
+
+
+# ---- live finished-with-proof background observer ----
+
+def _nonempty_str(value):
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return ''
+
+
+def _iter_approved_commits(approved_commits):
+    if approved_commits is None:
+        return []
+    if isinstance(approved_commits, dict):
+        if 'commit' in approved_commits or 'commit_hash' in approved_commits:
+            return [approved_commits]
+        flattened = []
+        for worker, reviewers in approved_commits.items():
+            if not isinstance(reviewers, dict):
+                continue
+            for reviewer, info in reviewers.items():
+                if not isinstance(info, dict):
+                    continue
+                item = dict(info)
+                item.setdefault('pane', worker)
+                item.setdefault('reviewer', reviewer)
+                flattened.append(item)
+        return flattened
+    return [item for item in approved_commits if isinstance(item, dict)]
+
+
+def _extract_item_repo(item):
+    repo = item.get('repo')
+    if isinstance(repo, str):
+        norm = _normalize_repo(repo)
+        if norm is not None:
+            return norm
+    elif isinstance(repo, dict):
+        for key in ('root', 'path', 'folder', 'name'):
+            value = repo.get(key)
+            if isinstance(value, str):
+                norm = _normalize_repo(value)
+                if norm is not None:
+                    return norm
+    folder = item.get('folder')
+    if isinstance(folder, str):
+        return _normalize_repo(folder)
+    return None
+
+
+def _item_task_ref(item, norm_commit):
+    for key in ('task', 'ref', 'pane'):
+        value = _nonempty_str(item.get(key))
+        if value:
+            return value
+    return norm_commit[:12]
+
+
+def _load_deploy_lines(deployed_fn):
+    if deployed_fn is None:
+        return []
+    try:
+        raw = deployed_fn()
+    except Exception as exc:
+        LOG.warning('deployed_fn failed; failing closed: %s', exc)
+        return []
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        return raw.splitlines()
+    try:
+        return [line for line in raw if isinstance(line, str)]
+    except TypeError:
+        return []
+
+
+def _find_deploy_line(deploy_lines, norm_commit):
+    fallback = None
+    for line in reversed(deploy_lines):
+        text = line.strip()
+        if not text or '\n' in text or '\r' in text:
+            continue
+        extracted = _extract_deploy_commit(text)
+        if extracted is None or not _commits_match(norm_commit, extracted):
+            continue
+        has_stamp = bool(stamp.FOUND.search(text))
+        if (not has_stamp) or has_positive_verified(text):
+            return text
+        if fallback is None:
+            fallback = text
+    return fallback
+
+
+def _extract_logged_proof_key(entry):
+    if not isinstance(entry, dict):
+        return None
+    summary = entry.get('summary')
+    if isinstance(summary, str):
+        match = _LOGGED_PROOF_RE.search(summary)
+        if match:
+            commit = _normalize_hash(match.group(1))
+            repo = _normalize_repo(match.group(2))
+            if commit and repo:
+                return (repo, commit)
+        commit_match = _DEPLOY_COMMIT.search(summary)
+        if commit_match:
+            commit = _normalize_hash(commit_match.group(1))
+            if commit:
+                return (None, commit)
+    task = entry.get('task')
+    if isinstance(task, str):
+        commit = _normalize_hash(task.strip())
+        if commit:
+            return (None, commit)
+    return None
+
+
+def _format_finished_summary(ref_or_commit, norm_repo, norm_commit, commit_message):
+    short_commit = norm_commit[:12]
+    subject = ''
+    for line in commit_message.splitlines():
+        stripped = line.strip()
+        if stripped:
+            subject = stripped
+            break
+    tag = f'({short_commit} in {norm_repo})'
+    if len(tag) <= 240:
+        if subject:
+            prefix = f'Finished with proof {tag}: '
+            return (prefix + subject)[:500].rstrip()
+        return f'Finished with proof: {ref_or_commit} {tag}'[:500].rstrip()
+    return f'Finished with proof: {ref_or_commit} ({short_commit})'[:500].rstrip()
+
+
+class FinishedObserver:
+    """Throttled background observer that detects and logs finished-with-proof commits once."""
+
+    INTERVAL = 30.0
+    MAX_SEEN = MAX_LINES
+
+    def __init__(self, *, interval=INTERVAL, max_seen=MAX_SEEN):
+        self.interval = float(interval)
+        self._max_seen = max(1, int(max_seen))
+        self._lock = threading.Lock()
+        self._last_run = None
+        self._seen = OrderedDict()
+        self._loaded_from_log = False
+
+    def reset(self):
+        with self._lock:
+            self._last_run = None
+            self._seen.clear()
+            self._loaded_from_log = False
+
+    def _remember_locked(self, key):
+        if key in self._seen:
+            self._seen.move_to_end(key)
+            return
+        while len(self._seen) >= self._max_seen:
+            self._seen.popitem(last=False)
+        self._seen[key] = True
+
+    def _is_seen_locked(self, norm_repo, norm_commit):
+        if (
+            (norm_repo, norm_commit) in self._seen
+            or (norm_repo, norm_commit[:12]) in self._seen
+            or (norm_repo, norm_commit[:7]) in self._seen
+        ):
+            return True
+        for seen_repo, seen_commit in self._seen:
+            if (seen_repo is None or seen_repo == norm_repo) and _commits_match(seen_commit, norm_commit):
+                return True
+        return False
+
+    def _ensure_seeded(self):
+        with self._lock:
+            if self._loaded_from_log:
+                return
+        try:
+            existing = read_events(limit=MAX_LINES, rule='finished_with_proof')
+        except (OSError, ValueError) as exc:
+            LOG.warning('Could not read existing automation log for finished dedup: %s', exc)
+            return
+        pairs = []
+        for entry in reversed(existing.get('entries') or []):
+            if entry.get('status') in FAILED_STATUSES:
+                continue
+            key = _extract_logged_proof_key(entry)
+            if key is not None:
+                pairs.append(key)
+        with self._lock:
+            for key in pairs:
+                self._remember_locked(key)
+            self._loaded_from_log = True
+
+    def observe_finished(
+        self,
+        entries,
+        approved_commits,
+        *,
+        git_msg_fn,
+        deployed_fn,
+        open_asks_fn=None,
+        newer_commit_fn=None,
+        now=None,
+    ):
+        """Inspect approved commits at most once per INTERVAL and record newly proven work."""
+        moment = _now() if now is None else float(now)
+        with self._lock:
+            if self._last_run is not None and (moment - self._last_run) < self.interval:
+                return []
+            self._last_run = moment
+
+        self._ensure_seeded()
+
+        items = _iter_approved_commits(approved_commits)
+        if not items:
+            return []
+
+        deploy_lines = None
+        logged = []
+
+        for item in items:
+            raw_commit = item.get('commit') if 'commit' in item else item.get('commit_hash')
+            norm_commit = _normalize_hash(raw_commit)
+            norm_repo = _extract_item_repo(item)
+            if norm_commit is None or norm_repo is None:
+                continue
+
+            with self._lock:
+                if self._is_seen_locked(norm_repo, norm_commit):
+                    continue
+
+            try:
+                commit_msg = git_msg_fn(norm_repo, norm_commit)
+            except Exception as exc:
+                LOG.warning('git_msg_fn failed for %s@%s: %s', norm_repo, norm_commit[:12], exc)
+                continue
+            if not isinstance(commit_msg, str) or not commit_msg.strip():
+                continue
+
+            if open_asks_fn is None:
+                open_ask = False
+            else:
+                try:
+                    open_ask = bool(open_asks_fn(item))
+                except Exception as exc:
+                    LOG.warning('open_asks_fn failed; failing closed: %s', exc)
+                    open_ask = True
+
+            if newer_commit_fn is None:
+                newer_commit = False
+            else:
+                try:
+                    newer_commit = bool(newer_commit_fn(norm_repo, norm_commit))
+                except Exception as exc:
+                    LOG.warning('newer_commit_fn failed; failing closed: %s', exc)
+                    newer_commit = True
+
+            deploy_required = item.get('deploy_required', False)
+            deploy_line = None
+            if deploy_required is not False:
+                if deploy_lines is None:
+                    deploy_lines = _load_deploy_lines(deployed_fn)
+                deploy_line = _find_deploy_line(deploy_lines, norm_commit)
+
+            reviewer_approved = item.get('reviewer_approved', True)
+            reviewer_commit = item.get('reviewer_commit', norm_commit)
+            reviewer_repo = item.get('reviewer_repo')
+            deploy_repo = item.get('deploy_repo')
+
+            proof = finished_with_proof(
+                commit_hash=norm_commit,
+                commit_message=commit_msg,
+                repo=norm_repo,
+                reviewer_approved=reviewer_approved,
+                reviewer_commit=reviewer_commit,
+                open_ask=open_ask,
+                deploy_required=deploy_required,
+                deploy_line=deploy_line,
+                newer_commit=newer_commit,
+                reviewer_repo=reviewer_repo,
+                deploy_repo=deploy_repo,
+            )
+            if proof['eligible'] is not True:
+                continue
+
+            with self._lock:
+                if self._is_seen_locked(norm_repo, norm_commit):
+                    continue
+                self._remember_locked((norm_repo, norm_commit))
+
+            ref_or_commit = _item_task_ref(item, norm_commit)
+            summary = _format_finished_summary(ref_or_commit, norm_repo, norm_commit, commit_msg)
+            try:
+                saved = append_event(
+                    task=ref_or_commit[:200],
+                    summary=summary,
+                    rule='finished_with_proof',
+                    status='seen',
+                )
+            except (OSError, ValueError) as exc:
+                LOG.warning('Could not record finished_with_proof event: %s', exc)
+                with self._lock:
+                    self._seen.pop((norm_repo, norm_commit), None)
+                continue
+            logged.append(saved)
+
+        return logged
+
+    observe = observe_finished
+
+
+OBSERVER = FinishedObserver()
+
+
+def observe_finished(
+    entries,
+    approved_commits,
+    *,
+    git_msg_fn,
+    deployed_fn,
+    open_asks_fn=None,
+    newer_commit_fn=None,
+    now=None,
+):
+    """Run the module-level FinishedObserver against approved commits."""
+    return OBSERVER.observe_finished(
+        entries,
+        approved_commits,
+        git_msg_fn=git_msg_fn,
+        deployed_fn=deployed_fn,
+        open_asks_fn=open_asks_fn,
+        newer_commit_fn=newer_commit_fn,
+        now=now,
+    )

@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode, type Ref } from 'react'
 import {
-  AudioLines, BellRing, Check, ClipboardList, Columns2, Columns3, Ellipsis, Folder,
+  AudioLines, BellRing, Check, ClipboardList, Columns2, Columns3, Ellipsis, Factory, Folder,
   FolderCog, Hand, Home, Images, Inbox, LayoutDashboard, LayoutGrid, LayoutTemplate, ListFilter, MessageCircle, PanelLeft, PanelsTopLeft,
   Rows2, Save, Settings, Square, SquareKanban, SquareSplitHorizontal, SquareSplitVertical, SquareTerminal, WifiOff,
 } from 'lucide-react'
@@ -75,6 +75,8 @@ interface RailProps {
   onBacklog: () => void
   reminders: { due: number; onOpen: () => void }
   work?: WorkLinks
+  onFactory?: () => void
+  factoryCount?: number
   usageOpen: boolean
   usageHidden: readonly string[]
   onUsage: () => void
@@ -252,7 +254,7 @@ function PanelsMenu({ at, workspace, desk, close }: { at: Anchor; workspace: Rai
 }
 
 export function Rail({ api, screen, desk, workspace, waiting, inboxCount, oldest, loading, error, sessions, selected,
-  onOpenPane, onScreen, onLive, layoutButton, onToggleInbox, onBacklog, reminders, work, usageOpen, usageHidden, onUsage, onSettings }: RailProps) {
+  onOpenPane, onScreen, onLive, layoutButton, onToggleInbox, onBacklog, reminders, work, onFactory, factoryCount, usageOpen, usageHidden, onUsage, onSettings }: RailProps) {
   const [menu, setMenu] = useState<{ kind: 'more' | 'layout' | 'panels' | 'running'; at: Anchor } | null>(null)
   const moreButton = useRef<HTMLButtonElement>(null)
   const close = () => setMenu(null)
@@ -317,6 +319,10 @@ export function Rail({ api, screen, desk, workspace, waiting, inboxCount, oldest
         {work && <button type="button" className="app-rail-button" aria-label={['Work board', work.asking && `${work.asking} need you`, work.open && `${work.open} open`].filter(Boolean).join(', ')}
           title="Work board" onClick={work.onOpen}>
           <Figure count={work.asking}><SquareKanban /></Figure><span className="desktop-rail-label">Board</span>
+        </button>}
+        {onFactory && <button type="button" className="app-rail-button" aria-label={factoryCount ? `Factory view, ${factoryCount} need you` : 'Factory view'}
+          title="Factory view" aria-haspopup="dialog" onClick={onFactory}>
+          <Figure count={factoryCount}><Factory /></Figure><span className="desktop-rail-label">Factory</span>
         </button>}
       </div>
       <div className="desktop-rail-bottom">

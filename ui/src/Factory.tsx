@@ -21,6 +21,7 @@ import type { Row } from './backlogItems'
 import { BACKLOG_PATH } from './backlogNews'
 import { useBackStep } from './backNav'
 import {
+  clearFactoryAiLabels,
   createFactoryBay,
   deleteFactoryBay,
   executeServerCommand,
@@ -33,10 +34,13 @@ import {
   renameFactoryBay,
   resetFactoryBayRename,
   routeServerCommand,
+  suggestFactoryBayLabels,
 } from './factoryApi'
 import type {
+  BayLabelInput,
   CommandRecordEntry,
   ExpectedTargetIdentity,
+  FactoryAiLabel,
   FactoryCustomBay,
   FactoryGoalUndo,
   FactoryGoalsState,
@@ -119,6 +123,8 @@ const ORDER: CommandLevel[] = ['queue', 'floor', 'goals', 'task']
 const DELIVERY_UNKNOWN = 'Delivery unknown. Open the tab to check.'
 const TAB_ASLEEP_MSG = 'Tab is asleep. Wake it first before sending.'
 const ACTION_WRITE_CMD = /^(?:(?:mark\s+)?(?:handled|later)[.!]*|start\s+\S[\s\S]*|new\s+task\s*:\s*\S[\s\S]*)$/i
+const MAX_LABEL_BAYS = 40
+const MAX_LABEL_TASKS = 24
 
 export interface FactoryProps {
   api: Api
@@ -166,6 +172,7 @@ interface PendingConfirm {
   targetHoldEpoch?: string | number | null
   targetAskId?: string | null
   targetApprovalId?: string | null
+  targetProject?: string
   routeKind?: string
   action?: 'handled' | 'later'
   focusedPane?: string | null
@@ -178,6 +185,7 @@ interface GoalsStoreState {
   renames: Record<string, string>
   moves: Record<string, string>
   custom_bays: Record<string, FactoryCustomBay>
+  ai_labels: Record<string, FactoryAiLabel>
   synced: boolean
 }
 
@@ -232,7 +240,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
-function extractGoalsState(raw: unknown): FactoryGoalsState | null {
+function extractGoalsState(raw: unknown): (FactoryGoalsState & { ai_labels: Record<string, FactoryAiLabel> }) | null {
   if (!isPlainObject(raw)) return null
   const candidate = isPlainObject(raw.state) ? raw.state : raw
   if (typeof candidate.version !== 'number' || !Number.isFinite(candidate.version)) return null
@@ -251,13 +259,79 @@ function extractGoalsState(raw: unknown): FactoryGoalsState | null {
       custom_bays[k] = { name: v.name, project: typeof v.project === 'string' ? v.project : 'all' }
     }
   }
+  const ai_labels: Record<string, FactoryAiLabel> = {}
+  if (isPlainObject(candidate.ai_labels)) {
+    for (const [k, v] of Object.entries(candidate.ai_labels)) {
+      if (isPlainObject(v) && typeof v.name === 'string' && typeof v.summary === 'string') {
+        ai_labels[k] = {
+          name: v.name,
+          summary: v.summary,
+          source: typeof v.source === 'string' && v.source.trim() ? v.source.trim() : 'rules',
+          updated_at: typeof v.updated_at === 'number' && Number.isFinite(v.updated_at) ? v.updated_at : undefined,
+        }
+      }
+    }
+  }
   return {
     version: Math.max(0, Math.floor(candidate.version)),
     renames,
     moves,
     custom_bays,
+    ai_labels,
     updated_at: typeof candidate.updated_at === 'number' ? candidate.updated_at : undefined,
   }
+}
+
+function startedTabLabel(
+  res: { started?: unknown; result?: unknown; body?: unknown },
+  fallback: string,
+): string {
+  const started = isPlainObject(res.started)
+    ? res.started
+    : isPlainObject(res.result)
+      ? (isPlainObject(res.result.started) ? res.result.started : res.result)
+      : null
+  const name = typeof started?.name === 'string' ? started.name.trim() : ''
+  const pane = typeof started?.pane === 'string' ? started.pane.trim() : ''
+  const body = typeof res.body === 'string' ? res.body.trim() : ''
+  return name || pane || body || fallback
+}
+
+function taskLabelUrgency(task: FloorTask): number {
+  if (task.ask?.kind === 'blocked') return 0
+  if (task.ask) return 1
+  if (task.stage === 'review') return 2
+  if (task.stage === 'building' || task.agents.some(a => a.state === 'working')) return 3
+  if (task.stage === 'ready') return 4
+  if (task.stage === 'triage') return 5
+  if (task.stage === 'hold') return 6
+  if (task.stage !== 'done') return 7
+  return 8
+}
+
+function serializeBaysForLabeling(
+  bays: FloorModel['allBays'],
+  manualRenames: Record<string, string>,
+): BayLabelInput[] {
+  return bays.slice(0, MAX_LABEL_BAYS).map(bay => {
+    const orderedTasks = bay.tasks.length > MAX_LABEL_TASKS
+      ? [...bay.tasks].sort((a, b) => taskLabelUrgency(a) - taskLabelUrgency(b)).slice(0, MAX_LABEL_TASKS)
+      : bay.tasks
+    const manual = Object.prototype.hasOwnProperty.call(manualRenames, bay.id) ? manualRenames[bay.id] : ''
+    return {
+      id: bay.id,
+      name: manual || bay.origName || bay.name,
+      project: bay.projectId || bay.projectName,
+      tasks: orderedTasks.map(task => ({
+        id: task.id,
+        title: task.title,
+        stage: task.stage ?? 'unsorted',
+        ...(task.ask?.kind === 'blocked' ? { blocked: true } : {}),
+        ...(task.ask?.kind === 'asks' ? { asking: true } : {}),
+        ...(task.agents.some(a => a.state === 'working') ? { working: true } : {}),
+      })),
+    }
+  })
 }
 
 function paneIdentity(pane: Pane | undefined): ExpectedTargetIdentity | undefined {
@@ -397,8 +471,12 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
     renames: loadRenames(),
     moves: {},
     custom_bays: {},
+    ai_labels: {},
     synced: false,
   }))
+  const [autoLabelBusy, setAutoLabelBusy] = useState(false)
+  const [autoLabelSource, setAutoLabelSource] = useState<string | undefined>(undefined)
+  const autoLabelBusyRef = useRef(false)
   const goalsStateRef = useRef(goalsState)
   const goalsSeqRef = useRef(0)
   useEffect(() => { goalsStateRef.current = goalsState }, [goalsState])
@@ -804,6 +882,7 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
       goalRenames: goalsState.renames,
       goalMoves: goalsState.moves,
       customBays: goalsState.custom_bays,
+      goalAiLabels: goalsState.ai_labels,
       now,
       zone,
     })
@@ -884,11 +963,11 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
     for (const [id, spec] of Object.entries(goalsState.custom_bays)) {
       if (!seen.has(id)) {
         seen.add(id)
-        list.push({ id, name: goalsState.renames[id] || spec.name })
+        list.push({ id, name: goalsState.renames[id] || goalsState.ai_labels[id]?.name || spec.name })
       }
     }
     return list
-  }, [model, goalsState.custom_bays, goalsState.renames])
+  }, [model, goalsState.custom_bays, goalsState.renames, goalsState.ai_labels])
 
   // Sync URL deep-link hash onto Factory's own history entry (registered after useBackStep below).
   const syncLevel: CommandLevel = model && level === 'task' && !activeTask ? 'floor' : level
@@ -1776,13 +1855,9 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
         if (res.kind === 'queue_action') {
           reply = `Marked ${opts.targetLabel} ${res.action ?? 'updated'}.`
         } else if (res.kind === 'start_preview') {
-          const startRes = isPlainObject(res.result) ? res.result : null
-          const startedName = (typeof startRes?.name === 'string' && startRes.name)
-            || (typeof startRes?.pane === 'string' && startRes.pane)
-            || res.body
-            || opts.targetLabel
+          const startedName = startedTabLabel(res, opts.targetLabel)
           const proj = res.project || opts.project
-          reply = `Started tab: ${startedName}${proj ? ` (${proj})` : ''}.`
+          reply = `Started tab ${startedName}${proj ? ` (${proj})` : ''}.`
         } else if (res.kind === 'status') {
           reply = res.answer?.trim() || 'Checked status.'
         } else {
@@ -1822,8 +1897,9 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
             showToast(msg)
             return
           }
+          const recProj = (typeof recRes?.project === 'string' && recRes.project) || opts.project
           const reply = recRes?.kind === 'start_preview'
-            ? `Confirmed tab started${opts.project ? ` (${opts.project})` : ''}.`
+            ? `Started tab ${startedTabLabel(recRes, opts.targetLabel)}${recProj ? ` (${recProj})` : ''}.`
             : recRes?.kind === 'queue_action'
               ? `Confirmed ${opts.targetLabel} marked ${typeof recRes.action === 'string' ? recRes.action : 'updated'}.`
               : `Confirmed delivered to ${opts.targetLabel}.`
@@ -2001,6 +2077,7 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
           targetHoldEpoch: bindingHoldEpoch ?? livePane?.holdEpoch ?? null,
           targetAskId: bindingAskId ?? routed.target?.ask_id ?? livePane?.ask?.id ?? null,
           targetApprovalId: bindingApprovalId ?? liveApproval?.id ?? null,
+          targetProject: routed.project || activeProjectFilter,
           routeKind: routed.kind,
           action: routed.action,
           focusedPane: focusedPaneId,
@@ -2151,12 +2228,15 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
         res = await createFactoryBay(api, undo.name, undo.project || 'all', ver)
       } else if (undo.action === 'delete_bay' && undo.bay_id) {
         res = await deleteFactoryBay(api, undo.bay_id, ver)
+      } else if (undo.action === 'clear_ai_labels') {
+        res = await clearFactoryAiLabels(api, ver)
       }
       if (!mountedRef.current) return
       const next = extractGoalsState(res)
       if (next && seq === goalsSeqRef.current) {
         commitGoalsState({ ...next, synced: true }, true)
       }
+      if (undo.action === 'clear_ai_labels') setAutoLabelSource(undefined)
       showToast('Undone.')
     } catch (err) {
       if (!mountedRef.current) return
@@ -2331,6 +2411,93 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
       }
     }
   }
+
+  const handleClearAiLabels = useCallback(async () => {
+    const seq = ++goalsSeqRef.current
+    const cur = goalsStateRef.current
+    const ver = cur.synced ? cur.version : undefined
+    try {
+      const res = await clearFactoryAiLabels(api, ver)
+      if (!mountedRef.current) return
+      const next = extractGoalsState(res)
+      if (next) {
+        if (seq === goalsSeqRef.current) {
+          commitGoalsState({ ...next, synced: true }, true)
+        } else {
+          void refreshGoalsFromServer(abortRef.current.signal)
+        }
+        setAutoLabelSource(undefined)
+        showToast('Cleared AI bay labels.')
+      } else {
+        showToast('Could not clear AI bay labels.')
+      }
+    } catch (err) {
+      if (!mountedRef.current) return
+      if (err instanceof ApiError && err.status === 409) {
+        const refreshed = await refreshGoalsFromServer(abortRef.current.signal)
+        if (!mountedRef.current) return
+        showToast(refreshed ? 'Goal bays changed elsewhere. Refreshed.' : errorText(err))
+      } else {
+        showToast(errorText(err))
+      }
+    }
+  }, [api, commitGoalsState, refreshGoalsFromServer, showToast])
+
+  const handleAutoLabelBays = useCallback(async () => {
+    if (!model || !model.allBays.length || autoLabelBusyRef.current) return
+    autoLabelBusyRef.current = true
+    setAutoLabelBusy(true)
+    const seq = ++goalsSeqRef.current
+    const cur = goalsStateRef.current
+    const payload = serializeBaysForLabeling(model.allBays, cur.renames)
+    try {
+      const res = await suggestFactoryBayLabels(api, payload, {
+        version: cur.synced ? cur.version : undefined,
+      })
+      if (!mountedRef.current) return
+      const serverState = extractGoalsState(res)
+      if (!serverState) {
+        showToast('Could not update goal bay labels.')
+        return
+      }
+      if (seq === goalsSeqRef.current) {
+        commitGoalsState({ ...serverState, synced: true }, true)
+      } else {
+        void refreshGoalsFromServer(abortRef.current.signal)
+      }
+      const source = typeof res?.source === 'string' && res.source.trim()
+        ? res.source.trim()
+        : Object.values(serverState.ai_labels)[0]?.source
+      setAutoLabelSource(source)
+      const hasLabels = Object.keys(serverState.ai_labels).length > 0
+      showToast(
+        source === 'rules'
+          ? 'Updated goal bay labels and summaries using rules.'
+          : 'Updated goal bay labels and summaries.',
+        hasLabels ? { onUndo: () => void handleClearAiLabels() } : undefined,
+      )
+    } catch (err) {
+      if (!mountedRef.current) return
+      if (err instanceof ApiError && err.status === 409) {
+        const refreshed = await refreshGoalsFromServer(abortRef.current.signal)
+        if (!mountedRef.current) return
+        showToast(refreshed ? 'Goal bays changed elsewhere. Refreshed.' : errorText(err))
+      } else if (noResponse(err)) {
+        showToast('Server unreachable — could not auto-label goal bays.')
+      } else {
+        showToast(errorText(err))
+      }
+    } finally {
+      autoLabelBusyRef.current = false
+      if (mountedRef.current) setAutoLabelBusy(false)
+    }
+  }, [api, commitGoalsState, handleClearAiLabels, model, refreshGoalsFromServer, showToast])
+
+  const effectiveAutoLabelSource = useMemo(() => {
+    const entries = Object.values(goalsState.ai_labels)
+    if (!entries.length) return undefined
+    return autoLabelSource || entries[0]?.source || undefined
+  }, [goalsState.ai_labels, autoLabelSource])
 
   const resetFilters = () => {
     setFilters(DEFAULT_FILTERS)
@@ -2739,6 +2906,9 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
                 onOpenBay={bayId => setLevel('queue', { bayId })}
                 onRenameBay={(bayId, nextName) => void handleRenameBay(bayId, nextName)}
                 onResetFilters={resetFilters}
+                onAutoLabelBays={() => void handleAutoLabelBays()}
+                autoLabelBusy={autoLabelBusy}
+                autoLabelSource={effectiveAutoLabelSource}
               />
             ) : effectiveLevel === 'task' && activeTask ? (
               <TaskView
@@ -2843,12 +3013,13 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
                   const cfg = pendingConfirm
                   setPendingConfirm(null)
                   if (cfg.confirmToken) {
-                    const label = cfg.task?.ref ?? cfg.task?.id ?? cfg.targetName ?? cfg.targetPane ?? 'tab'
+                    const label = cfg.task?.ref ?? cfg.task?.id ?? cfg.targetName ?? cfg.targetPane
+                      ?? (cfg.routeKind === 'start_preview' ? cfg.body : 'tab')
                     void runServerExecute({
                       text: cfg.rawText,
                       displayYou: cfg.rawText,
                       targetLabel: label,
-                      project: cfg.task?.projectName ?? (filters.project !== 'all' ? filters.project : undefined),
+                      project: cfg.targetProject ?? cfg.task?.projectName ?? (filters.project !== 'all' ? filters.project : undefined),
                       taskId: cfg.task?.id,
                       confirmToken: cfg.confirmToken,
                       focusedPane: cfg.focusedPane,

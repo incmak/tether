@@ -130,10 +130,37 @@ const base = {
   'browser/agents': { enabled: false, available: false, reason: 'off', agents: [], asks: [] },
   'browser/signed/access': { browser: 'signed', requests: [], grants: [], ended: [] },
   usage: { claude: null, codex: null },
-  'work/board': { projects: [], items: [] },
+  'work/board': {
+    projects: [{ name: 'tether', prefix: 'T', folder: '/srv/tether', feeds: [], triage: '', work: '', jira: '', qaStatus: '', jiraUser: '' }],
+    items: [],
+  },
   'attention/log': { entries: [], handled_today: 0, today_start: Math.floor(NOW / 1000) - 3600, zone: 'Asia/Kolkata' },
   'command-history': { entries: [], next: null, facets: { total: 0, projects: [], oldest: null, newest: null } },
-  'command/auto': { entries: [], today_count: 0, today_start: Math.floor(NOW / 1000) - 3600, zone: 'Asia/Kolkata' },
+  'command/auto': {
+    entries: [
+      {
+        id: 'auto-1',
+        at: Math.floor(NOW / 1000) - 900,
+        task: 'B191',
+        summary: 'Auto-approved Bash pnpm exec tsc --noEmit on Factory View (%2).',
+        rule: 'approval_rule',
+        status: 'applied',
+        undo: null,
+      },
+      {
+        id: 'auto-2',
+        at: Math.floor(NOW / 1000) - 300,
+        task: 'B188',
+        summary: 'Verified commit 5d59421 deployed with proof.',
+        rule: 'finished_with_proof',
+        status: 'seen',
+        undo: null,
+      },
+    ],
+    today_count: 2,
+    today_start: Math.floor(NOW / 1000) - 3600,
+    zone: 'Asia/Kolkata',
+  },
 }
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' }
 
@@ -178,6 +205,7 @@ async function main() {
     renames: {},
     moves: {},
     custom_bays: { 'custom::release-cut': { name: 'Release cut', project: 'tether' } },
+    ai_labels: {},
     updated_at: NOW,
   })
 
@@ -192,6 +220,7 @@ async function main() {
     approvals: [],
     sentMessages: [],
     queueActions: [],
+    startedTabs: [],
     sleepCalls: [],
     goals: initialGoals(),
     goalCalls: [],
@@ -213,6 +242,7 @@ async function main() {
     renames: { ...state.goals.renames },
     moves: { ...state.goals.moves },
     custom_bays: Object.fromEntries(Object.entries(state.goals.custom_bays).map(([k, v]) => [k, { ...v }])),
+    ai_labels: Object.fromEntries(Object.entries(state.goals.ai_labels).map(([k, v]) => [k, { ...v }])),
     updated_at: state.goals.updated_at,
   })
 
@@ -247,7 +277,7 @@ async function main() {
         }
         if (endpoint === 'factory/goals') {
           if (request.method() === 'GET') {
-            return route.fulfill({ json: state.factory === 'empty' ? { version: 0, renames: {}, moves: {}, custom_bays: {}, updated_at: NOW } : cloneGoals() })
+            return route.fulfill({ json: state.factory === 'empty' ? { version: 0, renames: {}, moves: {}, custom_bays: {}, ai_labels: {}, updated_at: NOW } : cloneGoals() })
           }
           const body = request.postDataJSON()
           state.goalCalls.push(body)
@@ -275,6 +305,41 @@ async function main() {
             delete state.goals.moves[body.task_id]
             state.goals.version += 1
             if (prev !== undefined) undo = { action: 'move', task_id: body.task_id, bay_id: prev }
+          } else if (body.action === 'suggest_labels') {
+            const applied = {}
+            const addedIds = []
+            for (const bay of (Array.isArray(body.bays) ? body.bays : [])) {
+              if (!bay || typeof bay.id !== 'string') continue
+              const tasks = Array.isArray(bay.tasks) ? bay.tasks : []
+              const blocked = tasks.filter(t => t.blocked).length
+              const working = tasks.filter(t => t.working).length
+              const aiName = bay.id.includes('briskbot')
+                ? 'BriskBot People'
+                : bay.id.includes('tether')
+                  ? 'Tether Core Floor'
+                  : (bay.name || bay.id)
+              const parts = []
+              if (blocked) parts.push(`${blocked} blocked on permission`)
+              if (working) parts.push(`${working} building`)
+              const summary = parts.length ? parts.join(' · ') : 'No active tasks · quiet'
+              if (!(bay.id in state.goals.ai_labels)) addedIds.push(bay.id)
+              const entry = { name: aiName, summary, source: 'llm', updated_at: NOW }
+              state.goals.ai_labels[bay.id] = entry
+              applied[bay.id] = entry
+            }
+            state.goals.version += 1
+            undo = addedIds.length ? { action: 'clear_ai_labels', bay_ids: addedIds } : null
+            const snap = cloneGoals()
+            return route.fulfill({ json: { ok: true, ...snap, state: snap, source: 'llm', applied, undo } })
+          } else if (body.action === 'clear_ai_labels') {
+            const removed = { ...state.goals.ai_labels }
+            if (Array.isArray(body.bay_ids)) {
+              for (const id of body.bay_ids) delete state.goals.ai_labels[id]
+            } else {
+              state.goals.ai_labels = {}
+            }
+            state.goals.version += 1
+            if (Object.keys(removed).length) undo = { action: 'apply_ai_labels', labels: removed }
           }
           const snap = cloneGoals()
           return route.fulfill({ json: { ...snap, state: snap, undo } })
@@ -450,6 +515,25 @@ async function main() {
               },
             })
           }
+          const startMatch = /^(?:start\s+|new\s+task\s*:\s*)(.+)$/i.exec(raw)
+          if (startMatch && startMatch[1].trim()) {
+            const taskBody = startMatch[1].trim()
+            const proj = typeof body.project === 'string' ? body.project.trim() : ''
+            const tok = `v1.testnonce${String(++tokenSeq).padStart(12, '0')}.9999999999999.sig`
+            state.confirmTokens.set(tok, { kind: 'start_preview', project: proj, body: taskBody })
+            return route.fulfill({
+              json: {
+                kind: 'start_preview',
+                write: true,
+                needs_confirm: true,
+                project: proj,
+                body: taskBody,
+                confirm_token: tok,
+                confirm_binding: { kind: 'start_preview', text: taskBody, ...(proj ? { task_id: proj } : {}) },
+                readback: proj ? `Start new tab in ${proj}: ${taskBody}?` : `Start new tab: ${taskBody}?`,
+              },
+            })
+          }
           return route.fulfill({
             json: {
               kind: 'status',
@@ -464,6 +548,33 @@ async function main() {
           state.executedCommands.push(body)
           const raw = (body.text || '').trim()
           const normalized = raw.toLowerCase().replace(/[.!]+$/, '').trim()
+          const startMatch = /^(?:start\s+|new\s+task\s*:\s*)(.+)$/i.exec(raw)
+          if (startMatch && startMatch[1].trim()) {
+            const taskBody = startMatch[1].trim()
+            if (!body.confirm_token) {
+              return route.fulfill({ status: 409, json: { ok: false, needs_confirm: true, kind: 'start_preview', error: 'Confirmation token is required.' } })
+            }
+            const info = state.confirmTokens.get(body.confirm_token)
+            if (!info || info.kind !== 'start_preview') {
+              return route.fulfill({ status: 409, json: { ok: false, error: 'Confirmation token invalid or replayed.' } })
+            }
+            state.confirmTokens.delete(body.confirm_token)
+            const started = { pane: '%14', name: `${taskBody} Touch pinch zoom`, agent: 'claude' }
+            state.startedTabs.push({ text: raw, body: taskBody, project: body.project || '', op_id: body.op_id, confirm_token: body.confirm_token, started })
+            const result = {
+              ok: true,
+              kind: 'start_preview',
+              write: true,
+              status: 'sent',
+              project: body.project || '',
+              body: taskBody,
+              started,
+              op_id: body.op_id,
+              history_id: body.op_id,
+            }
+            if (body.op_id) state.receipts.set(body.op_id, { op_id: body.op_id, result, recorded_at: NOW / 1000, expires: NOW / 1000 + 600 })
+            return route.fulfill({ json: result })
+          }
           if (['handled', 'mark handled', 'later', 'mark later'].includes(normalized)) {
             const action = normalized.includes('later') ? 'later' : 'handled'
             const targetPane = body.expected?.pane || body.focused_pane || '%5'
@@ -694,10 +805,23 @@ async function main() {
     const handledBtn = view.locator('.ff-dock-links button', { hasText: 'Handled for you' })
     await Promise.all([
       waitApi('GET', 'attention/log'),
+      waitApi('GET', 'command/auto'),
       waitApi('GET', 'approval-rules'),
       handledBtn.click(),
     ])
     await view.locator('.ff-sheet', { hasText: 'Handled for you' }).waitFor()
+    const autoSec = view.locator('.ff-sheet section[aria-label="Automation log"]')
+    await autoSec.locator('.ff-auto-row').first().waitFor()
+    const autoText = await autoSec.innerText()
+    const autoRows = await autoSec.locator('.ff-auto-row').count()
+    check('Handled modal renders AUTOMATION LOG with approval_rule applied and finished_with_proof seen entries',
+      autoRows === 2
+      && /Automation log\s*\(2\)/i.test(autoText)
+      && autoText.includes('B191') && autoText.includes('approval_rule')
+      && await autoSec.locator('.ff-auto-status.is-applied', { hasText: 'applied' }).isVisible()
+      && autoText.includes('B188') && autoText.includes('finished_with_proof')
+      && await autoSec.locator('.ff-auto-status.is-seen', { hasText: 'seen' }).isVisible(),
+      autoText)
     const rulesSwitch = view.getByRole('switch', { name: 'Permission prompt rules' })
     await rulesSwitch.waitFor()
     check('Handled modal mounts Approval Rules panel off by default',
@@ -847,6 +971,39 @@ async function main() {
       await view.locator('.ff-goal-card h3', { hasText: 'External Fleet' }).isVisible()
       && !(await view.locator('.ff-goal-card h3', { hasText: 'Stale Local Rename' }).count()),
       await view.locator('.ff-toast').innerText())
+
+    // Auto-label bays: calls POST factory/goals (suggest_labels), renders one-line summaries, preserves manual rename, supports Undo
+    const autoLabelBtn = view.getByRole('button', { name: 'Auto-label bays' })
+    await Promise.all([
+      waitApi('POST', 'factory/goals'),
+      autoLabelBtn.click(),
+    ])
+    await view.locator('.ff-goal-card .ff-goal-summary').first().waitFor()
+    await view.locator('.ff-toast .ff-toast-undo').waitFor()
+    const suggestCall = state.goalCalls.at(-1)
+    const renamedCard = view.locator('.ff-goal-card', { hasText: 'External Fleet' })
+    const briskCard = view.locator('.ff-goal-card', { hasText: 'BriskBot People' })
+    check('Auto-label bays sends suggest_labels, renders summaries, and preserves manual bay rename',
+      suggestCall?.action === 'suggest_labels' && Array.isArray(suggestCall?.bays) && suggestCall.bays.length >= 2
+      && await renamedCard.locator('h3', { hasText: 'External Fleet' }).isVisible()
+      && (await view.locator('.ff-goal-card h3', { hasText: 'Tether Core Floor' }).count()) === 0
+      && await renamedCard.locator('.ff-goal-summary').isVisible()
+      && /blocked on permission/i.test(await renamedCard.locator('.ff-goal-summary').innerText())
+      && await briskCard.locator('h3', { hasText: 'BriskBot People' }).isVisible()
+      && /blocked on permission/i.test(await briskCard.locator('.ff-goal-summary').innerText())
+      && await view.locator('.ff-goals-head-actions .ff-chip', { hasText: 'llm' }).isVisible(),
+      JSON.stringify({ suggestCall: suggestCall?.action, titles: await view.locator('.ff-goal-card h3').allInnerTexts() }))
+
+    await Promise.all([
+      waitApi('POST', 'factory/goals'),
+      view.locator('.ff-toast .ff-toast-undo').click(),
+    ])
+    await page.waitForFunction(() => document.querySelectorAll('dialog.factory .ff-goal-card .ff-goal-summary').length === 0)
+    check('Auto-label Undo calls clear_ai_labels while keeping manual rename intact',
+      state.goalCalls.at(-1)?.action === 'clear_ai_labels'
+      && await view.locator('.ff-goal-card h3', { hasText: 'External Fleet' }).isVisible()
+      && (await view.locator('.ff-goal-card .ff-goal-summary').count()) === 0,
+      JSON.stringify(state.goalCalls.at(-1)))
 
     // Open Task B71 -> verify commits, sweep, timeline, live screen, AND server task move override
     await view.locator('.ff-levels button', { hasText: 'Floor' }).click()
@@ -1019,6 +1176,37 @@ async function main() {
         JSON.stringify({ lastExec, lastQueue, input: await view.locator('#ff-cmd-input').inputValue() }))
     }
 
+    // 7d. Confirming `start B192` executes POST command/execute (start_preview), displays "Started tab ..." toast, and refreshes sessions
+    const startedBefore = state.startedTabs.length
+    await view.locator('#ff-cmd-input').fill('start B192')
+    await Promise.all([
+      waitApi('POST', 'command/route'),
+      page.keyboard.press('Enter'),
+    ])
+    await view.locator('.ff-confirm-card').waitFor()
+    const startConfirmBtn = view.locator('.ff-confirm-card button', { hasText: 'Yes, start' })
+    check('start B192 opens start_preview read-back confirmation card before starting a tab',
+      (await view.locator('.ff-confirm-card').innerText()).includes('Start new tab: B192?')
+      && await startConfirmBtn.isVisible()
+      && state.startedTabs.length === startedBefore,
+      await view.locator('.ff-confirm-card').innerText())
+    await Promise.all([
+      waitApi('POST', 'command/execute'),
+      waitApi('GET', 'sessions'),
+      startConfirmBtn.click(),
+    ])
+    await view.locator('.ff-confirm-card').waitFor({ state: 'detached' })
+    const startToast = view.locator('.ff-toast', { hasText: 'Started tab B192 Touch pinch zoom.' })
+    await startToast.waitFor()
+    const startToastText = (await startToast.innerText()).trim()
+    const startExec = state.executedCommands.at(-1)
+    check('confirming start B192 executes start_preview, refreshes sessions, and shows "Started tab ..." toast',
+      state.startedTabs.length === startedBefore + 1
+      && startExec?.text === 'start B192' && Boolean(startExec?.op_id) && Boolean(startExec?.confirm_token)
+      && startToastText.includes('Started tab B192 Touch pinch zoom.')
+      && !/Sent to tab/i.test(startToastText),
+      JSON.stringify({ startToastText, startExec, started: state.startedTabs.at(-1) }))
+
     // 8. Phase history write + 503 retry + X-Codex-Mobile header
     const deployReport = (status, count = 1) => page.waitForResponse(response => response.url().endsWith('/factory/history')
       && response.status() === status && reportsDeploy(response.request().postDataJSON()) && deployReports().length >= count, { timeout: 12000 })
@@ -1106,6 +1294,24 @@ async function main() {
     await page.keyboard.press('Escape')
     await view.waitFor({ state: 'detached' })
     check('Escape on Floor closes Factory and clears Factory URL hash', (await page.evaluate(() => location.hash)) === '')
+
+    // 9c-2. Desktop left rail (1280px) visibly shows Factory button right next to Board and clicking it opens Factory Floor
+    const railFactoryBtn = page.locator('nav.app-rail button[aria-label^="Factory view"]')
+    const railBoardBtn = page.locator('nav.app-rail button[aria-label^="Work board"]')
+    await railFactoryBtn.waitFor({ state: 'visible' })
+    await railBoardBtn.waitFor({ state: 'visible' })
+    const railOrder = await page.locator('nav.app-rail .desktop-rail-scroll .desktop-rail-label').allInnerTexts()
+    const railFactoryBox = await railFactoryBtn.boundingBox()
+    check('Desktop left rail (1280px) shows Factory button right next to Board',
+      railOrder.indexOf('Board') >= 0
+      && railOrder.indexOf('Factory') === railOrder.indexOf('Board') + 1
+      && Boolean(railFactoryBox && railFactoryBox.width >= 24 && railFactoryBox.height >= 24),
+      JSON.stringify({ railOrder, railFactoryBox }))
+    await railFactoryBtn.click()
+    await view.locator('.ff-gantry').waitFor()
+    check('Clicking Factory button in desktop left rail opens Factory Floor', await view.locator('.ff-gantry').isVisible())
+    await view.getByRole('button', { name: 'Close the Factory view' }).click()
+    await view.waitFor({ state: 'detached' })
 
     // 9d. B577 Sleeping tab: Wake button in TaskView + @<sleeping> refusal (no /command/execute or /message fired)
     const sleepingPane = pane('%13', 'Sleepy refactor', {
@@ -1264,10 +1470,12 @@ async function main() {
       if (width === 320) {
         await Promise.all([
           waitApi('GET', 'attention/log'),
+          waitApi('GET', 'command/auto'),
           waitApi('GET', 'approval-rules'),
           view.locator('.ff-dock-links button', { hasText: 'Handled for you' }).click(),
         ])
         await view.locator('.ff-sheet').getByRole('switch', { name: 'Bash rule pnpm exec tsc --noEmit' }).waitFor()
+        await view.locator('.ff-sheet section[aria-label="Automation log"] .ff-auto-row').first().waitFor()
         const rulesList320 = await sheetOverflow()
         await view.locator('.ff-sheet').getByRole('button', { name: 'Add rule' }).click()
         await view.locator('.ff-sheet form.ff-ans-form').waitFor()

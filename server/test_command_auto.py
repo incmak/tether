@@ -7,7 +7,7 @@ import stat
 from tempfile import TemporaryDirectory
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 import command_auto
@@ -270,6 +270,8 @@ class AutoLogFixture(unittest.TestCase):
         self.enterContext(patch.object(command_auto, '_now', return_value=self.fixed_now))
         self.enterContext(patch.object(tether_zone, 'name', return_value='UTC'))
         self.enterContext(patch.object(tether_zone, 'zone', return_value=ZoneInfo('UTC')))
+        command_auto.OBSERVER.reset()
+        self.addCleanup(command_auto.OBSERVER.reset)
 
 
 class AutoLogStoreTests(AutoLogFixture):
@@ -602,6 +604,236 @@ class AutoHttpHandlerTests(AutoLogFixture):
             command_auto.get(handler)
             self.assertEqual(handler.status, 503)
             self.assertIn('error', handler.payload)
+
+
+class FinishedObserverTests(AutoLogFixture):
+    def test_throttle_interval_is_30s_and_skips_within_window(self):
+        self.assertEqual(command_auto.FinishedObserver.INTERVAL, 30.0)
+        self.assertEqual(command_auto.OBSERVER.interval, 30.0)
+
+        git_msg = Mock(return_value=GOOD_MESSAGE)
+        deployed = Mock(return_value=[])
+        first_commit = [{'commit': COMMIT, 'repo': '/srv/tether', 'task': 'B218'}]
+        second_commit = [{'commit': OTHER_COMMIT, 'repo': '/srv/tether', 'task': 'B219'}]
+
+        # First call runs immediately
+        first = command_auto.observe_finished([], first_commit, git_msg_fn=git_msg, deployed_fn=deployed, now=1000.0)
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first[0]['task'], 'B218')
+        self.assertEqual(first[0]['rule'], 'finished_with_proof')
+        self.assertEqual(first[0]['status'], 'seen')
+        self.assertEqual(git_msg.call_count, 1)
+
+        # Calls within the 30s throttle window return [] without invoking callbacks
+        self.assertEqual(
+            command_auto.observe_finished([], second_commit, git_msg_fn=git_msg, deployed_fn=deployed, now=1010.0),
+            [],
+        )
+        self.assertEqual(
+            command_auto.observe_finished([], second_commit, git_msg_fn=git_msg, deployed_fn=deployed, now=1029.9),
+            [],
+        )
+        self.assertEqual(git_msg.call_count, 1)
+
+        # At exactly +30.0s the observer runs again and records the new commit
+        second = command_auto.observe_finished([], second_commit, git_msg_fn=git_msg, deployed_fn=deployed, now=1030.0)
+        self.assertEqual(len(second), 1)
+        self.assertEqual(second[0]['task'], 'B219')
+        self.assertEqual(git_msg.call_count, 2)
+
+    def test_dedup_across_ticks_and_observer_restarts(self):
+        git_msg = Mock(return_value=GOOD_MESSAGE)
+        deployed = Mock(return_value=[])
+        item = {'commit': COMMIT, 'repo': '/srv/tether', 'task': 'B218'}
+
+        # Duplicate occurrences in the same tick are logged only once
+        obs1 = command_auto.FinishedObserver()
+        logged = obs1.observe_finished([], [item, dict(item)], git_msg_fn=git_msg, deployed_fn=deployed, now=1000.0)
+        self.assertEqual(len(logged), 1)
+        self.assertEqual(git_msg.call_count, 1)
+
+        # Next non-throttled tick on same observer skips without calling git_msg_fn
+        again = obs1.observe_finished([], [item], git_msg_fn=git_msg, deployed_fn=deployed, now=1040.0)
+        self.assertEqual(again, [])
+        self.assertEqual(git_msg.call_count, 1)
+
+        # Simulate Tether restart with a brand-new FinishedObserver instance
+        obs2 = command_auto.FinishedObserver()
+        after_restart = obs2.observe_finished([], [item], git_msg_fn=git_msg, deployed_fn=deployed, now=2000.0)
+        self.assertEqual(after_restart, [])
+        self.assertEqual(git_msg.call_count, 1)
+
+        # Short 7-char hash for the same repo is also deduplicated after restart
+        short_item = {'commit': COMMIT[:7], 'repo': '/srv/tether/', 'task': 'B218'}
+        short_restart = obs2.observe_finished([], [short_item], git_msg_fn=git_msg, deployed_fn=deployed, now=2040.0)
+        self.assertEqual(short_restart, [])
+        self.assertEqual(git_msg.call_count, 1)
+
+        # Same commit hash in a DIFFERENT repo is NOT falsely suppressed
+        other_repo_item = {'commit': COMMIT, 'repo': '/srv/other', 'task': 'B220'}
+        other_logged = obs2.observe_finished([], [other_repo_item], git_msg_fn=git_msg, deployed_fn=deployed, now=2080.0)
+        self.assertEqual(len(other_logged), 1)
+        self.assertEqual(other_logged[0]['task'], 'B220')
+        self.assertEqual(git_msg.call_count, 2)
+
+        stored = command_auto.read_events()
+        self.assertEqual(len(stored['entries']), 2)
+        self.assertEqual(stored['today_count'], 2)
+
+    def test_rejects_verified_none_open_ask_newer_commit_and_missing_deploy_line(self):
+        item = {'commit': COMMIT, 'repo': '/srv/tether', 'ref': 'B218'}
+        obs = command_auto.FinishedObserver()
+
+        # 1. Verified: none stamp rejected
+        res_none = obs.observe_finished(
+            [],
+            [item],
+            git_msg_fn=lambda repo, h: 'B218: docs\n\nVerified: none (docs only)',
+            deployed_fn=lambda: [],
+            now=1000.0,
+        )
+        self.assertEqual(res_none, [])
+
+        # 2. Open ask rejected (and exception from open_asks_fn fails closed)
+        res_ask = obs.observe_finished(
+            [],
+            [item],
+            git_msg_fn=lambda repo, h: GOOD_MESSAGE,
+            deployed_fn=lambda: [],
+            open_asks_fn=lambda it: True,
+            now=1040.0,
+        )
+        self.assertEqual(res_ask, [])
+
+        with self.assertLogs(command_auto.LOG, level='WARNING'):
+            res_ask_err = obs.observe_finished(
+                [],
+                [item],
+                git_msg_fn=lambda repo, h: GOOD_MESSAGE,
+                deployed_fn=lambda: [],
+                open_asks_fn=Mock(side_effect=RuntimeError('ask store offline')),
+                now=1080.0,
+            )
+        self.assertEqual(res_ask_err, [])
+
+        # 3. Newer commit rejected (and exception from newer_commit_fn fails closed)
+        res_newer = obs.observe_finished(
+            [],
+            [item],
+            git_msg_fn=lambda repo, h: GOOD_MESSAGE,
+            deployed_fn=lambda: [],
+            newer_commit_fn=lambda repo, h: True,
+            now=1120.0,
+        )
+        self.assertEqual(res_newer, [])
+
+        with self.assertLogs(command_auto.LOG, level='WARNING'):
+            res_newer_err = obs.observe_finished(
+                [],
+                [item],
+                git_msg_fn=lambda repo, h: GOOD_MESSAGE,
+                deployed_fn=lambda: [],
+                newer_commit_fn=Mock(side_effect=RuntimeError('git error')),
+                now=1160.0,
+            )
+        self.assertEqual(res_newer_err, [])
+
+        # 4. Missing, spoofed, or Verified: none deploy line rejected when deploy_required=True
+        deploy_item = dict(item, deploy_required=True)
+        bad_deploy_sets = (
+            [],
+            [f'- 2026-12-20 18:48 +0530 · {OTHER_COMMIT[:7]} other commit · Verified: tests(ok)'],
+            [f'- 2026-12-20 18:48 +0530 · {OTHER_COMMIT[:7]} other · Verified: review(claude APPROVED {COMMIT[:7]})'],
+            [f'- 2026-12-20 18:48 +0530 · {COMMIT[:7]} backend deploy · Verified: none (skipped)'],
+        )
+        t = 1200.0
+        for lines in bad_deploy_sets:
+            with self.subTest(lines=lines):
+                res_bad_deploy = obs.observe_finished(
+                    [],
+                    [deploy_item],
+                    git_msg_fn=lambda repo, h: GOOD_MESSAGE,
+                    deployed_fn=lambda lines=lines: lines,
+                    now=t,
+                )
+                self.assertEqual(res_bad_deploy, [])
+            t += 40.0
+
+        # 5. Missing/failing git_msg_fn skips cleanly without crashing
+        with self.assertLogs(command_auto.LOG, level='WARNING'):
+            self.assertEqual(
+                obs.observe_finished(
+                    [],
+                    [item],
+                    git_msg_fn=Mock(side_effect=OSError('git missing')),
+                    deployed_fn=lambda: [],
+                    now=t,
+                ),
+                [],
+            )
+        t += 40.0
+        self.assertEqual(
+            obs.observe_finished(
+                [],
+                [item],
+                git_msg_fn=lambda repo, h: None,
+                deployed_fn=lambda: [],
+                now=t,
+            ),
+            [],
+        )
+        self.assertEqual(command_auto.read_events()['entries'], [])
+
+        # 6. Once the valid deploy line lands, the commit becomes eligible and logs once
+        t += 40.0
+        ok = obs.observe_finished(
+            [],
+            [deploy_item],
+            git_msg_fn=lambda repo, h: GOOD_MESSAGE,
+            deployed_fn=lambda: [GOOD_DEPLOY + '\n'],
+            open_asks_fn=lambda it: False,
+            newer_commit_fn=lambda repo, h: False,
+            now=t,
+        )
+        self.assertEqual(len(ok), 1)
+        self.assertEqual(ok[0]['task'], 'B218')
+        self.assertEqual(ok[0]['rule'], 'finished_with_proof')
+        self.assertEqual(ok[0]['status'], 'seen')
+        self.assertIn(COMMIT[:7], ok[0]['summary'])
+
+        # And GET /mobile/api/command/auto serves the logged event with today_count=1
+        handler = FakeHandler('/mobile/api/command/auto')
+        command_auto.get(handler)
+        self.assertEqual(handler.status, 200)
+        self.assertEqual(len(handler.payload['entries']), 1)
+        self.assertEqual(handler.payload['today_count'], 1)
+
+    def test_ref_fallbacks_nested_review_links_and_bounded_seen_set(self):
+        obs = command_auto.FinishedObserver(max_seen=3)
+        git_msg = Mock(return_value=GOOD_MESSAGE)
+
+        # Nested review_links.approved_commits() shape uses pane as task fallback
+        nested = {
+            '%4': {
+                '%9': {
+                    'commit': COMMIT,
+                    'folder': '/srv/tether',
+                },
+            },
+        }
+        res_nested = obs.observe_finished([], nested, git_msg_fn=git_msg, deployed_fn=lambda: '', now=1000.0)
+        self.assertEqual(len(res_nested), 1)
+        self.assertEqual(res_nested[0]['task'], '%4')
+
+        # Bounded in-memory seen set evicts oldest when exceeding max_seen
+        commits = [
+            {'commit': f'{i:08x}' + 'a' * 32, 'repo': '/srv/tether'}
+            for i in range(1, 5)
+        ]
+        res_many = obs.observe_finished([], commits, git_msg_fn=git_msg, deployed_fn=lambda: '', now=1040.0)
+        self.assertEqual(len(res_many), 4)
+        self.assertEqual(res_many[0]['task'], (f'{1:08x}' + 'a' * 32)[:12])
+        self.assertEqual(len(obs._seen), 3)
 
 
 if __name__ == '__main__':

@@ -1611,6 +1611,7 @@ function App() {
   const phoneNavigation: PhoneNavigationProps | null = wide ? null : {
     screen: home ? 'home' : screen, waiting: waitingCount, onScreen: chooseScreen, onLive: openLive,
     onFriday: () => setFridayPage(true),
+    onFactory: () => setFactory(true),
     browser: pane ? {
       // An open ask goes straight to the agent's page. Otherwise the browser opens on the last tab.
       onOpen: () => { const ask = asks.find(item => item.tab); if (ask?.tab && ask.pane) watchTab(ask.tab, ask.pane); else openBrowserSheet() },
@@ -1661,11 +1662,11 @@ function App() {
       loading={loading} error={error} sessions={sessions} selected={openId} onOpenPane={openPane}
       onScreen={chooseScreen} onLive={openLive} layoutButton={layoutButton}
       onToggleInbox={() => setDesk({ inbox: !desk.inbox })}
-      onBacklog={sidebarProps.onBacklog} reminders={sidebarProps.reminders} work={workLinks}
+      onBacklog={sidebarProps.onBacklog} reminders={sidebarProps.reminders} work={workLinks} onFactory={() => setFactory(true)}
       usageOpen={planSheet} usageHidden={prefs.sidebarUsageHidden} onUsage={() => setPlanSheet(true)} onSettings={sidebarProps.onSettings} />}
     {tablet && phoneNavigation && <TabletRail api={api} navigation={phoneNavigation} panelOpen={tabletPanelShown} onTogglePanel={toggleTabletPanel}
       catchUp={waitCount(visiblePanes, now, prefs.attention)} sessions={sessions} selected={openId} onOpenPane={openPane}
-      onBacklog={sidebarProps.onBacklog} reminders={sidebarProps.reminders} work={workLinks}
+      onBacklog={sidebarProps.onBacklog} reminders={sidebarProps.reminders} work={workLinks} onFactory={() => setFactory(true)}
       usageOpen={planSheet} usageHidden={prefs.sidebarUsageHidden} onOpenUsage={() => setPlanSheet(true)} onCloseUsage={() => setPlanSheet(false)} onSettings={sidebarProps.onSettings} />}
     {tabletOverlayShown && <div className="tablet-panel-backdrop" aria-hidden="true" onClick={hideTabletOverlay} />}
     <aside className="sidebar" id={tablet ? 'tablet-sessions' : wide ? 'desktop-sessions' : undefined}>

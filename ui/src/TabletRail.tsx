@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { BellRing, ClipboardList, PanelLeft, Settings, SquareKanban, X } from 'lucide-react'
+import { BellRing, ClipboardList, Factory, PanelLeft, Settings, SquareKanban, X } from 'lucide-react'
 import type { Api, Pane } from './api'
 import { useModal } from './hooks'
 import { useBacklogNews } from './backlogNews'
@@ -22,6 +22,7 @@ interface Props {
   onBacklog: () => void
   reminders: { due: number; onOpen: () => void }
   work?: WorkLinks
+  onFactory?: () => void
   usageOpen: boolean
   usageHidden: readonly string[]
   onOpenUsage: () => void
@@ -51,7 +52,7 @@ function RunningSheet({ running, selected, onOpen, onClose }: { running: ReturnT
 
 const NO_USAGE = { claude: null, codex: null, gemini: null }
 
-export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp, sessions, selected, onOpenPane, onBacklog, reminders, work, usageOpen, usageHidden, onOpenUsage, onCloseUsage, onSettings }: Props) {
+export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp, sessions, selected, onOpenPane, onBacklog, reminders, work, onFactory, usageOpen, usageHidden, onOpenUsage, onCloseUsage, onSettings }: Props) {
   const { open, fresh } = useBacklogNews(api)
   const usage = usePlanUsage(api)
   const [showRunning, setShowRunning] = useState(false)
@@ -82,6 +83,7 @@ export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp,
         figure={<BellRing size={20} />} count={reminders.due} onClick={reminders.onOpen} />
       {work && <RailItem label="Board" name={['Work board', work.asking && `${work.asking} need you`, work.open && `${work.open} open`].filter(Boolean).join(', ')}
         figure={<SquareKanban size={20} />} count={work.asking} onClick={work.onOpen} />}
+      {onFactory && <RailItem label="Factory" name="Factory view" figure={<Factory size={20} />} onClick={onFactory} />}
       <span className="tablet-rail-spacer" aria-hidden="true" />
       {hasAgents && <RailItem label="Running" name={`Running now: ${runningSummary(running)}`}
         figure={<><span className={`running-mark ${runningTone}`} />{working}</>} onClick={() => setShowRunning(true)} />}

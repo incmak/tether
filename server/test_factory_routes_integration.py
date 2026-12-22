@@ -2,9 +2,11 @@
 Claude hold_epoch + screen_reply, Antigravity DeliveryUnknown, approvals, and startup receipts."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import ast
+from contextlib import contextmanager
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -15,13 +17,18 @@ import answer_gate
 import approval
 import approval_rules
 import ask_bridge
+import attention
+import audit
 import auth
 import command_auto
 import command_history
 import command_router
+import factory
 import factory_goals
+import file_lock
 import paths
 import post_routes
+import quick_tab
 import server
 import terminal_input
 import write_auth
@@ -549,6 +556,335 @@ class StartupReceiptPersistenceTests(unittest.TestCase):
         self.assertIsNotNone(load_line, 'server.py __main__ must load persisted receipts on startup')
         self.assertIsNotNone(http_line)
         self.assertLess(load_line, http_line)
+
+
+class CommandStartIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(paths, 'CONFIG', root / 'config'))
+        self.enterContext(patch.object(paths, 'TETHER', root / 'tether'))
+        self.enterContext(patch.object(file_lock, '_SKIP', set()))
+        self.enterContext(patch.object(file_lock, '_WARNED', set()))
+        write_auth.reset_state()
+        self.addCleanup(write_auth.reset_state)
+        self.entries = [
+            {
+                'id': '%1',
+                'tmux_session': '$1',
+                'label': 'tether:0.0',
+                'agent': 'claude',
+                'role': 'reviewer',
+                'writable': True,
+            },
+            {
+                'id': '%2',
+                'tmux_session': '$2',
+                'label': 'tether:1.0',
+                'agent': 'claude',
+                'writable': True,
+            },
+            {
+                'id': '%3',
+                'tmux_session': '$3',
+                'label': 'docs:0.0',
+                'agent': 'codex',
+                'writable': True,
+            },
+        ]
+        self.groups = {'$2': [{'id': 'g-main', 'name': 'Main'}]}
+
+    def test_command_start_matches_named_project_session_under_pane_write(self):
+        started = {
+            'pane': '%41',
+            'name': 'B218 fix',
+            'agent': 'claude',
+            'place': {'session': '$2', 'group': '', 'sessionName': 'tether', 'groupName': ''},
+        }
+        observed = []
+        pane_write_used = []
+        real_pane_write = server.pane_write
+
+        @contextmanager
+        def spy_pane_write(*args, **kwargs):
+            pane_write_used.append(True)
+            with real_pane_write(*args, **kwargs):
+                yield
+
+        def fake_start(start_body, entries, all_groups, folder_of):
+            observed.append((dict(start_body), list(entries), dict(all_groups), folder_of, server.SEND_LOCK.locked()))
+            return dict(started)
+
+        with patch.object(server, 'pane_write', side_effect=spy_pane_write), \
+                patch.object(server, 'current_sessions', return_value=list(self.entries)), \
+                patch.object(server, 'quick_groups', return_value=dict(self.groups)), \
+                patch.object(server.QUICK_STARTER, 'start', side_effect=fake_start):
+            result = server._command_start('Tether', 'B218 fix', 'op-start-match01')
+
+        self.assertEqual(result, started)
+        self.assertEqual(pane_write_used, [True])
+        self.assertEqual(len(observed), 1)
+        start_body, entries, all_groups, folder_of, lock_held = observed[0]
+        self.assertTrue(lock_held)
+        self.assertEqual(start_body, {
+            'request': 'op-start-match01',
+            'session': '$2',
+            'group': '',
+            'message': 'B218 fix',
+        })
+        self.assertEqual(entries, self.entries)
+        self.assertEqual(all_groups, self.groups)
+        self.assertIs(folder_of, server.agent_folder)
+
+    def test_command_start_falls_back_to_default_general_triage_and_generates_request_id(self):
+        started = {
+            'pane': '%42',
+            'name': 'Triage task',
+            'agent': 'claude',
+            'place': {'session': '$9', 'group': 'g-triage', 'sessionName': 'General', 'groupName': 'Triage'},
+        }
+        for project, op_id in (
+            ('all', None),
+            ('ALL', 'short'),
+            ('', 'bad!op'),
+            (None, None),
+            ('unknown-project', 'op-default-0001'),
+        ):
+            with self.subTest(project=project, op_id=op_id), \
+                    patch.object(server, 'current_sessions', return_value=list(self.entries)), \
+                    patch.object(server, 'quick_groups', return_value=dict(self.groups)), \
+                    patch.object(server.QUICK_STARTER, 'start', return_value=dict(started)) as mock_start:
+                result = server._command_start(project, 'Investigate flaky build', op_id)
+                self.assertEqual(result, started)
+                start_body = mock_start.call_args.args[0]
+                self.assertTrue(start_body.get('default'))
+                self.assertNotIn('session', start_body)
+                self.assertEqual(start_body['message'], 'Investigate flaky build')
+                self.assertIsNotNone(quick_tab.REQUEST.fullmatch(start_body['request']))
+                if op_id == 'op-default-0001':
+                    self.assertEqual(start_body['request'], op_id)
+
+    def test_command_execute_start_preview_end_to_end_via_handler(self):
+        started = {
+            'pane': '%44',
+            'name': 'B888 command start',
+            'agent': 'claude',
+            'place': {'session': '$2', 'group': '', 'sessionName': 'tether', 'groupName': ''},
+        }
+        route_handler = make_handler(command_router.ROUTE_PATH, {'text': 'start B888', 'project': 'tether'})
+        with patch.object(auth, 'signed_in', return_value=True), \
+                patch.object(auth, 'tailscale_signed_in', return_value=False), \
+                patch.object(server, '_command_sessions', return_value=[]):
+            route_handler.do_POST()
+        route_status, route_payload = response_of(route_handler)
+        self.assertEqual(route_status, 200)
+        self.assertEqual(route_payload['kind'], 'start_preview')
+        token = route_payload['confirm_token']
+
+        exec_handler = make_handler(
+            command_router.EXECUTE_PATH,
+            {
+                'text': 'start B888',
+                'project': 'tether',
+                'op_id': 'op_start_e2e_001',
+                'confirm_token': token,
+            },
+        )
+        with patch.object(auth, 'signed_in', return_value=True), \
+                patch.object(auth, 'tailscale_signed_in', return_value=False), \
+                patch.object(server, '_command_sessions', return_value=[]), \
+                patch.object(server, 'current_sessions', return_value=list(self.entries)), \
+                patch.object(server, 'quick_groups', return_value=dict(self.groups)), \
+                patch.object(server.QUICK_STARTER, 'start', return_value=dict(started)) as mock_start:
+            exec_handler.do_POST()
+        status, payload = response_of(exec_handler)
+        self.assertEqual(status, 200)
+        self.assertTrue(payload['ok'])
+        self.assertEqual(payload['kind'], 'start_preview')
+        self.assertEqual(payload['started'], started)
+        self.assertEqual(payload['result'], started)
+        mock_start.assert_called_once()
+        self.assertEqual(mock_start.call_args.args[0], {
+            'request': 'op_start_e2e_001',
+            'session': '$2',
+            'group': '',
+            'message': 'B888',
+        })
+
+
+class BackgroundObserverWiringTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(paths, 'CONFIG', root / 'config'))
+        self.enterContext(patch.object(paths, 'TETHER', root / 'tether'))
+        self.enterContext(patch.object(paths, 'ATTENTION', root / 'attention'))
+        self.enterContext(patch.object(file_lock, '_SKIP', set()))
+        self.enterContext(patch.object(file_lock, '_WARNED', set()))
+        approval_rules.OBSERVER.reset()
+        command_auto.OBSERVER.reset()
+        self.addCleanup(approval_rules.OBSERVER.reset)
+        self.addCleanup(command_auto.OBSERVER.reset)
+
+    def test_approval_rules_observer_wires_command_approval_audit_and_command_auto(self):
+        loud = [
+            {'id': '%15', 'label': 'tether:0.0', 'thread': 'thr-15', 'agent': 'claude'},
+            {'id': '%16', 'label': 'tether:1.0', 'thread': 'thr-16', 'agent': 'antigravity'},
+        ]
+        sampled_status = {
+            '%15': {
+                'state': 'Approval',
+                'holdEpoch': 'boot:5',
+                'approval': {
+                    'id': 'appr-bg-1',
+                    'tool': 'Bash',
+                    'command': 'pytest -q server/',
+                    'actionable': True,
+                },
+            },
+            '%16': {
+                'state': 'Approval',
+                'approval': {
+                    'id': 'appr-whole-1',
+                    'tool': 'Bash',
+                    'command': 'pytest -q server/',
+                    'showWhole': True,
+                    'actionable': True,
+                },
+            },
+        }
+
+        # Off-by-default fast path does nothing.
+        with patch.object(server, '_command_approval') as mock_approval:
+            self.assertEqual(server._observe_approval_rules(loud, sampled_status), [])
+        mock_approval.assert_not_called()
+        self.assertEqual(command_auto.read_events()['entries'], [])
+
+        # Enable a single matching rule and verify wiring to _command_approval, real audit.record, and command_auto.append_event.
+        approval_rules.add_rule('tether', 'Bash', 'pytest *', 'Allow once')
+        approval_rules.set_global_enabled(True)
+
+        with patch.object(server, '_command_approval', return_value={'accepted': True, 'status': 'answered'}) as mock_approval:
+            events = server._observe_approval_rules(loud, sampled_status)
+
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]['status'], 'applied')
+        self.assertEqual(events[0]['pane'], '%15')
+        mock_approval.assert_called_once()
+        called_entry, called_body, called_expected = mock_approval.call_args.args
+        self.assertEqual(called_entry['id'], '%15')
+        self.assertEqual(called_body, 'approve')
+        self.assertEqual(called_expected, {'approval_id': 'appr-bg-1', 'hold_epoch': 'boot:5'})
+
+        # command_auto log captured the applied event and audit log wrote cleanly without TypeError.
+        auto_events = command_auto.read_events()
+        self.assertEqual(len(auto_events['entries']), 1)
+        self.assertEqual(auto_events['entries'][0]['task'], '%15')
+        self.assertEqual(auto_events['entries'][0]['rule'], 'Bash:pytest *')
+        self.assertEqual(auto_events['entries'][0]['status'], 'applied')
+        audit_entries = audit.query()['entries']
+        self.assertTrue(any(row.get('kind') == 'approval.approve' and row.get('detail', {}).get('via') == 'approval_rule'
+                            for row in audit_entries))
+
+        # Repeated monitor tick deduplicates and never answers showWhole (%16).
+        with patch.object(server, '_command_approval') as mock_approval_2:
+            self.assertEqual(server._observe_approval_rules(loud, sampled_status), [])
+        mock_approval_2.assert_not_called()
+
+    def test_command_auto_observer_wires_git_message_deployed_and_open_asks(self):
+        # 1. _git_commit_message succeeds on rc=0 and returns '' on errors/timeouts/bad args without raising.
+        ok_proc = SimpleNamespace(returncode=0, stdout='B218 fix\n\nVerified: tests(ok)\n')
+        with patch.object(server.subprocess, 'run', return_value=ok_proc) as run_mock:
+            self.assertEqual(server._git_commit_message('/srv/tether', 'abcdef1234567'), ok_proc.stdout)
+        run_mock.assert_called_once_with(
+            ['git', '-C', '/srv/tether', 'log', '-1', '--format=%B', 'abcdef1234567'],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        with patch.object(server.subprocess, 'run', return_value=SimpleNamespace(returncode=1, stdout='')):
+            self.assertEqual(server._git_commit_message('/srv/tether', 'abcdef1234567'), '')
+        with patch.object(server.subprocess, 'run', side_effect=subprocess.TimeoutExpired('git', 3)):
+            self.assertEqual(server._git_commit_message('/srv/tether', 'abcdef1234567'), '')
+        self.assertEqual(server._git_commit_message('/srv/tether', '--all'), '')
+        self.assertEqual(server._git_commit_message('', 'abcdef1234567'), '')
+
+        # 2. _observe_command_auto respects open asks resolved by pane -> thread from loud entries,
+        #    and adapts factory.deployed() dict entries for deploy_required commits.
+        commit_hash = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
+        loud = [{'id': '%4', 'thread': 'thr-w4', 'agent': 'codex'}]
+        approved = {
+            '%4': {
+                '%9': {
+                    'commit': commit_hash,
+                    'folder': '/srv/tether',
+                    'deploy_required': True,
+                },
+            },
+        }
+        store = attention.Attention()
+        store.asks['%4'] = {
+            'id': 'ask-open-1',
+            'pane': '%4',
+            'thread': 'thr-w4',
+            'kind': 'reply',
+            'since': 1000.0,
+            'next': 'Please review',
+            'source': 'reply',
+            'opened': None,
+            'snoozed_until': None,
+            'urgent': False,
+        }
+        deployed_rows = [{
+            'at': 1700000000,
+            'day': '2026-12-22',
+            'timed': True,
+            'commit': commit_hash[:7],
+            'text': f'{commit_hash[:7]} backend deploy · Verified: tests(ok)',
+            'refs': ['B218'],
+        }]
+
+        with patch.object(server.attention, 'STORE', store), \
+                patch.object(server, '_git_commit_message', return_value='B218 fix\n\nVerified: tests(ok)'), \
+                patch.object(factory, 'deployed', return_value=deployed_rows):
+            blocked = server._observe_command_auto(loud, approved_commits=approved, now=1000.0)
+            self.assertEqual(blocked, [])
+            self.assertEqual(command_auto.read_events()['entries'], [])
+
+            # Once the open ask clears, the next unthrottled tick verifies proof + deploy line and logs once.
+            store.asks.clear()
+            logged = server._observe_command_auto(loud, approved_commits=approved, now=1035.0)
+            self.assertEqual(len(logged), 1)
+            self.assertEqual(logged[0]['task'], '%4')
+            self.assertEqual(logged[0]['rule'], 'finished_with_proof')
+            self.assertEqual(logged[0]['status'], 'seen')
+
+        events = command_auto.read_events()
+        self.assertEqual(len(events['entries']), 1)
+        self.assertEqual(events['today_count'], 1)
+
+    def test_monitor_notices_invokes_both_observers_and_isolates_errors(self):
+        entries = [{'id': '%2', 'agent': 'codex', 'thread': 'thr-2'}]
+        fake_attention = Mock()
+        fake_attention.digest_due.return_value = None
+        fake_feed = Mock()
+        with patch.multiple(server, REVIEW_PARSERS=Mock(), HELPER_CLOSER=Mock(), WORK_WATCHER=Mock(), UPKEEP=Mock()), \
+                patch.object(server, 'current_sessions', return_value=entries), \
+                patch.object(server, '_observe_push', return_value=({'%2': {'state': 'Idle', 'approval': None}}, set())), \
+                patch.object(server.review_links, 'observe'), \
+                patch.object(server.auto_merge, 'observe'), \
+                patch.object(server.attention, 'STORE', fake_attention), \
+                patch.object(server.coordinator, 'FEED', fake_feed), \
+                patch.object(server.tab_brief.BRIEFER, 'observe'), \
+                patch.object(server.activity_time.STORE, 'observe'), \
+                patch.object(server.activity_time.STORE, 'maybe_publish'), \
+                patch.object(server.work_jira.MOVER, 'observe'), \
+                patch.object(server.work_feeds.POLLER, 'observe'), \
+                patch.object(server, '_observe_approval_rules', side_effect=RuntimeError('rules boom')) as obs_rules, \
+                patch.object(server, '_observe_command_auto', side_effect=RuntimeError('auto boom')) as obs_auto, \
+                patch.object(server.time, 'sleep', side_effect=StopIteration):
+            with self.assertRaises(StopIteration):
+                server.monitor_notices()
+        obs_rules.assert_called_once_with(entries, {'%2': {'state': 'Idle', 'approval': None}})
+        obs_auto.assert_called_once_with(entries)
 
 
 if __name__ == '__main__':

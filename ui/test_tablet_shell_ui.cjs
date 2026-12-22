@@ -240,7 +240,7 @@ test('tablet shell destinations, panel, shared usage, and scroll at keyboard hei
     const { width, height } = item.getBoundingClientRect()
     return [item.lastElementChild.textContent, width, height]
   }))
-  assert.deepEqual(sizes, ['Home', 'Chats', 'Files', 'Terminals', 'More', 'Backlog', 'Reminders', 'Board', 'Running', 'Used', 'Settings'].map(label => [label, 56, 46]))
+  assert.deepEqual(sizes, ['Home', 'Chats', 'Files', 'Terminals', 'More', 'Backlog', 'Reminders', 'Board', 'Factory', 'Running', 'Used', 'Settings'].map(label => [label, 56, 46]))
   assert.equal(await usage.locator('.tablet-rail-attention').textContent(), '84%')
   await assertFocusRings(page, rail.locator('button'))
 

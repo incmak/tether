@@ -122,11 +122,11 @@ async function main() {
       await bar.waitFor()
       await input.evaluate(el => el.blur())
 
-      // More opens a menu with the three pages.
+      // More opens a menu with the four pages.
       await tap(more)
       await menu.waitFor({ state: 'visible' })
       const names = await menu.getByRole('menuitem').allTextContents()
-      check(`${at}: More opens a menu with Share, Browser and the assistant`, names.length === 3 && names[0] === 'Share' && names[1] === 'Browser' && names[2].length > 0, JSON.stringify(names))
+      check(`${at}: More opens a menu with Share, Browser, the assistant and Factory`, names.length === 4 && names[0] === 'Share' && names[1] === 'Browser' && names[2].length > 0 && names[3] === 'Factory', JSON.stringify(names))
       check(`${at}: the menu is named and More shows it as open`, await menu.getAttribute('aria-label') === 'More' && await more.getAttribute('aria-expanded') === 'true' && await more.getAttribute('aria-controls') === await menu.getAttribute('id'))
       check(`${at}: focus moves to the first row`, await focused() === 'Share', await focused())
       const rows = await menu.getByRole('menuitem').evaluateAll(list => list.map(item => { const box = item.getBoundingClientRect(); return { width: box.width, height: box.height, left: box.left, right: box.right, icon: !!item.querySelector('svg'), clipped: item.scrollWidth > item.clientWidth + 1 } }))
@@ -145,7 +145,7 @@ async function main() {
       await page.keyboard.press('ArrowDown'); const wrapped = await focused()
       await page.keyboard.press('ArrowUp'); const back = await focused()
       await page.keyboard.press('Home'); const first = await focused()
-      check(`${at}: the arrow keys, Home and End move through the rows`, second === 'Browser' && last === names[2] && wrapped === 'Share' && back === names[2] && first === 'Share', [second, last, wrapped, back, first].join(','))
+      check(`${at}: the arrow keys, Home and End move through the rows`, second === 'Browser' && last === names[3] && wrapped === 'Share' && back === names[3] && first === 'Share', [second, last, wrapped, back, first].join(','))
       await page.keyboard.press('Escape')
       await menu.waitFor({ state: 'detached' })
       check(`${at}: Escape closes the menu and focus returns to More`, await focused() === 'More' && await more.getAttribute('aria-expanded') === 'false', await focused())
@@ -258,7 +258,7 @@ async function main() {
         await tap(more)
         await menu.waitFor({ state: 'visible' })
         const few = await menu.getByRole('menuitem').allTextContents()
-        check('no chat: the menu has Share and the assistant, no Browser', few.length === 2 && few[0] === 'Share' && !few.includes('Browser'), JSON.stringify(few))
+        check('no chat: the menu has Share, the assistant and Factory, no Browser', few.length === 3 && few[0] === 'Share' && few[2] === 'Factory' && !few.includes('Browser'), JSON.stringify(few))
         await page.screenshot({ path: path.join(SHOTS, 'more-no-chat-390-light.png') })
         await page.keyboard.press('Escape')
         await tap(tab('Home'))

@@ -875,11 +875,89 @@ class HttpRouteAndExecuteTests(unittest.TestCase):
             write_auth_mod=self.wa, history_mod=command_history, start_fn=self.start_fn,
         )
         self.assertEqual(h_exec.status, 200)
-        self.start_fn.assert_called_once_with('tether', 'B777')
+        self.start_fn.assert_called_once_with('tether', 'B777', 'op-start-0001')
+        self.assertEqual(h_exec.body['result'], {'pane': '%9'})
+        self.assertEqual(h_exec.body['started'], {'pane': '%9'})
         saved = command_history.search()['entries']
         sent_row = next(e for e in saved if e['id'] == 'op-start-0001')
         self.assertEqual(sent_row['route']['task'], 'B777')
         self.assertEqual(sent_row['result']['status'], 'sent')
+
+    def test_post_execute_start_preview_three_arg_and_two_arg_compatibility(self):
+        # 1. 3-arg start_fn(project, body, op_id) receives op_id and returns started info.
+        calls_3 = []
+        started_3 = {
+            'pane': '%14',
+            'name': 'B901 task',
+            'agent': 'claude',
+            'place': {'session': '$1', 'group': '', 'sessionName': 'tether', 'groupName': ''},
+        }
+
+        def start_three(project, body, op_id):
+            calls_3.append((project, body, op_id))
+            return dict(started_3)
+
+        h_route_3 = FakeHandler(router.ROUTE_PATH, {'text': 'start B901', 'project': 'tether'})
+        router.post_route(h_route_3, self._sessions, self.wa.issue_token)
+        tok_3 = h_route_3.body['confirm_token']
+
+        exec_payload_3 = {
+            'text': 'start B901',
+            'project': 'tether',
+            'confirm_token': tok_3,
+            'op_id': 'op-start-3arg-01',
+        }
+        h_exec_3 = FakeHandler(router.EXECUTE_PATH, exec_payload_3)
+        router.post_execute(
+            h_exec_3, self._sessions, self.send_fn, self.ask_action_fn,
+            write_auth_mod=self.wa, history_mod=command_history, start_fn=start_three,
+        )
+        self.assertEqual(h_exec_3.status, 200)
+        self.assertTrue(h_exec_3.body['ok'])
+        self.assertEqual(calls_3, [('tether', 'B901', 'op-start-3arg-01')])
+        self.assertEqual(h_exec_3.body['started'], started_3)
+        self.assertEqual(h_exec_3.body['result'], started_3)
+
+        # Idempotent replay with same op_id returns cached started payload without restarting.
+        h_replay_3 = FakeHandler(router.EXECUTE_PATH, exec_payload_3)
+        router.post_execute(
+            h_replay_3, self._sessions, self.send_fn, self.ask_action_fn,
+            write_auth_mod=self.wa, history_mod=command_history, start_fn=start_three,
+        )
+        self.assertEqual(h_replay_3.status, 200)
+        self.assertTrue(h_replay_3.body['replayed'])
+        self.assertEqual(h_replay_3.body['started'], started_3)
+        self.assertEqual(len(calls_3), 1)
+
+        # 2. Legacy 2-arg start_fn(project, body) stub stays compatible and also populates started.
+        calls_2 = []
+        started_2 = {
+            'pane': '%15',
+            'name': 'B902 fix',
+            'agent': 'codex',
+            'place': {'session': '$2', 'group': 'g1', 'sessionName': 'General', 'groupName': 'Triage'},
+        }
+
+        def start_two(project, body):
+            calls_2.append((project, body))
+            return dict(started_2)
+
+        h_route_2 = FakeHandler(router.ROUTE_PATH, {'text': 'new task: B902 fix', 'project': 'tether'})
+        router.post_route(h_route_2, self._sessions, self.wa.issue_token)
+        h_exec_2 = FakeHandler(router.EXECUTE_PATH, {
+            'text': 'new task: B902 fix',
+            'project': 'tether',
+            'confirm_token': h_route_2.body['confirm_token'],
+            'op_id': 'op-start-2arg-01',
+        })
+        router.post_execute(
+            h_exec_2, self._sessions, self.send_fn, self.ask_action_fn,
+            write_auth_mod=self.wa, history_mod=command_history, start_fn=start_two,
+        )
+        self.assertEqual(h_exec_2.status, 200)
+        self.assertEqual(calls_2, [('tether', 'B902 fix')])
+        self.assertEqual(h_exec_2.body['started'], started_2)
+        self.assertEqual(h_exec_2.body['result'], started_2)
 
     def test_post_execute_stale_identity_returns_409_and_never_writes(self):
         for case, expected in (
@@ -1544,7 +1622,9 @@ class RealWriteAuthIntegrationTests(unittest.TestCase):
             h_start_exec, self._sessions, self.send_fn, self.ask_action_fn, start_fn=self.start_fn,
         )
         self.assertEqual(h_start_exec.status, 200)
-        self.start_fn.assert_called_once_with('tether', 'B555')
+        self.start_fn.assert_called_once_with('tether', 'B555', 'op-real-start-1')
+        self.assertEqual(h_start_exec.body['started'], {'pane': '%8'})
+        self.assertEqual(h_start_exec.body['result'], {'pane': '%8'})
 
     def test_real_write_auth_rejects_sleeping_target_and_stale_thread_with_409(self):
         # Targeting a sleeping tab via @%2, queue action, or focused reply is rejected with 409.

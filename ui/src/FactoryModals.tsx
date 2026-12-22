@@ -10,7 +10,7 @@ import { errorText } from './api'
 import { askAction, splitToday } from './attention'
 import type { AutoEntry, AutoLog } from './attention'
 import { CommandHistory } from './CommandHistory'
-import type { CommandHistoryRoute, CommandRecordEntry } from './factoryApi'
+import type { CommandAutoEntry, CommandAutoResponse, CommandHistoryRoute, CommandRecordEntry } from './factoryApi'
 import type { FloorTask } from './factoryFloorModel'
 import { FactoryRulesPanel } from './FactoryRulesPanel'
 import { SOUND_SPEC, playFactoryCue, unlockFactoryAudio } from './factorySound'
@@ -18,7 +18,7 @@ import type { AlertLogEntry, CueKind, SoundPrefs } from './factorySound'
 import { inboxItems } from './needs'
 import { answerError, captureAnswer, sendAnswer } from './useAnswers'
 import { answerItem } from './work'
-import { fmtDate, fmtTime, useTetherZone } from './zone'
+import { fmtDate, fmtTime, sameDay, useTetherZone } from './zone'
 
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -557,6 +557,11 @@ export function HandledModal({
   onClose,
 }: HandledModalProps) {
   const [log, setLog] = useState<AutoLog | null>(null)
+  const [autoState, setAutoState] = useState<{
+    entries: CommandAutoEntry[]
+    todayStart: number | null
+    loadedAt: number
+  }>({ entries: [], todayStart: null, loadedAt: 0 })
   const [error, setError] = useState('')
   const [busyId, setBusyId] = useState('')
   const mountedRef = useRef(true)
@@ -565,7 +570,7 @@ export function HandledModal({
   useTetherZone()
 
   const load = useCallback((signal?: AbortSignal) => {
-    return api<AutoLog>('attention/log', undefined, signal).then(
+    const attentionReq = api<AutoLog>('attention/log', undefined, signal).then(
       res => {
         if (signal?.aborted || !mountedRef.current) return
         setError('')
@@ -576,6 +581,27 @@ export function HandledModal({
         setError(errorText(err))
       },
     )
+    // Uses static route literal `'command/auto'` (matching `fetchCommandAuto`) for `verify_server` scanning.
+    const autoReq = api<CommandAutoResponse>('command/auto', undefined, signal).then(
+      res => {
+        if (signal?.aborted || !mountedRef.current) return
+        setAutoState({
+          entries: Array.isArray(res?.entries) ? res.entries : [],
+          todayStart: typeof res?.today_start === 'number' ? res.today_start : null,
+          loadedAt: Date.now(),
+        })
+      },
+      err => {
+        if (signal?.aborted || !mountedRef.current || (err instanceof Error && err.name === 'AbortError')) return
+        const status = err && typeof err === 'object' && 'status' in err ? (err as { status?: unknown }).status : undefined
+        if (status === 403 || status === 404) {
+          setAutoState({ entries: [], todayStart: null, loadedAt: 0 })
+          return
+        }
+        setAutoState({ entries: [], todayStart: null, loadedAt: 0 })
+      },
+    )
+    return Promise.all([attentionReq, autoReq]).then(() => undefined)
   }, [api])
 
   const startLoad = useCallback(() => {
@@ -681,6 +707,29 @@ export function HandledModal({
             <Undo2 size={13} aria-hidden="true" />Undo
           </button> : entry.undone ? <span className="ff-chip">Undone</span> : null}
         </li>)}
+      </ul>
+    </section>}
+
+    {autoState.entries.length > 0 && <section className="ff-handled-sec" aria-label="Automation log">
+      <h4>Automation log ({autoState.entries.length})</h4>
+      <ul className="ff-log-list">
+        {autoState.entries.slice(0, 30).map(entry => {
+          const isToday = autoState.todayStart !== null
+            ? entry.at >= autoState.todayStart
+            : (log ? entry.at >= log.today_start : sameDay(entry.at * 1000, autoState.loadedAt))
+          const statusKey = (entry.status || 'ok').toLowerCase().replace(/[^a-z0-9_-]/g, '')
+          return <li key={entry.id} className="ff-log-row ff-auto-row">
+            <span className="ff-mono ff-log-t">{fmtEntryTime(entry.at, isToday)}</span>
+            <span className="ff-log-msg">
+              {entry.task && <><span className="ff-mono ff-auto-task">{entry.task}</span>{' '}</>}
+              {entry.summary}
+            </span>
+            <span className="ff-auto-meta">
+              {entry.rule && <span className="ff-chip ff-auto-rule">{entry.rule}</span>}
+              {entry.status && <span className={`ff-auto-status is-${statusKey}`}>{entry.status}</span>}
+            </span>
+          </li>
+        })}
       </ul>
     </section>}
 

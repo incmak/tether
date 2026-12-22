@@ -1266,6 +1266,16 @@ dialog.factory[data-surface="gantry"] .ff-work::before {
 .ff-row-acts { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-top: 0.15rem; }
 
 /* ==================== GOALS VIEW ==================== */
+.ff-goals-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+  margin-left: auto;
+  align-self: center;
+  min-width: 0;
+  max-width: 100%;
+}
 .ff-goals-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 21rem), 1fr));
@@ -1304,6 +1314,17 @@ dialog.factory[data-surface="gantry"] .ff-work::before {
 }
 .ff-goal-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem 0.7rem; font-size: 0.8125rem; color: var(--ff-ink2); }
 .ff-goal-stats b { font-family: var(--ff-mono); color: var(--ff-ink); }
+.ff-goal-summary {
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.4;
+  color: var(--ff-ink2);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
 .ff-goal-foot { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-top: 0.15rem; }
 .ff-goal-acts { display: flex; gap: 0.35rem; }
 
@@ -1909,6 +1930,55 @@ dialog.factory .ff-send-btn:disabled {
 }
 .ff-log-t { font-size: 0.75rem; color: var(--ff-ink3); }
 .ff-log-msg { flex: 1 1 12rem; min-width: 0; overflow-wrap: anywhere; }
+.ff-auto-row { min-width: 0; }
+.ff-auto-task { font-weight: 700; color: var(--ff-ink); }
+.ff-auto-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+  margin-left: auto;
+}
+.ff-auto-rule { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.ff-auto-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.12rem 0.48rem;
+  border-radius: 999px;
+  border: 1px solid var(--ff-border);
+  background: var(--ff-raised);
+  color: var(--ff-ink2);
+  font-family: var(--ff-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.ff-auto-status.is-applied,
+.ff-auto-status.is-ok {
+  border-color: var(--ff-done);
+  background: var(--ff-done-bg);
+  color: var(--ff-done);
+}
+.ff-auto-status.is-seen {
+  border-color: var(--ff-ask);
+  background: var(--ff-ask-bg);
+  color: var(--ff-ask-text);
+}
+.ff-auto-status.is-conflict,
+.ff-auto-status.is-failed {
+  border-color: var(--ff-blk);
+  background: var(--ff-blk-bg);
+  color: var(--ff-blk-text);
+}
+.ff-auto-status.is-undone,
+.ff-auto-status.is-skipped {
+  border-color: var(--ff-hold);
+  background: var(--ff-hold-bg);
+  color: var(--ff-hold);
+}
 .ff-link-id { font-family: var(--ff-mono); font-size: 0.8rem; font-weight: 700; color: var(--ff-ask); text-decoration: underline; min-width: 1.5rem; min-height: 1.5rem; padding: 0 0.25rem; display: inline-flex; align-items: center; justify-content: center; }
 .ff-err-row { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; color: var(--ff-blk); font-size: 0.875rem; }
 

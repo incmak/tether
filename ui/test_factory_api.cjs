@@ -137,6 +137,97 @@ test('server goals helpers hit factory/goals with exact payloads and optional ve
   assert.deepEqual(calls[11].body, { action: 'delete_bay', bay_id: 'custom::abc123def456', version: 7 })
 })
 
+test('suggestFactoryBayLabels and clearFactoryAiLabels post exact payloads to factory/goals', async () => {
+  const aiLabelResponse = {
+    state: {
+      ...GOALS_STATE,
+      version: 4,
+      ai_labels: {
+        'tether::tether': {
+          name: 'Mobile & Factory UI',
+          summary: '1 approval waiting, 1 active build.',
+          source: 'claude',
+          updated_at: 1700000100000,
+        },
+      },
+    },
+    source: 'claude',
+    undo: null,
+  }
+  const { api, calls } = makeRecorder(call => (
+    call.body?.action === 'suggest_labels' ? aiLabelResponse : GOALS_MUTATION
+  ))
+  const bays = [{
+    id: 'tether::tether',
+    name: 'Tether',
+    project: 'tether',
+    tasks: [
+      { id: 'B288', title: 'Keyboard slide GPU mode', stage: 'building', blocked: true },
+      { id: 'B218', title: 'Factory floor v2', stage: 'building', working: true },
+    ],
+  }]
+
+  assert.deepEqual(await factoryApi.suggestFactoryBayLabels(api, bays, { agent: 'claude', version: 3 }), aiLabelResponse)
+  assert.deepEqual(await factoryApi.suggestFactoryBayLabels(api, bays, { version: 0 }), aiLabelResponse)
+  assert.deepEqual(await factoryApi.suggestFactoryBayLabels(api, bays, { agent: '' }), aiLabelResponse)
+  assert.deepEqual(await factoryApi.clearFactoryAiLabels(api, 4), GOALS_MUTATION)
+  assert.deepEqual(await factoryApi.clearFactoryAiLabels(api, 0), GOALS_MUTATION)
+  assert.deepEqual(await factoryApi.clearFactoryAiLabels(api), GOALS_MUTATION)
+
+  assert.equal(calls.length, 6)
+  assert.equal(calls[0].route, 'factory/goals')
+  assert.deepEqual(calls[0].body, { action: 'suggest_labels', bays, agent: 'claude', version: 3 })
+
+  assert.equal(calls[1].route, 'factory/goals')
+  assert.deepEqual(calls[1].body, { action: 'suggest_labels', bays, version: 0 })
+  assert.equal('agent' in calls[1].body, false)
+
+  assert.equal(calls[2].route, 'factory/goals')
+  assert.deepEqual(calls[2].body, { action: 'suggest_labels', bays })
+  assert.equal('agent' in calls[2].body, false)
+  assert.equal('version' in calls[2].body, false)
+
+  assert.equal(calls[3].route, 'factory/goals')
+  assert.deepEqual(calls[3].body, { action: 'clear_ai_labels', version: 4 })
+
+  assert.equal(calls[4].route, 'factory/goals')
+  assert.deepEqual(calls[4].body, { action: 'clear_ai_labels', version: 0 })
+
+  assert.equal(calls[5].route, 'factory/goals')
+  assert.deepEqual(calls[5].body, { action: 'clear_ai_labels' })
+  assert.equal('version' in calls[5].body, false)
+})
+
+test('fetchCommandAuto hits GET command/auto with optional AbortSignal and returns entries + today_count', async () => {
+  const autoFixture = {
+    entries: [{
+      id: 'evt-1',
+      at: 1700000200,
+      task: 'B218',
+      summary: 'Auto-approved pytest check via Bash rule.',
+      rule: 'approval-rule',
+      status: 'applied',
+      undo: null,
+    }],
+    today_count: 1,
+    today_start: 1700000000,
+    zone: 'Asia/Kolkata',
+  }
+  const { api, calls } = makeRecorder(() => autoFixture)
+  const controller = new AbortController()
+
+  assert.deepEqual(await factoryApi.fetchCommandAuto(api, controller.signal), autoFixture)
+  assert.deepEqual(await factoryApi.fetchCommandAuto(api), autoFixture)
+
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0].route, 'command/auto')
+  assert.equal(calls[0].body, undefined)
+  assert.equal(calls[0].signal, controller.signal)
+  assert.equal(calls[1].route, 'command/auto')
+  assert.equal(calls[1].body, undefined)
+  assert.equal(calls[1].signal, undefined)
+})
+
 test('command router, execute, record, and receipt helpers use exact server contracts', async () => {
   const { api, calls } = makeRecorder(call => {
     if (call.route === 'command/route') {
@@ -435,10 +526,13 @@ test('errors propagate unchanged across all helpers (409 conflict, 503, network 
   await assert.rejects(() => factoryApi.removeTaskBayOverride(failConflict.api, 'B1', 1), err => err === conflict)
   await assert.rejects(() => factoryApi.createFactoryBay(failConflict.api, 'Bay', 'tether', 1), err => err === conflict)
   await assert.rejects(() => factoryApi.deleteFactoryBay(failConflict.api, 'bay-1', 1), err => err === conflict)
+  await assert.rejects(() => factoryApi.suggestFactoryBayLabels(failConflict.api, [], { version: 1 }), err => err === conflict)
+  await assert.rejects(() => factoryApi.clearFactoryAiLabels(failConflict.api, 1), err => err === conflict)
   await assert.rejects(() => factoryApi.routeServerCommand(failConflict.api, 'hi'), err => err === conflict)
   await assert.rejects(() => factoryApi.executeServerCommand(failConflict.api, { text: 'hi' }), err => err === conflict)
   await assert.rejects(() => factoryApi.recordCommandHistory(failConflict.api, { channel: 'typed', text: 'hi' }), err => err === conflict)
   await assert.rejects(() => factoryApi.fetchCommandReceipt(failConflict.api, 'op-12345678'), err => err === conflict)
+  await assert.rejects(() => factoryApi.fetchCommandAuto(failConflict.api), err => err === conflict)
   await assert.rejects(() => factoryApi.fetchApprovalRules(failConflict.api), err => err === conflict)
   await assert.rejects(() => factoryApi.toggleApprovalRulesGlobal(failConflict.api, true), err => err === conflict)
   await assert.rejects(() => factoryApi.addApprovalRule(failConflict.api, { project: 'tether', tool: 'Bash', pattern: 'ls', choice: 'Yes' }), err => err === conflict)

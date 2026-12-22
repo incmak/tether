@@ -1467,7 +1467,10 @@ def post_execute(
                 exec_result = ask_action_fn(live_entry, decision['action'])
                 hist_status = 'answered'
             elif kind == 'start_preview':
-                exec_result = start_fn(decision['project'], decision['body'])
+                if _accepts_positional(start_fn, 3):
+                    exec_result = start_fn(decision['project'], decision['body'], op_id)
+                else:
+                    exec_result = start_fn(decision['project'], decision['body'])
                 hist_status = 'sent'
             else:
                 raise ValueError(f'Unsupported command kind: {kind}')
@@ -1576,6 +1579,8 @@ def post_execute(
         payload = {'ok': True, **decision, 'status': hist_status}
         if exec_result is not None:
             payload['result'] = exec_result
+            if kind == 'start_preview':
+                payload['started'] = exec_result
         if op_id is not None:
             payload['op_id'] = op_id
         if history_id is not None:

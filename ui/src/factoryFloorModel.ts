@@ -119,6 +119,8 @@ export interface FloorBay {
   projectId: string
   projectName: string
   custom?: boolean
+  summary?: string
+  summarySource?: string
   health: BayHealth
   tasks: FloorTask[]
   byStage: Record<Station, FloorTask[]>
@@ -157,6 +159,12 @@ export interface CustomBaySpec {
   project: string
 }
 
+export interface GoalAiLabel {
+  name?: string
+  summary?: string
+  source?: string
+}
+
 export interface BuildCommandModelInput {
   floor: Floor
   rows: Row[]
@@ -168,6 +176,7 @@ export interface BuildCommandModelInput {
   goalRenames?: Record<string, string>
   goalMoves?: Record<string, string>
   customBays?: Record<string, CustomBaySpec>
+  goalAiLabels?: Record<string, GoalAiLabel>
   now: number
   zone?: string
 }
@@ -363,6 +372,7 @@ export function buildCommandModel({
   goalRenames = {},
   goalMoves = {},
   customBays = {},
+  goalAiLabels = {},
   now,
   zone,
 }: BuildCommandModelInput): FloorModel {
@@ -370,6 +380,13 @@ export function buildCommandModel({
   const panesById = new Map(panes.map(pane => [pane.id, pane]))
   const allTasks: FloorTask[] = []
   const seenIds = new Set<string>()
+  const resolveBayName = (bayId: string, fallback: string): string => {
+    const manual = own(goalRenames, bayId)?.trim()
+    if (manual) return manual
+    const ai = own(goalAiLabels, bayId)?.name?.trim()
+    if (ai) return ai
+    return fallback
+  }
 
   // 1. Convert buildFloor() tasks (live tabs + BACKLOG.md items).
   for (const task of floor.tasks) {
@@ -377,7 +394,7 @@ export function buildCommandModel({
     const proj = projectForTask(task, workProjects, sessions)
     const origBayName = task.group && task.group !== 'Inbox' ? prettyProjectName(task.group) : proj.name
     const origBayId = `${proj.id}::${slugOf(origBayName)}`
-    const bayName = own(goalRenames, origBayId) || origBayName
+    const bayName = resolveBayName(origBayId, origBayName)
     const { active, later } = extractPaneAsk(task.agents, now)
     const stage = mapBuildPhaseToStation(task)
     const failedTool = task.agents.some(a => a.tools.slice(-2).some(tool => tool.error))
@@ -438,7 +455,7 @@ export function buildCommandModel({
       projectName: projName,
       bayId: origBayId,
       origBayId,
-      bayName: own(goalRenames, origBayId) || origBayName,
+      bayName: resolveBayName(origBayId, origBayName),
       origBayName,
       overriddenBay: false,
       stage: 'done',
@@ -517,7 +534,7 @@ export function buildCommandModel({
       projectName: projName,
       bayId: origBayId,
       origBayId,
-      bayName: own(goalRenames, origBayId) || origBayName,
+      bayName: resolveBayName(origBayId, origBayName),
       origBayName,
       overriddenBay: false,
       stage,
@@ -566,7 +583,7 @@ export function buildCommandModel({
       bayMeta.set(t.origBayId, {
         id: t.origBayId,
         origName: t.origBayName,
-        name: own(goalRenames, t.origBayId) || t.origBayName,
+        name: resolveBayName(t.origBayId, t.origBayName),
         projectId: t.projectId,
         projectName: t.projectName,
         custom: false,
@@ -588,7 +605,7 @@ export function buildCommandModel({
     bayMeta.set(bayId, {
       id: bayId,
       origName,
-      name: own(goalRenames, bayId) || origName,
+      name: resolveBayName(bayId, origName),
       projectId,
       projectName,
       custom: true,
@@ -609,7 +626,7 @@ export function buildCommandModel({
       meta = {
         id: targetBayId,
         origName,
-        name: own(goalRenames, targetBayId) || origName,
+        name: resolveBayName(targetBayId, origName),
         projectId: knownProj?.id ?? projSlug,
         projectName: knownProj?.name ?? (projSlug === t.projectId ? t.projectName : prettyProjectName(rawProj)),
         custom: targetBayId.startsWith('custom::'),
@@ -676,6 +693,9 @@ export function buildCommandModel({
         || (b.agents.some(x => x.state === 'working') ? 1 : 0) - (a.agents.some(x => x.state === 'working') ? 1 : 0)
         || b.last - a.last)
     }
+    const aiLabel = own(goalAiLabels, id)
+    const summary = typeof aiLabel?.summary === 'string' && aiLabel.summary.trim() ? aiLabel.summary.trim() : undefined
+    const summarySource = typeof aiLabel?.source === 'string' && aiLabel.source.trim() ? aiLabel.source.trim() : undefined
     return {
       id,
       name: meta?.name ?? first?.bayName ?? id,
@@ -683,6 +703,8 @@ export function buildCommandModel({
       projectId: meta?.projectId ?? first?.projectId ?? 'general',
       projectName: meta?.projectName ?? first?.projectName ?? 'General',
       ...(meta?.custom ? { custom: true } : {}),
+      ...(summary ? { summary } : {}),
+      ...(summarySource ? { summarySource } : {}),
       health: bayHealthOf(tasks),
       tasks,
       byStage,

@@ -13,6 +13,7 @@ from unittest import mock
 
 import command_history
 import factory_goals as goals
+import factory_labels
 import file_lock
 import paths
 
@@ -80,6 +81,7 @@ class FactoryGoalsTests(unittest.TestCase):
             'renames': {},
             'moves': {},
             'custom_bays': {},
+            'ai_labels': {},
             'updated_at': 0,
         })
         self.assertFalse(self.config_dir.exists())
@@ -146,6 +148,7 @@ class FactoryGoalsTests(unittest.TestCase):
                 'renames': {},
                 'moves': {},
                 'custom_bays': {},
+                'ai_labels': {},
                 'updated_at': 0,
             })
 
@@ -437,8 +440,14 @@ class FactoryGoalsTests(unittest.TestCase):
             b'{"version": 1, "renames": {}, "moves": {"bad id": "a"}, "custom_bays": {}, "updated_at": 0}',
             b'{"version": 1, "renames": {}, "moves": {}, "custom_bays": {"c1": {"name": "Only"}}, "updated_at": 0}',
             b'{"version": 1, "renames": {}, "moves": {}, "custom_bays": {}, "updated_at": "now"}',
+            b'{"version": 1, "renames": {}, "moves": {}, "custom_bays": {}, "ai_labels": [], "updated_at": 0}',
+            b'{"version": 1, "renames": {}, "moves": {}, "custom_bays": {}, "ai_labels": {"a": {"name": "Only"}}, "updated_at": 0}',
+            b'{"version": 1, "renames": {}, "moves": {}, "custom_bays": {}, "ai_labels": {"bad/id": {"name": "A", "summary": "S", "source": "rules", "updated_at": 1}}, "updated_at": 0}',
+            b'{"version": 1, "renames": {}, "moves": {}, "custom_bays": {}, "ai_labels": {"a": {"name": "A", "summary": "S", "source": "bad/src", "updated_at": 1}}, "updated_at": 0}',
+            b'{"version": 1, "renames": {}, "moves": {}, "custom_bays": {}, "ai_labels": {"a": {"name": "A", "summary": "S", "source": "rules", "updated_at": -1}}, "updated_at": 0}',
+            b'{"version": 1, "renames": {}, "moves": {}, "custom_bays": {}, "ai_labels": {}, "extra": 1, "updated_at": 0}',
         ]
-        empty = {'version': 0, 'renames': {}, 'moves': {}, 'custom_bays': {}, 'updated_at': 0}
+        empty = {'version': 0, 'renames': {}, 'moves': {}, 'custom_bays': {}, 'ai_labels': {}, 'updated_at': 0}
 
         for raw in corrupt_cases:
             with self.subTest(raw=raw[:80]):
@@ -572,6 +581,303 @@ class FactoryGoalsTests(unittest.TestCase):
             self.assertEqual(args, (goals.LOCK_NAME,))
             self.assertFalse(kwargs['legacy'])
             self.assertIsInstance(kwargs['dir_fd'], int)
+
+    # ---- AI Labels: Backwards Compatibility, Apply, Clear, HTTP & Lock-Free Concurrency ----
+
+    def test_legacy_groups_json_without_ai_labels_loads_and_upgrades_cleanly(self):
+        cmd_dir = self.config_dir / 'command'
+        cmd_dir.mkdir(parents=True, mode=0o700)
+        legacy = {
+            'version': 5,
+            'renames': {'tether::auth': 'Manual Auth'},
+            'moves': {'B42': 'tether::auth'},
+            'custom_bays': {'custom::a1b2c3d4e5f6': {'name': 'Launch', 'project': 'tether'}},
+            'updated_at': NOW - 100,
+        }
+        (cmd_dir / 'groups.json').write_text(json.dumps(legacy), encoding='utf-8')
+
+        loaded = goals.load_state()
+        self.assertEqual(loaded, {**legacy, 'ai_labels': {}})
+
+        # Next mutation preserves all legacy fields and persists the ai_labels key.
+        applied = goals.apply_ai_labels({
+            'tether::auth': {'name': 'AI Auth', 'summary': '1 blocked on permission', 'source': 'rules'},
+        }, version=5)
+        self.assertEqual(applied['state']['version'], 6)
+        self.assertEqual(applied['state']['renames'], {'tether::auth': 'Manual Auth'})
+        self.assertEqual(applied['state']['moves'], {'B42': 'tether::auth'})
+        self.assertEqual(applied['state']['custom_bays'], legacy['custom_bays'])
+        self.assertEqual(applied['state']['ai_labels']['tether::auth'], {
+            'name': 'AI Auth',
+            'summary': '1 blocked on permission',
+            'source': 'rules',
+            'updated_at': NOW,
+        })
+        on_disk = json.loads(goals.store_path().read_text(encoding='utf-8'))
+        self.assertIn('ai_labels', on_disk)
+
+    def test_apply_ai_labels_preserves_manual_renames_sanitizes_and_supports_undo(self):
+        # User manually renames tether::auth before AI labels run.
+        goals.rename_bay('tether::auth', 'My Manual Auth')
+
+        res1 = goals.apply_ai_labels({
+            'tether::auth': {
+                'name': '  AI\x00\tAuth\n' + 'x' * 80,
+                'summary': '  1 blocked\x07 on permission · ' + 'y' * 150,
+                'source': 'claude',
+            },
+            'tether::ui': {
+                'name': 'Mobile UI',
+                'summary': '2 ask you · 1 in review',
+                'source': 'claude',
+            },
+        })
+        # Manual rename MUST NEVER be modified or overwritten!
+        self.assertEqual(res1['state']['renames'], {'tether::auth': 'My Manual Auth'})
+        self.assertEqual(len(res1['state']['ai_labels']['tether::auth']['name']), goals.MAX_NAME)
+        self.assertEqual(len(res1['state']['ai_labels']['tether::auth']['summary']), goals.MAX_SUMMARY)
+        self.assertNotIn('\x00', res1['state']['ai_labels']['tether::auth']['name'])
+        self.assertNotIn('\n', res1['state']['ai_labels']['tether::auth']['name'])
+        self.assertEqual(set(res1['applied'].keys()), {'tether::auth', 'tether::ui'})
+        self.assertEqual(res1['undo'], {'action': 'clear_ai_labels', 'bay_ids': ['tether::auth', 'tether::ui']})
+
+        # Idempotent reapply of identical labels is a clean no-op.
+        v_before = res1['state']['version']
+        res_same = goals.apply_ai_labels({
+            'tether::ui': {'name': 'Mobile UI', 'summary': '2 ask you · 1 in review', 'source': 'claude'},
+        })
+        self.assertEqual(res_same['state']['version'], v_before)
+        self.assertEqual(res_same['applied'], {})
+        self.assertIsNone(res_same['undo'])
+
+        # Mixed update (tether::ui changed + tether::ops added) creates exact undo for both.
+        self.clock.return_value = (NOW + 500) * 1_000_000
+        res2 = goals.apply_ai_labels({
+            'tether::ui': {'name': 'UI Polish', 'summary': '3 done today · quiet', 'source': 'llm'},
+            'tether::ops': {'name': 'Ops', 'summary': '4 queued in triage', 'source': 'rules'},
+        })
+        self.assertEqual(res2['state']['renames'], {'tether::auth': 'My Manual Auth'})
+        self.assertEqual(res2['undo']['action'], 'apply_ai_labels')
+        self.assertEqual(res2['undo']['clear_bay_ids'], ['tether::ops'])
+        self.assertEqual(res2['undo']['labels']['tether::ui']['name'], 'Mobile UI')
+
+        # Replay undo via HTTP POST restores tether::ui and removes tether::ops.
+        status, undone = self._call_post(res2['undo'])
+        self.assertEqual(status, 200)
+        self.assertEqual(undone['state']['ai_labels']['tether::ui']['name'], 'Mobile UI')
+        self.assertEqual(undone['state']['ai_labels']['tether::ui']['updated_at'], NOW)
+        self.assertNotIn('tether::ops', undone['state']['ai_labels'])
+        self.assertEqual(undone['state']['renames'], {'tether::auth': 'My Manual Auth'})
+
+    def test_clear_ai_labels_partial_all_and_delete_bay_cleanup(self):
+        goals.rename_bay('tether::auth', 'Pinned Name')
+        created = goals.create_bay('Custom Sprint')
+        custom_id = created['bay_id']
+        goals.apply_ai_labels({
+            'tether::auth': {'name': 'AI Auth', 'summary': '1 blocked on permission', 'source': 'rules'},
+            'tether::ui': {'name': 'AI UI', 'summary': '2 building', 'source': 'llm'},
+            custom_id: {'name': 'Sprint', 'summary': '3 done today · quiet', 'source': 'rules'},
+        })
+
+        # Deleting custom bay also clears its ai_labels entry.
+        deleted = goals.delete_bay(custom_id)
+        self.assertNotIn(custom_id, deleted['state']['ai_labels'])
+        self.assertIn('tether::auth', deleted['state']['ai_labels'])
+
+        # Partial clear removes only targeted bay and preserves manual renames and other AI labels.
+        c1 = goals.clear_ai_labels(['tether::ui'])
+        self.assertNotIn('tether::ui', c1['state']['ai_labels'])
+        self.assertIn('tether::auth', c1['state']['ai_labels'])
+        self.assertEqual(c1['state']['renames'], {'tether::auth': 'Pinned Name'})
+        self.assertEqual(c1['undo']['action'], 'apply_ai_labels')
+        self.assertIn('tether::ui', c1['undo']['labels'])
+
+        # Clearing an already-absent bay is a no-op.
+        v_before = c1['state']['version']
+        c_noop = goals.clear_ai_labels(['tether::ui'])
+        self.assertEqual(c_noop['state']['version'], v_before)
+        self.assertIsNone(c_noop['undo'])
+
+        # Clearing all removes remaining AI labels and supports full undo restoration.
+        c_all = goals.clear_ai_labels()
+        self.assertEqual(c_all['state']['ai_labels'], {})
+        self.assertEqual(c_all['state']['renames'], {'tether::auth': 'Pinned Name'})
+        status, restored = self._call_post(c_all['undo'])
+        self.assertEqual(status, 200)
+        self.assertEqual(restored['state']['ai_labels']['tether::auth']['name'], 'AI Auth')
+        self.assertEqual(restored['state']['renames'], {'tether::auth': 'Pinned Name'})
+
+    def test_apply_and_clear_ai_labels_validation_limits_and_conflicts(self):
+        for bad in (None, [], 'str', {'bad/id': {'name': 'A', 'summary': 'S'}},
+                    {'tether::a': 'not dict'},
+                    {'tether::a': {'name': '', 'summary': 'S'}},
+                    {'tether::a': {'name': '\x00  ', 'summary': 'S'}},
+                    {'tether::a': {'name': 'A', 'summary': ''}},
+                    {'tether::a': {'name': 'A', 'summary': 'S', 'source': 'bad/src'}},
+                    {'tether::a': {'name': 'A', 'summary': 'S', 'updated_at': -5}},
+                    {'tether::a': {'name': 'A', 'summary': 'S', 'updated_at': True}},
+                    {'tether::a': {'name': 'A', 'summary': 'S', 'extra': 1}}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(goals.GoalError):
+                    goals.apply_ai_labels(bad)
+
+        for bad_ids in ('tether::a', 123, {}, ['bad/id']):
+            with self.subTest(bad_ids=bad_ids):
+                with self.assertRaises(goals.GoalError):
+                    goals.clear_ai_labels(bad_ids)
+
+        with mock.patch.object(goals, 'MAX_OVERRIDES', 2):
+            goals.apply_ai_labels({
+                'tether::a': {'name': 'A', 'summary': 'S1', 'source': 'rules'},
+                'tether::b': {'name': 'B', 'summary': 'S2', 'source': 'rules'},
+            })
+            # Updating an existing entry succeeds at the cap.
+            goals.apply_ai_labels({'tether::b': {'name': 'B2', 'summary': 'S2b', 'source': 'rules'}})
+            # Adding a 3rd entry exceeds cap.
+            with self.assertRaises(goals.GoalError):
+                goals.apply_ai_labels({'tether::c': {'name': 'C', 'summary': 'S3', 'source': 'rules'}})
+
+        # Version conflict checks for both apply_ai_labels and clear_ai_labels.
+        with self.assertRaises(goals.GoalConflict):
+            goals.apply_ai_labels({'tether::a': {'name': 'A', 'summary': 'New', 'source': 'rules'}}, version=0)
+        with self.assertRaises(goals.GoalConflict):
+            goals.clear_ai_labels(version=0)
+
+    def test_http_suggest_labels_and_clear_ai_labels_roundtrip(self):
+        # Pre-set a manual user rename that must survive suggest_labels untouched.
+        status, _ = self._call_post({'action': 'rename', 'bay_id': 'tether::auth', 'name': 'User Auth'})
+        self.assertEqual(status, 200)
+
+        bays = [
+            {
+                'id': 'tether::auth',
+                'name': 'Auth',
+                'tasks': [
+                    {'stage': 'building', 'blocked': True, 'title': 'Approve test run'},
+                    {'stage': 'building', 'working': True, 'title': 'Fix cookie'},
+                ],
+            },
+            {
+                'id': 'tether::ui',
+                'name': 'UI',
+                'tasks': [{'stage': 'triage', 'title': 'Tighten header'}],
+            },
+        ]
+
+        # Offline LLM + no CLI -> clean rules fallback via HTTP POST.
+        with mock.patch('factory_labels.shutil.which', return_value=None), \
+                mock.patch('factory_labels.urllib.request.urlopen', side_effect=OSError('offline')):
+            status, res = self._call_post({
+                'action': 'suggest_labels',
+                'bays': bays,
+                'agent': 'auto',
+                'version': 1,
+            })
+        self.assertEqual(status, 200)
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['source'], 'rules')
+        self.assertEqual(res['state']['version'], 2)
+        self.assertEqual(res['state']['renames'], {'tether::auth': 'User Auth'})
+        self.assertEqual(res['applied']['tether::auth']['summary'], '1 blocked on permission · 1 building')
+        self.assertEqual(res['applied']['tether::ui']['summary'], '1 queued in triage')
+        self.assertEqual(res['undo'], {'action': 'clear_ai_labels', 'bay_ids': ['tether::auth', 'tether::ui']})
+
+        # GET reflects persisted ai_labels alongside renames.
+        status, fetched = self._call_get()
+        self.assertEqual(status, 200)
+        self.assertEqual(fetched, res['state'])
+
+        # Replay undo clears the AI labels while preserving manual rename.
+        status, undone = self._call_post(res['undo'])
+        self.assertEqual(status, 200)
+        self.assertTrue(undone['ok'])
+        self.assertEqual(undone['state']['ai_labels'], {})
+        self.assertEqual(undone['state']['renames'], {'tether::auth': 'User Auth'})
+
+        # Replay clear's undo restores the AI labels!
+        status, redone = self._call_post(undone['undo'])
+        self.assertEqual(status, 200)
+        self.assertEqual(set(redone['state']['ai_labels'].keys()), {'tether::auth', 'tether::ui'})
+
+        # HTTP 400 validation errors for suggest_labels & clear_ai_labels.
+        for bad in (
+            {'action': 'suggest_labels'},
+            {'action': 'suggest_labels', 'bays': 'not-a-list'},
+            {'action': 'suggest_labels', 'bays': [], 'agent': 123},
+            {'action': 'suggest_labels', 'bays': [], 'version': -1},
+            {'action': 'suggest_labels', 'bays': [], 'extra': True},
+            {'action': 'clear_ai_labels', 'bay_ids': 'not-a-list'},
+            {'action': 'clear_ai_labels', 'extra': True},
+        ):
+            with self.subTest(bad=bad):
+                status, payload = self._call_post(bad)
+                self.assertEqual(status, 400)
+                self.assertIn('error', payload)
+
+    def test_suggest_labels_runs_outside_file_lock_so_concurrent_writes_never_block(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_suggest(bays, *, agent=None):
+            started.set()
+            self.assertTrue(release.wait(timeout=5), 'slow_suggest was never released')
+            return {
+                'labels': {
+                    'tether::auth': {'name': 'AI Auth', 'summary': '2 building', 'source': 'claude'},
+                },
+                'source': 'claude',
+            }
+
+        bays = [{'id': 'tether::auth', 'name': 'Auth', 'tasks': []}]
+        with mock.patch.object(factory_labels, 'suggest_labels', side_effect=slow_suggest):
+            result_box = []
+            worker = threading.Thread(
+                target=lambda: result_box.append(
+                    self._call_post({'action': 'suggest_labels', 'bays': bays, 'agent': 'claude'})
+                )
+            )
+            worker.start()
+            self.assertTrue(started.wait(timeout=5))
+
+            # While suggest_labels is blocked in the model call, concurrent goal writes MUST succeed immediately.
+            renamed = goals.rename_bay('tether::auth', 'Concurrent Manual Name')
+            moved = goals.move_task('B77', 'tether::auth')
+            self.assertEqual(renamed['state']['version'], 1)
+            self.assertEqual(moved['state']['version'], 2)
+
+            release.set()
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+
+        status, payload = result_box[0]
+        self.assertEqual(status, 200)
+        self.assertTrue(payload['ok'])
+        self.assertEqual(payload['source'], 'claude')
+        # Merged cleanly on top of concurrent rename + move without overwriting them!
+        self.assertEqual(payload['state']['version'], 3)
+        self.assertEqual(payload['state']['renames'], {'tether::auth': 'Concurrent Manual Name'})
+        self.assertEqual(payload['state']['moves'], {'B77': 'tether::auth'})
+        self.assertEqual(payload['state']['ai_labels']['tether::auth']['summary'], '2 building')
+
+        # When pinned to a stale version during a concurrent write, suggest_labels returns 409 GoalConflict.
+        started.clear()
+        release.clear()
+        with mock.patch.object(factory_labels, 'suggest_labels', side_effect=slow_suggest):
+            conflict_box = []
+            worker2 = threading.Thread(
+                target=lambda: conflict_box.append(
+                    self._call_post({'action': 'suggest_labels', 'bays': bays, 'version': 3})
+                )
+            )
+            worker2.start()
+            self.assertTrue(started.wait(timeout=5))
+            goals.rename_bay('tether::other', 'Other')
+            release.set()
+            worker2.join(timeout=5)
+        status2, payload2 = conflict_box[0]
+        self.assertEqual(status2, 409)
+        self.assertEqual(payload2['expected_version'], 3)
+        self.assertEqual(payload2['current_version'], 4)
 
 
 if __name__ == '__main__':
