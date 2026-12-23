@@ -64,6 +64,8 @@ def fingerprints():
                                                    # B1214's Codex 0.172.0 rate-limit nudge: test_choice_state,
                                                    # test_tab_tidy and test_terminal_input check them.
                                                    'codex_0.172.0_rate_nudge',
+                                                   # B1613's session paused capture: test_native_ask checks it.
+                                                   'claude_2.1.357_session_paused',
                                                    # B1323's Codex 0.177.3 ruled composer, approval and trust captures:
                                                    # test_codex_0177_frame checks them.
                                                    'codex_0.177.3_composer', 'codex_0.177.3_approval',
