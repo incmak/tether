@@ -221,7 +221,8 @@ export function createWorkspaceHistory(persist = true) {
       const before = shown
       shown = now
       if (!now || !before) return null
-      if (synced && before.desk === now.desk && before.screen === now.screen) return { push: false }
+      // The selected tab belongs to this window, so sync never changes it: with another one, the person also moved.
+      if (synced && before.screen === now.screen && before.snap.selected === now.snap.selected) return { push: false }
       const change = classify(before, now, live)
       if (change.kind === 'none') return { push: false }
       const at = stamp()

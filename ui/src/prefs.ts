@@ -799,8 +799,11 @@ function createPrefsSync(
     prefs.drafts = keptDrafts(mergeDrafts(drafts, prefs.drafts))
     prefs.seen = mergeSeen(seen, prefs.seen)
     Object.assign(prefs, own)
-    if (changedKeys(latest, prefs).length) {
-      if (prefs.layout !== latest.layout) syncedLayouts.add(prefs.layout)
+    const changed = changedKeys(latest, prefs)
+    if (changed.length) {
+      // Each snapshot is a fresh copy. An unchanged layout keeps its object, and so its mark.
+      if (changed.includes('layout')) syncedLayouts.add(prefs.layout)
+      else prefs.layout = latest.layout
       latest = prefs
       publish(prefs)
     }

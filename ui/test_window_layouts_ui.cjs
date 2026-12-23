@@ -8,6 +8,7 @@ const origin = 'http://127.0.0.1:5144'
 const DIST = path.resolve(process.env.DIST || path.join(__dirname, 'dist'))
 const panes = ['Alpha', 'Beta', 'Gamma', 'Delta'].map((name, i) => ({ id: `%${i + 1}`, tmux_session: '$a', label: 'Session A', pane_name: name,
   agent: 'claude', state: 'Idle', dir: '/srv/fixture', thread: `thread-${i}`, writable: true }))
+panes.push({ ...panes[0], id: '%5', tmux_session: '$b', label: 'Session B', pane_name: 'Epsilon', thread: 'thread-4' })
 const layout = { id: 'c0c0c0c0c0c0', name: 'Old pair', created: 1, updated: 1, used: 1,
   snap: { desk: '$a', selected: '%2', count: 2, stack: false, panes: ['%2', '%9'], focus: 0 },
   tabs: [{ pane: '%2', name: 'Beta', dir: '/srv/fixture', thread: 'thread-1', session: '$a', agent: 'claude' },
@@ -18,7 +19,7 @@ async function main() {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' })
   const prefs = prefsStore(), errors = []
   // hold: a promise that the first prefs replies wait for.
-  const openWindow = async (from = context, store = prefs, hold = null) => {
+  const openWindow = async (from = context, store = prefs, hold = null, cached = {}) => {
     const page = await from.newPage()
     page.setDefaultTimeout(15000)
     page.on('pageerror', error => errors.push(error.message))
@@ -57,14 +58,14 @@ async function main() {
       }
       return route.abort('blockedbyclient')
     })
-    await page.addInitScript(() => {
+    await page.addInitScript(cached => {
       if (!localStorage.getItem('tmux-chat.prefs.synced')) {
         localStorage.setItem('tmux-chat.prefs.synced', '1')
         localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ selected: '%1', voiceOff: true, voiceSound: false, sideMode: 'sessions', recentMode: 'strip', recentStrip: true, theme: 'light',
-          layout: { desktop: { sidebar: true, inbox: false }, active: '$a', desks: { $a: { count: 2, panes: ['%1', '%2'], focus: 0 } } } }))
+          layout: { desktop: { sidebar: true, inbox: false }, active: '$a', desks: { $a: { count: 2, panes: ['%1', '%2'], focus: 0 } } }, ...cached }))
       }
       navigator.serviceWorker.register = () => Promise.reject(new Error('Fixture disables service workers'))
-    })
+    }, cached)
     await page.goto(origin + '/chat/', { waitUntil: 'domcontentloaded', timeout: 45000 })
     await page.locator('.slot').first().waitFor()
     return page
@@ -144,6 +145,21 @@ async function main() {
         assert.equal(await back.isEnabled(), false, `${name}: no step is left`)
       } finally { await other.close() }
     }
+    // The selected tab is a guest in session A's layout, and the server's layout no longer has it: session B's layout shows.
+    const guest = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' })
+    try {
+      let reply
+      const cached = desk(['%1', '%5'])
+      Object.assign(cached.desks.$a, { guests: ['%5'], focus: 1 })
+      const page = await openWindow(guest, prefsStore({ prefs: { layout: desk(['%1']) }, version: 5 }), new Promise(done => { reply = done }), { selected: '%5', layout: cached })
+      await settle(page, 'Alpha|Epsilon')
+      await page.locator('.slot').nth(1).locator('.composer textarea').click()  // Browser entries need a user action on the page.
+      await settle(page, 'Alpha|Epsilon')
+      assert.equal(await page.evaluate(() => navigator.userActivation.hasBeenActive), true)
+      reply()
+      await settle(page, 'Epsilon', 'the server layout replaces it')
+      assert.equal(await page.getByRole('button', { name: 'Back', exact: true }).isEnabled(), false, 'guest removed: Back has nothing to undo')
+    } finally { await guest.close() }
     // A change made before the first reply is the person's own: it stays, and Back undoes it.
     const early = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' })
     try {
