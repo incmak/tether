@@ -54,6 +54,20 @@ class PaneView(unittest.TestCase):
                          (b'a' + report + b'b', 0, b''))
         self.assertEqual(pane_view.split_mouse(b'\x1b[<65;1;', True), (b'', 0, b'\x1b[<65;1;'))
 
+    def test_a_cut_pane_gets_the_row_that_the_user_points_at(self):
+        self.assertEqual(pane_view.split_mouse(b'\x1b[<65;12;9M', True, top=30), (b'\x1b[<65;12;39M', 0, b''))
+
+    def test_back_to_live_undoes_any_scroll_and_never_reaches_the_pane(self):
+        live = b'\x1b[<%d;1;1M' % pane_view.LIVE_BUTTON
+        for app_mouse in (False, True):
+            keys, lines, rest = pane_view.split_mouse(b'\x1b[<0;1;1M' + live, app_mouse)
+            self.assertEqual((keys, max(0, min(5000, 5000 + lines)), rest), (b'', 0, b''))
+        self.assertEqual(pane_view.split_mouse(live[:5]), (b'', 0, live[:5]))
+
+    def test_the_title_says_how_far_the_view_is_scrolled_back(self):
+        self.assertIn('\x1b]2;tether-pane 20x2 back=6\x07', pane_view.frame((0, 1, 1, 20, 2), ['a', 'b'], 2, back=6, history=40))
+        self.assertIn('\x1b]2;tether-pane 20x2\x07', pane_view.frame((0, 1, 1, 20, 2), ['a', 'b'], 2))
+
     def test_echo_skips_unchanged_rows_without_erasing_the_rows_below(self):
         drawn = pane_view.frame((1, 1, 1, 30, 3), ['top', 'x', 'bottom'], 3, previous=['top', '', 'bottom'])
         self.assertIn('x', drawn)

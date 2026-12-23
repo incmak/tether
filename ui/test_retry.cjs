@@ -186,7 +186,7 @@ async function main() {
     './Skeleton': { CodeBones: 'loading', SkeletonRows: 'loading' }, './skeletonCounts': { rememberCount() {}, rememberedCount: n => n }, 'lucide-react': {}, './panelProps': {},
   }, {}, '\nexport { FileDiffView }')
   await hostCycle('ToolGroup.tsx', 'ToolRow', { tool: { id: 'tool', name: 'Read', title: '', status: 'complete' }, session: 'fixture', onOpen() {} }, {
-    './Skeleton': { Loading: 'loading' }, 'lucide-react': {}, './ImageViewer': {}, './preview': { PreviewOpener: {} }, './Notices': {}, './toolSummary': { toolSeconds: () => null, toolKind: () => 'read', toolLabel: name => name },
+    './Skeleton': { Loading: 'loading' }, 'lucide-react': {}, './ChatPicture': {}, './ImageViewer': {}, './preview': { PreviewOpener: {} }, './Notices': {}, './toolSummary': { toolSeconds: () => null, toolKind: () => 'read', toolLabel: name => name },
   }, {}, '\nexport { ToolRow }')
   await hostCycle('TerminalPanel.tsx', 'TerminalPanel', { pane: { id: '%fake' }, item: { id: 'fixture' }, onItem() {} }, { './Terminal': { LiveTerminal: 'terminal' } })
   // Terminal availability comes from the iframe itself. A failed attempt must remount it on retry.
@@ -194,7 +194,7 @@ async function main() {
   const { LiveTerminal } = load('Terminal.tsx', {
     react: terminal.hooks, './Retry': { RetryButton: retryStub },
     'lucide-react': { SquareTerminal: 'icon' }, './Messages': {}, './clipboard': {}, './terminalRows': {}, './terminalMouse': {},
-    './terminalIme': {},
+    './terminalIme': {}, './TerminalKeys': {},
   })
   const render = () => terminal.render(LiveTerminal, terminalProps)
   let frame = find(render(), 'iframe')

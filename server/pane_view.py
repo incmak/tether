@@ -3,7 +3,8 @@
 A tmux control-mode client (attach -f ignore-size, so it never resizes the window) reports when the pane prints.
 On each change this view redraws the pane from capture-pane. Typed bytes go to that pane only, as send-keys -H.
 The pane's size goes to the page in the terminal title ("tether-pane 80x24"), so the page can fit its font to it.
-The mouse wheel scrolls back through the pane's tmux history, like copy mode in the whole-window view. A key goes back to the bottom.
+The mouse wheel scrolls back through the pane's tmux history, like copy mode in the whole-window view. A key goes back to the bottom,
+and so does the page's "Back to live" button (LIVE_BUTTON). The title ends in " back=N" while the view is N lines up.
 With zoom (attach.py "z%7"), the pane swaps into a private window in the same session.
 A placeholder keeps its home slot, size and focus; other panes never resize. The control client always ignores size.
 Views share the private window with manual sizing; the latest resize wins, with a 100x30 floor.
@@ -13,6 +14,7 @@ from contextlib import ExitStack, contextmanager
 import file_lock
 import hashlib
 import json
+import math
 import os
 import re
 import select
@@ -33,13 +35,15 @@ CHUNK = 256      # bytes per send-keys command
 INPUT_FRAME = 1 / 60  # interactive echo and scrolling, without increasing the background redraw rate
 WHEEL = 3        # history lines for each wheel step
 MOUSE_ON, MOUSE_OFF = b'\x1b[?1000h\x1b[?1006h', b'\x1b[?1000l\x1b[?1006l'  # report buttons and the wheel, SGR format
+LIVE_BUTTON = 99  # a mouse button that no mouse has: the page sends its report to return to the live screen
 APP_MOUSE = '#{&&:#{alternate_on},#{&&:#{mouse_any_flag},#{mouse_sgr_flag}}}'
-SGR_MOUSE = re.compile(rb'\x1b\[<(\d+);\d+;\d+[Mm]')
+SGR_MOUSE = re.compile(rb'\x1b\[<(\d+);(\d+);(\d+)[Mm]')
 
 
-def split_mouse(data, app_mouse=False):
+def split_mouse(data, app_mouse=False, top=0):
     """(typed bytes, wheel lines up (+) or down (-), an unfinished mouse report to keep for the next read).
-    Mouse reports are taken out; only wheel presses reach a mouse-aware full-screen app. Clicks stay with the browser's own selection (Shift+drag)."""
+    Mouse reports are taken out; only wheel presses reach a mouse-aware full-screen app. Clicks stay with the browser's own selection (Shift+drag).
+    top: pane rows above the first row on screen (frame cuts them), so the app gets the row that the user points at."""
     lines = 0
 
     def report(match):
@@ -48,7 +52,9 @@ def split_mouse(data, app_mouse=False):
         if match.group().endswith(b'm'):
             return b''
         if app_mouse and button in (64, 65):
-            return match.group()
+            return b'\x1b[<%s;%s;%dM' % (match.group(1), match.group(2), int(match.group(3)) + top)
+        if button == LIVE_BUTTON:
+            lines = -math.inf
         lines += WHEEL if button == 64 else -WHEEL if button == 65 else 0
         return b''
 
@@ -89,7 +95,7 @@ def frame(meta, lines, rows, back=0, history=0, previous=None):
     `back` lines up in the history, the cursor hides and a [back/history] tag shows at the top right, as in tmux copy mode."""
     cursor_x, cursor_y, cursor_on, width, height = meta
     top = max(0, height - rows)
-    out = ['\x1b[?2026h\x1b[?25l\x1b]2;tether-pane %dx%d\x07' % (width, height)]
+    out = ['\x1b[?2026h\x1b[?25l\x1b]2;tether-pane %dx%d%s\x07' % (width, height, ' back=%d' % back if back else '')]
     for row, line in enumerate(lines[top:top + rows]):
         if previous is not None and previous[top + row] == line:
             continue
@@ -335,6 +341,7 @@ def run(pane, zoom=False):
         interactive_until = 0.0
         app_mouse = False
         back, history = 0, 0  # lines scrolled up; the history size at the last draw
+        top = 0  # pane rows above the first row on screen, as in frame
         while True:
             now = time.monotonic()
             if os.get_terminal_size(1) != size:
@@ -354,6 +361,7 @@ def run(pane, zoom=False):
                     back = min(back + shot[2] - history, shot[2])
                     shot = snapshot(pane, back) or shot
                 history, app_mouse = shot[2:]
+                top = max(0, shot[0][4] - size.lines)
                 # While typing, send only changed rows. Scroll, resize and heartbeat always repaint the full screen.
                 old = None
                 if (previous and not back and now < interactive_until and now - drawn < HEARTBEAT
@@ -369,7 +377,7 @@ def run(pane, zoom=False):
                 if not data:
                     return
                 interactive_until = time.monotonic() + 0.2
-                data, wheel, typed = split_mouse(typed + data, app_mouse and not back)
+                data, wheel, typed = split_mouse(typed + data, app_mouse and not back, top)
                 if wheel:
                     back, dirty = max(0, min(history, back + wheel)), True
                 if data and back:
