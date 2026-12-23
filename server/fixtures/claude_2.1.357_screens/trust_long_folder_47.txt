@@ -1,0 +1,45 @@
+
+───────────────────────────────────────────────
+ Trust this folder?
+
+ │ /srv/tmp/screens-abcdefgh/a-long-folder-nam
+ │ e-a-long-folder-name-a-long-folder-name-end
+
+ Files here can run code without asking.
+ Learn more
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ enter to confirm · esc to cancel
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
