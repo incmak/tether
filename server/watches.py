@@ -938,48 +938,84 @@ class Runner:
         finally:
             self.lock.release()
 
+    def _wake_due(self, data, watch_id):
+        """The watch, when its alert can go now: the watch is due and its tab had no alert a moment ago."""
+        watch = data['watches'].get(watch_id)
+        now = self.clock()
+        if self.stopping.is_set() or not watch or not self._due(watch, now):
+            return None
+        last = data.get('pane_wakes', {}).get(f"{watch['tmux']}/{watch['pane']}", float('-inf'))
+        return watch if now - last >= self.send_gap and self.tmux_id() == watch['tmux'] else None
+
+    def _ready_entry(self, watch):
+        """The watch's tab from a fresh read, when it is idle and can take a message."""
+        pane, tmux = watch['pane'], watch['tmux']
+        entry = next((row for row in self.fresh() if row['id'] == pane), None)
+        if (not entry or entry.get('agent') not in AGENTS or not entry.get('writable')
+                or entry.get('sleeping') or entry.get('ambiguous') or entry.get('pending_conversation')
+                or not entry.get('transcript') or self.tmux_id() != tmux):
+            return None
+        return entry if self.fresh_status(entry).get('state') == 'Idle' else None
+
+    def _refuse_draft(self, entry):
+        if self.draft and self.draft(entry):
+            raise Refused('The tab has a draft.')
+
+    def _send_failed(self, watch_id, watch, exc):
+        retries = watch.get('send_failures', 0)
+        delay = SEND_BACKOFF[retries] if retries < len(SEND_BACKOFF) else watch['min_gap']
+        reason = '' if isinstance(exc, subprocess.SubprocessError) else f': {str(exc)[:200]}'
+        LOG.warning('Watch %s alert not sent to %s (failure %d, next try in %ds): %s%s', watch_id, watch['pane'],
+                    retries + 1, delay, type(exc).__name__, reason)
+        watch.update(send_failures=retries + 1, retry_at=self.clock() + delay)
+
+    def _wake_possible(self, watch_id):
+        """Check the tab before SEND_LOCK. These reads can take seconds, and every chat send waits for that lock."""
+        with self.store.locked() as data:
+            watch = self._wake_due(data, watch_id)
+            if watch is None:
+                return False
+            watch = dict(watch)
+        entry = self._ready_entry(watch)
+        if entry is None:
+            return False
+        try:
+            self._refuse_draft(entry)
+        except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            with self.store.locked() as data:
+                current = self._wake_due(data, watch_id)
+                if current and (current['pane'], current['tmux']) == (watch['pane'], watch['tmux']):
+                    self._send_failed(watch_id, current, exc)
+                    self.store.save(data)
+            return False
+        return True
+
     def _wake(self, watch_id):
+        if not self._wake_possible(watch_id):
+            return
         # SEND_LOCK serializes pane writes and fresh status checks across Tether.
         if not self.lock.acquire(timeout=TICK):
             return
         try:
             with self.store.locked() as data:
-                if self.stopping.is_set():
-                    return
-                watch = data['watches'].get(watch_id)
-                now = self.clock()
-                if not watch or not self._due(watch, now):
-                    return
-                pane, tmux = watch['pane'], watch['tmux']
-                pane_key = f'{tmux}/{pane}'
-                gaps = data.get('pane_wakes', {})
-                if now - gaps.get(pane_key, float('-inf')) < self.send_gap or self.tmux_id() != tmux:
-                    return
-                entry = next((row for row in self.fresh() if row['id'] == pane), None)
-                if (not entry or entry.get('agent') not in AGENTS or not entry.get('writable')
-                        or entry.get('sleeping') or entry.get('ambiguous') or entry.get('pending_conversation')
-                        or not entry.get('transcript') or self.tmux_id() != tmux):
-                    return
-                if self.fresh_status(entry).get('state') != 'Idle':
+                # The tab can change before the lock is ours, so check everything again.
+                watch = self._wake_due(data, watch_id)
+                entry = watch and self._ready_entry(watch)
+                if not entry:
                     return
                 try:
-                    if self.draft and self.draft(entry):
-                        raise Refused('The tab has a draft.')
+                    self._refuse_draft(entry)
                     text = _prompt(watch, self.store.directory(watch_id))
                     with self.track(entry, text, f"[Tether watch {watch_id}]", KIND) as wire:
                         # A confirmed queue receipt means the agent already accepted this wake.
                         self.submit_locked(wire, entry, exact=True, idle_only=True)
                 except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
-                    retries = watch.get('send_failures', 0)
-                    delay = SEND_BACKOFF[retries] if retries < len(SEND_BACKOFF) else watch['min_gap']
-                    reason = '' if isinstance(exc, subprocess.SubprocessError) else f': {str(exc)[:200]}'
-                    LOG.warning('Watch %s alert not sent to %s (failure %d, next try in %ds): %s%s', watch_id, pane,
-                                retries + 1, delay, type(exc).__name__, reason)
-                    watch.update(send_failures=retries + 1, retry_at=self.clock() + delay)
+                    self._send_failed(watch_id, watch, exc)
                 else:
                     sent = watch['last_wake_at'] = self.clock()
+                    gaps = data.get('pane_wakes', {})
                     data['pane_wakes'] = {key: at for key, at in gaps.items() if sent - at < self.send_gap}
-                    data['pane_wakes'][pane_key] = sent
+                    data['pane_wakes'][f"{watch['tmux']}/{watch['pane']}"] = sent
                     if not watch.pop('crash_alert', False):
                         watch['delivered'] = watch['written']
                     watch.pop('send_failures', None)
