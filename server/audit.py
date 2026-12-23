@@ -723,6 +723,10 @@ def query(text=None, kinds=None, project=None, actor=None, since=None, until=Non
     for entry in _queued_entries(folder, _pending_stamp(folder), _spool_files(folder)):
         pending.setdefault(_utc_day(entry['at']), []).append(entry)
     days = {day for day, _ in _day_files(folder)} | pending.keys()
+    if since is not None:
+        # A day file holds only entries of its UTC day. Do not read the days that ended before `since`.
+        epoch = date(1970, 1, 1).toordinal()
+        days = {day for day in days if (day.toordinal() + 1 - epoch) * 86400 > since}
     matches = []
     seen = set()
     for day in sorted(days, reverse=True):
