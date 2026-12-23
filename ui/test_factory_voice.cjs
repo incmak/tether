@@ -290,7 +290,7 @@ test('voiceErrorCopy maps all MDN SpeechRecognition and microphone error codes c
   assert.equal(voice.voiceErrorCopy('NotFoundError'), 'No microphone found on this device.')
   assert.equal(
     voice.voiceErrorCopy('network'),
-    'Offline. Saved on this device — retries automatically when online, or tap Retry.',
+    'Offline. Saved on this device. Retries automatically when online, or tap Retry.',
   )
   assert.equal(voice.voiceErrorCopy('no-speech'), 'Converting the recording…')
   assert.equal(voice.voiceErrorCopy('aborted'), 'Dictation stopped.')

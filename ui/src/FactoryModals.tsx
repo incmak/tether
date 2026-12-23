@@ -670,7 +670,7 @@ export function HandledModal({
       {laterTasks.length ? <ul className="ff-log-list">
         {laterTasks.map(task => <li key={task.id} className="ff-log-row">
           <span className="ff-mono">{task.ref ?? task.id}</span>
-          <span className="ff-log-msg"><b>{task.title}</b> — {task.laterAsk?.text}</span>
+          <span className="ff-log-msg"><b>{task.title}</b>: {task.laterAsk?.text}</span>
           {task.laterAsk?.pane && <button type="button" className="ff-btn quiet sm" onClick={() => { onClose(); onOpenPane(task.laterAsk!.pane!) }}>Open</button>}
           <button type="button" className="ff-btn sm" disabled={busyId === task.id} onClick={() => void backFromLater(task)}>
             <ArchiveRestore size={13} aria-hidden="true" />Back

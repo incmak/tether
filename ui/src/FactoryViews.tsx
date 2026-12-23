@@ -6,7 +6,7 @@
 
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
-import { AlertTriangle, Check, ChevronDown, ChevronRight, ExternalLink, GitBranch, MessageSquare, MoonStar, OctagonX, Pencil, Play, Sparkles, Terminal } from 'lucide-react'
+import { AlertTriangle, Check, ChevronDown, ChevronRight, ExternalLink, GitBranch, MessageSquare, MoonStar, OctagonX, Pencil, Play, Tag, Terminal } from 'lucide-react'
 import type { Api, Footer, Pane } from './api'
 import { errorText } from './api'
 import { PHASE_NAMES, STATE_NAMES, SWEEP_NAMES, clock, deployLabel, toMs } from './factoryModel'
@@ -182,7 +182,6 @@ export function QueueView({
       aria-label={`${t.ref ? `${t.ref} ` : ''}${t.title}`}
       onFocus={() => onFocusTask?.(t)}
     >
-      <span className="ff-stripe" aria-hidden="true" />
       <div className="ff-row-body">
         <div className="ff-row-head">
           <button type="button" className="ff-row-open" data-key={`task:${t.id}`} onClick={() => onOpenTask(t.id)}>
@@ -230,7 +229,7 @@ export function QueueView({
             ? <>Committed <span className="ff-mono">{t.commits[0].hash}</span> {t.commits[0].subject}</>
             : <>{t.phaseWhy}</>)
       : kind === 'problem'
-        ? <span className="is-blocked">{t.sweep[0] ? `${SWEEP_NAMES[t.sweep[0].kind]}: ${t.sweep[0].text}` : 'Stalled or failing check — inspect task'}</span>
+        ? <span className="is-blocked">{t.sweep[0] ? `${SWEEP_NAMES[t.sweep[0].kind]}: ${t.sweep[0].text}` : 'Stalled or failing check. Inspect task.'}</span>
         : lead
           ? <><span className="ff-mono">{lead.name}</span> · {lead.step || STATE_NAMES[lead.state]}</>
           : <>{t.phaseWhy}</>
@@ -244,7 +243,6 @@ export function QueueView({
       aria-label={`${t.ref ? `${t.ref} ` : ''}${t.title}`}
       onFocus={() => onFocusTask?.(t)}
     >
-      <span className="ff-stripe" aria-hidden="true" />
       <div className="ff-row-body">
         <div className="ff-row-head">
           <button type="button" className="ff-row-open" data-key={`task:${t.id}`} onClick={() => onOpenTask(t.id)}>
@@ -641,7 +639,7 @@ export function GoalsView({
           disabled={autoLabelBusy || model.allBays.length === 0}
           onClick={onAutoLabelBays}
         >
-          <Sparkles size={13} aria-hidden="true" />
+          <Tag size={13} aria-hidden="true" />
           <span>{autoLabelBusy ? 'Labeling…' : 'Auto-label bays'}</span>
         </button>}
       </div>}

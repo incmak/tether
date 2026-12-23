@@ -804,20 +804,7 @@ dialog.factory .ff-toast-close:not(:disabled):hover {
   touch-action: pan-y;
 }
 dialog.factory[data-surface="gantry"] .ff-work {
-  background:
-    radial-gradient(900px 420px at 50% -10%, rgba(255, 171, 64, 0.08), transparent 62%),
-    var(--ff-bg);
-}
-dialog.factory[data-surface="gantry"] .ff-work::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background:
-    repeating-linear-gradient(0deg, transparent 0 47px, rgba(42, 55, 72, 0.24) 47px 48px),
-    repeating-linear-gradient(90deg, transparent 0 47px, rgba(42, 55, 72, 0.24) 47px 48px);
-  mask-image: radial-gradient(ellipse at 50% 35%, #000 25%, transparent 88%);
-  -webkit-mask-image: radial-gradient(ellipse at 50% 35%, #000 25%, transparent 88%);
+  background: var(--ff-bg);
 }
 
 .ff-atmo { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 0; }
@@ -1140,7 +1127,7 @@ dialog.factory[data-surface="gantry"] .ff-work::before {
 }
 
 @media (hover: hover) and (pointer: fine) {
-  dialog.factory .ff-ingot:hover { transform: translateY(-2px); border-color: #edf2f7; background: linear-gradient(180deg, #212c3b, #151e28); }
+  dialog.factory .ff-ingot:hover { border-color: #edf2f7; background: linear-gradient(180deg, #212c3b, #151e28); }
   dialog.factory .ff-ingot.is-busy:hover { border-color: #ffab40; background: linear-gradient(180deg, #4a2d13, #271a0c); }
   dialog.factory .ff-bay-name:hover { background: var(--ff-surface); border-color: var(--ff-border); }
 }
@@ -1301,8 +1288,7 @@ dialog.factory[data-surface="gantry"] .ff-work::before {
 
 .ff-row {
   position: relative;
-  display: grid;
-  grid-template-columns: 4px minmax(0, 1fr);
+  display: block;
   border-radius: 12px;
   border: 1px solid var(--ff-border);
   background: var(--ff-bg);
@@ -1312,11 +1298,9 @@ dialog.factory[data-surface="gantry"] .ff-work::before {
 }
 .ff-row.k-blocked {
   border-color: color-mix(in srgb, var(--ff-blk) 55%, var(--ff-border));
-  background: linear-gradient(110deg, color-mix(in srgb, var(--ff-blk) 8%, var(--ff-bg)), var(--ff-bg) 52%);
 }
 .ff-row.k-asks {
   border-color: color-mix(in srgb, var(--ff-ask) 50%, var(--ff-border));
-  background: linear-gradient(110deg, color-mix(in srgb, var(--ff-ask) 7%, var(--ff-bg)), var(--ff-bg) 52%);
 }
 .ff-row.k-problem {
   border-color: color-mix(in srgb, var(--ff-blk) 40%, var(--ff-border));
@@ -1326,12 +1310,6 @@ dialog.factory[data-surface="gantry"] .ff-work::before {
   outline-offset: 2px;
   border-color: var(--ff-ask);
 }
-.ff-stripe { background: var(--ff-border); }
-.ff-row.k-blocked .ff-stripe { background: repeating-linear-gradient(-45deg, var(--ff-blk) 0 5px, transparent 5px 10px); }
-.ff-row.k-asks .ff-stripe { background: var(--ff-ask); }
-.ff-row.k-working .ff-stripe { background: var(--ff-heat); }
-.ff-row.k-problem .ff-stripe { background: var(--ff-blk); }
-.ff-row.k-done .ff-stripe { background: var(--ff-done); }
 
 .ff-row-body { padding: 0.78rem 0.95rem; display: grid; gap: 0.42rem; min-width: 0; }
 .ff-row-card .ff-row-body { padding: 0.7rem 0.85rem; gap: 0.32rem; }
@@ -1390,17 +1368,15 @@ dialog.factory[data-surface="gantry"] .ff-work::before {
 .ff-row-crumb { color: var(--ff-ink3); overflow-wrap: anywhere; }
 
 .ff-row-prompt {
-  padding: 0.48rem 0.7rem;
+  padding: 0.5rem 0.72rem;
   border-radius: 8px;
-  border-left: 2px solid var(--ff-ctrl);
+  border: 1px solid var(--ff-border);
   background: var(--ff-surface);
   color: var(--ff-ink);
   font-size: 0.875rem;
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
-.ff-row.k-blocked .ff-row-prompt { border-left-color: var(--ff-blk); }
-.ff-row.k-asks .ff-row-prompt { border-left-color: var(--ff-ask); }
 .ff-row-prompt q { quotes: none; }
 
 .ff-row-what { font-size: 0.84rem; color: var(--ff-ink2); line-height: 1.42; overflow-wrap: anywhere; }
@@ -1943,8 +1919,8 @@ dialog.factory .ff-send-btn:disabled {
   animation: ff-popin 170ms var(--ff-ease);
 }
 .ff-sheet.is-wide { width: min(48rem, 100%); }
-.ff-sheet.tone-blocked { border-top: 3px solid var(--ff-blk); }
-.ff-sheet.tone-asks { border-top: 3px solid var(--ff-ask); }
+.ff-sheet.tone-blocked { border-color: color-mix(in srgb, var(--ff-blk) 55%, var(--ff-ctrl)); }
+.ff-sheet.tone-asks { border-color: color-mix(in srgb, var(--ff-ask) 50%, var(--ff-ctrl)); }
 
 .ff-sheet-head {
   display: flex;

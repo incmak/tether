@@ -266,7 +266,7 @@ export function voiceErrorCopy(code: string): string {
     case 'devicesnotfounderror':
       return 'No microphone found on this device.'
     case 'network':
-      return 'Offline. Saved on this device — retries automatically when online, or tap Retry.'
+      return 'Offline. Saved on this device. Retries automatically when online, or tap Retry.'
     case 'no-speech':
       return 'Converting the recording…'
     case 'notreadableerror':

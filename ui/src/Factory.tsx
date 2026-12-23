@@ -1076,7 +1076,7 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
           const t = liveModel.allTasks.find(x => x.id === id)
           if (t) {
             announceQueue.current.push(`${t.ref ?? t.title} is blocked.`)
-            fireCue('blocked', `Blocked: ${t.ref ?? t.title} — ${t.ask?.text ?? ''}`, t.id)
+            fireCue('blocked', `Blocked: ${t.ref ?? t.title}: ${t.ask?.text ?? ''}`, t.id)
           }
         }
       }
@@ -1087,7 +1087,7 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
           const t = liveModel.allTasks.find(x => x.id === id)
           if (t) {
             announceQueue.current.push(`${t.ref ?? t.title} asks you.`)
-            fireCue('asks', `Asks you: ${t.ref ?? t.title} — ${t.ask?.text ?? ''}`, t.id)
+            fireCue('asks', `Asks you: ${t.ref ?? t.title}: ${t.ask?.text ?? ''}`, t.id)
           }
         }
       }
@@ -2298,7 +2298,7 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
           showToast(errorText(err))
         }
       } else if ((err instanceof ApiError && (err.status === 403 || err.status === 404)) || noResponse(err)) {
-        showToast('Server unreachable — renamed on this browser only; will not sync', {
+        showToast('Server unreachable: renamed on this browser only; will not sync', {
           onUndo: () => revertLocal('Bay rename undone.'),
         })
       } else {
@@ -2485,7 +2485,7 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
         if (!mountedRef.current) return
         showToast(refreshed ? 'Goal bays changed elsewhere. Refreshed.' : errorText(err))
       } else if (noResponse(err)) {
-        showToast('Server unreachable — could not auto-label goal bays.')
+        showToast('Server unreachable: could not auto-label goal bays.')
       } else {
         showToast(errorText(err))
       }
@@ -2974,7 +2974,7 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
                 Target: <b>{pendingConfirm.task?.ref ?? pendingConfirm.task?.id ?? pendingConfirm.targetName ?? pendingConfirm.targetPane}</b>
                 {pendingConfirm.task && <> ({pendingConfirm.task.projectName})</>}
                 {(pendingConfirm.task?.ask?.pane?.id ?? pendingConfirm.targetPane) && <> · <code>{pendingConfirm.task?.ask?.pane?.id ?? pendingConfirm.targetPane}</code></>}
-                {' '}— send “{pendingConfirm.body}”?
+                {': '}send “{pendingConfirm.body}”?
               </>}
             </div>
             {pendingConfirm.candidates ? <div className="ff-cc-acts ff-confirm-candidates">
@@ -3099,7 +3099,7 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
                     : voiceNotice
                       ? voiceNotice
                       : voiceDraft
-                        ? `${voiceDraftSaved ? 'Saved voice draft' : 'Unsaved voice recording'} (${voiceDraft.status === 'offline' ? 'offline' : 'conversion failed'})${voiceDraft.error ? ` — ${voiceDraft.error}` : ''}`
+                        ? `${voiceDraftSaved ? 'Saved voice draft' : 'Unsaved voice recording'} (${voiceDraft.status === 'offline' ? 'offline' : 'conversion failed'})${voiceDraft.error ? `: ${voiceDraft.error}` : ''}`
                         : dictation.error}
             </span>
             <div className="ff-voice-bar-acts">

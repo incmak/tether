@@ -857,8 +857,8 @@ function buildTargetCommand(task: FloorTask, body: string, fromAt: boolean): Par
       explicit: true,
       asleep: true,
       hint: asleepLead
-        ? `${task.id} · ${asleepLead} is asleep — wake the tab first before sending`
-        : `${task.id} is asleep — wake the tab first before sending`,
+        ? `${task.id} · ${asleepLead} is asleep. Wake the tab first before sending.`
+        : `${task.id} is asleep. Wake the tab first before sending.`,
     }
   }
   return {
@@ -866,7 +866,7 @@ function buildTargetCommand(task: FloorTask, body: string, fromAt: boolean): Par
     task,
     body,
     explicit: true,
-    hint: fromAt ? `${task.id} has no live tab — open task to start one` : `${task.id} has no live tab`,
+    hint: fromAt ? `${task.id} has no live tab. Open task to start one.` : `${task.id} has no live tab.`,
   }
 }
 
@@ -912,7 +912,7 @@ export function parseFloorCommand(
       kind: 'confirm-guess',
       task: guess,
       body: s,
-      hint: `Guessed target ${guess.id} — requires read-back confirmation before sending.`,
+      hint: `Guessed target ${guess.id}: requires read-back confirmation before sending.`,
     }
   }
   return {
