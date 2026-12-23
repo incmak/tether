@@ -1003,19 +1003,69 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertAlmostEqual(self.enters[0], .15)
         self.assertAlmostEqual(self.clock.now, .35)
 
+    def test_paste_drawn_late_after_a_restart_is_sent(self):
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.reset_pane(agent)
+                self.paste_delay = 1.4  # measured on Claude 2.1.357 just after /restart
+                terminal.submit(self.entry, self.message, self.run_tmux)
+                self.assertEqual(len(self.enters), 1)
+                self.assertAlmostEqual(self.enters[0], 1.4)
+
     def test_paste_slower_than_the_budget_refuses_enter(self):
-        self.paste_delay = .3
+        self.paste_delay = terminal.PASTE_BUDGET + .1
         with self.assertRaisesRegex(terminal.DraftUnverified, 'did not press Enter'):
             terminal.submit(self.entry, self.message, self.run_tmux)
         self.assertEqual(self.enters, [])
-        self.assertAlmostEqual(self.clock.now, .2)
+        self.assertAlmostEqual(self.clock.now, terminal.PASTE_BUDGET)
 
-    def test_paste_slower_than_the_budget_cannot_reach_the_enter_retry(self):
-        self.paste_delay, self.swallow = .3, 1
-        with self.assertRaises(terminal.DraftUnverified):
-            terminal.submit(self.entry, self.message, self.run_tmux)
-        self.assertEqual(self.enters, [])
-        self.assertAlmostEqual(self.clock.now, .2)
+    def submit_without_a_box_after_enter(self, message, record):
+        """Send to a Claude tab whose input box is gone after Enter, with `record` written to its transcript."""
+        self.message = message
+        with tempfile.TemporaryDirectory() as folder:
+            transcript = Path(folder) / 'chat.jsonl'
+            transcript.write_text('')
+            self.entry['transcript'] = str(transcript)
+
+            def run(command, **options):
+                if command[1] == 'capture-pane' and self.enters:
+                    return Mock(stdout='restarting')
+                result = self.run_tmux(command, **options)
+                if command[1] == 'send-keys' and record:
+                    stamp = datetime.now(timezone.utc).isoformat()
+                    transcript.write_text(json.dumps(
+                        {'timestamp': stamp, 'sessionId': 'claude-thread', **record}) + '\n')
+                return result
+
+            proof = {}
+            terminal.submit(self.entry, message, run, proof=proof)
+            return proof
+
+    @staticmethod
+    def command_record(name, args=''):
+        # Claude 2.1.357 writes this record for a command before it runs.
+        return {'type': 'system', 'subtype': 'local_command', 'isMeta': False, 'content':
+                f'<command-name>{name}</command-name>\n<command-message>{name[1:]}</command-message>\n'
+                f'<command-args>{args}</command-args>'}
+
+    def test_restart_that_hides_the_box_is_confirmed_from_the_transcript(self):
+        self.assertEqual(self.submit_without_a_box_after_enter('/restart', self.command_record('/restart')),
+                         {'delivered': True})
+        self.assertEqual(len(self.enters), 1)
+
+    def test_plain_message_with_the_box_gone_is_confirmed_from_the_transcript(self):
+        record = {'type': 'user', 'message': {'role': 'user', 'content': 'Where to watch'}}
+        self.assertEqual(self.submit_without_a_box_after_enter('Where to watch', record), {'delivered': True})
+
+    def test_box_gone_without_a_matching_record_stays_unconfirmed(self):
+        for message, record in (('/restart', None), ('/restart', self.command_record('/clear')),
+                                ('/model opus', self.command_record('/model', 'sonnet')),
+                                ('/restart', {**self.command_record('/restart'), 'isMeta': True})):
+            with self.subTest(message=message, record=record):
+                self.reset_pane('claude')
+                with self.assertRaises(terminal.DeliveryUncertain):
+                    self.submit_without_a_box_after_enter(message, record)
+                self.assertEqual(len(self.enters), 1)
 
     def test_missing_input_box_before_enter_waits_then_sends(self):
         def run(command, **kwargs):
@@ -1044,7 +1094,7 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertNotIsInstance(caught.exception, terminal.DraftError)
         self.assertIsInstance(caught.exception.__cause__, RuntimeError)
         self.assertEqual(str(caught.exception.__cause__), original_error)
-        self.assertAlmostEqual(self.clock.now, .2)
+        self.assertAlmostEqual(self.clock.now, terminal.PASTE_BUDGET)
 
     def test_claude_model_picker_after_paste_refuses_enter(self):
         picker = (FIXTURES / 'claude_2.1.332_model_picker' / 'tall_120x40.txt').read_text()
@@ -2194,7 +2244,7 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertEqual(self.enters, [])
 
     def test_unseen_paste_cannot_prove_delivery_with_a_retry(self):
-        self.paste_delay, self.swallow = .3, 1
+        self.paste_delay, self.swallow = terminal.PASTE_BUDGET + .1, 1
         proof = {}
         with self.assertRaises(terminal.DraftUnverified):
             terminal.submit(self.entry, self.message, self.run_tmux, proof=proof)

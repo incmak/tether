@@ -417,8 +417,9 @@ class Claude21346LongDraftTests(unittest.TestCase):
                 self.assertEqual(pane.enters, 0)
 
         # Empty first capture (timed out wait_for_draft) then #11 on second capture also refuses.
-        clock = iter([0.0, 0.25, 0.25, 0.25, 0.25])
-        with patch.object(terminal.time, 'monotonic', side_effect=lambda: next(clock, 1.0)):
+        late = terminal.PASTE_BUDGET + .05
+        clock = iter([0.0])
+        with patch.object(terminal.time, 'monotonic', side_effect=lambda: next(clock, late)):
             pane_late = FakeClaudePane([load_ansi('empty'), ansi11], stamp='0\n', clients='',
                                        on_enter=lambda: self.append_user_record(real_msg))
             with self.assertRaises(terminal.DraftUnverified):

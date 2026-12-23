@@ -7088,6 +7088,10 @@ def send_input_draft(entry, expected_rows, run=subprocess.run):
 # 0.2 s from the paste missed 9 of 15 first Enters, 0.2 s after the checks 2 of 10, 0.35 s after the checks 3 of 10.
 # The retry below recovers a miss. Codex took an immediate Enter in 40 of 40 live sends (B826).
 ENTER_SETTLE = {'codex': 0}
+# How long a paste may take to show in the input box. An idle Claude draws it in about 0.05 s, but Claude 2.1.357 took
+# 1.4 s just after /restart on a loaded machine (23 Dec 2026). The wait ends as soon as the box shows any text.
+# With the 5 s transcript check after Enter it must stay under the chat's 10 s request timeout.
+PASTE_BUDGET = 4
 # Agents whose input box is polled around Enter (live-tested in B826). Antigravity slash commands keep the fixed
 # waits and read once before and after each Enter (antigravity_command_submit).
 ENTER_POLL = ('claude', 'codex')
@@ -7189,6 +7193,19 @@ def _claude_queue_enqueue(record):
     return text
 
 
+def _claude_command_input(record):
+    """The slash command that a Claude record says ran, as typed ("/model opus"), or None."""
+    from agents import COMMAND
+
+    body = record.get('message') if record.get('type') == 'user' else record
+    content = body.get('content') if isinstance(body, dict) else None
+    if (record.get('type') not in ('user', 'system') or not isinstance(content, str)
+            or not content.lstrip().startswith('<command-name>') or not _claude_person_source(record)):
+        return None
+    match = COMMAND.search(content)
+    return f'{match[1]} {match[2] or ""}'.strip() if match else None
+
+
 def _confirm_transcript(entry, message, anchor, *, allow_queue=False):
     """Require a new user prompt in this pane's transcript within the post-Enter budget."""
     from history import records
@@ -7239,6 +7256,11 @@ def _confirm_transcript(entry, message, anchor, *, allow_queue=False):
                             if (text is None and not queued and entry['agent'] == 'claude'
                                     and message.startswith('!') and isinstance(record, dict)):
                                 text = _claude_shell_input(record)  # Claude runs "!" drafts in its shell.
+                            if (text is None and not queued and entry['agent'] == 'claude'
+                                    and message.startswith('/') and isinstance(record, dict)):
+                                text = _claude_command_input(record)
+                                if text is not None and text.split() == message.split():
+                                    return 'submitted'
                             if text is not None:
                                 if text == message or text == expected:
                                     return 'queued' if queued else 'submitted'
@@ -7270,9 +7292,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
     if any(unicodedata.category(c) == 'Cc' and c not in '\n\t' for c in message):
         raise RuntimeError('The message contains terminal control characters.')
     agent = entry['agent']
-    from injected_prompts import anchor as transcript_anchor, has_delivery_id
+    from injected_prompts import anchor as transcript_anchor
 
-    tracked_claude = agent == 'claude' and has_delivery_id(message)
     if agent != 'claude':
         expected_restore = None
     parts = [message]
@@ -7361,7 +7382,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 proof['delivered'] = True  # The native receipt or queue row confirmed delivery.
             return delivery
         empty_verified = getattr(empty, 'complete', True)
-        first_draft = wait_for_draft(draft_entry, run, present=True, budget=.2, allow_scrolled=empty_verified)
+        first_draft = wait_for_draft(draft_entry, run, present=True, budget=PASTE_BUDGET, allow_scrolled=empty_verified)
         current = first_draft
         settle = ENTER_SETTLE.get(agent, .2)
         if settle:
@@ -7371,6 +7392,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         # The agent can swallow an Enter that arrives right behind a bracketed paste, leaving the
         # message sitting in the input box. Give it the old .3 + .2 seconds before retrying.
         enter_attempted = False
+        anchor = None
         try:
             for attempt in range(4):
                 with hold() if hold is not None else nullcontext():
@@ -7402,8 +7424,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         if not attempt:
                             sends.add(('unsent', entry['id'], message))
                         raise DraftUnverified(typed=True)
-                    anchor = None
-                    if long_draft or same_stash or tracked_claude:
+                    # Keep the first anchor: an earlier Enter may already have sent the message.
+                    if anchor is None and (long_draft or same_stash or agent == 'claude'):
                         try:
                             anchor = transcript_anchor(entry)
                         except OSError:
@@ -7432,15 +7454,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         return confirmed(_confirm_transcript(entry, message, anchor, allow_queue=True))
                     _confirm_transcript(entry, message, anchor)
                     return confirmed()
-                try:
-                    draft = wait_for_draft(draft_entry, run, present=False, budget=.3,
-                                           submitted=message, expected_restore=expected_restore)
-                except DraftUnverified:
-                    if not tracked_claude:
-                        raise
-                    # Claude can draw its queue hint where the draft was. Use the new native record
-                    # to confirm this exact prompt after Enter without mistaking that hint for a draft.
-                    return confirmed(_confirm_transcript(entry, message, anchor, allow_queue=True))
+                draft = wait_for_draft(draft_entry, run, present=False, budget=.3,
+                                       submitted=message, expected_restore=expected_restore)
                 if not any(draft):
                     return confirmed()
                 if same_stash:
@@ -7456,6 +7471,13 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             raise DeliveryUncertain()
         except Exception as exc:
             if enter_attempted and not isinstance(exc, DeliveryUncertain):
+                if agent == 'claude':
+                    # After Enter the box can be gone (/restart hides it for seconds) or show Claude's queue hint.
+                    # A new transcript record of this exact message proves the delivery that the screen cannot.
+                    try:
+                        return confirmed(_confirm_transcript(entry, message, anchor, allow_queue=True))
+                    except DeliveryUncertain:
+                        pass
                 raise DeliveryUncertain() from exc
             raise
     except (DraftError, UnconfirmedDelivery):
