@@ -220,6 +220,13 @@ function checkRendering() {
     { path: '/srv/project/ReleaseNotes.tsx', kind: 'text', line: 10 })
   assert.deepEqual(JSON.parse(JSON.stringify(mediaPath('file://localhost/srv/project/notes.md#L42'))),
     { path: '/srv/project/notes.md', kind: 'text', line: 42 })
+  // The path is percent-decoded once, after the anchor is cut, so an escaped "#" or "%" stays part of the name.
+  for (const [url, path, kind, line] of [
+    ['file:///srv/my%20shots/a%2Bb%23L2.png', '/srv/my shots/a+b#L2.png', 'image'],
+    ['file:///srv/a%2520b.ts#L12-L20', '/srv/a%20b.ts', 'text', 12],
+    ['file:///srv/100%.md', '/srv/100%.md', 'text'],
+    ['file:///srv/bin/deploy', '/srv/bin/deploy', 'file'],
+  ]) assert.deepEqual({ ...mediaPath(url) }, { path, kind, line })
   const ast = {
     type: 'root',
     children: [
@@ -234,10 +241,15 @@ function checkRendering() {
   assert.equal(ast.children[1].url, '#')
   assert.equal(ast.children[1].data.hProperties['data-path'], 'file:///srv/project/shots-folder')
   assert.equal(ast.children[2].url, 'https://example.com/a.md')
-  // A file:// link to a directory (no extension) renders as a file-chip, never an empty target=_blank link.
+  // A file:// link stays clickable when the file is missing, refused or a folder: the click shows the reason.
+  state = 'closed'
+  for (const name of ['shots-folder', 'Gone.tsx']) {
+    const link = render(Link, { href: '#', 'data-path': `file:///srv/project/${name}`, children: name })
+    assert.ok(link.includes('class="file-link"') && !link.includes('target='))
+  }
+  // With no viewer around it (the Friday page) it is plain text.
+  assert.equal(render(Link, { href: '#', 'data-path': 'file:///srv/project/Gone.tsx', children: 'Gone.tsx' }, 'pane', null), '<span class="file-chip">Gone.tsx</span>')
   state = 'open'
-  assert.equal(render(Link, { href: '#', 'data-path': 'file:///srv/project/shots-folder', children: 'shots-folder' }),
-    '<span class="file-chip">shots-folder</span>')
   // A file:// link to an existing file opens via FileLink (class="file-link") rather than a duplicate Tether window.
   assert.ok(render(Link, { href: '#', 'data-path': 'file:///srv/project/ReleaseNotes.tsx#L10-L20', children: 'ReleaseNotes.tsx' }).includes('class="file-link"'))
   // Any URL stripped to empty string by react-markdown never renders <a href="" target="_blank">.
