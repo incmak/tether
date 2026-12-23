@@ -3,20 +3,7 @@ import { ChatPicture, shotMedia } from './ChatPicture'
 import type { Shot } from './ChatPicture'
 import { ImageViewer } from './ImageViewer'
 import type { Media } from './ImageViewer'
-
-// The composer puts an upload's path into the message (server/uploads.py). Only image files become thumbnails; other files stay as text.
-const UPLOAD = /(^|\s)(\S*\/mobile-tmux\/uploads\/[A-Za-z0-9._-]+\.(?:png|jpe?g|gif|webp))(?=\s|$)/gi
-
-export function imagesOnly(text: string): boolean {
-  const { paths, rest } = uploadImageParts(text)
-  return paths.length > 0 && !rest
-}
-
-export function uploadImageParts(text: string) {
-  const paths: string[] = []
-  const rest = text.replace(UPLOAD, (_, before: string, path: string) => { paths.push(path); return before })
-  return { paths, rest: rest.trim() }
-}
+import { UPLOAD } from './uploadPaths'
 
 export function sentContent(text: string, session: string, images = 0, imageKey?: string): { shots: Shot[]; rest: string } {
   const shots: Shot[] = []

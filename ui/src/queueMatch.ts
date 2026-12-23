@@ -1,3 +1,5 @@
+import { uploadImageParts } from './uploadPaths'
+
 export interface QueueEntry {
   id?: number
   text: string
@@ -10,7 +12,15 @@ export interface QueueEntry {
 
 const squash = (text: string) => text.replace(/\s+/g, ' ').trim()
 // Claude stores "!ls" as "! ls". Compare with the "!" marks joined, as Chat.tsx does.
-const normal = (text: string) => squash(text).replace(/^(?:!\s*)+/, '!')
+// Claude stores a message of only uploaded pictures as "[Image #4] [Image #5]". Compare the number of pictures (B1629).
+const PICTURE_LABELS = /^\[Image #\d+\](?: \[Image #\d+\])*$/
+function normal(text: string) {
+  const line = squash(text)
+  if (PICTURE_LABELS.test(line)) return line.replace(/#\d+/g, '#')
+  const { paths, rest } = uploadImageParts(line)
+  if (paths.length && !rest) return paths.map(() => '[Image #]').join(' ')
+  return line.replace(/^(?:!\s*)+/, '!')
+}
 
 /** B331: which queue entries this message box did not send itself. Each local bubble takes at most one entry.
  *  An exact match (whitespace aside) comes first: two prompts can share a long start, and hiding another sender's prompt

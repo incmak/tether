@@ -6593,7 +6593,7 @@ def _typed_in_pane(entry, run, since, *, require_stamp=False):
     rows as the message (Codex review r1 of B1358). So Enter also needs proof that nobody typed while Tether pasted.
     tmux moves #{client_activity} (whole seconds) on each key or mouse event of an attached client, such as Termius or
     the whole-window terminal view. The pane view types with send-keys, which moves no client activity, so it stamps
-    TYPED_STAMP on the pane first. A tie counts as typed. With require_stamp=True (Claude collapsed pastes), a missing
+    TYPED_STAMP on the pane first. A tie counts as typed. With require_stamp=True (Claude labels that hide the paste), a missing
     TYPED_STAMP refuses instead of passing. A failed lookup or an unexpected answer raises DraftUnverified.
     Not seen: send-keys from programs outside Tether. Tether's own writers wait for SEND_LOCK."""
     pane = entry['id']
@@ -6679,6 +6679,32 @@ def _claude_placeholder_number(draft, message):
         return None
     placeholder = f'[Pasted text #{match[1]}{suffix}]'
     return match[1] if _claude_pending_draft(draft, placeholder) else None
+
+
+def _uploaded_image():
+    """The pattern of one uploaded picture's path. uploads.save writes no spaces into it."""
+    return rf'{re.escape(str(uploads.ROOT))}/[A-Za-z0-9._-]+{IMAGE_SUFFIX}'
+
+
+def _uploaded_pictures(message):
+    """How many pictures `message` holds when it is only uploaded pictures, as the composer joins them, else 0."""
+    image, found = _uploaded_image(), message.split(' ')
+    return len(found) if all(re.fullmatch(image, path) for path in found) else 0
+
+
+def _claude_picture_labels(draft, message):
+    """The exact labels, such as "[Image #4] [Image #5]", when `draft` is Claude's form of a message of only uploaded
+    pictures, else None. Claude turns such a paste into one label for each path, numbered in order (2.1.357, B1629).
+    A label does not show which picture it holds: the caller also needs an empty box before the paste, the same
+    labels at Enter, and proof that nobody typed."""
+    if not getattr(draft, 'complete', True) or getattr(draft, 'claude_shell', False):
+        return None
+    count = _uploaded_pictures(message)
+    first = re.match(r'\[Image#([1-9]\d*)\]', ''.join(draft).replace(' ', ''))
+    if not count or not first:
+        return None
+    labels = ' '.join(f'[Image #{int(first[1]) + index}]' for index in range(count))
+    return labels if _claude_pending_draft(draft, labels) else None
 
 
 def _long_draft(agent, draft, message):
@@ -6799,8 +6825,9 @@ def tracked_tether_delivery(entry, text, label, kind, *, tabs=None, sender=None,
 
 
 def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_restore=None, allow_scrolled=False,
-                   expected_rows=None):
-    """Wait for bracketed paste to appear, or check the draft after Enter."""
+                   expected_rows=None, pictures=None):
+    """Wait for bracketed paste to appear, or check the draft after Enter. `pictures`: the labels that stand for
+    `submitted` in the box (_claude_picture_labels)."""
     options = {'_size_retry': False, '_known_box': True, 'busy_ok': True} if expected_rows is not None else {}
     deadline = time.monotonic() + budget
     while True:
@@ -6833,7 +6860,8 @@ def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_rest
         if submitted is not None and any(draft or ()):
             if expected_restore is not None and _pending_draft(draft, expected_restore):
                 return []  # Claude restored the caller's stash after accepting the message.
-            if not _pending_draft(draft, submitted):
+            if not _pending_draft(draft, submitted) and (
+                    pictures is None or _claude_picture_labels(draft, submitted) != pictures):
                 raise DraftUnverified()
         remaining = deadline - time.monotonic()
         if remaining <= 0 or draft is not None and bool(any(draft)) == present:
@@ -7091,6 +7119,8 @@ ENTER_SETTLE = {'codex': 0}
 # How long a paste may take to show in the input box. An idle Claude draws it in about 0.05 s, but Claude 2.1.357 took
 # 1.4 s just after /restart on a loaded machine (23 Dec 2026). The wait ends as soon as the box shows any text.
 PASTE_BUDGET = 4
+# Claude shows "Pasting…" and an empty box while it reads pictures: 2.8 s for a 5.7 MB PNG (2.1.357, B1629).
+PICTURE_PASTE_BUDGET = 6
 # The transcript check after Enter gets what is left of this, counted from the start of the send, so that the answer
 # reaches the chat before its 10 s request timeout (ui/src/api.ts).
 SEND_BUDGET = 8.5
@@ -7135,7 +7165,7 @@ def _transcript_prompt(agent, record):
     if not person_prompt(record) or not _claude_person_source(record):
         return None
     if record['type'] == 'attachment':
-        text = record['attachment']['prompt']
+        text = text_content(record['attachment']['prompt'])
     else:
         if record['message'].get('role') != 'user':
             return None
@@ -7321,7 +7351,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         raise DraftError(AGY_LEADING_SPACE)
     if agent == 'codex':
         # Codex can consume a whole paste as an image. Give each upload its own paste and keep the prose separate.
-        image = rf'(?<!\S)({re.escape(str(uploads.ROOT))}/[A-Za-z0-9._-]+{IMAGE_SUFFIX})(?=\s|$)'
+        image = rf'(?<!\S)({_uploaded_image()})(?=\s|$)'
         separated = re.split(image, message)
         if len(separated) > 1:
             parts = [part for part in separated if part]
@@ -7344,10 +7374,13 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
 
     def confirm(**options):
         budget = max(.5, min(5, send_by - time.monotonic()))
-        return _confirm_transcript(entry, message, anchor, budget=budget, **options)
+        # Claude records a message of only pictures as its labels.
+        return _confirm_transcript(entry, pictures or message, anchor, budget=budget, **options)
 
     typed_since = int(time.time())  # whole seconds, like #{client_activity}: a key in this second counts as typed
-    claude_long_candidate = agent == 'claude' and _paste_too_long(agent, version, message, parts)
+    claude_pictures = agent == 'claude' and _uploaded_pictures(message) > 0
+    pictures = None  # the labels in the box, once two reads show the same ones
+    claude_hidden_candidate = claude_pictures or agent == 'claude' and _paste_too_long(agent, version, message, parts)
     try:
         for index, part in enumerate(parts):
             buffer_pending = True
@@ -7355,7 +7388,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             verify(entry, run, leave_copy_mode=not index)
             if not index:
                 empty = empty_prompt(draft_entry, run, **({'busy_ok': True} if agy_prompt and not idle_only else {}))
-                if claude_long_candidate:
+                if claude_hidden_candidate:
                     # Seed TYPED_STAMP without overwriting any existing stamp so a collapsed paste requires positive
                     # proof that the activity stamp exists and shows no intervening input before Enter.
                     if not re.fullmatch(r'%\d+', entry['id']):
@@ -7401,13 +7434,16 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 proof['delivered'] = True  # The native receipt or queue row confirmed delivery.
             return delivery
         empty_verified = getattr(empty, 'complete', True)
-        first_draft = wait_for_draft(draft_entry, run, present=True, budget=PASTE_BUDGET, allow_scrolled=empty_verified)
+        first_draft = wait_for_draft(draft_entry, run, present=True,
+                                     budget=PICTURE_PASTE_BUDGET if claude_pictures else PASTE_BUDGET,
+                                     allow_scrolled=empty_verified)
         current = first_draft
         settle = ENTER_SETTLE.get(agent, .2)
         if settle:
             time.sleep(settle)
             verify(entry, run)
         first_placeholder = _claude_placeholder_number(first_draft, message) if agent == 'claude' else None
+        first_pictures = _claude_picture_labels(first_draft, message) if claude_pictures and empty_verified else None
         # The agent can swallow an Enter that arrives right behind a bracketed paste, leaving the
         # message sitting in the input box. Give it the old .3 + .2 seconds before retrying.
         enter_attempted = False
@@ -7420,12 +7456,15 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     if attempt or settle or hold is not None:
                         current = wait_for_draft(draft_entry, run, present=not attempt, budget=0,
                                                  submitted=message if attempt else None, expected_restore=expected_restore,
-                                                 allow_scrolled=empty_verified and not attempt)
+                                                 allow_scrolled=empty_verified and not attempt, pictures=pictures)
                     if attempt and not any(current):
                         return confirmed()
                     # 2026-12-04, Mak's choice: a hidden long paste can go through after an empty box
                     # shows our paste shape. Use the transcript after Enter to confirm the full message.
                     full_draft = getattr(current, 'complete', True) and _pending_draft(current, message)
+                    if not full_draft and first_pictures and _claude_picture_labels(current, message) == first_pictures:
+                        pictures = first_pictures
+                        full_draft = True
                     if agent == 'claude':
                         current_placeholder = _claude_placeholder_number(current, message)
                         long_draft = (not full_draft and not attempt and empty_verified and len(parts) == 1
@@ -7439,7 +7478,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                             sends.add(('unsent', entry['id'], message))
                         raise DraftUnverified()
                     if agent in ENTER_POLL and _typed_in_pane(
-                            entry, run, typed_since, require_stamp=agent == 'claude' and long_draft):
+                            entry, run, typed_since, require_stamp=agent == 'claude' and (long_draft or bool(pictures))):
                         if not attempt:
                             sends.add(('unsent', entry['id'], message))
                         raise DraftUnverified(typed=True)
@@ -7474,7 +7513,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     confirm()
                     return confirmed()
                 draft = wait_for_draft(draft_entry, run, present=False, budget=.3,
-                                       submitted=message, expected_restore=expected_restore)
+                                       submitted=message, expected_restore=expected_restore, pictures=pictures)
                 if not any(draft):
                     return confirmed()
                 if same_stash:
@@ -7484,7 +7523,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     break
                 verify(entry, run)
                 draft = wait_for_draft(draft_entry, run, present=False, budget=.2,
-                                       submitted=message, expected_restore=expected_restore)
+                                       submitted=message, expected_restore=expected_restore, pictures=pictures)
                 if not any(draft):
                     return confirmed()
             raise DeliveryUncertain()

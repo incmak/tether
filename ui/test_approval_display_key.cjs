@@ -126,7 +126,7 @@ test('approval cards preserve local state by text and submit the latest instance
       './CodexRuns': { useCodexRuns: noop, codexRunItems: () => [] },
       './codexTrustState': { useCodexTrust: () => ({}) },
       './watchCycles': load('src/watchCycles.ts', {}),
-      './queueMatch': load('src/queueMatch.ts', {}),
+      './queueMatch': load('src/queueMatch.ts', { './uploadPaths': load('src/uploadPaths.ts', {}) }),
       './waitingOn': load('src/waitingOn.ts', { './helperTabs': load('src/helperTabs.ts', {}) }),
       './ReplyFeedback': { useReplyFeedback: noop },
     }, { navigator: { onLine: true } })

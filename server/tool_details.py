@@ -187,10 +187,14 @@ def message_image(config, key, index):
                 record = json.loads(line)
             except ValueError:
                 continue
-            if record.get('isSidechain') or record.get('isMeta') or record.get('type') != 'user':
+            if record.get('isSidechain') or record.get('isMeta') or record.get('uuid') != key:
                 continue
-            if record.get('uuid') == key:
+            if record.get('type') == 'user':
                 return decode_image(record.get('message'), index)
+            attachment = record.get('attachment')
+            if (record.get('type') == 'attachment' and isinstance(attachment, dict)
+                    and attachment.get('type') == 'queued_command'):  # sent while Claude was busy
+                return decode_image({'content': attachment.get('prompt')}, index)
     raise ValueError('That image is no longer available.')
 
 

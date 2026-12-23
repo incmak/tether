@@ -66,6 +66,9 @@ def fingerprints():
                                                    'codex_0.172.0_rate_nudge',
                                                    # B1613's session paused capture: test_native_ask checks it.
                                                    'claude_2.1.357_session_paused',
+                                                   # B1629's picture-only drafts: test_claude_21357_picture_draft
+                                                   # checks them.
+                                                   'claude_2.1.357_picture_draft',
                                                    # B1323's Codex 0.177.3 ruled composer, approval and trust captures:
                                                    # test_codex_0177_frame checks them.
                                                    'codex_0.177.3_composer', 'codex_0.177.3_approval',

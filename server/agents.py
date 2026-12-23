@@ -1202,6 +1202,14 @@ def scheduled_fire(record):
     return {'id': record['scheduledTaskId'][:64], 'prompt': content if isinstance(content, str) else ''}
 
 
+def prompt_text(content):
+    """The words of a prompt: a string, or the text parts when it also holds pictures. None for anything else."""
+    if isinstance(content, list):
+        return '\n'.join(part['text'] for part in content if isinstance(part, dict)
+                         and part.get('type') == 'text' and isinstance(part.get('text'), str))
+    return content if isinstance(content, str) else None
+
+
 def person_prompt(record):
     """True for a prompt the person sent: typed, or queued while Claude was busy. A compact summary, a tool result,
     a scheduled fire and the prompts Claude Code writes itself (task notices, peer messages) are not."""
@@ -1209,11 +1217,9 @@ def person_prompt(record):
         return False
     if record.get('type') == 'attachment':
         attachment = record.get('attachment') or {}
-        text = attachment.get('prompt') if attachment.get('type') == 'queued_command' else None
+        text = prompt_text(attachment.get('prompt')) if attachment.get('type') == 'queued_command' else None
     elif record.get('type') == 'user':
-        content = (record.get('message') or {}).get('content')
-        text = content if isinstance(content, str) else '\n'.join(
-            part.get('text', '') for part in content if isinstance(part, dict) and part.get('type') == 'text') if isinstance(content, list) else None
+        text = prompt_text((record.get('message') or {}).get('content'))
     else:
         return False
     return isinstance(text, str) and bool(text.strip()) and task_notice(text, 0, None) is None
@@ -1320,7 +1326,8 @@ def claude_consume(messages, index, record, clean, *, state=None):
                 messages.append({'id': str(index), 'role': 'assistant', 'kind': 'notice', 'title': f"{attachment.get('hookName') or 'Hook'} hook blocked",
                                  'text': activity.ANSI.sub('', error).strip(), 'time': record.get('timestamp')})
             return
-        prompt = attachment.get('prompt') if attachment.get('type') == 'queued_command' else None
+        content = attachment.get('prompt') if attachment.get('type') == 'queued_command' else None
+        prompt = prompt_text(content)
         notice = task_notice(prompt, index, record.get('timestamp'))
         if notice:
             messages.append(notice)
@@ -1330,6 +1337,8 @@ def claude_consume(messages, index, record, clean, *, state=None):
                     'delivery': 'queued'}
             if isinstance(record.get('uuid'), str):
                 item['_record_id'] = record['uuid']
+                if count := len(tool_details.images({'content': content})):
+                    item.update(images=count, image_key=record['uuid'])
             messages.append(item)
         return
     if record.get('type') == 'system' and record.get('subtype') in ('error', 'api_error'):
@@ -1526,13 +1535,10 @@ def claude_queue(state, index, record):
     if not (queue or taken):
         return
     if kind == 'user':
-        text = (record.get('message') or {}).get('content')
-        if isinstance(text, list):
-            text = '\n'.join(part['text'] for part in text if isinstance(part, dict)
-                             and part.get('type') == 'text' and isinstance(part.get('text'), str))
+        text = prompt_text((record.get('message') or {}).get('content'))
     elif kind == 'attachment':
         attachment = record.get('attachment') or {}
-        text = attachment.get('prompt') if attachment.get('type') == 'queued_command' else None
+        text = prompt_text(attachment.get('prompt')) if attachment.get('type') == 'queued_command' else None
     else:
         return
     if isinstance(text, str):
