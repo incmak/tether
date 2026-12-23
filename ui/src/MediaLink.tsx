@@ -24,19 +24,24 @@ const TEXT_NAMES = new Set(['Makefile', 'Dockerfile', 'README', 'LICENSE', 'Proc
 const DOCUMENTS = new Set(('xlsx xls xlsm ods docx doc odt rtf pptx ppt odp key numbers pages epub zip tar gz tgz bz2 xz 7z rar '
   + 'dmg pkg apk ipa heic avif tiff psd sketch fig').split(' '))
 
+const FILE_URL = /^file:\/\/(?:localhost(?=\/))?/i
+
 // "src/a.png:12", "file:///x.png", and "file:///a.ts#L10-L20" name files; the line number is kept for text files.
+// A file:// URL always names a file, so it needs no known extension. Its path is percent-decoded after the anchor is cut: %23 is a "#" in the name.
 export function mediaPath(text: string) {
-  const raw = text.trim().replace(/^file:\/\/(?:localhost)?/i, '')
+  const url = FILE_URL.test(text.trim())
+  const raw = text.trim().replace(FILE_URL, '')
   const anchor = /#L(\d+)(?:-L?\d+)?$/i.exec(raw)
   const noAnchor = anchor ? raw.slice(0, anchor.index) : raw
   const colon = /:(\d+)(?::\d+)?$/.exec(noAnchor)
   const line = Number(anchor?.[1] ?? colon?.[1]) || undefined
-  const path = colon ? noAnchor.slice(0, colon.index) : noAnchor
+  const named = colon ? noAnchor.slice(0, colon.index) : noAnchor
+  const path = url ? safeDecode(named) : named
   if (!path || /\s/.test(path) && !path.includes('/') || /^[a-z][\w+.-]*:\/\//i.test(path) || path.length > 1024) return null
   const name = path.split('/').pop() ?? ''
   const suffix = name.includes('.') ? name.split('.').pop()!.toLowerCase() : ''
   const other = /^[a-z0-9]{1,10}$/.test(suffix) && /[a-z]/.test(suffix) && (DOCUMENTS.has(suffix) || path.includes('/'))
-  const kind: Kind | undefined = TEXT_NAMES.has(name) ? 'text' : KINDS[suffix] ?? (other ? 'file' : undefined)
+  const kind: Kind | undefined = TEXT_NAMES.has(name) ? 'text' : KINDS[suffix] ?? (other || url ? 'file' : undefined)
   return kind ? { path, kind, line } : null
 }
 
@@ -61,8 +66,8 @@ export function remarkPaths() {
   const walk = (node: Node) => {
     if (node.type === 'link') {
       const url = typeof node.url === 'string' ? node.url.trim() : ''
-      if (/^file:\/\//i.test(url)) {
-        node.data = { ...node.data, hProperties: { ...node.data?.hProperties, 'data-path': safeDecode(url) } }
+      if (FILE_URL.test(url)) {
+        node.data = { ...node.data, hProperties: { ...node.data?.hProperties, 'data-path': url } }
         node.url = '#'
       }
       return
@@ -110,11 +115,12 @@ function useFileState(path: string | undefined) {
 // Code inside a link stays plain: a second link inside it would nest one anchor in another.
 const InsideLink = createContext(false)
 
-function useOpen(text: string) {
+// `always`: a file:// link opens without the check, so a missing or refused file shows the reason in the viewer.
+function useOpen(text: string, always = false) {
   const open = useContext(MediaOpener)
   const media = mediaPath(text)
-  const state = useFileState(media?.path)
-  return { media, open: open && media && (state === 'open' || state === 'unknown')
+  const state = useFileState(always ? undefined : media?.path)
+  return { media, open: open && media && (always || state === 'open' || state === 'unknown')
     ? () => open(media.path, media.kind, media.line) : null }
 }
 
@@ -137,7 +143,8 @@ export function Link({ href = '', children, ...props }: React.ComponentProps<'a'
   const found = (props as Record<string, unknown>)['data-path'] as string | undefined
   const named = (props as Record<string, unknown>)['data-tab'] as string | undefined
   const tab = useTab(named ?? '')
-  const { media, open } = useOpen(named !== undefined ? '' : found ?? (/^(https?|mailto):/i.test(href) ? '' : safeDecode(href)))
+  const { media, open } = useOpen(named !== undefined ? '' : found ?? (/^(https?|mailto):/i.test(href) ? '' : safeDecode(href)),
+    FILE_URL.test(found ?? ''))
   if (named !== undefined) return tab ? <FileLink open={tab.open} label={`Open the tab ${named}`}>{children}</FileLink> : <>{children}</>
   if (open) return <FileLink open={open}>{children}</FileLink>
   if (found || media) return <span className="file-chip">{children}</span>
@@ -177,4 +184,4 @@ export function saveFile(url: string, name: string) {
   link.remove()
 }
 
-function safeDecode(text: string) { try { return decodeURI(text) } catch { return text } }
+function safeDecode(text: string) { try { return decodeURIComponent(text) } catch { return text } }
