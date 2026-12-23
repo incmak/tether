@@ -246,10 +246,11 @@ const PENDING_KEY = 'tether.pending'
 const PENDING_TTL = 1800000
 const SLASH_CHECK = 3000
 const BTW_TIMEOUT = 10000
-// B1625: the reply to a send was lost. The server can still write the message for its send budget (8.5 s,
-// terminal_input.SEND_BUDGET), so only a chat read that starts this long after the failure can say "Not sent".
+// B1625: the reply to a send was lost, but the message can still arrive. Only a chat read that starts this long after the
+// failure can say "Not sent", and only when the server has no send to this pane open (ChatData.sending).
 const DELIVERY_CHECK = 10000
 const DELIVERY_RECHECK = 3000
+const COPY_MARGIN = 30000  // Claude can record a queued prompt with a time up to 13 s before its queue time
 const keepPending = (item: Pending) => item.deliveryUnknown !== undefined || item.checkUntil !== undefined || (!item.terminal && item.recoveredImageText) || Date.now() - item.at < PENDING_TTL
 function keepPendingOnLoad(item: Pending) {
   if (keepPending(item)) return true
@@ -296,10 +297,37 @@ function codexSendEvidence(data: ChatData | undefined, text: string) {
 
 const changedThread = (item: Pending, data: ChatData) => item.thread != null && item.thread !== data.thread
 
-/** Copies of a prompt that reached the agent since `sentAt` (server time): in the transcript or in the agent's queue. */
-function arrivals(data: ChatData, item: Pick<Pending, 'text' | 'key'>, sentAt: number) {
-  const recent = data.messages.filter(message => !(Date.parse(message.time) < sentAt))
-  return matches(recent, item.key, imagesOnly(item.text)) + (data.queued ?? []).filter(entry => matchQueued([entry], [item]).matches[0]).length
+// The server puts this note before the first prompt after a `!cd` (shell_log.py).
+const FOLDER_NOTE = /^\[Working directory changed to .+? Run commands and resolve relative paths there\.\] /
+
+/** Copies of a prompt that reached the agent since `since` (server time): in the transcript or in the agent's queue.
+ *  A prompt shorter than its 80-character key must match in full, so "ok" is not found in "look at the logs".
+ *  Claude can wrap a slash command in other text, so a command only has to be in there. */
+function arrivals(data: ChatData, item: Pick<Pending, 'text' | 'key'>, since: number) {
+  const key = sameCommand(item.key), images = imagesOnly(item.text)
+  const recent = data.messages.filter(message => {
+    if (message.role !== 'user' || Date.parse(message.time) < since) return false
+    if (images && (message.images ?? 0) > 0) return true
+    const shell = shellCommand(message.text)
+    const text = sameCommand(squash(shell ? `!${shell.command}` : message.text.replace(FOLDER_NOTE, '')))
+    if (slashCommand(item.key)) return text.includes(key)
+    return item.key.length < 80 ? text === key : text.startsWith(key)
+  })
+  return recent.length + (data.queued ?? []).filter(entry =>
+    matchQueued([{ ...entry, text: entry.text.replace(FOLDER_NOTE, ''), prefix: entry.prefix?.replace(FOLDER_NOTE, '') }], [item]).matches[0]).length
+}
+
+/** What a lost reply is checked against: `sentAt`, the time to count copies from, and `seen`, the copies from then on that
+ *  are not this send. An equal prompt that is still on its way can enter the chat with a time before this send, so the
+ *  count starts before the oldest one. The check then counts the same copies again (afterTranscript). */
+function deliveryBaseline(data: ChatData | undefined, item: Pick<Pending, 'text' | 'key'>, sentAt: number, waiting: Pending[], others: Pending[]) {
+  const equal = others.filter(other => other.key === item.key)
+  const foreign = foreignQueued(data?.queued ?? [], waiting)
+  const clock = serverNow() - Date.now()
+  const times = [...equal.map(other => other.sentAt ?? other.at + clock - COPY_MARGIN),
+    ...foreign.filter(entry => matchQueued([entry], [item]).matches[0] && entry.time).map(entry => Date.parse(entry.time!) - COPY_MARGIN)]
+  const since = Math.min(sentAt, ...times.filter(Number.isFinite))
+  return { sentAt: since, seen: equal.length + (data ? arrivals({ ...data, queued: foreign }, item, since) : 0) }
 }
 
 function antigravityReceipts(item: Pending, data: ChatData) {
@@ -316,7 +344,7 @@ function afterTranscript(item: Pending, data: ChatData): Pending | null {
   if ((images || item.recoveredImageText) && changedThread(item, data)) return item
   // /clear and a pane's first prompt begin a new transcript, so its old count cannot apply there.
   const seen = item.thread !== undefined && item.thread !== (data.thread ?? null) ? 0 : item.seen
-  // After a lost reply, only this chat and only copies newer than the send count (B1625).
+  // After a lost reply, only this chat counts, from the time that deliveryBaseline chose (B1625).
   if (item.sentAt !== undefined && !images) return !changedThread(item, data) && arrivals(data, item, item.sentAt) > item.seen ? null : item
   if ((images?.complete ?? matches(data.messages, item.key, imagesOnly(item.text))) > seen) return null
   if (!images || images.imageOnly <= (item.imagesSeen ?? 0) || (data.state === 'Working' && keepPending(item))) return item
@@ -336,12 +364,15 @@ function afterDeliveryCheck(item: Pending, data: ChatData): Pending | null {
     return { ...item, checkUntil: undefined }  // the shell command runs now; the transcript gets it at the end
   }
   if (Date.now() < item.checkUntil!) return item
-  // Codex can still hold the message in a queue that Tether could not read, or in an entry that shows its image differently.
-  if (data.agent === 'codex' && data.state === 'Working'
+  if (data.sending) return item
+  // Codex can still hold the message in a queue that Tether could not read (an approval hides it), or in an entry that
+  // shows its image differently. Without a turn there is no queue.
+  if (data.agent === 'codex' && !['Idle', 'Stopped', 'Sleeping', 'Shell'].includes(data.state)
     && (data.queued === null || (data.queued?.length && uploadImageParts(item.text).paths.length))) return item
   const settled = { ...item, checkUntil: undefined, at: Date.now() }
-  // A command can run without a chat record, and another chat cannot show this message. Neither proves "Not sent".
-  return command || changedThread(item, data) ? { ...settled, deliveryUnknown: null } : { ...settled, failed: NO_ANSWER, offline: true }
+  // A command can run without a chat record, another chat cannot show this message, and the chat data has no Antigravity
+  // queue. None of these proves "Not sent".
+  return command || changedThread(item, data) || data.agent === 'antigravity' ? { ...settled, deliveryUnknown: null } : { ...settled, failed: NO_ANSWER, offline: true }
 }
 
 // ttyd's page exposes its xterm.js terminal as window.term. Only the parts used here.
@@ -1097,6 +1128,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       }
       left = pending.flatMap(item => {
         if (item.deliveryUnknown !== undefined) {
+          // A check that ended without an answer (B1625) still clears when the message turns up.
+          if (!cached && item.deliveryUnknown === null && item.sentAt !== undefined) return afterTranscript(item, data) ? [item] : []
           const ids = receipts.get(item)
           // The same receipt can fit more than one send of identical text. Keep those sends unresolved.
           return ids?.length === 1 && candidates.get(ids[0]) === 1 ? [] : [item]
@@ -1154,7 +1187,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     return () => window.clearTimeout(timer)
   }, [data, received, transcript, pane.id, pending, recheck, refresh, setPending])
   const readChat = useCallback(async () => {
-    const fresh = await api<ChatData>(`chat?session=${encodeURIComponent(pane.id)}&limit=${limit}`).catch(() => null)
+    const fresh = await api<ChatData>(`chat?session=${encodeURIComponent(pane.id)}&limit=${limit}&sends=1`).catch(() => null)
     return fresh && Array.isArray(fresh.messages) ? cleanChat(fresh)! : null
   }, [api, pane.id, limit])
   // End a delivery check with a read that starts after the check time. A chat that cannot be read decides nothing: try again.
@@ -1163,10 +1196,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     if (!Number.isFinite(checkAt)) return
     let timer: number, stopped = false
     const check = async () => {
+      const started = Date.now()
       const fresh = await readChat()
       if (stopped) return
       if (fresh && fresh.session === pane.id) {
-        setPending(list => list.flatMap(item => item.checkUntil === undefined || item.checkUntil > checkAt ? [item] : afterDeliveryCheck(item, fresh) ?? []))
+        setPending(list => list.flatMap(item => item.checkUntil === undefined || item.checkUntil > started ? [item] : afterDeliveryCheck(item, fresh) ?? []))
       }
       timer = window.setTimeout(check, DELIVERY_RECHECK)  // the effect stops this when no check is left
     }
@@ -1465,14 +1499,12 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     try { images = codexSendEvidence(data, text) } catch { images = undefined }
     const seen = retryOf?.seen ?? images?.complete ?? matches(messages, key, imagesOnly(text))
     const thread = retryOf?.thread ?? woke ?? data?.thread ?? null
-    const sentAt = retryOf?.sentAt ?? serverNow() - 2000  // the server clock is known to about a second
-    // Equal prompts that are on their way or already here must not count as this one.
-    const equal = retryOf || !data ? 0 : arrivals({ ...data, queued: foreignQueued(data.queued ?? [], localWaiting) }, { text, key }, sentAt)
-      + queued.filter(item => item.key === key).length
+    // Equal prompts that are on their way or already here must not count as this one. The server clock is known to about a second.
+    const baseline = retryOf?.sentAt !== undefined ? { sentAt: retryOf.sentAt, seen: retryOf.seen }
+      : deliveryBaseline(data, { text, key }, serverNow() - 2000, localWaiting, queued.filter(item => item.id !== retryOf?.id))
     const accepted = await write('message', { session: pane.id, thread, message: text, ...(activePane.agent === 'shell' ? { mode: 'shell' } : {}) })
     const failure = lastFailure.current
-    const deliveryUnknown = activePane.agent !== 'antigravity' || !failure ? undefined
-      : failure instanceof ApiError ? failure.deliveryUnknown : null
+    const deliveryUnknown = activePane.agent === 'antigravity' && failure instanceof ApiError ? failure.deliveryUnknown : undefined
     // Keep a message that failed on the server as a "Not sent" bubble with Retry, and clear the box.
     // A failed Antigravity paste (unsent) keeps the message here with the error and Clear, like a terminal draft (B1038).
     const lost = deliveryUnknown === undefined && !accepted && !!failure && (!(failure instanceof ApiError) || (failure.status >= 500 && !failure.draft && !failure.unsent))
@@ -1483,9 +1515,9 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     if ((accepted || keep) && activePane.agent !== 'shell' && key) {
       // eslint-disable-next-line react-hooks/purity -- The runtime invokes this send handler on message submission; these timestamps follow the awaited write, never render.
       const at = retryOf?.at ?? Date.now()
-      const item: Pending = { ...retryOf, id: retryOf?.id ?? at, text, key, seen: noReply && !images && retryOf?.sentAt === undefined ? equal : seen, imagesSeen: retryOf?.imagesSeen ?? images?.imageOnly,
+      const item: Pending = { ...retryOf, id: retryOf?.id ?? at, text, key, seen: noReply && !images ? baseline.seen : seen, imagesSeen: retryOf?.imagesSeen ?? images?.imageOnly,
         thread, at, deliveryUnknown, reviewDraft: lost && !!images && failure instanceof ApiError && failure.code === 'draft-unverified',
-        sentAt: noReply ? sentAt : retryOf?.sentAt,
+        sentAt: noReply ? baseline.sentAt : retryOf?.sentAt,
         // eslint-disable-next-line react-hooks/purity -- as above
         checkUntil: noReply ? Date.now() + DELIVERY_CHECK : undefined,
         failed: lost && !noReply ? errorText(failure) : undefined, offline: false }

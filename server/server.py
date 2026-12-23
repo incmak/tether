@@ -5237,7 +5237,11 @@ class Handler(BaseHTTPRequestHandler):
                 if query.get('watch') == ['1']:
                     with WATCHING_LOCK:
                         WATCHED[config['id']] = time.monotonic()
-                self.respond(200, with_version(chat_payload(config, query.get('mode') == ['shell'], window_limit(query), preview=query.get('preview') == ['1'] and query.get('watch') == ['1'])))
+                # B1625: a delivery check asks if a send is still open. Look before the chat is read: when
+                # none is open, a message that arrived is in the chat that follows.
+                sending = query.get('sends') == ['1'] and send_timing.sending(config['id'])
+                payload = chat_payload(config, query.get('mode') == ['shell'], window_limit(query), preview=query.get('preview') == ['1'] and query.get('watch') == ['1'])
+                self.respond(200, with_version(dict(payload, sending=True) if sending else payload))
             elif path == '/mobile/api/screen':
                 query = parse_qs(urlsplit(self.path).query)
                 config = choose(query.get('session', [None])[0])
@@ -5591,6 +5595,8 @@ class Handler(BaseHTTPRequestHandler):
             message = body.get('message') if isinstance(body, dict) else None
             if not isinstance(body, dict):
                 raise ValueError('Invalid request.')
+            if self.path == '/mobile/api/message':
+                send_timing.open_send(body.get('session'))
             if answer_gate.handles(self.path, body) and (refused := answer_gate.refusal(self, body, path=self.path)):
                 self.respond(*refused)
                 return

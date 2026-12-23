@@ -88,6 +88,52 @@ class HeaderTests(MessageHandler, unittest.TestCase):
                          'choose;dur=125.000, status;dur=250.000, lock;dur=375.000, submit;dur=500.000, '
                          'other;dur=125.000, total;dur=1375.000')
 
+    def test_a_message_is_an_open_send_until_it_ends_and_settles(self):
+        """B1625: a page that lost the reply must not say "Not sent" while the send waits for the lock."""
+        now = Clock()
+        seen = []
+        with patch.object(send_timing, '_open_sends', {}), patch.object(send_timing.time, 'monotonic', now), \
+                patch.object(server, 'send_text', side_effect=lambda *a, **k: seen.append(self.chat_sending())):
+            self.assertFalse(self.chat_sending())
+            self.choose.side_effect = lambda *a, **k: seen.append(self.sending()) or self.entry
+            self.post('message', message='test')
+            self.assertTrue(all(seen))
+            self.assertGreaterEqual(len(seen), 2)  # while the pane is found, and while the message is typed
+            self.assertFalse(send_timing.sending('%13'))
+            now.advance(send_timing.SEND_SETTLE - .1)
+            self.assertTrue(self.chat_sending())
+            now.advance(.2)
+            self.assertFalse(self.chat_sending())
+            self.choose.side_effect = RuntimeError('refused')
+            self.post('message', message='test')
+            self.assertTrue(self.chat_sending(refused=True))
+            now.advance(send_timing.SEND_SETTLE + .1)
+            self.assertFalse(self.chat_sending(refused=True))
+            self.post('key', key='Enter')
+            self.assertFalse(self.sending())
+
+    def sending(self):
+        return send_timing.sending(self.entry['id'])
+
+    def chat_sending(self, refused=False):
+        """What GET /chat says. Without sends=1 the answer never carries the flag, so stream and poll versions agree."""
+        found = []
+        with patch.object(server, 'choose', side_effect=lambda *a, **k: self.entry), \
+                patch.object(server, 'chat_payload', side_effect=lambda *a, **k: {'messages': []}):
+            for query in ('&sends=1', ''):
+                handler = object.__new__(server.Handler)
+                handler.path = '/mobile/api/chat?session=%2512' + query
+                handler.command = 'GET'
+                handler.request_version = 'HTTP/1.1'
+                handler.log_request = lambda *args: None
+                handler.client_address = ('127.0.0.1', 1)
+                handler.headers = {'Host': 'phone.test'}
+                handler.rfile, handler.wfile = io.BytesIO(), io.BytesIO()
+                handler.do_GET()
+                found.append(json.loads(handler.wfile.getvalue().partition(b'\r\n\r\n')[2]).get('sending', False))
+        self.assertFalse(found[1])
+        return found[0]
+
     def test_start_and_key_report_only_the_phases_they_use(self):
         self.run.side_effect = lambda *a, **k: self.clock.advance(0.500)
         with patch.object(server, 'start_agent', side_effect=lambda *a, **k: self.clock.advance(0.250)) as start, \

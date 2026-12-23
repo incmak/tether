@@ -10,12 +10,18 @@ import time
 _POST_PATHS = ('/mobile/api/message', '/mobile/api/start', '/mobile/api/key')
 _PHASES = ('choose', 'status', 'lock', 'submit')
 _request = ContextVar('send_timing', default=None)
+# B1625: a send can wait a long time for the lock before it types. The page that lost the reply must not call it "Not sent"
+# until the send ended and the agent had time to record the message.
+SEND_SETTLE = 5
+_sends_lock = threading.Lock()
+_open_sends = {}  # pane -> [open sends, monotonic time when the last one ended]
 
 
 class _RequestTiming:
     def __init__(self):
         self.started = time.perf_counter()
         self.durations = {}
+        self.pane = None
 
     def add(self, name, seconds):
         self.durations[name] = self.durations.get(name, 0) + seconds
@@ -41,12 +47,43 @@ def timed_post(post):
     def handle(handler):
         if handler.path not in _POST_PATHS:
             return post(handler)
-        token = _request.set(_RequestTiming())
+        timing = _RequestTiming()
+        token = _request.set(timing)
         try:
             return post(handler)
         finally:
             _request.reset(token)
+            _close_send(timing)
     return handle
+
+
+def open_send(pane):
+    """Count this message request as an open send to `pane` until the request ends."""
+    timing = _request.get()
+    if timing is None or timing.pane is not None or not isinstance(pane, str):
+        return
+    with _sends_lock:
+        now = time.monotonic()
+        for other in [key for key, (count, ended) in _open_sends.items() if not count and now - ended >= SEND_SETTLE]:
+            del _open_sends[other]
+        _open_sends.setdefault(pane, [0, now])[0] += 1
+    timing.pane = pane
+
+
+def _close_send(timing):
+    if timing.pane is None:
+        return
+    with _sends_lock:
+        entry = _open_sends[timing.pane]
+        entry[0] -= 1
+        entry[1] = time.monotonic()
+
+
+def sending(pane):
+    """True while a send to `pane` is open, and for SEND_SETTLE seconds after it ends."""
+    with _sends_lock:
+        count, ended = _open_sends.get(pane, (0, None))
+        return count > 0 or (ended is not None and time.monotonic() - ended < SEND_SETTLE)
 
 
 def phase(name):

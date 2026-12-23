@@ -27,7 +27,7 @@ async function main() {
     page.setDefaultTimeout(8000)
     const errors = []
     page.on('pageerror', error => errors.push(error.message))
-    const sends = []
+    const sends = [], chatReads = []
     let messages = [record('image', image), record('reply', 'Here is what the screenshot shows.', 'assistant')]
     let retryMessages
     let currentThread = thread
@@ -55,11 +55,13 @@ async function main() {
       if (url.pathname.startsWith('/mobile/api/')) {
         const endpoint = url.pathname.slice('/mobile/api/'.length)
         if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
+        if (endpoint === 'chat') chatReads.push(url.search)
         if (endpoint === 'stream') return route.fulfill({ status: 204 })
         if (endpoint === 'message') {
           const sent = request.postDataJSON()
           sends.push(sent)
           if (currentAgent === 'antigravity') {
+            if (loseAgyResponse === 504) return route.fulfill({ status: 504, body: '' })
             if (loseAgyResponse) return route.abort('failed')
             return route.fulfill({ status: 503, json: { delivery: 'unknown', evidence: agyEvidence,
               error: 'Delivery unknown. Check the Antigravity terminal before sending again.' } })
@@ -214,13 +216,13 @@ async function main() {
 
     // B1625: the reply is lost. The bubble checks the chat, and only a finished check says "Not sent".
     const prompted = 'Run the nightly report'
-    const checking = page.getByRole('button', { name: 'Checking delivery…', exact: true })
+    const checking = page.getByRole('button', { name: /Checking delivery…/ })
     const pendingGone = () => page.waitForFunction(() => !JSON.parse(localStorage.getItem('tether.pending') || '{}')['%45'])
     let onLost, lostSends = 0
     const loseReply = async route => { lostSends++; await onLost?.(); return route.abort('failed') }
     const sendLost = async (text = prompted) => {
       await page.locator('.composer textarea').fill(text)
-      await page.getByRole('button', { name: 'Send message', exact: true }).click()
+      await page.getByRole('button', { name: /^(Send message|Run command)$/ }).click()
       await checking.waitFor()
       assert.equal(await failure.count(), 0, 'No "Not sent" before the check finishes')
     }
@@ -284,6 +286,89 @@ async function main() {
     await endCheck()
     await failure.waitFor()
 
+    // Two equal prompts leave Claude's queue together, before a read shows both. The first one has an older queue time.
+    const queuedAt = new Date(Date.now() - 20000).toISOString()
+    await start()
+    chatExtra = { state: 'Working', queued: [{ id: 1, text: prompted, time: queuedAt }] }
+    await open()
+    await page.getByRole('button', { name: '1 queued', exact: true }).waitFor()
+    await sendLost()
+    chatExtra = {}
+    messages = [{ ...record('first', prompted), time: queuedAt }, record('second', prompted)]
+    await pendingGone()
+
+    // Only the older copy arrives: the lost one is still missing.
+    await start()
+    chatExtra = { state: 'Working', queued: [{ id: 1, text: prompted, time: queuedAt }] }
+    await open()
+    await page.getByRole('button', { name: '1 queued', exact: true }).waitFor()
+    await sendLost()
+    chatExtra = {}
+    messages = [{ ...record('first', prompted), time: queuedAt }]
+    await endCheck()
+    await failure.waitFor()
+
+    // Other text that holds a short prompt is not an arrival. The folder note that Tether adds does not hide one.
+    await start()
+    await sendLost('ok')
+    messages = [record('other', 'look at the logs')]
+    await endCheck()
+    await failure.waitFor()
+    messages = [...messages, record('noted', '[Working directory changed to /srv/app. Run commands and resolve relative paths there.] ok')]
+    await pendingGone()
+    await start()
+    await sendLost('!ls')
+    messages = [record('shell', '! ls')]
+    await pendingGone()
+    const long = `Check the release notes ${'and the change list '.repeat(6)}`.trim()
+    await start()
+    await sendLost(long)
+    messages = [record('long', `${long} [Image #1]`)]
+    await pendingGone()
+
+    // The server still holds the send: the check goes on. It says so only to a read that asks.
+    await start()
+    await sendLost()
+    chatExtra = { sending: true }
+    await endCheck()
+    await page.waitForTimeout(1500)
+    assert.equal(await checking.count(), 1)
+    assert.equal(await failure.count(), 0, 'No "Not sent" while the server still holds the send')
+    assert.ok(chatReads.some(url => url.includes('sends=1')))
+    chatExtra = {}
+    await failure.waitFor()
+
+    // Codex hides its queue behind an approval, so the check goes on until the queue can be read.
+    currentAgent = 'codex'
+    for (const state of ['Approval', 'Input needed']) {
+      await start()
+      await sendLost()
+      chatExtra = { state, queued: null }
+      await endCheck()
+      await page.waitForTimeout(1500)
+      assert.equal(await checking.count(), 1, state)
+      assert.equal(await failure.count(), 0, `Codex ${state} hides the queue`)
+    }
+    chatExtra = { state: 'Working', queued: [{ text: prompted, time: null, kind: 'queued' }] }
+    await pendingGone()
+    currentAgent = 'claude'
+
+    // One check that stays open does not hold up another.
+    await start()
+    await sendLost('First prompt')
+    await page.locator('.composer textarea').fill('Second prompt')
+    await page.getByRole('button', { name: 'Send message', exact: true }).click()
+    await page.getByRole('button', { name: 'Checking 2 deliveries…', exact: true }).waitFor()
+    const two = await readPending()
+    two['%45'][0].checkUntil = Date.now()
+    two['%45'][1].checkUntil = Date.now() + 1500
+    await replacePending(two)
+    chatExtra = { sending: true }
+    await open()
+    await page.waitForTimeout(2000)
+    chatExtra = {}
+    await page.getByRole('button', { name: '2 not sent', exact: true }).waitFor()
+
     // Another chat, or a command that leaves no record, proves nothing.
     for (const [name, text, next] of [['another thread', prompted, 'next-thread'], ['a command', '/rename nightly', thread]]) {
       currentThread = thread
@@ -293,6 +378,9 @@ async function main() {
       await endCheck()
       await page.getByRole('button', { name: '1 delivery unknown', exact: true }).waitFor().catch(error => { throw new Error(name, { cause: error }) })
     }
+    // The command was found after all: "Delivery unknown" goes away.
+    messages = [record('command', '/rename nightly')]
+    await pendingGone()
     chatExtra = {}
     currentThread = thread
     await page.unroute('**/mobile/api/message', loseReply)
@@ -345,16 +433,28 @@ async function main() {
     }
     assert.equal(sends.length, beforeAgy + 1, 'Reconciliation must never make another POST')
 
-    // A lost response gives the client no attempt evidence. Even an identical transcript row stays ambiguous.
-    loseAgyResponse = true
-    messages = []
-    await open()
-    await postAgy()
+    // B1625: a lost response is checked too. The chat does not show Antigravity's queue, so the check never says "Not sent".
+    const postLostAgy = async () => {
+      messages = [agyRecord('4', oldTime)]
+      await replacePending({})
+      await open()
+      await page.locator('.composer textarea').fill(agyPrompt)
+      await page.getByRole('button', { name: 'Send message', exact: true }).click()
+      await checking.waitFor()
+      assert.equal(await unknown(1).count(), 0)
+    }
+    loseAgyResponse = 'abort'
+    await postLostAgy()
+    messages = [...messages, record('5', agyPrompt)]
+    await pendingGone()
+    loseAgyResponse = 504
+    await postLostAgy()
+    await endCheck()
+    await unknown(1).waitFor()
+    assert.equal(await failure.count(), 0, 'Antigravity never ends as "Not sent" after a lost reply')
     const [lost] = (await readPending())[pane.id]
     assert.equal(lost.text, agyPrompt)
     assert.equal(lost.deliveryUnknown, null)
-    messages = [agyRecord('5')]
-    await open()
     assert.equal(await page.locator('.composer textarea').inputValue(), '')
     await unknown(1).click()
     await card.getByRole('alert').waitFor()
@@ -362,7 +462,7 @@ async function main() {
     assert.equal(await card.getByRole('button', { name: 'Retry', exact: true }).count(), 0)
     await card.getByRole('button', { name: 'Edit', exact: true }).click()
     assert.equal(await page.locator('.composer textarea').inputValue(), agyPrompt)
-    assert.equal(sends.length, beforeAgy + 2)
+    assert.equal(sends.length, beforeAgy + 3)
     console.log('Antigravity pending sends require one fresh receipt in the original thread and preserve an unconfirmed network send')
     assert.deepEqual(errors, [], 'No uncaught browser exceptions')
   } finally {

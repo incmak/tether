@@ -358,6 +358,7 @@ export interface ChatData {
   // Prompts waiting in Claude's input queue or Codex's pending input preview, from any sender.
   // null: Tether could not read Codex's screen, so the queue is unknown.
   queued?: QueueEntry[] | null
+  sending?: boolean  // B1625, only with sends=1: the server still has a send to this pane open, or it ended in the last 5 s
   // Text left in the agent's own input box that nobody sent (B1172). Only on an idle pane, after it stays the same for 2 s.
   inputDraft?: InputDraft
   sleeping?: Sleeping | null  // a sleeping tab: the history comes from the transcript and takes no input until Wake
