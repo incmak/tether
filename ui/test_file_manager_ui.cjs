@@ -44,9 +44,11 @@ async function open(browser, width, height, stored = {}) {
   page.setDefaultTimeout(10000)
   const errors = [], net = { thumbs: [], raw: [], live: new Set(), most: 0, stopped: 0, hold: false, held: [], places: null, sessions: [], layouts: [], posts: [], listDelay: 0 }
   const tree = structuredClone(FOLDERS), trash = new Map()
+  net.tree = tree
   const parentOf = at => at.slice(0, at.lastIndexOf('/')), nameOf = at => at.slice(at.lastIndexOf('/') + 1)
   const take = at => { const rows = tree[parentOf(at)], i = rows.findIndex(row => row.name === nameOf(at)); return rows.splice(i, 1)[0] }
-  const put = (folder, row, name = row.name) => { tree[folder].push({ ...row, name }); tree[folder].sort((a, b) => b.dir - a.dir || (a.name < b.name ? -1 : 1)); return `${folder}/${name}` }
+  const taken = at => tree[parentOf(at)].some(row => row.name === nameOf(at))
+  const put = (folder, row, name = taken(`${folder}/${row.name}`) ? row.name.replace('.', ' (2).') : row.name) => { tree[folder].push({ ...row, name }); tree[folder].sort((a, b) => b.dir - a.dir || (a.name < b.name ? -1 : 1)); return `${folder}/${name}` }
   page.on('pageerror', error => errors.push(error.stack))
   page.on('requestfailed', request => { if (net.live.delete(request.url())) net.stopped++ })
   const prefs = prefsStore({ prefs: { voiceOff: true } })
@@ -77,7 +79,7 @@ async function open(browser, width, height, stored = {}) {
       if (key === 'files/search') {
         const q = url.searchParams.get('q').toLowerCase()
         const hits = Object.entries(tree).filter(([at]) => at === asked || at.startsWith(`${asked}/`)).flatMap(([at, rows]) => rows.filter(row => row.name.toLowerCase().includes(q)).map(row => ({ ...row, path: `${at}/${row.name}` })))
-        return route.fulfill({ json: { path: asked, q, hits, truncated: false, timed_out: q === 'slow' } })
+        return route.fulfill({ json: { path: asked, q, hits, truncated: false, timed_out: q === 'slow', skipped: { secret: { main: 2, plan: 1 }[q] || 0 } } })
       }
       if (request.method() === 'POST' && key.startsWith('files/')) {
         const body = request.postDataJSON(); net.posts.push([key, body])
@@ -85,6 +87,7 @@ async function open(browser, width, height, stored = {}) {
         if (key === 'files/restore') return route.fulfill({ json: { done: body.items.map(({ from, trash_name }) => ({ from, path: put(parentOf(from), trash.get(trash_name)) })), failed: [] } })
         if (key === 'files/move') return route.fulfill({ json: { done: body.paths.map(from => ({ from, path: put(body.to, take(from)) })), failed: [] } })
         if (key === 'files/copy') return route.fulfill({ json: { done: body.paths.map(from => ({ from, path: put(body.to, tree[parentOf(from)].find(row => row.name === nameOf(from))) })), failed: [] } })
+        if (key === 'files/rename' && taken(`${parentOf(body.path)}/${body.name}`)) return route.fulfill({ status: 409, json: { error: 'An item with that name is already here.', code: 'exists' } })
         if (key === 'files/rename') { const path = put(parentOf(body.path), take(body.path), body.name); return route.fulfill({ json: { from: body.path, path, name: body.name } }) }
       }
       if (key === 'files/stat') {
@@ -200,6 +203,7 @@ async function search(browser) {
   await hit.waitFor()
   assert.equal(await hit.locator('mark').innerText(), 'main')
   assert(await hit.getByText('src', { exact: true }).isVisible(), 'a hit says where it is')
+  await page.locator('.fx-status').getByText('2 secret folders were not searched.').waitFor()
   await page.keyboard.press('ArrowDown')
   assert(await hit.evaluate(node => node === document.activeElement), 'Down goes from the field to the first hit')
   await shot('search')
@@ -211,6 +215,7 @@ async function search(browser) {
   await page.keyboard.press('Control+f')
   await page.keyboard.press('Control+a'); await page.keyboard.type('slow')
   await page.getByText(/in the first 5 seconds/).first().waitFor()
+  assert.equal(await page.locator('.fx-status').getByText(/secret folders? w/).count(), 0)
   await page.keyboard.press('Escape')
   await page.locator('[data-path="~/project/README.md"]').waitFor()
   assert.deepEqual(net.posts, [])
@@ -256,14 +261,47 @@ async function actions(browser) {
   await page.locator('[data-path="~/docs/old/plan.md"]').waitFor({ state: 'detached' })
   await page.keyboard.press('Alt+ArrowLeft')
   await plan.waitFor()
+  // Undo of a move when one old name is taken by now: that item says so, and the other one still goes back.
+  await notes.click()
+  await plan.click({ modifiers: ['Control'] })
+  await page.keyboard.press('Control+x')
+  await old.dblclick()
+  await page.getByText('This folder is empty').first().waitFor()
+  await page.keyboard.press('Control+v')
+  await page.locator('[data-path="~/docs/old/notes.txt"]').waitFor()
+  net.tree['~/docs'].push(file('notes.txt', 'text', 7))
+  await undo.click()
+  await page.locator('.file-toast').getByText('Put back 1 item. Could not do notes.txt: An item with that name is already here. It is now notes (2).txt.').waitFor()
+  await page.getByText('This folder is empty').first().waitFor()
+  await page.keyboard.press('Alt+ArrowLeft')
+  await plan.waitFor()
+  await page.locator('[data-path="~/docs/notes (2).txt"]').waitFor()
   // Keyboard copy and paste.
   await plan.click()
   await page.keyboard.press('Control+c')
   await old.dblclick()
   await page.getByText('This folder is empty').first().waitFor()
-  await page.locator('.fx-content').focus()
+  await settle(() => page.locator('.fx-content').evaluate(node => node === document.activeElement), 'an empty folder takes the focus of the row that opened it')
   await page.keyboard.press('Control+v')
   await page.locator('[data-path="~/docs/old/plan.md"]').waitFor()
+  // The same keys after a click on a place, and with no focus at all.
+  await page.locator('.fx-places').getByRole('button', { name: /^pics/ }).click()
+  await page.locator('[data-path="~/pics/photo_000.png"]').waitFor()
+  await page.keyboard.press('Control+v')
+  await page.locator('[data-path="~/pics/plan.md"]').waitFor()
+  await page.keyboard.press('Alt+ArrowLeft')
+  await page.locator('[data-path="~/docs/old/plan.md"]').waitFor()
+  await page.evaluate(() => document.activeElement.blur())
+  await page.keyboard.press('Control+v')
+  await page.locator('[data-path="~/docs/old/plan (2).md"]').waitFor()
+  // A text field keeps its own paste.
+  const pasted = net.posts.length
+  await page.keyboard.press('Control+f')
+  await page.keyboard.press('Control+v')
+  assert.match(await page.locator('.fx-search input').inputValue(), /plan\.md/)
+  assert.equal(net.posts.length, pasted)
+  await page.keyboard.press('Escape')
+  await page.locator('[data-path="~/docs/old/plan.md"]').click()
   // Going back shows the folder at once, from memory.
   net.listDelay = 1500
   const start = Date.now()
@@ -283,6 +321,29 @@ async function actions(browser) {
   await notes.click({ button: 'right' })
   await page.getByRole('menu').waitFor()
   await shot('menu')
+  await page.keyboard.press('Escape')
+  // In the panel beside a chat, copy and paste work while the focus is in the panel. The chat keeps its own paste.
+  // Only this part uses the clipboard: the parts run at the same time and share it.
+  const side = page.locator('.panel-column .explorer'), before = net.posts.length
+  await page.getByRole('button', { name: 'Beside chat' }).click()
+  await side.locator('[data-path="~/docs/plan.md"]').click()
+  await page.keyboard.press('Alt+d')
+  await side.getByRole('textbox', { name: 'File or folder path' }).fill('~/project')
+  await page.keyboard.press('Enter')
+  await side.locator('[data-path="~/project/README.md"]').click()
+  await page.keyboard.press('Control+c')
+  await side.locator('[data-path="~/project/src"]').focus()
+  await page.keyboard.press('Enter')
+  await side.locator('[data-path="~/project/src/main.py"]').waitFor()
+  await page.keyboard.press('Control+v')
+  await side.locator('[data-path="~/project/src/README.md"]').waitFor()
+  assert.deepEqual(net.posts.slice(before), [['files/copy', { paths: ['~/project/README.md'], to: '~/project/src' }]])
+  const composer = page.locator('.composer textarea').filter({ visible: true }).first()
+  await composer.click()
+  await page.keyboard.press('Control+v')
+  assert.equal(await composer.inputValue(), '~/project/README.md')
+  await page.keyboard.press('Control+a'); await page.keyboard.press('Delete')
+  assert.equal(net.posts.length, before + 1)
   assert.deepEqual(errors, [])
   await context.close()
 }
@@ -462,7 +523,7 @@ async function layouts(browser) {
 }
 
 async function panel(browser, width) {
-  const { context, page, errors, shot } = await open(browser, width, 800, inFolder('~/docs'))
+  const { context, page, errors, shot, settle } = await open(browser, width, 800, inFolder('~/docs'))
   await toFiles(page)
   const full = page.locator('.explorer:not(.in-panel)'), side = page.locator('.panel-column .explorer')
   await full.getByRole('button', { name: 'Beside chat' }).click()
@@ -489,6 +550,8 @@ async function panel(browser, width) {
   await side.locator('[data-path="~/project/src/main.py"]').waitFor()
   await page.keyboard.press('Alt+ArrowLeft')
   await side.locator('[data-path="~/project/README.md"]').waitFor()
+  // Back keeps the focus in the panel, on the row that was left.
+  await settle(() => side.locator('[data-path="~/project/src"]').evaluate(node => node === document.activeElement), 'Back gives the focus to the row that was open')
   // The folder is part of the saved layout.
   await page.waitForTimeout(1500)
   await page.reload()
@@ -562,6 +625,15 @@ async function phoneFiles(browser, width) {
   await shot('phone-viewer-undo')
   await dialog.getByRole('button', { name: 'Undo' }).click()
   await dialog.locator('.viewer-count').getByText('/ 120').waitFor()
+  // Rename the open picture and undo it: the viewer stays on that picture.
+  await dialog.getByRole('button', { name: 'File details and actions' }).click()
+  await page.locator('.xp-sheet').getByRole('button', { name: 'Rename' }).click()
+  await page.getByRole('dialog').getByRole('textbox').last().fill('zebra.png')
+  await page.getByRole('dialog').getByRole('button', { name: 'Save' }).click()
+  await name.getByText('zebra.png').waitFor()
+  await dialog.getByRole('button', { name: 'Undo' }).click()
+  await name.getByText('photo_004.png').waitFor()
+  await dialog.locator('.viewer-count').getByText('5 / 120').waitFor()
   await dialog.getByRole('button', { name: 'Close viewer' }).click()
   await page.getByRole('button', { name: 'Show as a list' }).click()
   // Scroll stays when a folder opens and closes again.
@@ -584,6 +656,7 @@ async function phoneFiles(browser, width) {
   await page.getByText(/^Nothing in pics matches/).waitFor()
   await page.getByRole('group', { name: 'Search in' }).getByRole('button', { name: 'All of Home' }).click()
   await row('~/docs/plan.md').locator('mark').waitFor()
+  await page.getByText('1 secret folder was not searched.').waitFor()
   assert(await wide())
   await shot('phone-search')
   await row('~/docs/plan.md').locator('.xp-more').click()

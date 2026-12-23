@@ -7,7 +7,7 @@ import { ApiError, errorText, reach } from './api'
 import type { Api } from './api'
 import { useModal } from './hooks'
 import { PathBar } from './PathBar'
-import { SECRET_FILE, baseName, crumbs, filesUrl, formatModified, formatSize, gitText, joinPath, kindLabel, parentOf, readSecrets, shapeOf, thumbSources, typedPath } from './files'
+import { SECRET_FILE, baseName, crumbs, filesUrl, formatModified, formatSize, gitText, joinPath, kindLabel, parentOf, readSecrets, secretsLeftOut, shapeOf, thumbSources, typedPath } from './files'
 import type { FileEntry, FileList, FilePreview, FileSearch, FileStat, PlacesData, SecretsState, Shape, SortKey } from './files'
 import { clearUploads, onUploadDone, putBack, startUploads, stopUploads, summary, useUploads, writes } from './fileWrites'
 import type { Done, Trashed } from './fileWrites'
@@ -283,6 +283,7 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
   const secretHere = inSecret(cwd)
   const folderName = baseName(cwd)
   const timedOut = !!search && !!data && 'timed_out' in data && !!data.timed_out
+  const unsearched = secretsLeftOut(data && 'skipped' in data ? data.skipped?.secret : 0)
   const canAdd = !!onAddToChat
   const addLabel = chatName ? `Add to ${chatName}` : 'Add to chat'
 
@@ -345,7 +346,15 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
     try { setToast(summary(verb, await run())) } catch (failure) { setToast(errorText(failure)) }
     reload()
   }
-  const undoMove = (done: Done[]) => done.length ? undoWith('Put back', () => putBack(send, done)) : undefined
+  const undoMove = (done: Done[]) => done.length ? undoWith('Put back', async () => {
+    const result = await putBack(send, done)
+    // An open file that went back has its old path again.
+    setPreview(row => {
+      const item = row && done.find(item => item.path === row.full)
+      return row && item && result.done.includes(item.from) ? { ...row, name: baseName(item.from), full: item.from } : row
+    })
+    return result
+  }) : undefined
 
   // Uploads use the shared list in fileWrites, so they keep going (with their progress) when the person switches to Chats.
   const uploads = useUploads()
@@ -437,7 +446,7 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
               {cwd !== '~' && <button type="button" className="secondary" onClick={() => go('~')}>Go to Home</button>}
             </div>
           </div>
-          : <ul className={stored.grid ? 'xp-grid' : undefined} {...holdProps} aria-label={search ? `Search results in ${folderName}` : `Contents of ${folderName}`}>
+          : <ul className={stored.grid ? 'xp-grid' : undefined} {...holdProps} aria-label={search ? `Search results in ${baseName(base)}` : `Contents of ${folderName}`}>
             {shown.slice(0, count).map(row => {
               const on = selected.includes(row.full)
               return <li key={row.full} data-path={row.full} className={`${stored.grid ? 'xp-tile' : 'xp-row'}${on ? ' on' : ''}${row.hidden || row.secret ? ' dim' : ''}`}>
@@ -457,6 +466,7 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
           </ul>}
         {!current?.error && count < shown.length && <div ref={moreRef} className="xp-list-more" />}
         {timedOut && shown.length > 0 && <p className="xp-list-note">The search stopped after 5 seconds. Some folders were not searched.</p>}
+        {unsearched && !current?.error && <p className="xp-list-note" role="status">{unsearched}</p>}
         {!current && !search && <SkeletonRows count={8} label="Loading files" className="xp-skeleton" icon={24} />}
         {current && !current.error && !shown.length && <p className="xp-empty">{search ? timedOut ? `No match for “${search}” in the first 5 seconds. Search in a smaller folder.` : `Nothing in ${baseName(base)} matches “${search}”.` : secretHere ? 'This folder is empty.' : 'This folder is empty. Tap + to upload.'}</p>}
       </div>

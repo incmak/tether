@@ -1,5 +1,6 @@
 // The Files explorer's writes and Tether hand-offs (POST /mobile/api/files/*, contract in .work-notes/2026-11-02/explorer/API.md).
 import { useSyncExternalStore } from 'react'
+import { errorText } from './api'
 import type { Api } from './api'
 
 /** "@~/a @~/b " for a chat draft. A path with a space goes in quotes, so the mention stays one token. */
@@ -38,13 +39,16 @@ export async function putBack(api: Api, moved: Done[]): Promise<{ done: string[]
     const items = moved.filter(item => folderOf(item.from) === folder)
     // A renamed item never left its folder: only its name goes back.
     const away = items.filter(item => folderOf(item.path) !== folder)
-    const result = away.length ? await writes.move(api, away.map(item => item.path), folder) : { done: [], failed: [] }
+    const result = away.length ? await writes.move(api, away.map(item => item.path), folder).catch((failure: unknown) => ({ done: [], failed: away.map(item => ({ path: item.from, error: errorText(failure) })) })) : { done: [], failed: [] }
     failed.push(...result.failed)
     const now = new Map(result.done.map(item => [item.from, item.path]))
     for (const item of items) {
       const path = away.includes(item) ? now.get(item.path) : item.path
       const name = item.from.slice(item.from.lastIndexOf('/') + 1)
-      if (path) back.push(path.endsWith(`/${name}`) ? path : (await writes.rename(api, path, name)).path)
+      if (!path) continue
+      if (path.endsWith(`/${name}`)) { back.push(path); continue }
+      // The old name can be taken by now. The item then keeps the name it has, and the others still go back.
+      try { back.push((await writes.rename(api, path, name)).path) } catch (failure) { failed.push({ path: item.from, error: `${errorText(failure)} It is now ${path.slice(path.lastIndexOf('/') + 1)}.` }) }
     }
   }
   return { done: back, failed }

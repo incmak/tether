@@ -21,7 +21,7 @@ export function useFolderWatch(api: Api, path: string, on: boolean, screen: RefO
     }
     void look()
     const timer = setInterval(() => void look(), 5000)
-    const again = () => { if (document.visibilityState === 'visible') onChange() }
+    const again = () => { if (document.visibilityState === 'visible' && screen.current?.offsetParent) onChange() }
     document.addEventListener('visibilitychange', again)
     return () => { clearInterval(timer); controller.abort(); document.removeEventListener('visibilitychange', again) }
   }, [api, path, on, screen, onChange])

@@ -552,7 +552,9 @@ def search(text='~', q='', hidden=False, root=None):
     rank = search_rank(q)
     if not rank:
         raise invalid('Type 1 to 200 characters to search.')
-    found, truncated, timed_out = [], False, False
+    found, truncated, timed_out, secret = [], False, False, 0
+    # Secret folders have dot names. With hidden files off and the secret window closed they are left out as hidden.
+    tell = hidden or secrets_state()['on']
     started = time.monotonic()
     closed = media_files.closed_folders()
     shut = {str(folder) for folder in closed}
@@ -575,6 +577,8 @@ def search(text='~', q='', hidden=False, root=None):
                     score = rank(dirent.name, below)
                     # Every hit passes the full check, whatever the walk did.
                     row = scan_entry(dirent, lex / below, root, hidden, False, closed) if score is not None else None
+                    if tell and not row and dirent.name in media_files.PRIVATE and dirent.name not in SEARCH_SKIP and dirent.is_dir(follow_symlinks=False):
+                        secret += 1
                     if row:
                         found.append(((score, depth, natural(row['name']), row['path']), row))
                         if len(found) >= SEARCH_FOUND:
@@ -586,7 +590,8 @@ def search(text='~', q='', hidden=False, root=None):
             continue  # a folder that cannot be read has no hits
     best = heapq.nsmallest(SEARCH_HITS, found, key=lambda item: item[0])
     return {'path': shown(lex, root), 'q': q, 'hits': [row for _, row in best],
-            'truncated': truncated or len(found) > SEARCH_HITS, 'timed_out': timed_out, 'secrets': secrets_state()}
+            'truncated': truncated or len(found) > SEARCH_HITS, 'timed_out': timed_out,
+            'skipped': {'secret': secret}, 'secrets': secrets_state()}
 
 
 def places(session_rows=(), root=None):

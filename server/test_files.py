@@ -1246,6 +1246,19 @@ files.duplicate(sys.argv[1], sys.argv[2])
         self.assertEqual(names('[a'), [])
         self.assertCode('invalid', files.search, '~', '   ')
 
+    def test_search_counts_the_secret_folders_it_left_out(self):
+        for folder in ('proj/.aws', 'proj/.git', 'proj/sub/.ssh'):
+            (self.root / folder).mkdir(parents=True, exist_ok=True)
+            (self.root / folder / 'needle').write_text('')
+        skipped = lambda *args: files.search('~/proj', *args)['skipped']['secret']
+        self.assertEqual(skipped('needle'), 0)  # hidden files are off: these folders are left out as hidden
+        self.assertEqual(skipped('needle', True), 2)  # .git is no place for a search, like node_modules
+        self.assertEqual(skipped('ssh', True), 2)
+        self.assertEqual(files.search('~/proj', 'needle', True)['hits'], [])
+        with mock.patch.object(files, 'secrets_state', return_value={'on': True, 'expires_at': 0}):
+            self.assertEqual(skipped('needle'), 2)
+            self.assertEqual(files.search('~/proj', 'needle')['hits'], [])
+
     def test_search_matches_accents_in_either_form(self):
         (self.root / 'proj' / 're\u0301sume\u0301.pdf').write_text('')
         self.assertEqual(len(files.search('~', 'r\u00e9sum\u00e9')['hits']), 1)

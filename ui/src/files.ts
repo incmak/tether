@@ -19,7 +19,9 @@ export interface FileEntry {
 }
 export interface SecretsWire { on: boolean; expires_at: number | null }
 export interface FileList { path: string; parent?: string | null; repo?: string | null; entries: FileEntry[]; truncated: boolean; secrets?: SecretsWire }
-export interface FileSearch { path: string; q?: string; hits: FileEntry[]; truncated: boolean; timed_out?: boolean; secrets?: SecretsWire }
+export interface FileSearch { path: string; q?: string; hits: FileEntry[]; truncated: boolean; timed_out?: boolean; skipped?: { secret: number }; secrets?: SecretsWire }
+/** What a search did not look into, or an empty text. */
+export const secretsLeftOut = (count: number | undefined) => count ? `${count} secret ${count === 1 ? 'folder was' : 'folders were'} not searched.` : ''
 export interface FileStat {
   path: string
   name?: string

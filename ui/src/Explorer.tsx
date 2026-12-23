@@ -1,6 +1,6 @@
 import { RetryButton } from './Retry'
 import { Loading, SkeletonRows } from './Skeleton'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import { flushSync } from 'react-dom'
 import { ArrowDown, ArrowDownUp, ArrowUp, AtSign, BookMarked, ChevronLeft, ChevronRight, ClipboardPaste, Columns2, Copy, CopyPlus, Download, Eye, Folder, FolderInput, FolderOpen, FolderPlus, FolderSearch, Home, LayoutGrid, List, Lock, MessageCircle, Pencil, Pin, PinOff, Plus, RefreshCw, Scissors, Search, SquareTerminal, Trash2, Upload, X } from 'lucide-react'
@@ -31,7 +31,7 @@ import { TextViewer } from './TextViewer'
 import type { TextFile } from './TextViewer'
 import { OfficeViewer, isOffice } from './OfficeViewer'
 import type { OfficeFile } from './OfficeViewer'
-import { SECRET_FILE, baseName, crumbs, filesUrl, formatSize, fullDate, gitText, joinPath, kindLabel, parentOf, pictureSources, readSecrets, typedPath } from './files'
+import { SECRET_FILE, baseName, crumbs, filesUrl, formatSize, fullDate, gitText, joinPath, kindLabel, parentOf, pictureSources, readSecrets, secretsLeftOut, typedPath } from './files'
 import type { FileEntry, FileList, FilePreview, FileSearch, FileStat, PlacesData, SecretsState, SortKey, ViewMode } from './files'
 import './Explorer.css'
 import { keyLabel } from './keys'
@@ -144,6 +144,7 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   const [reloadTick, setReloadTick] = useState(0)
   const [full, setFull] = useState<{ media?: Media; path?: string; text?: TextFile; office?: OfficeFile } | null>(null)
   const focusFirst = useRef(false)
+  const hadFocus = useRef(false)
   const listRef = useRef<HTMLDivElement>(null)
   const rootRef = useRef<HTMLElement>(null)
 
@@ -159,6 +160,7 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   const scrollRef = useRef<number | null>(null)
   const [growth, setGrowth] = useState({ key: '', count: FIRST_ROWS })
   const leave = useCallback(() => {
+    hadFocus.current = !!rootRef.current?.contains(document.activeElement)
     const { key, ...rest } = here.current
     visits.current.delete(key)
     visits.current.set(key, { ...rest, top: listRef.current?.scrollTop ?? 0 })
@@ -281,6 +283,7 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
   const fresh = !!current && current.attempt === reloadTick
   const loadingList = !current || !!current.error && !fresh
   const data = current?.data
+  const unsearched = secretsLeftOut(data && 'skipped' in data ? data.skipped?.secret : 0)
   const entries = data ? 'hits' in data ? data.hits : data.entries : NO_ENTRIES
   const rows: Row[] = useMemo(() => {
     const all = entries.map(entry => {
@@ -351,9 +354,13 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
     node.scrollIntoView({ block: 'center' })
   }, [current, fresh])
   useEffect(() => {
-    if (!focusFirst.current || !current) return
+    if (!current) return
+    // The row that had the focus is gone with its folder. The keys still belong to this list.
+    const lost = hadFocus.current && document.activeElement === document.body
+    hadFocus.current = false
+    if (!focusFirst.current && !lost) return
     focusFirst.current = false
-    listRef.current?.querySelector<HTMLElement>('[data-path]')?.focus()
+    ;(listRef.current?.querySelector<HTMLElement>('[data-path][tabindex="0"]') ?? listRef.current)?.focus({ preventScroll: true })
   }, [current])
 
   const reloadNow = useCallback(() => setReloadTick(n => n + 1), [])
@@ -547,6 +554,7 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
       return null
     } catch (failure) { return errorText(failure) }
   }
+  const inPanel = !!panel
   // Copy, cut and paste. The system clipboard gets the paths as text, so they also paste into a message or a terminal.
   const toClip = (rows: Row[], move: boolean) => {
     const paths = rows.map(row => row.full)
@@ -560,21 +568,30 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
     if (!paths.length) { setFileClip(null); return }
     if (await send(clip.move, paths, folder) && clip.move) setFileClip(null)
   }
-  const onClip = (event: React.ClipboardEvent) => {
-    if ((event.target as Element).closest('input, textarea') || !window.getSelection()?.isCollapsed) return
+  /** These keys also work when the focus is on a place, a crumb or nothing. A field, a dialog and a hidden screen keep their own. */
+  const notMine = (event: ClipboardEvent) => !(event.target instanceof Element) || !!event.target.closest('input, textarea, [contenteditable]') || !!document.querySelector('dialog[open]') || !rootRef.current?.offsetParent
+  const onClip = useEffectEvent((event: ClipboardEvent) => {
+    if (notMine(event) || !event.clipboardData || !window.getSelection()?.isCollapsed) return
     const cutting = event.type === 'cut'
-    const rows = picked.length ? picked : focusAt >= 0 ? [shownRows[focusAt]] : []
+    const rows = picked.length ? picked : focusAt >= 0 && listRef.current?.contains(event.target as Element) ? [shownRows[focusAt]] : []
     if (!(cutting ? writable(rows) : plain(rows))) return
     event.preventDefault()
     event.clipboardData.setData('text/plain', toClip(rows, cutting))
-  }
-  const onPaste = (event: React.ClipboardEvent) => {
-    if ((event.target as Element).closest('input, textarea')) return
+  })
+  const onPaste = useEffectEvent((event: ClipboardEvent) => {
+    if (notMine(event) || !event.clipboardData) return
     const files = [...event.clipboardData.files]
     // A newer copy from another app wins over files cut or copied here earlier.
     if (files.length) { event.preventDefault(); if (canUpload) upload(files); return }
     if (clip && event.clipboardData.getData('text/plain').replace(/\r/g, '') === clipText(clip.paths)) { event.preventDefault(); void paste() }
-  }
+  })
+  useEffect(() => {
+    // The panel takes them only while the focus is in it: the chat beside it has its own.
+    const area: HTMLElement | Window | null = inPanel ? rootRef.current : window
+    const clipKey = (event: Event) => onClip(event as ClipboardEvent), pasteKey = (event: Event) => onPaste(event as ClipboardEvent)
+    area?.addEventListener('copy', clipKey); area?.addEventListener('cut', clipKey); area?.addEventListener('paste', pasteKey)
+    return () => { area?.removeEventListener('copy', clipKey); area?.removeEventListener('cut', clipKey); area?.removeEventListener('paste', pasteKey) }
+  }, [inPanel])
   // Drag items onto a folder, a crumb or a place. Ctrl or Alt copies.
   const canDrop = (folder: string, copy: boolean) => !inSecret && !!folder && dragged.current.length > 0 && !dragged.current.some(path => path === folder || folder.startsWith(`${path}/`)) && (copy || dragged.current.some(path => parentOf(path) !== folder))
   const onDragStart = (event: React.DragEvent) => {
@@ -768,7 +785,6 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
     requestAnimationFrame(() => { if (moved || document.activeElement === document.body) moveFocus(path || focusPath, 'focus') })
   }
   // Ctrl+F searches, Alt+←/→ go back and forward and Alt+D types a path, as in a browser. Only while this screen shows and no dialog is open.
-  const inPanel = !!panel
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.code === 'KeyF' && !document.querySelector('dialog[open]')) {
@@ -838,7 +854,7 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
     rename: renaming === row.full ? <RenameBox name={row.name} onDone={name => { if (name === null) { setRenaming(''); moveFocus(row.full, 'focus') } else void rename(row, name) }} /> : null,
   })
 
-  return <section ref={rootRef} className={panel ? 'explorer in-panel' : 'explorer'} aria-label={panel ? 'File manager' : 'Files'}
+  return <section ref={rootRef} tabIndex={-1} className={panel ? 'explorer in-panel' : 'explorer'} aria-label={panel ? 'File manager' : 'Files'}
     onDragOver={onDragOver} onDrop={onDrop} onDragEnd={() => { setDropAt(''); dragged.current = [] }}>
     <aside className="fx-places" aria-label="Places">
       {!panel && <header className="fx-places-head"><h1 className="fx-title">Files</h1></header>}
@@ -951,7 +967,7 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
           onContextMenu={event => { if (!(event.target as Element).closest('.fx-rename, .fx-head')) openMenu(event, rowOf(event.target)) }}
           onFocus={event => { const path = (event.target as HTMLElement).dataset.path; if (path) setFocusPath(path) }}
           onMouseDown={event => { if (event.shiftKey && rowOf(event.target)) event.preventDefault() }}
-          onDragStart={onDragStart} onCopy={onClip} onCut={onClip} onPaste={onPaste} tabIndex={shownRows.length ? undefined : -1}>
+          onDragStart={onDragStart} tabIndex={shownRows.length ? undefined : -1}>
           {failed ? <div className="fx-empty" role="alert">
               <p>{failed}</p>
               <div className="fx-empty-actions">
@@ -1001,6 +1017,7 @@ export function Explorer({ api, panes, pane, target, onTarget, onAddToMessage, o
         <span>{loadingList ? 'Loading…' : `${count}${truncated ? '+' : ''} ${count === 1 ? 'item' : 'items'}`}</span>
         {picked.length > 0 && <span>{picked.length} selected · {formatSize(totalSize)}</span>}
         {truncated && <span>{search ? 'Showing the best 500 matches.' : 'Showing the first items only.'}</span>}
+        {unsearched && <span role="status">{unsearched}</span>}
         {timedOut && <span>The search stopped after 5 seconds. Some folders were not searched.</span>}
         <span className="fx-spacer" />
         {inSecret && <span>Read only</span>}

@@ -37,7 +37,8 @@
 @media (max-height: 420px) { .image-viewer .viewer-head { padding-top: 4px; padding-bottom: 4px; } .viewer-footer { padding-top: 6px; padding-bottom: max(6px, env(safe-area-inset-bottom)); } .image-viewer .viewer-thumbnail { height: 36px; } }
 
 .viewer-sides { display: none; }
-@media (hover: hover) and (pointer: fine) {
+/* On a narrow window these would cover the picture. The filmstrip has the same two buttons. */
+@media (hover: hover) and (pointer: fine) and (min-width: 481px) {
   .viewer-sides { display: contents; }
   .image-viewer .viewer-side { position: absolute; top: 50%; left: 16px; z-index: 1; display: grid; place-items: center; width: 52px; height: 52px; margin-top: -26px; padding: 0; border: 0; border-radius: 50%; background: #16181bcc; color: var(--viewer-text); cursor: pointer; }
   .image-viewer .viewer-side:last-child { left: auto; right: 16px; }
