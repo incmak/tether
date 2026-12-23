@@ -27,6 +27,9 @@ CHAT = re.compile(r'^\s*(?:[●⏺✻✶✳✢✽]\s|⎿|[>❯›]\s*$)')
 # 2.1.341 and later write the key names in lower case ("enter to confirm · esc to cancel", B1319). Only that case
 # may differ: the rest of the row must match exactly.
 CLAUDE_CONFIRM_FOOTER = '  Enter to confirm · Esc to cancel'
+# Claude 2.1.357 draws this dialog under a thin ─ rule, not the ▔ rule of its other confirm dialogs (B1613). The folder
+# trust screen has a ─ rule too and is an approval, so a ─ rule counts only above a title listed here.
+CLAUDE_THIN_RULE_TITLES = ('  Session paused',)
 CLAUDE_CONFIRM_ROW = re.compile(r'(  ❯ |    )([1-9][0-9]*)\. (\S.*)')
 
 
@@ -440,10 +443,12 @@ def claude_confirm_menu(frame):
         rows.pop()
     if not rows or rows.pop().casefold() != CLAUDE_CONFIRM_FOOTER.casefold():
         return None
-    top = next((i for i in reversed(range(len(rows))) if re.fullmatch(r'▔{3,}', rows[i])), None)
+    top = next((i for i in reversed(range(len(rows))) if re.fullmatch(r'▔{3,}|─{3,}', rows[i])), None)
     if top is None:
         return None
     block = [row for row in rows[top + 1:] if row]
+    if rows[top][0] == '─' and (not block or block[0] not in CLAUDE_THIN_RULE_TITLES):
+        return None
     # Text colour of each block row: Claude draws the title, the subtitle and the body in their own colours, and a
     # row that wraps keeps its paragraph's colour. The card keeps those paragraphs apart.
     colours = [styles[2].get('fg') if len(styles) > 2 else None for text, styles in styled[top + 1:len(rows)] if text]

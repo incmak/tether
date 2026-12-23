@@ -56,6 +56,46 @@ class ClaudeConfirmMenuTests(unittest.TestCase):
                     self.assertIsNone(choice_state.claude_confirm_menu(
                         frame.replace('enter to confirm · esc to cancel', unknown)), unknown)
 
+    def test_v2357_session_paused_is_a_card_with_working_choices(self):
+        # B1613: this dialog has a thin ─ rule. Tether said "Answer this in the terminal" and offered no keys.
+        frame = (Path(__file__).with_name('fixtures') / 'claude_2.1.357_session_paused' / 'paused-120.ansi').read_text()
+        options = ['Switch to Opus 4.8', 'Edit prompt and retry with Opus 5.6']
+        with patch.object(terminal, '_attention_seen', {}):
+            attention = terminal.attention(self.ENTRY, terminal.ANSI_SGR.sub('', frame), False, styled_screen=frame)
+        self.assertEqual(attention['reason'], 'menu')
+        self.assertTrue(attention['menu_verified'])
+        self.assertEqual([option['text'] for option in attention['options']], options)
+        self.assertTrue(attention['question'].startswith('Session paused'))
+        kind, binding = terminal.screen_key_prompt(self.ENTRY, frame)
+        self.assertEqual((kind, set(binding['screenKeys'])), ('menu', {'Up', 'Down', 'Enter', 'Escape'}))
+
+        selected_second = frame.replace('❯ \x1b[38;5;248m1.', '  \x1b[38;5;248m1.').replace(
+            '\x1b[38;5;153m    \x1b[38;5;248m2.', '\x1b[38;5;153m  ❯ \x1b[38;5;248m2.')
+        self.assertNotEqual(selected_second, frame)
+        keys = []
+
+        def run(argv, **kwargs):
+            if argv[1] == 'send-keys':
+                keys.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 0, stdout=selected_second if keys else frame)
+
+        with patch.object(terminal, 'verify'):
+            terminal.menu_choose(self.ENTRY, 2, options[1], run=run, sleep=lambda _: None,
+                                 revision=attention['menu_verified'])
+        self.assertEqual(keys, ['Down', 'Enter'])
+
+    def test_a_thin_rule_counts_only_above_a_known_title(self):
+        # The folder trust screen also has a ─ rule. It is an approval and must never become a plain menu.
+        fixtures = Path(__file__).with_name('fixtures')
+        frame = (fixtures / 'claude_2.1.357_session_paused' / 'paused-120.ansi').read_text()
+        self.assertIsNone(choice_state.claude_confirm_menu(frame.replace('Session paused', 'Another title')))
+        self.assertIsNone(choice_state.claude_confirm_menu(frame.replace('esc to cancel', 'esc to exit')))
+        screens = sorted((fixtures / 'claude_2.1.357_screens').glob('*.ansi'))
+        self.assertTrue(screens)
+        for path in screens:
+            with self.subTest(path.name):
+                self.assertIsNone(choice_state.claude_confirm_menu(path.read_text()))
+
     def test_another_numbered_confirm_dialog_can_be_answered(self):
         frame = ('▔' * 47 + '\n  Use this theme?\n  It applies to this session.\n\n'
                  '  ❯ 1. Use it\n    2. Go back\n\n  Enter to confirm · Esc to cancel\n')
