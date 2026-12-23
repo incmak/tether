@@ -129,6 +129,37 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.read(watch_id)['delivered'], 3)
         self.assertIn('(lines 2-3)', self.submit.call_args.args[0])
 
+    def test_a_wake_that_cannot_go_never_takes_the_send_lock(self):
+        watch_id, child = self.run_watch()
+        lock = self.runner.lock = Mock(wraps=threading.Lock())
+        self.runner.draft = Mock(return_value='half a message')
+        child.lines = ['done']
+        self.tick()
+        lock.acquire.assert_not_called()
+        self.submit.assert_not_called()
+        with self.store.locked() as data:
+            info = data['watches'][watch_id]
+        self.assertEqual((info['delivered'], info['send_failures'], info['retry_at']), (0, 1, self.now + 10))
+        self.runner.draft.return_value = ''
+        self.fresh_status.side_effect = lambda _: {'state': 'Working'}
+        self.tick(10)
+        lock.acquire.assert_not_called()
+        self.fresh_status.side_effect = lambda _: {'state': 'Idle'}
+        self.tick()
+        lock.acquire.assert_called_once()
+        self.submit.assert_called_once()
+        self.assertEqual(self.read(watch_id)['delivered'], 1)
+
+    def test_a_draft_typed_before_the_lock_stops_the_wake(self):
+        watch_id, child = self.run_watch()
+        self.runner.draft = Mock(side_effect=['', 'typed just now'])
+        child.lines = ['done']
+        self.tick()
+        self.assertEqual(self.runner.draft.call_count, 2)
+        self.submit.assert_not_called()
+        self.assertEqual(self.read(watch_id)['delivered'], 0)
+        self.assertFalse(self.runner.lock.locked())
+
     def test_busy_approval_and_draft_do_not_consume_events(self):
         watch_id, child = self.run_watch()
         child.lines = ['pending']
