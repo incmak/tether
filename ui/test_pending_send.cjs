@@ -34,6 +34,7 @@ async function main() {
     let currentAgent = 'codex'
     let agyEvidence
     let loseAgyResponse = false
+    let chatExtra = {}
     const stored = { '%45': [{ id: 1, text: draft, key: draft.slice(0, 80), seen: 0, thread }],
       '%46': [{ id: 2, text: draft, key: draft.slice(0, 80), seen: 0, thread: otherPane.thread }] }
     await page.addInitScript(initial => {
@@ -73,7 +74,7 @@ async function main() {
           sessions: { sessions: [{ ...pane, agent: currentAgent, thread: currentThread }, otherPane], default_thread: currentThread },
           chat: { messages: retryMessages && !url.searchParams.has('preview') ? retryMessages : messages,
             busy: false, thread: currentThread, agent: currentAgent, writable: true,
-            session: pane.id, earlier: 0, limit: 100, state: pane.state, approval: null },
+            session: pane.id, earlier: 0, limit: 100, state: pane.state, approval: null, ...chatExtra },
           'work/board': { revision: 1, projects: [], items: [], stages: [] },
           'projects/marks': {}, 'projects/backlog': { text: '' }, 'side-shells': { shells: [] },
           undo: { entries: [], next_undo: null, next_redo: null, next_undo_label: null, next_redo_label: null },
@@ -210,6 +211,92 @@ async function main() {
     await page.unroute('**/mobile/api/message', refuse)
     await page.getByRole('button', { name: 'Back to chat', exact: true }).first().click()
     await page.locator('.composer textarea:enabled').waitFor()
+
+    // B1625: the reply is lost. The bubble checks the chat, and only a finished check says "Not sent".
+    const prompted = 'Run the nightly report'
+    const checking = page.getByRole('button', { name: 'Checking delivery…', exact: true })
+    const pendingGone = () => page.waitForFunction(() => !JSON.parse(localStorage.getItem('tether.pending') || '{}')['%45'])
+    let onLost, lostSends = 0
+    const loseReply = async route => { lostSends++; await onLost?.(); return route.abort('failed') }
+    const sendLost = async (text = prompted) => {
+      await page.locator('.composer textarea').fill(text)
+      await page.getByRole('button', { name: 'Send message', exact: true }).click()
+      await checking.waitFor()
+      assert.equal(await failure.count(), 0, 'No "Not sent" before the check finishes')
+    }
+    // Skip the wait: the server cannot write the message any more.
+    const endCheck = async () => {
+      const saved = await readPending()
+      saved['%45'].forEach(item => { item.checkUntil = Date.now() })
+      await replacePending(saved)
+      await open()
+    }
+    const start = async (list = []) => { messages = list; chatExtra = {}; onLost = undefined; await replacePending({}); await open() }
+    currentAgent = 'claude'
+    currentThread = thread
+    retryMessages = undefined
+    await page.route('**/mobile/api/message', loseReply)
+
+    // It arrived: the bubble leaves when the chat has it.
+    await start([{ ...record('before', prompted), time: new Date(Date.now() - 60000).toISOString() }])
+    await sendLost()
+    await checking.click()
+    assert.match(await page.locator('.pending-message').textContent(), /Checking delivery…/)
+    assert.equal(await page.locator('.pending-message button').count(), 0, 'No Retry while the check runs')
+    messages = [...messages, record('landed', prompted)]
+    await pendingGone()
+
+    // It waits in the agent's queue: that is an arrival too.
+    await start()
+    await sendLost()
+    chatExtra = { state: 'Working', queued: [{ id: 1, text: prompted, time: new Date().toISOString() }] }
+    await pendingGone()
+    await page.getByRole('button', { name: '1 queued', exact: true }).waitFor()
+
+    // It did not arrive. An older equal message does not count. A chat that cannot be read does not end the check.
+    await start([{ ...record('before', prompted), time: new Date(Date.now() - 60000).toISOString() }])
+    await sendLost()
+    chatExtra = { messages: null }
+    await endCheck()
+    await page.waitForTimeout(1500)
+    assert.equal(await checking.count(), 1)
+    assert.equal(await failure.count(), 0, 'An unreadable chat must not say "Not sent"')
+    chatExtra = {}
+    await failure.waitFor()
+    await failure.click()
+    assert.match(await card.textContent(), /Not sent/)
+    assert.equal(await card.getByRole('button', { name: 'Retry', exact: true }).count(), 1)
+    const before = lostSends
+    await page.waitForTimeout(3500)
+    assert.equal(lostSends, before, 'Tether never sends the message again by itself')
+    // It lands after all: "Not sent" goes away.
+    messages = [...messages, record('late', prompted)]
+    await pendingGone()
+
+    // Two equal prompts, one arrival: one stays.
+    await start()
+    await sendLost()
+    await page.locator('.composer textarea').fill(prompted)
+    await page.getByRole('button', { name: 'Send message', exact: true }).click()
+    await page.getByRole('button', { name: 'Checking 2 deliveries…', exact: true }).waitFor()
+    messages = [record('one', prompted)]
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('tether.pending') || '{}')['%45']?.length === 1)
+    await endCheck()
+    await failure.waitFor()
+
+    // Another chat, or a command that leaves no record, proves nothing.
+    for (const [name, text, next] of [['another thread', prompted, 'next-thread'], ['a command', '/rename nightly', thread]]) {
+      currentThread = thread
+      await start()
+      await sendLost(text)
+      currentThread = next
+      await endCheck()
+      await page.getByRole('button', { name: '1 delivery unknown', exact: true }).waitFor().catch(error => { throw new Error(name, { cause: error }) })
+    }
+    chatExtra = {}
+    currentThread = thread
+    await page.unroute('**/mobile/api/message', loseReply)
+    console.log('A lost reply shows "Checking delivery…", and "Not sent" only after a finished check')
 
     const agy = 'agy-fixture'
     const agyPrompt = 'Check the release logs. Report only errors.'
