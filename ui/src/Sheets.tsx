@@ -3,7 +3,7 @@ import { canMoveInto, doneByLabel, moveIntoTask, taskChildren } from './taskTree
 import { Bone, Skeleton } from './Skeleton'
 import { useWords, count } from './words'
 import { useEffect, useState } from 'react'
-import { FolderInput, Eye, Archive, ListChecks, ArchiveRestore, ArrowDown, ArrowLeft, ArrowRight, BookMarked, ArrowUp, Bell, Check, Columns2, GitFork, LayoutDashboard, Merge, ArrowRightLeft, Moon, Plus, PanelBottom, PanelRight, Pencil, Pin, PinOff, Shapes, Sparkles, Rows2, Square, Sun, Sunrise, Trash2, Network, X } from 'lucide-react'
+import { FolderInput, Eye, Archive, ListChecks, ArchiveRestore, ArrowDown, ArrowLeft, ArrowRight, BookMarked, ArrowUp, Bell, Check, Columns2, GitFork, Layers, LayoutDashboard, Merge, ArrowRightLeft, Moon, Plus, PanelBottom, PanelRight, PenTool, Pencil, Pin, PinOff, Shapes, Rows2, Square, Sun, Sunrise, Trash2, Network, X } from 'lucide-react'
 import { ColorRow, GroupPicker } from './Organize'
 import type { SessionGroup, TagColor } from './Organize'
 import { ReviewLinkPicker } from './ReviewLinks'
@@ -224,7 +224,7 @@ export function SessionActions({ api, session, tabCount, pane, pinned, archived,
           <button disabled={pending || !canMoveUp} onClick={() => onMove(-1)}><ArrowUp size={18} />Move up</button>
           <button disabled={pending || !canMoveDown} onClick={() => onMove(1)}><ArrowDown size={18} />Move down</button>
           <button disabled={pending} onClick={() => setMerging('pick')}><Merge size={18} />Merge into…</button>
-          {session.panes.length > 1 && <button disabled={pending} onClick={() => setStacking(true)}><Sparkles size={18} />Suggest stacks…</button>}
+          {session.panes.length > 1 && <button disabled={pending} onClick={() => setStacking(true)}><Layers size={18} aria-hidden="true" />Suggest stacks…</button>}
           <hr />
           <PlaceItems place={place} pending={pending} onClose={onClose} />
           <button disabled={pending} onClick={() => void split('right')}><Columns2 size={18} />{words.newRight}{words.tmux && <kbd>Ctrl-b %</kbd>}</button>
@@ -383,7 +383,7 @@ function IconPicker({ api, pane, pending, run, onBack }: { api: Api; pane: Pane;
     {words.length > 0 && !found.length && <p className="hint">{names.length ? 'No icon has that name. Ask Claude to draw one.' : 'Loading icons…'}</p>}
     <form className="icon-draw" onSubmit={event => { event.preventDefault(); void draw() }}>
       <input aria-label="Describe the icon for Claude" placeholder={`Describe it, or leave empty for “${paneTitle(pane)}”`} maxLength={200} value={hint} disabled={busy} onChange={event => setHint(event.target.value)} />
-      <button className="primary" disabled={busy}><Sparkles size={16} />{drawing ? 'Drawing…' : 'Draw'}</button>
+      <button className="primary" disabled={busy}><PenTool size={16} aria-hidden="true" />{drawing ? 'Drawing…' : 'Draw'}</button>
     </form>
     <p className="hint">Claude Haiku draws it in about 10 s.</p>
     <div className="sheet-buttons"><button type="button" className="secondary" disabled={busy} onClick={onBack}>Back</button></div>

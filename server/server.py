@@ -5424,6 +5424,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == friday_think.FRIDAY_TICKET:
             friday_think.friday_ticket(self, runtime_factory=friday_draft_runtime)
             return
+        if self.path == write_auth.FRIDAY_CONFIRM_PATH:
+            write_auth.friday_confirm_http(self)
+            return
         if self.path == friday_ask.ASK_PATH:
             friday_ask.serve(self, runtime_factory=friday_draft_runtime)
             return
@@ -6725,52 +6728,156 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, {'accepted': True})
                 return
             if self.path == '/mobile/api/approval':
-                with SEND_LOCK, screen_write(config, body):
-                    pane_transition.check(config['id'])
-                    if config.get('agent_channel') == agy_acp.CHANNEL and agy_acp.is_agent_cli_request(self.headers):
-                        self.respond(403, {'error': 'Only a browser request can answer an Antigravity ACP approval.'})
-                        return
-                    if config['agent'] == 'claude' and not body.get('approval'):
-                        raise ScreenPromptChanged(config)
-                    tab = delegate.source_title(config, fallback=config['id'])
-
-                    def answer_record(action):
-                        kind = 'approval.approve' if action == 'approve' else 'approval.deny'
-                        summary = 'Approved' if action == 'approve' else 'Denied'
-                        audit.record(kind, f'{summary} a permission prompt in {tab}', tab=tab, action=action)
-
-                    extra_acp = ({
-                        'option_id': body.get('option_id'),
-                        'request_id': body.get('request_id'),
-                        'tool_call_id': body.get('tool_call_id'),
-                        'instance': body.get('instance'),
-                    } if config.get('agent_channel') == agy_acp.CHANNEL else {})
-                    respond_approval(config, body.get('approval'), body.get('action'), choice=body.get('choice'),
-                                     feedback=body.get('feedback'), on_answer=answer_record, **extra_acp)
-                    if body.get('feedback') is not None:
-                        task_user_delivery(config)
-                attention.STORE.clear(config['id'], config.get('thread'))
-                self.respond(200, {'accepted': True})
-            else:
-                resume_check = _prepare_resume_message(message)
-                resume = {'resume_check': resume_check} if resume_check is not None else {}
-                # A header proves nothing: the reset also needs the socket proof. Without it the message still goes.
-                if (self.path == '/mobile/api/message' and not shell_mode and _mak_reply(self.headers, message)
-                        and answer_gate.from_mak(self)):
-                    resume['on_sent'] = partial(_restart_saved_review, config, self.headers)
+                op_id = body.get('op_id')
+                confirm_token = body.get('confirm_token')
+                op_claimed = False
+                op_settled = False
                 try:
-                    delivery = send_text(config, message, user=True, **resume)
-                except ConversationChanged as exc:
-                    if self.path != '/mobile/api/message':
-                        raise
-                    unsent = {'unsent': exc.unsent_note} if getattr(exc, 'unsent_note', '') else {}
-                    self.respond(409, {'error': with_unsent_note(SEND_CONVERSATION_CHANGED, exc), **unsent})
-                    return
-                except DeliveryUnknown as exc:
-                    self.respond(503, {'error': str(exc), 'delivery': 'unknown', 'evidence': exc.evidence})
-                    return
-                attention.STORE.clear(config['id'], config.get('thread'))  # you answered the tab
-                self.respond(200, {'accepted': True, 'delivery': delivery})
+                    if op_id is not None or confirm_token is not None:
+                        decision = body.get('decision')
+                        action_raw = body.get('action')
+                        if decision is None and action_raw in ('approve', 'reject', 'deny'):
+                            decision = 'approve' if action_raw == 'approve' else 'deny'
+                        elif decision in ('approve', 'deny') and action_raw in ('approve', 'reject', 'deny'):
+                            expected_action = 'approve' if decision == 'approve' else 'reject'
+                            actual_action = 'approve' if action_raw == 'approve' else 'reject'
+                            if expected_action != actual_action:
+                                raise write_auth.ConfirmError(
+                                    'Confirmation does not match this action.', status=409, reason='binding_mismatch'
+                                )
+                        confirm_binding = (
+                            write_auth.approval_binding(config['id'], body.get('approval'), decision)
+                            if confirm_token is not None
+                            else None
+                        )
+                        auth_result = write_auth.authorize_pane_write(
+                            config,
+                            expected_thread=thread,
+                            expected_hold_epoch=body.get('holdEpoch'),
+                            confirm_token=confirm_token,
+                            confirm_binding=confirm_binding,
+                            op_id=op_id,
+                        )
+                        if auth_result['status'] == 'replay':
+                            receipt = auth_result['receipt'] or {}
+                            payload = dict(receipt.get('result') or {'accepted': True})
+                            status_code = payload.pop('_http_status', 200)
+                            payload['replayed'] = True
+                            self.respond(status_code, payload)
+                            return
+                        op_claimed = auth_result['op_claimed']
+                    with SEND_LOCK, screen_write(config, body):
+                        pane_transition.check(config['id'])
+                        if config.get('agent_channel') == agy_acp.CHANNEL and agy_acp.is_agent_cli_request(self.headers):
+                            self.respond(403, {'error': 'Only a browser request can answer an Antigravity ACP approval.'})
+                            return
+                        if config['agent'] == 'claude' and not body.get('approval'):
+                            raise ScreenPromptChanged(config)
+                        tab = delegate.source_title(config, fallback=config['id'])
+
+                        def answer_record(action):
+                            kind = 'approval.approve' if action == 'approve' else 'approval.deny'
+                            summary = 'Approved' if action == 'approve' else 'Denied'
+                            audit.record(kind, f'{summary} a permission prompt in {tab}', tab=tab, action=action)
+
+                        extra_acp = ({
+                            'option_id': body.get('option_id'),
+                            'request_id': body.get('request_id'),
+                            'tool_call_id': body.get('tool_call_id'),
+                            'instance': body.get('instance'),
+                        } if config.get('agent_channel') == agy_acp.CHANNEL else {})
+                        respond_approval(config, body.get('approval'), body.get('action'), choice=body.get('choice'),
+                                         feedback=body.get('feedback'), on_answer=answer_record, **extra_acp)
+                        if body.get('feedback') is not None:
+                            task_user_delivery(config)
+                    attention.STORE.clear(config['id'], config.get('thread'))
+                    payload = {'accepted': True}
+                    if op_id is not None:
+                        payload['op_id'] = op_id
+                    if op_claimed:
+                        write_auth.finish_op(op_id, payload)
+                        op_settled = True
+                    self.respond(200, payload)
+                except write_auth.ConfirmError as exc:
+                    self.respond(exc.status, {'error': str(exc), 'reason': exc.reason})
+                except write_auth.StaleTarget as exc:
+                    self.respond(exc.status, {'error': str(exc), 'stale': True})
+                finally:
+                    if op_claimed and not op_settled:
+                        write_auth.abort_op(op_id)
+            else:
+                op_id = body.get('op_id') if self.path == '/mobile/api/message' else None
+                confirm_token = body.get('confirm_token') if self.path == '/mobile/api/message' else None
+                op_claimed = False
+                op_settled = False
+                try:
+                    if self.path == '/mobile/api/message' and (op_id is not None or confirm_token is not None):
+                        backlog_item = body.get('backlog_item')
+                        if confirm_token is not None:
+                            if isinstance(backlog_item, str) and backlog_item.strip():
+                                confirm_binding = write_auth.message_binding(
+                                    config['id'], config.get('thread'), kind='backlog_send', task_id=backlog_item
+                                )
+                            else:
+                                confirm_binding = write_auth.message_binding(
+                                    config['id'], config.get('thread'), message, kind='send'
+                                )
+                        else:
+                            confirm_binding = None
+                        auth_result = write_auth.authorize_pane_write(
+                            config,
+                            expected_thread=thread,
+                            expected_hold_epoch=body.get('holdEpoch'),
+                            confirm_token=confirm_token,
+                            confirm_binding=confirm_binding,
+                            op_id=op_id,
+                        )
+                        if auth_result['status'] == 'replay':
+                            receipt = auth_result['receipt'] or {}
+                            payload = dict(receipt.get('result') or {'accepted': True})
+                            status_code = payload.pop('_http_status', 200)
+                            payload['replayed'] = True
+                            self.respond(status_code, payload)
+                            return
+                        op_claimed = auth_result['op_claimed']
+                    resume_check = _prepare_resume_message(message)
+                    resume = {'resume_check': resume_check} if resume_check is not None else {}
+                    # A header proves nothing: the reset also needs the socket proof. Without it the message still goes.
+                    if (self.path == '/mobile/api/message' and not shell_mode and _mak_reply(self.headers, message)
+                            and answer_gate.from_mak(self)):
+                        resume['on_sent'] = partial(_restart_saved_review, config, self.headers)
+                    try:
+                        delivery = send_text(config, message, user=True, **resume)
+                    except ConversationChanged as exc:
+                        if self.path != '/mobile/api/message':
+                            raise
+                        unsent = {'unsent': exc.unsent_note} if getattr(exc, 'unsent_note', '') else {}
+                        self.respond(409, {'error': with_unsent_note(SEND_CONVERSATION_CHANGED, exc), **unsent})
+                        return
+                    except DeliveryUnknown as exc:
+                        payload = {'error': str(exc), 'delivery': 'unknown', 'evidence': exc.evidence}
+                        if op_id is not None:
+                            payload['op_id'] = op_id
+                        if op_claimed:
+                            write_auth.finish_op(op_id, dict(payload, _http_status=503))
+                            op_settled = True
+                        self.respond(503, payload)
+                        return
+                    attention.STORE.clear(config['id'], config.get('thread'))  # you answered the tab
+                    payload = {'accepted': True, 'delivery': delivery}
+                    if op_id is not None:
+                        payload['op_id'] = op_id
+                    if op_claimed:
+                        write_auth.finish_op(op_id, payload)
+                        op_settled = True
+                    self.respond(200, payload)
+                except write_auth.ConfirmError as exc:
+                    self.respond(exc.status, {'error': str(exc), 'reason': exc.reason})
+                except write_auth.StaleTarget as exc:
+                    self.respond(exc.status, {'error': str(exc), 'stale': True})
+                finally:
+                    if op_claimed and not op_settled:
+                        write_auth.abort_op(op_id)
         except pane_transition.Conflict as exc:
             self.respond(409, {'error': str(exc)})
         except undo.CloseInterrupted as exc:

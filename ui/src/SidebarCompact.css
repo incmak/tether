@@ -42,6 +42,7 @@
   color: color-mix(in srgb, var(--attention) 60%, var(--text));
   font-size: 11px;
   line-height: 16px;
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 .sidebar-compact :is(.sidebar-search-row, .side-modes, .footer-row) > button {
@@ -57,7 +58,8 @@
   color: var(--muted);
 }
 .sidebar-compact :is(.sidebar-search-row, .side-modes, .footer-row) > button > svg { width: 16px; height: 16px; }
-.sidebar-compact :is(.sidebar-search-row, .side-modes, .footer-row) > button:is(:hover, [aria-pressed=true]) { background: var(--hover); color: var(--text); }
+.sidebar-compact :is(.sidebar-search-row, .side-modes, .footer-row) > button[aria-pressed=true] { background: var(--hover); color: var(--text); }
+@media (hover: hover) { .sidebar-compact :is(.sidebar-search-row, .side-modes, .footer-row) > button:hover { background: var(--hover); color: var(--text); } }
 .sidebar-compact .side-modes > [data-slot-hidden] { visibility: hidden; }
 .sidebar-compact .sidebar-search:has(input:focus-visible) {
   outline: 2px solid var(--focus);
@@ -91,7 +93,7 @@
   white-space: nowrap;
 }
 .sidebar-compact .group-toggle > .chevron { order: -1; }
-.sidebar-compact .group-toggle > .group-count { flex: none; color: var(--muted); font-weight: 400; }
+.sidebar-compact .group-toggle > .group-count { flex: none; color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
 .sidebar-compact .group-head .group-edit { min-height: 24px; padding: 0 3px; }
 
 .sidebar-compact .session-list > li { margin-bottom: 0; }
@@ -114,7 +116,7 @@
   white-space: normal;
 }
 .sidebar-compact .session-row > .session-add { opacity: 1; }
-.sidebar-compact .session-row > .group-count { flex: none; color: var(--muted); }
+.sidebar-compact .session-row > .group-count { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; }
 .sidebar-compact .session-row > :is(.session-add, .task-row-control, .row-close, .grip, .shell-end),
 .sidebar-compact .archived-tab-restore {
   position: static;
@@ -142,7 +144,7 @@
 .sidebar-compact .pane-stack-head > .state-dot { order: 1; }
 .sidebar-compact .pane-stack-head > .state-dot.idle { display: none; }
 .sidebar-compact .pane-stack-fold > .chevron { width: 12px; height: 12px; }
-.sidebar-compact .pane-stack-row > .group-count { color: var(--muted); padding-left: 2px; }
+.sidebar-compact .pane-stack-row > .group-count { color: var(--muted); padding-left: 2px; font-variant-numeric: tabular-nums; }
 .sidebar-compact .pane-stack-tabs { --task-dot-start: 42px; }
 .sidebar-inner.sidebar-compact .pane-children :is(.pane-stack-fold, .pane-stack-actions) { width: 24px; height: 24px; }
 

@@ -92,7 +92,7 @@ POST_ROUTES = {
                    'agent_watch_cli, agent_outcome_cli)',
             'agent-tab', 'coordinator', 'watches', 'outcomes'),
     **_rows(AGENT, 'an agent hook: the hook credential or HMAC proves it, and it only reports to Tether',
-            'ask-hook', 'command-history/friday', 'friday-think/friday-ticket', 'friday-ask/ask'),
+            'ask-hook', 'command-history/friday', 'command/friday-confirm', 'friday-think/friday-ticket', 'friday-ask/ask'),
     **_rows(AGENT, "an ordinary message to a tab (tether broadcast sends them); shell mode and the Mak's-reply cap "
                    'reset check the caller in code',
             'message', 'broadcast', 'input-draft'),

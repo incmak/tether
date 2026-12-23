@@ -25,14 +25,14 @@
 /* The title button opens the item's tab; its ::after covers the card body, so a tap anywhere on it opens the tab. */
 .work-open { display: inline; min-height: 0; padding: 0; font: inherit; text-align: left; color: inherit; }
 .work-open::after { content: ''; position: absolute; inset: 0; border-radius: var(--radius-lg) var(--radius-lg) 0 0; }
-.work-open:not(:disabled):hover { background: none; }
+@media (hover: hover) { .work-open:not(:disabled):hover { background: none; } }
 .work-open:focus-visible { outline: none; }
 .work-open:focus-visible::after { outline: 2px solid var(--focus); outline-offset: -2px; }
 .work-card:has(.work-open:active) { transform: scale(.992); }
 @media (hover: hover) { .work-card:has(.work-open:hover) { background: color-mix(in srgb, var(--text) 4%, var(--surface)); } }
 @media (prefers-reduced-motion: reduce) { .work-card:has(.work-open:active) { transform: none; } }
 .work-time { flex: none; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.work-id { flex: none; font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text); }
+.work-id { flex: none; font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; color: var(--text); }
 .work-sheet mark { padding: 0 1px; border-radius: 3px; background: color-mix(in srgb, var(--accent) 24%, transparent); color: var(--text); }
 .work-title { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
 .work-q { margin: 2px 0 0; padding: 8px 10px; border-radius: var(--radius); background: color-mix(in srgb, var(--accent) 9%, var(--surface)); font-size: 13px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -59,14 +59,14 @@
 }
 @container home (min-width: 980px) {
   .home-board:has(> .home-group.decisions) { grid-template-rows: auto minmax(0, 1fr); }
-  .home-board > .home-group.decisions { max-height: 42dvh; }
+  .home-board > .home-group.decisions { max-height: 42dvh; overscroll-behavior: contain; }
 }
 
 /* In the desktop Needs you panel: no sticky head, a little room between this group and the tab rows. */
 .home-group.decisions.compact { padding: 4px 10px 10px; border-bottom: 1px solid var(--line); }
 .home-group.decisions.compact .home-group-head { position: static; background: none; }
 .home-group.decisions.compact ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
-.inbox-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; scrollbar-width: thin; }
+.inbox-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; }
 .inbox-scroll .inbox-list { flex: none; overflow: visible; }
 .inbox-subhead { margin: 0; padding: 10px 14px 4px; font-size: 13.5px; font-weight: 600; }
 
@@ -83,7 +83,7 @@
 
 
 /* Sidebar: a tab's item id and stage. */
-.work-mark { flex: none; margin-left: 6px; padding: 0 5px; border-radius: var(--radius-sm); background: var(--hover); color: var(--muted); font: 600 10.5px/16px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }
+.work-mark { flex: none; margin-left: 6px; padding: 0 5px; border-radius: var(--radius-sm); background: var(--hover); color: var(--muted); font: 600 10.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .work-mark.needs { background: var(--accent-soft); color: var(--accent-ink); }
 .cron-mark { flex: none; display: inline-flex; align-items: center; margin-left: 6px; color: var(--muted); }
 .work-mark .visually-hidden, .cron-mark .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

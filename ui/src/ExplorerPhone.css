@@ -42,7 +42,9 @@
 .app-shell.phone-files .chat-panel { visibility: hidden; }
 
 /* Files screen */
-.xp { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; background: var(--surface); padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left); }
+.xp { --image-outline: oklch(0 0 0 / 0.1); position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; background: var(--surface); padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left); }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .xp { --image-outline: oklch(1 0 0 / 0.1); } }
+:root[data-theme="dark"] .xp { --image-outline: oklch(1 0 0 / 0.1); }
 .xp :is(button, a, input):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .xp-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .xp-head { flex-shrink: 0; display: flex; align-items: center; gap: 2px; min-height: 52px; padding: 4px 8px 4px 4px; }
@@ -50,7 +52,7 @@
 .xp-head .icon-button:disabled { opacity: .35; }
 .xp-text-button { min-height: var(--control-lg); padding: 0 10px; color: var(--accent-ink); font-size: 16px; font-weight: 600; border-radius: var(--radius); }
 .xp-search { flex-shrink: 0; display: flex; align-items: center; gap: 8px; margin: 0 16px 8px; padding: 0 12px; min-height: 44px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--muted); }
-.xp-search:focus-within { border-color: var(--accent); }
+.xp-search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .xp-search input { flex: 1; min-width: 0; height: 42px; border: 0; background: none; color: var(--text); font-size: 16px; outline: none; }
 .xp .xp-search input:focus-visible { outline: none; }
 .xp-crumbs { flex-shrink: 0; display: flex; gap: 6px; padding: 2px 16px 10px; overflow-x: auto; scrollbar-width: none; }
@@ -114,7 +116,7 @@ button.xp-chip::after { content: ''; position: absolute; inset: -6px -3px; }
 /* A hold selects the row: no text selection and no link menu of the browser. */
 .xp-list:not(.selecting) .xp-row-main { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
 .xp-art { flex: none; display: grid; place-items: center; width: 40px; height: 40px; }
-.xp .fx-thumb { display: grid; place-items: center; width: 100%; height: 100%; overflow: hidden; border-radius: var(--radius-sm); background: color-mix(in srgb, var(--line) 40%, var(--surface)); }
+.xp .fx-thumb { display: grid; place-items: center; width: 100%; height: 100%; overflow: hidden; border-radius: var(--radius-sm); background: color-mix(in srgb, var(--line) 40%, var(--surface)); outline: 1px solid var(--image-outline, oklch(0 0 0 / 0.1)); outline-offset: -1px; }
 .xp .fx-thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .xp .fx-thumb img:not([src]) { visibility: hidden; }
 .xp-list .xp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 10px 8px; padding: 10px 12px; }
@@ -150,7 +152,7 @@ button.xp-chip::after { content: ''; position: absolute; inset: -6px -3px; }
 .xp-upload .meter-bar > span { background: var(--accent); }
 .xp-upload-foot { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--muted); }
 .xp-upload-foot button { min-height: var(--control-lg); padding: 0 4px 0 16px; color: var(--accent-ink); font-weight: 600; font-size: 14px; }
-.xp-toast.app-toast { width: max-content; margin: 0; overflow-wrap: anywhere; max-height: calc(100dvh - 112px); overflow-y: auto; bottom: 96px; z-index: 30; }
+.xp-toast.app-toast { width: max-content; margin: 0; overflow-wrap: anywhere; max-height: calc(100dvh - 112px); overflow-y: auto; overscroll-behavior: contain; bottom: 96px; z-index: 30; }
 
 /* Sheets */
 .xp-sheet .sheet-sub { display: block; }
@@ -182,13 +184,15 @@ button.xp-chip::after { content: ''; position: absolute; inset: -6px -3px; }
 /* Full-screen preview */
 .xp-preview { position: absolute; inset: 0; z-index: 4; display: flex; flex-direction: column; background: var(--surface); padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left); }
 .xp-preview-head { border-bottom: 1px solid var(--line); }
-.xp-preview-body { flex: 1; min-height: 0; overflow: auto; background: var(--bg); outline: none; }
+.xp-preview-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; background: var(--bg); }
+.xp-preview-body:focus { outline: none; }
+.xp-preview-body:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .xp-code { padding: 10px 0; font: 12.5px/1.6 ui-monospace, monospace; }
 .xp-line { display: flex; }
 .xp-ln { flex-shrink: 0; width: 36px; padding-right: 10px; text-align: right; color: var(--muted); user-select: none; }
 .xp-lt { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; padding-right: 12px; }
 .xp-media { display: flex; align-items: center; justify-content: center; min-height: 100%; padding: 16px; }
-.xp-media :is(img, video) { max-width: 100%; max-height: 100%; object-fit: contain; }
+.xp-media :is(img, video) { max-width: 100%; max-height: 100%; object-fit: contain; outline: 1px solid var(--image-outline, oklch(0 0 0 / 0.1)); outline-offset: -1px; }
 .xp-media audio { width: 100%; }
 .xp-note { margin: 0; padding: 40px 24px; text-align: center; color: var(--muted); font-size: 15px; line-height: 1.5; }
 .xp-note a { color: var(--accent-ink); text-decoration: underline; }
@@ -204,7 +208,10 @@ p.xp-preview-foot { font-size: 13px; }
 /* The global button rule gives 44px and a hover fill. Chips are 32px (44px tap area above), and touch screens keep
    no sticky hover fill after a tap. */
 .xp-chip { min-height: var(--control-sm); }
-.xp .xp-fab:not(:disabled):hover { background-color: var(--accent-fill); }
+@media (hover: hover) {
+  .xp .xp-fab:not(:disabled):hover { background-color: var(--accent-hover); }
+}
 @media (hover: none) {
   :is(.xp, .xp-picker) button:not(.primary, .xp-fab):hover, .phone-tabbar button:hover, .xp-actionbar button:hover { background-color: transparent; }
+  .xp .xp-fab:not(:disabled):hover { background-color: var(--accent-fill); }
 }

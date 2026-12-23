@@ -33,7 +33,7 @@ const mocks = {
       }
       async disconnect() {}
       registerFunctionCallHandler(name, handler) { this.tools.set(name, handler) }
-      sendClientMessage() {}
+      sendClientMessage(t, d) { (window.fridaySent ??= []).push({ t, d }) }
     }
   `,
   '@pipecat-ai/small-webrtc-transport': 'export class SmallWebRTCTransport {}',
@@ -138,7 +138,29 @@ async function exercise(browser, code, width) {
       assert.equal(write.body.holdEpoch, claude.holdEpoch)
       writes.length = 0
     }
-    console.log(`Live send binding passed 11 cases at ${width}px`)
+
+    // B356: confirm_token + op_id + backlog_item are forwarded intact on authorized Friday writes.
+    await update([pane])
+    assert.deepEqual(
+      await call('send_to_chat', { ...send, confirm_token: 'v1.n.1.s', op_id: 'op_1234567890abcdef' }),
+      submitted,
+    )
+    assert.deepEqual(writes.splice(0), [{
+      path: '/mobile/api/message',
+      body: {
+        session: '%41', thread: 'bound-thread', message: 'Check the docs.',
+        confirm_token: 'v1.n.1.s', op_id: 'op_1234567890abcdef',
+      },
+    }], 'Authorized send_to_chat forwards confirm_token and op_id')
+
+    // B354: typing inside Friday sends a text turn into the same active conversation and renders it.
+    await page.fill('#live-type-input', 'What is running?')
+    await page.click('.live-type-send')
+    await page.waitForFunction(() => (window.fridaySent || []).some(m => m.t === 'text' && m.d?.text === 'What is running?'))
+    assert.equal(await page.locator('.live-said').textContent(), 'What is running?')
+    assert.equal(await page.inputValue('#live-type-input'), '')
+
+    console.log(`Live send binding, B356 auth forwarding, and B354 typed turns passed at ${width}px`)
   } finally {
     await context.close()
   }

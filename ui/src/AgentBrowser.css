@@ -25,7 +25,7 @@
 
 /* Phone: a sheet over the chat. The chat's top stays in view; a tap there or Minimise folds it into .browser-bubble. */
 .browser-sheet[open] { position: fixed; inset: calc(env(safe-area-inset-top) + 40px) 0 0 0; width: 100%; height: auto; max-width: none; max-height: none; margin: 0; border: 0; display: flex; flex-direction: column;
-  padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); border-radius: var(--radius-lg) var(--radius-lg) 0 0; overflow: hidden; background: var(--bg); color: var(--text);
+  padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); border-radius: var(--radius-lg) var(--radius-lg) 0 0; overflow: hidden; overscroll-behavior: contain; background: var(--bg); color: var(--text);
   box-shadow: 0 -8px 28px rgb(0 0 0 / .18); }
 .browser-sheet::backdrop { background: rgb(0 0 0 / .32); }
 .browser-sheet-head { display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 0 4px; border-bottom: 1px solid var(--line); }
@@ -70,6 +70,7 @@
 .agent-browser-stale { color: var(--attention); }
 .agent-browser-stale p { margin: 0; }
 .agent-browser-stale .agent-browser-names { min-height: 44px; padding: 0; border: 0; background: none; color: var(--accent-ink); font: inherit; font-weight: 600; text-decoration: underline; cursor: pointer; }
+.agent-browser-stale .agent-browser-names:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
 .agent-browser-stale ul { margin: 0; padding-left: 18px; color: var(--muted); }
 .agent-browser-stale li { overflow-wrap: anywhere; }
 

@@ -334,7 +334,7 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
         <ol className="ask-options">{item.options.map(option => <li key={option.label}><strong>{option.label}</strong>{option.description && <small>{option.description}</small>}</li>)}
           <li><strong>Type something</strong><small>Write your own answer in the terminal.</small></li><li><strong>Chat about this</strong></li></ol></div>)}
         {ask.length === 1 ? <p className="ask-hint">Press a number to choose. The pane is too short to show the whole question.</p> : <p className="ask-hint">The pane is too short to show the question, so this card cannot follow your answers. The terminal shows one question at a time: press a number to answer it, then the next one opens.{ask.some(item => item.multi) ? ' In a “choose one or more” question, a number ticks a box; press Question → when done.' : ''} Open the terminal view to see where you are.</p>}</div> : text && <div className={`choice-text ${approval || !options.length ? 'mono' : ''}`}>{approval || !options.length ? <PanelText text={text} /> : <Linked text={text} />}</div>}
-      {keepPlanning && <div className="plan-feedback"><label htmlFor={feedbackId}>Keep planning — optional feedback</label>
+      {keepPlanning && <div className="plan-feedback"><label htmlFor={feedbackId}>Keep planning (optional feedback)</label>
         <VoiceField multiline label="plan feedback" value={feedback} setValue={setFeedback} onBusyChange={setFeedbackVoiceBusy}
           field={{ id: feedbackId, maxLength: 10000, rows: 2, disabled: disabled || picked !== null, placeholder: 'Tell Claude what to change' }} />
       </div>}

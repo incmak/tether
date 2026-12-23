@@ -283,7 +283,7 @@ export function ProjectOutcomes({ api, project, session, group, onChanged, onOpe
             <input type="checkbox" role="switch" aria-label={`Run watch for ${item.title}`}
               checked={watchOn} disabled={isBusy}
               onChange={event => void toggleWatch(item, event.target.checked)} />
-          </label> : <p className="outcome-no-watch">No watch attached yet — start an outcome tab or run <code>tether outcome attach {item.id}</code>.</p>}
+          </label> : <p className="outcome-no-watch">No watch attached yet. Start an outcome tab or run <code>tether outcome attach {item.id}</code>.</p>}
 
           {confirmRemove === item.id ? <div className="confirm-box outcome-confirm" role="alertdialog" aria-labelledby={`remove-${item.id}`}>
             <p id={`remove-${item.id}`}><strong>Remove {item.title}?</strong>{watch ? ` Its linked watch (${watch.id}) will also be removed.` : ''}</p>

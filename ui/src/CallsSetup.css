@@ -4,7 +4,7 @@
 .calls-setup-summary { margin: 10px 0 0; font-size: 14px; font-weight: 550; }
 .calls-setup-steps { display: grid; gap: 14px; margin: 12px 0 0; padding: 0; list-style: none; }
 .calls-setup-step { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 10px; align-items: start; }
-.calls-setup-step h4 { margin: 0; font-size: 14px; font-weight: 550; line-height: 20px; }
+.calls-setup-step h4 { margin: 0; font-size: 14px; font-weight: 550; line-height: 1.43; }
 .calls-setup-icon { display: flex; padding-top: 2px; color: var(--muted); }
 .calls-setup-icon svg { width: 16px; height: 16px; }
 .calls-setup-icon .done { color: var(--done); }

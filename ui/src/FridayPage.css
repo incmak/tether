@@ -23,7 +23,10 @@
 .friday-call { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 18px; border-radius: 99px; border: 0;
   background: var(--accent-fill); color: var(--accent-text); font-weight: 600; font-size: 15px; white-space: nowrap; }
 /* The shared hover shade: tones.ts accentFill keeps --accent-text at 4.5:1 on it, in custom layouts too. */
-.friday-page .friday-call:hover { background: var(--accent-hover); color: var(--accent-text); }
+dialog.friday-page button.friday-call { background: var(--accent-fill); color: var(--accent-text); }
+@media (hover: hover) {
+  .friday-page .friday-call:not(:disabled):hover { background: var(--accent-hover); color: var(--accent-text); }
+}
 
 .friday-body { overflow-y: auto; overscroll-behavior: contain; padding: 4px max(16px, env(safe-area-inset-right)) max(32px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
 .friday-section { width: 100%; max-width: 760px; margin: 0 auto 36px; }
@@ -45,15 +48,20 @@
   @keyframes friday-pulse { 50% { opacity: .3; } }
 }
 .friday-close { min-height: 44px; padding: 0 16px; border-radius: 99px; border: 1px solid var(--friday-hair); background: transparent; color: var(--text); font-size: 14px; }
-.friday-close:hover { background: var(--friday-hair); }
+dialog.friday-page button.friday-close { background: transparent; }
+@media (hover: hover) {
+  .friday-page .friday-close:not(:disabled):hover { background: var(--friday-hair); }
+}
 .friday-close.armed { border-color: var(--error); color: var(--error); }
 .friday-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; max-width: 100%; }
 .friday-confirm > span { flex: 1 1 100%; font-size: 14px; color: var(--muted); }
 .friday-draft { margin-top: 8px; }
 .friday-draft summary { display: flex; align-items: center; min-height: 44px; cursor: pointer; font-size: 13px; color: var(--muted); }
-.friday-draft summary:hover { color: var(--text); }
+@media (hover: hover) {
+  .friday-draft summary:hover { color: var(--text); }
+}
 .friday-draft pre { margin: 4px 0 0; padding: 12px; border-radius: 12px; background: var(--friday-hair); font: inherit; font-size: 14px;
-  line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 50dvh; overflow-y: auto; }
+  line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 50dvh; overflow-y: auto; overscroll-behavior: contain; }
 
 .friday-turns { list-style: none; margin: 24px 0 0; padding: 0; display: grid; gap: 28px; }
 .friday-turns > li { display: grid; gap: 14px; min-width: 0; }
@@ -87,6 +95,8 @@
 .friday-earlier details[open] { padding-bottom: 16px; }
 .friday-earlier details > :not(summary) { margin-inline: 16px; }
 .friday-earlier summary { display: grid; gap: 2px; min-height: 44px; padding: 12px 16px; cursor: pointer; border-radius: 16px; }
-.friday-earlier summary:hover { background: var(--friday-hair); }
+@media (hover: hover) {
+  .friday-earlier summary:hover { background: var(--friday-hair); }
+}
 .friday-earlier summary b { font-weight: 500; overflow-wrap: anywhere; }
 .friday-earlier summary small { color: var(--muted); font-size: 12px; }

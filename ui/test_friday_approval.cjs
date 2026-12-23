@@ -466,7 +466,7 @@ test('Friday advertises send and close binding with and without approval binding
   agent.approvalConnection = { peer: 'peer', channel }
   agent.state(state)
   assert.deepEqual(sent, [
-    ['state', { target: 'Catalog', send_binding: true, close_binding: true }],
-    ['state', { ...state, send_binding: true, close_binding: true }],
+    ['state', { target: 'Catalog', send_binding: true, close_binding: true, write_auth: true }],
+    ['state', { ...state, send_binding: true, close_binding: true, write_auth: true }],
   ])
 })

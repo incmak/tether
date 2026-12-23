@@ -31,6 +31,7 @@ except ImportError:
 
 PREFIX = '/mobile/api/command/'
 CONFIRM_PATH = '/mobile/api/command/confirm'
+FRIDAY_CONFIRM_PATH = '/mobile/api/command/friday-confirm'
 RECEIPT_PATH = '/mobile/api/command/receipt'
 RECORD_PATH = '/mobile/api/command/record'
 
@@ -950,9 +951,82 @@ def _read_json_body(handler, max_bytes=MAX_BODY):
     return body
 
 
+def _bounded_binding_text(message):
+    text = str(message or '')
+    if len(text) <= 4000:
+        return text
+    digest = hashlib.sha256(text.encode('utf-8')).hexdigest()
+    return f'{text[:3934]}\n#{digest}'
+
+
+def message_binding(pane, thread=None, message=None, *, kind='send', task_id=None):
+    """Build the canonical confirmation binding for a pane message or backlog send."""
+    binding = {'kind': kind, 'pane': pane}
+    if isinstance(thread, str) and thread:
+        binding['thread'] = thread
+    if kind == 'backlog_send' and isinstance(task_id, str) and task_id.strip():
+        cleaned = task_id.strip().lstrip('#')
+        binding['task_id'] = cleaned.upper() if re.fullmatch(r'b\s*\d+', cleaned, re.I) else cleaned
+        if binding['task_id'].startswith('B') and ' ' in binding['task_id']:
+            binding['task_id'] = 'B' + binding['task_id'][1:].strip()
+    elif message is not None:
+        binding['text'] = _bounded_binding_text(message)
+    return binding
+
+
+def approval_binding(pane, approval_id, decision=None):
+    """Build the canonical confirmation binding for an approval decision."""
+    binding = {'kind': 'approval', 'pane': pane, 'approval_id': approval_id}
+    if decision in ('approve', 'deny'):
+        binding['text'] = decision
+    return binding
+
+
+def authorize_pane_write(
+    entry,
+    *,
+    expected_thread=None,
+    expected_hold_epoch=None,
+    expected_ask_id=None,
+    expected_approval_id=None,
+    confirm_token=None,
+    confirm_binding=None,
+    op_id=None,
+):
+    """Unified authorization gate for spoken and typed pane writes (B356).
+
+    Checks idempotent `op_id` receipts, live target identity, and single-use HMAC
+    confirmation tokens before any write touches tmux.
+    """
+    op_claimed = False
+    if op_id is not None:
+        state, receipt = begin_op(op_id)
+        if state == 'replay':
+            return {'status': 'replay', 'receipt': receipt, 'op_claimed': False, 'verified_binding': None}
+        if state == 'in_progress':
+            raise StaleTarget('That action is already running. Wait a moment before retrying.', status=409, reason='in_progress')
+        op_claimed = True
+    try:
+        check_identity(
+            entry,
+            thread=expected_thread,
+            hold_epoch=expected_hold_epoch,
+            ask_id=expected_ask_id,
+            approval_id=expected_approval_id,
+        )
+        verified_binding = None
+        if confirm_token is not None:
+            verified_binding = verify_and_consume(confirm_token, confirm_binding)
+    except BaseException:
+        if op_claimed:
+            abort_op(op_id)
+        raise
+    return {'status': 'proceed', 'op_claimed': op_claimed, 'verified_binding': verified_binding}
+
+
 def handles(path):
     """Return True when `path` is one of the write_auth HTTP routes."""
-    return isinstance(path, str) and path.split('?', 1)[0] in (CONFIRM_PATH, RECEIPT_PATH, RECORD_PATH)
+    return isinstance(path, str) and path.split('?', 1)[0] in (CONFIRM_PATH, FRIDAY_CONFIRM_PATH, RECEIPT_PATH, RECORD_PATH)
 
 
 def get_receipt_http(handler):
@@ -993,6 +1067,25 @@ def post_record_http(handler, body=None):
 def post_confirm_http(handler, body=None):
     """HTTP handler for POST /mobile/api/command/confirm."""
     if _has_friday_header(handler):
+        handler.respond(403, {'error': 'Friday access refused.'})
+        return
+    try:
+        payload = _read_json_body(handler, MAX_BODY) if body is None else body
+        if not isinstance(payload, dict):
+            raise ConfirmError('Send a JSON object.', status=400, reason='invalid_binding')
+        binding = payload['binding'] if len(payload) == 1 and 'binding' in payload else payload
+        issued = issue_token(binding)
+    except ConfirmError as exc:
+        handler.respond(exc.status, {'error': str(exc)})
+    except (ValueError, UnicodeError, RecursionError):
+        handler.respond(400, {'error': 'Invalid confirmation request.'})
+    else:
+        handler.respond(200, issued)
+
+
+def friday_confirm_http(handler, body=None):
+    """HTTP handler for POST /mobile/api/command/friday-confirm (Friday loopback token auth only)."""
+    if not command_history.friday_authorized(handler):
         handler.respond(403, {'error': 'Friday access refused.'})
         return
     try:

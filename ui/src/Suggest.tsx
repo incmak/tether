@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
-import { AtSign, Blocks, CircleHelp, File, Folder, Send, Slash, Sparkles } from 'lucide-react'
+import { AtSign, Blocks, BookOpen, CircleHelp, File, Folder, Send, Slash } from 'lucide-react'
 import { errorText } from './api'
 import { agentName, bare, closest, named, needsMore, rank, unknownCommand } from './commandMatch'
 import type { Api, Catalog, CatalogItem, Pane } from './api'
@@ -93,7 +93,7 @@ export const Suggestions = forwardRef<SuggestHandle, Props>(function Suggestions
       .slice(0, 50)
       .map(({ item, at }) => ({ item, hint: item.hint, label: item.name.startsWith('$') ? item.name : '/' + item.name,
         detail: at === 2 ? `Also /${item.aliases!.find(alias => bare(alias).startsWith(bare(query)))}. ${item.description}` : item.description,
-        icon: item.kind === 'skill' ? <Sparkles size={16} /> : item.name.includes(':') ? <Blocks size={16} /> : <Slash size={16} />,
+        icon: item.kind === 'skill' ? <BookOpen size={16} /> : item.name.includes(':') ? <Blocks size={16} /> : <Slash size={16} />,
         insert: (item.name.startsWith('$') ? item.name : '/' + item.name) + ' ' }))
   } else if (found?.kind === 'file' && files) {
     items = files.list.map(path => ({ label: path, detail: '', icon: path.endsWith('/') ? <Folder size={16} /> : <File size={16} />, insert: '@' + path + (path.endsWith('/') ? '' : ' ') }))

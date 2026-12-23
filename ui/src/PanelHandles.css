@@ -4,27 +4,32 @@
 .panel-edge { position: fixed; display: flex; align-items: center; justify-content: center; }
 .panel-edge.vertical { width: 12px; }
 .panel-edge.horizontal { height: 12px; }
-.panel-grip { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; touch-action: none; outline: none; }
+.panel-grip { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; touch-action: none; }
+.panel-grip:focus:not(:focus-visible) { outline: none; }
 .panel-edge.vertical .panel-grip { cursor: col-resize; }
 .panel-edge.horizontal .panel-grip { cursor: row-resize; }
 .panel-grip span { border-radius: 2px; background: transparent; transition: background-color 120ms ease; }
 .panel-edge.vertical .panel-grip span { width: 2px; height: 100%; }
 .panel-edge.horizontal .panel-grip span { width: 100%; height: 2px; }
-.panel-edge:is(:hover, .dragging) .panel-grip span, .panel-grip:focus-visible span { background: var(--accent); }
+.panel-edge.dragging .panel-grip span, .panel-grip:focus-visible span { background: var(--accent); }
+@media (hover: hover) { .panel-edge:hover .panel-grip span { background: var(--accent); } }
 .panel-grip:focus-visible { outline: 2px solid var(--text); outline-offset: -2px; border-radius: var(--radius-xs, 4px); }
 
 /* The close button sits near the top of a column handle and near the left of a row handle. */
 .panel-close { position: absolute; display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--muted); cursor: pointer; opacity: 0; transition: opacity 120ms ease; }
 .panel-edge.vertical .panel-close { top: 64px; left: -6px; }
 .panel-edge.horizontal .panel-close { left: 16px; top: -6px; }
-.panel-edge:hover .panel-close, .panel-edge:focus-within .panel-close { opacity: 1; }
-.panel-close:hover { color: var(--text); border-color: var(--accent); }
+.panel-edge:focus-within .panel-close { opacity: 1; }
+@media (hover: hover) {
+  .panel-edge:hover .panel-close { opacity: 1; }
+  .panel-close:hover { color: var(--text); border-color: var(--accent); }
+}
 .panel-close:focus-visible { opacity: 1; outline: 2px solid var(--text); outline-offset: 2px; }
 .panel-edge.dragging .panel-close { opacity: 0; }
 
 /* A closed layout panel: a small tab at the edge of the chat. */
 .panel-reopen { position: fixed; display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 10px 0 6px; border: 1px solid var(--line); background: var(--surface); color: var(--muted); font-size: 12px; cursor: pointer; box-shadow: 0 2px 8px rgb(0 0 0 / .12); }
-.panel-reopen:hover { color: var(--text); border-color: var(--accent); }
+@media (hover: hover) { .panel-reopen:hover { color: var(--text); border-color: var(--accent); } }
 .panel-reopen:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 .panel-reopen.side-left, .panel-reopen.side-right { writing-mode: vertical-rl; width: 24px; height: auto; padding: 10px 0 8px; }
 .panel-reopen.side-left { border-left: 0; border-radius: 0 10px 10px 0; transform: rotate(180deg); }

@@ -83,7 +83,7 @@
 .tablet-shell .tablet-rail-panel > button[aria-expanded=true] { background: var(--hover); color: var(--text); }
 .tablet-shell .tablet-rail-divider { flex: none; width: 28px; height: 1px; margin-block: 5px; background: var(--line); }
 .tablet-shell .tablet-rail-spacer { flex: 1; }
-.tablet-shell .tablet-rail-figure { position: relative; display: flex; align-items: center; gap: 4px; height: 20px; color: var(--text); font-size: 12px; font-weight: 600; }
+.tablet-shell .tablet-rail-figure { position: relative; display: flex; align-items: center; gap: 4px; height: 20px; color: var(--text); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .tablet-shell .tablet-rail-figure svg { color: var(--muted); }
 .tablet-shell .tablet-rail-panel .tablet-rail-figure { height: 18px; color: inherit; }
 .tablet-shell .tablet-rail-panel .tablet-rail-figure svg { color: inherit; }
@@ -96,6 +96,7 @@
   padding: 0 3px;
   font-size: 10px;
   line-height: 16px;
+  font-variant-numeric: tabular-nums;
   text-align: center;
 }
 /* The rail scrolls, and Safari on iPad hid a fixed menu inside it. PhoneTabs.tsx portals the menu into .app-shell. */
@@ -108,5 +109,6 @@
   max-width: calc(100vw - var(--tablet-rail-width, 60px) - 16px);
   max-height: calc(100dvh - 16px);
   overflow-y: auto;
+  overscroll-behavior: contain;
   transform-origin: top left;
 }

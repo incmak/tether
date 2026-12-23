@@ -784,6 +784,98 @@ class HttpRouteTests(WriteAuthFixture):
         write_auth.post(unknown_post)
         self.assertEqual(unknown_post.last_response[0], 404)
 
+    def test_friday_confirm_http_and_authorize_pane_write_b356(self):
+        # Browser callers without valid Friday loopback auth are refused.
+        browser_handler = MockHandler(write_auth.FRIDAY_CONFIRM_PATH, {'binding': {'pane': '%4', 'kind': 'send', 'text': 'hi'}})
+        browser_handler.client_address = ('127.0.0.1', 55122)
+        write_auth.friday_confirm_http(browser_handler)
+        self.assertEqual(browser_handler.last_response[0], 403)
+
+        # Valid Friday loopback request mints a single-use HMAC confirmation token.
+        binding = write_auth.message_binding('%4', 'thr-4', 'Run tests')
+        friday_handler = MockHandler(
+            write_auth.FRIDAY_CONFIRM_PATH,
+            {'binding': binding},
+            headers={command_history.FRIDAY_HEADER: 'valid-friday-token'},
+        )
+        friday_handler.client_address = ('127.0.0.1', 55123)
+        with patch.object(command_history, 'friday_token', return_value='valid-friday-token'):
+            write_auth.friday_confirm_http(friday_handler)
+        self.assertEqual(friday_handler.last_response[0], 200)
+        token = friday_handler.last_response[1]['token']
+
+        # Long messages (>4000 chars) still bind deterministically with a digest suffix.
+        long_msg = 'x' * 4500
+        long_binding = write_auth.message_binding('%4', 'thr-4', long_msg)
+        self.assertLessEqual(len(long_binding['text']), 4000)
+        self.assertNotEqual(long_binding['text'], write_auth.message_binding('%4', 'thr-4', long_msg + '!')['text'])
+
+        # Backlog send normalizes ref cleanly.
+        self.assertEqual(
+            write_auth.message_binding('%4', 'thr-4', kind='backlog_send', task_id='#b 12'),
+            {'kind': 'backlog_send', 'pane': '%4', 'thread': 'thr-4', 'task_id': 'B12'},
+        )
+
+        # Unified authorize_pane_write accepts valid token + live identity, records op_id, and replays cleanly.
+        live_entry = {'id': '%4', 'thread': 'thr-4', 'state': 'Idle', 'holdEpoch': 'ep-1'}
+        op_id = 'friday_op_12345678'
+        res = write_auth.authorize_pane_write(
+            live_entry,
+            expected_thread='thr-4',
+            expected_hold_epoch='ep-1',
+            confirm_token=token,
+            confirm_binding=binding,
+            op_id=op_id,
+        )
+        self.assertEqual(res['status'], 'proceed')
+        self.assertTrue(res['op_claimed'])
+        write_auth.finish_op(op_id, {'accepted': True, 'delivery': 'submitted'})
+
+        # Replaying the same op_id returns the saved receipt without consuming another token.
+        replay = write_auth.authorize_pane_write(
+            live_entry,
+            expected_thread='thr-4',
+            expected_hold_epoch='ep-1',
+            confirm_token=token,
+            confirm_binding=binding,
+            op_id=op_id,
+        )
+        self.assertEqual(replay['status'], 'replay')
+        self.assertEqual(replay['receipt']['result'], {'accepted': True, 'delivery': 'submitted'})
+
+        # Reusing the consumed token under a fresh op_id is rejected (409) and aborts the op_id cleanly.
+        with self.assertRaises(write_auth.ConfirmError) as err:
+            write_auth.authorize_pane_write(
+                live_entry,
+                expected_thread='thr-4',
+                confirm_token=token,
+                confirm_binding=binding,
+                op_id='friday_op_fresh999',
+            )
+        self.assertEqual(err.exception.reason, 'replayed')
+        self.assertIsNone(write_auth.get_receipt('friday_op_fresh999'))
+
+        # Approval binding rejects mismatched decision and stale thread.
+        ap_binding = write_auth.approval_binding('%4', 'ap-7', 'approve')
+        ap_token = write_auth.issue_token(ap_binding)['token']
+        with self.assertRaises(write_auth.StaleTarget):
+            write_auth.authorize_pane_write(
+                live_entry,
+                expected_thread='wrong-thread',
+                confirm_token=ap_token,
+                confirm_binding=ap_binding,
+                op_id='friday_op_stale001',
+            )
+        with self.assertRaises(write_auth.ConfirmError) as mismatch:
+            write_auth.authorize_pane_write(
+                live_entry,
+                expected_thread='thr-4',
+                confirm_token=ap_token,
+                confirm_binding=write_auth.approval_binding('%4', 'ap-7', 'deny'),
+                op_id='friday_op_baddec01',
+            )
+        self.assertEqual(mismatch.exception.reason, 'binding_mismatch')
+
 
 if __name__ == '__main__':
     unittest.main()

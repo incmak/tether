@@ -13,7 +13,7 @@
 .sh-views > button:last-child { margin-left: auto; }
 .share.narrow .sh-views > button:last-child { margin-left: 8px; }
 
-.sh-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 0 16px 96px; }
+.sh-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 16px 96px; }
 .sh-day { position: sticky; top: 0; z-index: 2; padding: 10px 0 8px; background: var(--surface); font-size: 13px; font-weight: 650; color: var(--muted); }
 .sh-note { margin: 4px 0; color: var(--muted); font-size: 13px; }
 .sh-resume { display: flex; align-items: center; gap: 10px; margin: 4px 0 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--bubble); color: var(--accent-ink); }
@@ -44,10 +44,11 @@
 .sh-grid li.picked .sh-thumb img { scale: .92; border-radius: var(--radius-xs); }
 
 .sh-check { position: absolute; top: 2px; left: 2px; display: grid; place-items: center; width: 40px; height: 40px; min-height: 0; padding: 0; opacity: 0; transition: opacity .12s; }
-.sh-check:not(:disabled):hover { background: none; }
+@media (hover: hover) { .sh-check:not(:disabled):hover { background: none; } }
 .sh-check span { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; border: 2px solid #fff; background: rgb(0 0 0 / .25); color: transparent; box-shadow: 0 1px 3px rgb(0 0 0 / .3); }
 .sh-check[aria-pressed="true"] span { border-color: var(--accent-fill); background: var(--accent-fill); color: var(--accent-text); }
-.share.wide .sh-grid li:hover .sh-check, .sh-check:focus-visible, .share.selecting .sh-check { opacity: 1; }
+.sh-check:focus-visible, .share.selecting .sh-check { opacity: 1; }
+@media (hover: hover) { .share.wide .sh-grid li:hover .sh-check { opacity: 1; } }
 .share.narrow:not(.selecting) .sh-check { pointer-events: none; }
 
 /* Thumbnails */
@@ -114,7 +115,7 @@
 .sh-actionbar { flex-wrap: wrap; position: absolute; left: 16px; right: 16px; bottom: 16px; z-index: 20; display: flex; align-items: center; gap: 4px; max-width: 640px; margin: 0 auto; padding: 6px; border-radius: var(--radius-lg); background: var(--text); color: var(--bg); box-shadow: 0 10px 30px rgb(0 0 0 / .22); }
 .sh-actionbar > span { flex: 1; padding-left: 4px; font-weight: 600; white-space: nowrap; }
 .sh-actionbar button { display: inline-flex; align-items: center; gap: 6px; min-height: var(--control); padding: 0 10px; border-radius: var(--radius); color: var(--bg); font-size: var(--control-text); font-weight: 500; }
-.sh-actionbar button:not(:disabled):hover { background: color-mix(in srgb, var(--bg) 16%, transparent); }
+@media (hover: hover) { .sh-actionbar button:not(:disabled):hover { background: color-mix(in srgb, var(--bg) 16%, transparent); } }
 .sh-actionbar .sh-danger { color: color-mix(in srgb, var(--error) 55%, var(--bg)); }
 .share.narrow .sh-actionbar { left: 8px; right: 8px; bottom: 8px; }
 .share.narrow .sh-actionbar button { justify-content: center; width: var(--control-lg); padding: 0; }
@@ -134,7 +135,7 @@
 .sh-rename { flex: 1; }
 .sh-pane-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 16px 12px; }
 .sh-pane-actions .primary { flex: 1; }
-.sh-pane-body { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 0 16px 24px; }
+.sh-pane-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 10px; padding: 0 16px 24px; }
 .sh-sheet .sh-pane-actions { order: 3; padding: 10px 16px; border-top: 1px solid var(--line); }
 .sh-view { display: grid; place-items: center; min-height: 240px; border-radius: var(--radius-lg); background: var(--bubble); overflow: hidden; }
 .sh-view-image { display: block; width: 100%; padding: 0; cursor: zoom-in; }
@@ -146,7 +147,7 @@
 .sh-pdf:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .sh-pdf-page { display: block; width: 100%; height: auto; background: #fff; border-radius: 2px; box-shadow: 0 1px 3px rgb(0 0 0 / .18); }
 .sh-pdf-count { margin: 0; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-.sh-view-text { width: 100%; max-height: 62vh; margin: 0; padding: 14px; overflow: auto; align-self: stretch; background: #fbfaf6; color: #3b3a36; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sh-view-text { width: 100%; max-height: 62vh; margin: 0; padding: 14px; overflow: auto; overscroll-behavior: contain; align-self: stretch; background: #fbfaf6; color: #3b3a36; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .sh-view-none { display: grid; justify-items: center; gap: 8px; padding: 32px 16px; color: var(--muted); text-align: center; }
 .sh-view-none audio { width: 100%; max-width: 320px; }
 .sh-pane-meta { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12.5px; }

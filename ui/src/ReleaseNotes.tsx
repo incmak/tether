@@ -1,5 +1,5 @@
 import { useId, useMemo, useState } from 'react'
-import { ExternalLink, RotateCw, Sparkles, X, ZoomIn } from 'lucide-react'
+import { ExternalLink, PackageCheck, RotateCw, X, ZoomIn } from 'lucide-react'
 import { useModal } from './hooks'
 import { ImageViewer, type Media } from './ImageViewer'
 import { Bone } from './Skeleton'
@@ -54,7 +54,7 @@ export function UpdateReadyBanner({ release, versionLabel, onDetails, onReload, 
   const subtitle = release?.title || 'Reload to apply the latest changes.'
   return <div className="update-banner" role="status" aria-live="polite">
     <div className="update-banner-main">
-      <span className="update-banner-icon" aria-hidden="true"><Sparkles size={15} /></span>
+      <span className="update-banner-icon" aria-hidden="true"><PackageCheck size={15} /></span>
       <span className="update-banner-copy">
         <strong className="update-banner-title">
           {version ? `Tether ${version} is ready` : 'A new version of Tether is ready'}

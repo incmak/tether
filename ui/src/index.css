@@ -85,7 +85,7 @@ button, a, input, textarea, summary { -webkit-tap-highlight-color: transparent; 
 button { cursor: pointer; border: 0; background: none; }
 @media (pointer: coarse) { button { min-height: 44px; } } /* a finger needs 44 px; a mouse does not */
 button:disabled { cursor: not-allowed; opacity: .45; }
-button:not(:disabled):hover { background-color: var(--hover); }
+@media (hover: hover) { button:not(:disabled):hover { background-color: var(--hover); } }
 button, a { touch-action: manipulation; }
 button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible, pre:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 a { color: inherit; text-underline-offset: 3px; }

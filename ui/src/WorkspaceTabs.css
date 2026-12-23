@@ -89,7 +89,7 @@
   box-shadow: none;
   cursor: var(--stack-cursor, default);
 }
-.workspace-tabs .workspace-tab-cell > [role="tab"]:hover { background: var(--hover); }
+@media (hover: hover) { .workspace-tabs .workspace-tab-cell > [role="tab"]:hover { background: var(--hover); } }
 .workspace-tabs .workspace-tab-cell [role="tab"]:focus-visible,
 .workspace-tabs > .tab-add:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .workspace-tabs .stack-tab-content { min-width: 0; }
@@ -227,6 +227,7 @@
   border-radius: 4px;
   color: var(--text);
   font: 600 10.5px/1 system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
 }
 .with-rail .compact-chat > .workspace-slot-tools .slot-badge { display: inline-grid; }
 .tab-slot-number[data-focused],

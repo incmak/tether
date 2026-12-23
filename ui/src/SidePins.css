@@ -1,7 +1,7 @@
 .agent-bubble.side-pin-bubble { color: var(--pin); }
-.agent-bubble.side-pin-bubble:active:not(.dragging) { scale: 1; }
+.agent-bubble.side-pin-bubble:not(:disabled):active:not(.dragging) { scale: 1; }
 .side-pin-bubble.attention { background: var(--attention); border-color: var(--attention); color: var(--surface); }
-.side-pin-bubble.attention:hover { background: var(--attention); }
+@media (hover: hover) { .side-pin-bubble.attention:hover { background: var(--attention); } }
 .side-pin-count { position: relative; display: flex; align-items: center; gap: 4px; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; animation: bubble-content .2s ease-out .12s backwards; }
 .side-pin-bubble.docked .side-pin-count { flex-direction: column; gap: 3px; font-size: 12px; }
 .side-pin-bubble.docked.right .side-pin-count { translate: 2px 0; }
@@ -12,10 +12,11 @@
 .side-pin-head .icon-button { color: var(--muted); }
 .side-pin-edit { min-height: 32px; padding: 0 10px; border-radius: var(--radius); color: var(--pin); font-size: 13px; font-weight: 600; }
 .side-pin-pop .side-pin-needs { color: var(--attention); font-weight: 500; }
-.side-pin-list { list-style: none; margin: 0; }
+.side-pin-list { list-style: none; margin: 0; overscroll-behavior: contain; }
 .side-pin-row { border-radius: var(--radius); }
 .side-pin-row-head { display: flex; align-items: center; gap: 4px; border-radius: var(--radius); }
-.side-pin-row.selected > .side-pin-row-head, .side-pin-row-head:hover { background: var(--hover); }
+.side-pin-row.selected > .side-pin-row-head { background: var(--hover); }
+@media (hover: hover) { .side-pin-row-head:hover { background: var(--hover); } }
 .side-pin-row.expanded { background: color-mix(in srgb, var(--hover) 55%, transparent); }
 .side-pin-open { display: flex; flex: 1; min-width: 0; align-items: center; gap: 10px; padding: 8px 10px; min-height: 54px; text-align: left; border-radius: var(--radius); }
 .side-pin-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
@@ -29,7 +30,7 @@
 .side-pin-answer { min-height: var(--control-sm); padding: 0 10px; border-radius: var(--radius); background: var(--attention); color: var(--surface); font-size: 12.5px; font-weight: 600; }
 .side-pin-answer[aria-expanded="true"] { background: none; color: var(--attention); box-shadow: inset 0 0 0 1px var(--attention); }
 .side-pin-reply { width: 36px; height: 36px; min-height: 36px; display: grid; place-items: center; border-radius: var(--radius); color: var(--muted); }
-.side-pin-reply:hover { background: var(--hover); color: var(--text); }
+@media (hover: hover) { .side-pin-reply:hover { background: var(--hover); color: var(--text); } }
 .side-pin-reply[aria-expanded="true"] { color: var(--pin); background: var(--hover); }
 .side-pin-quick { padding: 2px 10px 10px 28px; font-size: 13px; animation: side-pin-reply-open .2s ease-out; }
 .side-pin-quick-controls { display: grid; gap: 8px; margin: 0; padding: 0; border: 0; min-inline-size: 0; }
@@ -40,7 +41,7 @@
 .side-pin-quick .choice-text.mono { padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius); }
 .side-pin-quick .choice-options button { min-height: var(--control-lg); gap: 10px; padding: 8px 10px; font-size: 13px; }
 .side-pin-quick .choice-options button:last-child { border-bottom: 0; }
-.side-pin-quick .choice-options button:hover:not(:disabled) { background: var(--hover); }
+@media (hover: hover) { .side-pin-quick .choice-options button:hover:not(:disabled) { background: var(--hover); } }
 .side-pin-quick .choice-options small { font-size: 12px; }
 .side-pin-quick .choice-number { width: 18px; height: 18px; border-radius: var(--radius-sm); font-size: 11px; }
 .side-pin-quick .choice-options .accept .choice-number { background: var(--pin); color: var(--surface); }
@@ -50,7 +51,8 @@
 .side-pin-plan { display: grid; gap: 8px; justify-items: start; }
 .side-pin-reply-field { display: flex; align-items: end; gap: 6px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface); padding: 4px 4px 4px 10px; }
 .side-pin-reply-field:focus-within { border-color: var(--pin); }
-.side-pin-reply-field textarea { flex: 1; min-width: 0; border: 0; background: none; color: var(--text); font-size: 13px; line-height: 20px; resize: none; padding: 6px 0; max-height: 92px; }
+.side-pin-reply-field:has(textarea:focus-visible) { outline: 2px solid var(--pin); }
+.side-pin-reply-field textarea { flex: 1; min-width: 0; border: 0; background: none; color: var(--text); font-size: 13px; line-height: 1.54; resize: none; padding: 6px 0; max-height: 92px; }
 .side-pin-reply-field textarea:focus-visible { outline: none; }
 .side-pin-send { width: var(--control); height: var(--control); min-height: var(--control); border-radius: 50%; display: grid; place-items: center; background: var(--accent-fill); color: var(--accent-text); flex: none; }
 .side-pin-quick-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
@@ -65,7 +67,7 @@
 .side-pin-search:focus-within { outline: 2px solid var(--pin); }
 .side-pin-search input:focus-visible { outline: none; }
 .side-pin-picker-row { display: flex; align-items: center; gap: 10px; padding: 4px 4px 4px 10px; min-height: 50px; border-radius: var(--radius); }
-.side-pin-picker-row:hover { background: var(--hover); }
+@media (hover: hover) { .side-pin-picker-row:hover { background: var(--hover); } }
 .side-pin-picker-row .icon-button { color: var(--pin); }
 .side-pin-empty { padding: 14px 12px 16px; color: var(--muted); font-size: 13px; }
 .side-pin-edit-row { display: flex; align-items: center; gap: 6px; padding: 6px 2px 6px 0; }
@@ -80,7 +82,7 @@
 .with-rail .side-pin-toggle { display: inline-flex; }
 .side-pin-toggle[aria-pressed="true"] { color: var(--pin); }
 @media (prefers-reduced-motion: reduce) { .side-pin-count, .side-pin-quick { animation: none; } }
-.side-pin-quick-foot button:hover { background: none; text-decoration: underline; text-underline-offset: 2px; }
+@media (hover: hover) { .side-pin-quick-foot button:hover { background: none; text-decoration: underline; text-underline-offset: 2px; } }
 /* Pinned mark in the chat header line: no extra row. */
 .pin-mark { display: inline-flex; align-items: center; gap: 4px; min-width: 0; color: var(--pin); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .pin-mark svg { flex: none; }

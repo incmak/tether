@@ -1,6 +1,6 @@
 import { taskOf } from './taskTree'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Check, ChevronDown, FolderInput, FolderOutput, Pencil, Plus, ScrollText, Sparkles, Trash2, X } from 'lucide-react'
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Check, ChevronDown, FolderInput, FolderOutput, Layers, Pencil, Plus, ScrollText, Trash2, X } from 'lucide-react'
 import { Spinner } from './Skeleton'
 import type { Api, GroupInfo, Pane } from './api'
 import { errorText } from './api'
@@ -288,7 +288,7 @@ function GroupSwitcher({ api, onUpdate, session, places, current, hooks, at, onP
           })}
           <hr />
           <button type="button" data-search-skip onClick={onNew}><Plus size={18} />New stack</button>
-          {session.panes.length > 1 && <button type="button" data-search-skip onClick={() => setSuggesting(true)}><Sparkles size={18} />Suggest stacks…</button>}
+          {session.panes.length > 1 && <button type="button" data-search-skip onClick={() => setSuggesting(true)}><Layers size={18} aria-hidden="true" />Suggest stacks…</button>}
         </div>
       </>}
   </dialog>
@@ -375,7 +375,7 @@ export function GroupMenu({ api, session, place, order, at, from, hooks, desktop
           {desktop && <>
             <hr />
             <button disabled={pending} onClick={() => { onClose(); hooks.onNewStack(from, at) }}><Plus size={18} />New stack…</button>
-            <button disabled={pending} onClick={() => setMode('suggest')}><Sparkles size={18} />Suggest stacks…</button>
+            <button disabled={pending} onClick={() => setMode('suggest')}><Layers size={18} aria-hidden="true" />Suggest stacks…</button>
           </>}
           {group && <>
             <hr />
@@ -463,7 +463,7 @@ export function SuggestStacks({ api, session, mainModel, onBack, onDone }: { api
   return <section className="suggest-box suggest-stacks" aria-live="polite" aria-busy={asking || undefined}>
     {!suggestion && <>
       <p className="suggest-note">Sort the {session.panes.length} tabs of {session.name} into stacks by task. Nothing moves until you apply.</p>
-      <button type="button" className="secondary suggest-button" disabled={asking} onClick={() => void suggest()}>{asking ? <Spinner size={16} /> : <Sparkles size={16} />}{asking ? 'Suggesting stacks… about 15 seconds' : 'Suggest stacks'}</button>
+      <button type="button" className="secondary suggest-button" disabled={asking} onClick={() => void suggest()}>{asking ? <Spinner size={16} /> : <Layers size={16} aria-hidden="true" />}{asking ? 'Suggesting stacks… about 15 seconds' : 'Suggest stacks'}</button>
     </>}
     {suggestion && (changes
       ? <>

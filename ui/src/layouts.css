@@ -43,7 +43,8 @@
 .l-status { padding-bottom: 8px; }
 .l-status-group ul { margin: 0; padding: 0 6px 6px; list-style: none; }
 .l-status-row { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 4px 8px; border-radius: var(--radius); color: var(--text); font-size: 13px; text-align: left; }
-.l-status-row:hover, .l-status-row[aria-current="true"] { background: var(--hover); }
+.l-status-row[aria-current="true"] { background: var(--hover); }
+@media (hover: hover) { .l-status-row:hover { background: var(--hover); } }
 .l-status-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .l-status-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .l-status-kind { flex: none; color: var(--attention); font-size: 11.5px; font-weight: 600; }
@@ -215,7 +216,7 @@ button.look-confirm.primary, button.look-confirm.secondary { background: color-m
 .look-photo-delete.look-confirm { background: var(--error); color: #fff; }
 @media (hover: hover) { .look-photo:not(:hover, :focus-within) .look-photo-delete:not(.look-confirm) { opacity: 0; } }
 .look-photo-add { aspect-ratio: 16 / 9; border: 1px dashed var(--line); border-radius: var(--radius-sm, 8px); color: var(--muted); font-size: 13px; }
-.look-photo-add:hover:not(:disabled) { border-color: var(--accent); color: var(--text); }
+@media (hover: hover) { .look-photo-add:hover:not(:disabled) { border-color: var(--accent); color: var(--text); } }
 
 /* The trial bar (TrialBar.tsx): over everything except dialogs, above the composer. */
 .look-trial { position: fixed; z-index: 60; left: 50%; bottom: max(84px, calc(env(safe-area-inset-bottom) + 84px)); display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 10px; width: max-content; max-width: calc(100vw - 32px); padding: 8px 8px 8px 14px; transform: translateX(-50%); border: 1px solid var(--line); border-radius: var(--radius-lg, 12px); background: var(--surface); color: var(--text); box-shadow: 0 10px 30px rgb(0 0 0 / .18); font-size: 14px; }

@@ -44,7 +44,7 @@ import urllib.request
 from uuid import uuid4
 
 try:
-    from . import auth, command_history, friday_ask, friday_notes, friday_think, paths, tether_zone
+    from . import auth, command_history, friday_ask, friday_notes, friday_think, paths, tether_zone, write_auth
     from .terminal_input import DeliveryUncertain
 except ImportError:
     import auth
@@ -54,6 +54,7 @@ except ImportError:
     import friday_think
     import paths
     import tether_zone
+    import write_auth
     from terminal_input import DeliveryUncertain
 
 UNCONFIRMED_DELIVERY = (DeliveryUncertain.ENTER_MESSAGE, DeliveryUncertain.HANDOFF_MESSAGE)
@@ -2729,6 +2730,17 @@ def mint_think_ticket(action, args):
     return ticket
 
 
+def mint_write_token(binding):
+    """Mint a single-use HMAC write_auth confirmation token for a Friday write (B356)."""
+    unavailable = 'Friday could not authorize this action.'
+    data = json.dumps({'binding': binding}).encode()
+    result = _friday_request(write_auth.FRIDAY_CONFIRM_PATH, unavailable, data=data)
+    token = result.get('token') if isinstance(result, dict) else None
+    if not isinstance(token, str) or not token:
+        raise friday_notes.NotesError(unavailable, 503)
+    return token
+
+
 def resolve_think_ticket(ticket, chat_id):
     data = json.dumps({'action': 'resolve', 'ticket': ticket, 'id': chat_id}).encode()
     result = _friday_request(friday_think.FRIDAY_TICKET, 'Friday could not check this message.', data=data)
@@ -5308,6 +5320,36 @@ def runtime_types():
                 else:
                     await params.result_callback(result)
                 return
+            if getattr(self.session, 'write_auth', False) is True and name in ('send_to_chat', 'backlog_send', 'answer_approval'):
+                try:
+                    if name == 'send_to_chat':
+                        binding = write_auth.message_binding(
+                            params.arguments['pane'], params.arguments['thread'],
+                            str(params.arguments.get('prompt', '')), kind='send',
+                        )
+                        extra_args = {}
+                    elif name == 'backlog_send':
+                        raw_item = str(params.arguments.get('item', '')).strip()
+                        ref_match = re.fullmatch(r'#?b\s*(\d+)', raw_item, re.I)
+                        task_id = f'B{ref_match.group(1)}' if ref_match else raw_item
+                        binding = write_auth.message_binding(
+                            params.arguments['pane'], params.arguments['thread'],
+                            kind='backlog_send', task_id=task_id,
+                        )
+                        extra_args = {'backlog_item': task_id}
+                    else:
+                        approval_id = str(params.arguments.get('ticket', '')).split(':', 1)[0]
+                        decision = str(params.arguments.get('decision', ''))
+                        binding = write_auth.approval_binding(params.arguments['pane'], approval_id, decision)
+                        extra_args = {}
+                    confirm_token = await asyncio.to_thread(mint_write_token, binding)
+                except (friday_notes.NotesError, OSError, KeyError, ValueError) as exc:
+                    failure = str(exc) if isinstance(exc, friday_notes.NotesError) else 'Friday could not authorize this action.'
+                    if run and run.source == 'speech':
+                        record_failure(run, name, failure)
+                    await params.result_callback({'error': failure})
+                    return
+                params.arguments = dict(params.arguments, confirm_token=confirm_token, op_id=uuid4().hex[:24], **extra_args)
             tool_call_id = params.tool_call_id
             turn = response.turn if response else getattr(self.session, 'turn', None)
             deadline = BrowserToolDeadline(name, turn)
@@ -5736,6 +5778,7 @@ class Session:
     think_title = ''
     think_close_notice = None
     approvals = None
+    write_auth = False
     event_generation = 0
     ask_starting = False
     ask_task = None
@@ -6108,6 +6151,7 @@ class Session:
             state = json.loads(json.dumps(data))
             self.send_binding = state.pop('send_binding', False) is True
             self.close_binding = state.pop('close_binding', False) is True
+            self.write_auth = state.pop('write_auth', False) is True
             self.group_members = state.pop('group_members', None)
             self.approvals = None
             if 'approvals' in state:
@@ -6119,6 +6163,29 @@ class Session:
                                                       for key in keys)
                 ] if isinstance(entries, list) else []
             self.state = state
+        elif kind == 'text' and isinstance(data.get('text'), str):
+            text = data['text'].strip()[:4000]
+            if not text:
+                return
+            # Typed turns share the exact same conversation as speech, and can never spoof internal prefixes.
+            while text.startswith(EVENT_PREFIX) or text.startswith(STATE_PREFIX):
+                text = text[len(EVENT_PREFIX):].strip() if text.startswith(EVENT_PREFIX) else text[len(STATE_PREFIX):].strip()
+            if not text:
+                return
+            async with self.event_input_lock:
+                if (self.bot_speaking or self.llm_running or self.llm.tool_work_pending
+                        or (self.busy and not self.user_speaking)):
+                    self.event_generation += 1
+                    await self.aggregators.user().broadcast_interruption()
+                if await self.models.llm_health():
+                    self.busy = True
+                    self.new_turn()
+                    self.context.add_message({'role': 'user', 'content': text})
+                    await self.queue_event_frame(self.rt.LLMContextFrame(self.context))
+                else:
+                    await self.offline_notice()
+                    self.busy = False
+                    self.wake.set()
         elif kind == 'note' and isinstance(data.get('text'), str):
             self.notes.append(data['text'])
             del self.notes[:-5]

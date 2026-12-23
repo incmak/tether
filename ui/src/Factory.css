@@ -157,9 +157,9 @@ dialog.factory[data-surface="gantry"] {
 dialog.factory[data-wall="true"] { font-size: clamp(1rem, 1.12vw, 1.55rem); }
 
 dialog.factory button {
-  transition: transform 130ms var(--ff-ease), border-color 130ms ease;
+  transition: scale 130ms var(--ff-ease), border-color 130ms ease;
 }
-dialog.factory button:not(:disabled):active { transform: scale(0.97); }
+dialog.factory button:not(:disabled):active { scale: 0.96; }
 dialog.factory input::placeholder,
 dialog.factory textarea::placeholder {
   color: var(--ff-ink3);
@@ -362,8 +362,7 @@ dialog.factory[data-wco="true"] .ff-top :is(button, a, input, select, .ff-menu) 
   align-items: center;
   white-space: nowrap;
 }
-dialog.factory .ff-levels button[aria-pressed="true"],
-dialog.factory .ff-levels button[aria-pressed="true"]:not(:disabled):hover {
+dialog.factory .ff-levels button[aria-pressed="true"] {
   background-color: var(--ff-ink);
   color: var(--ff-bg);
 }
@@ -394,147 +393,105 @@ dialog.factory .ff-levels button[aria-pressed="true"]:not(:disabled):hover {
 .ff-sound-btn.is-sound-on .ff-sound-dot { display: inline-block; }
 .ff-t-badge { font-family: var(--ff-mono); font-size: 0.72rem; }
 
-/* Prevent sticky hover background flash from global index.css:88 on touch/coarse devices */
-@media (hover: none), (pointer: coarse) {
-  dialog.factory .ff-proj-trigger:not(:disabled):hover,
-  dialog.factory .ff-tool:not(:disabled):hover,
-  dialog.factory .ff-calls-more:not(:disabled):hover,
-  dialog.factory .ff-unsorted-pill:not(:disabled):hover,
-  dialog.factory .ff-quiet-toggle:not(:disabled):hover,
-  dialog.factory .ff-dock-link:not(:disabled):hover {
-    background-color: var(--ff-surface);
-  }
-  dialog.factory .ff-btn:not(:disabled):hover,
-  dialog.factory .ff-friday-pill:not(:disabled):hover,
-  dialog.factory .ff-mic-btn:not(:disabled):hover,
-  dialog.factory .ff-scope button:not(:disabled):hover {
-    background-color: var(--ff-raised);
-  }
-  dialog.factory .ff-fchip:not(:disabled):hover,
-  dialog.factory .ff-mini-call:not(:disabled):hover,
-  dialog.factory .ff-ans-opt:not(:disabled):hover,
-  dialog.factory .ff-switch:not(:disabled):hover {
-    background-color: var(--ff-bg);
-  }
-  dialog.factory .ff-proj-opt:not(:disabled):hover,
-  dialog.factory .ff-menu-item:not(:disabled):hover,
-  dialog.factory .ff-levels button:not(:disabled):hover,
-  dialog.factory .ff-btn.quiet:not(:disabled):hover,
-  dialog.factory .ff-bay-name:not(:disabled):hover,
-  dialog.factory .ff-bay-card-title:not(:disabled):hover,
-  dialog.factory .ff-cell-more:not(:disabled):hover,
-  dialog.factory .ff-row-open:not(:disabled):hover,
-  dialog.factory .ff-seg-mini button:not(:disabled):hover,
-  dialog.factory .ff-link-id:not(:disabled):hover {
-    background-color: transparent;
-  }
+/* Keep Factory rest backgrounds above global index.css:88 button:not(:disabled):hover (0,2,1)
+   and controls.css:45 .primary:hover (0,3,1) without relying on bare :hover rules. */
+dialog.factory button.ff-proj-trigger,
+dialog.factory button.ff-tool,
+dialog.factory button.ff-calls-more,
+dialog.factory button.ff-unsorted-pill,
+dialog.factory button.ff-quiet-toggle,
+dialog.factory button.ff-dock-link {
+  background-color: var(--ff-surface);
 }
-
-/* Unconditional active/primary/tinted hover overrides (> (0,2,1)) so global button:not(:disabled):hover never leaks */
-dialog.factory .ff-sound-btn[aria-pressed="true"]:not(:disabled):hover,
-dialog.factory .ff-sound-btn.is-sound-on:not(:disabled):hover {
+dialog.factory button.ff-btn,
+dialog.factory button.ff-friday-pill,
+dialog.factory button.ff-mic-btn,
+dialog.factory .ff-scope button {
+  background-color: var(--ff-raised);
+}
+dialog.factory button.ff-fchip,
+dialog.factory button.ff-mini-call,
+dialog.factory button.ff-ans-opt,
+dialog.factory button.ff-switch {
+  background-color: var(--ff-bg);
+}
+dialog.factory button.ff-proj-opt,
+dialog.factory button.ff-menu-item,
+dialog.factory .ff-levels button,
+dialog.factory button.ff-bay-name,
+dialog.factory button.ff-bay-card-title,
+dialog.factory button.ff-cell-more,
+dialog.factory button.ff-row-open,
+dialog.factory .ff-seg-mini button,
+dialog.factory button.ff-link-id,
+dialog.factory .ff-target-chip button,
+dialog.factory button.ff-toast-undo,
+dialog.factory button.ff-toast-close {
+  background-color: transparent;
+}
+dialog.factory button.ff-send-btn {
+  background-color: var(--ff-ink);
+}
+dialog.factory .ff-btn.quiet {
+  background-color: transparent;
+}
+dialog.factory .ff-sound-btn[aria-pressed="true"],
+dialog.factory .ff-sound-btn.is-sound-on {
   background-color: var(--ff-done-bg);
-  color: var(--ff-ink);
-  border-color: var(--ff-done);
 }
-dialog.factory .ff-tool.is-filter-on:not(:disabled):hover {
+dialog.factory .ff-tool.is-filter-on {
   background-color: var(--ff-ask-bg);
-  color: var(--ff-ask-text);
-  border-color: var(--ff-ask);
 }
-dialog.factory .ff-proj-opt[aria-checked="true"]:not(:disabled):hover {
+dialog.factory .ff-proj-opt[aria-checked="true"] {
   background-color: var(--ff-ink);
-  color: var(--ff-bg);
 }
-dialog.factory .ff-menu-item:not(:disabled):hover .ff-mi-val {
-  color: var(--ff-ink2);
-}
-dialog.factory .ff-fchip[aria-pressed="true"]:not(:disabled):hover {
+dialog.factory .ff-fchip[aria-pressed="true"] {
   background-color: var(--ff-ink);
-  color: var(--ff-bg);
-  border-color: var(--ff-ink);
 }
-dialog.factory .ff-btn.primary:not(:disabled):hover {
-  background-color: var(--ff-ink);
-  color: var(--ff-bg);
-  border-color: var(--ff-ink);
+dialog.factory :is(button, a).ff-btn.primary {
+  background: var(--ff-ink);
 }
-dialog.factory .ff-btn.ask-primary:not(:disabled):hover {
+dialog.factory .ff-btn.ask-primary {
   background-color: var(--ff-ask-fill);
-  color: var(--ff-ask-fill-ink);
-  border-color: var(--ff-ask-fill);
 }
-dialog.factory .ff-ans-opt.is-primary:not(:disabled):hover {
+dialog.factory .ff-ans-opt.is-primary {
   background-color: var(--ff-ink);
-  color: var(--ff-bg);
-  border-color: var(--ff-ink);
 }
-dialog.factory .ff-seg-mini button[aria-pressed="true"]:not(:disabled):hover {
+dialog.factory .ff-seg-mini button[aria-pressed="true"] {
   background-color: var(--ff-ink);
-  color: var(--ff-bg);
 }
-dialog.factory .ff-switch[aria-checked="true"]:not(:disabled):hover {
+dialog.factory .ff-switch[aria-checked="true"] {
   background-color: var(--ff-done);
-  border-color: var(--ff-done);
 }
-dialog.factory .ff-beam.is-asks:not(:disabled):hover {
+dialog.factory .ff-beam.is-asks {
   background-color: #5ce1ff;
-  color: #031c24;
 }
-dialog.factory .ff-beam.is-blocked:not(:disabled):hover {
+dialog.factory .ff-beam.is-blocked {
   background-color: #ff5c70;
-  color: #1f0308;
 }
-dialog.factory .ff-send-btn:not(:disabled):hover {
-  background-color: var(--ff-ink);
-  color: var(--ff-bg);
-}
-dialog.factory .ff-mic-btn.is-listening:not(:disabled):hover,
-dialog.factory .ff-mic-btn[aria-pressed="true"]:not(:disabled):hover {
-  border-color: var(--ff-blk);
+dialog.factory .ff-mic-btn.is-listening,
+dialog.factory .ff-mic-btn[aria-pressed="true"] {
   background-color: var(--ff-blk-bg);
-  color: var(--ff-blk-text);
 }
-dialog.factory .ff-mic-btn.is-converting:not(:disabled):hover {
-  border-color: var(--ff-ask);
+dialog.factory .ff-mic-btn.is-converting {
   background-color: var(--ff-ask-bg);
-  color: var(--ff-ask-text);
 }
-dialog.factory .ff-friday-pill[aria-expanded="true"]:not(:disabled):hover,
-dialog.factory .ff-friday-pill[aria-pressed="true"]:not(:disabled):hover {
+dialog.factory .ff-friday-pill[aria-expanded="true"],
+dialog.factory .ff-friday-pill[aria-pressed="true"] {
   background-color: var(--ff-ask-bg);
-  color: var(--ff-ask-text);
-  border-color: var(--ff-ask);
 }
-dialog.factory .ff-call.is-asks:not(:disabled):hover,
-dialog.factory .ff-mini-call.is-asks:not(:disabled):hover {
+dialog.factory .ff-call.is-asks,
+dialog.factory .ff-mini-call.is-asks {
   background-color: var(--ff-ask-bg);
-  color: var(--ff-ask-text);
-  border-color: var(--ff-ask);
 }
-dialog.factory .ff-call.is-blocked:not(:disabled):hover {
+dialog.factory .ff-call.is-blocked {
   background: repeating-linear-gradient(-45deg, var(--ff-blk-a) 0 8px, var(--ff-blk-b) 8px 16px);
-  color: var(--ff-blk-text);
-  border-color: var(--ff-blk);
 }
-dialog.factory .ff-mini-call.is-blocked:not(:disabled):hover {
+dialog.factory .ff-mini-call.is-blocked {
   background-color: var(--ff-blk-bg);
-  color: var(--ff-blk-text);
-  border-color: var(--ff-blk);
 }
-dialog.factory .ff-dock-link.is-done:not(:disabled):hover {
+dialog.factory .ff-dock-link.is-done {
   background-color: var(--ff-done-bg);
-  color: var(--ff-done);
-  border-color: var(--ff-done);
-}
-dialog.factory .ff-target-chip button:not(:disabled):hover {
-  background-color: color-mix(in srgb, var(--ff-ask) 22%, transparent);
-  color: var(--ff-ask-text);
-}
-dialog.factory .ff-toast-undo:not(:disabled):hover,
-dialog.factory .ff-toast-close:not(:disabled):hover {
-  background-color: color-mix(in srgb, var(--ff-bg) 14%, var(--ff-ink));
-  color: var(--ff-bg);
 }
 
 /* Fine-pointer hover feedback */
@@ -585,6 +542,9 @@ dialog.factory .ff-toast-close:not(:disabled):hover {
   dialog.factory .ff-menu-item:not(:disabled):hover {
     background-color: var(--ff-hover);
     color: var(--ff-ink);
+  }
+  dialog.factory .ff-menu-item:not(:disabled):hover .ff-mi-val {
+    color: var(--ff-ink2);
   }
   dialog.factory .ff-sound-btn[aria-pressed="true"]:not(:disabled):hover,
   dialog.factory .ff-sound-btn.is-sound-on:not(:disabled):hover {
@@ -658,6 +618,15 @@ dialog.factory .ff-toast-close:not(:disabled):hover {
     background-color: var(--ff-ask-bg);
     color: var(--ff-ask-text);
   }
+  dialog.factory .ff-target-chip button:not(:disabled):hover {
+    background-color: color-mix(in srgb, var(--ff-ask) 22%, transparent);
+    color: var(--ff-ask-text);
+  }
+  dialog.factory .ff-toast-undo:not(:disabled):hover,
+  dialog.factory .ff-toast-close:not(:disabled):hover {
+    background-color: color-mix(in srgb, var(--ff-bg) 14%, var(--ff-ink));
+    color: var(--ff-bg);
+  }
 }
 
 /* ==================== ON-DEMAND FILTER DRAWER ==================== */
@@ -711,6 +680,7 @@ dialog.factory .ff-toast-close:not(:disabled):hover {
   display: flex;
   gap: 0.45rem;
   overflow-x: auto;
+  overscroll-behavior-x: contain;
   padding: 0.08rem 0;
   scrollbar-width: none;
   scroll-snap-type: x proximity;
@@ -1127,9 +1097,9 @@ dialog.factory[data-surface="gantry"] .ff-work {
 }
 
 @media (hover: hover) and (pointer: fine) {
-  dialog.factory .ff-ingot:hover { border-color: #edf2f7; background: linear-gradient(180deg, #212c3b, #151e28); }
-  dialog.factory .ff-ingot.is-busy:hover { border-color: #ffab40; background: linear-gradient(180deg, #4a2d13, #271a0c); }
-  dialog.factory .ff-bay-name:hover { background: var(--ff-surface); border-color: var(--ff-border); }
+  dialog.factory .ff-ingot:not(:disabled):hover { border-color: #edf2f7; background: linear-gradient(180deg, #212c3b, #151e28); }
+  dialog.factory .ff-ingot.is-busy:not(:disabled):hover { border-color: #ffab40; background: linear-gradient(180deg, #4a2d13, #271a0c); }
+  dialog.factory .ff-bay-name:not(:disabled):hover { background: var(--ff-surface); border-color: var(--ff-border); }
 }
 
 .ff-drones { display: inline-flex; align-items: center; gap: 0.22rem; flex: none; }
@@ -1671,6 +1641,7 @@ dialog.factory[data-surface="gantry"] .ff-work {
   padding: 0.75rem;
   max-height: 22rem;
   overflow: auto;
+  overscroll-behavior: contain;
   font-family: var(--ff-mono);
   font-size: 0.78rem;
   line-height: 1.45;
@@ -1753,7 +1724,7 @@ dialog.factory[data-surface="gantry"] .ff-work {
 }
 .ff-friday-head { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
 .ff-friday-head .ff-muted { margin-right: auto; font-size: 0.8125rem; }
-.ff-friday-log { max-height: 11rem; overflow-y: auto; display: grid; gap: 0.4rem; }
+.ff-friday-log { max-height: 11rem; overflow-y: auto; overscroll-behavior: contain; display: grid; gap: 0.4rem; }
 .ff-turn { display: flex; align-items: baseline; gap: 0.5rem; flex-wrap: wrap; font-size: 0.875rem; padding: 0.38rem 0.6rem; border-radius: 8px; background: var(--ff-bg); }
 .ff-turn.is-you { background: var(--ff-raised); }
 .ff-turn-meta { font-family: var(--ff-mono); font-size: 0.72rem; color: var(--ff-ink3); }
@@ -1769,6 +1740,11 @@ dialog.factory[data-surface="gantry"] .ff-work {
   min-width: 0;
 }
 .ff-cmd-bar:focus-within { border-color: var(--ff-ink); }
+.ff-cmd-bar:has(.ff-cmd-input:focus-visible) {
+  border-color: var(--ff-ask);
+  outline: 2px solid var(--ff-ask);
+  outline-offset: 2px;
+}
 .ff-friday-pill {
   position: relative;
   min-height: 2.35rem;
@@ -1816,8 +1792,10 @@ dialog.factory[data-surface="gantry"] .ff-work {
   padding: 0.45rem 0.35rem;
   font-size: 0.95rem;
   line-height: 1.4;
+  overscroll-behavior: contain;
 }
-.ff-cmd-input:focus { outline: none; }
+.ff-cmd-input:focus,
+.ff-cmd-input:focus-visible { outline: none; }
 .ff-cmd-input::placeholder { color: var(--ff-ink3); }
 
 .ff-mic-btn {
@@ -1959,6 +1937,7 @@ dialog.factory .ff-send-btn:disabled {
   padding: 1.05rem 1.15rem 1.2rem;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 0.85rem;
@@ -1993,6 +1972,7 @@ dialog.factory .ff-send-btn:disabled {
   font-size: 0.8rem;
   max-height: 12rem;
   overflow: auto;
+  overscroll-behavior: contain;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -2367,6 +2347,7 @@ dialog.factory .ff-toast-close:focus-visible {
     max-width: calc(100vw - 1.5rem);
     max-height: calc(100dvh - 4.5rem);
     overflow-y: auto;
+    overscroll-behavior: contain;
   }
   .ff-filter-drawer {
     max-height: 36dvh;
@@ -2423,6 +2404,7 @@ dialog.factory .ff-toast-close:focus-visible {
 
 @media (prefers-reduced-motion: reduce) {
   dialog.factory *, dialog.factory *::before, dialog.factory *::after { animation: none !important; transition-duration: 0.01ms !important; }
+  dialog.factory button:not(:disabled):active { scale: none; }
 }
 dialog.factory[data-paused="true"] *, dialog.factory[data-paused="true"] *::before, dialog.factory[data-paused="true"] *::after {
   animation-play-state: paused !important;

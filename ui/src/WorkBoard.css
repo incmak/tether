@@ -1,10 +1,10 @@
 /* The work page: a large sheet. Phone: full height from the bottom. Wider: most of the window, centred. */
-.sheet.work-sheet[open] { display: flex; flex-direction: column; height: calc(100dvh - 12px); max-height: none; max-width: none; padding: 16px 0 0; overflow: hidden; }
+.sheet.work-sheet[open] { display: flex; flex-direction: column; height: calc(100dvh - 12px); max-height: none; max-width: none; padding: 16px 0 0; overflow: hidden; overscroll-behavior: contain; }
 .work-sheet .visually-hidden, .work-drawer .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .work-head { flex: none; flex-wrap: wrap; gap: 8px 12px; padding: 0 16px; }
 .work-head h2 { margin: 0; }
 .work-views { margin-right: auto; }
-.work-views .badge { margin-left: 2px; }
+.work-views .badge { margin-left: 2px; font-variant-numeric: tabular-nums; }
 /* Narrow: the close button stays on the title row; the view switch takes its own row. */
 @media (max-width: 520px) {
   .work-head > .icon-button { order: 1; margin-left: auto; }
@@ -27,7 +27,7 @@
 .work-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .work-col-head { display: flex; align-items: baseline; gap: 6px; margin: 0; padding: 0 2px 6px; border-bottom: 2px solid var(--line); font-size: 13px; font-weight: 600; }
 .work-col.needs .work-col-head { border-bottom-color: var(--accent); }
-.work-col-head .badge { align-self: center; }
+.work-col-head .badge { align-self: center; font-variant-numeric: tabular-nums; }
 .work-col-hint { margin-left: auto; font-size: 12px; font-weight: 400; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .work-col-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .work-col-empty { margin: 0; padding: 10px 2px; font-size: 13px; color: var(--muted); }
@@ -37,8 +37,9 @@
 
 /* A card that opens the item. */
 .work-bcard { display: flex; flex-direction: column; align-items: stretch; gap: 5px; width: 100%; min-width: 0; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--text) 10%, var(--surface)); border-radius: var(--radius-lg); background: var(--surface); color: var(--text); font: inherit; text-align: left; cursor: pointer; transition: background-color .12s, border-color .12s; }
-.work-bcard:hover { background: var(--hover); }
+@media (hover: hover) { .work-bcard:hover { background: var(--hover); } }
 .work-bcard:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+@media (prefers-reduced-motion: reduce) { .work-bcard { transition: none; } }
 .work-bcard.sk { cursor: default; gap: 8px; }
 .work-bcard .work-title { display: block; }
 .work-links { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; color: var(--muted); min-width: 0; }
@@ -47,7 +48,7 @@
 .work-link-error { color: var(--error); }
 
 /* The item drawer: from the right, full width on a phone. */
-.work-drawer { position: fixed; inset: 0 0 0 auto; margin: 0; width: min(440px, 100%); max-width: none; height: 100dvh; max-height: none; padding: 0; border: 0; border-left: 1px solid var(--line); }
+.work-drawer { position: fixed; inset: 0 0 0 auto; margin: 0; width: min(440px, 100%); max-width: none; height: 100dvh; max-height: none; padding: 0; border: 0; border-left: 1px solid var(--line); overscroll-behavior: contain; }
 .work-drawer[open] { display: flex; flex-direction: column; }
 @media (prefers-reduced-motion: no-preference) {
   .work-drawer { transition: transform 260ms var(--motion-drawer); }
@@ -58,7 +59,7 @@
 .work-drawer-head h3 { margin: 6px 0 0; font-size: 17px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
 .work-drawer-close { position: relative; }
 .work-drawer-close::before { content: ''; position: absolute; width: max(100%, 44px); height: max(100%, 44px); left: 50%; top: 50%; transform: translate(-50%, -50%); }
-.work-drawer-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior-y: contain; padding: 14px 18px max(20px, env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 18px; }
+.work-drawer-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 14px 18px max(20px, env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 18px; }
 .work-track { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px; }
 .work-track li { padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); font-size: 12px; color: var(--muted); }
 .work-track li.past { color: var(--text); background: var(--hover); border-color: transparent; }
@@ -73,7 +74,7 @@
 .work-tablist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .work-tablist .work-tab { width: 100%; justify-content: flex-start; color: var(--text); font-size: 13px; }
 .work-tablist .work-tab small { margin-left: auto; flex: none; color: var(--muted); font-size: 12px; }
-.work-tablist .work-tab:not(:disabled):hover { background: var(--hover); }
+@media (hover: hover) { .work-tablist .work-tab:not(:disabled):hover { background: var(--hover); } }
 .work-tablist .work-tab:disabled { color: var(--muted); }
 .work-note { margin: 6px 0 0; font-size: 13px; line-height: 1.5; color: var(--muted); }
 .work-note.failed { color: var(--error); }
@@ -109,10 +110,10 @@
 .work-projects .work-add-project svg { width: 14px; height: 14px; }
 /* The board's search: the same box as the backlog's. */
 .work-search { display: flex; flex: 0 1 240px; align-items: center; gap: 6px; min-width: 0; height: 34px; padding: 0 8px 0 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--muted); cursor: text; }
-.work-search:focus-within { border-color: var(--accent); outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent); outline-offset: -1px; }
+.work-search:focus-within, .work-search:has(:focus-visible) { border-color: var(--accent); outline: 2px solid var(--focus); outline-offset: -1px; }
 .work-sheet .work-search input { flex: 1; width: auto; min-width: 0; height: 100%; min-height: 0; margin: 0; padding: 0; border: 0; background: none; color: var(--text); font-size: 14px; outline: none; box-shadow: none; }
 .work-search input::-webkit-search-cancel-button { cursor: pointer; }
-.work-search kbd { flex: none; display: none; min-width: 18px; padding: 0 4px; border: 1px solid var(--line); border-radius: 4px; color: var(--muted); font: 11px/16px ui-monospace, SFMono-Regular, Menlo, monospace; text-align: center; }
+.work-search kbd { flex: none; display: none; min-width: 18px; padding: 0 4px; border: 1px solid var(--line); border-radius: 4px; color: var(--muted); font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; text-align: center; }
 @media (hover: hover) and (pointer: fine) { .work-search:not(:focus-within) kbd { display: inline-block; } }
 @media (max-width: 560px) { .work-search { flex-basis: 100%; } .work-sheet .work-search input { font-size: 16px; } }
 @media (pointer: coarse) { .work-search { height: 44px; } .work-sheet .work-search input { font-size: 16px; } }
@@ -127,7 +128,7 @@
 .work-start p { margin: 0; }
 
 /* Project settings and New item: a sheet over the work page. */
-.sheet.work-form-sheet { max-width: 560px; overflow-y: auto; overscroll-behavior-y: contain; }
+.sheet.work-form-sheet { max-width: 560px; overflow-y: auto; overscroll-behavior: contain; }
 .work-form { display: flex; flex-direction: column; gap: 14px; margin-top: 16px; }
 .work-form-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 14px; }
 .work-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }

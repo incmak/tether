@@ -6,17 +6,18 @@
 .preferences-title { min-width: 0; }
 .preferences-title p { margin: 2px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .preferences-eyebrow { display: block; color: var(--muted); font-size: 10px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; }
-.preferences .preferences-header h2 { margin: 0; font: 600 21px/1.25 system-ui, -apple-system, sans-serif; letter-spacing: -.4px; }
+.preferences .preferences-header h2 { margin: 0; font: 600 21px/1.25 system-ui, -apple-system, sans-serif; letter-spacing: -0.019em; }
 .preferences-header .icon-button { width: 44px; height: 44px; }
 .preferences-search { display: flex; align-items: center; gap: 10px; flex: none; min-height: 44px; margin: 0; padding: 0 4px 0 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--muted); }
 .preferences-search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.preferences-search:has(input:focus-visible) { outline: 2px solid var(--focus, var(--accent)); outline-offset: 1px; }
 .preferences-search input { flex: 1; width: 100%; min-width: 0; min-height: 40px; padding: 6px 0; border: 0; background: transparent; color: var(--text); font: inherit; font-size: 15px; box-shadow: none; border-radius: 0; }
 .preferences-search input:focus-visible { outline: 0; }
 .preferences-search input::-webkit-search-cancel-button { display: none; }
 .preferences-search .icon-button { width: 36px; height: 36px; flex: none; }
 .preferences-search kbd { flex: none; margin-right: 6px; padding: 3px 5px; border: 1px solid var(--line); border-radius: 4px; color: var(--muted); font-size: 10px; line-height: 1.2; font-family: inherit; white-space: nowrap; }
 .preferences-layout { display: grid; grid-template-columns: 230px minmax(0, 1fr); flex: 1; min-height: 0; border-top: 1px solid var(--line); }
-.preferences-layout > aside { padding: 8px 10px 12px; overflow-y: auto; border-right: 1px solid var(--line); background: var(--sidebar); }
+.preferences-layout > aside { padding: 8px 10px 12px; overflow-y: auto; overscroll-behavior: contain; border-right: 1px solid var(--line); background: var(--sidebar); }
 /* Desktop nav: one 32 px row per page, names only, under a small section label. The page shows the description. */
 .preferences-nav { display: grid; gap: 2px; }
 .preferences-nav > div { display: grid; gap: 2px; }
@@ -30,9 +31,9 @@
 @media (hover: hover) { .preferences-nav button:hover { background: var(--hover); color: var(--text); } }
 .preferences-nav button[aria-current="page"] { background: var(--bubble); color: var(--accent-ink); }
 .preferences-nav button[aria-current="page"] strong { font-weight: 650; }
-.preferences-content { min-width: 0; overflow-y: auto; overflow-wrap: anywhere; overscroll-behavior-y: contain; padding: 26px 30px 36px; scroll-padding-block: 20px; }
+.preferences-content { min-width: 0; overflow-y: auto; overflow-wrap: anywhere; overscroll-behavior: contain; padding: 26px 30px 36px; scroll-padding-block: 20px; }
 .preferences-content-heading { margin-bottom: 20px; }
-.preferences-content-heading h3 { margin: 5px 0 8px; font-size: 22px; font-weight: 600; letter-spacing: -.5px; line-height: 1.3; }
+.preferences-content-heading h3 { margin: 5px 0 8px; font-size: 22px; font-weight: 600; letter-spacing: -0.023em; line-height: 1.3; }
 .preferences-content-heading h3:focus { outline: 0; }
 .preferences-content-heading h3:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .preferences-content-heading > p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
@@ -139,12 +140,12 @@
 .helper-row strong { font-size: 15px; font-weight: 600; }
 .helper-row small { color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 .helper-row svg { color: var(--muted); flex: none; }
-.helper-row:hover:not(:disabled) { background: var(--hover); }
+@media (hover: hover) { .helper-row:hover:not(:disabled) { background: var(--hover); } }
 .helper-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .helper-row:disabled { opacity: .55; cursor: not-allowed; }
 .helper-latest { margin-top: 14px; }
 .helper-news { padding: 10px 12px; border-radius: var(--radius); background: var(--hover); }
-.helper-sheet { overflow-y: auto; }
+.helper-sheet { overflow-y: auto; overscroll-behavior: contain; }
 .helper-purpose { color: var(--muted); margin: 8px 0 20px; font-size: 14px; line-height: 1.55; }
 .helper-field .segmented { margin: 0; }
 .helper-field .setting-note { margin-top: 8px; }
@@ -249,3 +250,4 @@
 .sidebar-usage-row + .sidebar-usage-row { border-top: 1px solid var(--line); }
 @media (hover: hover) { .sidebar-usage-row:hover { background: var(--hover); } }
 .sidebar-usage-row input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); flex: none; cursor: pointer; }
+.preferences .host-resources .setting-note, .preferences .glances-extras li span:last-child, .preferences .activity-today, .preferences .ui-usage > .setting-note[role="status"] { font-variant-numeric: tabular-nums; }

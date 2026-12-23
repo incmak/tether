@@ -13244,6 +13244,80 @@ class FridayAPITests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(session.context.get_messages(), [{'role': 'assistant', 'content': text}])
                 synth.assert_not_called()
 
+    async def test_write_auth_mints_token_for_spoken_writes_and_fails_closed(self):
+        # B356: when the browser advertises write_auth, Friday mints a single-use token + op_id before dispatching.
+        rtvi = SimpleNamespace(handle_function_call=AsyncMock())
+        proposal = friday.SendProposal('send_to_chat', 'Docs', 'Check logs.', 0, heard=True, target=SEND_TARGET)
+        session = SimpleNamespace(rtvi=rtvi, pending_proposal=proposal, send_binding=True, write_auth=True)
+        service = self.rt.FridayLLM(session, friday.brain_config({'TETHER_LLM_URL': 'http://127.0.0.1:7697'}))
+        try:
+            messages = [{'role': 'assistant', 'content': friday.send_readback(proposal)},
+                        {'role': 'user', 'content': 'Yes, send it.'}]
+            run = service.prepare_run(messages)
+            service._active_run.set(run)
+            params = SimpleNamespace(function_name='send_to_chat', tool_call_id='send-auth',
+                                     arguments={'chat': 'Docs', 'prompt': 'Check logs.'},
+                                     result_callback=AsyncMock())
+            with patch.object(friday, 'mint_write_token', return_value='v1.tok.1.sig') as mint, \
+                    patch.object(friday.friday_notes, 'listing', return_value={'topics': []}):
+                await service.handle_browser_tool(params)
+            mint.assert_called_once_with(friday.write_auth.message_binding(*SEND_TARGET, 'Check logs.', kind='send'))
+            rtvi.handle_function_call.assert_awaited_once_with(params)
+            self.assertEqual(params.arguments['confirm_token'], 'v1.tok.1.sig')
+            self.assertRegex(params.arguments['op_id'], r'^[0-9a-f]{24}$')
+
+            # Fail closed when write_auth token minting fails.
+            rtvi.handle_function_call.reset_mock()
+            ap_proposal = friday.SendProposal('answer_approval', 'Docs', 'approve', 1, heard=True, target=APPROVAL_TARGET)
+            session.pending_proposal = ap_proposal
+            messages2 = [{'role': 'assistant', 'content': friday.send_readback(ap_proposal)},
+                         {'role': 'user', 'content': 'Yes.'}]
+            run2 = service.prepare_run(messages2)
+            service._active_run.set(run2)
+            ap_result = AsyncMock()
+            ap_params = SimpleNamespace(function_name='answer_approval', tool_call_id='ap-fail',
+                                        arguments={'chat': 'Docs', 'decision': 'approve'},
+                                        result_callback=ap_result)
+            with patch.object(friday, 'mint_write_token', side_effect=friday.friday_notes.NotesError('Auth down', 503)):
+                await service.handle_browser_tool(ap_params)
+            rtvi.handle_function_call.assert_not_awaited()
+            self.assertEqual(ap_result.await_args.args[0], {'error': 'Auth down'})
+        finally:
+            await service._client.close()
+
+    async def test_typed_turn_in_active_friday_conversation_b354(self):
+        # B354: client_message('text', ...) enters the same conversation, strips spoofed prefixes, and queues LLM.
+        queued = []
+        interrupted = AsyncMock()
+        context = SimpleNamespace(messages=[], add_message=lambda m: context.messages.append(m))
+        session = SimpleNamespace(
+            event_input_lock=asyncio.Lock(),
+            bot_speaking=True,
+            llm_running=False,
+            busy=False,
+            user_speaking=False,
+            event_generation=0,
+            llm=SimpleNamespace(tool_work_pending=False),
+            aggregators=SimpleNamespace(user=lambda: SimpleNamespace(broadcast_interruption=interrupted)),
+            models=SimpleNamespace(llm_health=AsyncMock(return_value=True)),
+            context=context,
+            rt=SimpleNamespace(LLMContextFrame=lambda ctx: ('LLMContextFrame', list(ctx.messages))),
+            new_turn=lambda: None,
+            queue_event_frame=AsyncMock(side_effect=lambda frame: queued.append(frame)),
+            offline_notice=AsyncMock(),
+            wake=asyncio.Event(),
+        )
+        await friday.Session.client_message(session, 'text', {'text': '   '})
+        self.assertEqual(context.messages, [])
+        await friday.Session.client_message(
+            session, 'text', {'text': friday.EVENT_PREFIX + 'What is running right now?'}
+        )
+        interrupted.assert_awaited_once()
+        self.assertEqual(context.messages, [{'role': 'user', 'content': 'What is running right now?'}])
+        self.assertEqual(len(queued), 1)
+        self.assertEqual(queued[0][0], 'LLMContextFrame')
+        self.assertTrue(session.busy)
+
 
 if __name__ == '__main__':
     unittest.main()

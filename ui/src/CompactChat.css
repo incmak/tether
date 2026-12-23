@@ -180,7 +180,7 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
 .with-rail .compact-chat .chat-header-tabs:empty { display: none; }
 .with-rail .compact-chat .slot-badge { margin-right: 4px; }
 .with-rail .compact-chat .group-switch { margin-right: 4px; background: var(--surface); }
-.with-rail .compact-chat .group-switch:hover { background: var(--hover); }
+@media (hover: hover) { .with-rail .compact-chat .group-switch:hover { background: var(--hover); } }
 .with-rail .compact-chat .chat-tab-strip {
   display: flex;
   align-self: flex-end;
@@ -233,7 +233,8 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
 }
 /* The button's padding stays fixed when drag hides the close control. Reclaim room inside the button only. */
 .pane-tabs.closable .stack-tab-content { inline-size: calc(100% + var(--stack-close-reclaim, 22px)); }
-.stack-tab:has(> .tab-close):is([data-wide-close], :hover, :has(> :focus-visible, > .tab-close.current)) { --stack-close-reclaim: 0px; }
+.stack-tab:has(> .tab-close):is([data-wide-close], :has(> :focus-visible, > .tab-close.current)) { --stack-close-reclaim: 0px; }
+@media (hover: hover) { .stack-tab:has(> .tab-close):hover { --stack-close-reclaim: 0px; } }
 .stack-tab-content > :not(:first-child, .stack-tab-chips) { margin-inline-start: var(--stack-tab-gap); }
 .pane-tabs .stack-tab button .pane-tab-name { max-width: none; }
 .stack-tab-content > .pane-index { flex: none; }
@@ -360,7 +361,7 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
   border-radius: var(--radius) var(--radius) 0 0;
   color: var(--muted);
 }
-.with-rail .chat-tab-strip .tab-add:hover { background: var(--hover); color: var(--text); }
+@media (hover: hover) { .with-rail .chat-tab-strip .tab-add:hover { background: var(--hover); color: var(--text); } }
 .with-rail .compact-chat .chat-header-tools .icon-button {
   width: var(--header-control);
   height: var(--header-control);
@@ -386,7 +387,7 @@ button.compact-status-chip[aria-expanded=true] { background: var(--hover); }
   border-radius: var(--radius);
 }
 .with-rail .compact-chat .chat-title .chat-details-icon { display: none; }
-.with-rail .compact-chat .chat-title:hover { background: var(--hover); }
+@media (hover: hover) { .with-rail .compact-chat .chat-title:hover { background: var(--hover); } }
 
 /* Keep the active terminal in view. The menu provides the other actions even before chat data loads. */
 @container (max-width: 420px) {
