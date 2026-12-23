@@ -140,7 +140,10 @@ class RunnerTests(unittest.TestCase):
         for error, retry in ((terminal_input.DraftError('draft'), 10), (terminal_input.DraftUnverified(), 30),
                              (terminal_input.DeliveryUncertain(), 60), (injected_prompts.ReceiptNotSaved(), 60)):
             self.submit.side_effect = error
-            self.tick()
+            with self.assertLogs('watches', 'WARNING') as logged:
+                self.tick()
+            self.assertIn(f'Watch {watch_id} alert not sent to %12', logged.output[0])
+            self.assertIn(f'next try in {retry}s): {type(error).__name__}: {error}', logged.output[0])
             count = self.submit.call_count
             self.assertEqual(self.read(watch_id)['delivered'], 0)
             self.tick(retry - 1)

@@ -3280,6 +3280,25 @@ def _check_resume_message(resume_check, entries, *, in_process=None):
             sleep_state.check_thread_owner(thread, entries, pane=in_process, run=subprocess.run)
 
 
+def _send_error(exc):
+    """The error for the journal. A tmux error repeats its arguments, which can hold typed text, so keep the subcommand."""
+    if isinstance(exc, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+        command = exc.cmd if isinstance(exc.cmd, (list, tuple)) else []
+        return f'{type(exc).__name__}: {" ".join(map(str, command[1:2]))}'
+    return f'{type(exc).__name__}: {str(exc)[:200]}'
+
+
+def _log_failed_send(config, message, exc, seconds):
+    """One journal line for each send the terminal refused or could not confirm, whoever sent it: the chat, a watch, a
+    coordinator or a review. It gives the message length, not its text."""
+    cause = f' (cause: {_send_error(exc.__cause__)})' if exc.__cause__ else ''
+    try:
+        print(f'Send to {config["id"]} ({config.get("agent")}) failed after {seconds:.1f}s, {len(message)} characters, '
+              f'load {os.getloadavg()[0]:.0f}: {_send_error(exc)}{cause}', file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass  # A closed journal must not replace the send's own error.
+
+
 def submit_locked(message, config, *, user=False, exact=False, reply_watch=None, resume_check=None,
                   on_sent=None, hold=None, expected_restore=None, idle_only=False):
     """submit for a caller that holds SEND_LOCK already. reply_watch: the watch of the slash reply this send captures.
@@ -3320,7 +3339,11 @@ def submit_locked(message, config, *, user=False, exact=False, reply_watch=None,
             terminal_options['idle_only'] = True
         with send_timing.phase('submit'), (nullcontext() if resume_check is None else sleep_state.reserve_resumes(
                 resume_check[0], pane, run=subprocess.run, pending=True)):
-            delivery = terminal_submit(config, wrapped, **terminal_options)
+            try:
+                delivery = terminal_submit(config, wrapped, **terminal_options)
+            except Exception as exc:
+                _log_failed_send(config, wrapped, exc, time.time() - started)
+                raise
     thread = helper_tabs.verified_thread(config)
     TASK_SEND_AT[pane] = time.monotonic()
     if user:

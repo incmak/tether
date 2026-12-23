@@ -969,9 +969,12 @@ class Runner:
                     with self.track(entry, text, f"[Tether watch {watch_id}]", KIND) as wire:
                         # A confirmed queue receipt means the agent already accepted this wake.
                         self.submit_locked(wire, entry, exact=True, idle_only=True)
-                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+                except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
                     retries = watch.get('send_failures', 0)
                     delay = SEND_BACKOFF[retries] if retries < len(SEND_BACKOFF) else watch['min_gap']
+                    reason = '' if isinstance(exc, subprocess.SubprocessError) else f': {str(exc)[:200]}'
+                    LOG.warning('Watch %s alert not sent to %s (failure %d, next try in %ds): %s%s', watch_id, pane,
+                                retries + 1, delay, type(exc).__name__, reason)
                     watch.update(send_failures=retries + 1, retry_at=self.clock() + delay)
                 else:
                     sent = watch['last_wake_at'] = self.clock()
