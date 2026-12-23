@@ -1658,7 +1658,7 @@ function App() {
       event.preventDefault()
       setRecentMenuAt(anchorOf(event))
     }}
-    choices={view && <LayoutChoices desk={desk} zoomed={zoomed && multi} onCount={setCount} />}
+    choices={view && <LayoutChoices desk={desk} zoomed={zoomed && multi} onCount={setCount} onSaved={() => setSavedSheet('list')} />}
     strip={<RecentTabs {...recentTabs} fit={sharedTabs || view ? 'scroll' : undefined} hideLabel={hideUpperTabs}
       showSession={prefs.recentShowSession} colors={prefs.colors}
       onReorder={ids => update(current => ({ recentTabs: reorderRecent(current.recentTabs, ids) }))} />} /> : undefined

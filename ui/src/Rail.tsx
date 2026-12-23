@@ -168,8 +168,8 @@ function RailDivider() {
   return <span className="desktop-rail-divider" aria-hidden="true" />
 }
 
-export function LayoutChoices({ desk, zoomed, onCount, label = 'Layout choices' }: {
-  desk: DesktopLayout; zoomed: boolean; onCount: RailWorkspace['onCount']; label?: string
+export function LayoutChoices({ desk, zoomed, onCount, onSaved, label = 'Layout choices' }: {
+  desk: DesktopLayout; zoomed: boolean; onCount: RailWorkspace['onCount']; onSaved?: () => void; label?: string
 }) {
   return <div className="layout-switch" role="group" aria-label={label} onKeyDown={event => {
     if ((event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
@@ -184,6 +184,8 @@ export function LayoutChoices({ desk, zoomed, onCount, label = 'Layout choices' 
       <button key={label} type="button" aria-label={label} title={label}
         aria-pressed={!zoomed && desk.count === count && (count !== 2 || !!desk.stack === stack)}
         onClick={() => onCount(count, stack)}><Icon size={16} aria-hidden="true" /></button>)}
+    {onSaved && <button type="button" aria-label="Saved layouts" title="Save this layout or open a saved one" aria-haspopup="dialog"
+      onClick={onSaved}><Save size={16} aria-hidden="true" /></button>}
   </div>
 }
 

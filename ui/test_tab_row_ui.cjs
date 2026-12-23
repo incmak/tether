@@ -420,7 +420,7 @@ test('Recent strip shows at once when Strip is picked, shares the tab sizing and
   assert.equal((await shell.boundingBox()).height, 32)
   const top = await row.boundingBox()
   assert.ok((await shell.boundingBox()).y >= top.y + top.height)
-  assert.equal(await shell.getByRole('group', { name: 'Layout choices' }).getByRole('button').count(), 5)
+  assert.equal(await shell.getByRole('group', { name: 'Layout choices' }).getByRole('button').count(), 6)
   assert.equal(await strip.getAttribute('data-tab-fit'), 'squeeze')
   assert.equal((await active.boundingBox()).width, 176)
   assert.equal(await active.locator('.workspace-tab-icon .lucide-bot').count(), 1)

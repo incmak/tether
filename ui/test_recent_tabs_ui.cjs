@@ -204,7 +204,7 @@ async function desktop(browser) {
     assert.equal(await hide.getAttribute('aria-controls'), 'tabs-and-layout-strip')
     assert.equal(await page.locator('.recent-tabs-row').evaluate(row => row.getBoundingClientRect().height), 36)
     assert.equal(await page.locator('.desktop-top-tabs > .recent-tabs-row:first-child').count(), 1)
-    assert.deepEqual(await labelsAndState(choices.getByRole('button')), expectedChoices)
+    assert.deepEqual(await labelsAndState(choices.getByRole('button')), [...expectedChoices, ['Saved layouts', null]])
     const split = choices.getByRole('button', { name: /^Show 2 side by side/ })
     await split.click()
     await page.locator('.slot[data-slot="1"]').waitFor()
@@ -618,7 +618,7 @@ async function narrowStrip(browser) {
       }
       const before = await geometry()
       assert.ok(Math.abs(before.width - 678) <= 1, JSON.stringify(before))
-      assert.equal(before.controls.length, 6)
+      assert.equal(before.controls.length, 7)
       assert.ok(before.controls.every(button => button.inside && button.width === 30), JSON.stringify(before))
       await chips.evaluate(el => { el.scrollLeft = 0 })
       await chips.hover()
@@ -807,7 +807,7 @@ async function compactTitlebar(browser) {
           stripRegion: region(el),
         }
       })
-      assert.equal(stripGeometry.controls.length, 6)
+      assert.equal(stripGeometry.controls.length, 7)
       assert.ok(stripGeometry.stripTop >= height, JSON.stringify(stripGeometry))
       if (inCard) {
         assert.equal(stripGeometry.workspacePadding, 0)

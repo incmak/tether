@@ -54,6 +54,13 @@ assert.deepEqual(plain(result.snap.panes), ['%1', '%2', '%3'])
 // ... but not when another agent now runs there.
 result = resolveSaved(layout(), [pane('%1', '$1', 'Alpha'), { ...pane('%2', '$1', 'Beta', '/srv/a', 'tNew'), agent: 'codex' }])
 assert.deepEqual(plain(result.snap.panes), ['%1'])
+// A tmux restart gave %1 to a new chat in the same folder and Alpha's chat is closed: Alpha is closed, not that chat (B1245).
+result = resolveSaved(layout(), [pane('%1', '$1', 'Other', '/srv/a', 'tX'), pane('%2', '$1', 'Beta')])
+assert.deepEqual(plain(result.snap.panes), ['%2'])
+assert.deepEqual(plain(result.missing.map(tab => tab.name)), ['Alpha', 'Gamma'])
+// A cleared chat that has no thread yet keeps its pane under any name.
+result = resolveSaved(layout(), [pane('%1', '$1', 'New chat', '/srv/a', null)])
+assert.deepEqual(plain(result.snap.panes), ['%1'])
 // A saved tab whose old id now holds another saved tab's chat does not take that pane: the thread match comes first.
 result = resolveSaved(layout(), [pane('%1', '$1', 'Beta', '/srv/a', 't2')])
 assert.deepEqual(plain(result.snap.panes), ['%1'])
