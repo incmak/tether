@@ -203,16 +203,25 @@ class InstalledCatalog(Base):
         self.write_cache([SOL], '0.170.0')
         codex_models.installed_version()
         release = threading.Event()
-        original = self.run_codex
+        joined = threading.Semaphore(0)
+        original, once = self.run_codex, codex_models._once
 
         def slow(command, timeout, env=None):
             release.wait(5)
             return original(command, timeout, env)
+
+        def join(*args):
+            done = once(*args)
+            joined.release()
+            return done
         results = []
-        with mock.patch.object(codex_models, '_run', side_effect=slow):
+        with mock.patch.object(codex_models, '_run', side_effect=slow), \
+                mock.patch.object(codex_models, '_once', side_effect=join):
             threads = [threading.Thread(target=lambda: results.append(self.slugs()[0])) for _ in range(4)]
             for thread in threads:
                 thread.start()
+            for _ in threads:  # a caller that comes after the run has ended starts its own
+                self.assertTrue(joined.acquire(timeout=5))
             release.set()
             for thread in threads:
                 thread.join(10)

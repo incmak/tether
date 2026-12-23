@@ -4732,12 +4732,21 @@ class CrashOnlyTest(unittest.TestCase):
 
     def test_r4_3_timer_callback_failure_crashes_and_settles_all_settings(self):
         """r4-3: session_ended emit failure during 10 expiring settings, and send failure during 3 expiring settings."""
+        # The settings time out together when the file appears, after agy has read them all: on a real, short timeout a
+        # slow host drops a setting before it writes it, and then fewer than 9 answers are late.
+        expire = self.tmp / 'expire'
+        expire_patch = (
+            "real_timers = agy_acp_host.Host._run_timers\n"
+            "def run_timers(self):\n"
+            f"    if os.path.exists({str(expire)!r}):\n"
+            "        for item in self._timers:\n"
+            "            if getattr(item[1], '__qualname__', '') == 'Host.set_config.<locals>.timeout':\n"
+            "                item[0] = 0\n"
+            "    real_timers(self)\n"
+            "agy_acp_host.Host._run_timers = run_timers\n"
+        )
         for mode, count, patch in (
             ('emit_session_ended', 10,
-             "real_init = agy_acp_host.Host.__init__\n"
-             "def fast_init(self, *a, **kw):\n"
-             "    real_init(self, *a, **kw); self.config_timeout = 0.2\n"
-             "agy_acp_host.Host.__init__ = fast_init\n"
              "real_emit = agy_acp_host.Host.emit\n"
              "def boom_emit(self, event):\n"
              "    if event.get('type') == 'session_ended':\n"
@@ -4745,10 +4754,6 @@ class CrashOnlyTest(unittest.TestCase):
              "    return real_emit(self, event)\n"
              "agy_acp_host.Host.emit = boom_emit\n"),
             ('timer_reply_send', 3,
-             "real_init = agy_acp_host.Host.__init__\n"
-             "def fast_init(self, *a, **kw):\n"
-             "    real_init(self, *a, **kw); self.config_timeout = 0.2\n"
-             "agy_acp_host.Host.__init__ = fast_init\n"
              "real_send = agy_acp_host.Client.send\n"
              "def boom_send(self, obj):\n"
              "    if isinstance(obj, dict) and obj.get('id') == 'cfg1':\n"
@@ -4757,10 +4762,16 @@ class CrashOnlyTest(unittest.TestCase):
              "agy_acp_host.Client.send = boom_send\n"),
         ):
             with self.subTest(mode=mode):
-                snap = self.start_host(patch, hold_config=True)
+                expire.unlink(missing_ok=True)
+                snap = self.start_host(expire_patch + patch, hold_config=True)
                 for i in range(1, count + 1):
                     val = ('plan', 'default')[i % 2]
                     self.req_send('c1', 'set_config', f'cfg{i}', session=snap['session_id'], config_id='mode', value=val)
+                deadline = time.monotonic() + 15
+                while self.agy_log.read_text().count('"session/set_config_option"') < count:
+                    self.assertLess(time.monotonic(), deadline, 'agy did not read every setting')
+                    time.sleep(0.01)
+                expire.touch()
                 self.assert_crashed_cleanly(expect_no_allow=True)
                 settled = [self.wait_settled('c1', f'cfg{i}') for i in range(1, count + 1)]
                 if mode == 'emit_session_ended':

@@ -1734,7 +1734,8 @@ class SignedMcpRoutingTests(unittest.TestCase):
                                      'params': {'expression': '1'}})
                 opcode, close_data = _ws_read_frame(stream)
             self.assertEqual((opcode, struct.unpack('!H', close_data[:2])[0]), (8, 1000))
-            forward.assert_not_called()
+            # The command never reaches the browser. The closed socket's own detach can, before or after the patch ends.
+            self.assertLessEqual({call.args[0]['method'] for call in forward.call_args_list}, {'Target.detachFromTarget'})
             # The grant waits for the 3 s check, and a reconnect goes to Test although discovery still says thread-A.
             self.assertIn(grant.row['id'], self.server_access.grants)
             self.assertEqual(grant.misses, 0)
