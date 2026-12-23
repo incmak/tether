@@ -116,7 +116,7 @@ POST_ROUTES = {
                    'checks the caller for them', 'prefs'),
     **_rows(AGENT, "files, uploads, previews and speech: an agent of this user already reads and writes these files",
             'files/copy', 'files/delete', 'files/duplicate', 'files/mkdir', 'files/move', 'files/rename',
-            'files/save', 'files/upload', 'upload', 'office/open', 'file-check', 'preview',
+            'files/restore', 'files/save', 'files/upload', 'upload', 'office/open', 'file-check', 'preview',
             'dev-preview', 'dev-preview/release', 'dev-preview/stop', 'share/delete', 'share/purge', 'share/rename',
             'share/restore', 'share/to-chat', 'share/upload', 'share/uploads', 'transcribe', 'tts', 'tts/voices',
             'voice-log', 'live/agent', 'live/brief', 'live/offer', 'live/summary', 'activity/export'),

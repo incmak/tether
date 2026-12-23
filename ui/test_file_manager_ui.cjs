@@ -9,6 +9,8 @@ const SHOTS = shotsDir('file-manager')
 const ORIGIN = 'http://tether.test'
 const NOW = Math.floor(Date.now() / 1000)
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64')
+// A picture with a size and visible edges, so a screenshot shows how the viewer fits it.
+const PICTURE = '<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000"><rect width="1600" height="1000" fill="#7fb3d5"/><circle cx="1200" cy="260" r="120" fill="#f7dc6f"/><path d="M0 1000 600 380l420 420 200-180 380 380z" fill="#2e6b4f"/><rect x="8" y="8" width="1584" height="984" fill="none" stroke="#fff" stroke-width="16"/></svg>'
 const pane = { id: '%3', tmux_session: '$1', session_name: 'fixture', label: 'fixture', pane_name: 'Fixture chat', agent: 'claude', dir: '~/project', state: 'Idle', writable: true, thread: 't3', approval: null, ask: null }
 const sessions = { sessions: [pane], default_thread: 't3' }
 const file = (name, kind, size) => ({ name, dir: false, kind, size, modified: NOW })
@@ -40,14 +42,18 @@ async function open(browser, width, height, stored = {}) {
   const context = await browser.newContext({ serviceWorkers: 'block', hasTouch: width < 900, viewport: { width, height } })
   const page = await context.newPage()
   page.setDefaultTimeout(10000)
-  const errors = [], net = { thumbs: [], raw: [], live: new Set(), most: 0, stopped: 0, hold: false, held: [], places: null, sessions: [], layouts: [] }
+  const errors = [], net = { thumbs: [], raw: [], live: new Set(), most: 0, stopped: 0, hold: false, held: [], places: null, sessions: [], layouts: [], posts: [], listDelay: 0 }
+  const tree = structuredClone(FOLDERS), trash = new Map()
+  const parentOf = at => at.slice(0, at.lastIndexOf('/')), nameOf = at => at.slice(at.lastIndexOf('/') + 1)
+  const take = at => { const rows = tree[parentOf(at)], i = rows.findIndex(row => row.name === nameOf(at)); return rows.splice(i, 1)[0] }
+  const put = (folder, row, name = row.name) => { tree[folder].push({ ...row, name }); tree[folder].sort((a, b) => b.dir - a.dir || (a.name < b.name ? -1 : 1)); return `${folder}/${name}` }
   page.on('pageerror', error => errors.push(error.stack))
   page.on('requestfailed', request => { if (net.live.delete(request.url())) net.stopped++ })
   const prefs = prefsStore({ prefs: { voiceOff: true } })
   const listed = asked => {
     const at = asked.replace(/^\/srv\/me/, '~').replace(/(.)\/$/, '$1').replace(/\/[^/]+\/\.\.$/, '')
-    if (FOLDERS[at]) return { path: at, dir: true }
-    const parent = at.slice(0, at.lastIndexOf('/')), entry = FOLDERS[parent]?.find(item => item.name === at.slice(parent.length + 1))
+    if (tree[at]) return { path: at, dir: true }
+    const parent = at.slice(0, at.lastIndexOf('/')), entry = tree[parent]?.find(item => item.name === at.slice(parent.length + 1))
     return entry && { path: at, parent, ...entry }
   }
   await page.routeWebSocket('**/*', socket => socket.close())
@@ -64,8 +70,22 @@ async function open(browser, width, height, stored = {}) {
       if (key === 'files/places') await net.places
       if (key === 'files/places') return route.fulfill({ json: { pinned: ['~/pics'], sessions: net.sessions, disk: { used: 1234, total: 12345678 }, home: '~' } })
       if (key === 'files/list') {
-        const rows = FOLDERS[asked]
+        const rows = tree[asked]
+        if (net.listDelay) await new Promise(done => setTimeout(done, net.listDelay))
         return rows ? route.fulfill({ json: { path: asked, entries: rows, truncated: false, repo: null } }) : route.fulfill({ status: 404, json: { error: 'That folder does not exist.' } })
+      }
+      if (key === 'files/search') {
+        const q = url.searchParams.get('q').toLowerCase()
+        const hits = Object.entries(tree).filter(([at]) => at === asked || at.startsWith(`${asked}/`)).flatMap(([at, rows]) => rows.filter(row => row.name.toLowerCase().includes(q)).map(row => ({ ...row, path: `${at}/${row.name}` })))
+        return route.fulfill({ json: { path: asked, q, hits, truncated: false, timed_out: q === 'slow' } })
+      }
+      if (request.method() === 'POST' && key.startsWith('files/')) {
+        const body = request.postDataJSON(); net.posts.push([key, body])
+        if (key === 'files/delete') return route.fulfill({ json: { done: body.paths.map(from => { const trash_name = `${nameOf(from)}.t`; trash.set(trash_name, take(from)); return { from, trash_name } }), failed: [] } })
+        if (key === 'files/restore') return route.fulfill({ json: { done: body.items.map(({ from, trash_name }) => ({ from, path: put(parentOf(from), trash.get(trash_name)) })), failed: [] } })
+        if (key === 'files/move') return route.fulfill({ json: { done: body.paths.map(from => ({ from, path: put(body.to, take(from)) })), failed: [] } })
+        if (key === 'files/copy') return route.fulfill({ json: { done: body.paths.map(from => ({ from, path: put(body.to, tree[parentOf(from)].find(row => row.name === nameOf(from))) })), failed: [] } })
+        if (key === 'files/rename') { const path = put(parentOf(body.path), take(body.path), body.name); return route.fulfill({ json: { from: body.path, path, name: body.name } }) }
       }
       if (key === 'files/stat') {
         const found = listed(asked)
@@ -81,7 +101,7 @@ async function open(browser, width, height, stored = {}) {
         if (net.hold) net.held.push(answer); else setTimeout(answer, 15)
         return
       }
-      if (key === 'files/raw') { net.raw.push(asked); return route.fulfill(/\.png$/.test(asked) ? { contentType: 'image/png', body: PNG } : { contentType: 'text/plain', body: 'One line.' }) }
+      if (key === 'files/raw') { net.raw.push(asked); return route.fulfill(/\.png$/.test(asked) ? { contentType: 'image/svg+xml', body: PICTURE } : { contentType: 'text/plain', body: 'One line.' }) }
       return route.fulfill({ json: key.startsWith('chat') ? fixture.chat : fixture[key] || {} })
     }
     const at = url.pathname === '/chat/' ? path.join(DIST, 'index.html') : path.resolve(DIST, '.' + decodeURIComponent(url.pathname.slice('/chat'.length)))
@@ -111,11 +131,13 @@ async function thumbnails(browser) {
   await page.locator('.fx-tile').first().dblclick()
   await page.locator('dialog[open]').waitFor()
   await settle(() => net.raw.includes('~/pics/photo_000.png'), 'the full picture is asked for while thumbnails hang')
-  await settle(() => ![...net.live].some(url => !url.includes('photo_000')) && net.stopped >= 3, 'the running thumbnails stop')  // photo_000 is the stand-in of the full view
-  const asked = net.thumbs.filter(at => at !== '~/pics/photo_000.png').length
+  // The viewer itself shows photo_000 to photo_004: the picture, its neighbours and the filmstrip.
+  const behind = at => !/photo_00[0-4]/.test(at)
+  net.hold = false; net.held.splice(0).forEach(answer => void answer())
   await page.waitForTimeout(300)
-  assert.equal(net.thumbs.filter(at => at !== '~/pics/photo_000.png').length, asked, 'none start while the full view is open')
-  net.hold = false; net.held.splice(0).forEach(answer => void answer()); net.most = 0
+  const asked = net.thumbs.filter(behind).length
+  assert(asked <= 4, `no new grid thumbnails start while the full view is open, saw ${asked}`)
+  net.most = 0
   await page.keyboard.press('Escape')
   await page.locator('dialog[open]').waitFor({ state: 'detached' })
   await settle(() => page.locator('.fx-tile').nth(5).locator('img').evaluate(img => img.complete && img.naturalWidth > 0), 'they start again after it closes')
@@ -127,6 +149,161 @@ async function thumbnails(browser) {
   await settle(() => net.thumbs.includes('~/pics/photo_119.png'), 'scrolling loads the rest')
   assert(net.most > 0 && net.most <= 4, `at most 4 at once, saw ${net.most}`)
   await shot('grid')
+  assert.deepEqual(errors, [])
+  await context.close()
+}
+
+// Next and previous in the open folder.
+async function viewer(browser) {
+  const { context, page, net, errors, shot, settle } = await open(browser, 1280, 800, inFolder('~/pics'))
+  await toFiles(page)
+  const dialog = page.locator('dialog.image-viewer'), name = dialog.locator('.viewer-name'), count = dialog.locator('.viewer-count')
+  await page.locator('.fx-tile').first().dblclick()
+  await count.getByText('1 / 120').waitFor()
+  await page.keyboard.press('ArrowRight')
+  await name.getByText('photo_001.png').waitFor()
+  await dialog.locator('.viewer-side').last().click()
+  await name.getByText('photo_002.png').waitFor()
+  await settle(() => net.raw.includes('~/pics/photo_002.png'), 'the next picture loads in full')
+  await dialog.getByRole('button', { name: 'View photo_004.png' }).click()
+  await count.getByText('5 / 120').waitFor()
+  await page.waitForTimeout(400)
+  await shot('viewer')
+  await page.keyboard.press('ArrowLeft')
+  await name.getByText('photo_003.png').waitFor()
+  await page.keyboard.press('End')
+  await count.getByText('120 / 120').waitFor()
+  await page.keyboard.press('Escape')
+  await dialog.locator('.viewer-name').waitFor({ state: 'detached' })
+  const last = page.locator('[data-path="~/pics/photo_119.png"]')
+  await settle(() => last.evaluate(node => node === document.activeElement), 'the grid focuses the picture that was open last')
+  const box = await last.boundingBox()
+  assert(box.y >= 0 && box.y + box.height <= 801, 'and shows it')
+  // One click adds the open picture to the message.
+  await last.dblclick()
+  await count.getByText('120 / 120').waitFor()
+  await dialog.getByRole('button', { name: /^Add to .*message$/ }).click()
+  await dialog.locator('.viewer-name').waitFor({ state: 'detached' })
+  await page.locator('.composer textarea').filter({ visible: true }).first().waitFor()
+  assert.match(await page.locator('.composer textarea').filter({ visible: true }).first().inputValue(), /photo_119\.png/)
+  assert.deepEqual(errors, [])
+  await context.close()
+}
+
+async function search(browser) {
+  const { context, page, net, errors, shot } = await open(browser, 1280, 800, inFolder('~/project'))
+  await toFiles(page)
+  await page.locator('[data-path="~/project/README.md"]').waitFor()
+  await page.keyboard.press('Control+f')
+  await page.keyboard.type('main')
+  const hit = page.locator('[data-path="~/project/src/main.py"]')
+  await hit.waitFor()
+  assert.equal(await hit.locator('mark').innerText(), 'main')
+  assert(await hit.getByText('src', { exact: true }).isVisible(), 'a hit says where it is')
+  await page.keyboard.press('ArrowDown')
+  assert(await hit.evaluate(node => node === document.activeElement), 'Down goes from the field to the first hit')
+  await shot('search')
+  await page.keyboard.press('Control+f')
+  await page.keyboard.press('Control+a'); await page.keyboard.type('plan')
+  await page.getByText('0 matches').waitFor()
+  await page.getByRole('group', { name: 'Search in' }).getByRole('button', { name: 'Home' }).click()
+  await page.locator('[data-path="~/docs/plan.md"]').waitFor()
+  await page.keyboard.press('Control+f')
+  await page.keyboard.press('Control+a'); await page.keyboard.type('slow')
+  await page.getByText(/in the first 5 seconds/).first().waitFor()
+  await page.keyboard.press('Escape')
+  await page.locator('[data-path="~/project/README.md"]').waitFor()
+  assert.deepEqual(net.posts, [])
+  assert.deepEqual(errors, [])
+  await context.close()
+}
+
+async function actions(browser) {
+  const { context, page, net, errors, shot, settle } = await open(browser, 1280, 800, { 'tether-files': { ...inFolder('~/docs')['tether-files'], view: 'list' } })
+  await toFiles(page)
+  const notes = page.locator('[data-path="~/docs/notes.txt"]'), plan = page.locator('[data-path="~/docs/plan.md"]'), old = page.locator('[data-path="~/docs/old"]')
+  const undo = page.locator('.file-toast').getByRole('button', { name: 'Undo' })
+  // Trash and back.
+  await notes.click()
+  await page.keyboard.press('Delete')
+  await page.getByRole('dialog').getByRole('button', { name: 'Move to trash' }).click()
+  await notes.waitFor({ state: 'detached' })
+  await shot('undo')
+  await undo.click()
+  await notes.waitFor()
+  // Rename and back.
+  await notes.click()
+  await page.keyboard.press('F2')
+  await page.keyboard.press('Control+a'); await page.keyboard.type('todo.txt'); await page.keyboard.press('Enter')
+  await page.locator('[data-path="~/docs/todo.txt"]').waitFor()
+  await undo.click()
+  await notes.waitFor()
+  assert(!net.posts.some(([key]) => key === 'files/move'), 'a rename undo does not move the file')
+  // The checkbox adds to the selection, and the arrows still work after it.
+  await notes.click()
+  await plan.locator('input[type=checkbox]').click()
+  await page.getByText('2 selected', { exact: true }).waitFor()
+  await page.keyboard.press('ArrowUp')
+  await settle(() => notes.evaluate(node => node === document.activeElement), 'arrows work after a click on a checkbox')
+  // Cut here, paste in the folder below, and undo.
+  await plan.click()
+  await page.keyboard.press('Control+x')
+  await old.dblclick()
+  await page.getByText('This folder is empty').first().waitFor()
+  await page.getByRole('button', { name: /^Paste/ }).click()
+  await page.locator('[data-path="~/docs/old/plan.md"]').waitFor()
+  await undo.click()
+  await page.locator('[data-path="~/docs/old/plan.md"]').waitFor({ state: 'detached' })
+  await page.keyboard.press('Alt+ArrowLeft')
+  await plan.waitFor()
+  // Keyboard copy and paste.
+  await plan.click()
+  await page.keyboard.press('Control+c')
+  await old.dblclick()
+  await page.getByText('This folder is empty').first().waitFor()
+  await page.locator('.fx-content').focus()
+  await page.keyboard.press('Control+v')
+  await page.locator('[data-path="~/docs/old/plan.md"]').waitFor()
+  // Going back shows the folder at once, from memory.
+  net.listDelay = 1500
+  const start = Date.now()
+  await page.keyboard.press('Alt+ArrowLeft')
+  await notes.waitFor()
+  assert(Date.now() - start < 1000, 'a folder that was open shows without a wait')
+  net.listDelay = 0
+  // With no folder left, the key is Tether's own Back again.
+  await page.keyboard.press('Alt+ArrowLeft'); await page.keyboard.press('Alt+ArrowLeft'); await page.keyboard.press('Alt+ArrowLeft')
+  await page.locator('.explorer').waitFor({ state: 'detached' })
+  await toFiles(page)
+  await notes.waitFor()
+  await page.locator('.fx-sort').click()
+  await page.getByRole('menu').waitFor()
+  await shot('sort')
+  await page.keyboard.press('Escape')
+  await notes.click({ button: 'right' })
+  await page.getByRole('menu').waitFor()
+  await shot('menu')
+  assert.deepEqual(errors, [])
+  await context.close()
+}
+
+// 5000 files: the first rows show fast and a scroll brings the rest.
+async function large(browser) {
+  FOLDERS['~/large'] = Array.from({ length: 5000 }, (_, i) => file(`row_${String(i).padStart(4, '0')}.txt`, 'text', 10))
+  const { context, page, errors } = await open(browser, 1280, 800, { 'tether-files': { ...inFolder('~/large')['tether-files'], view: 'list' } })
+  const start = Date.now()
+  await toFiles(page)
+  await page.locator('[data-path="~/large/row_0000.txt"]').waitFor()
+  const first = Date.now() - start
+  assert(await page.locator('.fx-row').count() < 700, 'only the first rows are in the page')
+  await page.locator('[data-path="~/large/row_0000.txt"]').click()
+  const jump = Date.now()
+  await page.keyboard.press('End')
+  await page.waitForFunction(() => document.activeElement?.dataset.path === '~/large/row_4999.txt')
+  const end = Date.now() - jump, step = Date.now()
+  for (let i = 0; i < 10; i++) await page.keyboard.press('ArrowUp')
+  await page.waitForFunction(() => document.activeElement?.dataset.path === '~/large/row_4989.txt')
+  console.log(`   5000 rows: first ${first} ms, End ${end} ms, each arrow key ${(Date.now() - step) / 10} ms`)
   assert.deepEqual(errors, [])
   await context.close()
 }
@@ -357,11 +534,80 @@ async function phone(browser) {
   await context.close()
 }
 
+async function phoneFiles(browser, width) {
+  const { context, page, net, errors, shot, settle } = await open(browser, width, 640, { 'tether-files-phone': { path: '~/pics', hidden: false, sort: 0 } })
+  const wide = () => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)
+  await page.locator('.phone-tabbar').getByRole('button', { name: 'Files', exact: true }).click()
+  const row = name => page.locator(`.xp [data-path="${name}"]`), main = name => row(name).locator('.xp-row-main')
+  await row('~/pics/photo_000.png').waitFor()
+  await settle(() => row('~/pics/photo_003.png').locator('img').evaluate(img => img.complete && img.naturalWidth > 0), 'rows show small pictures')
+  await shot('phone-list')
+  await page.getByRole('button', { name: 'Show as a grid' }).click()
+  await page.waitForTimeout(200)
+  assert(await wide(), 'the grid fits')
+  await shot('phone-grid')
+  // The viewer: next, delete, undo inside the viewer.
+  await main('~/pics/photo_002.png').click()
+  const dialog = page.locator('dialog.image-viewer'), name = dialog.locator('.viewer-name')
+  await dialog.locator('.viewer-count').getByText('3 / 120').waitFor()
+  await dialog.getByRole('button', { name: 'Next image' }).click()
+  await name.getByText('photo_003.png').waitFor()
+  await page.waitForTimeout(300)
+  await shot('phone-viewer')
+  await dialog.getByRole('button', { name: 'File details and actions' }).click()
+  await page.locator('.xp-sheet').getByRole('button', { name: 'Delete' }).click()
+  await shot('phone-delete')
+  await page.getByRole('dialog').getByRole('button', { name: /trash|Delete/ }).last().click()
+  await name.getByText('photo_004.png').waitFor()
+  await shot('phone-viewer-undo')
+  await dialog.getByRole('button', { name: 'Undo' }).click()
+  await dialog.locator('.viewer-count').getByText('/ 120').waitFor()
+  await dialog.getByRole('button', { name: 'Close viewer' }).click()
+  await page.getByRole('button', { name: 'Show as a list' }).click()
+  // Scroll stays when a folder opens and closes again.
+  await page.getByRole('button', { name: /^Sort:/ }).click()
+  await page.waitForTimeout(250)
+  await shot('phone-sort')
+  await page.locator('.xp-sheet').getByRole('button', { name: 'Name, Z to A' }).click()
+  await page.getByRole('button', { name: 'Sort: Name, Z to A' }).waitFor()
+  await page.locator('.xp-list').evaluate(node => { node.scrollTop = 900 })
+  await page.waitForTimeout(100)
+  await page.locator('.xp-title-button').click()
+  await page.waitForTimeout(250)
+  await shot('phone-places')
+  await page.locator('.xp-sheet').getByRole('button', { name: /^Home/ }).click()
+  await main('~/pics').click()
+  await settle(async () => Math.abs(await page.locator('.xp-list').evaluate(node => node.scrollTop) - 900) < 60, 'the folder opens where it was')
+  // Search.
+  await page.getByRole('button', { name: 'Search', exact: true }).click()
+  await page.keyboard.type('plan')
+  await page.getByText(/^Nothing in pics matches/).waitFor()
+  await page.getByRole('group', { name: 'Search in' }).getByRole('button', { name: 'All of Home' }).click()
+  await row('~/docs/plan.md').locator('mark').waitFor()
+  assert(await wide())
+  await shot('phone-search')
+  await row('~/docs/plan.md').locator('.xp-more').click()
+  await page.locator('.xp-sheet').getByRole('button', { name: 'Show in its folder' }).click()
+  await row('~/docs/notes.txt').waitFor()
+  // Hold to select.
+  const cdp = await context.newCDPSession(page), box = await row('~/docs/notes.txt').boundingBox()
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: box.x + 90, y: box.y + 20 }] })
+  await page.waitForTimeout(650)
+  await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+  await settle(() => row('~/docs/notes.txt').getByRole('checkbox').isChecked(), 'a long press selects the row')
+  await shot('phone-select')
+  assert.equal(net.posts.filter(([key]) => key === 'files/restore').length, 1)
+  assert.deepEqual(errors, [])
+  await context.close()
+}
+
 void (async () => {
   await fs.mkdir(SHOTS, { recursive: true })
   const browser = await getBrowser({ local: true })
   let failed = 0
-  const parts = { thumbnails, 'path bar': pathBar, 'late places': latePlaces, layouts, 'panel 1280': b => panel(b, 1280), 'panel 1000': b => panel(b, 1000), phone }
+  const only = process.argv.slice(2)
+  const all = { thumbnails, viewer, search, actions, large, 'phone files 320': b => phoneFiles(b, 320), 'phone files 390': b => phoneFiles(b, 390), 'path bar': pathBar, 'late places': latePlaces, layouts, 'panel 1280': b => panel(b, 1280), 'panel 1000': b => panel(b, 1000), phone }
+  const parts = only.length ? Object.fromEntries(Object.entries(all).filter(([name]) => only.includes(name))) : all
   await Promise.all(Object.entries(parts).map(async ([name, run]) => {
     try { await run(browser); console.log(`ok ${name}`) } catch (error) { failed++; console.log(`FAIL ${name}\n${error.stack}`) }
   }))

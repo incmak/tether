@@ -1,15 +1,26 @@
 import { RetryButton } from './Retry'
 import { Bone, Loading, SkeletonRows } from './Skeleton'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { ArrowUpDown, BookMarked, Camera, ChevronLeft, ClipboardCopy, CopyPlus, Download, File, Folder, FolderInput, FolderOutput, FolderPlus, Image as ImageIcon, Lock, MessageSquarePlus, MoreHorizontal, Package, Pencil, Plus, Search, SlidersHorizontal, Trash2, Upload, X } from 'lucide-react'
+import { ArrowUpDown, BookMarked, Camera, Check, ChevronDown, ChevronLeft, ClipboardCopy, CopyPlus, Download, File, Folder, FolderInput, FolderOpen, FolderOutput, FolderPlus, House, Image as ImageIcon, LayoutGrid, List, Lock, MessageSquare, MessageSquarePlus, MoreHorizontal, Package, Pencil, Pin, PinOff, Plus, RotateCw, Search, SlidersHorizontal, Trash2, Upload, X } from 'lucide-react'
 import { ApiError, errorText, reach } from './api'
 import type { Api } from './api'
 import { useModal } from './hooks'
 import { PathBar } from './PathBar'
-import { SECRET_FILE, baseName, crumbs, filesUrl, formatModified, formatSize, gitText, joinPath, kindLabel, parentOf, readSecrets, shapeOf, typedPath } from './files'
-import type { FileEntry, FileList, FilePreview, FileSearch, FileStat, SecretsState, Shape, SortKey } from './files'
-import { clearUploads, onUploadDone, startUploads, stopUploads, useUploads } from './fileWrites'
+import { SECRET_FILE, baseName, crumbs, filesUrl, formatModified, formatSize, gitText, joinPath, kindLabel, parentOf, readSecrets, shapeOf, thumbSources, typedPath } from './files'
+import type { FileEntry, FileList, FilePreview, FileSearch, FileStat, PlacesData, SecretsState, Shape, SortKey } from './files'
+import { clearUploads, onUploadDone, putBack, startUploads, stopUploads, summary, useUploads, writes } from './fileWrites'
+import type { Done, Trashed } from './fileWrites'
+import { FileToast } from './FileToast'
+import type { FileMessage } from './FileToast'
+import { useFolderWatch } from './folderWatch'
+import { keepListing, peekListing } from './listingCache'
+import type { Listing } from './listingCache'
+import { Marked, mediaOf } from './explorerRows'
+import type { Row } from './explorerRows'
+import { ImageViewer } from './ImageViewer'
+import { Thumb } from './Thumb'
+import { holdThumbs } from './thumbQueue'
 import './ExplorerPhone.css'
 import { useHost } from './host'
 import { OfficeViewer, isOffice } from './OfficeViewer'
@@ -21,24 +32,31 @@ import { useTetherZone } from './zone'
 import { ListSearch } from './ListSearch'
 import { useListSearch } from './listSearch'
 
-// The phone Files screen (slice 4). Layout from ExplorerPhone.dc.html: path chips, a sort cycle, search, Select mode with
-// an action bar, a + sheet, a ⋯ sheet per row and a full-screen preview. Writes use POST /mobile/api/files/* (API.md).
+// The phone Files screen (slice 4). Layout from ExplorerPhone.dc.html: path chips, sort, search, Select mode with
+// an action bar, a + sheet, a ⋯ sheet per row and a full-screen preview. Pictures and media open in the shared viewer. Writes use POST /mobile/api/files/* (API.md).
 // Secret paths (the read-only window) never offer writes, downloads or "Add to chat"; the server refuses them too.
 
-/** Sort cycle: Name (A to Z), Newest first, Largest first. */
+/** The saved number is the place in this list: add new orders at the end. */
 const SORTS: { key: SortKey; asc: boolean; label: string }[] = [
   { key: 'name', asc: true, label: 'Name' },
   { key: 'modified', asc: false, label: 'Newest' },
   { key: 'size', asc: false, label: 'Largest' },
+  { key: 'name', asc: false, label: 'Name, Z to A' },
+  { key: 'modified', asc: true, label: 'Oldest' },
+  { key: 'size', asc: true, label: 'Smallest' },
+  { key: 'kind', asc: true, label: 'Type' },
 ]
+const SORT_ORDER = [0, 3, 1, 4, 2, 5, 6]
+/** Rows that render at first. More come with a scroll. */
+const FIRST_ROWS = 200
 const STORE = 'tether-files-phone'
-interface Stored { path: string; hidden: boolean; sort: number }
+interface Stored { path: string; hidden: boolean; sort: number; grid: boolean }
 function loadStored(): Stored {
-  const base: Stored = { path: '~', hidden: false, sort: 0 }
+  const base: Stored = { path: '~', hidden: false, sort: 0, grid: false }
   try {
     const raw = JSON.parse(localStorage.getItem(STORE) ?? 'null') as Partial<Stored> | null
     if (!raw) return base
-    return { path: typeof raw.path === 'string' && raw.path ? raw.path : '~', hidden: raw.hidden === true, sort: [0, 1, 2].includes(Number(raw.sort)) ? Number(raw.sort) : 0 }
+    return { path: typeof raw.path === 'string' && raw.path ? raw.path : '~', hidden: raw.hidden === true, sort: SORTS[Number(raw.sort)] ? Number(raw.sort) : 0, grid: raw.grid === true }
   } catch { return base }
 }
 
@@ -46,8 +64,7 @@ function loadStored(): Stored {
 const PRIVATE = new Set(['.ssh', '.gnupg', '.config', '.aws', '.azure', '.claude', '.codex', '.local', '.docker', '.kube', '.password-store', '.pki', '.mozilla', '.git', '.npm', '.cargo', '.gemini', '.vscode-server'])
 const inSecret = (path: string) => path.split('/').some(part => PRIVATE.has(part))
 
-interface Row extends FileEntry { full: string; where?: string }
-type Sheet = { kind: 'add' } | { kind: 'view' } | { kind: 'row'; row: Row }
+type Sheet = { kind: 'add' } | { kind: 'view' } | { kind: 'sort' } | { kind: 'places' } | { kind: 'row'; row: Row }
 type Dialog = { kind: 'rename'; row: Row } | { kind: 'mkdir' } | { kind: 'delete'; rows: Row[] } | { kind: 'zip'; paths: string[] } | { kind: 'pick'; mode: 'copy' | 'move'; paths: string[] }
 interface Result { done: { from: string; path: string }[]; failed: { path: string; error: string }[]; skipped?: { secret?: number } }
 
@@ -67,6 +84,9 @@ async function write<T>(path: string, body: unknown): Promise<T> {
   return data as T
 }
 
+/** The shared writes, with the longer limit. */
+const send = write as Api
+
 const zipUrl = (paths: string[]) => `/mobile/api/files/zip?${paths.map(path => `path=${encodeURIComponent(path)}`).join('&')}`
 const sizeUrl = (paths: string[]) => `files/size?${paths.map(path => `path=${encodeURIComponent(path)}`).join('&')}`
 function startDownload(url: string, name = '') {
@@ -85,10 +105,17 @@ async function copyText(text: string) {
   return done
 }
 
-function EntryIcon({ entry }: { entry: FileEntry }) {
+function EntryIcon({ entry, size = 24 }: { entry: FileEntry; size?: number }) {
   const shape = shapeOf(entry)
   const Icon = ICONS[shape]
-  return <Icon size={24} aria-hidden="true" strokeWidth={1.7} className={`xp-icon xp-icon-${shape}`} />
+  return <Icon size={size} aria-hidden="true" strokeWidth={1.7} className={`xp-icon xp-icon-${shape}`} />
+}
+
+/** A small picture, or the icon of the kind. */
+function Art({ row, size }: { row: Row; size: number }) {
+  const icon = <EntryIcon entry={row} size={size} />
+  const sources = shapeOf(row) === 'image' && !row.secret ? thumbSources(row.full, row) : []
+  return <span className="xp-art">{sources.length ? <Thumb key={sources[0]} sources={sources} fallback={icon} /> : icon}</span>
 }
 
 interface Props {
@@ -120,14 +147,28 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
   const [dialog, setDialog] = useState<Dialog | null>(null)
   const [preview, setPreview] = useState<Row | null>(null)
   const [typing, setTyping] = useState(false)
-  const [toast, setToast] = useState('')
+  const [toast, setMessage] = useState<FileMessage | null>(null)
+  const hush = useCallback(() => setMessage(null), [])
+  const setToast = useCallback((text: string, undo?: FileMessage['undo']) => setMessage({ text, undo }), [])
+  /** Search all of Home, not only this folder. */
+  const [everywhere, setEverywhere] = useState(false)
   const [tick, setTick] = useState(0)
-  const reload = () => setTick(n => n + 1)
-  useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(''), 4000); return () => clearTimeout(timer) }, [toast])
+  const reload = useCallback(() => setTick(n => n + 1), [])
+  const rootRef = useRef<HTMLElement>(null)
+  const listRef = useRef<HTMLDivElement>(null)
+  // Where each folder was scrolled to, so Back shows the same place. to: the place the next rows go to.
+  const scrolls = useRef({ tops: new Map<string, { top: number; count: number }>(), to: null as number | null })
+  const [growth, setGrowth] = useState({ path: '', count: FIRST_ROWS })
 
+  const cwdRef = useRef(cwd), countRef = useRef(FIRST_ROWS)
   const go = useCallback((path: string) => {
+    const { tops } = scrolls.current
+    tops.set(cwdRef.current, { top: listRef.current?.scrollTop ?? 0, count: countRef.current })
+    const was = tops.get(path)
+    scrolls.current.to = was?.top ?? 0
+    setGrowth({ path, count: was?.count ?? FIRST_ROWS })
     setStored(current => ({ ...current, path }))
-    setSelected([]); setQuery(''); setSearch(''); setSearchOpen(false); setPreview(null); setTyping(false)
+    setEverywhere(false); setSelecting(false); setSelected([]); setQuery(''); setSearch(''); setSearchOpen(false); setPreview(null); setTyping(false)
   }, [])
   // eslint-disable-next-line react-hooks/set-state-in-effect -- Consume the external Files target and acknowledge it after the parent commits.
   useEffect(() => { if (target) { onTarget(); go(target) } }, [target, onTarget, go])
@@ -154,43 +195,94 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
     const timer = setInterval(() => setNow(Date.now()), 15000)
     const end = setTimeout(() => { setSecrets({ on: false, expires: 0 }); setToast('Secret folders are hidden again.') }, Math.max(0, secrets.expires - Date.now()) + 250)
     return () => { clearInterval(timer); clearTimeout(end) }
-  }, [secrets])
+  }, [secrets, setToast])
+  const [places, setPlaces] = useState<PlacesData | null>(null)
+  const [placesTick, setPlacesTick] = useState(0)
   useEffect(() => {
-    const again = () => { if (document.visibilityState === 'visible') api<{ secrets?: FileList['secrets'] }>(filesUrl.places()).then(data => takeSecrets(data.secrets), () => {}) }
+    const again = () => { if (document.visibilityState === 'visible') api<PlacesData>(filesUrl.places()).then(data => { setPlaces(data); takeSecrets(data.secrets) }, () => {}) }
     again()
     document.addEventListener('visibilitychange', again)
     return () => document.removeEventListener('visibilitychange', again)
-  }, [api, takeSecrets])
+  }, [api, takeSecrets, placesTick])
+  const pinned = (places?.pinned ?? []).map(item => typeof item === 'string' ? item : item.path)
+  const setPins = async (next: string[]) => {
+    try { await api('prefs', { changes: { 'files.pinned': next } }); setPlacesTick(n => n + 1) } catch (failure) { setToast(errorText(failure)) }
+  }
   const minutesLeft = Math.max(1, Math.ceil((secrets.expires - now) / 60000))
 
   // The folder, or search hits under it. Sort runs on the server.
-  const [listing, setListing] = useState<{ key: string; attempt: number; data?: FileList | FileSearch; error?: string } | null>(null)
-  const listKey = `${cwd}|${hidden}|${sort.key}|${sort.asc}|${search}|${secrets.on}`
+  const [listing, setListing] = useState<Listing | null>(null)
+  const base = search && everywhere ? '~' : cwd
+  const listKey = search ? `${base}|${hidden}|?${search}|${secrets.on}` : `${cwd}|${hidden}|${sort.key}|${sort.asc}|${secrets.on}`
   useEffect(() => {
     const controller = new AbortController()
-    const url = search ? filesUrl.search(cwd, search, hidden) : filesUrl.list(cwd, hidden, sort.key, sort.asc)
+    const url = search ? filesUrl.search(base, search, hidden) : filesUrl.list(cwd, hidden, sort.key, sort.asc)
     api<FileList | FileSearch>(url, undefined, controller.signal).then(
-      data => { if (controller.signal.aborted) return; setListing({ key: listKey, attempt: tick, data }); if ('secrets' in data) takeSecrets(data.secrets) },
-      failure => { if (!controller.signal.aborted) setListing({ key: listKey, attempt: tick, error: errorText(failure) }) })
+      data => {
+        if (controller.signal.aborted) return
+        // The window may be open before this screen knows it: the answer says so.
+        const open = secrets.on || !!data.secrets && readSecrets(data.secrets).on
+        setListing({ key: listKey, attempt: tick, data: open ? data : keepListing(listKey, data) })
+        takeSecrets(data.secrets)
+      },
+      failure => {
+        if (controller.signal.aborted) return
+        // A refresh that cannot reach the server keeps the rows it has.
+        setListing(old => old?.key === listKey && old.data && !(failure instanceof ApiError) ? { ...old, attempt: tick } : { key: listKey, attempt: tick, error: errorText(failure) })
+      })
     return () => controller.abort()
-  }, [api, cwd, hidden, sort.key, sort.asc, search, listKey, tick, takeSecrets])
-  // Keep a failed load mounted during retries; other reloads keep their loading state.
-  const current = listing?.key === listKey && (listing.attempt === tick || listing.error) ? listing : null
+  }, [api, cwd, base, hidden, sort.key, sort.asc, search, secrets.on, listKey, tick, takeSecrets])
+  // A folder that was open before shows at once, and a reload keeps its rows.
+  const current = listing?.key === listKey ? listing : peekListing(listKey)
+  useFolderWatch(api, cwd, !search && !current?.error, rootRef, reload)
+  const data = current?.data
   const rows: Row[] = useMemo(() => {
-    const data = current?.data
     const entries = data ? 'hits' in data ? data.hits : data.entries : []
     return entries.map(entry => {
       const full = entry.path ?? joinPath(cwd, entry.name)
       const where = search && entry.path ? parentOf(entry.path) : null
-      return { ...entry, full, where: where && where !== cwd ? where.slice(cwd.length + 1) || undefined : undefined }
+      return { ...entry, full, where: where && where !== base ? where.slice(base === '/' ? 1 : base.length + 1) || undefined : undefined }
     })
-  }, [current, cwd, search])
+  }, [data, cwd, base, search])
   const [lastRows, setLastRows] = useState<Row[]>([])
-  if (current?.data && lastRows !== rows) setLastRows(rows)
-  const shown = current ? rows : lastRows
+  if (data && lastRows !== rows) setLastRows(rows)
+  // While a search runs the rows before it stay. A new folder never shows the rows of another one.
+  const shown = useMemo(() => current ? rows : search ? lastRows : [], [current, rows, search, lastRows])
+  const count = Math.min(shown.length, growth.path === cwd ? growth.count : FIRST_ROWS)
+  useEffect(() => { cwdRef.current = cwd; countRef.current = Math.max(FIRST_ROWS, count) }, [cwd, count])
+  const moreRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const node = moreRef.current
+    if (!node) return
+    const watch = new IntersectionObserver(seen => { if (seen.some(item => item.isIntersecting)) setGrowth({ path: cwd, count: count + FIRST_ROWS }) }, { root: listRef.current, rootMargin: '1200px' })
+    watch.observe(node)
+    return () => watch.disconnect()
+  }, [cwd, count, shown.length, stored.grid])
+  useLayoutEffect(() => {
+    if (scrolls.current.to === null || !current) return
+    listRef.current?.scrollTo({ top: scrolls.current.to })
+    scrolls.current.to = null
+  })
+  // Next and previous in the viewer: every picture, video and audio file here, in the order of the list.
+  const gallery = useMemo(() => shown.flatMap(row => { const media = inSecret(row.full) ? null : mediaOf(row); return media ? [{ media, row }] : [] }), [shown])
+  const galleryMedia = useMemo(() => gallery.map(item => item.media), [gallery])
+  const media = preview && !inSecret(preview.full) ? mediaOf(preview) : null
+  const viewing = !!media
+  useEffect(() => viewing ? holdThumbs() : undefined, [viewing])
+  const closeViewer = () => {
+    const path = preview?.full, at = shown.findIndex(row => row.full === path)
+    setPreview(null)
+    if (at < 0 || !path) return
+    if (at >= count) setGrowth({ path: cwd, count: at + 60 })
+    requestAnimationFrame(() => {
+      const button = listRef.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(path)}"] .xp-row-main`)
+      button?.focus({ preventScroll: true }); button?.scrollIntoView({ block: 'nearest' })
+    })
+  }
   const picked = shown.filter(row => selected.includes(row.full))
   const secretHere = inSecret(cwd)
   const folderName = baseName(cwd)
+  const timedOut = !!search && !!data && 'timed_out' in data && !!data.timed_out
   const canAdd = !!onAddToChat
   const addLabel = chatName ? `Add to ${chatName}` : 'Add to chat'
 
@@ -208,6 +300,29 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
   }
   const tap = (row: Row) => { if (selecting) { if (!row.secret) toggle(row) } else open(row) }
   const addToChat = (paths: string[]) => { if (onAddToChat && paths.length) { endSelect(); setPreview(null); onAddToChat(paths) } }
+  // Hold a row to select it, as in the phone's own file apps. A right click opens its actions.
+  const hold = useRef({ timer: 0, x: 0, y: 0, fired: false, touch: false })
+  const release = () => clearTimeout(hold.current.timer)
+  useEffect(() => { const held = hold.current; return () => clearTimeout(held.timer) }, [])
+  const rowAt = (target: EventTarget) => { const path = (target as HTMLElement).closest('[data-path]')?.getAttribute('data-path'); return shown.find(row => row.full === path) }
+  const holdProps = {
+    onPointerDown: (event: React.PointerEvent) => {
+      release()
+      hold.current = { timer: 0, x: event.clientX, y: event.clientY, fired: false, touch: event.pointerType !== 'mouse' }
+      const row = rowAt(event.target)
+      if (!hold.current.touch || selecting || !row || row.secret) return
+      hold.current.timer = window.setTimeout(() => { hold.current.fired = true; navigator.vibrate?.(10); setSelecting(true); setSelected([row.full]) }, 450)
+    },
+    onPointerMove: (event: React.PointerEvent) => { if (Math.hypot(event.clientX - hold.current.x, event.clientY - hold.current.y) > 10) release() },
+    onPointerUp: release, onPointerCancel: release,
+    onClickCapture: (event: React.MouseEvent) => { if (hold.current.fired) { hold.current.fired = false; event.preventDefault(); event.stopPropagation() } },
+    onContextMenu: (event: React.MouseEvent) => {
+      const row = rowAt(event.target)
+      if (!row) return
+      event.preventDefault()
+      if (!hold.current.touch && !selecting) setSheet({ kind: 'row', row })
+    },
+  }
   const download = (list: Row[]) => {
     if (list.length === 1 && !list[0].dir) { startDownload(filesUrl.raw(list[0].full, true), list[0].name); setToast(`Downloading ${list[0].name}.`) }
     else setDialog({ kind: 'zip', paths: list.map(row => row.full) })
@@ -219,7 +334,18 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
       setToast(`Made ${result.name}.${leftOut(result.skipped?.secret)}`); reload()
     } catch (failure) { setToast(errorText(failure)) }
   }
-  const finish = (message: string) => { setDialog(null); endSelect(); setToast(message); reload() }
+  const finish = (message: string, undo?: FileMessage['undo']) => { setDialog(null); endSelect(); setToast(message, undo); reload() }
+  /** The open file moved away: the viewer goes to the next one, a preview closes. */
+  const leave = (gone: { from: string }[]) => {
+    if (!preview || !gone.some(item => item.from === preview.full)) return
+    const at = gallery.findIndex(item => item.row.full === preview.full)
+    setPreview(at < 0 ? null : (gallery[at + 1] ?? gallery[at - 1])?.row ?? null)
+  }
+  const undoWith = (verb: string, run: () => Promise<{ done: unknown[]; failed: { path: string; error: string }[] }>) => async () => {
+    try { setToast(summary(verb, await run())) } catch (failure) { setToast(errorText(failure)) }
+    reload()
+  }
+  const undoMove = (done: Done[]) => done.length ? undoWith('Put back', () => putBack(send, done)) : undefined
 
   // Uploads use the shared list in fileWrites, so they keep going (with their progress) when the person switches to Chats.
   const uploads = useUploads()
@@ -228,8 +354,6 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
   const upload = sending && { name: sending.name, index: uploads.length - going.length, count: uploads.length, loaded: sending.sent, total: sending.size }
   const fileInput = useRef<HTMLInputElement>(null)
   const photoInput = useRef<HTMLInputElement>(null)
-  const cwdRef = useRef(cwd)
-  useEffect(() => { cwdRef.current = cwd }, [cwd])
   useEffect(() => {
     return onUploadDone(item => { if (item.folder === cwdRef.current) setTick(n => n + 1) })
   }, [])
@@ -254,26 +378,36 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
     if (files.length && !upload) startUploads(cwd, files)
   }
 
-  const header = preview ? null : <header className="xp-head">
+  const reading = preview && !media ? preview : null
+  const sheetRow = sheet?.kind === 'row' ? sheet.row : null
+  const locked = !!sheetRow && (!!sheetRow.secret || inSecret(sheetRow.full))
+  // Under the open viewer the message could not be seen or used, so the viewer shows it.
+  const notice = <FileToast message={toast} className="xp-toast" onDone={hush} />
+  const header = <header className="xp-head">
     <button type="button" className="icon-button" aria-label="Parent folder" disabled={!parentOf(cwd) || cwd === '/'} onClick={() => { const up = parentOf(cwd); if (up) go(up) }}><ChevronLeft size={24} /></button>
-    <h1 className="xp-title">{folderName}</h1>
+    <h1 className="xp-title">{selecting ? folderName : <button type="button" className="xp-title-button" aria-haspopup="dialog" title="Go to another place" onClick={() => setSheet({ kind: 'places' })}><span>{folderName}</span><ChevronDown size={17} aria-hidden="true" /></button>}</h1>
     {selecting ? <button type="button" className="xp-text-button" onClick={endSelect}>Done</button> : <>
-      <button type="button" className="icon-button" aria-label="Search" aria-expanded={searchOpen} onClick={() => { setSearchOpen(!searchOpen); setQuery(''); setSearch('') }}><Search size={21} /></button>
+      <button type="button" className="icon-button" aria-label="Search" aria-expanded={searchOpen} onClick={() => { setSearchOpen(!searchOpen); setQuery(''); setSearch(''); setEverywhere(false) }}><Search size={21} /></button>
       <button type="button" className="icon-button" aria-label="View options" aria-haspopup="dialog" onClick={() => setSheet({ kind: 'view' })}><SlidersHorizontal size={20} /></button>
       <button type="button" className="xp-text-button" onClick={() => { setSelecting(true); setSelected([]) }}>Select</button>
     </>}
   </header>
 
-  return <section className="xp" aria-label="Files" inert={inert}>
-    {header}
-    {!preview && <>
+  return <section ref={rootRef} className="xp" aria-label="Files" inert={inert}>
+    {/* The list stays in place under a preview, so it keeps its scroll. */}
+    <div className="xp-main" inert={!!reading}>
+      {header}
       {searchOpen && <label className="xp-search">
         <Search size={16} aria-hidden="true" />
         <span className="xp-sr">Search files</span>
-        <input type="search" autoFocus value={query} placeholder={`Search in ${folderName}`} enterKeyHint="search" onChange={event => setQuery(event.target.value)}
+        <input type="search" autoFocus value={query} placeholder={`Search in ${everywhere ? 'Home' : folderName}`} enterKeyHint="search" onChange={event => setQuery(event.target.value)}
           onKeyDown={event => { if (event.key === 'Enter') { setSearch(query.trim()); event.currentTarget.blur() } }} />
       </label>}
-      {typing ? <div className="xp-path"><PathBar start={cwd} onOpen={openTyped} onClose={() => setTyping(false)} /></div>
+      {searchOpen && cwd !== '~' && <div className="xp-scope" role="group" aria-label="Search in">
+        <button type="button" className="xp-chip" aria-pressed={!everywhere} onClick={() => setEverywhere(false)}><span>{folderName}</span></button>
+        <button type="button" className="xp-chip" aria-pressed={everywhere} onClick={() => setEverywhere(true)}>All of Home</button>
+      </div>}
+      {searchOpen ? null : typing ? <div className="xp-path"><PathBar start={cwd} onOpen={openTyped} onClose={() => setTyping(false)} /></div>
       : <div className="xp-crumb-row">
         <nav ref={wheelSideways} className="xp-crumbs" aria-label="Path">
           {crumbs(cwd).map((crumb, at, all) => at === all.length - 1
@@ -288,11 +422,14 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
       </div>}
       <div className="xp-bar">
         <span className="xp-count" role="status">{selecting ? `${picked.length} selected` : !current ? (search ? 'Searching…' : <Bone w="4.5em" />)
-          : search ? `${shown.length}${current.data?.truncated ? '+' : ''} ${shown.length === 1 ? 'match' : 'matches'}` : `${items(shown.length)}${current.data?.truncated ? ' (first 5000)' : ''}`}</span>
+          : search ? `${shown.length}${current.data?.truncated || timedOut ? '+' : ''} ${shown.length === 1 ? 'match' : 'matches'}` : `${items(shown.length)}${current.data?.truncated ? ' (first 5000)' : ''}`}</span>
         {selecting ? <button type="button" className="xp-sort" onClick={() => setSelected(picked.length ? [] : shown.filter(row => !row.secret).map(row => row.full))}>{picked.length ? 'Clear' : 'Select all'}</button>
-          : !search && <button type="button" className="xp-sort" aria-label={`Sort: ${sort.label}. Tap to change.`} onClick={() => setStored(old => ({ ...old, sort: (old.sort + 1) % SORTS.length }))}><ArrowUpDown size={15} aria-hidden="true" />{sort.label}</button>}
+          : <span className="xp-bar-tools">
+            {!search && <button type="button" className="xp-sort" aria-label={`Sort: ${sort.label}`} aria-haspopup="dialog" onClick={() => setSheet({ kind: 'sort' })}><ArrowUpDown size={15} aria-hidden="true" />{sort.label}</button>}
+            <button type="button" className="icon-button" aria-label={stored.grid ? 'Show as a list' : 'Show as a grid'} onClick={() => setStored(old => ({ ...old, grid: !old.grid }))}>{stored.grid ? <List size={20} /> : <LayoutGrid size={19} />}</button>
+          </span>}
       </div>
-      <div className={`xp-list${selecting ? ' selecting' : ''}`} aria-busy={!current || current.attempt !== tick || undefined}>
+      <div ref={listRef} className={`xp-list${selecting ? ' selecting' : ''}`} aria-busy={!current || current.attempt !== tick || undefined}>
         {current?.error ? <div className="xp-empty" role="alert">
             <p>{current.error}</p>
             <div className="xp-empty-actions">
@@ -300,15 +437,15 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
               {cwd !== '~' && <button type="button" className="secondary" onClick={() => go('~')}>Go to Home</button>}
             </div>
           </div>
-          : <ul aria-label={search ? `Search results in ${folderName}` : `Contents of ${folderName}`}>
-            {shown.map(row => {
+          : <ul className={stored.grid ? 'xp-grid' : undefined} {...holdProps} aria-label={search ? `Search results in ${folderName}` : `Contents of ${folderName}`}>
+            {shown.slice(0, count).map(row => {
               const on = selected.includes(row.full)
-              return <li key={row.full} className={`xp-row${on ? ' on' : ''}${row.hidden || row.secret ? ' dim' : ''}`}>
+              return <li key={row.full} data-path={row.full} className={`${stored.grid ? 'xp-tile' : 'xp-row'}${on ? ' on' : ''}${row.hidden || row.secret ? ' dim' : ''}`}>
                 {selecting && <input type="checkbox" className="xp-check" aria-label={`Select ${row.name}`} checked={on} disabled={row.secret} onChange={() => toggle(row)} />}
                 <button type="button" className="xp-row-main" onClick={() => tap(row)}>
-                  <EntryIcon entry={row} />
+                  <Art row={row} size={stored.grid ? 40 : 24} />
                   <span className="xp-row-text">
-                    <span className="xp-name"><span>{row.name}</span>
+                    <span className="xp-name"><span><Marked text={row.name} query={search} /></span>
                       {row.secret && <Lock size={12} className="xp-lock" aria-label="Secret, read only" />}
                       {row.git && <span className="xp-git" title={gitText(row.git)} aria-label={gitText(row.git)}>{row.git}</span>}</span>
                     <span className="xp-meta">{[row.where, row.dir ? null : formatSize(row.size), formatModified(row.modified)].filter(Boolean).join(' · ')}</span>
@@ -318,8 +455,10 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
               </li>
             })}
           </ul>}
+        {!current?.error && count < shown.length && <div ref={moreRef} className="xp-list-more" />}
+        {timedOut && shown.length > 0 && <p className="xp-list-note">The search stopped after 5 seconds. Some folders were not searched.</p>}
         {!current && !search && <SkeletonRows count={8} label="Loading files" className="xp-skeleton" icon={24} />}
-        {current && !current.error && !shown.length && <p className="xp-empty">{search ? `Nothing in ${folderName} matches “${search}”.` : secretHere ? 'This folder is empty.' : 'This folder is empty. Tap + to upload.'}</p>}
+        {current && !current.error && !shown.length && <p className="xp-empty">{search ? timedOut ? `No match for “${search}” in the first 5 seconds. Search in a smaller folder.` : `Nothing in ${baseName(base)} matches “${search}”.` : secretHere ? 'This folder is empty.' : 'This folder is empty. Tap + to upload.'}</p>}
       </div>
       {!selecting && !secretHere && !upload && <button type="button" className="xp-fab" aria-label={`Add files or a folder to ${folderName}`} aria-haspopup="dialog" onClick={() => setSheet({ kind: 'add' })}><Plus size={26} /></button>}
       {selecting && <div className="xp-actionbar" role="toolbar" aria-label={`Actions for ${picked.length} selected`}>
@@ -329,10 +468,12 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
         <button type="button" disabled={!picked.length} onClick={() => setDialog({ kind: 'pick', mode: 'move', paths: picked.map(row => row.full) })}><FolderInput size={20} aria-hidden="true" />Move to</button>
         <button type="button" className="xp-act-danger" disabled={!picked.length} onClick={() => setDialog({ kind: 'delete', rows: picked })}><Trash2 size={20} aria-hidden="true" />Delete</button>
       </div>}
-    </>}
+    </div>
 
-    {preview && <Preview api={api} row={preview} repo={current?.data && 'repo' in current.data ? !!current.data.repo : undefined} addLabel={canAdd ? addLabel : null} onBack={() => setPreview(null)} onMore={() => setSheet({ kind: 'row', row: preview })}
-      onAdd={() => addToChat([preview.full])} onDownload={() => download([preview])} />}
+    {reading && <Preview api={api} row={reading} repo={data && 'repo' in data ? !!data.repo : undefined} addLabel={canAdd ? addLabel : null} onBack={() => setPreview(null)} onMore={() => setSheet({ kind: 'row', row: reading })}
+      onAdd={() => addToChat([reading.full])} onDownload={() => download([reading])} />}
+    <ImageViewer image={media} close={closeViewer} notice={notice} items={galleryMedia} onSelect={next => { const item = gallery.find(item => item.media.url === next.url); if (item) setPreview(item.row) }}
+      onAdd={canAdd && preview ? { label: addLabel, run: () => addToChat([preview.full]) } : undefined} onDetails={preview ? () => setSheet({ kind: 'row', row: preview }) : undefined} />
 
     {upload && <div className="xp-upload" role="status" aria-live="polite">
       <div className="xp-upload-text"><strong>Uploading {upload.count > 1 ? `${upload.index + 1} of ${upload.count}` : ''}</strong><span>{upload.name}</span></div>
@@ -349,35 +490,42 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
       <button type="button" onClick={() => { setSheet(null); setDialog({ kind: 'mkdir' }) }}><FolderPlus size={20} />New folder</button>
       <p className="hint xp-sheet-note">Uploads up to 2 GB each. A name in use gets a number, like “photo (2).jpg”.</p>
     </ActionSheet>}
+    {sheet?.kind === 'sort' && <ActionSheet title="Sort by" onClose={() => setSheet(null)}>
+      {SORT_ORDER.map(at => <button key={at} type="button" aria-pressed={at === stored.sort} onClick={() => { setSheet(null); scrolls.current.to = 0; setStored(old => ({ ...old, sort: at })) }}>{at === stored.sort ? <Check size={20} /> : <span className="xp-blank" />}{SORTS[at].label}</button>)}
+    </ActionSheet>}
+    {sheet?.kind === 'places' && <ActionSheet title="Go to" onClose={() => setSheet(null)}>
+      {[{ path: '~', label: 'Home', icon: <House size={20} /> },
+        ...pinned.filter(path => path !== '~').map(path => ({ path, label: baseName(path), icon: <Pin size={20} /> })),
+        ...[...new Map((places?.sessions ?? []).map(item => [item.cwd, item])).values()].filter(item => item.cwd !== '~' && !pinned.includes(item.cwd)).map(item => ({ path: item.cwd, label: baseName(item.cwd), icon: <MessageSquare size={20} /> })),
+      ].map(item => <button key={item.path} type="button" aria-current={item.path === cwd ? 'page' : undefined} onClick={() => { setSheet(null); if (item.path !== cwd) go(item.path) }}>{item.icon}<span className="xp-place"><span>{item.label}</span><small>{item.path}</small></span></button>)}
+      <p className="hint xp-sheet-note">Pinned folders first, then the folders of your open chats. Pin a folder from its ⋯ menu.</p>
+    </ActionSheet>}
     {sheet?.kind === 'view' && <ActionSheet title="View" onClose={() => setSheet(null)}>
       <label className="switch-row"><span><strong>Hidden files</strong><small>Show names that start with a dot.</small></span>
         <input type="checkbox" role="switch" checked={hidden} onChange={event => setStored(old => ({ ...old, hidden: event.target.checked }))} /></label>
       <label className="switch-row"><span><strong>Secret folders</strong><small>{secrets.on ? `Read only. Turns off in ${minutesLeft} min.` : 'Folders such as .ssh and .config, and files such as .env. Read only, for 10 minutes.'}</small></span>
         <input type="checkbox" role="switch" checked={secrets.on} onChange={event => void switchSecrets(event.target.checked)} /></label>
+      <button type="button" onClick={() => { setSheet(null); reload() }}><RotateCw size={20} />Refresh</button>
     </ActionSheet>}
-    {sheet?.kind === 'row' && (() => {
-      const row = sheet.row
-      const close = () => setSheet(null)
-      const run = (action: () => void) => () => { close(); action() }
-      const locked = !!row.secret || inSecret(row.full)
-      return <ActionSheet title={row.name} sub={row.full} onClose={close}>
-        {!(preview && preview.full === row.full) && <button type="button" onClick={run(() => open(row))}>{row.dir ? <Folder size={20} /> : <File size={20} />}{row.dir ? 'Open' : 'Preview'}</button>}
-        {!locked && canAdd && <button type="button" title={addLabel} onClick={run(() => addToChat([row.full]))}><MessageSquarePlus size={20} /><span className="xp-action-label">{addLabel}</span></button>}
+    {sheetRow && <ActionSheet title={sheetRow.name} sub={sheetRow.full} onClose={() => setSheet(null)}>
+        {!(preview && preview.full === sheetRow.full) && <button type="button" onClick={() => { setSheet(null); open(sheetRow) }}>{sheetRow.dir ? <Folder size={20} /> : <File size={20} />}{sheetRow.dir ? 'Open' : 'Preview'}</button>}
+        {!!search && <button type="button" onClick={() => { setSheet(null); go(parentOf(sheetRow.full) ?? '~') }}><FolderOpen size={20} />Show in its folder</button>}
+        {!locked && canAdd && <button type="button" title={addLabel} onClick={() => { setSheet(null); addToChat([sheetRow.full]) }}><MessageSquarePlus size={20} /><span className="xp-action-label">{addLabel}</span></button>}
         {!locked && <>
-          <button type="button" onClick={run(() => setDialog({ kind: 'rename', row }))}><Pencil size={20} />Rename</button>
-          <button type="button" onClick={run(() => void duplicate(row))}><CopyPlus size={20} />Duplicate</button>
-          <button type="button" onClick={run(() => setDialog({ kind: 'pick', mode: 'move', paths: [row.full] }))}><FolderInput size={20} />Move to…</button>
+          <button type="button" onClick={() => { setSheet(null); setDialog({ kind: 'rename', row: sheetRow }) }}><Pencil size={20} />Rename</button>
+          <button type="button" onClick={() => { setSheet(null); void duplicate(sheetRow) }}><CopyPlus size={20} />Duplicate</button>
+          <button type="button" onClick={() => { setSheet(null); setDialog({ kind: 'pick', mode: 'move', paths: [sheetRow.full] }) }}><FolderInput size={20} />Move to…</button>
         </>}
-        <button type="button" onClick={run(() => void copyPath(row.full))}><ClipboardCopy size={20} />Copy path</button>
-        {!locked && !row.dir && onPin && <button type="button" title={onPin.label} onClick={run(() => onPin.run(row.full))}><BookMarked size={20} /><span className="xp-action-label">{onPin.label}</span></button>}
+        <button type="button" onClick={() => { setSheet(null); void copyPath(sheetRow.full) }}><ClipboardCopy size={20} />Copy path</button>
+        {!locked && sheetRow.dir && places && <button type="button" onClick={() => { setSheet(null); void setPins(pinned.includes(sheetRow.full) ? pinned.filter(path => path !== sheetRow.full) : [...pinned, sheetRow.full]) }}>{pinned.includes(sheetRow.full) ? <PinOff size={20} /> : <Pin size={20} />}{pinned.includes(sheetRow.full) ? 'Unpin from Go to' : 'Pin to Go to'}</button>}
+        {!locked && !sheetRow.dir && onPin && <button type="button" title={onPin.label} onClick={() => { setSheet(null); onPin.run(sheetRow.full) }}><BookMarked size={20} /><span className="xp-action-label">{onPin.label}</span></button>}
         {!locked && <>
-          <button type="button" onClick={run(() => download([row]))}><Download size={20} />{row.dir ? 'Download as zip' : 'Download'}</button>
+          <button type="button" onClick={() => { setSheet(null); download([sheetRow]) }}><Download size={20} />{sheetRow.dir ? 'Download as zip' : 'Download'}</button>
           <hr />
-          <button type="button" className="danger-item" onClick={run(() => setDialog({ kind: 'delete', rows: [row] }))}><Trash2 size={20} />Delete</button>
+          <button type="button" className="danger-item" onClick={() => { setSheet(null); setDialog({ kind: 'delete', rows: [sheetRow] }) }}><Trash2 size={20} />Delete</button>
         </>}
         {locked && <p className="hint xp-sheet-note">Secret items are read only. Download, writes and “Add to chat” stay off.</p>}
-      </ActionSheet>
-    })()}
+      </ActionSheet>}
 
     {(dialog?.kind === 'rename' || dialog?.kind === 'mkdir') && <NameDialog title={dialog.kind === 'mkdir' ? 'New folder' : `Rename ${dialog.row.name}`} start={dialog.kind === 'mkdir' ? 'New folder' : dialog.row.name}
       action={dialog.kind === 'mkdir' ? 'Create' : 'Save'} onClose={() => setDialog(null)}
@@ -386,22 +534,23 @@ export function ExplorerPhone({ api, target, onTarget, chatName, onAddToChat, on
         else {
           const result = await write<{ path: string; name: string }>('files/rename', { path: dialog.row.full, name })
           if (preview?.full === dialog.row.full) setPreview({ ...preview, name: result.name, full: result.path })
-          finish(`Renamed to ${result.name}.`)
+          finish(`Renamed to ${result.name}.`, undoMove([{ from: dialog.row.full, path: result.path }]))
         }
       }} />}
     {dialog?.kind === 'delete' && <DeleteDialog rows={dialog.rows} onClose={() => setDialog(null)} onDone={(result, count) => {
-      if (preview && result.done.some(item => item.from === preview.full)) setPreview(null)
-      finish(result.failed.length ? `Moved ${result.done.length} of ${count} to the trash. ${result.failed[0].error}` : `Moved ${count === 1 ? dialog.rows[0].name : items(count)} to the trash.`)
+      leave(result.done)
+      finish(result.failed.length ? `Moved ${result.done.length} of ${count} to the trash. ${result.failed[0].error}` : `Moved ${count === 1 ? dialog.rows[0].name : items(count)} to the trash.`,
+        result.done.length ? undoWith('Restored', () => writes.restore(send, result.done)) : undefined)
     }} />}
     {dialog?.kind === 'zip' && <ZipDialog api={api} paths={dialog.paths} onClose={() => setDialog(null)} onStart={name => { setDialog(null); endSelect(); setToast(`Downloading ${name}.`) }} />}
     {dialog?.kind === 'pick' && <FolderPicker api={api} mode={dialog.mode} paths={dialog.paths} start={cwd} hidden={hidden} onClose={() => setDialog(null)}
       onDone={(result, to) => {
         const verb = dialog.mode === 'copy' ? 'Copied' : 'Moved'
-        if (dialog.mode === 'move' && preview && result.done.some(item => item.from === preview.full)) setPreview(null)
+        if (dialog.mode === 'move') leave(result.done)
         finish(result.failed.length ? `${verb} ${result.done.length} of ${dialog.paths.length} to ${baseName(to)}. ${result.failed[0].error}`
-          : `${verb} ${dialog.paths.length === 1 ? baseName(dialog.paths[0]) : items(dialog.paths.length)} to ${baseName(to)}.${leftOut(result.skipped?.secret)}`)
+          : `${verb} ${dialog.paths.length === 1 ? baseName(dialog.paths[0]) : items(dialog.paths.length)} to ${baseName(to)}.${leftOut(result.skipped?.secret)}`, dialog.mode === 'move' ? undoMove(result.done) : undefined)
       }} />}
-    {toast && <div className="toast app-toast xp-toast" role="status">{toast}</div>}
+    {!viewing && notice}
   </section>
 }
 type FileList_ = globalThis.FileList
@@ -440,7 +589,7 @@ function NameDialog({ title, start, action, onClose, onSave }: { title: string; 
   </dialog>
 }
 
-function DeleteDialog({ rows, onClose, onDone }: { rows: Row[]; onClose: () => void; onDone: (result: { done: { from: string }[]; failed: { path: string; error: string }[] }, count: number) => void }) {
+function DeleteDialog({ rows, onClose, onDone }: { rows: Row[]; onClose: () => void; onDone: (result: Trashed, count: number) => void }) {
   const host = useHost()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -448,12 +597,12 @@ function DeleteDialog({ rows, onClose, onDone }: { rows: Row[]; onClose: () => v
   const what = rows.length === 1 ? rows[0].name : items(rows.length)
   const run = async () => {
     setBusy(true); setError('')
-    try { onDone(await write('files/delete', { paths: rows.map(row => row.full) }), rows.length) } catch (failure) { setError(errorText(failure)); setBusy(false) }
+    try { onDone(await write<Trashed>('files/delete', { paths: rows.map(row => row.full) }), rows.length) } catch (failure) { setError(errorText(failure)); setBusy(false) }
   }
   return <dialog {...modal} className="sheet xp-sheet" aria-labelledby="xp-delete-title">
     <div className="confirm-box" role="alertdialog" aria-labelledby="xp-delete-title" aria-describedby="xp-delete-text">
       <h2 id="xp-delete-title">Delete {what}?</h2>
-      <p id="xp-delete-text">{rows.length === 1 ? 'It moves' : 'They move'} to the trash on {host}. You can restore {rows.length === 1 ? 'it' : 'them'} from a file manager’s trash.</p>
+      <p id="xp-delete-text">{rows.length === 1 ? 'It moves' : 'They move'} to the trash on {host}. You can undo this right after.</p>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="sheet-buttons"><button type="button" className="secondary" disabled={busy} onClick={onClose}>Cancel</button><button type="button" className="danger" disabled={busy} onClick={() => void run()}>{busy ? 'Moving…' : 'Move to trash'}</button></div>
     </div>

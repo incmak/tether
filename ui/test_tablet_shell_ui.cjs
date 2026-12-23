@@ -1206,6 +1206,13 @@ test('tablet rotation keeps the draft, the panel preference, and the saved bubbl
 
   await rail.getByRole('button', { name: 'Files', exact: true }).tap()
   await visible(page.getByRole('region', { name: 'Files', exact: true }))
+  // Files has controls down the whole right edge, so the agents bubble stays off it. The pinned chats stay.
+  await visible(page.locator('.app-shell > .side-pin-bubble'))
+  assert.equal(await bubbles.count(), 1)
+
+  await rail.locator('[data-ui=More]').tap()
+  await page.getByRole('menuitem', { name: 'Share' }).tap()
+  await visible(page.getByRole('region', { name: 'Share', exact: true }))
   await assertDocks({ width: 1200, height: 768, left: 60 })
   await toggle.tap()
   await visible(page.locator('#tablet-sessions'))
@@ -1218,10 +1225,6 @@ test('tablet rotation keeps the draft, the panel preference, and the saved bubbl
   await page.keyboard.press('Escape')
   await hidden(agents)
 
-  await rail.locator('[data-ui=More]').tap()
-  await page.getByRole('menuitem', { name: 'Share' }).tap()
-  await visible(page.getByRole('region', { name: 'Share', exact: true }))
-  await assertDocks({ width: 1200, height: 768, left: 60 })
   await bubbles.last().tap()
   const pins = page.getByRole('dialog', { name: 'Pinned chats' })
   await measureWhen(pins, ({ node }) => node.getBoundingClientRect().left >= 60)

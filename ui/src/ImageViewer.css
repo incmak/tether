@@ -29,11 +29,21 @@
 .viewer-thumbnails { display: flex; align-items: center; gap: 6px; min-width: 0; overflow-x: auto; padding: 4px; scrollbar-width: none; }
 .viewer-thumbnails::-webkit-scrollbar { display: none; }
 .image-viewer .viewer-thumbnail { position: relative; display: block; flex-shrink: 0; width: 44px; height: 48px; padding: 0; border: 0; border-radius: 5px; background: #ffffff0c; cursor: pointer; opacity: .5; outline: 2px solid transparent; outline-offset: 2px; -webkit-tap-highlight-color: transparent; }
+.image-viewer .viewer-thumbnail svg { display: block; margin: auto; color: var(--viewer-text); }
 .image-viewer .viewer-thumbnail::before { content: ""; position: absolute; inset: min(0px, calc((100% - 44px) / 2)) 0; }
 .image-viewer .viewer-thumbnail[aria-current="true"] { opacity: 1; outline-color: #f4f4f5; }
 .image-viewer .viewer-thumbnail img { width: 100%; height: 100%; object-fit: cover; border-radius: inherit; }
 @media (max-width: 480px) { .image-viewer .viewer-head { gap: 8px; padding-left: 12px; padding-right: 8px; } .viewer-actions { gap: 0; } .viewer-filmstrip { gap: 4px; } .viewer-footer { padding-top: 16px; padding-bottom: max(16px, env(safe-area-inset-bottom)); } }
 @media (max-height: 420px) { .image-viewer .viewer-head { padding-top: 4px; padding-bottom: 4px; } .viewer-footer { padding-top: 6px; padding-bottom: max(6px, env(safe-area-inset-bottom)); } .image-viewer .viewer-thumbnail { height: 36px; } }
+
+.viewer-sides { display: none; }
+@media (hover: hover) and (pointer: fine) {
+  .viewer-sides { display: contents; }
+  .image-viewer .viewer-side { position: absolute; top: 50%; left: 16px; z-index: 1; display: grid; place-items: center; width: 52px; height: 52px; margin-top: -26px; padding: 0; border: 0; border-radius: 50%; background: #16181bcc; color: var(--viewer-text); cursor: pointer; }
+  .image-viewer .viewer-side:last-child { left: auto; right: 16px; }
+  .image-viewer .viewer-side:hover { background: #2a2d32; }
+  .image-viewer .viewer-side:disabled { visibility: hidden; }
+}
 
 .viewer-track { position: relative; min-width: 100%; min-height: 100%; will-change: transform; }
 .viewer-slide { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }

@@ -179,6 +179,7 @@ class FilesTests(unittest.TestCase):
         self.assertEqual(state, {'on': True, 'expires_at': self.now + 600})
         listing = files.list_folder('~', hidden=True)
         self.assertEqual(listing['secrets'], state)
+        self.assertEqual(files.search('~', 'config')['secrets'], state)
         ssh = next(entry for entry in listing['entries'] if entry['name'] == '.ssh')
         self.assertTrue(ssh['secret'])
         self.assertIn('.env', self.names('~/proj'))
@@ -980,6 +981,31 @@ files.duplicate(sys.argv[1], sys.argv[2])
         self.assertEqual(files.delete(['~/proj/sub'])['done'][0]['trash_name'], 'sub')
         self.assertTrue((trash / 'files' / 'sub' / 'id_rsa').exists())  # moved with its folder, never read
 
+    def test_restore_undoes_a_delete(self):
+        trash = self.root / '.local' / 'share' / 'Trash'
+        moved = files.delete(['~/proj/app.py', '~/proj/sub'])['done']
+        result = files.restore(moved)
+        self.assertEqual(result, {'done': [{'from': '~/proj/app.py', 'path': '~/proj/app.py'},
+                                           {'from': '~/proj/sub', 'path': '~/proj/sub'}], 'failed': []})
+        self.assertTrue((self.root / 'proj' / 'app.py').exists())
+        self.assertTrue((self.root / 'proj' / 'sub' / 'id_rsa').exists())
+        self.assertEqual((list((trash / 'files').iterdir()), list((trash / 'info').iterdir())), ([], []))
+        self.assertIn('not in the trash', files.restore(moved)['failed'][0]['error'])
+
+    def test_restore_refuses_other_places_and_never_overwrites(self):
+        moved = files.delete(['~/proj/app.py'])['done']
+        name = moved[0]['trash_name']
+        for wrong in ('~/other.py', '~/.ssh/app.py', '~/../app.py'):
+            result = files.restore([{'from': wrong, 'trash_name': name}])
+            self.assertEqual((result['done'], len(result['failed'])), ([], 1), wrong)
+        self.assertEqual(files.restore([{'from': '~/proj/app.py', 'trash_name': '../info/x'}])['done'], [])
+        (self.root / 'proj' / 'app.py').write_text('newer')
+        self.assertIn('already here', files.restore(moved)['failed'][0]['error'])
+        self.assertEqual((self.root / 'proj' / 'app.py').read_text(), 'newer')
+        self.assertTrue((self.root / '.local' / 'share' / 'Trash' / 'files' / name).exists())
+        self.assertCode('invalid', files.restore, [])
+        self.assertCode('invalid', files.restore, [{'trash_name': name}])
+
     # ---- upload ----
 
     def test_upload_streams_in_chunks(self):
@@ -1205,6 +1231,30 @@ files.duplicate(sys.argv[1], sys.argv[2])
         self.assertNotIn('match-deep.txt', [hit['name'] for hit in result['hits']])
         self.assertEqual(result['hits'][0]['path'], '~/proj/match-00.txt')
         self.assertCode('invalid', files.search, '~', '')
+
+    def test_search_ranks_the_best_name_first(self):
+        deep = self.root / 'proj' / 'docs' / 'old'
+        deep.mkdir(parents=True)
+        for name in ('my-report.txt', 'unreported.txt', 'report', 'report 10.txt', 'report 2.txt'):
+            (self.root / 'proj' / 'docs' / name).write_text('')
+        (deep / 'report.md').write_text('')
+        names = lambda q: [hit['name'] for hit in files.search('~', q)['hits']]
+        self.assertEqual(names('report'), ['report', 'report.md', 'report 2.txt', 'report 10.txt', 'my-report.txt', 'unreported.txt'])
+        self.assertEqual(names('txt my'), ['my-report.txt'])  # every word, in any order
+        self.assertEqual(names('report*.txt'), ['report 2.txt', 'report 10.txt'])
+        self.assertEqual(names('old/rep'), ['report.md'])
+        self.assertEqual(names('[a'), [])
+        self.assertCode('invalid', files.search, '~', '   ')
+
+    def test_search_matches_accents_in_either_form(self):
+        (self.root / 'proj' / 're\u0301sume\u0301.pdf').write_text('')
+        self.assertEqual(len(files.search('~', 'r\u00e9sum\u00e9')['hits']), 1)
+
+    def test_names_sort_by_number(self):
+        for number in (10, 2, 1):
+            (self.root / 'proj' / ('shot %d.png' % number)).write_bytes(b'')
+        names = [entry['name'] for entry in files.list_folder('~/proj')['entries'] if entry['kind'] == 'image']
+        self.assertEqual(names, ['shot 1.png', 'shot 2.png', 'shot 10.png'])
 
     def test_places(self):
         prefs_sync.save({'files.pinned': ['~/proj', '~/gone', '~/.ssh', '~/../elsewhere']})

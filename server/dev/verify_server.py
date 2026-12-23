@@ -178,7 +178,8 @@ REFUSED = {
         # These act on files, uploads, or generated assets with no fixture.
         'app-identity', 'app-identity/generate', 'app-identity/upload', 'backgrounds/delete',
         'backgrounds/generate', 'backgrounds/upload', 'file-check', 'files/copy', 'files/delete',
-        'files/duplicate', 'files/mkdir', 'files/move', 'files/rename', 'files/save', 'files/secrets',
+        'files/duplicate', 'files/mkdir', 'files/move', 'files/rename', 'files/restore',
+        'files/save', 'files/secrets',
         'files/upload', 'layouts/delete', 'layouts/generate', 'layouts/save', 'office/open',
         'share/delete', 'share/rename', 'share/restore', 'share/thumb/{}', 'share/to-chat',
         'share/upload', 'share/uploads', 'share/uploads/{}', 'share/uploads/{}/cancel', 'upload',

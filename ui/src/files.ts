@@ -19,7 +19,7 @@ export interface FileEntry {
 }
 export interface SecretsWire { on: boolean; expires_at: number | null }
 export interface FileList { path: string; parent?: string | null; repo?: string | null; entries: FileEntry[]; truncated: boolean; secrets?: SecretsWire }
-export interface FileSearch { path: string; q?: string; hits: FileEntry[]; truncated: boolean; timed_out?: boolean }
+export interface FileSearch { path: string; q?: string; hits: FileEntry[]; truncated: boolean; timed_out?: boolean; secrets?: SecretsWire }
 export interface FileStat {
   path: string
   name?: string

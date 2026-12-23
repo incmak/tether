@@ -1483,7 +1483,8 @@ function App() {
   const showTabletChips = tablet && !!pane && !home && !phoneFiles && !share
   const showDesktopChips = !!view && desk.count === 1 && !zoomed && !home && !files && !share
   const showStatusChips = showTabletChips || showDesktopChips
-  const showAgentControl = !home && prefs.agentBubble && sessions.some(item => item.panes.some(p => p.agent !== 'shell'))
+  // The Files screens have controls down the whole right edge, where the bubble docks.
+  const showAgentControl = !home && !files && !phoneFiles && prefs.agentBubble && sessions.some(item => item.panes.some(p => p.agent !== 'shell'))
   const agentControl = (chip = false) => showAgentControl && <AgentBubble chip={chip} sessions={sessions} seen={prefs.seen} selected={readingId}
     onOpen={openPane} onMarkRead={markRead} onPage={() => setAgentsPage('list')} source={paneSource}
     onHide={() => { update(() => ({ agentBubble: false })); setNotice(`Agents ${chip ? 'chip' : 'bubble'} hidden. Turn it on in Settings › Appearance.`) }} />

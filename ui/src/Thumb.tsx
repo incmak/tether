@@ -13,7 +13,7 @@ export function Thumb({ sources, fallback }: { sources: string[]; fallback: Reac
   useEffect(() => {
     const image = ref.current
     if (!image) return
-    const watch = new IntersectionObserver(seen => setNear(seen[seen.length - 1].isIntersecting), { root: image.closest('.fx-content'), rootMargin: '200px' })
+    const watch = new IntersectionObserver(seen => setNear(seen[seen.length - 1].isIntersecting), { root: image.closest('.fx-content, .xp-list'), rootMargin: '200px' })
     watch.observe(image)
     // An image that leaves the page keeps loading until its src goes.
     return () => { watch.disconnect(); image.removeAttribute('src') }

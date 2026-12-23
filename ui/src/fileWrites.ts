@@ -23,9 +23,31 @@ export const writes = {
   copy: (api: Api, list: string[], to: string) => api<Transfer>('files/copy', { paths: list, to }),
   move: (api: Api, list: string[], to: string) => api<Transfer>('files/move', { paths: list, to }),
   trash: (api: Api, list: string[]) => api<Trashed>('files/delete', { paths: list }),
+  /** Take items back out of the trash. items: `done` from the trash call. */
+  restore: (api: Api, items: Trashed['done']) => api<Transfer>('files/restore', { items }),
   size: (api: Api, list: string[], signal?: AbortSignal) => api<SizeInfo>(`files/size?${pathQuery(list)}`, undefined, signal),
   /** A browser URL: the streamed zip. Call size first; errors come back as JSON before any bytes. */
   zipUrl: (list: string[]) => `/mobile/api/files/zip?${pathQuery(list)}`,
+}
+
+/** Undo a move or a rename: put the items back where they were, under their old names. Returns where they are now. */
+export async function putBack(api: Api, moved: Done[]): Promise<{ done: string[]; failed: Failed[] }> {
+  const folderOf = (path: string) => path.slice(0, path.lastIndexOf('/')) || '/'
+  const back: string[] = [], failed: Failed[] = []
+  for (const folder of new Set(moved.map(item => folderOf(item.from)))) {
+    const items = moved.filter(item => folderOf(item.from) === folder)
+    // A renamed item never left its folder: only its name goes back.
+    const away = items.filter(item => folderOf(item.path) !== folder)
+    const result = away.length ? await writes.move(api, away.map(item => item.path), folder) : { done: [], failed: [] }
+    failed.push(...result.failed)
+    const now = new Map(result.done.map(item => [item.from, item.path]))
+    for (const item of items) {
+      const path = away.includes(item) ? now.get(item.path) : item.path
+      const name = item.from.slice(item.from.lastIndexOf('/') + 1)
+      if (path) back.push(path.endsWith(`/${name}`) ? path : (await writes.rename(api, path, name)).path)
+    }
+  }
+  return { done: back, failed }
 }
 
 /** One line for a toast: what worked, what the server left out, and the first failure. */
