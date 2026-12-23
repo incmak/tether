@@ -172,12 +172,37 @@ class SmallImageTests(unittest.TestCase):
                 self.assertEqual(handler.respond.call_args.args[0], 404)
         self.assertFalse(self.thumbs.exists())
 
+    def test_tool_image_has_a_small_copy(self):
+        self.path.write_text('\n'.join(json.dumps(record) for record in (
+            {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 'read-1', 'name': 'Read', 'input': {}}]}},
+            {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 'read-1',
+                                                    'content': self.record['message']['content'][1:2]}]}})))
+        with patch.object(file_thumbs.image_shrink, 'thumbnail', return_value=self.webp) as make:
+            handler = self.get('/mobile/api/tool-image?id=read-1&n=0&size=small')
+        make.assert_called_once_with(b'first image', file_thumbs.CHAT_SIDE)
+        handler.respond.assert_called_once_with(200, self.webp, 'image/webp', 'private, max-age=86400')
+
+    def test_a_tab_without_a_transcript_answers_404(self):
+        for config in ({'id': '%1', 'agent': 'shell', 'cwd': '/tmp'}, {'id': '%1', 'agent': 'claude', 'transcript': None}):
+            self.config = config
+            for path in ('message-image?key=message-1', 'tool-image?id=read-1'):
+                for size in ('', '&size=small'):
+                    with self.subTest(agent=config['agent'], path=path, size=size):
+                        handler = self.get(f'/mobile/api/{path}&n=0{size}')
+                        self.assertEqual(handler.respond.call_args.args[0], 404)
+
     def test_uploaded_file_has_a_small_copy_and_other_files_do_not(self):
         picture = self.path.parent / 'shot.png'
         picture.write_bytes(b'picture')
+        for root, cache in ((self.path.parent, 'private, max-age=86400'), (self.path.parent / 'uploads', 'no-store')):
+            with self.subTest(cache=cache), patch.object(server.media_files, 'resolve', return_value=(picture.resolve(), 'image/png')), \
+                    patch.object(server, 'tab_folder', return_value='/'), patch.object(server.uploads, 'ROOT', root), \
+                    patch.object(file_thumbs.image_shrink, 'thumbnail', return_value=self.webp):
+                handler = self.get('/mobile/api/file?path=shot.png&size=small')
+                handler.respond.assert_called_once_with(200, self.webp, 'image/webp', cache)
         for kind, make, small in (('image/png', self.webp, True), ('image/png', None, False), ('application/pdf', self.webp, False)):
             with self.subTest(kind=kind, small=small), patch.object(server.media_files, 'resolve', return_value=(picture, kind)), \
-                    patch.object(server, 'tab_folder', return_value='/'), \
+                    patch.object(server, 'tab_folder', return_value='/'), patch.object(server.uploads, 'ROOT', self.path.parent), \
                     patch.object(file_thumbs.image_shrink, 'thumbnail', return_value=make):
                 picture.write_bytes(b'picture' + str(make).encode())
                 handler = self.get('/mobile/api/file?path=shot.png&size=small')

@@ -25,6 +25,7 @@ export function ChatPicture({ shot, open }: { shot: Shot; open: () => void }) {
   const ask = () => {
     const control = check.current = new AbortController()
     fetch(smallUrl(shot.url), { signal: control.signal }).then(answer => {
+      void answer.body?.cancel()
       if (control.signal.aborted) return
       if (answer.ok && !attempt) again()
       else setState(answer.status === 404 ? 'gone' : 'failed')
@@ -35,10 +36,10 @@ export function ChatPicture({ shot, open }: { shot: Shot; open: () => void }) {
   if (state === 'failed') return <li><button type="button" className="chat-picture-off" aria-label={`${shot.name} did not load. Try again`} onClick={again}>
     <RotateCw size={16} aria-hidden="true" /><span>{shot.name}</span><span>Tap to try again</span></button></li>
   return <li><button type="button" aria-label={`View ${shot.name}`} aria-busy={state === 'loading'} onClick={open}>
-    <div className="chat-picture">
+    <span className="chat-picture">
       <img key={attempt} src={smallUrl(shot.url)} alt="" loading="lazy" decoding="async" onLoad={() => setState('ready')} onError={ask} />
       {state === 'loading' && <span className="chat-picture-wait"><Spinner size={18} /></span>}
-    </div>
+    </span>
     <span>{shot.name}</span>
   </button></li>
 }

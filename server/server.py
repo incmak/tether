@@ -5131,8 +5131,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(404, {'error': str(exc)})
                     return
                 if query.get('size') == ['small'] and (data := small_file(found, kind)):
-                    # The chat asks for uploads only, and an upload's name has a random id: the file never changes.
-                    self.respond(200, data, 'image/webp', 'private, max-age=86400')
+                    # An upload's name has a random id, so that file never changes. Any other file can.
+                    fixed = found.is_relative_to(uploads.ROOT.resolve())
+                    self.respond(200, data, 'image/webp', 'private, max-age=86400' if fixed else 'no-store')
                     return
                 self.send_file(found, kind)
             elif path == '/mobile/api/worktree-info':

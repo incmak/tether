@@ -154,6 +154,8 @@ def image(config, identifier, index):
 def small_image(config, source, key, index):
     """The small copy of image() or message_image() (source) for the box in the chat: (media type, bytes).
     A kept copy needs no search of the transcript, which can be hundreds of MB. The full picture when none can be made."""
+    if not config.get('transcript'):
+        return source(config, key, index)
     full = []
 
     def load():
@@ -174,7 +176,7 @@ def needle(identifier):
 
 def message_image(config, key, index):
     """Read a user image only from the selected Claude session's transcript."""
-    if config['agent'] != 'claude' or not isinstance(key, str) or not key:
+    if config['agent'] != 'claude' or not config.get('transcript') or not isinstance(key, str) or not key:
         raise ValueError('That image is no longer available.')
     wanted = needle(key)
     with open(config['transcript'], 'rb') as stream:
@@ -206,6 +208,8 @@ def find(config, identifier, *, allow_sidechain=False):
     if not identifier:
         raise ValueError('Choose a tool call.')
     call, result = None, None
+    if not config.get('transcript'):  # a tab that went back to its shell
+        raise ValueError('Tool call is no longer available.')
     wanted = needle(identifier)
     with open(config['transcript'], 'rb') as stream:
         for line in stream:
