@@ -1053,6 +1053,30 @@ class SubmitTimingTests(unittest.TestCase):
                          {'delivered': True})
         self.assertEqual(len(self.enters), 1)
 
+    def test_user_command_records_confirm_a_command(self):
+        # Claude 2.1.357 writes /compact, /model and skills as user records; a skill starts with <command-message>.
+        for message, content in (
+                ('/compact', '<command-name>/compact</command-name>\n            <command-message>compact'
+                             '</command-message>\n            <command-args></command-args>'),
+                ('/doctor prompt-audit', '<command-message>doctor</command-message>\n<command-name>/doctor'
+                                         '</command-name>\n<command-args>prompt-audit</command-args>')):
+            with self.subTest(message=message):
+                self.reset_pane('claude')
+                record = {'type': 'user', 'message': {'role': 'user', 'content': content}}
+                self.assertEqual(self.submit_without_a_box_after_enter(message, record), {'delivered': True})
+                for wrong in ({'type': 'user', 'message': {'role': 'assistant', 'content': content}},
+                              {'type': 'system', 'subtype': 'informational', 'content': content}):
+                    self.reset_pane('claude')
+                    with self.assertRaises(terminal.DeliveryUncertain):
+                        self.submit_without_a_box_after_enter(message, wrong)
+
+    def test_a_late_paste_with_no_record_answers_before_the_chat_times_out(self):
+        self.paste_delay = terminal.PASTE_BUDGET - .1
+        with self.assertRaises(terminal.DeliveryUncertain):
+            self.submit_without_a_box_after_enter('Where to watch', None)
+        self.assertEqual(len(self.enters), 1)
+        self.assertLessEqual(self.clock.now, terminal.SEND_BUDGET + .1)
+
     def test_plain_message_with_the_box_gone_is_confirmed_from_the_transcript(self):
         record = {'type': 'user', 'message': {'role': 'user', 'content': 'Where to watch'}}
         self.assertEqual(self.submit_without_a_box_after_enter('Where to watch', record), {'delivered': True})

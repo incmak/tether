@@ -296,7 +296,7 @@ class Claude21346LongDraftTests(unittest.TestCase):
 
         # A non-matching enqueue must not confirm delivery.
         pane_bad = FakeClaudePane(ansi, on_enter=lambda: self.append_user_record(msg + ' edited', queued=True))
-        clock = iter([0, 0, 0, 0, 0, 6, 12])
+        clock = iter([0] * 7 + [6, 12])  # submit reads the clock 7 times up to the transcript check
         with patch.object(terminal.time, 'monotonic', side_effect=lambda: next(clock, 12)):
             with self.assertRaises(terminal.DeliveryUncertain):
                 terminal.submit(self.entry, msg, pane_bad.run)
@@ -418,7 +418,7 @@ class Claude21346LongDraftTests(unittest.TestCase):
 
         # Empty first capture (timed out wait_for_draft) then #11 on second capture also refuses.
         late = terminal.PASTE_BUDGET + .05
-        clock = iter([0.0])
+        clock = iter([0.0, 0.0])
         with patch.object(terminal.time, 'monotonic', side_effect=lambda: next(clock, late)):
             pane_late = FakeClaudePane([load_ansi('empty'), ansi11], stamp='0\n', clients='',
                                        on_enter=lambda: self.append_user_record(real_msg))
@@ -558,7 +558,7 @@ class Claude21346LongDraftTests(unittest.TestCase):
                 self.transcript.write_text('')
                 proof = {}
                 pane = FakeClaudePane(screen, on_enter=writer)
-                clock = iter([0, 0, 0, 0, 0, 6, 12])
+                clock = iter([0] * 7 + [6, 12])  # submit reads the clock 7 times up to the transcript check
                 with patch.object(terminal.time, 'monotonic', side_effect=lambda: next(clock, 12)):
                     with self.assertRaises(terminal.DeliveryUncertain):
                         terminal.submit(entry, text, pane.run, proof=proof)
