@@ -85,6 +85,7 @@ async function main() {
         }
         return route.fulfill({ json: responses[endpoint] ?? {} })
       }
+      if (url.pathname === '/blank') return route.fulfill({ contentType: 'text/html', body: '' })
       if (!url.pathname.startsWith('/chat/')) return route.fulfill({ status: 404 })
       const file = url.pathname === '/chat/' ? path.join(dist, 'index.html') : path.resolve(dist, '.' + url.pathname.slice('/chat'.length))
       assert.ok(file.startsWith(dist + path.sep))
@@ -97,7 +98,11 @@ async function main() {
         throw new Error(`Composer did not load. ${errors.join(' ')} ${(await page.locator('body').textContent()).slice(0, 400)}`, { cause: error })
       })
     }
-    const replacePending = async items => page.evaluate(items => localStorage.setItem('tether.pending', JSON.stringify(items)), items)
+    // Leave the app first. A running page keeps its queue in memory and saves it again over this change (B1606).
+    const replacePending = async items => {
+      await page.goto(`${origin}/blank`)
+      await page.evaluate(items => localStorage.setItem('tether.pending', JSON.stringify(items)), items)
+    }
     const readPending = async () => page.evaluate(() => JSON.parse(localStorage.getItem('tether.pending') || '{}'))
 
     await open()
