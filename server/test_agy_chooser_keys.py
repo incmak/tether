@@ -26,7 +26,7 @@ from test_agy_file_approval import REVIEW_SCREEN, ChooserHarness, after_down, sc
 
 
 FIXTURES = Path(__file__).with_name('fixtures')
-# The 4-row command chooser as agy drew it, from 1.5.22 to 1.6.2. At 50 columns rows 2 and 3 wrap.
+# The 4-row command chooser as agy drew it, from 1.5.22 to 1.6.3. At 50 columns rows 2 and 3 wrap.
 COMMANDS = {
     '1.5.22 120': FIXTURES / 'antigravity_1.5.22_working' / 'approval_command.ansi',
     '1.5.25 120': FIXTURES / 'antigravity_1.5.25_approval' / 'command_120.ansi',
@@ -46,6 +46,8 @@ COMMANDS = {
     '1.6.1 four 50': FIXTURES / 'antigravity_1.6.1_approval' / 'command_four_50.ansi',
     '1.6.2 four 120': FIXTURES / 'antigravity_1.6.2_approval' / 'command_four_120.ansi',
     '1.6.2 four 50': FIXTURES / 'antigravity_1.6.2_approval' / 'command_four_50.ansi',
+    '1.6.3 four 120': FIXTURES / 'antigravity_1.6.3_approval' / 'command_four_120.ansi',
+    '1.6.3 four 50': FIXTURES / 'antigravity_1.6.3_approval' / 'command_four_50.ansi',
 }
 # The same chooser live on agy 1.5.30 after each Down (default mode, `sleep 2`): only the cursor mark moves. At 50
 # columns rows 2 and 3 wrap, and `capture-pane -e` pads the selected row's wrapped line; `-p` drops the padding.
@@ -82,7 +84,7 @@ def command_screens():
 def file_screens():
     for name in FILES:
         yield name, screen(name), terminal.AntigravityFileKeyRefused
-    for version in ('1.5.31', '1.5.32', '1.6.0', '1.6.1', '1.6.2'):  # the same file chooser
+    for version in ('1.5.31', '1.5.32', '1.6.0', '1.6.1', '1.6.2', '1.6.3'):  # the same file chooser
         for name in ('create_120', 'create_50'):
             yield f'{version} {name}', plain(FIXTURES / f'antigravity_{version}_approval' / f'{name}.ansi'), \
                 terminal.AntigravityFileKeyRefused
