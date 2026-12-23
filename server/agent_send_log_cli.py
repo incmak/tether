@@ -5,18 +5,18 @@ import subprocess
 import sys
 
 UNIT = 'tether.service'
-# server._log_failed_send, watches.Runner._wake, and the chat request's own refusal.
-FAILED = re.compile(r'Send to %\d+ .* failed after |Watch W\d+ alert not sent to %\d+ |/mobile/api/message refused: ')
+# server._log_failed_send, watches.Runner._wake, and refusals before the terminal: chat messages, agent sends.
+FAILED = re.compile(r'Send to %\d+ .* failed after |Watch W\d+ alert not sent to %\d+ |/mobile/api/(?:message|agent-tab) refused: ')
 
 
 def failures(lines, pane=None):
-    """The failed-send lines, for one pane when given. A chat refusal line names no pane, so --pane leaves it out."""
+    """The failed-send lines, for one pane when given. A request refusal line names no pane, so --pane leaves it out."""
     return [line for line in lines if FAILED.search(line)
             and (pane is None or re.search(rf' to {re.escape(pane)}(?!\d)', line))]
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, epilog='A chat refusal line names no tab, so --pane leaves it '
+    parser = argparse.ArgumentParser(description=__doc__, epilog='A "/mobile/api/... refused" line names no tab, so --pane leaves it '
                                      'out; run without --pane to see those. Lines give the message length, not its text.')
     parser.add_argument('--pane', help='one tab, for example %%12')
     parser.add_argument('--since', default='today', help='a journalctl time, such as "2 hours ago" (default: today)')

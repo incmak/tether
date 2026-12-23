@@ -11,6 +11,7 @@ import terminal_input
 
 ALERT = 'Watch W76 alert not sent to %15 (failure 1, next try in 10s): DraftUnverified: x'
 REFUSED = '/mobile/api/message refused: DraftError: x'
+AGENT = '/mobile/api/agent-tab refused: DraftError: x'
 
 
 class SendLogTests(unittest.TestCase):
@@ -18,7 +19,7 @@ class SendLogTests(unittest.TestCase):
         with patch('sys.stderr', new_callable=io.StringIO) as journal:
             server._log_failed_send({'id': '%1564', 'agent': 'claude'}, 'hello', terminal_input.DraftUnverified(), 4.2)
         self.sent = journal.getvalue().strip()
-        self.lines = ['GET /mobile/api/message 200', self.sent, ALERT, REFUSED]
+        self.lines = ['GET /mobile/api/message 200', self.sent, ALERT, AGENT, REFUSED]
 
     def run_cli(self, *args, returncode=0, stderr=''):
         out, err = io.StringIO(), io.StringIO()
@@ -28,7 +29,7 @@ class SendLogTests(unittest.TestCase):
         return code, out.getvalue().splitlines(), err.getvalue()
 
     def test_shows_every_failed_send_as_the_server_writes_it(self):
-        self.assertEqual(self.run_cli(), (0, [self.sent, ALERT, REFUSED], ''))
+        self.assertEqual(self.run_cli(), (0, [self.sent, ALERT, AGENT, REFUSED], ''))
 
     def test_pane_matches_whole_ids_and_limit_keeps_the_newest(self):
         self.assertEqual(self.run_cli('--pane', '%15')[1], [ALERT])
