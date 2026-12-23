@@ -1,4 +1,4 @@
-// Two Tether windows in one browser: each keeps its own layout and chat, also after a reload; settings still sync; a new
+// Two Tether windows in one browser: each keeps its own layout and chat, also after a reload; a new
 // window starts from the last layout. The strip's Saved layouts button opens the sheet. All API requests use fixtures.
 const { strict: assert } = require('node:assert')
 const path = require('node:path')

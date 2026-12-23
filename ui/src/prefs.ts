@@ -812,6 +812,15 @@ function createPrefsSync(
     writeWindow(own)
   }
 
+  /** After the first request, also a failed or outdated one: keep what this browser has. A browser that never synced waits for the server. */
+  async function lockWindow() {
+    if (WINDOW_KEYS.every(key => key in own)) return
+    const snapshot = await read()
+    if (!active) return
+    display(snapshot)
+    if (snapshot.meta.synced) keepOwn(WINDOW_KEYS)
+  }
+
   function writeOwn(next = entries) {
     if (sealed) return false
     try {
@@ -1155,6 +1164,7 @@ function createPrefsSync(
           } catch { /* the next pull restores the reflected settings */ }
         }
       }
+      await lockWindow()
       return true
     } finally {
       busy = false
@@ -1208,7 +1218,7 @@ function createPrefsSync(
       const snapshot = await read()
       if (active) {
         display(snapshot)
-        keepOwn(['selected'])
+        keepOwn(['selected', 'panelSizes', 'panelsClosed'])  // The server never holds these.
       }
       send = SYNCED.some(key => {
         const pending = snapshot.pending[key]
@@ -1227,9 +1237,11 @@ function createPrefsSync(
       const stored = await requestStored()
       if (!active || sealed) return
       const result = await receive(stored, version)
+      await lockWindow()
       if (result.firstSync) await flush()
       else pendingTimer(result.snapshot, 400)
     } catch {
+      await lockWindow()
       if (previous) pendingTimer(previous, 400)
     }
   }

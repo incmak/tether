@@ -51,14 +51,15 @@ export const clashOf = (layouts: SavedLayout[], name: string, other?: string) =>
 /** The live pane for each saved tab, or undefined when the tab is closed. A thread finds its chat in any pane first:
  * tmux reuses pane ids after a restart, often in the same folder. Only then does a tab take the pane with its old id,
  * when the folder and agent still match (a tab with no thread yet, or a chat cleared since the save). A pane that now
- * holds another chat must also keep the saved name: else it is a new tab that reuses the id, and the saved tab is closed (B1245). */
+ * holds another chat must also have the saved name as its own name, not the agent name every unnamed tab shows: else it is
+ * a new tab that reuses the id, and the saved tab is closed (B1245). */
 export function matchTabs(tabs: SavedTab[], panes: Pane[]): (Pane | undefined)[] {
   const used = new Set<string>()
   const take = (pane: Pane | undefined) => { if (pane) used.add(pane.id); return pane }
   const byThread = tabs.map(tab => tab.thread ? take(panes.find(pane => pane.thread === tab.thread && !used.has(pane.id))) : undefined)
   return tabs.map((tab, at) => byThread[at] ?? take(panes.find(pane => pane.id === tab.pane && !used.has(pane.id)
     && (!tab.dir || pane.dir === tab.dir) && (!tab.agent || pane.agent === tab.agent)
-    && (!tab.thread || !pane.thread || (!!tab.name && tab.name === (paneTitle(pane) || pane.label))))))
+    && (!tab.thread || !pane.thread || (!!tab.name && tab.name === (pane.pane_name || pane.agent_name))))))
 }
 
 /** The saved tab for each pane of the layout. Tabs that Tether did not list at save time keep a bare entry. */
