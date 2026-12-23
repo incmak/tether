@@ -49,6 +49,13 @@ const BACK_TO_LIVE = '\x1b[<99;1;1M'  // a mouse report with a button that no mo
 
 const termWindow = (frame: HTMLIFrameElement | null) => frame?.contentWindow as (Window & { term?: TtydTerm }) | null | undefined
 
+// ttyd makes the terminal after it gets its token, so on a slow network that is long after the page loads.
+function withTerm(frame: HTMLIFrameElement, run: (win: Window, term: TtydTerm) => void) {
+  const win = termWindow(frame)
+  if (win?.term) run(win, win.term)
+  else if (frame.isConnected) setTimeout(() => withTerm(frame, run), 250)
+}
+
 // ttyd reports a lost connection only in its overlay, which hideResizeOverlay hides. After the loss it drops all input.
 function lostConnection(term: TtydTerm): 'reconnecting' | 'closed' | null {
   const text = term.element?.querySelector(':scope > div[style*="xx-large"]')?.textContent ?? ''
@@ -73,12 +80,8 @@ function terminalText(frame: HTMLIFrameElement, paneCols = 0): string | null {
 // The pane's own width arrives in the terminal title ("tether-pane 80x24", from pane_view on the server).
 // " back=12" at the end says that the view is scrolled up 12 lines.
 // Make the font smaller until the pane fits the phone. Below 9 px, keep 9 px and scroll sideways.
-function fitPane(frame: HTMLIFrameElement, box: HTMLElement, setWidth: (width: number | null) => void, paneCols: { current: number }, setBack: (lines: number) => void, tries = 20) {
-  const term = (frame.contentWindow as (Window & { term?: TtydTerm }) | null)?.term
-  if (!term?.onTitleChange || !term.fit) {  // ttyd makes the terminal a moment after the page loads
-    if (tries > 0 && frame.isConnected) setTimeout(() => fitPane(frame, box, setWidth, paneCols, setBack, tries - 1), 250)
-    return
-  }
+// onTitle: the pane is on screen, scrolled up this many lines.
+function fitPane(frame: HTMLIFrameElement, term: TtydTerm, box: HTMLElement, setWidth: (width: number | null) => void, paneCols: { current: number }, onTitle: (back: number) => void) {
   let cols = 0
   // grow: only a resized box may make the font bigger. A zoomed shell takes the terminal's width, so its title follows every
   // font change; if a title change could also grow the font, the two would chase each other (the 103x66 / 106x66 flicker).
@@ -98,7 +101,7 @@ function fitPane(frame: HTMLIFrameElement, box: HTMLElement, setWidth: (width: n
   }
   term.onTitleChange(title => {
     const match = /^tether-pane (\d+)x\d+(?: back=(\d+))?$/.exec(title)
-    if (match) setBack(Number(match[2] ?? 0))
+    if (match) onTitle(Number(match[2] ?? 0))
     if (match && Number(match[1]) !== cols) { cols = paneCols.current = Number(match[1]); fit(false) }
   })
   const resize = new ResizeObserver(() => fit(true))
@@ -106,14 +109,7 @@ function fitPane(frame: HTMLIFrameElement, box: HTMLElement, setWidth: (width: n
   frame.contentWindow?.addEventListener('pagehide', () => resize.disconnect(), { once: true })
 }
 
-// ttyd exposes the terminal a moment after the iframe loads, in every view.
-function attachDragSelect(frame: HTMLIFrameElement, paneCols: { current: number }, onCopied: () => void, tries = 20) {
-  const win = frame.contentWindow as (Window & { term?: TtydTerm }) | null
-  const term = win?.term
-  if (!win || !term) {
-    if (tries > 0 && frame.isConnected) setTimeout(() => attachDragSelect(frame, paneCols, onCopied, tries - 1), 250)
-    return
-  }
+function attachDragSelect(win: Window, term: TtydTerm, paneCols: { current: number }, onCopied: () => void) {
   dragSelect(win, term as unknown as Parameters<typeof dragSelect>[1], () => paneCols.current, onCopied)
   installTerminalIme(win, term)
   touchScroll(win, term, data => terminalInput(term)?.(data))
@@ -138,7 +134,6 @@ export function LiveTerminal({ paneId, onChat, shell = false, fixed = false, onI
   const [attempt, setAttempt] = useState(0)
   const [pasteHint, setPasteHint] = useState('')
   const [width, setWidth] = useState<number | null>(null)
-  const view = 'pane'  // one pane per tmux window: no window view, no zoom switch
   const arg = fixed ? paneId : 'z' + paneId
   const box = useRef<HTMLDivElement>(null)
   const frame = useRef<HTMLIFrameElement>(null)
@@ -154,13 +149,15 @@ export function LiveTerminal({ paneId, onChat, shell = false, fixed = false, onI
     const timer = setTimeout(() => setKeyError(''), 5000)
     return () => clearTimeout(timer)
   }, [keyError])
+  // The terminal that has shown its pane. Before that, ttyd's socket is not open and ttyd drops all input without a word.
+  const connected = useRef<TtydTerm | null>(null)
   const hadFocus = useRef(false)  // the terminal had the focus when the press on the row began
   const terminalHasFocus = () => document.activeElement === frame.current &&
     !!termWindow(frame.current)?.document.activeElement?.matches('.xterm-helper-textarea')
   const focusTerminal = () => { const win = termWindow(frame.current); win?.focus(); win?.term?.focus() }
   const send = (data: string) => {
     const term = termWindow(frame.current)?.term, input = terminalInput(term), lost = term && lostConnection(term)
-    if (input && !lost) { input(data); setKeyError(''); return true }
+    if (input && !lost && term === connected.current) { input(data); setKeyError(''); return true }
     setKeyError(`Not sent. The terminal ${lost === 'closed' ? 'was disconnected' : lost ? 'is reconnecting' : 'is still connecting'}.`)
     if (lost === 'closed') { setStatus('checking'); setAttempt(attempt + 1) }  // load it again: a phone has no other way back
     return false
@@ -238,11 +235,14 @@ export function LiveTerminal({ paneId, onChat, shell = false, fixed = false, onI
           setPasteHint('Use ⌘V to paste from your Mac.')
         }, true)
         paneCols.current = 0
-        if (box.current && (shell || view === 'pane')) fitPane(event.currentTarget, box.current, setWidth, paneCols, setBack)
-        attachDragSelect(event.currentTarget, paneCols, () => {
-          setDragCopied(true)
-          if (copyTimer.current !== null) clearTimeout(copyTimer.current)
-          copyTimer.current = setTimeout(() => setDragCopied(false), 2000)
+        const loaded = event.currentTarget
+        withTerm(loaded, (win, term) => {
+          if (box.current) fitPane(loaded, term, box.current, setWidth, paneCols, lines => { connected.current = term; setBack(lines) })
+          attachDragSelect(win, term, paneCols, () => {
+            setDragCopied(true)
+            if (copyTimer.current !== null) clearTimeout(copyTimer.current)
+            copyTimer.current = setTimeout(() => setDragCopied(false), 2000)
+          })
         })
       }} />
       {/* A wrapped view: a long URL wraps on screen and still copies as one line. */}

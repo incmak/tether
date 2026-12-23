@@ -37,7 +37,8 @@ function fakeSocket() {
       super()
       window.say = text => this.dispatchEvent(new MessageEvent('message', { data: new TextEncoder().encode('0' + text).buffer }))
       window.drop = code => this.dispatchEvent(new CloseEvent('close', { code }))
-      queueMicrotask(() => { this.readyState = 1; this.dispatchEvent(new Event('open')) })
+      window.connect = () => { this.readyState = 1; this.dispatchEvent(new Event('open')) }
+      if (!parent.slow) queueMicrotask(window.connect)
     }
     send(data) {
       const text = new TextDecoder().decode(data)
@@ -168,6 +169,21 @@ async function touchCases(page, width) {
   await terminal(page).evaluate(() => window.drop(1000))
   await key(page, 'Up').tap()
   await page.getByText('Not sent. The terminal was disconnected.').waitFor()
+  await ready(page)
+  await key(page, 'Up').tap()
+  assert.equal(await sent(page), '\x1b[A')
+  assert.equal(await page.locator('.terminal-key-error').textContent(), '')
+
+  // On a slow network the terminal is on the page before its token and its socket. A press in that time is not lost in silence.
+  await page.evaluate(() => { window.slow = true })
+  await page.route('**/terminal/live/token', async route => { await new Promise(done => setTimeout(done, 5500)); await route.fulfill({ json: { token: '' } }) })
+  await terminal(page).evaluate(() => window.drop(1000))
+  await key(page, 'Up').tap()
+  await page.getByText('Not sent. The terminal was disconnected.').waitFor()
+  await page.waitForFunction(() => document.querySelector('iframe.live-terminal')?.contentWindow?.connect, null, { timeout: 15000 })
+  await key(page, 'Up').tap()
+  await page.getByText('Not sent. The terminal is still connecting.').waitFor()
+  await terminal(page).evaluate(() => window.connect())
   await ready(page)
   assert.equal(await sent(page), '')
   await key(page, 'Up').tap()
