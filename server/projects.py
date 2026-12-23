@@ -895,6 +895,7 @@ def _render(pid, settings, home, group=None, backlog_project=None, *, group_rev=
              'only if the user names them.\n'
              f'- Reminders ("remind me", "follow up on <day>"): `{reminder} add "text" --at "YYYY-MM-DD HH:MM"` (Tether time zone).\n'
              '- Times like `in 2h` and `tomorrow 10:00` also work. Use `list`, `done R3`, `snooze R3 --until "in 2h"`, or `--help` for repeats.\n'
+             f'- A message, watch alert or review request did not reach a tab: `{paths.agent_cli("agent_send_log_cli.py")} --pane %N` shows why.\n'
              '- `tether tools` lists all Tether agent commands.\n')
     waiting = []
     if backlog_project is not None:
