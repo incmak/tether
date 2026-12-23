@@ -59,20 +59,35 @@ function plainPaths(text: string) {
   return found
 }
 
-type Node = { type: string; value?: string; url?: string; children?: Node[]; data?: { hProperties?: Record<string, string> } }
+type Node = { type: string; value?: string; url?: string; identifier?: string; children?: Node[]; data?: { hProperties?: Record<string, string> } }
 // Remark plugin: turn file paths in plain text into links that Link (below) opens in Tether, and preserve
-// markdown [label](file:///...) links in data-path before react-markdown's defaultUrlTransform strips file:// to "".
+// markdown [label](file:///...) and [label][ref] links in data-path before react-markdown's defaultUrlTransform strips file:// to "".
 export function remarkPaths() {
+  const keep = (node: Node, url: string) => {
+    node.data = { ...node.data, hProperties: { ...node.data?.hProperties, 'data-path': url } }
+  }
+  // The file:// target of each [ref]: definition. As in Markdown, the first definition of a name wins.
+  const definitions = (node: Node, found = new Map<string, string>()) => {
+    if (node.type === 'definition' && node.identifier && !found.has(node.identifier)) found.set(node.identifier, node.url?.trim() ?? '')
+    node.children?.forEach(child => definitions(child, found))
+    return found
+  }
+  let targets = new Map<string, string>()
   const walk = (node: Node) => {
     if (node.type === 'link') {
       const url = typeof node.url === 'string' ? node.url.trim() : ''
       if (FILE_URL.test(url)) {
-        node.data = { ...node.data, hProperties: { ...node.data?.hProperties, 'data-path': url } }
+        keep(node, url)
         node.url = '#'
       }
       return
     }
-    if (!node.children || node.type === 'linkReference') return
+    if (node.type === 'linkReference') {
+      const url = targets.get(node.identifier ?? '') ?? ''
+      if (FILE_URL.test(url)) keep(node, url)
+      return
+    }
+    if (!node.children) return
     node.children = node.children.flatMap(child => {
       if (child.type !== 'text' || !child.value) { walk(child); return [child] }
       const found = plainPaths(child.value)
@@ -88,7 +103,7 @@ export function remarkPaths() {
       return parts
     })
   }
-  return (tree: Node) => walk(tree)
+  return (tree: Node) => { targets = definitions(tree); walk(tree) }
 }
 
 export const MediaOpener = createContext<((path: string, kind: Kind, line?: number) => void) | null>(null)

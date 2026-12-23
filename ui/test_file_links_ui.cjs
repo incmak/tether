@@ -24,7 +24,8 @@ createRoot(document.getElementById('root')!).render(w.friday
     <TextMessagePartProvider text={w.reply}><Markdown /></TextMessagePartProvider></MediaOpener.Provider></FilePane.Provider>)
 `
 const REPLY = ['[foo.png](file:///path/to/foo.png)', '[bar.ts](file:///path/to/bar.ts#L12-L20)', '[spaced.md](file:///path/to/my%20notes%232.md)',
-  '[site](https://example.com/)'].join('\n\n')
+  '[site](https://example.com/)', '[full ref][X]', '[short]', '[web ref][w]',
+  '[x]: file:///path/to/ref.ts#L4\n[x]: file:///path/to/second.ts\n[short]: file:///path/to/short.md\n[w]: https://example.org/'].join('\n\n')
 
 async function main() {
   const code = esbuild.buildSync({ stdin: { contents: ENTRY, resolveDir: path.join(__dirname, 'src'), loader: 'tsx', sourcefile: 'file-links-harness.tsx' },
@@ -53,16 +54,18 @@ async function main() {
     }
 
     await show(false)
-    for (const name of ['foo.png', 'bar.ts', 'spaced.md']) await page.getByText(name, { exact: true }).click()
+    for (const name of ['foo.png', 'bar.ts', 'spaced.md', 'full ref', 'short']) await page.getByText(name, { exact: true }).click()
     assert.deepEqual(await page.evaluate(() => window.opened.map(([path, kind, line]) => [path, kind, line ?? null])), [
-      ['/path/to/foo.png', 'image', null], ['/path/to/bar.ts', 'text', 12], ['/path/to/my notes#2.md', 'text', null]])
+      ['/path/to/foo.png', 'image', null], ['/path/to/bar.ts', 'text', 12], ['/path/to/my notes#2.md', 'text', null],
+      ['/path/to/ref.ts', 'text', 4], ['/path/to/short.md', 'text', null]])
+    assert.equal(await page.getByText('web ref', { exact: true }).getAttribute('href'), 'https://example.org/')
     assert.equal(page.url(), 'http://fixture.invalid/chat/')
     assert.deepEqual([loads, popups], [1, 0])
 
     await show(true)
-    for (const name of ['foo.png', 'bar.ts']) await page.getByText(name, { exact: true }).click()
-    assert.equal(await page.locator('.friday-claude a').count(), 1, 'only the web link is a link')
-    assert.equal(await page.locator('.friday-claude a').getAttribute('href'), 'https://example.com/')
+    for (const name of ['foo.png', 'bar.ts', 'full ref']) await page.getByText(name, { exact: true }).click()
+    assert.deepEqual(await page.locator('.friday-claude a').evaluateAll(links => links.map(link => link.getAttribute('href'))),
+      ['https://example.com/', 'https://example.org/'], 'only the web links are links')
     assert.equal(page.url(), 'http://fixture.invalid/chat/')
     assert.deepEqual([loads, popups], [2, 0])
     console.log('File links: clicks open the viewer with path and line; no reload, no new tab; plain text on the Friday page')
