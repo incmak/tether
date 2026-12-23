@@ -130,6 +130,14 @@ async function main() {
           await page.keyboard.press('Escape')
           await menu.waitFor({ state: 'hidden' })
         }
+        // The only tab of a session shows the name that the search matched, not just its session.
+        await page.keyboard.press('Control+k')
+        const menu = page.locator('dialog.command-menu')
+        await menu.getByRole('combobox').fill('render farm')
+        const label = await menu.locator('.command-row.active .command-label').innerText()
+        check('⌘K shows the name of the only tab in a session', label === 'blender · Render farm', label)
+        await page.keyboard.press('Escape')
+        await menu.waitFor({ state: 'hidden' })
       }
       await search.fill('nothing like this')
       check(`${at} empty result says no match`, await root.getByText('No sessions or tabs match.').first().isVisible())

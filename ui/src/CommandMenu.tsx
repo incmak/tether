@@ -142,7 +142,9 @@ export function CommandMenu({ sessions, seen, selected, slots, commands, onPane,
         const first = matches.entries().next().value
         const reason = first ? `${ITEM_LINK_LABEL[first[1]]} ${first[0]}${matches.size > 1 ? ` +${matches.size - 1}` : ''}` : undefined
         const hint = [reason, stack, agentNames[pane.agent], state.label].filter(Boolean).join(' · ')
-        return { id: pane.id, group: 'Panes' as const, label: one ? session.name : `${session.name} · ${[paneTitle(pane), shownIndex(pane)].filter(Boolean).join(' ')}`, hint, key: at < 0 ? undefined : `⌥${at + 1}`, dot: state.kind, run: () => onPane(pane) }
+        // The only tab of a session shows its own name too, or a search for that name looks like a wrong result.
+        const plain = one && (shownIndex(pane) || paneTitle(pane) === session.name)
+        return { id: pane.id, group: 'Panes' as const, label: plain ? session.name : `${session.name} · ${[paneTitle(pane), shownIndex(pane)].filter(Boolean).join(' ')}`, hint, key: at < 0 ? undefined : `⌥${at + 1}`, dot: state.kind, run: () => onPane(pane) }
       })
       return one ? paneRows : [{ id: `session:${session.id}`, group: 'Panes' as const, label: session.name, hint: `Show all ${Math.min(4, session.panes.length)} tabs`, run: () => onSession(session) }, ...paneRows]
     })
