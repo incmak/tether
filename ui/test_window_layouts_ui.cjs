@@ -1,5 +1,5 @@
 // Two Tether windows in one browser: each keeps its own layout and chat, also after a reload; a new
-// window starts from the last layout. The strip's Saved layouts button opens the sheet. All API requests use fixtures.
+// window starts from the last layout, and Back does not undo that start (B1216). The strip's Saved layouts button opens the sheet. All API requests use fixtures.
 const { strict: assert } = require('node:assert')
 const path = require('node:path')
 const { getBrowser, prefsStore, emptyApiFixtures } = require('./browser_test_helper.cjs')
@@ -17,17 +17,21 @@ async function main() {
   const browser = await getBrowser()
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' })
   const prefs = prefsStore(), errors = []
-  const openWindow = async () => {
-    const page = await context.newPage()
+  // hold: a promise that the first prefs replies wait for.
+  const openWindow = async (from = context, store = prefs, hold = null) => {
+    const page = await from.newPage()
     page.setDefaultTimeout(15000)
     page.on('pageerror', error => errors.push(error.message))
     await page.routeWebSocket('**/*', socket => socket.close())
-    await page.route('**/*', route => {
+    await page.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url())
       if (url.pathname.endsWith('/sw.js')) return route.fulfill({ status: 404, body: '' })
       if (url.pathname.includes('/api/')) {
         const endpoint = url.pathname.split('/api/')[1]
-        if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
+        if (endpoint === 'prefs') {
+          await hold
+          return route.fulfill({ json: request.method() === 'GET' ? store.get() : store.post(request.postDataJSON()) })
+        }
         if (endpoint === 'saved-layouts') { return route.fulfill({ json: { layouts: [layout] } }) }
         if (request.method() !== 'GET') return route.fulfill({ json: { ok: true } })
         if (endpoint === 'stream') return route.fulfill({ status: 204, body: '' })
@@ -117,6 +121,43 @@ async function main() {
 
     const c = await openWindow()
     await settle(c, 'Beta', 'a new window starts from the last layout')
+
+    await context.close()  // The shared browser allows 3 tabs.
+
+    // B1216: the cache of a new window is behind the server, and its sessions load before the first prefs reply.
+    const desk = shown => ({ desktop: { sidebar: true, inbox: false }, active: '$a', desks: { $a: { count: shown.length, panes: shown, focus: 0 } } })
+    for (const [name, shown, want] of [['fewer windows', ['%1'], 'Alpha'], ['another tab in window 2', ['%1', '%3'], 'Alpha|Gamma']]) {
+      const other = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' })
+      try {
+        let reply
+        const late = await openWindow(other, prefsStore({ prefs: { layout: desk(shown) }, version: 5 }), new Promise(done => { reply = done }))
+        await settle(late, 'Alpha|Beta', 'the cached layout shows first')
+        reply()
+        await settle(late, want, 'the server layout replaces it')
+        const back = late.getByRole('button', { name: 'Back', exact: true })
+        assert.equal(await back.isEnabled(), false, `${name}: Back has nothing to undo`)
+        // A real change after it is a step, and Back returns to the server's layout, not to the cached one.
+        await choose(late, names[shown.length === 1 ? 1 : 0])
+        await late.waitForFunction(`(${read})() !== ${JSON.stringify(want)}`)
+        await back.click()
+        await settle(late, want, `${name}: Back undoes the real change only`)
+        assert.equal(await back.isEnabled(), false, `${name}: no step is left`)
+      } finally { await other.close() }
+    }
+    // A change made before the first reply is the person's own: it stays, and Back undoes it.
+    const early = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block' })
+    try {
+      let reply
+      const page = await openWindow(early, prefsStore({ prefs: { layout: desk(['%1', '%3']) }, version: 5 }), new Promise(done => { reply = done }))
+      await settle(page, 'Alpha|Beta')
+      await choose(page, names[0])
+      await settle(page, 'Alpha')
+      reply()
+      await page.waitForTimeout(1500)
+      await settle(page, 'Alpha', 'the early change stays')
+      await page.getByRole('button', { name: 'Back', exact: true }).click()
+      await settle(page, 'Alpha|Beta', 'Back undoes the early change')
+    } finally { await early.close() }
     assert.deepEqual(errors, [])
     console.log('ok window layouts')
   } finally { await context.close(); await browser.close() }

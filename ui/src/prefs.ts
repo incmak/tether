@@ -170,6 +170,9 @@ const USER_CONTENT = new Set<SharedKey>(['pinned', 'sidePins', 'order', 'paneOrd
 const WINDOW_KEYS = ['selected', 'layout', 'panelSizes', 'panelsClosed'] as const
 type WindowPrefs = Partial<Pick<Prefs, typeof WINDOW_KEYS[number]>>
 const WINDOW_KEY = 'tmux-chat.prefs.window'
+// Layouts that sync brought to this window, not the person: they are no step in its history (B1216).
+const syncedLayouts = new WeakSet<object>()
+export const layoutFromSync = (layout: Prefs['layout']) => syncedLayouts.has(layout)
 const PENDING_KEY = 'tmux-chat.prefs.pending'
 const REJECTED_KEY = 'tmux-chat.prefs.rejected'
 
@@ -797,6 +800,7 @@ function createPrefsSync(
     prefs.seen = mergeSeen(seen, prefs.seen)
     Object.assign(prefs, own)
     if (changedKeys(latest, prefs).length) {
+      if (prefs.layout !== latest.layout) syncedLayouts.add(prefs.layout)
       latest = prefs
       publish(prefs)
     }

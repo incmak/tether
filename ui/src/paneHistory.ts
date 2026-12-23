@@ -215,11 +215,13 @@ export function createWorkspaceHistory(persist = true) {
   }
   return {
     connect(deps: { show: (snap: Snap) => Snap | null; live: (id: string) => boolean }) { show = deps.show; live = deps.live },
-    /** What shows after a render. Returns how to write the browser entry: push a new one (with its stamp) or replace. */
-    observe(now: Shown | null): { push: boolean; at?: number } | null {
+    /** What shows after a render. Returns how to write the browser entry: push a new one (with its stamp) or replace.
+     * synced: the layout came from another window or device. It is the new baseline, not a step that Back undoes. */
+    observe(now: Shown | null, synced = false): { push: boolean; at?: number } | null {
       const before = shown
       shown = now
       if (!now || !before) return null
+      if (synced && before.desk === now.desk && before.screen === now.screen) return { push: false }
       const change = classify(before, now, live)
       if (change.kind === 'none') return { push: false }
       const at = stamp()

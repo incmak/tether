@@ -18,7 +18,7 @@ import type { PaneSource } from './slotDrop'
 import { goBack, goForward, reloadPage, setLocalNav, setPlace, setPlaceHandler, setSearchOpener, setViewOpener, useBackStep, useNavAvailability, type Place as NavPlace } from './backNav'
 import { createWorkspaceHistory, fitSnap, type Snap } from './paneHistory'
 import { BACK_KEY, FORWARD_KEY, isNavKey } from './navKeys'
-import { RECENT_MODES, recentModeChoice, usePrefs } from './prefs'
+import { RECENT_MODES, layoutFromSync, recentModeChoice, usePrefs } from './prefs'
 import { chatCache } from './chatCache'
 import { chatDraftKey, editDraft, mergeDraftText, restoreDraft } from './chatDrafts'
 import type { DraftEdit } from './chatDrafts'
@@ -681,16 +681,19 @@ function App() {
     guests: desk.guests?.filter(id => view.slots.includes(id)), cols: desk.cols, row: desk.row, panels: desk.panels,
   } : null
   const shownKey = shownSnap ? JSON.stringify(shownSnap) : ''
+  const seenLayout = useRef(prefs.layout)
   useEffect(() => {
     // Only the focused pane's mode request can delay recording its history.
     if (!historyScreen || (requestMode && requestMode !== appliedMode.current && targetsPane(requestMode, pane?.id))) return
     const snap: Snap | null = shownKey ? JSON.parse(shownKey) : null
-    const write = workspaceHistory.observe(snap ? { desk: snap.desk, screen: historyScreen, snap } : null)
+    const synced = seenLayout.current !== prefs.layout && layoutFromSync(prefs.layout)
+    seenLayout.current = prefs.layout
+    const write = workspaceHistory.observe(snap ? { desk: snap.desk, screen: historyScreen, snap } : null, synced)
     const last = previousPlace.current
     // Off the desktop workspace: a focus move between two windows that show is not an entry.
     const focusOnly = last.screen === historyScreen && last.pane !== pane?.id && !!last.pane && !!pane?.id && last.slots.includes(last.pane) && last.slots.includes(pane.id)
     setPlace({ pane: pane?.id, screen: historyScreen, snap: snap ?? undefined }, write ?? { push: !focusOnly }, write?.at)
-  }, [pane, historyScreen, requestMode, shownKey])
+  }, [pane, historyScreen, requestMode, shownKey, prefs.layout])
   useEffect(() => { if (historyScreen) previousPlace.current = { pane: pane?.id, screen: historyScreen, slots: view?.slots ?? [] } })
   // Show a stored layout (Back or Forward, or a saved layout). Closed tabs drop out; with none open, nothing changes.
   const showSnap = useRef<((snap: Snap) => Snap | null) | null>(null)
