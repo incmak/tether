@@ -1,4 +1,4 @@
-"""Small WebP copies of pictures for the Files explorer, kept on disk under paths.FILE_THUMBS.
+"""Small WebP copies of pictures for the Files explorer and the chat, kept on disk under paths.FILE_THUMBS.
 
 The caller (files.py) checks the path and opens the file. The name of a copy is a hash of the file's identity, its last
 change, its size and the wanted side, so a changed file gets a new copy and an old one is never served for it.
@@ -16,6 +16,7 @@ import image_shrink
 import paths
 
 SIDES = {'small': 256, 'large': 1024}
+CHAT_SIDE = 512  # a 132 px wide box in the chat, on a phone with 3 pixels per px; ui/src/ChatPicture.tsx has the same number
 VERSION = 1  # raise it when the encoder settings change
 CACHE_BYTES = 256 * 1024 * 1024
 PRUNE_EVERY = 200
@@ -33,6 +34,11 @@ _writes = 0
 
 def name_of(real, st, side):
     text = '\0'.join(map(str, (VERSION, side, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size, os.fspath(real))))
+    return hashlib.sha256(text.encode('utf-8', 'surrogateescape')).hexdigest()[:40]
+
+
+def chat_name(transcript, source, key, index):
+    text = '\0'.join(map(str, ('chat', VERSION, CHAT_SIDE, os.fspath(transcript), source, key, index)))
     return hashlib.sha256(text.encode('utf-8', 'surrogateescape')).hexdigest()[:40]
 
 

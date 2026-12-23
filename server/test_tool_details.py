@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import activity
 import agents
+import file_thumbs
 import server
 import tool_details as tools
 
@@ -119,6 +120,76 @@ class MessageImageTests(unittest.TestCase):
         with patch.object(server, 'choose') as choose:
             handler.do_GET()
             choose.assert_not_called()
+
+
+class SmallImageTests(unittest.TestCase):
+    """size=small: the box in the chat gets a small copy that Tether keeps."""
+
+    def setUp(self):
+        MessageImageTests.setUp(self)
+        self.thumbs = self.path.parent / 'thumbs'
+        patcher = patch.object(file_thumbs.paths, 'FILE_THUMBS', self.thumbs)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.webp = b'RIFF\x16\0\0\0WEBPVP8X\x0a\0\0\0\0\0\0\0\x0f\0\0\x0f\0\0'
+
+    def get(self, path):
+        handler = object.__new__(server.Handler)
+        handler.path = path
+        handler.deny = Mock(return_value=False)
+        handler.respond = Mock()
+        handler.send_file = Mock()
+        with patch.object(server, 'choose', return_value=self.config):
+            handler.do_GET()
+        return handler
+
+    def test_small_copy_is_made_once_and_then_needs_no_transcript_search(self):
+        url = '/mobile/api/message-image?key=message-1&n=1&size=small'
+        with patch.object(file_thumbs.image_shrink, 'thumbnail', return_value=self.webp) as make:
+            first = self.get(url)
+            make.assert_called_once_with(b'second image', file_thumbs.CHAT_SIDE)
+            self.path.write_text('')
+            second = self.get(url)
+            make.assert_called_once()
+        for handler in (first, second):
+            handler.respond.assert_called_once_with(200, self.webp, 'image/webp', 'private, max-age=86400')
+
+    def test_each_picture_has_its_own_copy(self):
+        with patch.object(file_thumbs.image_shrink, 'thumbnail', return_value=self.webp) as make:
+            for index in (0, 1):
+                self.get(f'/mobile/api/message-image?key=message-1&n={index}&size=small')
+        self.assertEqual([call.args[0] for call in make.call_args_list], [b'first image', b'second image'])
+
+    def test_full_picture_when_no_copy_can_be_made(self):
+        with patch.object(file_thumbs.image_shrink, 'thumbnail', return_value=None):
+            handler = self.get('/mobile/api/message-image?key=message-1&n=1&size=small')
+        handler.respond.assert_called_once_with(200, b'second image', 'image/jpeg', 'private, max-age=86400')
+
+    def test_missing_picture_is_404_and_leaves_no_copy(self):
+        for query in ('key=message-1&n=2', 'key=other&n=0', 'key=message-1&n=x'):
+            with self.subTest(query=query):
+                handler = self.get(f'/mobile/api/message-image?{query}&size=small')
+                self.assertEqual(handler.respond.call_args.args[0], 404)
+        self.assertFalse(self.thumbs.exists())
+
+    def test_uploaded_file_has_a_small_copy_and_other_files_do_not(self):
+        picture = self.path.parent / 'shot.png'
+        picture.write_bytes(b'picture')
+        for kind, make, small in (('image/png', self.webp, True), ('image/png', None, False), ('application/pdf', self.webp, False)):
+            with self.subTest(kind=kind, small=small), patch.object(server.media_files, 'resolve', return_value=(picture, kind)), \
+                    patch.object(server, 'tab_folder', return_value='/'), \
+                    patch.object(file_thumbs.image_shrink, 'thumbnail', return_value=make):
+                picture.write_bytes(b'picture' + str(make).encode())
+                handler = self.get('/mobile/api/file?path=shot.png&size=small')
+                if small:
+                    handler.respond.assert_called_once_with(200, self.webp, 'image/webp', 'private, max-age=86400')
+                else:
+                    handler.send_file.assert_called_once_with(picture, kind)
+
+    def test_an_id_that_json_can_escape_is_still_found(self):
+        self.record['uuid'] = 'k\u00e9y"1'
+        self.path.write_text(json.dumps(self.record) + '\n')
+        self.assertEqual(tools.message_image(self.config, 'k\u00e9y"1', 0), ('image/png', b'first image'))
 
 
 class ToolImageTests(unittest.TestCase):

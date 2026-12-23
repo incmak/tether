@@ -5,6 +5,8 @@ import difflib
 import json
 import re
 
+import file_thumbs
+
 MAX_LINES = 200
 MAX_BYTES = 16384
 # Images an agent looked at (Claude's Read of a PNG). Served from the transcript only, never from a client path.
@@ -149,12 +151,36 @@ def image(config, identifier, index):
     return decode_image(result, index)
 
 
+def small_image(config, source, key, index):
+    """The small copy of image() or message_image() (source) for the box in the chat: (media type, bytes).
+    A kept copy needs no search of the transcript, which can be hundreds of MB. The full picture when none can be made."""
+    full = []
+
+    def load():
+        full[:] = source(config, key, index)
+        return full[1]
+
+    # A picture in a transcript never changes, so its place there names the copy.
+    name = file_thumbs.chat_name(config['transcript'], source.__name__, key, index)
+    data = file_thumbs.get(name, file_thumbs.CHAT_SIDE, load)
+    return ('image/webp', data) if data else tuple(full or source(config, key, index))
+
+
+def needle(identifier):
+    """Bytes that each transcript line with this id holds. Parsing only those lines finds a picture many times faster.
+    Empty (in every line) for an id that JSON could write in more than one way."""
+    return identifier.encode() if re.fullmatch(r'[A-Za-z0-9_.:-]+', identifier) else b''
+
+
 def message_image(config, key, index):
     """Read a user image only from the selected Claude session's transcript."""
     if config['agent'] != 'claude' or not isinstance(key, str) or not key:
         raise ValueError('That image is no longer available.')
-    with open(config['transcript']) as stream:
+    wanted = needle(key)
+    with open(config['transcript'], 'rb') as stream:
         for line in stream:
+            if wanted not in line:
+                continue
             try:
                 record = json.loads(line)
             except ValueError:
@@ -180,8 +206,11 @@ def find(config, identifier, *, allow_sidechain=False):
     if not identifier:
         raise ValueError('Choose a tool call.')
     call, result = None, None
+    wanted = needle(identifier)
     with open(config['transcript'], 'rb') as stream:
         for line in stream:
+            if wanted not in line:
+                continue
             try:
                 record = json.loads(line)
             except (ValueError, UnicodeError, RecursionError):

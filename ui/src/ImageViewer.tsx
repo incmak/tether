@@ -7,8 +7,8 @@ import './ImageViewer.css'
 import { wheelSideways } from './wheelSideways'
 
 export type Media = { name: string; url: string; kind?: 'image' | 'video' | 'audio'; error?: string; downloadUrl?: string; thumbnailUrl?: string
-  /** A fast copy, at most 1024 px on its long side. It shows until the full file loads. */
-  standInUrl?: string }
+  /** A fast copy that shows until the full file loads. standInSide: the longest side it can have (1024 px). */
+  standInUrl?: string; standInSide?: number }
 
 // One viewer for chat images, attachments, Files and Share. Navigation stays in the caller's group.
 export function ImageViewer({ image, close, notice, onAdd, onShow, onDetails, items = [], onSelect }: {
@@ -268,7 +268,7 @@ function GalleryImage({ image, size, zoomed, active, onMeasure, onError, onDoubl
   const wanted = active || !image.standInUrl || !!natural.width
   // A copy that reaches the limit was made smaller, so it may fill the stage. A smaller one is the picture's own size.
   const room = standIn.width ? Math.min(size.width / standIn.width, size.height / standIn.height) : 0
-  const standInFit = Math.max(standIn.width, standIn.height) < 1024 ? Math.min(room, 1) : room
+  const standInFit = Math.max(standIn.width, standIn.height) < (image.standInSide ?? 1024) ? Math.min(room, 1) : room
   return <>
     {waits && image.standInUrl && !failed && <img src={image.standInUrl} alt="" draggable={false} className="viewer-stand-in"
       style={{ width: standIn.width * standInFit, height: standIn.height * standInFit, visibility: standIn.width ? 'visible' : 'hidden' }}

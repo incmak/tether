@@ -5,6 +5,8 @@ import { AppWindow, Bot, ChevronRight, CircleAlert, Code2, ExternalLink, Eye, Gl
 import { errorText } from './api'
 import type { Api, ToolSummary, ToolDetail } from './api'
 import { ImageViewer } from './ImageViewer'
+import type { Media } from './ImageViewer'
+import { ChatPicture, shotMedia } from './ChatPicture'
 import { PreviewOpener } from './preview'
 import { Elapsed, formatElapsed } from './Notices'
 import { groupSeconds, liveTail, slowestStep, toolHeadline, toolKind, toolLabel, toolSeconds } from './toolSummary'
@@ -75,15 +77,13 @@ export function ToolRow({ tool, api, session, live, onOpen, path, compact = fals
 
 // Images the agent looked at stay visible under the folded tool group. They come from the transcript, not from a file path.
 function ToolImages({ tools, session }: { tools: ToolSummary[]; session: string }) {
-  const [viewing, setViewing] = useState<{ name: string; url: string } | null>(null)
+  const [viewing, setViewing] = useState<Media | null>(null)
   const shots = tools.flatMap(tool => Array.from({ length: tool.images ?? 0 }, (_, n) => ({
     name: tool.title.split('/').pop() || 'Image', url: `/mobile/api/tool-image?session=${encodeURIComponent(session)}&id=${encodeURIComponent(tool.id)}&n=${n}` })))
   if (!shots.length) return null
   return <>
-    <ul className="tool-images" aria-label="Images">{shots.map(shot => <li key={shot.url}>
-      <button type="button" aria-label={`View ${shot.name}`} onClick={() => setViewing(shot)}><img src={shot.url} alt="" loading="lazy" /><span>{shot.name}</span></button>
-    </li>)}</ul>
-    <ImageViewer image={viewing} close={() => setViewing(null)} items={shots} onSelect={setViewing} />
+    <ul className="tool-images" aria-label="Images">{shots.map(shot => <ChatPicture key={shot.url} shot={shot} open={() => setViewing(shotMedia(shot))} />)}</ul>
+    <ImageViewer image={viewing} close={() => setViewing(null)} items={shots.map(shotMedia)} onSelect={setViewing} />
   </>
 }
 

@@ -304,6 +304,7 @@ COMPUTED_ROUTES = {
         'worktree-info',),
     # These URLs come from filesUrl, sizeUrl or the view's file URL.
     ('Chat.tsx', 'GET', 'fetch', 'url'): ('file',),
+    ('ChatPicture.tsx', 'GET', 'fetch', 'smallUrl(shot.url)'): ('file', 'message-image', 'tool-image'),
     ('CreateFields.tsx', 'GET', 'api', 'filesUrl.places()'): ('files/places',),
     ('CreateFields.tsx', 'GET', 'api', "filesUrl.list(folder, false, 'name', true)"): ('files/list',),
     ('Explorer.tsx', 'GET', 'api', 'filesUrl.stat(target.select)'): ('files/stat',),

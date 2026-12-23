@@ -1,8 +1,8 @@
 import { useState } from 'react'
-import { ImageOff } from 'lucide-react'
+import { ChatPicture, shotMedia } from './ChatPicture'
+import type { Shot } from './ChatPicture'
 import { ImageViewer } from './ImageViewer'
-
-type Shot = { name: string; url: string }
+import type { Media } from './ImageViewer'
 
 // The composer puts an upload's path into the message (server/uploads.py). Only image files become thumbnails; other files stay as text.
 const UPLOAD = /(^|\s)(\S*\/mobile-tmux\/uploads\/[A-Za-z0-9._-]+\.(?:png|jpe?g|gif|webp))(?=\s|$)/gi
@@ -33,19 +33,12 @@ export function sentContent(text: string, session: string, images = 0, imageKey?
   return { shots, rest: rest.trim() }
 }
 
-function SentImage({ shot, open }: { shot: Shot; open: () => void }) {
-  const [gone, setGone] = useState(false)
-  // Uploads are deleted after a week, so an old message can name a file that no longer exists.
-  if (gone) return <li className="sent-image-gone"><ImageOff size={16} aria-hidden="true" /><span>{shot.name}</span><span>No longer available</span></li>
-  return <li><button type="button" aria-label={`View ${shot.name}`} onClick={open}><img src={shot.url} alt="" loading="lazy" onError={() => setGone(true)} /><span>{shot.name}</span></button></li>
-}
-
 /** A sent message: its pictures as thumbnails, then the person's words. */
 export function SentContent({ shots, rest }: { shots: Shot[]; rest: string }) {
-  const [viewing, setViewing] = useState<Shot | null>(null)
+  const [viewing, setViewing] = useState<Media | null>(null)
   return <>
-    {shots.length > 0 && <ul className="tool-images sent-images" aria-label="Images">{shots.map(shot => <SentImage key={shot.url} shot={shot} open={() => setViewing(shot)} />)}</ul>}
+    {shots.length > 0 && <ul className="tool-images sent-images" aria-label="Images">{shots.map(shot => <ChatPicture key={shot.url} shot={shot} open={() => setViewing(shotMedia(shot))} />)}</ul>}
     {rest && <span>{rest}</span>}
-    <ImageViewer image={viewing} close={() => setViewing(null)} items={shots} onSelect={setViewing} />
+    <ImageViewer image={viewing} close={() => setViewing(null)} items={shots.map(shotMedia)} onSelect={setViewing} />
   </>
 }

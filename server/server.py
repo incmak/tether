@@ -133,6 +133,7 @@ import repo_panel
 import teams_replies
 import call_commands
 import urgent_ping
+import file_thumbs
 import files
 import office_addon
 import auth
@@ -4324,6 +4325,29 @@ def _post_approval_rules(handler):
     approval_rules.post(handler, require_passkey=approval_rules.passkey_checker(body), body=body)
 
 
+def chat_image(source, config, query, key):
+    """A picture from the transcript, or its small copy (size=small). source: tool_details.image or message_image."""
+    where = query.get(key, [''])[0], int(query.get('n', ['0'])[0])
+    if query.get('size') == ['small']:
+        return tool_details.small_image(config, source, *where)
+    return source(config, *where)
+
+
+def small_file(path, kind):
+    """The small copy of a picture file for the chat, or None: the caller then sends the file itself."""
+    if not kind.startswith('image/'):
+        return None
+    try:
+        with open(path, 'rb') as stream:
+            st = os.fstat(stream.fileno())
+            if st.st_size > files.IMAGE_LIMIT:
+                return None
+            name = file_thumbs.name_of(path, st, file_thumbs.CHAT_SIDE)
+            return file_thumbs.get(name, file_thumbs.CHAT_SIDE, lambda: stream.read(files.IMAGE_LIMIT + 1))
+    except OSError:
+        return None
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 60  # a client that stalls mid-request must not hold a thread forever
 
@@ -5106,6 +5130,10 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     self.respond(404, {'error': str(exc)})
                     return
+                if query.get('size') == ['small'] and (data := small_file(found, kind)):
+                    # The chat asks for uploads only, and an upload's name has a random id: the file never changes.
+                    self.respond(200, data, 'image/webp', 'private, max-age=86400')
+                    return
                 self.send_file(found, kind)
             elif path == '/mobile/api/worktree-info':
                 query = parse_qs(urlsplit(self.path).query)
@@ -5138,7 +5166,7 @@ class Handler(BaseHTTPRequestHandler):
                 query = parse_qs(urlsplit(self.path).query)
                 config = choose(query.get('session', [None])[0])
                 try:
-                    kind, data = tool_details.image(sleep_state.read_entry(config), query.get('id', [''])[0], int(query.get('n', ['0'])[0]))
+                    kind, data = chat_image(tool_details.image, sleep_state.read_entry(config), query, 'id')
                 except ValueError as exc:
                     self.respond(404, {'error': str(exc)})
                     return
@@ -5148,7 +5176,7 @@ class Handler(BaseHTTPRequestHandler):
                 query = parse_qs(urlsplit(self.path).query)
                 config = choose(query.get('session', [None])[0])
                 try:
-                    kind, data = tool_details.message_image(sleep_state.read_entry(config), query.get('key', [''])[0], int(query.get('n', ['0'])[0]))
+                    kind, data = chat_image(tool_details.message_image, sleep_state.read_entry(config), query, 'key')
                 except ValueError as exc:
                     self.respond(404, {'error': str(exc)})
                     return
