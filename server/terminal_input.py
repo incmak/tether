@@ -4173,12 +4173,13 @@ def claude_replying(entry, styled, run=subprocess.run):
     row = footer.input_anchor(lines)
     hinted = False
     if not CLAUDE_SHELL_ROW.match(lines[row]):  # claude_screen_working verified a shell box and its footer
-        mode, *actions = (footer.mode_screen(styled).get('mode_row') or '').split(' · ')
+        shown = footer.mode_screen(styled)
+        mode, *actions = (shown.get('mode_row') or '').split(' · ')
         # mode_screen knows every part of the row; the last one can be cut at the pane edge ("esc to interru…").
         hinted = any(action.startswith('es') for action in actions)
         # "enter to view tasks": the tasks pill has the keys. Without the hint, a cut part can hide that text.
         if (not mode or any(action.startswith('en') for action in actions)
-                or not hinted and any(action.endswith('…') for action in actions)):
+                or not hinted and shown.get('mode_cut')):
             return False
     if not hinted:
         if not any(draft) and len(draft) < 2:  # blank rows are a draft too

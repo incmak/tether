@@ -837,6 +837,46 @@ class ModeTests(unittest.TestCase):
         for part in ('← for …', '…'):
             self.assertFalse(footer.known_mode_suffix(part, False))
 
+    def test_background_tasks_label_whole_and_cut(self):
+        folder = Path(__file__).parent / 'fixtures' / 'claude_2.1.358_background_tasks'
+        captures = sorted(folder.glob('*.ansi'))
+        self.assertEqual(len(captures), 14)
+        for file in captures:
+            with self.subTest(capture=file.stem):
+                press = Mock()
+                self.assertEqual(footer.set_mode(lambda: footer.mode_screen(file.read_text()), press, 'default'),
+                                 {'mode': 'default'})
+                press.assert_not_called()
+        # Claude cuts the label with no "…" only when the whole label does not fit the pane.
+        manual = (MODE_SCREENS / 'idle_manual_60col.txt').read_text()
+        for part in ('2', '2 back', '2 background', '2 background task'):
+            row = '  ⏸ manual mode on · ' + part
+            full = footer.terminal_columns('  ⏸ manual mode on · 2 background tasks')
+            for pane, accepted in ((full + 1, True), (full + 2, False), (full + 20, False)):
+                frame = manual.replace('  ⏸ manual mode on', row).replace('─' * 60, '─' * pane)
+                with self.subTest(part=part, pane=pane):
+                    self.assertEqual('mode_row' in footer.mode_screen(frame), accepted)
+        for row, pane in (('  ⏸ manual mode on · 2 backgrounds', 44), ('  ⏸ manual mode on · 2 ·', 26),
+                          ('  ⏸ manual mode on · 1 shell ·', 60), ('  ⏸ manual mode on · 1 background task', 60),
+                          # "1" is the start of "1 shell, 1 monitor"; "background tasks" means 2 or more.
+                          ('  ⏸ manual mode on · 1', 28), ('  ⏸ manual mode on · 0', 28),
+                          ('  ⏸ manual mode on · 2 background', 30)):  # wider than the pane
+            frame = manual.replace('  ⏸ manual mode on', row).replace('─' * 60, '─' * pane)
+            with self.subTest(row=row, pane=pane):
+                self.assertNotIn('mode_row', footer.mode_screen(frame))
+
+    def test_mode_switch_refuses_in_an_agent_view(self):
+        """B1704, B1707: the label is known now, so only the view itself can refuse these."""
+        folder = Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stop_focus'
+        for name in ('view_pill_120', 'view_pill_48', 'view_pill_box_120', 'view_pill_box_48', 'view_box_48'):
+            with self.subTest(name=name):
+                frame = (folder / (name + '.ansi')).read_text()
+                self.assertEqual(footer.mode_screen(frame)['mode_problem'], footer.AGENT_VIEW)
+                press = Mock()
+                with self.assertRaisesRegex(RuntimeError, '^' + re.escape(footer.AGENT_VIEW) + '$'):
+                    footer.set_mode(lambda: footer.mode_screen(frame), press, 'plan', version='2.1.358')
+                press.assert_not_called()
+
     def test_mode_screen_accepts_every_captured_footer(self):
         fixtures = Path(__file__).parent / 'fixtures'
         checked = 0
