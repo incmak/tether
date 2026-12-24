@@ -87,8 +87,10 @@ def valid_request(body, command):
     if not isinstance(body, dict):
         return False
     if command:
-        if (body.keys() != {'text', 'now_local', 'question'} or not _text(body['text'], 6000)
-                or not _text(body['question'], 600, empty=True)):
+        # A Tether from before the question field sends only two keys.
+        if (body.keys() | {'question'} != {'text', 'now_local', 'question'} or 'text' not in body
+                or 'now_local' not in body or not _text(body['text'], 6000)
+                or not _text(body.get('question', ''), 600, empty=True)):
             return False
         try:
             local_time(body['now_local'])
@@ -281,6 +283,7 @@ class Worker:
         if not command and not body['transcript'].strip():
             return {'action': 'unsure'}
         if command:
+            body = {'question': '', **body}
             return decision_schema(self.brain(COMMAND_PROMPT, body, 4, lock_timeout=3, command=True), command=True)
         prompt = DECIDE_PROMPT + f' Current Tether time is {tether_zone.now().isoformat(timespec="seconds")}.'
         result = decision_schema(self.brain(prompt, body, 6), command=False)

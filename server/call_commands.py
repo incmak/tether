@@ -14,6 +14,9 @@ DEFAULT_WORKER_URL = 'http://127.0.0.1:7688'
 ACTIONS = ('snooze', 'dnd', 'stop_today', 'calls_on', 'answer', 'unsure')
 BYPASS = re.compile(r'^(?:send|agent):', re.IGNORECASE)
 UNTIL_QUESTION = 'Until when? For example: no calls for 3 hours.'
+# The worker refuses control characters and long questions; a refusal would skip the command check.
+CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f\ud800-\udfff]')
+MAX_QUESTION = 600
 SEND_HINT = "Or reply 'send: <your text>' to send it to the tab."
 DEFAULT_QUESTION = ("Do you want me to change calls, or send this to the agent? "
                     "Reply 'send: <your text>' to send it.")
@@ -53,6 +56,7 @@ def classify(text, now_local_iso, question='', *, url=None):
     """question: what the card asked, so a bare "Yes" reads as its answer.
     Allow time for the brain lock and the command decision."""
     base = url or os.environ.get('TETHER_CALL_WORKER_URL') or DEFAULT_WORKER_URL
+    question = CONTROL.sub(' ', question)[:MAX_QUESTION]
     try:
         request = Request(base.rstrip('/') + '/command',
                           data=json.dumps({'question': question, 'now_local': now_local_iso, 'text': text}).encode(),

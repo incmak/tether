@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 import attention
 import call_commands
+import call_worker
 import call_commands_eval
 from own_time import own_time
 import server
@@ -129,6 +130,13 @@ class InterpretTest(unittest.TestCase):
         self.assertEqual(json.loads(request.data), {'text': 'Calls on', 'now_local': '2026-11-22T14:40:00+05:30',
                                                     'question': 'Merge?'})
         self.assertEqual(open_url.call_args.kwargs, {'timeout': 8})
+
+    def test_worker_accepts_a_question_with_control_characters_or_too_long(self):
+        for question in ('Merge \x1b[31mPR 12\x1b[0m?\x00\ud800', 'x' * 900):
+            with self.subTest(question=question[:20]), \
+                    mock.patch.object(call_commands, 'urlopen', return_value=BytesIO(b'{"action":"calls_on"}')) as open_url:
+                call_commands.classify('Calls on', '2026-11-22T14:40:00+05:30', question)
+                self.assertTrue(call_worker.valid_request(json.loads(open_url.call_args.args[0].data), True))
 
     def test_only_explicit_worker_busy_response_survives_interpretation(self):
         for status, body, expected in ((503, b'{"busy":true}', 'BrainBusy'),

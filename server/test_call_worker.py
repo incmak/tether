@@ -130,6 +130,12 @@ class WorkerTests(unittest.TestCase):
         for bad in (None, 5, 'x' * 601):
             self.assertEqual(self.request('/command', dict(self.command, question=bad))[0], 400)
         self.assertEqual(self.request('/command', dict(self.command, question=''))[0], 200)
+        older = {key: self.command[key] for key in ('text', 'now_local')}
+        self.assertEqual(self.request('/command', older)[0], 200)
+        self.assertEqual(self.brain.call_args.args[1], {**older, 'question': ''})
+        for key in older:
+            self.assertEqual(self.request('/command', {k: v for k, v in self.command.items() if k != key})[0], 400)
+        self.assertEqual(self.request('/command', dict(self.command, extra=''))[0], 400)
 
     def test_brain_transport_error_is_unavailable(self):
         self.brain.side_effect = TimeoutError('private text')
