@@ -39,7 +39,8 @@
 .task-chips > button > span:not(.task-dot) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-chips > button > svg { color: var(--muted); flex: none; }
 .task-chips > button:focus-visible, .pane-tabs [role="tab"]:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: -2px; }
-.task-phone-stack, .task-phone-title { display: none; }
+.task-chip-row { display: contents; }
+.task-phone-stack, .task-phone-title, .task-chip-add { display: none; }
 
 .task-list { list-style: none; margin: 0; padding: 0; }
 .task-row { display: flex; align-items: center; position: relative; border-radius: var(--radius); min-width: 0; margin-left: 20px; }
@@ -133,6 +134,10 @@
   .chat-panel .task-phone-title { display: inline; }
   .chat-panel .task-desktop-title, .chat-panel .chat-title .group-crumb, .chat-panel .chat-title .group-crumb + .header-separator,
   .chat-panel[data-task-tree] > :is(.group-strip, .pane-tabs) { display: none; }
+  .task-chip-row { display: flex; flex: none; min-width: 0; border-bottom: 1px solid var(--line); }
+  .task-chip-row > .task-chips { flex: 1; border-bottom: 0; }
+  .task-chip-add { display: grid; place-items: center; flex: none; width: 44px; margin-right: env(safe-area-inset-right); color: var(--muted); }
+  .task-chip-add:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: -2px; }
   .task-destination { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .task-answer-field input { font-size: 16px; }
 }
