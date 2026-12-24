@@ -36,7 +36,7 @@ ADVISOR = ('advisor', 'second-advisor')
 PANE = re.compile(r'%[0-9]+')
 CLOSE_CHANGED = 'The helpers changed. Review the list again.'
 CLOSE_FORMAT = '#{pid}:#{start_time}\t#{pane_id}\t#{session_id}\t#{pane_pid}'
-BACKGROUND_TASK_COUNT = re.compile(r'\b\d+\s+(?:shells?|monitors?|(?:local |background )?agents?)\b')
+BACKGROUND_TASK_COUNT = re.compile(r'\b\d+\s+(?:shells?|monitors?|(?:local |background )?agents?|background tasks?)\b')
 
 
 class CloseUnconfirmed(RuntimeError):

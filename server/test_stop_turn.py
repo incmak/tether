@@ -308,6 +308,12 @@ class ReplyTextStopTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(self.keys(self.frame(name)), ['Escape'])
 
+    def test_reply_text_while_a_shell_and_an_agent_run_gets_one_escape(self):
+        """B1707: the mode row reads "2 background tasks" or "3 background tasks"."""
+        frame = (REPLY.with_name('claude_2.1.358_background_tasks') / 'reply_120.ansi').read_text()
+        self.assertIn('background tasks', self.plain(frame))
+        self.assertEqual(self.keys(frame), ['Escape'])
+
     def test_known_text_in_the_mode_row_does_not_block_stop(self):
         for name, row in (
                 ('text_120', '  ⏵⏵ auto mode on (shift+tab to cycle) · ⧉ 2 · esc to interrupt'),

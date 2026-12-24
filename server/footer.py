@@ -9,7 +9,7 @@ import time
 import codex_efforts
 from model_picker import codex_effort_id
 from choice_state import claude_question_open, terminal_columns
-from terminal_input import (ANSI_SGR, CLAUDE_SHELL_HINT, _codex_composer_end, claude_input_box_bottom, claude_shell_row,
+from terminal_input import (ANSI_SGR, CLAUDE_SHELL_HINT, _codex_composer_end, claude_footer_focus, claude_input_box_bottom, claude_shell_row,
                             codex_composer_row, codex_unframed, dim_prompt_text)
 
 RULE = re.compile(r'^─+')
@@ -256,10 +256,11 @@ CHECKED_MODES = '2.1.358'
 # The whole mode row as shown: a label, the cycle hint only right after it, then ' · ' parts.
 MODE_ROW = re.compile('(?P<label>' + '|'.join(map(re.escape, (*SWITCH_LABELS, *STOP_LABELS))) +
                       r')(?: \(shift\+tab to cycle\))?(?P<rest>(?: · .*)?)')
-# The parts seen after the mode row's label in server/fixtures. Counts use the words of subagent_stop.TASK_COUNT.
+# The parts seen after the mode row's label in server/fixtures. Counts use the words of subagent_stop.TASK_COUNT, and
+# "N background tasks", which 2.1.358 shows for tasks of different kinds, such as a shell and an agent (B1707).
 MODE_SUFFIX_ACTIONS = ('esc to interrupt', '← for agents', '↓ to manage', '↓ to resume subagent', 'enter to view tasks',
                        '? for shortcuts', '/plan to plan first')
-MODE_SUFFIX_COUNT = r'\d+ (?:shells?|monitors?|(?:local |background )?agents?)'
+MODE_SUFFIX_COUNT = r'\d+ (?:shells?|monitors?|(?:local |background )?agents?|background tasks?)'
 MODE_SUFFIX_COUNTS = re.compile(rf'{MODE_SUFFIX_COUNT}(?:, {MODE_SUFFIX_COUNT})*')
 
 
@@ -273,8 +274,10 @@ def mode_key(mode):
 
 def known_mode_suffix(part, clipped):
     """A part after the mode label. clipped: the part ends the row and the row reaches the pane edge, so Claude may
-    have cut it with '…'."""
+    have cut it with '…', or right after a whole count's separator."""
     if part in MODE_SUFFIX_ACTIONS or MODE_SUFFIX_COUNTS.fullmatch(part):
+        return True
+    if clipped and part.endswith(' ·') and MODE_SUFFIX_COUNTS.fullmatch(part[:-2]):
         return True
     stem = part.removesuffix('…').rstrip()
     if not clipped or stem == part:
@@ -286,7 +289,18 @@ def known_mode_suffix(part, clipped):
         return True
     count = re.fullmatch(rf'(?:{MODE_SUFFIX_COUNT}, )*\d+(?: (.+))?', stem)
     return count is not None and (count[1] is None or any(
-        word.startswith(count[1]) for word in ('shells', 'monitors', 'agents', 'local agents', 'background agents')))
+        word.startswith(count[1]) for word in ('shells', 'monitors', 'agents', 'local agents', 'background agents', 'background tasks')))
+
+
+def _cut_task_count(part, room):
+    """Claude 2.1.358 cuts "N background tasks" with no '…' when it is the last part, and can drop whole words.
+    room: the columns from the row's end to the pane edge. Claude keeps 2 of them free, so only a label that does not
+    fit in the rest can be cut."""
+    number = re.match(r'\d+', part)
+    if not number:
+        return False
+    label = f'{number[0]} background tasks'
+    return label.startswith(part) and len(label) - len(part) > room - 2
 
 
 def _mode_like(stripped):
@@ -294,6 +308,7 @@ def _mode_like(stripped):
 
 
 QUESTION_OPEN = 'Claude is asking a question. Answer it first, then switch the mode.'
+AGENT_VIEW = "A background agent's own chat is open. Go back to the main chat, then switch the mode."
 
 
 def mode_screen(styled):
@@ -308,6 +323,9 @@ def mode_screen(styled):
         return result
     if claude_question_open(styled):  # the footer still shows, but the dialog takes the keys (B1407)
         result['mode_problem'] = QUESTION_OPEN
+        return result
+    if claude_footer_focus(styled) == 'agent view':  # keys go to the agent's chat, not the main one (B1704)
+        result['mode_problem'] = AGENT_VIEW
         return result
     plain = [ANSI_SGR.sub('', line).rstrip() for line in styled.splitlines()]
     at = input_anchor(plain)
@@ -346,7 +364,9 @@ def mode_screen(styled):
     # Claude 2.1.357 cuts '/plan to plan first' 3 columns before the pane edge; every older cut part ends 2 before it.
     at_edge = 0 <= width - terminal_columns(row) <= 3
     for index, part in enumerate(parts):
-        if not known_mode_suffix(part, at_edge and index == len(parts) - 1):
+        last = index == len(parts) - 1
+        if not (known_mode_suffix(part, at_edge and last)
+                or last and _cut_task_count(part, width - terminal_columns(row))):
             result['mode_problem'] = f'Unknown text after the permission mode: {part!r}.'
             return result
     result['mode_row'] = row.strip()
