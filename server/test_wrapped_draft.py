@@ -76,7 +76,10 @@ class ClaudeDraftTextTests(unittest.TestCase):
                     return_value=screen.replace('\x1b[7m ', suffix + '\x1b[7m ')):
                 draft = terminal.prompt_draft(self.entry)
                 self.assertTrue(terminal._pending_draft(draft, wire + suffix))
-                self.assertFalse(terminal._pending_draft(draft, wire + (' ' if not suffix else '')))
+                # A drawn space must be in the message. A space that is not drawn cannot be checked (B1389).
+                self.assertEqual(terminal._pending_draft(draft, wire), not suffix)
+                self.assertTrue(terminal._pending_draft(draft, wire + ' '))
+                self.assertFalse(terminal._pending_draft(draft, wire + ' x'))
 
     def test_tracked_claude_queue_confirmation_requires_a_new_matching_enqueue(self):
         stamp = '2099-01-01T12:00:00Z'

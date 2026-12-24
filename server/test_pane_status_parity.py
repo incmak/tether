@@ -110,6 +110,9 @@ def fingerprints():
                                                    # B1423's Claude 2.1.346 long/multi-paragraph draft captures:
                                                    # test_claude_21346_long_draft checks them.
                                                    'claude_2.1.346_long_draft',
+                                                   # B1389's Claude 2.1.358 drafts that end with blanks:
+                                                   # test_claude_21346_long_draft checks them.
+                                                   'claude_2.1.358_trailing_space',
                                                    # B577's Sleep captures: test_sleep_tabs checks them. origin/main
                                                    # f7a6ebf2 and B577 parse them to the same digests.
                                                    'claude_2.1.332_idle', 'claude_2.1.337_idle', 'idle_tabs',
