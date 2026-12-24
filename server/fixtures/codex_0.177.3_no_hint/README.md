@@ -19,6 +19,9 @@ on the screen. The files keep that blank last row, so do not strip their end.
   same in a pane of 8 rows. In `command-prefix` the draft is `/stat`, but the selected row is `/status`.
 - `command-args`, `command-value`, `command-unknown`: `/rename probe name`, `/usage daily` and `/foo bar` before Enter.
   The space closes the command menu.
+- `command-values`: `/raw on` before Enter, with Codex's menu of argument values open.
+- `command-fill`: `/status` when Codex knows the terminal's background. The selected row has a fill, and the box has no
+  rules.
 - `command-permissions`: `/permissions` before Enter.
 - `command-panel`, `command-permissions-panel`: after Enter, a panel takes the place of the composer.
 - `command-unknown-after`: after Enter on `/foo bar`, Codex puts the text back.

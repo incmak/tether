@@ -37,6 +37,7 @@ COMMANDS = {
     'command-120': '/status', 'command-60': '/status', 'command-short-120': '/status',
     'command-permissions-60': '/permissions', 'command-args-120': '/rename probe name',
     'command-args-60': '/rename probe name', 'command-value-60': '/usage daily', 'command-unknown-60': '/foo bar',
+    'command-values-120': '/raw on', 'command-values-60': '/raw on',
 }
 
 
@@ -275,6 +276,35 @@ class CodexNoHintTest(unittest.TestCase):
                     send()
                 self.assertEqual(run.keys.count('Enter'), 1, run.keys)
 
+    def test_a_panel_on_the_last_row_without_a_selected_row_is_sent(self):
+        for version in VERSIONS:
+            with self.subTest(version=version):
+                panel = load(version, 'command-permissions-panel-60')
+                self.assertIn('› ', panel)
+                run, send = self.command(version, 'command-permissions-60', panel.replace('› ', '  '))
+                send()
+                self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def test_an_uppercase_command_that_opens_its_picker_is_sent(self):
+        picker = Path(__file__).with_name('fixtures') / 'codex_0.177.3_model/models-at-8-120.ansi'
+        typed = load('0.177.3', 'command-120').replace('› /status ', '› /model ').replace('/status\n', '/MODEL\n')
+        run = CommandScreen(idle('0.177.3', 'command-120'), 120, typed, picker.read_text(encoding='utf-8'))
+        terminal_input.submit(dict(CODEX, agent_version='0.177.3'), '/MODEL', run)
+        self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def test_an_old_unknown_command_notice_proves_nothing(self):
+        def noticed(screen):
+            rows = screen.split('\n')
+            self.assertEqual(rows[8].strip(), '')
+            return '\n'.join([*rows[:8], "• Unrecognized command '/status'.", *rows[9:]])
+        for version in VERSIONS:
+            with self.subTest(version=version):
+                typed = noticed(load(version, 'command-60'))
+                run = CommandScreen(noticed(idle(version, 'command-60')), 60, typed, typed)
+                with self.assertRaises(terminal_input.DeliveryUncertain):
+                    terminal_input.submit(dict(CODEX, agent_version=version), '/status', run)
+                self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
     def test_a_command_that_stays_in_the_box_gets_no_second_enter(self):
         for version in VERSIONS:
             with self.subTest(version=version):
@@ -304,6 +334,30 @@ class CodexNoHintTest(unittest.TestCase):
                 rows = screen.split('\n')
                 rows[rules(plain(screen), width)[0] - 1] = '\x1b[1;7m› /rename  rename the current thread\x1b[0m'
                 self.refuse(version, name, '\n'.join(rows), COMMANDS[name])
+
+                ends_in_choice = '\n'.join(rows).replace('probe name', '/rename')
+                self.assertNotEqual(ends_in_choice, '\n'.join(rows))
+                self.refuse(version, name, ends_in_choice, '/rename /rename')
+
+    def test_arguments_in_a_box_that_fills_the_pane_need_the_cursor(self):
+        lines = ['─' * 60, '› /rename probe name', '  more', '─' * 60]
+        for at, ready in ((None, False), ((9, 1), False), ((10, 1), True), ((2, 2), True), ((2, 3), False)):
+            with self.subTest(cursor=at):
+                self.assertEqual(terminal_input._codex_menu_ready(lines, lines, 1, 3, 'arguments', at), ready)
+
+    def test_a_selected_row_with_a_fill_is_read(self):
+        for version, name, screen, _ in each(['command-fill-120', 'command-fill-60']):
+            with self.subTest(version=version, name=name):
+                lines, styled = plain(screen), screen.split('\n')
+                row = next(index for index, line in enumerate(lines) if line.startswith('› /status '))
+                top = next(index for index in range(row, len(lines)) if not lines[index].strip())
+                self.assertEqual(terminal_input._codex_menu_choice(lines, styled, top), '/status')
+        for style, selected in (('\x1b[1m\x1b[38;5;17m\x1b[48;5;111m', True), ('\x1b[0;1m\x1b[48;5;111m', True),
+                                ('\x1b[1;7m', True), ('\x1b[1m\x1b[38;5;48m', False), ('\x1b[1m\x1b[39m', False),
+                                ('\x1b[48;5;111m', False), ('', False)):
+            with self.subTest(style=style):
+                choice = terminal_input._codex_menu_choice(['› /status  x'], [style + '› /status  x'], 1)
+                self.assertEqual(choice, '/status' if selected else None)
 
     def test_a_cursor_that_does_not_prove_the_box_is_refused(self):
         for version, name, screen, _ in each(['one-row-120']):

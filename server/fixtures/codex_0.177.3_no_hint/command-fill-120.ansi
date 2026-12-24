@@ -1,0 +1,40 @@
+
+  [38;2;99;168;248m>_ [1m[39mOpenAI Codex[0;2m (v0.177.3)[0m
+     [2m/tmp/wsample00[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[1m[38;2;0;0;46m[48;2;99;168;248m› /status      [0m[38;2;0;0;46m[48;2;99;168;248mshow current session configuration and token usage[1m
+[0m  /[1mstatus[0mline  [2mconfigure which items appear in the status line[0m
+[48;2;44;48;51m
+[1m›[0m[48;2;44;48;51m /status
+
+[49m  [38;2;246;226;183mprobe-1 default[38;2;139;140;142m · [38;2;171;223;167m/tmp/wsample00[39m
+

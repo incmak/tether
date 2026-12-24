@@ -918,7 +918,7 @@ class SubmitTimingTests(unittest.TestCase):
 
     def input_screen(self, draft):
         if self.entry['agent'] == 'codex':
-            menu = f'\x1b[1;7m› {draft}  what it does\x1b[0m\n\n' if draft[:1] == '/' and len(draft.split()) == 1 else ''
+            menu = f'\x1b[1;7m› {draft}  what it does\x1b[0m\n\n' if draft[:1] == '/' and len(draft.split()) == 1 else '\n\n'
             return f'{menu}› {draft or "Ask Codex to do anything"}\n\n  ? for shortcuts\n'
         rule = '─' * 120
         return f'{rule}\n❯ {draft}\n{rule}\n'

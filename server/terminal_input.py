@@ -5249,7 +5249,10 @@ def codex_paste_text(message):
 _CODEX_PASTE_LABEL_END = re.compile(r'\[Pasted Content \d+ chars\](?: #\d+)?$')
 
 
-_CODEX_MENU_ROW = re.compile(r'\x1b\[1;(?:7|[\d;]*48;[25];[\d;]*)m› ')  # The selected row: reversed, or a fill.
+# The selected row: reversed, or a fill when Codex knows the terminal's background (style/contrast.rs selection_style).
+# tmux writes the fill as separate codes: bold, text color, background.
+_CODEX_MENU_ROW = re.compile(r'(?:\x1b\[0?m)?\x1b\[(?:0;)?1(?:;7|(?:(?:;|m\x1b\[)38;(?:5;\d+|2;\d+;\d+;\d+))?'
+                             r'(?:;|m\x1b\[)48;(?:5;\d+|2;\d+;\d+;\d+))m› ')
 
 
 def _codex_menu_choice(lines, styled, top):
@@ -5264,12 +5267,17 @@ def _codex_menu_choice(lines, styled, top):
 
 
 # The last row of a panel that took the place of the composer: "/status", "/permissions", "/skills".
-_CODEX_PANEL_LEGEND = re.compile(r'\x1b\[(?:0;)?1mesc\x1b\[0;2m (?:back|close)\x1b\[0m$')
+_CODEX_PANEL_LEGEND = re.compile(r'\x1b\[(?:0;)?1mesc\x1b\[0;2m (?:back|close)(?:\x1b\[0m)?$')
 
 
 def _codex_panel_open(lines, styled, start, width):
     rows = styled.rstrip().split('\n')
     return bool(_CODEX_PANEL_LEGEND.search(rows[-1])) and (start is None or codex_frame(lines, start, width) is None)
+
+
+def _codex_unknown_notices(screen, message):
+    """How many of Codex's notices on screen say that it does not know this message's command."""
+    return ' '.join(screen.split()).count(f"• Unrecognized command '{message.split()[0]}'")
 
 
 def codex_send_menu(message):
@@ -5283,17 +5291,24 @@ def codex_send_menu(message):
     return 'arguments' if kind else True
 
 
-def _codex_menu_ready(lines, styled, start, end, menu):
+def _codex_menu_ready(lines, styled, start, end, menu, cursor):
     """True when Enter runs exactly the typed "/command" (B1674; slash_input.rs and slash_argument.rs, rust-v0.177.3 and
     rust-v0.180.0). 'command': the menu is open and Enter runs its selected row, so that row must be the command. A short
     pane hides the menu, which proves nothing. 'arguments': the command menu is closed. A menu of argument values can be
-    open, and there Enter sends the typed text."""
+    open, and there Enter sends the typed text. When the box fills the pane, only a cursor past the command's name
+    proves that the command menu is closed."""
     top = start - 1
     typed = [row[2:].strip() for row in lines[start:end]]
     choice = _codex_menu_choice(lines, styled, top)
     if menu == 'command':
         return choice is not None and choice.lower() == ''.join(typed).lower()
-    return menu == 'arguments' and (top < 1 or not lines[top - 1].strip() or choice == (typed[-1].split() or [''])[-1])
+    if menu != 'arguments':
+        return False
+    if top < 1:
+        name = codex_wrap._display_width('› ' + (typed[0].split() or [''])[0])
+        return cursor is not None and (start < cursor[1] < end or cursor[1] == start and cursor[0] > name)
+    return not lines[top - 1].strip() or (
+        choice is not None and not choice.startswith('/') and choice == (typed[-1].split() or [''])[-1])
 
 
 def _codex_blank_hint(lines, styled, start, frame, cursor, menu=True):
@@ -5320,7 +5335,7 @@ def _codex_blank_hint(lines, styled, start, frame, cursor, menu=True):
             and marker is not None
             and not styled[start].startswith('\x1b[2m', marker.end()) and ''.join(lines[start:end])[1:].strip() != ''
             and not lines[-1].strip()
-            and (not (top and lines[top - 1].strip()) or _codex_menu_ready(lines, styled, start, end, menu))
+            and (not (top and lines[top - 1].strip()) or _codex_menu_ready(lines, styled, start, end, menu, cursor))
             and 0 < len(below) <= 5 and all(CODEX_FOOTER_INDENT.match(row) for row in below)
             and CODEX_STATUS_START.match(below[0].strip()) is not None)
 
@@ -5341,7 +5356,7 @@ def _codex_draft_end(lines, styled, start, *, read_only=False, width=None, curso
     # Typed text can spell a footer hint. Codex styles the key, even while the composer is full.
     if not read_only and ANSI_SGR.search(styled[start]) and not _CODEX_STYLED_HINT.search(styled[last]):
         slash_menu = (lines[start][1:].lstrip().startswith('/') and start >= 2
-                      and (_codex_menu_ready(lines, styled, start, end, menu) if menu
+                      and (_codex_menu_ready(lines, styled, start, end, menu, cursor) if menu
                            else '\x1b[1;7m' in styled[start - 2]))
         if not slash_menu:
             return None
@@ -5549,7 +5564,7 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
         # legacy or narrow fallback reads it (B1323). An exact read decides a close, which ends the pane.
         raise _unverified_restart_prompt(entry, **({} if read_only else {'action': 'use the draft'}))
     if menu in ('command', 'arguments') and lines[start][1:].lstrip().startswith('/') and not _codex_menu_ready(
-            lines, styled.split('\n'), start, _codex_composer_end(lines, start, pane_width), menu):
+            lines, styled.split('\n'), start, _codex_composer_end(lines, start, pane_width), menu, cursor):
         raise _unverified_restart_prompt(entry, action='use the draft')  # Enter could run another command.
     if (verified_box or raw_codex) and agent == 'codex':
         if codex_composer_row(lines, pane_width) != start:
@@ -7265,7 +7280,7 @@ def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_rest
             raise
         except RuntimeError as exc:
             if submitted is not None and isinstance(exc, _PickerOpen):
-                command = submitted.split(maxsplit=1)[0] if submitted.startswith('/') else ''
+                command = submitted.split(maxsplit=1)[0].lower() if submitted.startswith('/') else ''
                 known = _COMMAND_PICKERS[entry['agent']].get(command)
                 if known == exc.title if known else blank_hint == 'command' and exc.title is None:
                     return []  # The verified slash command opened its picker or panel after Enter.
@@ -7888,6 +7903,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 return False
             time.sleep(.02)
 
+    # Codex puts an unknown command back in the box, so a second Enter would run it again (B1674).
+    codex_command = agent == 'codex' and codex_menu_text(message) == 'command'
     try:
         for index, part in enumerate(parts):
             buffer_pending = True
@@ -7897,6 +7914,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 empty = empty_prompt(draft_entry, run, **({'busy_ok': True} if agy_prompt and not idle_only else {}))
                 if unchecked is not None and _codex_unchecked_refusal(empty, typed, parts):
                     raise DraftUnverified(unchecked=unchecked, pasted=False)
+                if codex_command:  # Counted while the box is empty: an open menu can hide an old notice.
+                    unknown_before = _codex_unknown_notices(capture(entry, run), message)
                 if hidden_candidate:
                     # Seed TYPED_STAMP without overwriting any existing stamp so a collapsed paste requires positive
                     # proof that the activity stamp exists and shows no intervening input before Enter.
@@ -7950,8 +7969,6 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 raise DraftUnverified() from exc
         budget = PICTURE_PASTE_BUDGET if only_pictures else PASTE_BUDGET
         blank_hint = agent == 'codex' and codex_send_menu(message)
-        # Codex puts an unknown command back in the box, so a second Enter would run it again (B1674).
-        codex_command = agent == 'codex' and codex_menu_text(message) == 'command'
         startup_by = send_by if agent == 'codex' else None
         if agent == 'codex' and only_pictures:
             budget = max(0, pictures_by - time.monotonic())  # codex_shows used part of it.
@@ -8062,8 +8079,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 if not any(draft):
                     return confirmed()
                 attempt += 1
-            if not (codex_command and f"Unrecognized command '{message.split()[0]}'" in ' '.join(
-                    capture(entry, run).split())):
+            if not codex_command or _codex_unknown_notices(capture(entry, run), message) <= unknown_before:
                 raise DeliveryUncertain()
         except Exception as exc:
             if enter_attempted and not isinstance(exc, DeliveryUncertain):
