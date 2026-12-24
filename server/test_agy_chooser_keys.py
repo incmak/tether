@@ -520,7 +520,7 @@ class QuestionScreenTests(RawKeyRouteTests):
             for typed, rows in blocks:
                 with self.subTest(width=width, typed=typed[:30]):
                     self.assertTrue(terminal.agy_draft_is(rows, width, typed))
-                    self.assertTrue(terminal.agy_draft_is(rows, width, typed + '  '))  # tmux cuts trailing spaces
+                    self.assertTrue(terminal.agy_draft_is(rows, width, typed + ' '))  # tmux cuts trailing spaces
                     # One space more or less inside a row (not at a row break, where agy shows no difference).
                     last = rows[-1]
                     seen = len(last) - len(last.lstrip(' ')) + 1  # after the row's first visible character

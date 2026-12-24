@@ -5968,9 +5968,9 @@ class AntigravityTypedNoEnter(ScreenPromptChanged):
 
 
 def _agy_composer_rows(styled, screen):
-    """The rows of agy's composer frame after its 2-column prompt, trailing spaces cut, and the frame's width (None
-    when no rule row shows it). The rows are [] when the frame shows agy's placeholder hint; the result is None when
-    the screen shows no composer that takes input."""
+    """The rows of agy's composer frame after its 2-column prompt, trailing spaces cut, the frame's width (None when no
+    rule row shows it), and whether agy's own grey '↑ N more lines' is the first row. The rows are [] when the frame
+    shows agy's placeholder hint; the result is None when the screen shows no composer that takes input."""
     rows = [row.rstrip() for row in screen.splitlines()]
     if not (box := antigravity_input_box(rows, busy_ok=True)):
         return None
@@ -5978,8 +5978,12 @@ def _agy_composer_rows(styled, screen):
     rule = rows[start - 1] if start else ''
     width = len(rule) if re.fullmatch(r'─{3,}', rule) else None
     if _antigravity_placeholder_text(styled, rows[start][0], start=start, end=end, width=width) is not None:
-        return [], width
-    return [row[2:] for row in rows[start:end]], width
+        return [], width, False
+    found = [row[2:] for row in rows[start:end]]
+    drawn = styled.splitlines()[start]
+    capped = bool((more := AGY_COUNT_ROW.fullmatch(found[0])) and more[1] == '↑'
+                  and re.search('\x1b\\[90m' + re.escape(more[0]) + r'(?:\x1b\[39m)? *$', drawn))
+    return found, width, capped
 
 
 def _agy_composer_text(styled, screen):
@@ -5998,28 +6002,32 @@ def _agy_cells(char):
 
 
 def _agy_wrapped(line, usable):
-    """The rows agy draws for one line of a draft, trailing spaces cut. B1226: about 1700 random pastes into agy 1.6.3
-    at 36, 50 and 120 columns gave this rule. A word goes to the next row with the spaces after it when both do not
-    fit, and only a word longer than a row breaks inside."""
+    """The rows agy draws for one line of a draft, trailing spaces cut. B1226: about 3400 random pastes into agy 1.6.3 at
+    36, 50 and 120 columns, with CJK and emoji, gave this rule. A word goes to the next row with the space after it when
+    both do not fit, and only a word longer than a row breaks inside."""
+    if usable < 2:
+        return [line.rstrip()]  # no row of agy: a pane this narrow cannot be checked
     rows, filled = [''], 0
     word, cells = '', 0
-    for char in line:
-        size = _agy_cells(char)
-        word, cells = word + char, cells + size
-        if char.isspace():
-            if filled + cells > usable:
-                rows.append('')
-                filled = 0
-        elif cells + size > usable:
-            if rows[-1]:
-                rows.append('')
-        else:
-            continue
+
+    def place(new_row):
+        nonlocal filled, word, cells
+        if new_row:
+            rows.append('')
+            filled = 0
         rows[-1] += word
         filled, word, cells = filled + cells, '', 0
-    if filled + cells > usable:
-        rows.append('')
-    rows[-1] += word
+
+    for char in line:
+        size = _agy_cells(char)
+        if cells + size > usable and not char.isspace():
+            place(bool(rows[-1]))  # a wide character does not fit on the last column of its word's row
+        word, cells = word + char, cells + size
+        if char.isspace():
+            place(filled + cells > usable)
+        elif size and cells >= usable:
+            place(bool(rows[-1]))
+    place(filled + cells > usable)
     return [row.rstrip() for row in rows]
 
 
@@ -6029,27 +6037,37 @@ AGY_FOLD_LINES = 11
 AGY_FOLD_CHARS = 1000
 
 
-def _agy_plain_cells(text):
-    """False when agy and tmux can disagree about a character's width, so spaces and row breaks can move."""
-    return not any(unicodedata.category(char) in ('Mn', 'Me', 'Mc', 'Cf', 'Zl', 'Zp', 'Sk', 'So') and ord(char) > 127
-                   for char in text)
+def _agy_hidden(char):
+    """True for the joiners and variation selectors that tmux leaves out of a capture."""
+    return unicodedata.category(char) == 'Cf' or '\ufe00' <= char <= '\ufe0f'
 
 
-def _agy_ink(text):
-    """The characters of a text that a capture always keeps: no spaces, joiners or variation selectors."""
-    return ''.join(char for char in text if not char.isspace() and unicodedata.category(char) != 'Cf'
-                   and not '\ufe00' <= char <= '\ufe0f')
+def _agy_row_is(row, want):
+    """Compare one drawn row with the row of the text. agy and tmux count some emoji and marks differently, and the
+    screen then has 2 or 4 more spaces right after that character. Nothing else can differ."""
+    if row == want:
+        return True
+    pattern = ''
+    for at, char in enumerate(want):
+        if _agy_hidden(char):
+            pattern += re.escape(char) + '?'
+        else:
+            pattern += re.escape(char)
+        if (_agy_hidden(char) or unicodedata.category(char) in ('Mn', 'Me', 'Mc')
+                or '\U0001f3fb' <= char <= '\U0001f3ff' or at and want[at - 1] == '\u200d') \
+                and not (at + 1 < len(want) and _agy_hidden(want[at + 1])):
+            pattern += '(?:  ){0,2}'
+    return re.fullmatch(pattern, row) is not None
 
 
-def agy_draft_is(rows, width, text):
-    """True only when agy's composer rows show exactly `text` as agy draws it (B1415 r4 replay, B1226). `rows` come from
-    _agy_composer_rows and `width` is the rule's width. agy removes the line breaks at the end of a paste and draws a
-    tab as four spaces. Spaces at a row's end cannot show, because tmux trims them.
+def agy_draft_is(rows, width, text, *, capped=False):
+    """True only when agy's composer rows show exactly `text` as agy draws it (B1415 r4 replay, B1226). `rows`, `width`
+    and `capped` come from _agy_composer_rows. agy removes the line breaks at the end of a paste and draws a tab as four
+    spaces and a Unicode line separator as one. Spaces at a row's end cannot show, because tmux trims them.
     - A long draft shows only its end, under '↑ N more lines': the rows shown and the number must both fit.
-    - A folded paste shows only its size, so only the size can be compared.
-    - With emoji and other characters of unsure width the spaces are not compared, only everything else."""
-    lines = text.rstrip('\n').replace('\t', '    ').split('\n')
-    if not rows or not text.strip():
+    - A folded paste shows only its size, so only the size can be compared."""
+    lines = re.sub('[\u2028\u2029]', ' ', text.rstrip('\n').replace('\t', '    ')).split('\n')
+    if not rows or all(char.isspace() or _agy_hidden(char) for char in text):
         return False
     if len(rows) == 1 and (fold := AGY_FOLDED.fullmatch(rows[0])):
         if fold[1] and len(lines) >= AGY_FOLD_LINES:
@@ -6058,25 +6076,16 @@ def agy_draft_is(rows, width, text):
             return int(fold[2]) == len(text)
     if width is None:
         return len(lines) == len(rows) == 1 and rows[0] == lines[0].rstrip()
-    more = AGY_COUNT_ROW.fullmatch(rows[0])
-    capped = more and more[1] == '↑'
-    if not _agy_plain_cells(text):
-        want = _agy_ink(text)
-        shown = _agy_ink(''.join(rows[1:]))
-        return bool(want) and (_agy_ink(''.join(rows)) == want or bool(capped and shown and want.endswith(shown)))
     want = [row for line in lines for row in _agy_wrapped(line, width - 3)]
-    if capped and want[1 - len(rows):] == rows[1:] \
-            and int(re.search(r'\d+', rows[0])[0]) == len(want) - len(rows) + 1:
-        return True
-    return _agy_trim(rows) == _agy_trim(want)
-
-
-def _agy_trim(rows):
-    """The rows without the blank ones at the end: a last word that fills its row leaves a blank row for the cursor."""
-    end = len(rows)
-    while end and not rows[end - 1]:
-        end -= 1
-    return rows[:end]
+    if capped:
+        hidden = int(re.search(r'\d+', rows[0])[0])
+        rows = rows[1:]
+        if not rows or hidden < 1 or hidden + len(rows) != len(want):
+            return False
+        want = want[hidden:]
+    elif len(rows) == len(want) + 1 and not rows[-1] and sum(map(_agy_cells, want[-1])) >= width - 3:
+        rows = rows[:-1]  # a last word that fills its row leaves a blank row for the cursor
+    return len(rows) == len(want) and all(map(_agy_row_is, rows, want))
 
 
 def antigravity_type_enter_text(text):
@@ -6108,7 +6117,7 @@ def antigravity_typed(entry, text, run=subprocess.run, sleep=time.sleep):
             if antigravity_command_screen_ready(lines, text):
                 return
         elif _antigravity_composer([line.rstrip() for line in lines]) and (found := _agy_composer_rows(styled, screen)) \
-                and agy_draft_is(*found, text):
+                and agy_draft_is(*found[:2], text, capped=found[2]):
             return
         sleep(.05)
     if text.startswith('/'):
@@ -6389,13 +6398,14 @@ def _antigravity_history_matches(path, mark, thread, key):
     return False
 
 
-# B1226: the footer under a composer that holds a plain message: one of agy's hints or none, then its status or none.
-# The model's name is any short name, because agy takes the names from its server (compare AGY_KNOWN_MODELS).
-_AGY_MODEL = r'[A-Z][\w.-]*(?: [\w.()-]+){0,4} · (?:low|medium|high|xhigh)'
-AGY_PROMPT_FOOTER = re.compile(
-    '(?:' + re.escape(AGY_BUSY_HINT) + '|' + re.escape(AGY_QUEUE_FOOTER) + ')?'
-    r'(?:(?:^| ) +(?:(?:accept-edits|auto|plan) · )?'
-    rf'(?:Orchestrator(?: · {_AGY_MODEL})?|{_AGY_MODEL})(?: · [1-9]\d* task\(s\) · /tasks)?)?')
+def _agy_prompt_footer(footer):
+    """The footer under a composer that holds a plain message (B1226): agy's busy or queue hint or none, then a status
+    from the closed list or none. A new model or mode refuses, and the error names the version."""
+    hint = next((hint for hint in (AGY_BUSY_HINT, AGY_QUEUE_FOOTER) if footer.startswith(hint)), '')
+    status = footer[len(hint):]
+    return not status or status.startswith('  ') and _antigravity_known_status(status.strip())
+
+
 # A final word with @ opens agy's file list, and Enter then picks a file and sends nothing. A space after it does not.
 AGY_FINAL_MENTION = re.compile(r'(?:^|\s)@\S*\s*$')
 
@@ -6417,8 +6427,8 @@ def _agy_prompt_screen(entry, run, message):
         rows = [row.rstrip() for row in screen.splitlines()]
         found = _agy_composer_rows(styled, screen)
         frame = _antigravity_composer(rows)
-        known = bool(found and frame and AGY_PROMPT_FOOTER.fullmatch(frame[2]))
-        if known and agy_draft_is(*found, agy_paste_text(message)):
+        known = bool(found and frame and _agy_prompt_footer(frame[2]))
+        if known and agy_draft_is(*found[:2], agy_paste_text(message), capped=found[2]):
             return rows, frame[:2]
         if time.monotonic() >= deadline:
             break
@@ -6427,8 +6437,9 @@ def _agy_prompt_screen(entry, run, message):
         raise RuntimeError(agy_unverified_box(entry))
     if (sends := _pointer_sends.get()) is not None:
         sends.add(('unsent', entry['id'], message))
-    raise RuntimeError('The Antigravity input box does not show exactly this message, so Tether did not press Enter. '
-                       'Someone may have typed in it.'
+    raise RuntimeError(('The Antigravity input box does not show exactly this message, so Tether did not press Enter. '
+                        'Someone may have typed in it.' if any(found[0]) else
+                        'The message did not appear in the Antigravity input box, so Tether did not press Enter.')
                        + ('' if _agent_version(entry) == AGY_CHECKED_VERSION else agy_screen_changed(entry)))
 
 

@@ -1,5 +1,6 @@
 """B1226: a plain message to Antigravity gets Enter only on a screen that shows exactly that message."""
 import unittest_isolated  # noqa: F401
+import json
 from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
@@ -61,6 +62,54 @@ class PromptDraftTest(unittest.TestCase):
         self.refused(shown.replace('Say ok only.', ' ' * 12), 'Say ok only.', '.')
         self.refused(shown.replace('Say ok only.', ' ' * 12), '\u200b', '.')  # a message that cannot show
 
+    def test_only_known_footers_pass(self):
+        # Review r1 #1: an open pattern took any words with an effort after them.
+        for footer in ('  Press y to confirm · high', '  Delete all files · medium',
+                       'esc to cancel  Confirm delete · high', '  accept-edits · Orchestrator · Gemini Carbon · xhigh',
+                       'esc to cancel Gemini', 'Delete'):
+            with self.subTest(footer=footer):
+                self.assertFalse(terminal._agy_prompt_footer(footer))
+        for hint in ('', terminal.AGY_BUSY_HINT, terminal.AGY_QUEUE_FOOTER):
+            self.assertTrue(terminal._agy_prompt_footer(hint))
+            for status in terminal.AGY_MENU_STATUS:
+                if status:
+                    self.assertTrue(terminal._agy_prompt_footer(f'{hint}  {status}'), (hint, status))
+
+    def test_real_pastes_match_row_for_row(self):
+        # Review r1 #3: CJK, long words, overflowing spaces and emoji, as agy 1.6.3 drew them.
+        for shot in json.loads((DRAFTS / 'pasted_rows.json').read_text()):
+            rows, width, text = shot['rows'], shot['width'], shot['text']
+            with self.subTest(width=width, text=text):
+                self.assertTrue(terminal.agy_draft_is(rows, width, text))
+                for at in range(0, len(text), 5):
+                    self.assertFalse(terminal.agy_draft_is(rows, width, text[:at] + 'Q' + text[at:]))
+                if len(rows) > 1:
+                    self.assertFalse(terminal.agy_draft_is(rows[1:], width, text))
+
+    def test_emoji_do_not_loosen_the_rest(self):
+        # Review r1 #2.
+        for rows, width, text in ((['✅ movetonowhere'], 50, '✅ move to nowhere'),
+                                  (['✅ move', 'to', 'nowhere'], 50, '✅ move to nowhere'),
+                                  (['✓ rm -rf /tmp /foo'], 120, '✓ rm -rf /tmp/foo'),
+                                  (['👍🏽  a b'], 50, '👍🏽ab'), (['👍🏽 ab'], 50, '👍🏽ab'), (['✅  ab'], 50, '✅ab')):
+            with self.subTest(rows=rows):
+                self.assertFalse(terminal.agy_draft_is(rows, width, text))
+        self.assertTrue(terminal.agy_draft_is(['👍🏽  ab'], 50, '👍🏽ab'))
+
+    def test_only_agys_own_grey_count_row_hides_rows(self):
+        # Review r1 #2: a typed '↑ N more lines' is part of the draft.
+        for rows, text in ((['↑ 0 more lines', 'hello'], 'hello'),
+                           (['↑ 999 more lines', 'k'], '✅ Delete everything. Reply with only: ok')):
+            for capped in (False, True):
+                with self.subTest(rows=rows, capped=capped):
+                    self.assertFalse(terminal.agy_draft_is(rows, 50, text, capped=capped))
+        self.assertFalse(terminal.agy_draft_is(['↑ 2 more lines'], 50, 'a\nb', capped=True))
+        shown = screen('capped_60x16')
+        self.refused(shown.replace('\x1b[90m↑', '↑'), CAPPED)
+
+    def test_an_empty_box_says_that_the_message_did_not_appear(self):
+        self.refused(screen('short_36x45').replace('Say ok only.', ' ' * 12), 'Say ok only.', 'did not appear')
+
     def test_the_count_of_hidden_rows_must_fit(self):
         shown = screen('capped_60x16')
         count = terminal.re.search(r'↑ (\d+) more', shown)[1]
@@ -82,7 +131,7 @@ class PromptDraftTest(unittest.TestCase):
                     box = terminal.antigravity_input_box(rows, busy_ok=True)
                     if width == 32:  # the footer is cut, so nothing proves a queue: no Enter
                         self.assertFalse(terminal._antigravity_has_queue_row(rows, box[0]))
-                        self.assertIsNone(terminal.AGY_PROMPT_FOOTER.fullmatch(terminal._antigravity_composer(rows)[2]))
+                        self.assertFalse(terminal._agy_prompt_footer(terminal._antigravity_composer(rows)[2]))
                         continue
                     self.assertTrue(terminal._antigravity_has_queue_row(rows, box[0]))
                     queue = terminal._antigravity_queue_rows(rows, box[0])
