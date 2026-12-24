@@ -30,6 +30,7 @@ import ask_bridge
 from quota_notices import capture as capture_quota_notices
 from codex_provider import PROFILE_NAME
 import claude_hints
+import codex_cells
 import codex_efforts
 import codex_wrap
 from codex_wrap import _codex_minimum_cells
@@ -8051,6 +8052,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
 
     # Codex puts an unknown command back in the box, so a second Enter would run it again (B1674).
     codex_command = agent == 'codex' and codex_menu_text(message) == 'command'
+    cells = None
     try:
         for index, part in enumerate(parts):
             buffer_pending = True
@@ -8062,6 +8064,10 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     draft_entry = dict(draft_entry, codex_idle_status=getattr(empty, 'codex_status', None))
                 if unchecked is not None and _codex_unchecked_refusal(empty, typed, parts):
                     raise DraftUnverified(unchecked=unchecked, pasted=False)
+                if agent == 'codex' and unchecked is None and codex_cells.VS16 in typed:
+                    # tmux can show other characters around these emoji, so read what Codex draws from here (B1677).
+                    cells = codex_cells.Cells(entry['id'], run)
+                    run = cells.run
                 if codex_command:  # Counted while the box is empty: an open menu can hide an old notice.
                     unknown_before = _codex_unknown_notices(capture(entry, run), message)
                 if hidden_candidate:
@@ -8257,6 +8263,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             _note_unsent(exc, entry, run)
         raise
     finally:
+        if cells is not None:
+            cells.close()
         # paste-buffer -d already deletes a successfully pasted buffer, so a pending buffer means a send error is in
         # flight. A failed cleanup must not replace that error or its unsent note (B1038).
         if buffer_pending:
