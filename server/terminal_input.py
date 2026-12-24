@@ -7971,16 +7971,17 @@ def _codex_history_mark():
         return {'file': None, 'offset': 0}
     except OSError:
         return None
-    return {'file': [info.st_dev, info.st_ino], 'offset': info.st_size}
+    return {'file': [info.st_dev, info.st_ino], 'offset': info.st_size} if stat.S_ISREG(info.st_mode) else None
 
 
 def _codex_history_has(entry, message, mark):
     """True when Codex wrote this exact prompt for this conversation to its history after `mark`. Codex does that as it
     takes the prompt. The transcript gets a prompt for a running turn only after the next tool call (B1680)."""
     try:
-        with open(paths.CODEX / 'history.jsonl', 'rb') as stream:
+        with os.fdopen(os.open(paths.CODEX / 'history.jsonl', os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
             info = os.fstat(stream.fileno())
-            if mark['file'] not in (None, [info.st_dev, info.st_ino]) or info.st_size < mark['offset']:
+            if (not stat.S_ISREG(info.st_mode) or mark['file'] not in (None, [info.st_dev, info.st_ino])
+                    or info.st_size < mark['offset']):
                 return False
             stream.seek(mark['offset'])
             lines = stream.read().split(b'\n')[:-1]  # The last part is empty or not complete yet.
@@ -8005,10 +8006,7 @@ def _codex_queued_copies(entry, message, run):
         styled, width = capture_with_width(entry, run)
     except (OSError, RuntimeError, subprocess.SubprocessError):
         return None
-    screen = ANSI_SGR.sub('', styled)
-    if not codex_queue.VISIBLE_TITLE.search(screen) and codex_queue.ENTRY not in screen:
-        return 0  # The startup box shows no hint next to a draft, so parse() cannot verify it.
-    entries = codex_queue.parse(screen, width) if width else None
+    entries = codex_queue.parse(ANSI_SGR.sub('', styled), width) if width else None
     if entries is None:
         return None
     text = ''.join(message.split())
@@ -8277,7 +8275,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
 
     # Codex puts an unknown command back in the box, so a second Enter would run it again (B1674).
     codex_command = agent == 'codex' and codex_menu_text(message) == 'command'
-    cells = None
+    cells = queued_before = None
     try:
         for index, part in enumerate(parts):
             buffer_pending = True
@@ -8297,6 +8295,9 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     # tmux can show other characters around an emoji, so read what Codex draws from here (B1677).
                     cells = codex_cells.Cells(entry['id'], run)
                     run = cells.run
+                if agent == 'codex' and not codex_pictures:
+                    # Counted while the box is empty: next to a draft, Codex can hide the hint row (B1669).
+                    queued_before = _codex_queued_copies(entry, message, run)
                 if codex_command:  # Counted while the box is empty: an open menu can hide an old notice.
                     unknown_before = _codex_unknown_notices(capture(entry, run), message)
                 if hidden_candidate:
@@ -8371,7 +8372,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         # The agent can swallow an Enter that arrives right behind a bracketed paste, leaving the
         # message sitting in the input box. Give it the old .3 + .2 seconds before retrying.
         enter_attempted = False
-        anchor = history = queued_before = None
+        anchor = history = None
         attempt, starting = 0, False
         try:
             while True:
@@ -8434,7 +8435,6 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                             pass  # Without a transcript, Enter can still send the draft, but cannot confirm it.
                     if agent == 'codex' and long_draft and not attempt:
                         history = _codex_history_mark()
-                        queued_before = _codex_queued_copies(entry, recorded, run)
                     if not attempt:
                         entered_at = time.time_ns() // 1_000_000
                     enter_attempted = True  # send-keys can time out after tmux receives the key.

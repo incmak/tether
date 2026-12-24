@@ -13,9 +13,10 @@ import codex_queue
 import paths
 import terminal_input
 from terminal_input import ANSI_SGR, DeliveryUncertain
-from test_codex_0177_draft import CODEX, Pane
+from test_codex_0177_draft import CODEX
 from test_codex_0177_frame import EMPTY_PROMPT
 from test_codex_new_tab_long import LABEL, MESSAGE, RULES, prompt
+from test_codex_no_hint import Screen, cursor
 
 CASES = [(version, width) for version in ('0.177.3', '0.180.0') for width in (120, 60)]
 
@@ -25,18 +26,18 @@ def load(version, name, width):
     return (folder / f'{name}-{width}.ansi').read_text(encoding='utf-8')
 
 
-class Holding(Pane):
+class Holding(Screen):
     """Shows `after` once Enter is pressed, and runs `taken` at that moment."""
 
-    def __init__(self, before, after, width, taken=lambda: None):
-        super().__init__(before, width, before.replace(EMPTY_PROMPT, EMPTY_PROMPT.split('\x1b[2m')[0] + LABEL))
+    def __init__(self, before, after, width, taken=lambda: None, draft=None):
+        super().__init__(before, width, draft or before.replace(EMPTY_PROMPT, EMPTY_PROMPT.split('\x1b[2m')[0] + LABEL))
         assert self.typed != before
         self.after, self.taken = after, taken
 
     def __call__(self, command, **kwargs):
         result = super().__call__(command, **kwargs)
         if command[1] == 'send-keys' and command[-1] == 'Enter':
-            self.typed = self.after
+            self.typed, self.state = self.after, (1, 1, *cursor(self.after, self.width))
             self.taken()
         return result
 
@@ -62,10 +63,10 @@ class CodexHeldLongTest(unittest.TestCase):
         with self.history.open('a') as stream:
             stream.write(json.dumps({'session_id': thread, 'ts': 1, 'text': text}) + end)
 
-    def send(self, case, name='steer', *, before=None, after=None, taken=lambda: None, new=False):
+    def send(self, case, name='steer', *, before=None, after=None, draft=None, taken=lambda: None, new=False):
         version, width = case
         before = before or load(version, 'busy', width)
-        run = Holding(before, after or load(version, name, width), width, taken)
+        run = Holding(before, after or load(version, name, width), width, taken, draft)
         entry = dict(CODEX, agent_version=version, thread='busy', transcript=str(self.rollout))
         if new:
             entry.update(thread='pending-1-2', transcript='/nonexistent/pending-1-2.jsonl', pending_conversation=True)
@@ -91,11 +92,14 @@ class CodexHeldLongTest(unittest.TestCase):
                     self.assertEqual([(entry['kind'], entry['partial']) for entry in entries], [(kind, True)])
                     self.assertTrue(MESSAGE.startswith(entries[0]['prefix']))
 
-    def test_an_indented_row_right_above_the_queue_is_still_refused(self):
-        rows = ANSI_SGR.sub('', load('0.180.0', 'queued', 60)).splitlines()
-        header = next(index for index, row in enumerate(rows) if row.startswith('• Queued'))
-        rows[header - 2] = '    unknown row'
-        self.assertIsNone(codex_queue.parse('\n'.join(rows), 60))
+    def test_unknown_rows_next_to_the_queue_are_still_refused(self):
+        for gap in (0, 1):
+            for unknown in (['    unknown row'], ['• New unknown section', '  ↳ lost message']):
+                with self.subTest(gap=gap, unknown=unknown):
+                    rows = ANSI_SGR.sub('', load('0.180.0', 'queued', 60)).splitlines()
+                    end = next(index for index, row in enumerate(rows) if row.startswith('• Queued')) - gap
+                    rows[end - len(unknown):end] = unknown
+                    self.assertIsNone(codex_queue.parse('\n'.join(rows), 60))
 
     def test_the_prompt_history_confirms_a_message_for_a_running_turn(self):
         for before in (False, True):
@@ -136,6 +140,15 @@ class CodexHeldLongTest(unittest.TestCase):
             for new in (True, False):
                 with self.subTest(case=case, new=new):
                     self.refused(DeliveryUncertain.QUEUED_MESSAGE, case, 'queued', new=new)
+
+    def test_an_earlier_message_in_the_queue_does_not_hide_this_one(self):
+        for version, width in CASES:
+            for new in (True, False):
+                with self.subTest(version=version, width=width, new=new):
+                    before, draft = (load(version, name, width) for name in ('earlier', 'earlier-draft'))
+                    self.assertIsNone(codex_queue.parse(ANSI_SGR.sub('', draft), width))
+                    self.refused(DeliveryUncertain.QUEUED_MESSAGE, (version, width), 'earlier-queued', before=before,
+                                 draft=draft, new=new)
 
     def test_a_queue_that_does_not_prove_this_message_gets_the_general_text(self):
         for version, width in CASES:
