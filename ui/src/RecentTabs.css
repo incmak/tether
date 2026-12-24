@@ -157,6 +157,7 @@
 .recent-tabs[data-tab-fit] .workspace-tab-cell {
   position: relative;
   flex: 0 0 160px;
+  max-width: 100%; /* A strip narrower than one tab still shows the whole tab. */
   height: 30px;
   border-radius: 8px 8px 0 0;
   border: 1px solid transparent;
