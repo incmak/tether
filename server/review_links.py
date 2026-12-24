@@ -2848,8 +2848,10 @@ def track_delivery(entry, text, *, folder_note, prepare_draft=None):
 
 def clear_unsent_request(entry, text):
     """Before the review request `text` goes to an Antigravity tab, remove an older request for the same worker that
-    Tether pasted there and never sent, for example because a restart killed it before Enter (B1688)."""
-    if entry.get('agent') != 'antigravity' or not (worker := REQUEST_WORKER.match(text)):
+    Tether pasted there and never sent, for example because a restart killed it before Enter (B1688). An ACP tab gets its
+    prompts without an input box, so there is nothing to clear."""
+    if (entry.get('agent') != 'antigravity' or entry.get('agent_channel') == 'acp'
+            or not (worker := REQUEST_WORKER.match(text))):
         return
     if clear_own_agy_draft(entry, lambda rows, width: _own_request_draft(rows, width, worker[1])):
         print(f'Cleared an unsent Tether review request in {entry["id"]}', file=sys.stderr, flush=True)

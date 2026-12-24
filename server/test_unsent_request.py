@@ -95,7 +95,8 @@ class UnsentRequestTests(unittest.TestCase):
 
     def test_only_a_review_request_to_antigravity_reads_the_box(self):
         for entry, text in ((self.entry, '[Tether review] Approved by the reviewer tab (%7):\n\nFine.'),
-                            (dict(self.entry, agent='codex'), request('aaaaaaaa'))):
+                            (dict(self.entry, agent='codex'), request('aaaaaaaa')),
+                            (dict(self.entry, agent_channel='acp'), request('aaaaaaaa'))):
             with patch.object(review_links, 'clear_own_agy_draft') as clear:
                 review_links.clear_unsent_request(entry, text)
             clear.assert_not_called()
@@ -115,6 +116,15 @@ class UnsentRequestTests(unittest.TestCase):
             server.review_send(dict(self.entry, thread='t', transcript='/srv/t', agent_version='1.6.4'),
                                request('aaaaaaaa'), 'Idle', receipt=True)
         self.assertEqual(order, [('clear', []), 'submit'])
+
+    def test_a_request_still_reaches_an_acp_reviewer(self):
+        import agy_acp
+        entry = dict(self.entry, agent_channel='acp', thread='t', transcript='/srv/t', agent_version='1.6.4')
+        with tempfile.TemporaryDirectory() as folder, patch.object(review_links.paths, 'CACHE', Path(folder)), \
+                patch.object(server.shell_log, 'folder_note', return_value=''), \
+                patch.object(agy_acp, 'send_prompt', return_value='submitted') as send:
+            self.assertEqual(server.review_send(entry, request('aaaaaaaa'), 'Idle', receipt=True), 'submitted')
+        self.assertIn('Review id: aaaaaaaa.', send.call_args.args[1])
 
 
 class StopWaitsForTheSendTests(unittest.TestCase):
