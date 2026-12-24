@@ -19,6 +19,11 @@ class StopError(RuntimeError):
     """The stop failed; the message is safe to show the user."""
 
 
+class ScreenVeto(StopError):
+    """The screen in front of the next key is not the verified one. This ends the whole operation: the caller presses
+    no other key and does not clean up, because Escape would also reach a screen nobody identified (B1499)."""
+
+
 def has_action(screen, action):
     """Match a whole footer action, including when its text wraps across lines. A 2.1.346 lower-case footer counts in
     the earlier case only in the block below the last blank row, so answer text above it is never changed (B1485)."""
@@ -44,11 +49,84 @@ def dialog_open(screen):
             or list_navigation(screen) and has_action(screen, 'Esc to close'))
 
 
+LIST_ACTIONS = {'↑/↓ to navigate', '↑/↓ to select'}
+DETAIL_ACTIONS = {'← to go back', 'Enter/Space to close', 'Esc/Enter/Space to close'}
+CLOSE_ACTIONS = {'Esc to close', 'Esc/Enter/Space to close'}
+# The Enter hint of a list row is "view", "show" (the "Earlier in this session" row) or absent.
+PANEL_ACTIONS = LIST_ACTIONS | DETAIL_ACTIONS | CLOSE_ACTIONS | {'Enter to view', 'Enter to show'}
+# "x to stop", "f to foreground", "ctrl+x ctrl+k to stop all agents". Other rows can add an action of this form.
+KEY_ACTION = re.compile(r'(?:[a-z]|ctrl\+[a-z](?: ctrl\+[a-z])?) to [a-z ]{2,30}')
+
+
+def panel(screen):
+    """Read the whole /tasks panel strictly: {'view', 'body', 'actions'}, or None when any part is unfamiliar.
+
+    The panel is the last thing on the screen: a rule at column 0, an indented body, a blank row and the key hints,
+    which a narrow pane wraps. has_action only finds words near the bottom; this proves whose words they are."""
+    lines = [line.rstrip() for line in screen.splitlines()]
+    rule = next((index for index in reversed(range(len(lines))) if claude_hints.panel_rule(lines[index])), None)
+    if rule is None or any(line and not line.startswith('  ') for line in lines[rule + 1:]):
+        return None
+    shown = lines[rule + 1:]
+    footer = claude_hints.footer_block(shown)
+    body = shown[:len('\n'.join(shown).rstrip().splitlines()) - len(footer)]
+    actions = [claude_hints.key_case(_norm(part)) for part in ' '.join(footer).split('·')]
+    if (not any(body) or not all(action in PANEL_ACTIONS or KEY_ACTION.fullmatch(action) for action in actions)
+            or not CLOSE_ACTIONS.intersection(actions)):
+        return None
+    if DETAIL_ACTIONS.intersection(actions):
+        view = 'detail'
+    elif next(line.strip() for line in body if line) == 'Background':
+        view = 'list'
+    else:
+        return None
+    return {'view': view, 'body': body, 'actions': set(actions)}
+
+
+def verified_detail(screen, target, now):
+    """True when the panel itself shows this target's detail with its stop action. Rows above the panel do not count."""
+    shown = panel(screen)
+    if shown is None or shown['view'] != 'detail' or 'x to stop' not in shown['actions']:
+        return False
+    body = shown['body']
+    if target['task']:
+        # The fields follow the header (name and kind) after a blank row. A name that looks like a field is no proof.
+        start = next(index for index, line in enumerate(body) if line)
+        fields = [line.strip() for line in body[start:]]
+        fields = fields[fields.index('') + 1:] if '' in fields else []
+        fields = fields[:fields.index('')] if '' in fields else fields
+        label = next((line.split(':')[0] for line in fields if re.match(r'(?:Command|Script):\s', line)), None)
+        # A monitor can run the same command as a shell; Claude names a monitor's command "Script".
+        if label is None or target.get('task_kind') not in (None, 'monitor' if label == 'Script' else 'shell'):
+            return False
+        body = fields
+    return fits('\n'.join(body), target, now)
+
+
+def verified_list(screen, listed):
+    """True when the panel itself is the task list, offers its keys and holds exactly the rows that were read."""
+    shown = panel(screen)
+    return (shown is not None and shown['view'] == 'list' and {'Enter to view', 'x to stop'} <= shown['actions']
+            and bool(LIST_ACTIONS & shown['actions']) and rows('\n'.join(shown['body'])) == listed)
+
+
+def tasks_typed(screen):
+    """True when the input box itself holds /tasks. In any other screen Enter could answer a question, for example
+    "Background anyway" in "Background this session?" (2.1.330)."""
+    lines = [line for line in screen.splitlines() if line.strip()]
+    return any(re.fullmatch(r'❯\s/tasks\s*', line)
+               and (terminal_input.RULE_LINE.match(above) or terminal_input.CLAUDE_NAMED_RULE.match(above))
+               for above, line in zip(lines, lines[1:]))
+
+
 def close(entry, run, sleep, *, is_open=dialog_open):
-    """Esc is safe only while the tasks dialog's hint remains visible."""
+    """Esc is safe only while the tasks panel, or a focused agent bar row, is verified on the screen."""
     for _ in range(3):
-        if not is_open(visible(entry, run)):
+        screen = visible(entry, run)
+        if not is_open(screen):
             return
+        if panel(screen) is None and (agent_bar(screen) or {}).get('focus') != 'row':
+            raise ScreenVeto('Could not identify the tasks dialog. Check the terminal view.')
         press(entry, 'Escape', run=run)
         sleep(0.35)
     if is_open(visible(entry, run)):
@@ -223,8 +301,18 @@ def open_task_detail(entry, target, run, sleep, clock=time.time, observe_list=No
 
     target: task (bool), labels (names /tasks may show), kind (agent type), started (epoch or None),
     body (prompt or command text that the detail view shows). observe_list, if given, sees the
-    list and its parsed rows before any row navigation."""
+    list and its parsed rows before any row navigation.
+
+    The checks here decide what to do next. veto() then checks the frame in front of each key. Its result never
+    changes that decision: it raises, and the operation ends."""
     noun = 'task' if target['task'] else 'agent'
+
+    def veto(verified):
+        if not verified:
+            raise ScreenVeto(f'Could not identify that {noun} in the tasks dialog. Stop it in the terminal.')
+
+    def is_detail(screen):
+        return (panel(screen) or {}).get('view') == 'detail'
 
     def wait_for(ready, tries=14):
         for _ in range(tries):
@@ -243,6 +331,8 @@ def open_task_detail(entry, target, run, sleep, clock=time.time, observe_list=No
     screen = visible(entry, run)
     if terminal_input.approval(screen) or dialog_open(screen):
         raise StopError('The terminal changed. Check the terminal view.')
+    if not tasks_typed(screen):
+        raise ScreenVeto('Could not verify /tasks in the input box. Check the terminal view.')
     press(entry, 'Enter', run=run)
     try:
         screen = wait_for(lambda screen: has_action(screen, 'x to stop'))
@@ -250,10 +340,13 @@ def open_task_detail(entry, target, run, sleep, clock=time.time, observe_list=No
         raise StopError('The tasks dialog did not open. Check the terminal view.') from None
     if detail_open(screen):
         # With one task, /tasks can open its detail view at once.
-        if fits(screen, target, clock()):
+        now = clock()
+        if fits(screen, target, now):
+            veto(verified_detail(screen, target, now))
             return screen
         if not has_action(screen, '← to go back'):
             raise StopError(f'Could not identify that {noun}. Stop it in the terminal.')
+        veto(is_detail(screen))
         press(entry, 'Left', run=run)
         screen = wait_for(in_list)
 
@@ -276,9 +369,11 @@ def open_task_detail(entry, target, run, sleep, clock=time.time, observe_list=No
             if len(selected) != 1:
                 raise StopError(f'Could not see which {noun} is selected. Check the terminal view.')
             if selected[0] == index:
+                veto(verified_list(screen, listed))
                 return screen
             if step == 40:
                 break
+            veto(verified_list(screen, listed))
             press(entry, 'Down' if index > selected[0] else 'Up', run=run)
             sleep(0.18)
             screen = visible(entry, run)
@@ -304,6 +399,7 @@ def open_task_detail(entry, target, run, sleep, clock=time.time, observe_list=No
                 fitting.append(index)
             if not has_action(detail, '← to go back'):
                 raise StopError('The tasks dialog changed. Check the terminal view.')
+            veto(is_detail(detail))
             press(entry, 'Left', run=run)
             screen = wait_for(in_list)
         if len(fitting) != 1:
@@ -314,9 +410,11 @@ def open_task_detail(entry, target, run, sleep, clock=time.time, observe_list=No
     detail = view(index, screen)
     if not has_action(detail, 'x to stop'):
         raise StopError('The tasks dialog changed. Check the terminal view.')
-    if not fits(detail, target, clock()):
+    now = clock()
+    if not fits(detail, target, now):
         raise StopError(f'Could not identify that {noun}. Stop it in the terminal.' if len(candidates) == 1
                         else 'The tasks dialog changed. Check the terminal view.')
+    veto(verified_detail(detail, target, now))
     return detail
 
 
@@ -686,7 +784,8 @@ def task_target(entry, item, is_task):
         except (OSError, ValueError, RuntimeError):
             pass
     return {'task': is_task, 'labels': labels, 'kind': item.get('type') or 'general-purpose',
-            'started': subagents._stamp(item.get('started')), 'body': body}
+            'started': subagents._stamp(item.get('started')), 'body': body,
+            'task_kind': item.get('kind') if is_task else None}
 
 
 def stop(entry, agent_id, run=subprocess.run, sleep=time.sleep, clock=time.time, *, allow_process_fallback=True,
@@ -720,6 +819,7 @@ def stop(entry, agent_id, run=subprocess.run, sleep=time.sleep, clock=time.time,
                 close(entry, run, sleep, is_open=tasks_panel_open)
             else:
                 close(entry, run, sleep)
+            cleanup = not waiting
             try:
                 if terminal_input.live_status(entry, run)['state'] not in ('Idle', 'Working'):
                     raise StopError(f'Claude is waiting for you. Answer its prompt before stopping a {noun}.')
@@ -730,8 +830,11 @@ def stop(entry, agent_id, run=subprocess.run, sleep=time.sleep, clock=time.time,
                     if any(terminal_input.prompt_draft(entry, run)):
                         raise StopError(f'There is an unsent draft in the {noun} input. Clear it, then try again.')
                     stop_selected(entry, target, run, sleep, clock, pressed, observe_list=observe_list)
+            except ScreenVeto:
+                cleanup = False
+                raise
             finally:
-                if not waiting:
+                if cleanup:
                     close(entry, run, sleep)
             return confirm(entry, agent_id, is_task, sleep, bound=bound)
 

@@ -1,0 +1,40 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;248mv2.1.358[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;248mOpus 5.6 · API Usage Billing[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;248m~/work[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+  [1mPermissions[0m  Recently blocked   Allow   Ask   Deny
+              [1m[38;5;16m[48;5;153m Auto mode [0m  Workspace
+
+  Extra rules for auto mode. Rules are plain sentences;
+  new rules are saved to your user settings.
+
+  [38;5;248m⌕ type to search[39m
+
+  [38;5;248m❯[39m Add a new rule…
+    [38;5;114mSoft allow          [38;5;248m◯ [39mBuilt-in rules[38;5;248m · 16 · off[39m
+    [38;5;114mSoft allow          [39mExample allowed sentence for
+                        the test
+    [38;5;220mSoft deny           [38;5;114m✔ [39mBuilt-in rules[38;5;248m · 72 · on[39m
+    [38;5;220mSoft deny           [39mExample soft deny sentence
+                        for the test
+    [38;5;211mHard deny           [38;5;248m◯ [39mBuilt-in rules[38;5;248m · 1 · off[39m
+    [38;5;211mHard deny           [39mExample hard deny sentence
+    Environment         [38;5;248mReplaces the built-in defaul…[39m
+    [38;5;248m                    Organization: Example[39m
+    [38;5;248m                    Primary use: example[39m
+
+  [38;5;248m←/→ to switch · / to search · esc to close[39m

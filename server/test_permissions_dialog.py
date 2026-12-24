@@ -4,6 +4,7 @@ from pathlib import Path
 import unittest
 
 import permissions_dialog
+import terminal_input
 
 
 FIXTURES = Path(__file__).parent / 'fixtures'
@@ -129,6 +130,73 @@ class PermissionsDialogTests(unittest.TestCase):
     def test_prose_is_not_a_dialog(self):
         self.assertIsNone(permissions_dialog.parse('● Permissions let you choose Allow or Ask.\n❯ ', None))
 
+
+class VerifiedBodyTests(unittest.TestCase):
+    """B1499: a tab row and a key hint do not prove the rows between them, so keys need a body Claude really draws."""
+    CAPTURES = FIXTURES / 'claude_2.1.358_permissions'
+    INTRO = '  Commands auto mode recently blocked. Approving adds no rule.\n'
+    EMPTY = '  No recent blocks. Commands auto mode blocks will appear here.\n'
+
+    def keys(self, styled):
+        return terminal_input.permissions_keys(permissions_dialog.parse(permissions_dialog.SGR.sub('', styled), styled))
+
+    def blocked(self, body):
+        styled = (self.CAPTURES / 'recently-blocked-120.ansi').read_text()
+        plain = [permissions_dialog.SGR.sub('', line).rstrip() for line in styled.splitlines()]
+        at = plain.index(self.EMPTY.rstrip())
+        lines = styled.splitlines()
+        lines[at] = body.rstrip('\n')
+        return '\n'.join(lines).replace('←/→ to switch', '↑/↓ to navigate · r to retry · ←/→ to switch')
+
+    def test_real_screens_keep_their_keys(self):
+        tab = ['Escape', 'Left', 'Right']
+        for name, keys in (('recently-blocked-120', tab), ('recently-blocked-60', tab),
+                           ('auto-mode-120', [*tab, 'Down']), ('auto-mode-60', [*tab, 'Down']),
+                           ('workspace-120', [*tab, 'Down']), ('workspace-60', [*tab, 'Down']),
+                           ('ask-120', [*tab, 'Up', 'Down', 'Enter']), ('allow-scrolled-60', ['Escape', 'Down', 'Enter']),
+                           ('allow-search-60', ['Down'])):
+            with self.subTest(name=name):
+                self.assertEqual(self.keys((self.CAPTURES / f'{name}.ansi').read_text()), keys)
+
+    def test_filled_recently_blocked_list_keeps_its_keys(self):
+        row = '\n  ❯ 1. ✘ curl example.test\n       Blocked just now\n\n  curl example.test\n\n  ❯ second line of the command\n'
+        selected = '\n  ❯ 1. ✘ curl example.test\n       Blocked just now\n'
+        tab = ['Escape', 'Left', 'Right', 'Up', 'Down']
+        for name, body, keys in (
+                ('list', self.INTRO + selected, [*tab, 'r']),
+                ('notice above', '  Marks cleared: terminal shrank.\n' + self.INTRO + selected[1:], [*tab, 'r']),
+                ('intro wraps', self.INTRO.replace(' Approving', '\n  Approving') + selected, [*tab, 'r']),
+                # Two marked rows: nothing proves which one is selected, so r stays off, as before.
+                ('command text with a cursor', self.INTRO + row, tab)):
+            with self.subTest(name=name):
+                self.assertEqual(self.keys(self.blocked(body)), keys)
+
+    def test_a_typed_search_may_hide_the_add_row(self):
+        styled = (self.CAPTURES / 'ask-120.ansi').read_text()
+        self.assertIn('type to search', styled)
+        self.assertIn('Add a new rule…', styled)
+        hidden = styled.replace('Add a new rule…', 'Bash(example:*)')
+        self.assertEqual(self.keys(hidden), [])
+        self.assertNotEqual(self.keys(hidden.replace('type to search', 'example')), [])
+
+    def test_unknown_rows_get_no_key(self):
+        other = '  ❯ Yes, delete everything\n    No\n'
+        self.assertEqual(self.keys(self.blocked(other)), [])
+        self.assertEqual(self.keys(self.blocked(self.INTRO)), [], 'the intro alone, without a row')
+        for name in ('auto-mode-120', 'auto-mode-60', 'workspace-120', 'workspace-60', 'ask-120'):
+            styled = (self.CAPTURES / f'{name}.ansi').read_text()
+            lines = styled.splitlines(keepends=True)
+            plain = [permissions_dialog.SGR.sub('', line).strip() for line in lines]
+            first = next(index for index, line in enumerate(plain) if line.startswith('Permissions  '))
+            top = next(index for index in range(first, len(plain)) if not plain[index]) + 1
+            hint = next(index for index in range(top, len(plain)) if ' to switch' in plain[index])
+            with self.subTest(name=name):
+                self.assertNotEqual(self.keys(styled), [])
+                self.assertEqual(self.keys(''.join([*lines[:top], other, '\n', *lines[hint:]])), [])
+
+    def test_a_dialog_without_its_rule_gets_no_key(self):
+        styled = (self.CAPTURES / 'workspace-120.ansi').read_text()
+        self.assertEqual(self.keys(styled.replace('▔', ' ')), [])
 
 if __name__ == '__main__':
     unittest.main()

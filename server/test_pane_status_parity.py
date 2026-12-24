@@ -215,6 +215,9 @@ def fingerprints():
                     if card := status.get('approval'):
                         card.pop('answers', None)
                     if agent == 'claude':
+                        # B1499: whether the /permissions body is one Claude draws. test_permissions_dialog checks it.
+                        if dialog := (status.get('attention') or {}).get('permissions'):
+                            dialog.pop('verified', None)
                         for card in (status.get('approval'), status.get('attention')):
                             if card:
                                 card.pop('screenPrompt', None)

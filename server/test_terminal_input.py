@@ -2514,7 +2514,8 @@ class PermissionsAttentionTests(unittest.TestCase):
 
 class KeyRouteTests(unittest.TestCase):
     retry_frame = frame('recently_blocked', 'ansi').replace(
-        'No recent blocks. Commands auto mode blocks will appear here.', '❯ Pending command').replace(
+        'No recent blocks. Commands auto mode blocks will appear here.',
+        'Commands auto mode recently blocked. Approving adds no rule.\n\n   ❯ 1. ✘ Pending command').replace(
         '↓ to select', 'r to retry')
 
     def setUp(self):

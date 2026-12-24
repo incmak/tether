@@ -376,7 +376,8 @@ class ClaudeOtherScreenKeysTests(unittest.TestCase):
     def test_permissions_retry_requires_hint_and_eligible_recently_blocked_row(self):
         styled = frame('permissions-recently-blocked.ansi')
         self.assertNotIn('r', terminal.screen_key_prompt(ENTRY, styled)[1]['screenKeys'])
-        blocked = styled.replace('No recent blocks. Commands auto mode blocks will appear here.', '❯ Pending command')
+        blocked = styled.replace('No recent blocks. Commands auto mode blocks will appear here.',
+                                 'Commands auto mode recently blocked. Approving adds no rule.\n\n  ❯ 1. ✘ Pending command')
         offered = blocked.replace('Esc to close', 'r to retry · Esc to close')
         self.assertIn('r', terminal.screen_key_prompt(ENTRY, offered)[1]['screenKeys'])
         ineligible = offered.replace('Pending command', 'Pending command\n  This command can’t be approved here')

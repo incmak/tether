@@ -2319,7 +2319,7 @@ def approval_keys(card):
 
 def permissions_keys(dialog):
     tabs, tab = dialog['tabs'], dialog['tab']
-    if (tab not in permissions_dialog.TAB_NAMES or tab not in tabs
+    if (not dialog['verified'] or tab not in permissions_dialog.TAB_NAMES or tab not in tabs
             or set(tabs) - permissions_dialog.TAB_NAMES or len(set(tabs)) != len(tabs)):
         return []
     hints = set(claude_hints.earlier_case(dialog['hint']).split(' · '))
