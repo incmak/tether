@@ -34,6 +34,7 @@ HEARTBEAT = 1.0  # a full redraw at least this often: a missed event, and the si
 CHUNK = 256      # bytes per send-keys command
 INPUT_FRAME = 1 / 60  # interactive echo and scrolling, without increasing the background redraw rate
 WHEEL = 3        # history lines for each wheel step
+TOUCH_UP, TOUCH_DOWN = 96, 97  # wheel buttons that no mouse has: the page sends one for each row a finger drags (touchScroll)
 MOUSE_ON, MOUSE_OFF = b'\x1b[?1000h\x1b[?1006h', b'\x1b[?1000l\x1b[?1006l'  # report buttons and the wheel, SGR format
 LIVE_BUTTON = 99  # a mouse button that no mouse has: the page sends its report to return to the live screen
 APP_MOUSE = '#{&&:#{alternate_on},#{&&:#{mouse_any_flag},#{mouse_sgr_flag}}}'
@@ -43,6 +44,7 @@ SGR_MOUSE = re.compile(rb'\x1b\[<(\d+);(\d+);(\d+)[Mm]')
 def split_mouse(data, app_mouse=False, top=0):
     """(typed bytes, wheel lines up (+) or down (-), an unfinished mouse report to keep for the next read).
     Mouse reports are taken out; only wheel presses reach a mouse-aware full-screen app. Clicks stay with the browser's own selection (Shift+drag).
+    A finger drag moves the history one line for each report; an app gets it as a wheel step and scrolls by its own distance.
     top: pane rows above the first row on screen (frame cuts them), so the app gets the row that the user points at."""
     lines = 0
 
@@ -51,11 +53,12 @@ def split_mouse(data, app_mouse=False, top=0):
         button = int(match.group(1)) & ~0b11100  # drop Shift, Alt and Ctrl
         if match.group().endswith(b'm'):
             return b''
-        if app_mouse and button in (64, 65):
-            return b'\x1b[<%s;%s;%dM' % (match.group(1), match.group(2), int(match.group(3)) + top)
+        touch = button in (TOUCH_UP, TOUCH_DOWN)
+        if app_mouse and (touch or button in (64, 65)):
+            return b'\x1b[<%d;%s;%dM' % (int(match.group(1)) - (32 if touch else 0), match.group(2), int(match.group(3)) + top)
         if button == LIVE_BUTTON:
             lines = -math.inf
-        lines += WHEEL if button == 64 else -WHEEL if button == 65 else 0
+        lines += {64: WHEEL, 65: -WHEEL, TOUCH_UP: 1, TOUCH_DOWN: -1}.get(button, 0)
         return b''
 
     keys = SGR_MOUSE.sub(report, data)

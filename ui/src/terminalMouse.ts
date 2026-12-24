@@ -12,8 +12,12 @@ type DragTerm = {
 
 type TouchTerm = Pick<DragTerm, 'element' | 'cols'> & { rows: number }
 
-/** A one-finger vertical drag scrolls: one wheel report for each terminal row the finger passes. xterm does not turn
- * touches into wheel reports. A tap and a horizontal drag stay with the browser. */
+// Mouse reports with buttons that no mouse has: split_mouse in pane_view.py scrolls its history one line for each, not the
+// three of a wheel step, and gives a full-screen app a normal wheel step.
+const TOUCH_UP = 96, TOUCH_DOWN = 97
+
+/** A one-finger vertical drag scrolls: one report for each terminal row the finger passes, so the text follows the finger.
+ * xterm does not turn touches into reports. A tap and a horizontal drag stay with the browser. */
 export function touchScroll(win: Window, term: TouchTerm, send: (data: string) => void): void {
   const marked = win as Window & { __tetherTouchScroll?: boolean }
   const screen = term.element?.querySelector<HTMLElement>('.xterm-screen')
@@ -40,7 +44,7 @@ export function touchScroll(win: Window, term: TouchTerm, send: (data: string) =
     const steps = Math.trunc((touch.clientY - gesture.stepY) / cellHeight)
     const col = Math.max(1, Math.min(term.cols, Math.floor((touch.clientX - rect.left) * term.cols / rect.width) + 1))
     const row = Math.max(1, Math.min(term.rows, Math.floor((touch.clientY - rect.top) / cellHeight) + 1))
-    if (steps) send(`\x1b[<${steps > 0 ? 64 : 65};${col};${row}M`.repeat(Math.abs(steps)))
+    if (steps) send(`\x1b[<${steps > 0 ? TOUCH_UP : TOUCH_DOWN};${col};${row}M`.repeat(Math.abs(steps)))
     gesture.stepY += steps * cellHeight
   }, { capture: true, passive: false })
   for (const type of ['touchend', 'touchcancel']) win.addEventListener(type, () => { gesture = undefined }, { capture: true, passive: true })

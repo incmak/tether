@@ -397,7 +397,7 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
                         # Review 3: arbitrary text ending in an effort label, and a model agy 1.5.25 did not show.
                         screen.replace('esc to cancel', 'esc to cancel  Press Enter to confirm · high'),
                         screen.replace('esc to cancel', 'esc to cancel  Gemini 5 Hydrogen · high'),
-                        # A model the 1.5.28 model list names, but no footer capture shows: the list stays closed.
+                        # Orchestrator always names its planner's model before the effort (1.6.3): the list stays closed.
                         screen.replace('esc to cancel', 'esc to cancel  Orchestrator · medium'),
                         # An unknown mode prefix or effort must also refuse with the version hint.
                         screen.replace('esc to cancel', 'esc to cancel  yolo · Gemini 4 Neon · high'),
@@ -628,7 +628,8 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
         screen = terminal.ANSI_SGR.sub('', (self.slash / 'args_settled_w50.ansi').read_text())
         for status in ('accept-edits · Gemini 4 Hydrogen · high', 'Gemini 4 Hydrogen · high · 2 task(s) · /tasks',
                        'auto · Gemini 4 Neon · high', 'plan · Gemini 4 Neon · high',
-                       'auto · Gemini 4 Neon · high · 2 task(s) · /tasks'):
+                       'auto · Gemini 4 Neon · high · 2 task(s) · /tasks',
+                       'auto · Orchestrator · Gemini Neon · high', 'accept-edits · Orchestrator'):
             with self.subTest(status=status):
                 head, tail = screen.rsplit('Gemini 4 Hydrogen · high', 1)
                 self.submit('/rename b878 probe name', self.empty, head + status + tail, self.help_panel)
