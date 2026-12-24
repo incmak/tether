@@ -129,6 +129,13 @@ class Parse(unittest.TestCase):
         self.assertIsNone(claude_dialog.hints('↓ 16 more'))  # a list's overflow row is no key hint
         self.assertIsNone(claude_dialog.hints('← opens agents true'))
 
+    def test_newer_secondary_grey_reads_the_same(self):
+        # Claude 2.1.353 and later draw secondary text in 248, older versions in 246. /stats has grey hints and no Esc.
+        old = frame('stats_body')
+        new = old.replace('38;5;246m', '38;5;248m')
+        self.assertNotEqual(new, old)
+        self.assertEqual(claude_dialog.parse(new), claude_dialog.parse(old))
+
     def test_clipped_setting_row_is_no_footer(self):
         # A /config list cut after "← opens agents   true": a setting label, not a focus hint.
         lines = frame('config_list').rstrip().split('\n')

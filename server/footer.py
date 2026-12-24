@@ -249,7 +249,7 @@ MODE_LABELS = {'⏸ manual mode on': 'default', '⏵⏵ accept edits on': 'accep
 # The labels set_mode acts on: each was captured on screen and switched live (server/fixtures/claude_2.1.337_modes).
 SWITCH_LABELS = {label: key for label, key in MODE_LABELS.items() if key != 'bypass'}
 # The newest Claude Code version whose mode labels were captured and switched live.
-CHECKED_MODES = '2.1.357'
+CHECKED_MODES = '2.1.358'
 # The whole mode row as shown: a label, the cycle hint only right after it, then ' · ' parts.
 MODE_ROW = re.compile('(?P<label>' + '|'.join(map(re.escape, SWITCH_LABELS)) +
                       r')(?: \(shift\+tab to cycle\))?(?P<rest>(?: · .*)?)')
@@ -334,7 +334,8 @@ def mode_screen(styled):
             result['mode_problem'] = f'Unknown text in the permission mode row: {row.strip()!r}.'
         return result
     parts = match['rest'][3:].split(' · ') if match['rest'] else []
-    at_edge = 0 <= width - terminal_columns(row) <= 2
+    # Claude 2.1.357 cuts '/plan to plan first' 3 columns before the pane edge; every older cut part ends 2 before it.
+    at_edge = 0 <= width - terminal_columns(row) <= 3
     for index, part in enumerate(parts):
         if not known_mode_suffix(part, at_edge and index == len(parts) - 1):
             result['mode_problem'] = f'Unknown text after the permission mode: {part!r}.'
