@@ -87,8 +87,8 @@ const answerRow = (approval: Approval, id: number | null | undefined, label: Reg
   ? null : approval.options?.find(option => !option.free && Number(option.id) === id && label.test(option.text)) ?? null
 const yesOption = (approval: Approval) => answerRow(approval, approval.answers?.approve, /^yes\b/i)
 const noOption = (approval: Approval) => answerRow(approval, approval.answers?.reject, /^no\b/i)
-// Voice and Friday cannot show the whole request: Approve for a card that must be read whole is a tap on the card.
 const UNCONFIRMED_NOTE = 'Not confirmed yet. Do not send it again. Check the chat first.'
+// Voice and Friday cannot show the whole request: Approve for a card that must be read whole is a tap on the card.
 const NEEDS_THE_CARD = 'Read the whole request on the card, then tap Approve.'
 // eslint-disable-next-line react-refresh/only-export-components -- The approval selector is exported for unit tests.
 export function approvalTarget(agents: Pane[], chat: string): Pane | { error: string } {
@@ -520,12 +520,13 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
       const before = await live.current.api<ChatData>(`chat?session=${encodeURIComponent(pane.id)}&limit=4`).catch(() => null)
       const targetThread = thread ?? before?.thread ?? pane.thread ?? null
       const holdEpoch = before?.thread === targetThread ? before.holdEpoch : pane.holdEpoch
-      // Friday waits 30 seconds for a tool, so ask for the receipt of a lost reply only briefly.
+      // Friday waits 30 seconds for a tool, so look for a lost reply only briefly.
       const delivery = await postMessage(live.current.api, {
         session: pane.id, thread: targetThread, holdEpoch, message: text,
         ...(auth?.confirm_token ? { confirm_token: auth.confirm_token } : {}),
+        ...(auth?.op_id ? { op_id: auth.op_id } : {}),
         ...(auth?.backlog_item ? { backlog_item: auth.backlog_item } : {}),
-      }, auth?.op_id, 5000)
+      }, 5000)
       watches.current.set(pane.id, { lastId: before ? lastReply(before)?.id ?? null : null, since: Date.now(), name: paneTitle(pane) })
       setWatching(watches.current.size)
       // 'queued': the agent was busy, so the prompt waits in its input queue until the current step ends.

@@ -15,29 +15,25 @@ const load = (relPath, deps = {}) => {
   return mod.exports
 }
 const apiMod = load('src/api.ts', { './zone': load('src/zone.ts') })
-const factoryApi = load('src/factoryApi.ts', { './api': apiMod, './approval': load('src/approval.ts', { './api': apiMod }) })
 const uploadPaths = load('src/uploadPaths.ts')
 const shellCommand = load('src/shellCommand.ts', { './terminalText': load('src/terminalText.ts') })
 const queueMatch = load('src/queueMatch.ts', { './uploadPaths': uploadPaths, './shellCommand': shellCommand })
-const { postMessage, sendMessage, DELIVERY_UNKNOWN } = load('src/delivery.ts', { './api': apiMod, './factoryApi': factoryApi,
+const { postMessage, sendMessage, DELIVERY_UNKNOWN } = load('src/delivery.ts', { './api': apiMod,
   './queueMatch': queueMatch, './shellCommand': shellCommand, './uploadPaths': uploadPaths })
 const { ApiError } = apiMod
 
 const lost = () => { throw new DOMException('lost', 'NetworkError') }
 const pressed = () => { throw new ApiError(503, 'Delivery is unconfirmed.', false, false, 'delivery-unconfirmed') }
-const receipt = result => ({ found: true, receipt: { op_id: 'x', at: 1, result } })
-const none = { found: false, receipt: null }
 
-/** A server with one handler for each route. `ops` lists the ids of the posted messages. */
-function server({ message, receipts = () => none, chat = () => ({ messages: [] }) }) {
-  const ops = [], counts = { receipt: 0, chat: 0 }
+/** A server with one handler for each route. `ids` lists the ids of the posted messages, `sends` answers sends=1. */
+function server({ message, sends = () => ({ entered: [], enteredSince: 0 }), chat = () => ({ messages: [] }) }) {
+  const ids = [], counts = { sends: 0, chat: 0 }
   const api = async (route, body) => {
-    if (route === 'message') { ops.push(body.op_id); return message(ops.length, body) }
-    if (route.startsWith('command/receipt')) { assert.ok(route.endsWith(ops.at(-1))); return receipts(++counts.receipt) }
-    if (route.startsWith('chat?')) return chat(++counts.chat)
+    if (route === 'message') { ids.push(body.send); return message(ids.length, body) }
+    if (route.startsWith('chat?')) return route.includes('sends=1') ? { messages: [], ...sends(++counts.sends, ids) } : chat(++counts.chat)
     throw new Error(route)
   }
-  return { api, ops, counts }
+  return { api, ids, counts }
 }
 /** Run with a mock clock that moves on until the work ends. Returns the result, or the error, and the time it took. */
 async function timed(work) {
@@ -60,76 +56,71 @@ const said = text => ({ id: 'm', role: 'user', text, time: new Date().toISOStrin
 
 test('an answered send says what the server says', async () => {
   for (const delivery of ['queued', 'submitted']) {
-    const { api, ops } = server({ message: () => ({ accepted: true, delivery }) })
+    const { api, ids } = server({ message: () => ({ accepted: true, delivery }) })
     assert.equal(await postMessage(api, body()), delivery)
-    assert.match(ops[0], /^[A-Za-z0-9_-]{8,64}$/)
+    assert.ok(ids[0].length > 0 && ids[0].length <= 64, 'The server keeps ids of up to 64 characters')
   }
 })
 
-test('a caller can give the id', async () => {
-  const { api, ops } = server({ message: () => ({ accepted: true }) })
-  await postMessage(api, body(), 'op_1234567890')
-  assert.deepEqual(ops, ['op_1234567890'])
-})
-
-test('a refusal is thrown at once, and the next send has a new id', async () => {
-  const { api, ops, counts } = server({ message: () => { throw new ApiError(409, 'Changed.') } })
+test('a refusal is thrown at once, and each send has its own id', async () => {
+  const { api, ids, counts } = server({ message: () => { throw new ApiError(409, 'Changed.') } })
   const same = body()
   await assert.rejects(postMessage(api, same), /Changed/)
   await assert.rejects(postMessage(api, same), /Changed/)
-  assert.equal(counts.receipt, 0)
-  assert.notEqual(ops[0], ops[1])
+  assert.equal(counts.sends, 0)
+  assert.notEqual(ids[0], ids[1])
 })
 
-test('a lost reply takes the answer from the receipt', async () => {
-  for (const [result, expected] of [[{ accepted: true, delivery: 'queued' }, 'queued'], [{ accepted: true, delivery: 'submitted' }, 'submitted'],
-    [{ code: 'delivery-unconfirmed', draft: false }, 'unconfirmed']]) {
+test('a lost reply asks the server if the send may have reached the agent', async () => {
+  const badGateway = status => () => { throw new ApiError(status, 'Bad gateway') }
+  for (const message of [lost, badGateway(502), badGateway(504)]) {
     // The send is still open on the server at the first two reads.
-    const { api, ops, counts } = server({ message: lost, receipts: n => n < 3 ? none : receipt(result) })
+    const { api, ids, counts } = server({ message, sends: (n, all) => n < 3 ? { entered: ['other'], enteredSince: 0, sending: true } : { entered: [all[0]], enteredSince: 0 } })
     const { value, error } = await timed(() => postMessage(api, body()))
     assert.equal(error, undefined)
-    assert.equal(value, expected)
-    assert.equal(ops.length, 1, 'Tether never sends the message again by itself')
-    assert.equal(counts.receipt, 3)
-  }
-  for (const status of [502, 504]) {
-    const { api } = server({ message: () => { throw new ApiError(status, 'Bad gateway') }, receipts: () => receipt({ accepted: true }) })
-    assert.equal((await timed(() => postMessage(api, body()))).value, 'submitted')
+    assert.equal(value, 'unconfirmed')
+    assert.equal(ids.length, 1, 'Tether never sends the message again by itself')
+    assert.equal(counts.sends, 3)
   }
 })
 
-test('a lost Antigravity reply keeps the unknown answer', async () => {
-  const { api } = server({ message: lost, receipts: () => receipt({ delivery: 'unknown', error: 'Delivery unknown. Check the Antigravity terminal.', evidence: null }) })
-  const { error } = await timed(() => postMessage(api, body()))
-  assert.match(error.message, /Delivery unknown/)
+test('a send that never reached the agent is reported as a loss after the check', async () => {
+  const { api, ids } = server({ message: lost, sends: () => ({ entered: ['other'], enteredSince: 0 }) })
+  const { error, ms } = await timed(() => postMessage(api, body()))
+  assert.equal(apiMod.errorText(error), apiMod.NO_ANSWER)
+  assert.ok(ms >= 10000 && ms <= 11000, `${ms} ms`)
+  assert.equal(ids.length, 1)
 })
 
-test('without a receipt the loss is reported, and the same text uses its id again', async () => {
-  for (const receipts of [() => none, lost]) {
-    const { api, ops } = server({ message: n => n === 1 ? lost() : { accepted: true, replayed: true }, receipts })
-    const same = body()
-    const { error, ms } = await timed(() => postMessage(api, same))
-    assert.equal(apiMod.errorText(error), apiMod.NO_ANSWER)
-    assert.ok(ms >= 8000 && ms <= 10000, `${ms} ms`)
-    assert.equal(await postMessage(api, { ...same, message: 'Another text' }), 'submitted')
-    assert.equal(await postMessage(api, same), 'submitted')
-    await postMessage(api, same)
-    assert.notEqual(ops[1], ops[0], 'Another text is another send')
-    assert.equal(ops[2], ops[0], 'The server can recognise the repeat')
-    assert.notEqual(ops[3], ops[0], 'After an answer, the same text is a new message')
-  }
+test('without proof the send counts as one that may have arrived', async () => {
+  // The server restarted after the send, so its list starts later.
+  const restarted = server({ message: lost, sends: () => ({ entered: [], enteredSince: Date.now() + 1000 }) })
+  assert.equal((await timed(() => postMessage(restarted.api, body()))).value, 'unconfirmed')
+  // The send is still open at the end of the check.
+  const open = server({ message: lost, sends: () => ({ entered: [], enteredSince: 0, sending: true }) })
+  assert.equal((await timed(() => postMessage(open.api, body()))).value, 'unconfirmed')
+  // The server cannot be asked at all.
+  const offline = server({ message: lost, sends: lost })
+  assert.equal((await timed(() => postMessage(offline.api, body()))).error?.message, DELIVERY_UNKNOWN)
+})
+
+test('sendMessage finds a message whose reply was lost', async () => {
+  const same = body()
+  const { api, ids } = server({ message: lost, sends: (_, all) => ({ entered: all, enteredSince: 0 }), chat: () => ({ thread: 't', state: 'Working', messages: [said(same.message)] }) })
+  assert.equal((await timed(() => sendMessage(api, same))).error, undefined)
+  assert.equal(ids.length, 1)
 })
 
 test('sendMessage waits for the message while the prompt hooks run', async () => {
   const same = body()
   let checking = 0
-  const { api, ops } = server({ message: pressed,
+  const { api, ids } = server({ message: pressed,
     chat: n => ({ thread: 't', state: 'Working', messages: n < 20 ? [{ ...said(same.message), time: new Date(Date.now() - 60000).toISOString() }] : [said(same.message)] }) })
   const { error, ms } = await timed(() => sendMessage(api, same, () => checking++))
   assert.equal(error, undefined)
   assert.ok(ms > 20000, 'It goes on after 10 seconds because the agent works')
   assert.equal(checking, 1)
-  assert.equal(ops.length, 1)
+  assert.equal(ids.length, 1)
 })
 
 test('a message in the queue of the agent has arrived', async () => {
@@ -142,12 +133,12 @@ test('sendMessage says "Delivery unknown" when the chat never shows it', async (
   for (const [name, state, thread, low, high] of [['the agent stopped', 'Idle', 't', 10000, 13000], ['a long turn', 'Working', 't', 60000, 63000], ['another chat', 'Working', 'other', 0, 1000]]) {
     const same = body()
     // An equal prompt that waited in the queue before this send is not this one.
-    const { api, ops } = server({ message: pressed, chat: () => ({ state, thread, messages: [],
+    const { api, ids } = server({ message: pressed, chat: () => ({ state, thread, messages: [],
       queued: [{ text: same.message, time: new Date(Date.now() - 120000).toISOString() }] }) })
     const { error, ms } = await timed(() => sendMessage(api, same))
     assert.equal(error?.message, DELIVERY_UNKNOWN, name)
     assert.ok(ms >= low && ms <= high, `${name}: ${ms} ms`)
-    assert.equal(ops.length, 1)
+    assert.equal(ids.length, 1)
   }
 })
 

@@ -170,24 +170,17 @@ async function beginRecovery({ page, hold }, action) {
   return text => release(action === 'Stop' ? { restored: text } : { text })
 }
 
-// Each message has its own id, so that the page can ask what the server did with it.
-function messageBody(request) {
-  const { op_id: op, ...body } = request.postDataJSON()
-  assert.match(op, /^[A-Za-z0-9_-]{8,64}$/)
-  return body
-}
-
 async function sendFromBox(page, box, thread, message) {
   await box.fill(message)
   const [request] = await Promise.all([requestFor(page, 'message'), box.press('Control+Enter')])
-  assert.deepEqual(messageBody(request), { session: pane.id, thread, message })
+  assert.deepEqual(request.postDataJSON(), { session: pane.id, thread, message, send: request.postDataJSON().send })
 }
 
 async function refuse(page, hold, endpoint, act, json, status = 409) {
   const release = hold(endpoint)
   const [request] = await Promise.all([requestFor(page, endpoint), act()])
   release({ status, json })
-  return endpoint === 'message' ? messageBody(request) : request.postDataJSON()
+  return request.postDataJSON()
 }
 
 async function checkRefusal(page, text, other) {
@@ -361,8 +354,9 @@ async function main() {
       await run('composer send shows the guard refusal and keeps the draft', width, {}, async ({ page, box, hold }) => {
         const message = 'Composer text to keep'
         await box.fill(message)
-        assert.deepEqual(await refuse(page, hold, 'message', () => box.press('Control+Enter'),
-          { error: applying, hold: true }), { session: pane.id, thread: pane.thread, message })
+        const { send, ...sent } = await refuse(page, hold, 'message', () => box.press('Control+Enter'), { error: applying, hold: true })
+        assert.equal(typeof send, 'string')
+        assert.deepEqual(sent, { session: pane.id, thread: pane.thread, message })
         await checkRefusal(page, applying, threadChanged)
         assert.equal(await box.inputValue(), message)
         await refuse(page, hold, 'message', () => box.press('Control+Enter'), { error: 'Conversation changed.' })
@@ -422,8 +416,10 @@ async function main() {
           const quickBox = page.locator('.side-pin-quick textarea')
           const message = 'Quick reply to keep'
           await quickBox.fill(message)
-          assert.deepEqual(await refuse(page, hold, 'message', () => quickBox.press('Enter'),
-            { error: applying, hold: true }), { session: pane.id, thread: pane.thread, message })
+          const { send, ...sent } = await refuse(page, hold, 'message', () => quickBox.press('Enter'),
+            { error: applying, hold: true })
+          assert.ok(send)
+          assert.deepEqual(sent, { session: pane.id, thread: pane.thread, message })
           await checkRefusal(page, applying, chatChanged)
           assert.equal(await quickBox.inputValue(), message)
           await refuse(page, hold, 'message', () => quickBox.press('Enter'), { error: 'Conversation changed.' })
@@ -451,7 +447,7 @@ async function main() {
         await box.fill('/clear')
         await page.getByRole('option', { name: /clear/i }).waitFor()
         const [request] = await Promise.all([requestFor(page, 'message'), box.press('Control+Enter')])
-        assert.deepEqual(messageBody(request), { session: pane.id, thread: pane.thread, message: '/clear' })
+        assert.deepEqual(request.postDataJSON(), { session: pane.id, thread: pane.thread, message: '/clear', send: request.postDataJSON().send })
         await draftIs(page, box, '')
         await advance(second)
         assert(await box.evaluate(input => input === document.activeElement), 'A reset from the composer must retain focus')
@@ -576,7 +572,7 @@ async function main() {
           { name: 'fresh.txt', session: pane.id, thread: second },
         ])
         const [send] = await Promise.all([requestFor(page, 'message'), page.getByRole('button', { name: 'Send message', exact: true }).click()])
-        assert.deepEqual(messageBody(send), { session: pane.id, thread: second, message: '/fixture/uploads/fresh.txt' })
+        assert.deepEqual(send.postDataJSON(), { session: pane.id, thread: second, message: '/fixture/uploads/fresh.txt', send: send.postDataJSON().send })
         await page.getByRole('button', { name: 'Remove fresh.txt', exact: true }).waitFor({ state: 'hidden' })
       })
     }

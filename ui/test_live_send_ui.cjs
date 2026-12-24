@@ -55,7 +55,6 @@ const unbound = { error: 'This send has no confirmed chat. Nothing was sent.' }
 const message = { path: '/mobile/api/message', body: {
   session: '%41', thread: 'bound-thread', message: 'Check the docs.',
 } }
-const FRIDAY_OP = 'op_1234567890abcdef'
 const submitted = { ok: true, chat: 'Docs Later', delivery: 'submitted' }
 
 async function exercise(browser, code, width) {
@@ -72,8 +71,8 @@ async function exercise(browser, code, width) {
       if (request.method() === 'POST') {
         const sent = request.postDataJSON()
         if (url.pathname === '/mobile/api/message') {
-          assert.match(sent.op_id, /^[A-Za-z0-9_-]{8,64}$/, 'Each send has an id')
-          if (sent.op_id !== FRIDAY_OP) delete sent.op_id
+          assert.equal(typeof sent.send, 'string', 'Each send has an id')
+          delete sent.send
         }
         writes.push({ path: url.pathname, body: sent })
       }
@@ -152,14 +151,14 @@ async function exercise(browser, code, width) {
     // B356: confirm_token + op_id + backlog_item are forwarded intact on authorized Friday writes.
     await update([pane])
     assert.deepEqual(
-      await call('send_to_chat', { ...send, confirm_token: 'v1.n.1.s', op_id: FRIDAY_OP }),
+      await call('send_to_chat', { ...send, confirm_token: 'v1.n.1.s', op_id: 'op_1234567890abcdef' }),
       submitted,
     )
     assert.deepEqual(writes.splice(0), [{
       path: '/mobile/api/message',
       body: {
         session: '%41', thread: 'bound-thread', message: 'Check the docs.',
-        confirm_token: 'v1.n.1.s', op_id: FRIDAY_OP,
+        confirm_token: 'v1.n.1.s', op_id: 'op_1234567890abcdef',
       },
     }], 'Authorized send_to_chat forwards confirm_token and op_id')
 

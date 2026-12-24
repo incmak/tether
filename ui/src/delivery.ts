@@ -1,8 +1,7 @@
 // What became of a message that Tether typed into a tab. The chat's own composer (Chat.tsx) shows this on a bubble;
 // Quick reply, Backlog, Notes, the action deck, Factory and Live voice use sendMessage or postMessage (B1657, B1659).
-import { ApiError, noResponse, readDelivery, serverNow } from './api'
-import type { AntigravityDelivery, Api, ChatData } from './api'
-import { fetchCommandReceipt, makeOpId } from './factoryApi'
+import { ApiError, noResponse, serverNow } from './api'
+import type { Api, ChatData } from './api'
 import { matchQueued } from './queueMatch'
 import { shellCommand } from './shellCommand'
 import { imagesOnly } from './uploadPaths'
@@ -14,7 +13,6 @@ export const DELIVERY_CHECK = 10000
 // after its prompt hooks end, so the check goes on this much longer while the agent works. It never ends as "Not sent".
 export const HOOK_WAIT = 50000
 const POLL = 1500
-const KEEP_OP = 540000  // the server keeps a receipt for 10 minutes
 export const CHECKING = 'Checking delivery…'
 export const DELIVERY_UNKNOWN = 'Delivery unknown. Open the chat to check before you send it again.'
 
@@ -41,54 +39,38 @@ export function arrivals(data: ChatData, item: { text: string; key: string }, si
   return recent.length + (data.queued ?? []).filter(entry => matchQueued([entry], [item]).matches[0]).length
 }
 
-/** The server's own record of a send. `none`: the server did not send it, or it no longer knows. */
-export type SendReceipt = { state: 'accepted'; queued: boolean } | { state: 'unconfirmed' } | { state: 'unknown'; error: string; evidence: AntigravityDelivery | null } | { state: 'none' }
-
-/** null: the server could not be asked. Ask again. */
-export async function readSendReceipt(api: Api, op: string): Promise<SendReceipt | null> {
-  try {
-    const { found, receipt } = await fetchCommandReceipt(api, op)
-    const result = found ? receipt?.result as Record<string, unknown> | undefined : undefined
-    if (result?.accepted === true) return { state: 'accepted', queued: result.delivery === 'queued' }
-    if (result?.code === 'delivery-unconfirmed') return { state: 'unconfirmed' }
-    if (result?.delivery === 'unknown') return { state: 'unknown', error: typeof result.error === 'string' ? result.error : DELIVERY_UNKNOWN, evidence: readDelivery(result.evidence) }
-    return { state: 'none' }
-  } catch (failure) {
-    return failure instanceof ApiError && failure.status < 500 ? { state: 'none' } : null
-  }
-}
-
 /** No answer came (offline, timeout, a proxy without its server): the message can still arrive. */
 export const replyLost = (failure: unknown) => noResponse(failure) || !(failure instanceof ApiError) || failure.status === 502 || failure.status === 504
 
+export const newSendId = () => crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
+
+/** B1659, for a chat read with sends=1: the server's list has this send, or does not go back to it. */
+export const inEntered = (data: ChatData, sendId?: string, postedAt = 0) => data.entered !== undefined
+  && (!sendId || data.entered.includes(sendId) || postedAt < (data.enteredSince ?? 0))
+
 interface Outgoing { session: string; thread: string | null; message: string; [field: string]: unknown }
-// The ids of sends without an answer. The same text to the same chat uses its id again, so the server cannot send it twice.
-const lostOps = new Map<string, { op: string; at: number }>()
 const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
-/** Post a message with an operation id. When the reply is lost, ask the server what it did with that id. */
-export async function postMessage(api: Api, body: Outgoing, op?: string, wait = DELIVERY_CHECK): Promise<'submitted' | 'queued' | 'unconfirmed'> {
-  const key = JSON.stringify([body.session, body.thread, body.message])
-  for (const [old, { at }] of lostOps) if (Date.now() - at > KEEP_OP) lostOps.delete(old)
-  const id = op ?? lostOps.get(key)?.op ?? makeOpId()
-  lostOps.delete(key)
+/** Post a message. When the reply is lost, ask the server for up to `wait` ms if the send may have reached the agent.
+ *  'unconfirmed': it may have. Rejects with the failure only when the server says that it has not. */
+export async function postMessage(api: Api, body: Outgoing, wait = DELIVERY_CHECK): Promise<'submitted' | 'queued' | 'unconfirmed'> {
+  const send = newSendId(), postedAt = serverNow() - 2000
   try {
-    const sent = await api<{ delivery?: string }>('message', { ...body, op_id: id })
+    const sent = await api<{ delivery?: string }>('message', { ...body, send })
     return sent?.delivery === 'queued' ? 'queued' : 'submitted'
   } catch (failure) {
     if (failure instanceof ApiError && failure.code === 'delivery-unconfirmed') return 'unconfirmed'
     if (!replyLost(failure)) throw failure
-    lostOps.set(key, { op: id, at: Date.now() })
     for (const end = Date.now() + wait; ;) {
-      const receipt = await readSendReceipt(api, id)
-      if (receipt && receipt.state !== 'none') {
-        lostOps.delete(key)
-        if (receipt.state === 'accepted') return receipt.queued ? 'queued' : 'submitted'
-        if (receipt.state === 'unconfirmed') return 'unconfirmed'
-        throw new ApiError(503, receipt.error, false, false, undefined, receipt.evidence)
+      const last = Date.now() >= end
+      const data = await api<ChatData>(`chat?session=${encodeURIComponent(body.session)}&limit=1&sends=1`).catch(() => null)
+      if (data && inEntered(data, send, postedAt)) return 'unconfirmed'
+      if (last) {
+        if (!data) throw new Error(DELIVERY_UNKNOWN, { cause: failure })
+        if (data.sending) return 'unconfirmed'
+        throw failure
       }
-      if (Date.now() + POLL > end) throw failure
-      await pause(POLL)
+      await pause(Math.min(POLL, Math.max(0, end - Date.now())))
     }
   }
 }

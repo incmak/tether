@@ -1,5 +1,6 @@
 """Exercise the timing header on real handler responses with all terminal writes mocked."""
 import unittest_isolated  # noqa: F401
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr
 from email import message_from_bytes
@@ -149,11 +150,47 @@ class HeaderTests(MessageHandler, unittest.TestCase):
             self.post('key', key='Enter')
             self.assertFalse(self.sending())
 
+    def test_a_check_reads_which_sends_may_have_reached_the_agent(self):
+        """B1659: the page that lost the reply must not say "Not sent" after an Enter, also when no record follows."""
+        uncertain = terminal_input.DeliveryUncertain
+        with patch.object(send_timing, '_open_sends', {}), patch.object(send_timing, '_entered', deque()), \
+                patch.object(send_timing, '_entered_since', 5.0), patch.object(send_timing, 'ENTERED_MAX', 3), \
+                patch.object(server, 'live_status', return_value={'state': 'Idle'}), \
+                patch.object(server.continuations, 'prepare', side_effect=lambda _, text: (text, None)), \
+                patch.object(server.shell_log, 'folder_note', return_value=''), \
+                patch.object(server, 'task_user_delivery') as after, redirect_stderr(io.StringIO()), \
+                patch.object(server, 'terminal_submit') as terminal:
+            def send(send_id, result):
+                terminal.side_effect = [result]
+                self.post('message', message='test', send=send_id)
+                return send_timing.report('%12')['entered']
+
+            self.assertEqual(send('accepted', 'submitted'), ['accepted'])
+            self.assertEqual(send('uncertain', uncertain()), ['accepted', 'uncertain'])
+            for refusal in (terminal_input.DraftUnverified(), terminal_input.DraftError('A draft.'), RuntimeError('No pane.')):
+                self.assertEqual(send('refused', refusal), ['accepted', 'uncertain'])
+            for bad in (None, '', 7, ['a'], 'x' * 65):
+                self.assertEqual(send(bad, 'submitted'), ['accepted', 'uncertain'])
+            self.assertEqual(self.chat_report()['entered'], ['accepted', 'uncertain'])
+            self.assertEqual(self.chat_report()['enteredSince'], 5000)
+            self.assertEqual(send_timing.report('%13')['entered'], [])
+            # A step after the Enter fails: the agent has the message all the same.
+            after.side_effect = RuntimeError('tmux')
+            self.assertEqual(send('later', 'submitted'), ['accepted', 'uncertain', 'later'])
+            after.side_effect = None
+            # The oldest entry leaves, and the list then says that it is complete only for later sends.
+            first = send_timing._entered[0][2]
+            self.assertEqual(send('newest', 'submitted'), ['uncertain', 'later', 'newest'])
+            self.assertEqual(send_timing.report('%12')['enteredSince'], int(first * 1000))
+
     def sending(self):
         return send_timing.sending(self.entry['id'])
 
     def chat_sending(self, refused=False):
-        """What GET /chat says. Without sends=1 the answer never carries the flag, so stream and poll versions agree."""
+        return self.chat_report().get('sending', False)
+
+    def chat_report(self):
+        """What GET /chat says. Without sends=1 the answer never carries the report, so stream and poll versions agree."""
         found = []
         with patch.object(server, 'choose', side_effect=lambda *a, **k: self.entry), \
                 patch.object(server, 'chat_payload', side_effect=lambda *a, **k: {'messages': []}):
@@ -167,8 +204,8 @@ class HeaderTests(MessageHandler, unittest.TestCase):
                 handler.headers = {'Host': 'phone.test'}
                 handler.rfile, handler.wfile = io.BytesIO(), io.BytesIO()
                 handler.do_GET()
-                found.append(json.loads(handler.wfile.getvalue().partition(b'\r\n\r\n')[2]).get('sending', False))
-        self.assertFalse(found[1])
+                found.append(json.loads(handler.wfile.getvalue().partition(b'\r\n\r\n')[2]))
+        self.assertFalse({'sending', 'entered', 'enteredSince'} & found[1].keys())
         return found[0]
 
     def test_start_and_key_report_only_the_phases_they_use(self):

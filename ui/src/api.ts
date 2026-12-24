@@ -359,6 +359,10 @@ export interface ChatData {
   // null: Tether could not read Codex's screen, so the queue is unknown.
   queued?: QueueEntry[] | null
   sending?: boolean  // B1625, only with sends=1: the server still has a send to this pane open, or it ended in the last 5 s
+  // B1659, only with sends=1: the ids of sends to this pane that may have reached the agent. The list is complete for
+  // sends after enteredSince (server time, ms); a restart of the server clears it.
+  entered?: string[]
+  enteredSince?: number
   // Text left in the agent's own input box that nobody sent (B1172). Only on an idle pane, after it stays the same for 2 s.
   inputDraft?: InputDraft
   sleeping?: Sleeping | null  // a sleeping tab: the history comes from the transcript and takes no input until Wake
@@ -595,7 +599,7 @@ export interface GroupInfo { id: string; name: string; project: string; color?: 
 export interface SessionsData { sessions: Pane[]; default_thread: string | null; auto_resume?: AutoResumeData; groups?: Record<string, GroupInfo[]>; unstacked_at?: Record<string, number> }
 export interface AntigravityDelivery { after: number | null; since: number; key: string }
 
-export function readDelivery(value: unknown): AntigravityDelivery | null {
+function readDelivery(value: unknown): AntigravityDelivery | null {
   if (!isObject(value)) return null
   const { after, since, key } = value
   if ((after !== null && (typeof after !== 'number' || !Number.isSafeInteger(after) || after < -1))
