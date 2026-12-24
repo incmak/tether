@@ -548,13 +548,13 @@ def tab_close_label(tab, title):
     return f'Closed tab {_q(tab.get("name") or tab.get("session") or title)}'
 
 
-def close_tab(pane, run, tab, title, *, close=None, server=None):
-    """Close one tab and journal any captured Undo while the caller holds the send lock."""
+def close_tab(pane, run, tab, title, *, close=None, server=None, idle=False):
+    """Close one tab and journal any captured Undo under the caller's send lock. idle: see review_links.close."""
     label = tab_close_label(tab, title)
 
     def recover():
         auto_resume.forget_pane(pane, run=run)
-        helper_close.release_reviews(pane)
+        helper_close.release_reviews(pane, idle=idle)
         helper_close.release_agy_hooks(pane)
 
     def after():
@@ -564,7 +564,7 @@ def close_tab(pane, run, tab, title, *, close=None, server=None):
 
     return _journal_close(pane, run, title, label, server or (tab or {}).get('server'),
                           dict(kind='tab.close', tab=tab) if tab else None,
-                          close or (lambda: helper_close.close_pane(pane, run)), recover, after)
+                          close or (lambda: helper_close.close_pane(pane, run, idle=idle)), recover, after)
 
 
 def record_tab_close(tab, run=subprocess.run):

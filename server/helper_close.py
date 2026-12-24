@@ -101,7 +101,7 @@ def is_quiet(status, entry=None):
     return isinstance(status, dict) and status.get('state') in QUIET and not has_background_work(status, entry)
 
 
-def close_pane(pane, run, *, guard=None, hold=None, server=None):
+def close_pane(pane, run, *, guard=None, hold=None, server=None, idle=False):
     """The shared close: forget the resume record, end the pane, drop its review links."""
     if guard is None:
         auto_resume.forget_pane(pane, run=run)
@@ -121,7 +121,7 @@ def close_pane(pane, run, *, guard=None, hold=None, server=None):
                 raise helper_tabs.Stale(CLOSE_CHANGED) from exc
         if guard is not None:
             auto_resume.forget_pane(pane, run=run)
-    release_reviews(pane)
+    release_reviews(pane, idle=idle)
     release_agy_hooks(pane)
 
 
@@ -166,9 +166,9 @@ def close_matching_pane(pane, run, *, expected, bucket, server, fresh, status, r
     close_pane(pane, run, guard=guard, hold=hold, server=server)
 
 
-def release_reviews(pane):
+def release_reviews(pane, *, idle=False):
     try:
-        review_links.close(pane)
+        review_links.close(pane, idle=idle)
     except OSError as exc:
         # The pane is gone even if its review record cannot be updated. Keep the close eligible for Undo.
         print(f'could not release review links for {pane}: {exc}', file=sys.stderr)
@@ -316,7 +316,7 @@ class Closer:
             try:
                 worker = by_id.get(worker_pane) if condition == 'idle' else None
                 if not self._still_quiet(pane, (record, role, group_by), by_id[pane], fresh or status,
-                                         watching, run, lock, worker):
+                                         watching, run, lock, worker, idle=condition == 'idle'):
                     self.active[pane] = self.since[key] = now  # it got work or a viewer: start both timers again
                     continue
             except (OSError, groups.GroupError, subprocess.SubprocessError, RuntimeError) as exc:
@@ -359,7 +359,7 @@ class Closer:
             agy_hooks._warn(f'agy_hooks sweep failed: {exc!r}')
         return closed
 
-    def _still_quiet(self, pane, placement, entry, status, watching, run, lock, worker=None):
+    def _still_quiet(self, pane, placement, entry, status, watching, run, lock, worker=None, *, idle=False):
         """Under the send lock, close an unchanged helper if it and any linked worker are still quiet."""
         if lock is not None and not lock.acquire(timeout=2):
             return False
@@ -382,7 +382,7 @@ class Closer:
                 closed = undo.capture_safe(pane, run, [entry])
                 try:
                     undo.close_tab(pane, run, closed, helper_tabs.visible_name(entry) or pane,
-                                   close=lambda: close_pane(pane, run, guard=recheck))
+                                   close=lambda: close_pane(pane, run, guard=recheck, idle=idle), idle=idle)
                 except undo.CloseInterrupted as exc:
                     if exc.status == 409:
                         return False
