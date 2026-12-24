@@ -115,18 +115,30 @@ class CodexPlanModeTest(unittest.TestCase):
                     if name == 'at':
                         self.assertEqual(plan[:-1], (None, False, False, False, False, False))
 
-    def test_the_model_picker_types_nothing_in_plan_mode(self):
-        for version in VERSIONS:
+    def test_the_reasoning_panels_read_with_the_hint_of_either_mode(self):
+        for version, hint in (('0.177.3', 'enter default'), ('0.180.0', 'enter scope')):
             for width in (40, 120):
-                with self.subTest(version=version, width=width):
-                    run = Screen(load(version, 'idle', width), width)
-                    with patch.object(model_picker, 'close'), \
-                            patch.object(terminal_input, 'verify'), \
-                            patch.object(terminal_input, 'live_status', return_value={'state': 'Idle'}), \
-                            patch.object(terminal_input, 'empty_prompt'), \
-                            self.assertRaisesRegex(model_picker.PickerError, 'Plan mode'):
-                        model_picker.open_picker(dict(CODEX, agent_version=version), run)
-                    self.assertEqual((run.keys, run.pasted), ([], False))
+                for name, kind in (('picker-effort', 'effort'), ('picker-advanced', 'advanced')):
+                    with self.subTest(version=version, width=width, panel=name):
+                        screen = '\n'.join(plain(load(version, name, width))).rstrip()
+                        self.assertTrue(screen.endswith(f'{hint} · s session · esc back'))
+                        self.assertEqual(model_picker.codex_kind(screen), kind)
+
+    def test_the_scope_prompt_gets_no_key(self):
+        screen = '\n'.join(plain(load('0.180.0', 'picker-scope', 120)))
+        self.assertIn('Apply reasoning change', screen)
+        self.assertIsNone(model_picker.codex_kind(screen))
+
+    def test_a_change_in_plan_mode_says_where_the_level_applies(self):
+        for plan_mode, note in ((True, model_picker.CODEX_PLAN_NOTE), (False, None)):
+            with self.subTest(plan_mode=plan_mode), \
+                    patch.object(model_picker, 'codex_model_total', return_value=None), \
+                    patch.object(model_picker, 'open_picker',
+                                 lambda entry, *args: entry.update(codex_plan_mode=plan_mode)), \
+                    patch.object(model_picker, 'close'), \
+                    patch.dict(model_picker.APPLY, codex=lambda *args, **kwargs: {}), \
+                    patch.object(model_picker, 'confirm_choice', return_value={'applied': True}):
+                self.assertEqual(model_picker.apply(dict(CODEX), '1').get('note'), note)
 
     def test_a_bare_label_under_a_hint_is_refused(self):
         rows = ['─' * 40, '› Ask Codex to do anything', '─' * 40, '  probe-1 medium · /tmp/wsample00', '  ← for agents',

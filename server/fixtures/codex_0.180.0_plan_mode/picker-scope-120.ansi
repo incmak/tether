@@ -1,0 +1,40 @@
+
+  [38;5;75m>_ [1m[39mOpenAI Codex[0;2m (v0.180.0)[0m
+     [2m/tmp/wsample00[0m
+
+[2m• [0mModel changed to gpt-6.3-astra medium for Plan mode.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  [1mApply reasoning change[0m
+  [2mChoose where to apply high reasoning.[0m
+
+
+[1;7m› 1. Apply to Plan mode override                     [0;7mAlways use high reasoning in Plan mode[1m
+[0m  2. Apply to global default and Plan mode override  [2mSet the global default reasoning level and Plan mode override,[0m
+                                                     [2mreplacing the current built-in Plan default (medium)[0m
+
+  [1menter[0;2m select · [0;1mesc[0;2m back

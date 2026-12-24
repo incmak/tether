@@ -12,3 +12,7 @@ the hints on the left. While a draft is typed, the label is the whole row.
 The model name `probe-1` belongs to the probe. The probe folders were replaced with `/tmp/wsample00` (same width).
 
 `popup-*`: the `/model`, `/status` and `@sam` popups open, in Plan mode at 120 columns. `popup-normal-*`: the same in normal mode.
+
+`picker-*` (B1716): the `/model` panels in Plan mode on the current model, `gpt-6.3-astra`. `effort` is the reasoning
+level panel and `advanced` the Advanced Reasoning panel. Codex 0.180.0 says `enter scope` there; 0.177.3 says
+`enter default`. `scope` (0.180.0 only) is the prompt after Enter on a level; Tether presses `s` and never opens it.

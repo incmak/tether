@@ -34,6 +34,7 @@ class ModelSetUnsettled(PickerError):
     """Claude confirmed the model change, but the pane still shows its picker or dialog. No key may follow (B919)."""
 
 
+CODEX_PLAN_NOTE = 'The reasoning level is set for Plan mode only. Default mode has its own.'
 NARROW_MODELS = 'The pane is too narrow to read the model names. Widen it, then try again.'
 
 
@@ -65,7 +66,10 @@ RULE_LINE = detection_rules.pattern('common', 'RULE_LINE')
 CLAUDE_DIALOG_RULE = detection_rules.pattern('claude', 'DIALOG_RULE')
 CODEX_SELECT_HINT = 'enter select · esc back'
 CODEX_EFFORT_HINT = 'enter default · s session · esc back'
-CODEX_ADVANCED_HINTS = (CODEX_EFFORT_HINT, 'enter apply · s session · esc back')
+# Codex 0.180.0 in Plan mode: Enter on the current model's level asks where to apply it. Tether presses s, never Enter.
+CODEX_SCOPE_HINT = 'enter scope · s session · esc back'
+CODEX_EFFORT_HINTS = (CODEX_EFFORT_HINT, CODEX_SCOPE_HINT)
+CODEX_ADVANCED_HINTS = (*CODEX_EFFORT_HINTS, 'enter apply · s session · esc back')
 CODEX_HINTS = (CODEX_SELECT_HINT, *CODEX_ADVANCED_HINTS)
 CODEX_MODEL_HEADER = 'Select Model and Effort'
 CODEX_EFFORT_HEADER = 'Select Reasoning Level for '
@@ -534,8 +538,8 @@ def codex_panel(text):
             rows = codex_effort_rows(reversed(row_lines))
             if not codex_window_valid('effort', rows, marks):
                 return None
-            expected_hint = CODEX_SELECT_HINT if selected_row(rows)['label'] == CODEX_MORE else CODEX_EFFORT_HINT
-            return ('effort', rows, heading.removeprefix(CODEX_EFFORT_HEADER)) if hint == expected_hint else None
+            expected = (CODEX_SELECT_HINT,) if selected_row(rows)['label'] == CODEX_MORE else CODEX_EFFORT_HINTS
+            return ('effort', rows, heading.removeprefix(CODEX_EFFORT_HEADER)) if hint in expected else None
     return None
 
 
@@ -758,6 +762,7 @@ def close(entry, run=subprocess.run, sleep=time.sleep):
 
 
 def open_picker(entry, run=subprocess.run, sleep=time.sleep):
+    """Open the model picker. A Codex tab in Plan mode is marked in entry['codex_plan_mode']."""
     from terminal_input import (CODEX_PLAN_MODE, PROMPT_MARKERS, DraftError, _captured_draft, antigravity_command_screen_ready,
                                 codex_frame_state, codex_input_box, codex_verified_capture, draft_present, empty_prompt,
                                 live_status, verify)
@@ -777,8 +782,7 @@ def open_picker(entry, run=subprocess.run, sleep=time.sleep):
             raise PickerError('Could not verify the Codex input box. Check the terminal view.')
         if draft_present(_captured_draft(entry, run, styled, read_only=False, verified_box=True, pane_width=width)):
             raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
-        if any(CODEX_PLAN_MODE.search(line.rstrip()) for line in lines[start + 1:]):  # The picker is not checked there.
-            raise PickerError('Codex is in Plan mode. Leave Plan mode, then change the model.')
+        entry['codex_plan_mode'] = any(CODEX_PLAN_MODE.search(line.rstrip()) for line in lines[start + 1:])
 
     def command_ready(text, width=None):
         lines = text.splitlines()
@@ -1570,6 +1574,8 @@ def apply(entry, model, effort=None, confirm=True, run=subprocess.run, sleep=tim
             return {key: value for key, value in result.items() if key not in ('id', 'model_label', 'kind', 'signature')}
         result = confirm_choice(entry, result, effort, run, sleep, active=active)
         confirmed = True
+        if entry.get('codex_plan_mode'):  # s changes the model for both modes, and the reasoning level for the mode you are in.
+            result['note'] = CODEX_PLAN_NOTE
     except ModelSetUnsettled:
         confirmed = True
         raise
