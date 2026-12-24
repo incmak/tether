@@ -20,6 +20,7 @@ import threading
 import time
 import unicodedata
 
+import antigravity
 from antigravity_provider import GEMINI_KEY, VERTEX
 import attention
 import optimizations
@@ -504,7 +505,7 @@ def poll(body, caller, entries, run, status, last_reply, timeline, now=time.time
     if turn_seen:
         mark_reported(pane, caller['id'], verified_thread(caller), run, now)
         return {'status': 'finished', 'pane': pane, 'reply': reply[:MAX_REPLY],
-                'truncated': len(reply) > MAX_REPLY}
+                'truncated': len(reply) > MAX_REPLY or antigravity.REPLY_CUT in reply}
     if current - record['sent_at'] >= NO_TURN_GRACE:
         return {'status': 'no_turn', 'pane': pane, 'state': state}
     return dict(running, state=state)

@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 import antigravity
+import helper_tabs
 import review_links
 import server
 
@@ -82,10 +83,10 @@ class CutReplyTests(unittest.TestCase):
         quoted = 'a' * 2048 + '\n<truncated 9 bytes>\n' + 'b' * 2048
         self.assertIs(antigravity.full_reply(record := {'type': 'PLANNER_RESPONSE', 'step_index': 3, 'content': quoted},
                                              self.path), record)
-        # The first cut falls inside a character, so agy writes U+FFFD for each byte that it kept.
+        # The first cut falls inside a character, so agy leaves the character out and counts it.
         whole = 'x' * 2047 + '🪐 quotes \n<truncated 5 bytes>\n' + 'y' * 3000
         raw = whole.encode()
-        cut = (raw[:2048] + f'\n<truncated {len(raw) - 4096} bytes>\n'.encode() + raw[-2048:]).decode('utf-8', 'replace')
+        cut = (raw[:2047] + f'\n<truncated {len(raw) - 4095} bytes>\n'.encode() + raw[-2048:]).decode()
         row = dict(record, content=cut, truncated_fields=['content'])
         self.write(self.whole, [dict(record, content=whole)])
         self.assertEqual(antigravity.full_reply(row, self.path)['content'], whole)
@@ -102,6 +103,40 @@ class CutReplyTests(unittest.TestCase):
         self.assertTrue(relayed.endswith(f'Full reply: {self.whole}]'))
         claude = dict(self.entry, agent='claude')
         self.assertTrue(review_links._bounded_reply('x' * 12001, claude).endswith(f'Full reply: {self.path}]'))
+
+    def test_a_cut_that_leaves_out_a_split_character_is_restored(self):
+        whole = 'a' * 2046 + '🪐' + 'é filler\n' * 400 + '🪐' + 'b' * 2045
+        cut = 'a' * 2046 + f'\n<truncated {len(whole.encode()) - 2046 - 2045} bytes>\n' + 'b' * 2045
+        records = rows(self.path)
+        self.write(self.path, [records[0], dict(records[-1], content=cut)])
+        self.write(self.whole, [records[0], dict(records[-1], content=whole)])
+        self.assertEqual(server.last_reply(self.entry), whole)
+        self.whole.unlink()
+        antigravity._full_content.cache_clear()
+        reply = server.last_reply(self.entry)
+        self.assertIn(antigravity.REPLY_CUT, reply)
+        self.assertNotIn('<truncated', reply)
+
+    def test_wait_gives_the_whole_1_6_3_reply_and_says_when_it_is_cut(self):
+        for name in ('transcript.jsonl', 'transcript_full.jsonl'):
+            shutil.copy(FIXTURE.with_name('antigravity_1.6.3_long_reply') / name, self.folder / name)
+        whole = rows(self.whole)[-1]['content']
+        self.assertIn('quotes <truncated 4711 bytes> as plain text', whole)
+        caller, helper = {'id': '%12'}, dict(self.entry, id='%13')
+        record = {'owner_pane': '%12', 'sent_at': 1000, 'before': helper_tabs.digest('Old reply')}
+
+        def wait():
+            with patch.object(helper_tabs, 'load', return_value=(True, record)), patch.object(helper_tabs, 'check'), \
+                    patch.object(helper_tabs, 'mark_reported'), patch.object(helper_tabs, 'verified_thread', return_value='t'):
+                return helper_tabs.poll({'pane': '%13'}, caller, [caller, helper], None, lambda _: {'state': 'Idle'},
+                                        server.last_reply, lambda _: {'finished': 1001}, now=lambda: 1010)
+
+        self.assertEqual(wait(), {'status': 'finished', 'pane': '%13', 'reply': whole, 'truncated': False})
+        self.whole.unlink()
+        antigravity._full_content.cache_clear()
+        result = wait()
+        self.assertEqual((result['status'], result['truncated']), ('finished', True))
+        self.assertIn(antigravity.REPLY_CUT, result['reply'])
 
 
 if __name__ == '__main__':

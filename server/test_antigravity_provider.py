@@ -826,8 +826,8 @@ sys.stdin.readline()
         prompt = 'abc\tZ\n' + 'a' * 2026 + '🪐' + 'unicode filler café\n' * 230 + 'End.'
         raw = f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nsynthetic context\n'.encode()
         self.assertEqual(raw[2047:2051], '🪐'.encode())
-        removed = len(raw) - 4096
-        content = (raw[:2048] + f'\n<truncated {removed} bytes>\n'.encode() + raw[-2048:]).decode('utf-8', 'replace')
+        # agy leaves out the character that the cut would split, and counts it.
+        content = (raw[:2047] + f'\n<truncated {len(raw) - 4095} bytes>\n'.encode() + raw[-2048:]).decode()
         row = {'step_index': 7, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'created_at': timestamp,
                'truncated_fields': ['content'], 'content': content}
         self.native_conversation(entry['thread'], {'synthetic': row}, {'synthetic': prompt})
