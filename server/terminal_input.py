@@ -4519,8 +4519,14 @@ class DraftUnverified(RuntimeError):
     STALE_POINTER = ('Tether pasted the message, but the draft did not show exactly that text, so Tether did not send '
                      'it and removed the file that the pasted text names. Clear the draft in the tab and send again.')
 
-    def __init__(self, *, too_long=False, typed=False, stale_pointer=False):
+    # Enter would answer the question, so this text must not say to press it (B1407).
+    QUESTION = ('Claude opened a question or a menu while Tether pasted the message, so Tether did not press Enter. '
+                'Answer it or close it first. Then check the draft in the tab: send it there, or send the message again '
+                'if the draft is empty.')
+
+    def __init__(self, *, too_long=False, typed=False, stale_pointer=False, question=False):
         super().__init__(self.STALE_POINTER if stale_pointer else
+                         self.QUESTION if question else
                          'This message is too long for Tether to verify in the tab. Send a shorter message.'
                          if too_long else
                          'Someone typed in this terminal while Tether pasted the message, so it did not press Enter. '
@@ -5299,6 +5305,15 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
         name = {'claude': 'Claude', 'codex': 'Codex'}[agent]
         raise _PickerOpen(f'{name} is asking you to pick an option. Answer it above, then send again.',
                           title=_draft_picker_title(agent, screen, styled, lines))
+    if agent == 'claude' and choice_state.claude_question_open(styled):
+        # The input box can still show below or above the question, empty or with a draft. Claude drops a paste there,
+        # and Enter answers the question (B1407).
+        if choice_state.claude_confirm_menu(styled):
+            raise _PickerOpen('Claude is asking you to pick an option. Answer it above, then send again.')
+        version = _agent_version(entry)
+        raise _PickerOpen('Claude shows a question that Tether cannot read, so Tether typed nothing. Open the terminal '
+                          f'to answer it, then send again. {f"Claude {version}" if version else "A Claude update"} '
+                          'may have changed its screen.')
     if read_only and agent == 'claude' and not claude_box:
         raise _unverified_restart_prompt(entry)
     if (verified_box or known_box) and agent == 'claude' and not claude_box:
@@ -7019,7 +7034,7 @@ def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_rest
         if remaining <= 0 or draft is not None and bool(any(draft)) == present:
             if error is not None:
                 if present:
-                    raise DraftUnverified() from error
+                    raise DraftUnverified(question=entry['agent'] == 'claude' and isinstance(error, _PickerOpen)) from error
                 raise error
             return draft or []
         time.sleep(min(.05, remaining))

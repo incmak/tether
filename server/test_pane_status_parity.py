@@ -66,6 +66,9 @@ def fingerprints():
                                                    'codex_0.172.0_rate_nudge',
                                                    # B1613's session paused capture: test_native_ask checks it.
                                                    'claude_2.1.357_session_paused',
+                                                   # B1407's "Teach auto mode" captures: test_claude_teach_auto_mode
+                                                   # checks them.
+                                                   'claude_2.1.346_teach_auto_mode', 'claude_2.1.358_teach_auto_mode',
                                                    # B1629's picture-only drafts: test_claude_21357_picture_draft
                                                    # checks them.
                                                    'claude_2.1.357_picture_draft',

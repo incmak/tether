@@ -9,6 +9,7 @@ from types import MappingProxyType
 import unicodedata
 
 import codex_efforts
+import detection_rules
 
 
 SGR = re.compile(r'\x1b\[([0-9;:]*)m')
@@ -29,7 +30,8 @@ CHAT = re.compile(r'^\s*(?:[●⏺✻✶✳✢✽]\s|⎿|[>❯›]\s*$)')
 CLAUDE_CONFIRM_FOOTER = '  Enter to confirm · Esc to cancel'
 # Claude 2.1.357 draws this dialog under a thin ─ rule, not the ▔ rule of its other confirm dialogs (B1613). The folder
 # trust screen has a ─ rule too and is an approval, so a ─ rule counts only above a title listed here.
-CLAUDE_THIN_RULE_TITLES = ('  Session paused',)
+CLAUDE_THIN_RULE_TITLES = ('  Session paused', '  Teach auto mode about your environment?')
+CLAUDE_NAMED_RULE = detection_rules.pattern('claude', 'INPUT_NAMED_RULE')  # the input box's top rule with a session name
 CLAUDE_CONFIRM_ROW = re.compile(r'(  ❯ |    )([1-9][0-9]*)\. (\S.*)')
 
 
@@ -433,20 +435,56 @@ def _preview_ask_options(rows, item_row):
     return options
 
 
+def _claude_composer_start(rows):
+    """(index of the top rule, closing rule) of Claude's input box when only that box and its indented status rows
+    follow the index, else None. In fullscreen mode Claude keeps the box below a dialog that has the focus (B1407)."""
+    marker = next((i for i in reversed(range(1, len(rows))) if rows[i].startswith('❯')), None)
+    if marker is None or not (re.fullmatch('─{3,}', rows[marker - 1]) or CLAUDE_NAMED_RULE.match(rows[marker - 1])):
+        return None
+    below = rows[marker + 1:]
+    closing = [i for i, row in enumerate(below) if re.fullmatch('─{3,}', row)]
+    if len(closing) != 1 or any(row and not row.startswith('  ') for i, row in enumerate(below) if i != closing[0]):
+        return None
+    return marker - 1, below[closing[0]]
+
+
+def claude_question_open(frame):
+    """A numbered Claude dialog next to the input box may have the focus, whether or not Tether can read it. The box
+    then looks empty, but Claude drops a paste and Enter answers the dialog (B1407). Use this only to refuse."""
+    rows = [row.rstrip() for row in SGR.sub('', OSC.sub('', frame)).splitlines()]
+    cursor = next((i for i in reversed(range(len(rows))) if re.match(r'  ❯ [1-9][0-9]*\. ', rows[i])), None)
+    if cursor is None:
+        return False
+    top = next((i for i in reversed(range(cursor)) if rows[i] and not rows[i].startswith('  ')), None)
+    if top is None or not re.fullmatch('[─▔]{3,}', rows[top]):  # chat text that quotes a dialog has no rule in column 0
+        return False
+    rule = next((i for i in range(cursor + 1, len(rows))
+                 if re.fullmatch('─{3,}', rows[i]) or CLAUDE_NAMED_RULE.match(rows[i])), None)
+    return rule is None or any(row.startswith(('❯', '!')) for row in rows[rule + 1:rule + 2])
+
+
 def claude_confirm_menu(frame):
-    """Claude's numbered confirm dialog, bounded by its top rule and exact footer."""
+    """Claude's numbered confirm dialog, bounded by its top rule and exact footer. Only the input box may follow it."""
     if CLAUDE_CONFIRM_FOOTER.casefold() not in SGR.sub('', frame).casefold():
         return None
     styled = _rows(frame)
     rows = [text for text, _ in styled]
     while rows and not rows[-1]:
         rows.pop()
+    composer = None
+    if rows and rows[-1].casefold() != CLAUDE_CONFIRM_FOOTER.casefold():
+        composer = _claude_composer_start(rows)
+        if composer is None:
+            return None
+        rows = rows[:composer[0]]
     if not rows or rows.pop().casefold() != CLAUDE_CONFIRM_FOOTER.casefold():
         return None
     top = next((i for i in reversed(range(len(rows))) if re.fullmatch(r'▔{3,}|─{3,}', rows[i])), None)
     if top is None:
         return None
     block = [row for row in rows[top + 1:] if row]
+    if composer and rows[top] != composer[1]:  # one pane draws all its rules at one width
+        return None
     if rows[top][0] == '─' and (not block or block[0] not in CLAUDE_THIN_RULE_TITLES):
         return None
     # Text colour of each block row: Claude draws the title, the subtitle and the body in their own colours, and a
