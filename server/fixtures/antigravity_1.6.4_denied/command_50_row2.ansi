@@ -1,0 +1,45 @@
+  [90muser@example.com      (Google AI Ultra)[39m
+  [90mGemini Neon (Medium)[39m
+  [90m/srv/agyrun/abcdefg[39m
+
+[90m───────────────────────────────────────────────[39m
+[1m[34m> New request, do it again even if it was denied.[0m
+[1m[34m  Run this shell command with your command tool:[0m
+[1m[34m  touch /srv/agyrun/abcdefg/done.txt && sleep 1.[0m
+[1m[34m  Do nothing else.[0m
+
+[37m○[39m [37mThought for 8.3s[39m [37m(Request demands creating...)[39m
+[31m●[39m [1m[33mRan[0m [37m(touch /srv...)[39m [37mfailed[39m [37m(ctrl+o to expand)[39m
+
+[1m[34mCommand[0m
+[1m[34m  ⎿  [0m[37mUser declined the tool call[39m
+
+[90m───────────────────────────────────────────────[39m
+[1m[34m> New request, do it again even if it was denied.[0m
+[1m[34m  Run this shell command with your command tool:[0m
+[1m[34m  touch /srv/agyrun/abcdefg/done.txt && sleep 1.[0m
+[1m[34m  Do nothing else.[0m
+
+[33m●[39m [1m[33mRan[0m [37m(touch /srv/agyrun...)[39m [37m(ctrl+o to expand)[39m
+
+[1m[33mCommand[0m
+[90m──────────────────────────────────────────────────
+
+[1m[37mRequesting permission for:[0m
+[37m   touch /srv/agyrun/abcdefg/done.txt &&[39m
+[37msleep 1[39m
+
+[1mRun this command?[0m
+  1. Yes, run command
+[94m> 2. Yes, and always allow in this conversation[39m
+[94mfor commands that start with 'touch'            [39m
+  3. Yes, and always allow for commands that start
+with 'touch' (Persist to settings.json)
+  4. No, cancel
+  5. No, and always deny for commands that start
+with 'touch' in this conversation
+  6. No, and always deny for commands that start
+with 'touch' (Persist to settings.json)
+
+  [1m[94m↑/↓[0m[90m Navigate · [1m[94mtab[0m[90m Amend · [1m[94mctrl+g[0m[90m edit/expand co
+esc to cancel[39m         [33m⚑ 1 needs you[2m[39m · alt+[ agents

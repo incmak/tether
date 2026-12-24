@@ -74,6 +74,7 @@ THINK_ARGS = (
 SAFE_JOB_ERRORS = frozenset((
     str(terminal_input.DraftUnverified()),
     str(terminal_input.DraftUnverified(too_long=True)),
+    str(terminal_input.DraftUnverified(question=True)),
     terminal_input.DeliveryUncertain.ENTER_MESSAGE,
     terminal_input.DeliveryUncertain.HANDOFF_MESSAGE,
     'The draft transcript changed.',

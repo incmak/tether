@@ -1125,7 +1125,7 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertEqual(len(self.enters), 1)
         self.assertAlmostEqual(self.enters[0], .1)
 
-    def assert_refuses_unverified_input(self, screen, original_error):
+    def assert_refuses_unverified_input(self, screen, original_error, question=False):
         def run(command, **kwargs):
             if command[1] == 'capture-pane' and self.pasted != float('inf'):
                 return Mock(stdout=screen)
@@ -1136,7 +1136,8 @@ class SubmitTimingTests(unittest.TestCase):
 
         self.assertIn('paste-buffer', self.commands)
         self.assertFalse(self.enters)
-        self.assertEqual(str(caught.exception),
+        # With a picker open, Enter would choose its row: the text must not say to press Enter (B1407).
+        self.assertEqual(str(caught.exception), terminal.DraftUnverified.QUESTION if question else
                          'Tether pasted the message but could not verify the full draft, so it did not press Enter. '
                          'Review it in the tab and press Enter to send.')
         self.assertNotIsInstance(caught.exception, terminal.DraftError)
@@ -1148,7 +1149,7 @@ class SubmitTimingTests(unittest.TestCase):
         picker = (FIXTURES / 'claude_2.1.332_model_picker' / 'tall_120x40.txt').read_text()
         with patch.object(self, 'message', '/model'):
             self.assert_refuses_unverified_input(
-                picker, 'Claude is asking you to pick an option. Answer it above, then send again.')
+                picker, 'Claude is asking you to pick an option. Answer it above, then send again.', question=True)
 
     def test_claude_skill_arguments_before_enter(self):
         captured = (FIXTURES / 'claude_2.1.337_skill_draft' / 'grill-me_120x40.ansi').read_text()

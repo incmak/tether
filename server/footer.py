@@ -8,7 +8,7 @@ import time
 
 import codex_efforts
 from model_picker import codex_effort_id
-from choice_state import terminal_columns
+from choice_state import claude_question_open, terminal_columns
 from terminal_input import (ANSI_SGR, CLAUDE_SHELL_HINT, _codex_composer_end, claude_input_box_bottom, claude_shell_row,
                             codex_composer_row, codex_unframed, dim_prompt_text)
 
@@ -290,6 +290,9 @@ def _mode_like(stripped):
     return stripped.startswith(('⏵', '⏸')) or 'shift+tab' in stripped or re.search(r'\bmode on\b', stripped)
 
 
+QUESTION_OPEN = 'Claude is asking a question. Answer it first, then switch the mode.'
+
+
 def mode_screen(styled):
     """parse() for the mode switch, which presses Shift+Tab. The input box must pass the shared Claude input box check.
     Under its closing rule every capture has the status rows
@@ -299,6 +302,9 @@ def mode_screen(styled):
     set_mode acts only on a verified row."""
     result = parse(styled)
     if not result['observed']:
+        return result
+    if claude_question_open(styled):  # the footer still shows, but the dialog takes the keys (B1407)
+        result['mode_problem'] = QUESTION_OPEN
         return result
     plain = [ANSI_SGR.sub('', line).rstrip() for line in styled.splitlines()]
     at = input_anchor(plain)
@@ -370,6 +376,8 @@ def set_mode(read, press, target, sleep=time.sleep, tries=6, version=None):
         if result.get('observed') is False or not mode:
             raise RuntimeError(f"Cannot read the permission mode. {_changed(version, 'this screen')} "
                                'Widen the pane or use the terminal view.')
+        if result.get('mode_problem') == QUESTION_OPEN:
+            raise RuntimeError(QUESTION_OPEN)
         if result.get('mode_problem'):
             raise RuntimeError(f"{result['mode_problem']} {_changed(version, 'this footer')} Use the terminal view.")
         current = SWITCH_LABELS.get(mode)
