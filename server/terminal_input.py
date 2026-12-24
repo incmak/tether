@@ -8064,8 +8064,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     draft_entry = dict(draft_entry, codex_idle_status=getattr(empty, 'codex_status', None))
                 if unchecked is not None and _codex_unchecked_refusal(empty, typed, parts):
                     raise DraftUnverified(unchecked=unchecked, pasted=False)
-                if agent == 'codex' and unchecked is None and codex_cells.VS16 in typed:
-                    # tmux can show other characters around these emoji, so read what Codex draws from here (B1677).
+                if agent == 'codex' and unchecked is None and codex_cells.needed(typed):
+                    # tmux can show other characters around an emoji, so read what Codex draws from here (B1677).
                     cells = codex_cells.Cells(entry['id'], run)
                     run = cells.run
                 if codex_command:  # Counted while the box is empty: an open menu can hide an old notice.
