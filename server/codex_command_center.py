@@ -249,7 +249,7 @@ def _composer_footer(rows):
     rows = [row.strip() for row in rows if row.strip()]
     if not rows:
         return False
-    last = terminal_input.CODEX_PLAN_MODE.sub(lambda m: '  ← for agents' if m.group().startswith('  ') else '', '  ' + rows[-1])
+    last = terminal_input.codex_without_plan('  ' + rows[-1])
     last = terminal_input.CODEX_QUEUE_HINT.sub('  ← for agents', last).strip()
     return (terminal_input.CODEX_HINT_ROW.fullmatch(last) is not None
             or any(row == 'U L T R A' or terminal_input.CODEX_STATUS_START.match(row) for row in rows))

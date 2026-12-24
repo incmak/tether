@@ -104,6 +104,8 @@ def fingerprints():
                                                    # B1680's captures of a long message that Codex holds:
                                                    # test_codex_held_long checks them.
                                                    'codex_0.177.3_held_long', 'codex_0.180.0_held_long',
+                                                   # B1699's Plan mode captures: test_codex_plan_mode checks them.
+                                                   'codex_0.177.3_plan_mode', 'codex_0.180.0_plan_mode',
                                                    # B1170's Codex 0.144.1 trust card (synthesised from its snapshot):
                                                    # test_codex_trust_card checks it.
                                                    'codex_0.144.1_trust',
