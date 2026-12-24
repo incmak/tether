@@ -527,12 +527,24 @@ class StoreTests(unittest.TestCase):
 
     def test_only_two_fresh_consecutive_spinners_retire_main(self):
         main = self.register()
+        self.store.attention(ENTRY, dialog=True, screen_at=self.now)
         child = self.register(fixture('subagent-bash'))
         for offset, spinner in [(1, True), (2, True), (2.5, True), (3, None), (3.1, True), (3.9, True)]:
             self.assertEqual(self.store.attention(ENTRY, spinner=spinner, screen_at=self.now + offset)['waiting'], 2)
         card = self.store.attention(ENTRY, spinner=True, screen_at=self.now + 4.1)
         self.assertEqual((card['id'], card['waiting']), (child['id'], 1))
         self.assertEqual(self.store.poll(ENTRY, main), {'state': 'retired'})
+
+    def test_a_spinner_retires_only_a_request_whose_own_dialog_was_shown(self):
+        # B1678: Claude can wait for the hook before it draws a dialog. The card is then the only prompt.
+        main = self.register()
+        self.store.attention(ENTRY, dialog=True, screen_at=self.now - 1)
+        child = self.register(fixture('subagent-bash'))
+        self.store.attention(ENTRY, dialog=True, screen_at=self.now + 1)
+        for offset in (3, 5, 60):
+            self.assertEqual(self.store.attention(ENTRY, spinner=True, screen_at=self.now + offset)['waiting'], 2)
+        for handle in (main, child):
+            self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'pending'})
 
     def test_a_prompt_approved_in_the_terminal_closes_while_the_command_runs(self):
         # B1678: captured frames. The dialog keeps the card; the running command closes it.
@@ -553,6 +565,21 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(server.read_screen_status(ENTRY)['state'], 'Input needed')
             self.now += 1
             self.assertEqual(server.read_screen_status(ENTRY)['state'], 'Working')
+
+    def test_a_request_that_claude_holds_without_a_dialog_keeps_its_card(self):
+        # B1678: captured frame. Claude draws the dialog only after this hook ends, so the card is the only prompt.
+        handle = self.register()
+        frame = (FIXTURES.parent / 'claude_2.1.358_permission_hook' / 'hook_before_dialog.txt').read_text()
+        self.assertIs(terminal_input.claude_screen_working(frame), True)
+        with patch.object(bridge, 'enabled', return_value=True), patch.object(bridge, 'pending', self.store), \
+                patch.object(terminal_input, 'capture', return_value=frame), \
+                patch.object(terminal_input, 'login_capture', return_value=''), \
+                patch.object(terminal_input, 'login_progress', return_value=None), \
+                patch.object(terminal_input, 'capture_quota_notices'):
+            for _ in range(20):
+                self.now += 3
+                self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'pending'})
+                self.assertEqual(server.read_screen_status(ENTRY)['state'], 'Input needed')
 
     def transcript(self, path, *records):
         lines = []
@@ -590,6 +617,7 @@ class StoreTests(unittest.TestCase):
 
     def test_status_spinner_timestamps_use_the_bridge_clock(self):
         self.register()
+        self.store.attention(ENTRY, dialog=True, screen_at=self.now)
         frame = (FIXTURES.parent / 'claude_2.1.331_working' / 'working.txt').read_text()
         working = {'state': 'Working', 'approval': None}
         with patch.object(bridge, 'enabled', return_value=True), patch.object(bridge, 'pending', self.store), \

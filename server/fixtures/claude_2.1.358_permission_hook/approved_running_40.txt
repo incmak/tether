@@ -1,0 +1,40 @@
+           Claude Code v2.1.358
+ ▐▛███▛█   Sonnet 5.6 with medium e…
+▝▜██████▀  Claude Ultra
+ ▝▝   ▝▝   ~/…/b1678-input-needed
+
+
+❯ This is a harness test. Use only the
+  Bash tool, one call per step,
+  commands exactly as written, in the
+  foreground, and do not set other
+  options. One call: printf b1678;
+  sleep 30   Then stop.
+
+● Bash(printf b1678; sleep 30)
+  ⎿  b1678
+     (3s)
+     (ctrl+b twice to run in background)
+
+* Metamorphosing… (
+running PermissionRequest hooks… 1/2 ·
+5s · ↓ 57 tokens)
+
+────────────────────────────────────────
+❯ 
+────────────────────────────────────────
+  ⏵⏵ auto mode on · esc to interrupt
+
+
+
+
+
+
+
+
+
+
+
+
+
+

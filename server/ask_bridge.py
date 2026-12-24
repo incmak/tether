@@ -688,7 +688,12 @@ class Pending:
             raise Conflict()
         return item
 
-    def resolve(self, entry, lifecycle, *, spinner=None, screen_at=None):
+    def resolve(self, entry, lifecycle, *, spinner=None, dialog=False, screen_at=None):
+        """Close the requests that were answered outside Tether.
+
+        A spinner proves an answer only after the dialog was on screen. Claude 2.1.358 shows the same spinner while a
+        safety check waits for this hook and has drawn no dialog yet; the card is then the only prompt (B1678).
+        """
         active = [item for item in self.records.values() if item['identity'] == identity(entry)
                   and item['state'] in ('pending', 'answered')]
         if not active:
@@ -703,12 +708,16 @@ class Pending:
                     and (item['kind'] != 'permission' or event['digest'] == item['input_digest']) for event in resolved)):
                 self.close(item)
                 continue
-            if agent is not None or screen_at is None or screen_at < item['registered_mono'] + 2:
+            if agent is not None or screen_at is None:
+                continue
+            if dialog and len(active) == 1 and screen_at >= item['registered_mono']:
+                item['dialog'] = True  # With two open requests, the dialog can belong to the other one.
+            if screen_at < item['registered_mono'] + 2:
                 continue
             first, last = item.get('spinner', (None, -1))
             if screen_at <= last:
                 continue  # a concurrent status read can finish out of order
-            if spinner is True and first is not None and screen_at >= first + 1:
+            if spinner is True and item.get('dialog') and first is not None and screen_at >= first + 1:
                 self.close(item)
             else:
                 item['spinner'] = ((screen_at if first is None else first) if spinner is True else None, screen_at)
@@ -788,16 +797,16 @@ class Pending:
                 self.advance_hold(item)
             return result
 
-    def attention(self, entry, *, spinner=None, screen_at=None):
-        return self.screen_attention(entry, spinner=spinner, screen_at=screen_at)[0]
+    def attention(self, entry, *, spinner=None, dialog=False, screen_at=None):
+        return self.screen_attention(entry, spinner=spinner, dialog=dialog, screen_at=screen_at)[0]
 
-    def screen_attention(self, entry, *, spinner=None, screen_at=None, bridge_on=True):
+    def screen_attention(self, entry, *, spinner=None, dialog=False, screen_at=None, bridge_on=True):
         dead = self.dead_processes(entry)
         lifecycle = self.evidence(entry) if bridge_on else None
         with self.lock:
             self.prune(dead)
             if bridge_on:
-                self.resolve(entry, lifecycle, spinner=spinner, screen_at=screen_at)
+                self.resolve(entry, lifecycle, spinner=spinner, dialog=dialog, screen_at=screen_at)
             else:
                 for item in self.records.values():
                     if item['state'] in ('pending', 'answered'):
@@ -909,7 +918,9 @@ def overlay(entry, status, *, spinner=None, screen_at=None):
         screen_at = sample[1]
         spinner = (status['state'] == 'Working' and not status.get('attention')
                    and claude_screen_working(sample[2]) is True)
-    ask, answering = pending.screen_attention(entry, spinner=spinner, screen_at=screen_at, bridge_on=enabled())
+    dialog = status['state'] == 'Approval' and bool(status.get('approval'))
+    ask, answering = pending.screen_attention(entry, spinner=spinner, dialog=dialog, screen_at=screen_at,
+                                              bridge_on=enabled())
     if not ask:
         if not answering:
             return status

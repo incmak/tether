@@ -53,6 +53,14 @@ class ClaudeWorkingTests(unittest.TestCase):
         self.assertIs(terminal.claude_screen_working(shown.replace(row, '(running late · ')), False)
         self.assertIsNone(terminal.claude_screen_working(fixture('dialog.txt', group)))
 
+    def test_a_spinner_row_wrapped_in_a_narrow_pane_signals_working(self):
+        group = 'claude_2.1.358_permission_hook'
+        for width in (50, 40):
+            with self.subTest(width=width):
+                shown = fixture(f'approved_running_{width}.txt', group)
+                self.assertIs(terminal.claude_screen_working(shown), True)
+                self.assertIs(terminal.claude_screen_working(shown.replace('PermissionRequest hooks', 'late')), False)
+
     def test_reply_and_draft_text_do_not_signal_working(self):
         idle = fixture('idle_reply_quotes_status.txt').splitlines()
         top = next(index for index, row in enumerate(idle) if row.startswith('─'))

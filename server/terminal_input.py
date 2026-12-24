@@ -4015,6 +4015,16 @@ def _claude_composer_bounds(lines, anchor):
     return (anchor - 1, bottom) if bottom is not None else None
 
 
+def _claude_status_row(lines, index, top):
+    """Join a status row that a narrow pane breaks inside its bracket (three rows at 40 columns, Claude 2.1.358)."""
+    row = lines[index].rstrip()
+    for following in lines[index + 1:min(index + 4, top)]:
+        if '(' not in row or ')' in row or not following.strip():
+            break
+        row += ('' if row.endswith('(') else ' ') + following.strip()
+    return row
+
+
 def claude_screen_working(plain_screen, styled=None):
     """Read Claude's status area. Return None when the input box is hidden.
     styled: the same frame with colours; a shell-mode box must then also match its colours (claude_shell_row)."""
@@ -4030,10 +4040,10 @@ def claude_screen_working(plain_screen, styled=None):
         return None
     # The status poll uses the spinner. The stricter Sleep screen check also examines the footer.
     top, _ = bounds
-    for line in reversed(lines[max(0, top - 40):top]):
-        if line.startswith(('● ', '❯ ')):
+    for index in range(top - 1, max(0, top - 40) - 1, -1):
+        if lines[index].startswith(('● ', '❯ ')):
             break
-        if CLAUDE_SPINNER.match(line):
+        if CLAUDE_SPINNER.match(_claude_status_row(lines, index, top)):
             return True
     return False
 
