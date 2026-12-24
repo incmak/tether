@@ -7471,8 +7471,10 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 codex_shows(len(parts))  # The checks below refuse a draft that never got there.
             except RuntimeError as exc:
                 raise DraftUnverified() from exc
-        first_draft = wait_for_draft(draft_entry, run, present=True,
-                                     budget=PICTURE_PASTE_BUDGET if only_pictures else PASTE_BUDGET,
+        budget = PICTURE_PASTE_BUDGET if only_pictures else PASTE_BUDGET
+        if agent == 'codex' and only_pictures:
+            budget = max(0, pictures_by - time.monotonic())  # codex_shows used part of it.
+        first_draft = wait_for_draft(draft_entry, run, present=True, budget=budget,
                                      allow_scrolled=empty_verified)
         current = first_draft
         settle = ENTER_SETTLE.get(agent, .2)
@@ -7490,7 +7492,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 with hold() if hold is not None else nullcontext():
                     # SEND_LOCK covers Tether terminal writers, and B555 also holds the ask here.
                     # A terminal keystroke can still land between the final capture and Enter.
-                    if attempt or settle or hold is not None:
+                    # Labels hide which files they stand for, so they always need this second read (B1631).
+                    if attempt or settle or hold is not None or first_pictures:
                         current = wait_for_draft(draft_entry, run, present=not attempt, budget=0,
                                                  submitted=message if attempt else None, expected_restore=expected_restore,
                                                  allow_scrolled=empty_verified and not attempt, pictures=pictures)

@@ -152,6 +152,31 @@ class PictureDraftTests(unittest.TestCase):
                 self.refuse(Pane([load(0, 120), one, last], 120), paths(2))
         self.refuse(Pane([load(0, 120), two], 120), paths(1))
 
+    def test_labels_that_change_before_enter_get_no_enter(self):
+        one, end = load(1, 120), '[Image #1]\x1b[39m'
+        head, label, tail = one.rpartition(end)
+        self.assertTrue(label)
+        for case, later in (('text', f'{head}{label} x{tail}'), ('number', head + label.replace('#1', '#2') + tail)):
+            with self.subTest(case):
+                pane = Pane([load(0, 120), one], 120)
+                # The wait for the label and the first exact read see the label; the read right before Enter does not.
+                pane.screen = lambda pane=pane, later=later: self.read(pane, [one, one, later])
+                self.refuse(pane, paths(1))
+                self.assertEqual(pane.reads, 3)
+
+    def read(self, pane, frames):
+        if not pane.pastes:
+            return load(0, 120)
+        pane.reads += 1
+        return frames[min(pane.reads, len(frames)) - 1]
+
+    def test_pictures_that_never_show_use_one_budget(self):
+        for count in (1, 2):
+            with self.subTest(count=count):
+                start = self.now
+                self.refuse(Pane([load(0, 120)] * count + [load(0, 120)], 120), paths(count))
+                self.assertLess(self.now - start, terminal.PICTURE_PASTE_BUDGET + 1)
+
     def test_an_unknown_version_gets_no_enter(self):
         self.entry['agent_version'] = '0.999.0'
         self.refuse(Pane(self.screens(1, 120), 120), paths(1))
@@ -191,9 +216,9 @@ class PictureRecordTests(unittest.TestCase):
         self.assertNotIn('images', message)
 
     def test_a_picture_that_the_record_cannot_serve_keeps_its_path(self):
-        broken, no_id, no_label = record(2), record(1, id=None), record(1, '')
+        broken = record(2)
         broken['payload']['content'][4]['image_url'] = 'https://example.com/picture.png'
-        for row in (broken, no_id, no_label):
+        for row in (broken, record(1, id=None), record(1, id=''), record(1, '')):
             message, = self.show(row)
             self.assertIn('/tmp/codex-clipboard-ab1Cd.png', message['text'])
             self.assertNotIn('images', message)

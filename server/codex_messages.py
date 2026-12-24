@@ -25,7 +25,8 @@ def copied_pictures(payload):
     file that was sent (0.177.3 writes /tmp/codex-clipboard-ab12.png for an upload, B1631). That path means nothing to
     the person, so the chat reads these from the transcript. [] when a picture is missing or has no usable data."""
     content = payload.get('content')
-    if payload.get('role') != 'user' or not isinstance(payload.get('id'), str) or not isinstance(content, list):
+    key = payload.get('id')
+    if payload.get('role') != 'user' or not isinstance(key, str) or not key or not isinstance(content, list):
         return []
     tags = _image_tags(content)
     if not any(CODEX_COPY.fullmatch(match[2]) for match in tags.values()):
