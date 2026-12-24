@@ -3701,7 +3701,10 @@ def teams_answer(text, item, *, classify=call_commands.classify, clock=time.time
     prefix = teams_replies.ANSWER_PREFIX
     if text.startswith(prefix):
         try:
-            command = call_commands.interpret(text[len(prefix):], now=clock(), zone=zone(), classify=classify)
+            # A follow-up card asks its own question; the first card shows the ask's.
+            question = item.get('question') or (attention.STORE.ask(pane, thread) or {}).get('next') or ''
+            command = call_commands.interpret(text[len(prefix):], now=clock(), zone=zone(), classify=classify,
+                                              question=question)
         except call_commands.BrainBusy:
             with SEND_LOCK:
                 if not current_ask():

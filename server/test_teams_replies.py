@@ -204,7 +204,8 @@ class TeamsRepliesTest(unittest.TestCase):
         self.pages[2] = {'replies': [{'sequence': 3, 'key': followup, 'text': 'send: Plan B'}], 'last': 3}
         self.poll()
         self.assertEqual(self.delivered, [('[Answer from Teams] send: Plan B',
-                                          {'pane': '%7', 'thread': 'thread-a', 'ask_id': 'ask-a'})])
+                                          {'pane': '%7', 'thread': 'thread-a', 'ask_id': 'ask-a',
+                                           'question': 'Which one?'})])
 
     def test_question_falls_back_to_plain_message_when_card_post_fails(self):
         self.with_status_tool()

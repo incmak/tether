@@ -10,6 +10,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import call_commands
 
 DEFAULT_CASES = Path(__file__).with_name('fixtures') / 'call_commands' / 'cases.json'
+# Every real card shows a question. Cases without their own use this one.
+DEFAULT_ASK = 'PR 12 passes its checks. Can I merge it with plan A?'
 
 
 def _timestamp(value):
@@ -32,10 +34,12 @@ def load_cases(path):
     phrases, actions = set(), set()
     for index, case in enumerate(cases, 1):
         if (not isinstance(case, dict) or not isinstance(case.get('text'), str) or not case['text'].strip()
-                or case['text'] in phrases or case.get('action') not in call_commands.ACTIONS):
+                or (case['text'], case.get('question')) in phrases or case.get('action') not in call_commands.ACTIONS):
             raise ValueError(f'Invalid or duplicate case {index}.')
         action = case['action']
-        keys = {'text', 'action'}
+        keys = {'text', 'action', 'question'}
+        if not isinstance(case.get('question', ''), str):
+            raise ValueError(f'Invalid question in case {index}.')
         if action == 'snooze':
             minutes = case.get('minutes', 120)
             if type(minutes) is not int or not 1 <= minutes <= 1440:
@@ -46,7 +50,7 @@ def load_cases(path):
             keys.add('until')
         if case.keys() - keys:
             raise ValueError(f'Unexpected fields in case {index}.')
-        phrases.add(case['text'])
+        phrases.add((case['text'], case.get('question')))
         actions.add(action)
     if actions != set(call_commands.ACTIONS):
         raise ValueError('Cases must cover every action.')
@@ -63,9 +67,10 @@ def score(cases, now, zone, *, live):
             expected_until = now + case.get('minutes', 120) * 60
         elif action in ('dnd', 'stop_today'):
             expected_until = _timestamp(case['until'])
-        worker = call_commands.classify if live else lambda *_: {k: v for k, v in case.items() if k != 'text'}
+        worker = call_commands.classify if live else lambda *_: {k: v for k, v in case.items() if k not in ('text', 'question')}
         try:
-            command = call_commands.interpret(case['text'], now=now, zone=zone, classify=worker)
+            command = call_commands.interpret(case['text'], now=now, zone=zone, classify=worker,
+                                              question=case.get('question', DEFAULT_ASK))
         except call_commands.BrainDown:
             print(f'Case {index}: command worker unavailable.', file=sys.stderr)
             continue
