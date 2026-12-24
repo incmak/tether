@@ -96,7 +96,8 @@ def fingerprints():
                                                    # B1669's drafts with no hint row: test_codex_no_hint checks them.
                                                    'codex_0.177.3_no_hint', 'codex_0.180.0_no_hint',
                                                    # B1364's captures of a message held during startup:
-                                                   # test_codex_startup checks them.
+                                                   # test_codex_startup and
+                                                   # test_codex_01773_picture_draft check them.
                                                    'codex_0.177.3_startup', 'codex_0.180.0_startup',
                                                    # B1170's Codex 0.144.1 trust card (synthesised from its snapshot):
                                                    # test_codex_trust_card checks it.

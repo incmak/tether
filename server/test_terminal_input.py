@@ -176,7 +176,7 @@ class CodexImageSubmitTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch('uploads.ROOT', self.root))
         self.enterContext(patch.object(terminal, 'verify'))
-        self.enterContext(patch.object(terminal, 'empty_prompt'))
+        self.enterContext(patch.object(terminal, 'empty_prompt', return_value=[]))
         self.enterContext(patch.object(terminal, 'capture', return_value=''))
         clock = Clock()
         self.enterContext(own_time(terminal, sleep=clock.sleep, monotonic=clock.monotonic))
@@ -233,8 +233,8 @@ class CodexImageSubmitTests(unittest.TestCase):
 
         self.assertEqual([call.args[0][1] for call in run.call_args_list], ['load-buffer', 'delete-buffer'])
 
-    def test_hold_wraps_the_first_paste_and_the_final_read_with_enter(self):
-        self.visible = [' '.join([*self.images, 'What is the progress?'])]
+    def test_hold_wraps_the_paste_and_the_final_read_with_enter(self):
+        self.visible = ['What is the progress?']
         events = []
 
         @contextmanager
@@ -254,12 +254,12 @@ class CodexImageSubmitTests(unittest.TestCase):
             return self.visible
 
         with patch.object(terminal, 'prompt_draft', side_effect=read):
-            terminal.submit(self.entry, ' '.join([*self.images, 'What is the progress?']), run, hold=hold)
+            terminal.submit(self.entry, 'What is the progress?', run, hold=hold)
 
         # The check that nobody typed during the send runs inside the hold, after the last read, just before Enter.
         self.assertEqual(events[-7:], ['hold', 'read', 'show-options', 'list-clients', 'send-keys', 'release', 'read'])
         self.assertEqual(events[:4], ['load-buffer', 'hold', 'paste-buffer', 'release'])
-        self.assertEqual(events.count('paste-buffer'), 4)
+        self.assertEqual(events.count('paste-buffer'), 1)
 
     def test_numbered_image_placeholder_does_not_prove_the_attachment(self):
         for index, path in enumerate(self.images, 1):

@@ -12,6 +12,7 @@ import codex_messages
 import injected_prompts
 import server
 import terminal_input as terminal
+import test_codex_unchecked_draft as drafts
 import tool_details
 
 FIXTURES = Path(__file__).parent / 'fixtures' / 'codex_0.177.3_picture_draft'
@@ -266,6 +267,105 @@ class PictureDraftTests(unittest.TestCase):
                         terminal.submit(self.entry, message, pane.run)
                     self.assertNotIn('press Enter to send', str(caught.exception))
                     self.assertEqual((pane.pastes, pane.enters), (1, 0))
+
+    def test_a_plain_path_that_scrolls_gets_no_enter(self):
+        # A small box shows only the end of the path. That proves a long text, but no picture (review r1 of B1684).
+        path = paths(1)
+        tail = terminal._DraftRows([path[-40:-20], path[-20:]], complete=False, height=2, width=20, scrolled=True)
+        self.assertTrue(path.endswith(''.join(tail)))
+        with patch.object(terminal, 'empty_prompt', return_value=terminal._DraftRows([], complete=True, height=0)), \
+                patch.object(terminal, 'prompt_draft', return_value=tail), \
+                patch.object(terminal, '_long_draft', return_value=True):
+            pane = Pane([load(0, 120)], 120)
+            with self.assertRaisesRegex(terminal.DraftUnverified, 'kept a picture as a plain file path'):
+                terminal.submit(self.entry, path, pane.run)
+        self.assertEqual((pane.pastes, pane.enters), (1, 0))
+
+    def test_an_unchecked_version_never_sends_a_plain_path(self):
+        # Codex 0.181.0 is not checked. Text beside a picture is pasted for review there, but gets no Enter.
+        self.enterContext(patch.object(terminal.uploads, 'ROOT', Path('/srv/sample/uploads/abcd')))
+        one = '/srv/sample/uploads/abcd/10000000-image.png'
+        empty, plain = drafts.empty('two-rows-120'), lambda text: drafts.with_rows('two-rows-120', [text])
+        startup = self.startup('0.180.0', 'empty-filled', 60)
+        for version in ('0.181.0', None):
+            for message, screens in ((f'Look {one}', [empty, plain('Look'), plain(f'Look {one}')]),
+                                     (f'{one} Look', [empty, plain(one)])):
+                with self.subTest(version=version, message=message):
+                    self.entry['agent_version'] = version
+                    pane = Pane(screens, 120)
+                    with self.assertRaisesRegex(terminal.DraftUnverified, 'kept a picture as a plain file path'):
+                        terminal.submit(self.entry, message, pane.run)
+                    self.assertEqual((pane.pastes, pane.enters), (len(screens) - 1, 0))
+            with self.subTest(version=version, box='startup'):
+                pane = Pane([startup], 60)
+                with self.assertRaisesRegex(terminal.CodexStarting, f'^Codex{" " + version if version else ""} is still'):
+                    terminal.submit(self.entry, f'Look {one}', pane.run)
+                self.assertEqual((pane.pastes, pane.enters), (0, 0))
+
+    def redraws(self):
+        """The startup box in the middle of a redraw: without its rules, without its footer, and with neither."""
+        rows = self.startup('0.177.3', 'empty', 120).split('\n')
+        rule = [index for index, row in enumerate(rows) if '─' * 20 in row]
+        self.assertEqual(len(rule), 2)
+        bare = ['' if index in rule else row for index, row in enumerate(rows)]
+        def cut(screen):
+            return '\n'.join(row if index <= rule[1] else '' for index, row in enumerate(screen))
+        return {'no rules': '\n'.join(bare), 'no footer': cut(rows), 'neither': cut(bare)}
+
+    def test_a_startup_box_in_a_redraw_gets_no_paste(self):
+        startup = self.startup('0.177.3', 'empty', 120)
+        for name, redraw in self.redraws().items():
+            for first in (startup, redraw):
+                if name == 'no footer' and first is redraw:
+                    continue  # Narrow live boxes look like this too, and no startup box was seen before it.
+                with self.subTest(redraw=name, first='startup' if first is startup else 'redraw'):
+                    start, pane = self.now, Pane(self.screens(1, 120), 120)
+                    live = pane.screen
+                    reads, pasted_at, run = [], [], pane.run
+
+                    def screen():
+                        reads.append(self.now)
+                        if self.now >= start + 1:
+                            return live()
+                        return first if len(reads) == 1 else redraw
+
+                    def record(command, **options):
+                        if command[1] == 'paste-buffer':
+                            pasted_at.append(self.now - start)
+                        return run(command, **options)
+
+                    pane.screen = screen
+                    terminal.submit(self.entry, paths(1), record)
+                    self.assertGreaterEqual(pasted_at[0], 1)
+                    self.assertEqual((pane.pastes, pane.enters), (1, 1))
+
+    def test_the_wait_leaves_time_for_the_paste(self):
+        # A slow first read uses up the time that the chat waits for an answer.
+        startup, real = self.startup('0.177.3', 'empty', 120), terminal.empty_prompt
+
+        def slow(*args, **options):
+            self.now += 5
+            return real(*args, **options)
+
+        start, pane = self.now, Pane([startup], 120)
+        with patch.object(terminal, 'empty_prompt', side_effect=slow), self.assertRaises(terminal.CodexStarting):
+            terminal.submit(self.entry, paths(1), pane.run)
+        self.assertEqual((pane.pastes, pane.enters), (0, 0))
+        self.assertLess(self.now - start, terminal.SEND_BUDGET - terminal.CODEX_LIVE_RESERVE + .5)
+
+    def test_a_picker_that_opens_during_the_wait_ends_it(self):
+        startup, real, start = self.startup('0.177.3', 'empty', 120), terminal.prompt_draft, self.now
+
+        def read(*args, **options):
+            if self.now > start + .5:
+                raise terminal._PickerOpen('Codex has a panel open.')
+            return real(*args, **options)
+
+        pane = Pane([startup], 120)
+        with patch.object(terminal, 'prompt_draft', side_effect=read), self.assertRaises(terminal._PickerOpen):
+            terminal.submit(self.entry, paths(1), pane.run)
+        self.assertEqual((pane.pastes, pane.enters), (0, 0))
+        self.assertLess(self.now - start, 1)
 
 
 class PictureRecordTests(unittest.TestCase):
