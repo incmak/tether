@@ -737,13 +737,29 @@ class CodexNoHintTest(unittest.TestCase):
             footer = '\x1b[49m  \x1b[38;2;99;168;248mBrowsing' + ''.join(
                 f'\x1b[0;2m · \x1b[0;1m\x1b[38;2;221;221;221m{key}\x1b[0;2m {action}' for key, action in hints) + '\x1b[0m'
             for version, name, screen, width in each(['command-fill-120', 'command-fill-60']):
-                with self.subTest(version=version, name=name, hints=len(hints)):
-                    status = max(index for index, row in enumerate(plain(screen)) if row.startswith('  probe-1 default'))
-                    after = '\n'.join([*screen.split('\n')[:status], footer, ''])
-                    self.assertRegex(footer, terminal_input._CODEX_PANEL_LEGEND)
-                    run = CommandScreen(load(version, f'fill-empty-{width}'), width, screen, after)
-                    with self.assertRaises(terminal_input.DeliveryUncertain):
-                        terminal_input.submit(dict(CODEX, agent_version=version), '/status', run)
+                for blank_rows in (0, 1):
+                    with self.subTest(version=version, name=name, hints=len(hints), blank_rows=blank_rows):
+                        status = max(index for index, row in enumerate(plain(screen))
+                                     if row.startswith('  probe-1 default'))
+                        after = '\n'.join([*screen.split('\n')[:status], footer, *[''] * blank_rows, ''])
+                        self.assertRegex(footer, terminal_input._CODEX_PANEL_LEGEND)
+                        run = CommandScreen(load(version, f'fill-empty-{width}'), width, screen, after)
+                        with self.assertRaises(terminal_input.DeliveryUncertain) as raised:
+                            terminal_input.submit(dict(CODEX, agent_version=version), '/status', run)
+                        self.assertNotIsInstance(raised.exception.__cause__, IndexError)
+                        self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def test_a_real_panel_under_a_chat_message_with_the_fill_is_a_panel(self):
+        # A sent message in the chat keeps the prompt marker and the fill, and the panel is drawn below it.
+        for version, name, screen, width in each(['fill-command-panel-120', 'fill-command-panel-60']):
+            for below in ('', '  a row of the answer'):
+                with self.subTest(version=version, name=name, below=below):
+                    rows = screen.split('\n')
+                    message = [FILL, FILL + '\x1b[1m›\x1b[0m' + FILL + ' Reply with OK.', '', '\x1b[49m' + below]
+                    after = '\n'.join([*message, *rows[len(message):]])
+                    run = CommandScreen(load(version, f'fill-empty-{width}'), width,
+                                        load(version, f'command-fill-{width}'), after)
+                    terminal_input.submit(dict(CODEX, agent_version=version), '/status', run)
                     self.assertEqual(run.keys.count('Enter'), 1, run.keys)
 
     def test_a_typed_status_row_does_not_end_the_filled_box(self):

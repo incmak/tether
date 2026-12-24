@@ -5285,8 +5285,8 @@ _CODEX_PANEL_LEGEND = re.compile(r'\x1b\[(?:0;)?1m' + _SGR_COLOURS + r'esc\x1b\[
 
 
 def _codex_panel_open(lines, styled, start, width):
-    rows = styled.rstrip().split('\n')
-    return bool(_CODEX_PANEL_LEGEND.search(rows[-1])) and not _codex_draft_frame(lines, rows, start, width)
+    legend = _CODEX_PANEL_LEGEND.search(styled.rstrip().split('\n')[-1])
+    return bool(legend) and not _codex_draft_frame(lines, styled.split('\n'), start, width)
 
 
 def _codex_unknown_notices(screen, message):
