@@ -115,6 +115,9 @@ def fingerprints():
                                                    # B1423's Claude 2.1.346 long/multi-paragraph draft captures:
                                                    # test_claude_21346_long_draft checks them.
                                                    'claude_2.1.346_long_draft',
+                                                   # B1049's Claude 2.1.358 input boxes with an old review request:
+                                                   # test_unsent_request checks them.
+                                                   'claude_2.1.358_stale_request',
                                                    # B1389's Claude 2.1.358 drafts that end with blanks:
                                                    # test_claude_21346_long_draft checks them.
                                                    'claude_2.1.358_trailing_space',

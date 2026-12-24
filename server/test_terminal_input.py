@@ -1822,6 +1822,31 @@ class SubmitTimingTests(unittest.TestCase):
                         terminal.submit(self.entry, self.message, run, expected_restore=self.message)
                 self.assertEqual(len(self.enters), 1)
 
+    def test_a_slow_claude_with_a_stash_gets_no_second_enter(self):
+        # B1049: a second Enter reached Claude after it had restored the stash, so it submitted the person's own draft.
+        for stash in ('my own half-written question', ''):
+            with self.subTest(stash=stash):
+                self.reset_pane('claude')
+                self.enter_delay = 1.2
+                append = self.receipt_log('claude')
+
+                def advance(seconds):
+                    self.clock.sleep(seconds)
+                    if self.enters and self.clock.now >= self.enters[0] + 1 and not recorded:
+                        recorded.append(append(self.message))
+
+                recorded = []
+                with own_time(terminal, sleep=advance):
+                    terminal.submit(self.entry, self.message, self.run_tmux, expected_restore=stash)
+                self.assertEqual(len(self.enters), 1)
+
+    def test_an_enter_that_claude_ignored_is_still_retried_with_a_stash(self):
+        self.reset_pane('claude')
+        self.swallow = 1
+        self.receipt_log('claude')
+        terminal.submit(self.entry, self.message, self.run_tmux, expected_restore='my own half-written question')
+        self.assertEqual(len(self.enters), 2)
+
     def test_live_codex_blank_rows_and_soft_and_hard_wrap_send(self):
         for name, message in (('blank', 'START  double   triple\n\n  indent END'),
                               ('soft', 'Word ' * 20 + 'END'),

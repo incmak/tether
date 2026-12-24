@@ -3001,6 +3001,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.send.side_effect = server.review_send
         for failure in (OSError('gone'), subprocess.TimeoutExpired('tmux', 5)):
             with self.subTest(failure=failure), \
+                    patch.object(server.review_links, 'clear_unsent_request', return_value=False), \
                     patch.object(server, 'stash_quiet_draft', return_value=None), \
                     patch.object(server, 'send_text', side_effect=[failure, None]), \
                     patch.object(server, 'clear_unsent', side_effect=failure):
@@ -3440,7 +3441,7 @@ class ReviewLinksTests(unittest.TestCase):
         tmux = Mock(side_effect=run)
 
         def read(*_, **_options):
-            return wire.splitlines() if tmux.call_args.args[0][1] == 'paste-buffer' else []
+            return wire.splitlines() if tmux.called and tmux.call_args.args[0][1] == 'paste-buffer' else []
 
         with patch.object(server, 'stash_quiet_draft', return_value=None), \
                 patch.object(server, 'terminal_submit', partial(terminal_input.submit, run=tmux)), \
@@ -3471,7 +3472,7 @@ class ReviewLinksTests(unittest.TestCase):
         run = Mock(return_value=Mock(stdout=''))
 
         def read(*_, **_options):
-            operation = run.call_args.args[0][1]
+            operation = run.call_args.args[0][1] if run.called else None
             if operation == 'send-keys':
                 raise RuntimeError('Respond to the pending approval before sending a message.')
             if operation == 'paste-buffer':

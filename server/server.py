@@ -3563,12 +3563,15 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
 
         def prepare_draft():
             nonlocal stashed
-            if config.get('agent') == 'claude':
-                stashed = stash_quiet_draft(config)
-                if stashed is not None:
-                    options['expected_restore'] = stashed
-            elif config.get('agent') == 'antigravity':
-                review_links.clear_unsent_request(config, message)
+            cleared = review_links.clear_unsent_request(config, message)
+            if config.get('agent') != 'claude':
+                return
+            if cleared:
+                # The lost request may have stashed a draft, which Claude restores after this one. Its text is unknown.
+                options['expected_restore'] = ''
+            stashed = stash_quiet_draft(config)
+            if stashed is not None:
+                options['expected_restore'] = stashed
 
         try:
             if receipt:

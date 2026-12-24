@@ -6642,6 +6642,21 @@ def clear_own_agy_draft(entry, is_own, run=subprocess.run):
     return True
 
 
+def clear_own_claude_draft(entry, is_own, run=subprocess.run):
+    """Empty Claude's input box when is_own(rows, width) proves that Tether wrote all of it (B1049). Return True when it did
+    and False, with no key sent, when the box is empty, cannot be read in full or holds anything else."""
+    try:
+        draft = prompt_draft(entry, run, verified_box=True)
+        if not (any(draft) and getattr(draft, 'complete', True) and is_own(draft, getattr(draft, 'width', None))):
+            return False
+        clear_draft(entry, run, expect=draft)
+    except UnverifiedBox:
+        return False
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("Could not check Claude's input box for an unsent request.") from exc
+    return True
+
+
 QUEUE_HINT = 'Press up to edit queued messages'
 
 
@@ -8228,6 +8243,14 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 if same_stash:
                     confirm()
                     return confirmed()
+                if expected_restore is not None:
+                    # A slow Claude can still show the message it accepted. A second Enter would then submit the stash
+                    # that it restores, so look for the transcript record first (B1049).
+                    try:
+                        confirm(allow_queue=True)
+                        return confirmed()
+                    except DeliveryUncertain:
+                        pass  # Claude ignored the Enter: check the box again and retry.
                 if attempt == 3 or codex_command:
                     break
                 verify(entry, run)

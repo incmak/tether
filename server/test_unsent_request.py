@@ -1,7 +1,8 @@
-"""B1688: a restart between the paste and Enter left a review request unsent in an Antigravity reviewer's input box."""
+"""An old review request that stays in, or returns to, a reviewer's input box: Antigravity (B1688) and Claude (B1049)."""
 import unittest_isolated  # noqa: F401
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -125,6 +126,90 @@ class UnsentRequestTests(unittest.TestCase):
                 patch.object(agy_acp, 'send_prompt', return_value='submitted') as send:
             self.assertEqual(server.review_send(entry, request('aaaaaaaa'), 'Idle', receipt=True), 'submitted')
         self.assertIn('Review id: aaaaaaaa.', send.call_args.args[1])
+
+
+class ClaudeStaleRequestTests(unittest.TestCase):
+    """B1049: real Claude 2.1.358 screens. `killed`: a restart between the paste and Enter. `escaped`: Esc put it back."""
+    folder = FIXTURES.with_name('claude_2.1.358_stale_request')
+
+    def setUp(self):
+        self.enterContext(patch.object(terminal, 'verify'))
+        self.enterContext(patch.object(terminal.time, 'sleep'))
+        self.enterContext(patch.dict(terminal._quiet_drafts, clear=True))
+        self.saved = request('aaaa1111')
+        self.enterContext(patch.object(review_links.injected_prompts, 'prompt_file_text', side_effect=lambda name: self.saved))
+        self.entry = {'id': '%9', 'agent': 'claude', 'agent_version': '2.1.358', 'thread': 't', 'transcript': '/srv/t'}
+
+    def offer(self, shown, text=None):
+        """Offer the new request to a pane that shows `shown` until Ctrl+U. Return the keys and whether it was cleared."""
+        cache = re.search(r'/srv/\S+\n  \S+(?=/prompt-files/)', terminal.ANSI_SGR.sub('', shown))
+        cache = Path(cache[0].replace('\n  ', '')) if cache else CACHE
+        empty = re.sub(r'(?s)❯.*?\n(?=\x1b\[38;5;244m─)', '❯\xa0\n', shown[shown.index('❯'):])
+        empty = shown[:shown.index('❯')] + empty
+        keys = []
+
+        def run(argv, **_):
+            if argv[1] == 'send-keys':
+                keys.extend(argv[4:])
+            return Mock(stdout=(empty if 'C-u' in keys else shown) if argv[1] == 'capture-pane' else '')
+
+        with patch.object(review_links.paths, 'CACHE', cache), \
+                patch.object(review_links, 'clear_own_claude_draft',
+                             side_effect=lambda entry, is_own: terminal.clear_own_claude_draft(entry, is_own, run)):
+            return keys, review_links.clear_unsent_request(self.entry, text or request('bbbb2222'))
+
+    def test_removes_its_own_request_after_a_kill_or_esc(self):
+        for name in ('killed_120x40', 'escaped_120x40'):
+            with self.subTest(name):
+                self.assertEqual(self.offer(screen(name, self.folder)), (['C-e', 'C-u'], True))
+
+    def test_keeps_every_text_that_is_not_exactly_its_own_request(self):
+        own = screen('killed_120x40', self.folder)
+        for name, shown in {
+            'typed after': screen('typed_after_120x40', self.folder),
+            'own text': screen('own_text_120x40', self.folder),
+            'typed before': own.replace('[Tether review request]', 'x[Tether review request]'),
+            'typed inside': own.replace('Read the ', 'Read  the', 1),
+            'other folder': own.replace('/prompt-files/', '/prompt-filez/'),
+            'delivery line removed': re.sub(r'\n\n  \[Tether id \w+\]', '', own),
+            'delivery line edited': own.replace('[Tether id c9', '[Tether id  c9'),
+        }.items():
+            with self.subTest(name):
+                self.assertNotEqual(shown, own)
+                self.assertEqual(self.offer(shown), ([], False))
+
+    def test_keeps_the_request_when_the_file_does_not_prove_it(self):
+        for name, saved in {'missing file': None, 'other id': request('cccc3333'), 'other worker': request('aaaa1111', '%8'),
+                            'not a request': 'Review id: aaaa1111.'}.items():
+            with self.subTest(name):
+                self.saved = saved
+                self.assertEqual(self.offer(screen('killed_120x40', self.folder)), ([], False))
+
+    def test_only_a_review_request_clears_the_box(self):
+        self.assertEqual(self.offer(screen('killed_120x40', self.folder), '[Tether review] Approved by the reviewer tab (%7):'),
+                         ([], False))
+
+    def test_an_input_box_that_cannot_be_verified_is_left_alone(self):
+        with patch.object(terminal, 'clear_draft') as clear:
+            with patch.object(terminal, 'prompt_draft', side_effect=terminal.UnverifiedBox('no closing rule')):
+                self.assertFalse(terminal.clear_own_claude_draft(self.entry, lambda *_: True))
+            # review_links retries after a RuntimeError, as it does when the stash step cannot read the box.
+            with patch.object(terminal, 'prompt_draft', side_effect=subprocess.TimeoutExpired('tmux', 5)), \
+                    self.assertRaises(RuntimeError):
+                terminal.clear_own_claude_draft(self.entry, lambda *_: True)
+        clear.assert_not_called()
+
+    def test_review_send_protects_a_draft_that_the_lost_request_had_stashed(self):
+        for cleared, stashed, expected in ((True, None, {'expected_restore': ''}), (False, None, {}),
+                                           (False, 'my draft', {'expected_restore': 'my draft'}),
+                                           (True, 'typed since', {'expected_restore': 'typed since'})):
+            with self.subTest(cleared=cleared, stashed=stashed), \
+                    patch.object(review_links, 'clear_unsent_request', return_value=cleared), \
+                    patch.object(server, 'stash_quiet_draft', return_value=stashed), \
+                    patch.object(server, 'restore_check'), \
+                    patch.object(server, 'send_text', return_value='submitted') as send:
+                server.review_send(self.entry, request('bbbb2222'), 'Idle')
+                self.assertEqual({key: value for key, value in send.call_args.kwargs.items() if key != 'held'}, expected)
 
 
 class StopWaitsForTheSendTests(unittest.TestCase):

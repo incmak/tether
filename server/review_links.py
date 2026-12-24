@@ -40,7 +40,7 @@ import review_progress
 import review_scope
 import shell_log
 from terminal_input import DeliveryUncertain, DraftError, DraftUnverified, UnconfirmedDelivery, tracked_tether_delivery
-from terminal_input import agy_draft_is, clear_own_agy_draft
+from terminal_input import _pending_draft, agy_draft_is, clear_own_agy_draft, clear_own_claude_draft
 
 FILE = paths.CACHE / 'review-links.json'
 USED_FILE = FILE.with_name(FILE.stem + '-used.json')
@@ -1767,9 +1767,11 @@ REQUEST_PATTERN = re.compile(
     + r'|\[Tether review\]\s+The\s+\S+\s+tab\s+“.{0,300}?”\s+\(%[0-9]+\)\s+finished\s+a\s+turn\.\s+'
     + r'\s+'.join(re.escape(word) for word in INTRO.split()) + r')\s+Review\s+id:\s+([0-9a-f]{8})\.', re.S)
 # B1688: the worker that a request names, and a request's file pointer in an input box, without its white space.
+# Claude's pointer ends with the delivery line (B1049).
 REQUEST_WORKER = re.compile(r'\[Tether review\] The \S+ tab “.{0,300}?” \((%[0-9]+)\) finished a turn\. ', re.S)
 REQUEST_DRAFT = re.compile(re.escape(REQUEST_POINTER.replace(' ', ''))
-                           + r"Reviewid:([0-9a-f]{8})\.Readthefulltextin.*?([0-9a-f]{32}\.txt)'?")
+                           + r"Reviewid:([0-9a-f]{8})\.Readthefulltextin.*?([0-9a-f]{32}\.txt)'?"
+                           + r'(?:\[Tetherid([0-9a-f]{16})\])?')
 
 
 def _follow_up_change(link, worker, scope):
@@ -2847,18 +2849,20 @@ def track_delivery(entry, text, *, folder_note, prepare_draft=None):
 
 
 def clear_unsent_request(entry, text):
-    """Before the review request `text` goes to an Antigravity tab, remove an older request for the same worker that
-    Tether pasted there and never sent, for example because a restart killed it before Enter (B1688). An ACP tab gets its
-    prompts without an input box, so there is nothing to clear."""
-    if (entry.get('agent') != 'antigravity' or entry.get('agent_channel') == 'acp'
-            or not (worker := REQUEST_WORKER.match(text))):
-        return
-    if clear_own_agy_draft(entry, lambda rows, width: _own_request_draft(rows, width, worker[1])):
-        print(f'Cleared an unsent Tether review request in {entry["id"]}', file=sys.stderr, flush=True)
+    """Before the review request `text` goes to an Antigravity or Claude tab, remove an older request for the same worker
+    that Tether left in the input box: a restart killed it before Enter (B1688), or Esc in Claude put it back (B1049).
+    An ACP tab gets its prompts without an input box, so there is nothing to clear. Return True when it cleared one."""
+    clear = {'antigravity': clear_own_agy_draft, 'claude': clear_own_claude_draft}.get(entry.get('agent'))
+    if clear is None or entry.get('agent_channel') == 'acp' or not (worker := REQUEST_WORKER.match(text)):
+        return False
+    if not clear(entry, lambda rows, width: _own_request_draft(rows, width, worker[1])):
+        return False
+    print(f'Cleared an unsent Tether review request in {entry["id"]}', file=sys.stderr, flush=True)
+    return True
 
 
 def _own_request_draft(rows, width, worker):
-    """True only when agy's box shows exactly the file pointer of a review request that Tether wrote for `worker`: the
+    """True only when the box shows exactly the file pointer of a review request that Tether wrote for `worker`: the
     file is in Tether's own folder and holds the request with the id on the screen."""
     shown = REQUEST_DRAFT.fullmatch(re.sub(r'\s', '', ''.join(rows)))
     if not shown:
@@ -2866,7 +2870,11 @@ def _own_request_draft(rows, width, worker):
     name = shown[2]
     path = (paths.CACHE / 'prompt-files' / name).absolute()
     pointer = injected_prompts._pointer_line(str(path), _request_label(shown[1]))
-    if not agy_draft_is(rows, width, pointer):
+    if shown[3]:  # Only Claude gets the delivery line, and only Claude's rows carry their own wrap check.
+        if not (getattr(rows, 'claude_wrap', False)
+                and _pending_draft(rows, f'{pointer}\n\n[Tether id {shown[3]}]')):
+            return False
+    elif not agy_draft_is(rows, width, pointer):
         return False
     request = _relay_text(injected_prompts.prompt_file_text(name) or '')
     found, owner = REQUEST_PATTERN.match(request), REQUEST_WORKER.match(request)
