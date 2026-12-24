@@ -1,6 +1,7 @@
 """B1364: Codex takes Enter while it starts, holds the message in the box and sends it once when startup ends. A send
 waits for that with no second Enter. Real captures: fixtures/codex_*_startup/."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from contextlib import contextmanager
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -98,11 +99,52 @@ class CodexStartupTest(unittest.TestCase):
     def test_a_held_message_that_changed_gets_no_second_enter(self):
         for case in CASES:
             with self.subTest(case=case):
+                began = self.now
                 entry, run = self.pane(case, ends=self.now + 1,
                                        then=load(*case).replace(MESSAGE, 'Reply with other words.'))
-                with self.assertRaises(terminal_input.DeliveryUncertain):
+                with self.assertRaises(terminal_input.DeliveryUncertain) as caught:
                     terminal_input.submit(entry, MESSAGE, run)
+                self.assertIsInstance(caught.exception.__cause__, terminal_input.DraftUnverified)
+                self.assertGreaterEqual(self.now - began, 1)
                 self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def test_a_hint_first_seen_under_the_hold_is_waited_out_after_it(self):
+        # The hold stops other writers, so the wait must not happen inside it. One frame has no box at the handoff.
+        for case in CASES:
+            with self.subTest(case=case):
+                entry, run = self.pane(case, ends=self.now + 60)
+                run.waiting = draft(load(*case))  # The first Enter shows nothing yet.
+                held = []
+
+                @contextmanager
+                def hold():
+                    began = self.now
+                    if run.keys.count('Enter') == 1 and not hasattr(run, 'handoff'):
+                        run.typed, run.handoff = load(*case), self.now + 1
+                    yield
+                    held.append(self.now - began)
+
+                def sleep(seconds):
+                    self.sleep(seconds)
+                    if (at := getattr(run, 'handoff', None)) and self.now >= at:
+                        run.typed = '\n' * 39 if self.now < at + .1 else None
+
+                with patch.object(terminal_input.time, 'sleep', sleep):
+                    terminal_input.submit(entry, MESSAGE, run, hold=hold)
+                self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+                self.assertGreaterEqual(self.now, run.handoff)
+                self.assertLess(max(held), .1)
+
+    def test_a_startup_read_without_a_box_does_not_resize_the_pane(self):
+        for case in CASES:
+            version, _, width = case
+            screen = '\n'.join('' if MESSAGE in row else row for row in load(*case).split('\n'))
+            with self.subTest(case=case), patch.object(terminal_input, 'small_pane_reason', return_value='small'), \
+                    patch.object(terminal_input.window_size, 'apply') as resize:
+                with self.assertRaisesRegex(RuntimeError, 'while Codex starts') as caught:
+                    terminal_input.prompt_draft(dict(CODEX, agent_version=version), Pane(screen, width), _startup=True)
+                self.assertNotIsInstance(caught.exception, terminal_input.PaneTooSmall)
+                resize.assert_not_called()
 
     def test_a_send_behind_a_held_message_pastes_nothing(self):
         for case in CASES:

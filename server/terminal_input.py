@@ -5327,8 +5327,12 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
         if not read_only and (starting := _codex_startup_screen(styled)) is not None:
             if not _startup:
                 raise CodexStarting()
-            draft = _captured_draft(entry, run, starting, read_only=False, _size_retry=_size_retry, width=width,
-                                    exact_codex_wrap=exact_codex_wrap, pane_width=pane_width)
+            try:
+                # No resize: that would read a second screen, which may be past the startup.
+                draft = _captured_draft(entry, run, starting, read_only=False, _size_retry=False, width=width,
+                                        exact_codex_wrap=exact_codex_wrap, pane_width=pane_width)
+            except PaneTooSmall as exc:  # Only the box is missing, perhaps for one frame, so a wait may look again.
+                raise RuntimeError('Cannot find the Codex input box while Codex starts.') from exc
             draft.starting = True
             return draft
     elif agent == 'antigravity':
@@ -7158,7 +7162,8 @@ def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_rest
                    expected_rows=None, pictures=None, blank_hint=False, startup_by=None):
     """Wait for bracketed paste to appear, or check the draft after Enter. `pictures`: the labels that stand for
     `submitted` in the box (_picture_labels). `blank_hint`: a draft may have a blank Codex hint row.
-    `startup_by`: after Enter, wait until then while Codex holds the message for its startup (B1364)."""
+    `startup_by`: after Enter, wait until then while Codex holds the message for its startup (B1364). With no budget
+    this returns the held draft at once, with `starting` set."""
     options = {'_size_retry': False, '_known_box': True, 'busy_ok': True} if expected_rows is not None else {}
     if blank_hint:
         options['_blank_hint'] = True
@@ -7199,6 +7204,8 @@ def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_rest
                     pictures is None or _picture_labels(entry['agent'], draft, submitted) != pictures):
                 raise DraftUnverified()
         if getattr(draft, 'starting', False) and any(draft):
+            if not budget:
+                return draft
             now = time.monotonic()
             if now >= startup_by:
                 raise DeliveryUncertain(DeliveryUncertain.STARTUP_MESSAGE)
@@ -7833,8 +7840,14 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         # message sitting in the input box. Give it the old .3 + .2 seconds before retrying.
         enter_attempted = False
         anchor = None
+        attempt, starting = 0, False
         try:
-            for attempt in range(4):
+            while True:
+                if starting:  # Seen under hold(), which must stay short, so the wait is here (B1364).
+                    if not any(wait_for_draft(draft_entry, run, present=False, budget=.3, submitted=message,
+                                              pictures=pictures, blank_hint=blank_hint, startup_by=startup_by)):
+                        return confirmed()
+                    verify(entry, run)
                 with hold() if hold is not None else nullcontext():
                     # SEND_LOCK covers Tether terminal writers, and B555 also holds the ask here.
                     # A terminal keystroke can still land between the final capture and Enter.
@@ -7846,6 +7859,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                                                  blank_hint=blank_hint, startup_by=startup_by if attempt else None)
                     if attempt and not any(current):
                         return confirmed()
+                    if starting := getattr(current, 'starting', False):
+                        continue  # Codex already took an Enter.
                     # 2026-12-04, Mak's choice: a hidden long paste can go through after an empty box
                     # shows our paste shape. Use the transcript after Enter to confirm the full message.
                     full_draft = getattr(current, 'complete', True) and _pending_draft(current, message)
@@ -7916,6 +7931,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                                        blank_hint=blank_hint, startup_by=startup_by)
                 if not any(draft):
                     return confirmed()
+                attempt += 1
             raise DeliveryUncertain()
         except Exception as exc:
             if enter_attempted and not isinstance(exc, DeliveryUncertain):
