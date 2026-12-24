@@ -218,6 +218,20 @@ def track_send(entry, text, kind, *, tabs=None, sender=None, body=None):
         yield f'{text}\n\n[Tether id {delivery_id}]'
 
 
+def sent(entry, text, delivery_id, kind):
+    """Whether a receipt says that Tether sent `text` with this delivery id to this conversation."""
+    path = _transcript(entry)
+    if path is None:
+        return False
+    try:
+        with _lock:
+            receipts = _read(_file(path)).get('receipts', ())
+    except ReceiptsUnreadable:
+        return False
+    return any(receipt.get('delivery_id') == delivery_id and receipt.get('hash') == _hash(_text(text))
+               and receipt.get('metadata', {}).get('prompt') == kind for receipt in receipts)
+
+
 def revision(entry):
     """Notify the chat stream if a receipt arrived after it read the native message."""
     path = _transcript(entry)

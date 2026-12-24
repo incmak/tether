@@ -6643,15 +6643,47 @@ def clear_own_agy_draft(entry, is_own, run=subprocess.run):
 
 
 def clear_own_claude_draft(entry, is_own, run=subprocess.run):
-    """Empty Claude's input box when is_own(rows, width) proves that Tether wrote all of it (B1049). Return True when it did
-    and False, with no key sent, when the box is empty, cannot be read in full or holds anything else."""
+    """Empty Claude's input box when is_own(rows) proves that Tether wrote all of it (B1049). Return True when it did
+    and False, with no key sent, when the box is empty, cannot be read in full or holds anything else.
+    Ctrl+K and Ctrl+U take a character run or a line break each, so two of both for each row clear the box from any cursor
+    position (checked live, Claude 2.1.358). They go once: text that is still there may be someone's (B1140).
+    Nobody may have typed since the first read. Ctrl+S then brings back a draft that the lost request had stashed, so the
+    caller sees it. Without a stash it does nothing."""
+    typed_since = int(time.time())  # whole seconds, as in submit
+
+    def read(present=None):
+        """Read the box, for up to a second until it holds text or not. None: no box that Tether can verify."""
+        deadline = time.monotonic() + 1
+        while True:
+            try:
+                draft = prompt_draft(entry, run, verified_box=True)
+            except UnverifiedBox:
+                draft = None
+            if present is None or draft is not None and any(draft) == present or time.monotonic() >= deadline:
+                return draft
+            time.sleep(.05)
+
+    def press(*keys):
+        try:
+            typed = _typed_in_pane(entry, run, typed_since)
+        except DraftUnverified as exc:
+            raise RuntimeError("Could not check who typed in Claude's input box.") from exc
+        if typed:
+            raise DraftError("Someone is typing in Claude's tab. Tether did not clear its own unsent text.")
+        verify(entry, run)
+        run([paths.TMUX, 'send-keys', '-t', entry['id'], *keys], check=True, capture_output=True, timeout=5)
+
     try:
-        draft = prompt_draft(entry, run, verified_box=True)
-        if not (any(draft) and getattr(draft, 'complete', True) and is_own(draft, getattr(draft, 'width', None))):
+        verify(entry, run)
+        draft = read()
+        if not (draft and any(draft) and getattr(draft, 'complete', True) and is_own(draft)):
             return False
-        clear_draft(entry, run, expect=draft)
-    except UnverifiedBox:
-        return False
+        press(*['C-k'] * 2 * len(draft), *['C-u'] * 2 * len(draft))
+        left = read(present=False)
+        if left is None or any(left):
+            raise DraftError("Tether could not clear its own unsent text in Claude's input box.")
+        press('C-s')
+        read(present=True)
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError("Could not check Claude's input box for an unsent request.") from exc
     return True
@@ -7733,6 +7765,8 @@ PICTURE_PASTE_BUDGET = 6
 # The transcript check after Enter gets what is left of this, counted from the start of the send, so that the answer
 # reaches the chat before its 10 s request timeout (ui/src/api.ts).
 SEND_BUDGET = 8.5
+# How long Claude may show a sent message before Tether presses Enter again while a stashed draft waits (B1049).
+STASH_ENTER_WAIT = 3
 # Agents whose input box is polled around Enter (live-tested in B826). Antigravity slash commands keep the fixed
 # waits and read once before and after each Enter (antigravity_command_submit).
 ENTER_POLL = ('claude', 'codex')
@@ -8235,7 +8269,12 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         return confirmed(confirm(allow_queue=True))
                     confirm()
                     return confirmed()
-                draft = wait_for_draft(draft_entry, run, present=False, budget=2 if codex_command else .3,
+                patience = 2 if codex_command else .3
+                if expected_restore is not None:
+                    # A slow Claude can still show the message it accepted, and a second Enter would then submit the stash
+                    # that it restores (B1049). This ends as soon as the box changes, in 0.3 to 0.6 s on Claude 2.1.358.
+                    patience = max(.3, min(STASH_ENTER_WAIT, send_by - time.monotonic()))
+                draft = wait_for_draft(draft_entry, run, present=False, budget=patience,
                                        submitted=typed, expected_restore=expected_restore, pictures=pictures,
                                        blank_hint=blank_hint, startup_by=startup_by)
                 if not any(draft):
@@ -8243,14 +8282,6 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 if same_stash:
                     confirm()
                     return confirmed()
-                if expected_restore is not None:
-                    # A slow Claude can still show the message it accepted. A second Enter would then submit the stash
-                    # that it restores, so look for the transcript record first (B1049).
-                    try:
-                        confirm(allow_queue=True)
-                        return confirmed()
-                    except DeliveryUncertain:
-                        pass  # Claude ignored the Enter: check the box again and retry.
                 if attempt == 3 or codex_command:
                     break
                 verify(entry, run)

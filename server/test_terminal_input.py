@@ -1824,21 +1824,16 @@ class SubmitTimingTests(unittest.TestCase):
 
     def test_a_slow_claude_with_a_stash_gets_no_second_enter(self):
         # B1049: a second Enter reached Claude after it had restored the stash, so it submitted the person's own draft.
-        for stash in ('my own half-written question', ''):
-            with self.subTest(stash=stash):
+        # Live Claude 2.1.358 clears the box 0.3 to 0.6 s after Enter and writes its record 4.5 to 6.2 s after: the
+        # send must not wait for the record.
+        for delay in (.6, 2.5):
+            with self.subTest(delay=delay):
                 self.reset_pane('claude')
-                self.enter_delay = 1.2
-                append = self.receipt_log('claude')
-
-                def advance(seconds):
-                    self.clock.sleep(seconds)
-                    if self.enters and self.clock.now >= self.enters[0] + 1 and not recorded:
-                        recorded.append(append(self.message))
-
-                recorded = []
-                with own_time(terminal, sleep=advance):
-                    terminal.submit(self.entry, self.message, self.run_tmux, expected_restore=stash)
+                self.enter_delay = delay
+                self.receipt_log('claude')
+                terminal.submit(self.entry, self.message, self.run_tmux, expected_restore='my own half-written question')
                 self.assertEqual(len(self.enters), 1)
+                self.assertLess(self.clock.now - self.enters[0], delay + .3)
 
     def test_an_enter_that_claude_ignored_is_still_retried_with_a_stash(self):
         self.reset_pane('claude')

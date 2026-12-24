@@ -140,28 +140,64 @@ class ClaudeStaleRequestTests(unittest.TestCase):
         self.enterContext(patch.object(review_links.injected_prompts, 'prompt_file_text', side_effect=lambda name: self.saved))
         self.entry = {'id': '%9', 'agent': 'claude', 'agent_version': '2.1.358', 'thread': 't', 'transcript': '/srv/t'}
 
-    def offer(self, shown, text=None):
-        """Offer the new request to a pane that shows `shown` until Ctrl+U. Return the keys and whether it was cleared."""
-        cache = re.search(r'/srv/\S+\n  \S+(?=/prompt-files/)', terminal.ANSI_SGR.sub('', shown))
-        cache = Path(cache[0].replace('\n  ', '')) if cache else CACHE
-        empty = re.sub(r'(?s)❯.*?\n(?=\x1b\[38;5;244m─)', '❯\xa0\n', shown[shown.index('❯'):])
-        empty = shown[:shown.index('❯')] + empty
+    def offer(self, *screens, text=None, sent=None, kind='review', typed=False):
+        """Offer the new request to a pane. Each send-keys moves it to the next of `screens`; the last one stays.
+        sent: the delivery id of the receipt for the first screen's pointer, by default the one on that screen. Return
+        the keys of each send-keys."""
+        shown = terminal.ANSI_SGR.sub('', screens[0])
+        folder = re.search(r'/srv/\S+\n  \S+(?=/prompt-files/)', shown)
+        cache = Path(folder[0].replace('\n  ', '')) if folder else CACHE
         keys = []
 
         def run(argv, **_):
             if argv[1] == 'send-keys':
-                keys.extend(argv[4:])
-            return Mock(stdout=(empty if 'C-u' in keys else shown) if argv[1] == 'capture-pane' else '')
+                keys.append(argv[4:])
+            if argv[1] == 'list-clients':
+                return Mock(stdout=f'{int(terminal.time.time()) + 1}\t0\t1\n' if typed else '')
+            return Mock(stdout=screens[min(len(keys), len(screens) - 1)] if argv[1] == 'capture-pane' else '')
 
-        with patch.object(review_links.paths, 'CACHE', cache), \
+        injected = review_links.injected_prompts
+        with tempfile.TemporaryDirectory() as receipts, patch.object(injected, 'ROOT', Path(receipts)), \
+                patch.object(review_links.paths, 'CACHE', cache), \
                 patch.object(review_links, 'clear_own_claude_draft',
                              side_effect=lambda entry, is_own: terminal.clear_own_claude_draft(entry, is_own, run)):
-            return keys, review_links.clear_unsent_request(self.entry, text or request('bbbb2222'))
+            name = re.search(r'[0-9a-f]{32}\.txt', re.sub(r'\s', '', shown))
+            delivery_id = sent or (re.findall(r'\[Tether id ([0-9a-f]{16})\]', shown) or ['0' * 16])[-1]
+            if name:
+                pointer = injected._pointer_line(str(cache / 'prompt-files' / name[0]), review_links._request_label('aaaa1111'))
+                with patch.object(injected.secrets, 'token_hex', return_value=delivery_id), \
+                        injected.track_send(self.entry, pointer, kind):
+                    pass
+            self.keys = keys
+            review_links.clear_unsent_request(self.entry, text or request('bbbb2222'))
+        return keys
+
+    @staticmethod
+    def emptied(shown):
+        head, box = shown[:shown.index('❯')], shown[shown.index('❯'):]
+        return head + re.sub(r'(?s)❯.*?\n(?=\x1b\[38;5;244m─)', '❯\xa0\n', box, count=1)
+
+    CLEARED = [['C-k'] * 8 + ['C-u'] * 8, ['C-s']]
 
     def test_removes_its_own_request_after_a_kill_or_esc(self):
         for name in ('killed_120x40', 'escaped_120x40'):
             with self.subTest(name):
-                self.assertEqual(self.offer(screen(name, self.folder)), (['C-e', 'C-u'], True))
+                own = screen(name, self.folder)
+                self.assertEqual(self.offer(own, self.emptied(own)), self.CLEARED)
+
+    def test_keeps_the_request_without_a_matching_receipt(self):
+        own = screen('killed_120x40', self.folder)
+        self.assertEqual(self.offer(own, sent='c95751e2f7a0c31d'), [])
+        self.assertEqual(self.offer(own, kind='agent'), [])
+
+    def test_presses_nothing_more_when_someone_types_or_text_stays(self):
+        own = screen('killed_120x40', self.folder)
+        with self.assertRaisesRegex(terminal.DraftError, 'Someone is typing'):
+            self.offer(own, typed=True)
+        self.assertEqual(self.keys, [])
+        with self.assertRaisesRegex(terminal.DraftError, 'could not clear its own unsent text'):
+            self.offer(own, screen('own_text_120x40', self.folder))
+        self.assertEqual(self.keys, self.CLEARED[:1])
 
     def test_keeps_every_text_that_is_not_exactly_its_own_request(self):
         own = screen('killed_120x40', self.folder)
@@ -176,40 +212,42 @@ class ClaudeStaleRequestTests(unittest.TestCase):
         }.items():
             with self.subTest(name):
                 self.assertNotEqual(shown, own)
-                self.assertEqual(self.offer(shown), ([], False))
+                self.assertEqual(self.offer(shown), [])
 
     def test_keeps_the_request_when_the_file_does_not_prove_it(self):
         for name, saved in {'missing file': None, 'other id': request('cccc3333'), 'other worker': request('aaaa1111', '%8'),
                             'not a request': 'Review id: aaaa1111.'}.items():
             with self.subTest(name):
                 self.saved = saved
-                self.assertEqual(self.offer(screen('killed_120x40', self.folder)), ([], False))
+                self.assertEqual(self.offer(screen('killed_120x40', self.folder)), [])
 
     def test_only_a_review_request_clears_the_box(self):
-        self.assertEqual(self.offer(screen('killed_120x40', self.folder), '[Tether review] Approved by the reviewer tab (%7):'),
-                         ([], False))
+        self.assertEqual(self.offer(screen('killed_120x40', self.folder),
+                                    text='[Tether review] Approved by the reviewer tab (%7):'), [])
+
+    def test_a_short_folder_does_not_let_a_deleted_delivery_line_pass(self):
+        # B1049 review round 1: the pointer alone draws the same rows in agy and Claude when no path is split.
+        pointer = review_links.injected_prompts._pointer_line(
+            f'/srv/user/.cache/mobile-tmux/prompt-files/{"c5d9" * 8}.txt', review_links._request_label('aaaa1111'))
+        for width in (120, 160):
+            rows = terminal._DraftRows(terminal._claude_wrap_line(pointer, width - 2), width=width - 2, claude_wrap=True,
+                                       complete=True, height=40)
+            with self.subTest(width=width), patch.object(review_links.paths, 'CACHE', Path('/srv/user/.cache/mobile-tmux')), \
+                    patch.object(review_links, 'clear_own_claude_draft', side_effect=lambda _, is_own: is_own(rows)) as clear, \
+                    patch('builtins.print') as cleared:
+                review_links.clear_unsent_request(self.entry, request('bbbb2222'))
+                clear.assert_called_once()
+                cleared.assert_not_called()
 
     def test_an_input_box_that_cannot_be_verified_is_left_alone(self):
-        with patch.object(terminal, 'clear_draft') as clear:
-            with patch.object(terminal, 'prompt_draft', side_effect=terminal.UnverifiedBox('no closing rule')):
-                self.assertFalse(terminal.clear_own_claude_draft(self.entry, lambda *_: True))
-            # review_links retries after a RuntimeError, as it does when the stash step cannot read the box.
-            with patch.object(terminal, 'prompt_draft', side_effect=subprocess.TimeoutExpired('tmux', 5)), \
-                    self.assertRaises(RuntimeError):
-                terminal.clear_own_claude_draft(self.entry, lambda *_: True)
-        clear.assert_not_called()
-
-    def test_review_send_protects_a_draft_that_the_lost_request_had_stashed(self):
-        for cleared, stashed, expected in ((True, None, {'expected_restore': ''}), (False, None, {}),
-                                           (False, 'my draft', {'expected_restore': 'my draft'}),
-                                           (True, 'typed since', {'expected_restore': 'typed since'})):
-            with self.subTest(cleared=cleared, stashed=stashed), \
-                    patch.object(review_links, 'clear_unsent_request', return_value=cleared), \
-                    patch.object(server, 'stash_quiet_draft', return_value=stashed), \
-                    patch.object(server, 'restore_check'), \
-                    patch.object(server, 'send_text', return_value='submitted') as send:
-                server.review_send(self.entry, request('bbbb2222'), 'Idle')
-                self.assertEqual({key: value for key, value in send.call_args.kwargs.items() if key != 'held'}, expected)
+        run = Mock(return_value=Mock(stdout=''))
+        with patch.object(terminal, 'prompt_draft', side_effect=terminal.UnverifiedBox('no closing rule')):
+            self.assertFalse(terminal.clear_own_claude_draft(self.entry, lambda *_: True, run))
+        # review_links retries after a RuntimeError, as it does when the stash step cannot read the box.
+        with patch.object(terminal, 'prompt_draft', side_effect=subprocess.TimeoutExpired('tmux', 5)), \
+                self.assertRaises(RuntimeError):
+            terminal.clear_own_claude_draft(self.entry, lambda *_: True, run)
+        run.assert_not_called()
 
 
 class StopWaitsForTheSendTests(unittest.TestCase):

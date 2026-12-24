@@ -2851,32 +2851,37 @@ def track_delivery(entry, text, *, folder_note, prepare_draft=None):
 def clear_unsent_request(entry, text):
     """Before the review request `text` goes to an Antigravity or Claude tab, remove an older request for the same worker
     that Tether left in the input box: a restart killed it before Enter (B1688), or Esc in Claude put it back (B1049).
-    An ACP tab gets its prompts without an input box, so there is nothing to clear. Return True when it cleared one."""
-    clear = {'antigravity': clear_own_agy_draft, 'claude': clear_own_claude_draft}.get(entry.get('agent'))
-    if clear is None or entry.get('agent_channel') == 'acp' or not (worker := REQUEST_WORKER.match(text)):
-        return False
-    if not clear(entry, lambda rows, width: _own_request_draft(rows, width, worker[1])):
-        return False
-    print(f'Cleared an unsent Tether review request in {entry["id"]}', file=sys.stderr, flush=True)
-    return True
+    An ACP tab gets its prompts without an input box, so there is nothing to clear."""
+    agent = entry.get('agent')
+    if entry.get('agent_channel') == 'acp' or not (worker := REQUEST_WORKER.match(text)):
+        return
+    if agent == 'antigravity':
+        cleared = clear_own_agy_draft(entry, lambda rows, width: _own_request_draft(
+            rows, worker[1], lambda pointer, delivery_id: not delivery_id and agy_draft_is(rows, width, pointer)))
+    elif agent == 'claude':
+        # Claude gets a delivery line, and the receipt says that Tether sent this pointer in this conversation.
+        cleared = clear_own_claude_draft(entry, lambda rows: _own_request_draft(
+            rows, worker[1], lambda pointer, delivery_id: (
+                delivery_id and getattr(rows, 'claude_wrap', False)
+                and _pending_draft(rows, f'{pointer}\n\n[Tether id {delivery_id}]')
+                and injected_prompts.sent(entry, pointer, delivery_id, 'review'))))
+    else:
+        return
+    if cleared:
+        print(f'Cleared an unsent Tether review request in {entry["id"]}', file=sys.stderr, flush=True)
 
 
-def _own_request_draft(rows, width, worker):
+def _own_request_draft(rows, worker, drawn):
     """True only when the box shows exactly the file pointer of a review request that Tether wrote for `worker`: the
-    file is in Tether's own folder and holds the request with the id on the screen."""
+    file is in Tether's own folder and holds the request with the id on the screen. `drawn(pointer, delivery_id)` says
+    whether the agent draws the pointer as these rows."""
     shown = REQUEST_DRAFT.fullmatch(re.sub(r'\s', '', ''.join(rows)))
     if not shown:
         return False
-    name = shown[2]
-    path = (paths.CACHE / 'prompt-files' / name).absolute()
-    pointer = injected_prompts._pointer_line(str(path), _request_label(shown[1]))
-    if shown[3]:  # Only Claude gets the delivery line, and only Claude's rows carry their own wrap check.
-        if not (getattr(rows, 'claude_wrap', False)
-                and _pending_draft(rows, f'{pointer}\n\n[Tether id {shown[3]}]')):
-            return False
-    elif not agy_draft_is(rows, width, pointer):
+    path = (paths.CACHE / 'prompt-files' / shown[2]).absolute()
+    if not drawn(injected_prompts._pointer_line(str(path), _request_label(shown[1])), shown[3]):
         return False
-    request = _relay_text(injected_prompts.prompt_file_text(name) or '')
+    request = _relay_text(injected_prompts.prompt_file_text(shown[2]) or '')
     found, owner = REQUEST_PATTERN.match(request), REQUEST_WORKER.match(request)
     return bool(found and owner and found[1] == shown[1] and owner[1] == worker)
 
