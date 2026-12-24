@@ -113,10 +113,16 @@ def verify_entry(entry):
     """
     from agents import process_start
     pid = entry['owner_pid']
-    if (not entry['process_start'] or process_start(pid) != entry['process_start'] or procinfo.comm(pid) != 'claude'
-            or entry.get('pending_conversation')):
+    if not entry['process_start'] or process_start(pid) != entry['process_start'] or procinfo.comm(pid) != 'claude':
         raise Conflict()
-    registry = json.loads(Path(entry['registry']).read_text())
+    if entry.get('registry_unreadable'):
+        raise LookupFailed()  # Claude rewrites its registry file in place, so discovery can meet half of it.
+    if entry.get('pending_conversation'):
+        raise Conflict()
+    try:
+        registry = json.loads(Path(entry['registry']).read_text())
+    except ValueError as exc:
+        raise LookupFailed() from exc
     if registry.get('pid') != pid or registry.get('sessionId') != entry['thread']:
         raise Conflict()
     result = subprocess.run([paths.TMUX, 'display-message', '-p', '-t', entry['id'],
@@ -438,6 +444,10 @@ def build_decision(item, body):
 
 class Conflict(Exception):
     """A stale, consumed, disconnected, or expired invocation."""
+
+
+class LookupFailed(Exception):
+    """The server could not check the invocation now. The request can still be open."""
 
 
 class HoldConflict(RuntimeError):
@@ -971,12 +981,17 @@ def serve(handler, body, choose, *, reply_key=None):
         handler.respond(200, result)
     except (ValueError, TypeError, RecursionError):
         handler.respond(400, {'error': 'Invalid ask request.'})
-    except (Conflict, RuntimeError, OSError, KeyError, subprocess.SubprocessError):
+    except (Conflict, RuntimeError, KeyError, FileNotFoundError, ProcessLookupError):
+        # A missing process or registry file means that this Claude ended.
         handler.respond(409, {'error': 'The ask is no longer available.'})
+    except (LookupFailed, OSError, subprocess.SubprocessError) as exc:
+        # A timeout or a failed read on a busy server says nothing about the request (B1682). The hook asks again.
+        LOG.warning('Ask bridge could not check a request: %s', type(exc).__name__)
+        handler.respond(503, {'error': 'Tether could not check this request. Try again.'})
 
 
 class Transient(Exception):
-    """The transport failed before the peer or reply could be verified."""
+    """The transport or the server's lookup failed before the request could be checked."""
 
 
 def hook_request(settings, wall_clock=time.time):
@@ -1005,6 +1020,8 @@ def hook_request(settings, wall_clock=time.time):
                 'X-Tether-Hook-Mac': hmac.digest(request_key, payload, 'sha256').hex(),
             })
             response = connection.getresponse()
+            if response.status == 503:
+                raise Transient()  # Needs no MAC: a relay that forges it can already drop the reply.
             if response.status != 200:
                 raise ValueError('Hook request refused.')
             length = response.getheader('Content-Length')
@@ -1037,12 +1054,20 @@ def hook_request(settings, wall_clock=time.time):
     return request
 
 
-def final_request(request, body, action):
+def final_request(request, body, action, until, wait, clock):
+    """Repeat a lost request once at once, then at the poll interval until the given time."""
     payload = dict(body, action=action)
     try:
         return request(payload)
     except Transient:
-        return request(payload)
+        pass
+    while True:
+        try:
+            return request(payload)
+        except Transient:
+            if clock() + POLL_INTERVAL >= until:
+                raise
+        wait(POLL_INTERVAL)
 
 
 def hook_decision(decision, kind, tool, data, suggestions, agent_id=None):
@@ -1113,7 +1138,7 @@ def hook(data, request=None, wait=time.sleep, clock=time.monotonic):
         if not isinstance(identifier, str) or not TOKEN.fullmatch(identifier):
             return None
         body = dict(session=body['session'], nonce=nonce, id=identifier)
-        decision = None
+        decision, retire_until = None, 0
         try:
             if registered == {'id': identifier, 'nonce': nonce}:
                 poll_deadline = min(deadline, clock() + POLL_RETRY_SECONDS)
@@ -1128,6 +1153,7 @@ def hook(data, request=None, wait=time.sleep, clock=time.monotonic):
                             break
                         if result.get('state') == 'answered' and set(result) == {'state', 'decision'}:
                             decision = hook_decision(result['decision'], kind, tool, original, suggestions, data.get('agent_id'))
+                            retire_until = min(deadline, now + POLL_RETRY_SECONDS)  # The user's answer depends on it.
                             break
                         if result != {'state': 'pending'}:
                             break
@@ -1136,7 +1162,7 @@ def hook(data, request=None, wait=time.sleep, clock=time.monotonic):
                     if delay > 0:
                         wait(delay)
         finally:
-            retired = final_request(request, body, 'retire')
+            retired = final_request(request, body, 'retire', retire_until, wait, clock)
         if decision is not None and retired == {'state': 'retired'} and clock() < deadline:
             return {'hookSpecificOutput': {'hookEventName': 'PermissionRequest', 'decision': decision}}
     except (Exception, KeyboardInterrupt):
