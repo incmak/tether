@@ -579,9 +579,16 @@ def _start_problem(pane, agent, run):
             + (f'Its last output:\n{output}' if output else 'It shows no output.'))
 
 
-def _respond_started(handler, agent, run, result):
-    """Answer a start: success only when the agent runs. A failed start keeps its tab, so the reply names it."""
-    problem = _start_problem(result['pane'], agent, run)
+def _respond_started(handler, caller, request, run, result):
+    """Answer a start: success only when the agent runs. A failed start keeps its tab, so the reply names it, but not
+    its review link: that tab can neither review nor be reviewed. An ACP start already proved its host and prompt."""
+    pane = result['pane']
+    problem = None if request.get('channel') == 'acp' else _start_problem(pane, request['agent'], run)
+    review = delegate.normalize_review(request.get('review', False))
+    if problem and review == 'new':
+        review_links.remove(caller['id'], pane)
+    elif problem and review == 'source':
+        review_links.remove(pane, caller['id'])
     handler.respond(*((502, {**result, 'error': problem}) if problem else (201, result)))
 
 
@@ -681,7 +688,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
         warning = (antigravity_accounts.mismatch_warning(fresh, run=run)
                    if request['agent'] == 'antigravity' and _expected_agy_credential(request) is None else None)
         launch_notice = launch_info.get('fallback_notice')
-        _respond_started(handler, request['agent'], run,
+        _respond_started(handler, caller, request, run,
                          {'pane': pane, 'name': name, 'worktree': made,
                           **({'launch_notice': launch_notice} if launch_notice else {}),
                           **({'warning': warning} if warning else {})})
@@ -795,6 +802,6 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
         else:
             raise ValueError('Unknown action.')
     if action == 'start':
-        _respond_started(handler, request['agent'], run, result[1])
+        _respond_started(handler, caller, request, run, result[1])
         return
     handler.respond(*result)

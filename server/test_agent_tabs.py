@@ -379,6 +379,42 @@ class AgentTabsTests(unittest.TestCase):
                 self.assertIn('tether-claude: claude is not on PATH.', reply['error'])
                 start.assert_called_once()
 
+    def test_a_failed_review_start_removes_only_its_own_link(self):
+        made = {'path': str(self.root), 'branch': 'fix-it', 'deps': []}
+        self.run.return_value = Mock(returncode=0, stdout='$ \n')
+        for review, pair in (('new', ('%12', '%15')), ('source', ('%15', '%12')), (True, ('%15', '%12'))):
+            for worktree in ({},) if review == 'new' else ({}, {'worktree': 'fix-it'}):
+                for pid in (None, 77):
+                    def start(*_args, **_kwargs):
+                        for worker, reviewer in (pair, ('%12', '%16'), ('%17', '%12')):
+                            review_links.add(worker=worker, reviewer=reviewer, reviewer_thread=None, name='Task',
+                                             agent='claude')
+                        return '%15', 'Task'
+
+                    with self.subTest(review=review, worktree=worktree, pid=pid), \
+                            patch.object(agent_tabs, 'START_WAIT', 0.05), \
+                            patch.object(agent_tabs.worktrees, 'from_body', return_value=made), \
+                            patch.object(agent_tabs.worktrees, 'keeping', return_value=contextlib.nullcontext()), \
+                            patch.object(delegate, 'start', side_effect=start):
+                        self.running.return_value = pid
+                        status, _ = self.request({'action': 'start', 'agent': 'claude', 'message': 'Go',
+                                                  'review': review, **worktree})
+                        links = {(worker, reviewer) for worker, reviewers in review_links.reviewed_by().items()
+                                 for reviewer in reviewers}
+                        self.assertEqual(status, 201 if pid else 502)
+                        self.assertEqual(links, {('%12', '%16'), ('%17', '%12')} | ({pair} if pid else set()))
+                    for worker, reviewer in (pair, ('%12', '%16'), ('%17', '%12')):
+                        review_links.remove(worker, reviewer)
+
+    def test_an_acp_start_is_not_checked_again(self):
+        self.running.return_value = None
+        with patch.object(agent_tabs, 'START_WAIT', 0), \
+                patch.object(delegate, 'start', return_value=('%15', 'Task')) as start:
+            status, _ = self.request({'action': 'start', 'agent': 'antigravity', 'channel': 'acp', 'message': 'Go'})
+        self.assertEqual(status, 201)
+        start.assert_called_once()
+        self.running.assert_not_called()
+
     def test_start_waits_for_a_slow_agent_and_refuses_one_that_exits_at_once(self):
         with patch.object(agent_tabs, 'START_STEADY', 0.05), patch.object(agent_tabs, 'START_POLL', 0.01):
             self.running.side_effect = [None, subprocess.TimeoutExpired('ps', 5), None, *[77] * 1000]
