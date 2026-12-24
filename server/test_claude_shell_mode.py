@@ -51,6 +51,28 @@ class ClaudeShellDraftTests(unittest.TestCase):
         self.assertTrue(draft.complete)
         self.assertTrue(terminal._pending_draft(draft, '!echo during'))
 
+    def test_claude_2_1_358_busy_shell_marker_is_a_lighter_grey(self):
+        # Live 2.1.358 (B1627): during a turn the "!" marker is 248, not 246. Every "!" send was refused there.
+        text = (FIXTURES.parent / 'claude_2.1.358_shell_mode' / 'shell_draft_busy_120col.ansi').read_text()
+        with patch.object(terminal, 'capture', return_value=text):
+            draft = terminal.prompt_draft(self.entry)
+        self.assertEqual([row for row in draft if row], ['!echo hi'])
+        self.assertTrue(draft.complete)
+        self.assertTrue(terminal._pending_draft(draft, '!echo hi'))
+        long = '!echo this shell command is long enough to wrap onto a second row'
+        narrow = (FIXTURES.parent / 'claude_2.1.358_shell_mode' / 'shell_long_busy_59col.ansi').read_text()
+        with patch.object(terminal, 'capture', return_value=narrow):
+            draft = terminal.prompt_draft(self.entry)
+        self.assertTrue(draft.complete)
+        self.assertTrue(terminal._pending_draft(draft, long))
+        self.assertFalse(terminal._pending_draft(draft, long[1:]))
+        # A colour that no capture shows stays refused.
+        other = text.replace('\x1b[38;5;248m!', '\x1b[38;5;250m!')
+        self.assertNotEqual(other, text)
+        lines = terminal.ANSI_SGR.sub('', other).split('\n')
+        row = next(i for i, line in enumerate(lines) if line.startswith('!'))
+        self.assertFalse(terminal.claude_shell_row(lines, row, other))
+
     def test_claude_2_1_337_shell_box_has_grey_rules(self):
         # Live 2.1.337 (most running tabs on 2026-12-10): the rules keep the normal box's grey 244; the "!" and the
         # hint are 211 as in 2.1.340. Requiring 211 rules refused a real send there.
@@ -317,6 +339,29 @@ class ClaudeShellTranscriptTests(unittest.TestCase):
                     path.write_text(json.dumps({**record, **flag}) + '\n')
                     with self.assertRaises(terminal.DeliveryUncertain):
                         terminal._confirm_transcript(entry, '! echo hi', anchor)
+
+
+    def test_queue_record_without_the_bang_confirms_only_the_shell_command(self):
+        # Live 2.1.358 (B1627): "!echo hi" waits in the queue as "echo hi", "!! echo hi" as "! echo hi".
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'session.jsonl'
+            entry = {'id': '%1800', 'agent': 'claude', 'thread': 'shell-thread', 'transcript': str(path)}
+            for message, content, queued in (('!echo hi', 'echo hi', True), ('! echo hi', 'echo hi', True),
+                                             ('!! echo hi', '! echo hi', True), ('!echo hi', 'echo bye', False),
+                                             ('echo hi', '!echo hi', False), ('!! echo hi', 'echo hi', False),
+                                             ("!printf 'a\tb'", "printf 'a    b'", True), ("!printf 'a\tb'", "printf 'a\tb'", True),
+                                             ('!', ' ', False), ('! ', ' ', False)):
+                with self.subTest(message=message, content=content):
+                    path.write_text('')
+                    anchor = injected_prompts.anchor(entry)
+                    path.write_text(json.dumps({'type': 'queue-operation', 'operation': 'enqueue', 'content': content,
+                                                'sessionId': 'shell-thread',
+                                                'timestamp': '2099-01-01T00:00:00.000Z'}) + '\n')
+                    if queued:
+                        self.assertEqual(terminal._confirm_transcript(entry, message, anchor, allow_queue=True), 'queued')
+                    else:
+                        with self.assertRaises(terminal.DeliveryUncertain):
+                            terminal._confirm_transcript(entry, message, anchor, allow_queue=True)
 
 
 class ClaudeShellHistoryTests(unittest.TestCase):

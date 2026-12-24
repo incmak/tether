@@ -1741,7 +1741,8 @@ def claude_input_box_bottom(lines, row, *, draft_layout=False):
 CLAUDE_SHELL_ROW = re.compile(r'!(?:\xa0|$)')
 CLAUDE_SHELL_HINT = '! for shell mode'
 CLAUDE_SHELL_COLOUR = 211  # 38;5;211: the hint, in every state and version seen
-CLAUDE_MARKER_COLOURS = (211, 246)  # the "!" marker: 211 idle, 246 while Claude or a "!" command runs
+# The "!" marker: 211 idle; while Claude or a "!" command runs, 246 (2.1.340) or 248 (2.1.358).
+CLAUDE_MARKER_COLOURS = (211, 246, 248)
 # Both box rules, one colour: 211 in 2.1.340; 2.1.337 keeps the normal box's grey 244 (fixtures claude_2.1.337_shell_mode).
 CLAUDE_SHELL_RULE_COLOURS = (211, 244)
 
@@ -7435,6 +7436,10 @@ def _confirm_transcript(entry, message, anchor, *, allow_queue=False, budget=5):
                             if allow_queue and entry['agent'] == 'claude' and record.get('type') == 'queue-operation':
                                 text = _claude_queue_enqueue(record)
                                 queued = text is not None
+                                # Claude queues a "!" command without its first "!" (live 2.1.358, B1627).
+                                if (queued and message.startswith('!') and text.strip()
+                                        and text.strip() in (message[1:].strip(), expected[1:].strip())):
+                                    return 'queued'
                             else:
                                 text = _transcript_prompt(entry['agent'], record)
                             if (text is None and not queued and entry['agent'] == 'claude'

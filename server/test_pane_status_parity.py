@@ -89,6 +89,7 @@ def fingerprints():
                                                    # test_claude_shell_mode checks them.
                                                    'claude_2.1.340_shell_mode',
                                                    'claude_2.1.337_shell_mode',
+                                                   'claude_2.1.358_shell_mode',
                                                    # B1204's Claude 2.1.339 full-row wrap captures: test_wrapped_draft
                                                    # checks them.
                                                    'claude_2.1.339_full_row_wrap',

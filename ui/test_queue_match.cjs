@@ -27,7 +27,21 @@ assert.deepEqual(shown([`${head} first`, `${head} second`], [`${head} second`]),
 assert.deepEqual(shown(['again', 'again'], ['again']), ['again'])
 assert.deepEqual(shown(['again', 'again'], ['again', 'again']), [])
 // Whitespace and "! ls" vs "!ls" count as the same text.
-assert.deepEqual(shown(['! ls  -la', 'other'], ['!ls -la']), ['other'])
+assert.deepEqual(foreignQueued([{ ...entry('! ls  -la'), kind: 'queued' }, entry('other')], [local('!ls -la')]), [entry('other')])
+// B1627: Claude queues "!ls" as "ls" and "!! ls" as "! ls" (captured on 2.1.358).
+assert.deepEqual(shown(['echo one', '! echo two'], ['!echo one', '!! echo two']), [])
+assert.deepEqual(matchQueued([entry('echo two'), entry('! echo two')], [local('!echo two'), local('!! echo two')]).matches, [entry('echo two'), entry('! echo two')])
+assert.deepEqual(shown(['! echo two'], ['!echo two']), ['! echo two'])
+assert.deepEqual(shown(['ls'], ['! ls']), [])
+// Each command takes one entry, and the exact text comes first.
+assert.deepEqual(shown(['ls', 'ls'], ['!ls']), ['ls'])
+assert.deepEqual(matchQueued([entry('ls')], [local('!ls'), local('ls')]).matches, [undefined, entry('ls')])
+// A plain prompt is not a command, a longer entry is not the command, and "!" alone takes nothing.
+assert.deepEqual(shown(['! ls'], ['ls']), ['! ls'])
+assert.deepEqual(shown(['ls the folder'], ['!ls']), ['ls the folder'])
+assert.deepEqual(shown([''], ['!']), [''])
+// Codex keeps the "!", so its entry without one is another prompt.
+assert.deepEqual(matchQueued([{ ...entry('ls'), kind: 'queued' }], [local('!ls')]).matches, [undefined])
 // Two long prompts that share their first 80 characters: only the same text hides an entry (round 3 review cases).
 const start = 'Please check the deploy log for the share page and the files page, then list every error '
 assert.deepEqual(shown([`${start}from Friday`], [`${start}from this tab`]), [`${start}from Friday`])

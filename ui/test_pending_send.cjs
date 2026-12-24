@@ -334,6 +334,80 @@ async function main() {
     messages = [record('long', `${long} [Image #1]`)]
     await pendingGone()
 
+    // B1627: Claude queues a shell command without its "!". The command waits there past the check: it arrived.
+    await start()
+    await sendLost('!git status')
+    chatExtra = { state: 'Working', queued: [{ id: 1, text: 'git status', time: new Date().toISOString() }] }
+    await endCheck()
+    await pendingGone()
+    assert.equal(await failure.count(), 0, 'A queued shell command must not say "Not sent"')
+
+    // An equal text that another waiting send put in the queue is not the lost one, in both directions.
+    for (const [waits, lost] of [['git status', '!git status'], ['!git status', 'git status']]) {
+      await start()
+      await replacePending({ '%45': [{ id: 1, text: waits, key: waits, seen: 0, thread, at: Date.now() }] })
+      chatExtra = { state: 'Working', queued: [{ id: 1, text: 'git status', time: new Date().toISOString() }] }
+      await open()
+      await page.getByRole('button', { name: '1 queued', exact: true }).waitFor()
+      await sendLost(lost)
+      await endCheck()
+      await page.getByRole('button', { name: '1 queued · 1 not sent', exact: true }).waitFor().catch(error => { throw new Error(`${waits} waits, ${lost} is lost`, { cause: error }) })
+    }
+
+    // A send that left the queue takes no entry there, also when the page's list is older than the read (B1627).
+    const queuedNow = text => ({ id: 1, text, time: new Date().toISOString() })
+    for (const [name, saved, lost, extra, landed] of [
+      ['the waiting prompt entered the chat', 'git status', '!git status', {}, [record('left', 'git status')]],
+      ['the waiting command runs', '!git status', 'git status', { bang: { command: 'git status', output: '' } }, []],
+      ['the waiting prompt is from another thread', 'git status', '!git status', {}, [], '00000000-0000-4000-8000-000000000099'],
+    ].map(([name, saved, lost, extra, landed, other = thread]) => [name, { id: 1, text: saved, key: saved, seen: 0, thread: other, at: Date.now() }, lost, extra, landed])) {
+      const failed = { id: 2, text: lost, key: lost, seen: 0, thread, at: Date.now(), sentAt: Date.now() - 2000, checkUntil: Date.now() }
+      await start()
+      messages = landed
+      chatExtra = { state: 'Working', queued: [queuedNow('git status')], ...extra }
+      await replacePending({ '%45': [saved, failed] })
+      await open()
+      await page.waitForFunction(text => !(JSON.parse(localStorage.getItem('tether.pending') || '{}')['%45'] ?? []).some(item => item.text === text), lost)
+        .catch(error => { throw new Error(name, { cause: error }) })
+      assert.equal(await failure.count(), 0, name)
+    }
+
+    // Retry reads the chat again. The page still lists a prompt that this read shows in the chat: the queue entry is the lost command.
+    await start()
+    chatExtra = { state: 'Working', queued: [] }
+    await replacePending({ '%45': [{ id: 1, text: 'git status', key: 'git status', seen: 0, thread, at: Date.now() },
+      { id: 2, text: '!git status', key: '!git status', seen: 0, thread, at: Date.now(), sentAt: Date.now() - 2000, failed: 'Fixture lost' }] })
+    await open()
+    await page.getByRole('button', { name: '1 queued · 1 not sent', exact: true }).click()
+    const sendsBefore = lostSends
+    const freshRead = async route => route.request().url().includes('sends=1')
+      ? (messages = [record('left', 'git status')], chatExtra = { state: 'Working', queued: [queuedNow('git status')] }, route.fallback()) : route.fallback()
+    await page.route('**/mobile/api/chat?*', freshRead)
+    await page.locator('.failed-message').getByRole('button', { name: 'Retry', exact: true }).click()
+    await pendingGone()
+    await page.unroute('**/mobile/api/chat?*', freshRead)
+    assert.equal(lostSends, sendsBefore, 'Retry must not send a command that waits in the queue')
+
+    // A Retry after a server error counts equal prompts again when it loses its reply: the copy that came in between
+    // is not the retried one.
+    await start()
+    const serverError = route => route.fulfill({ status: 500, json: { error: 'Fixture error' } })
+    await page.route('**/mobile/api/message', serverError)
+    await page.locator('.composer textarea').fill(prompted)
+    await page.getByRole('button', { name: 'Send message', exact: true }).click()
+    await failure.waitFor()
+    assert.equal((await readPending())['%45'][0].sentAt, undefined)
+    await page.unroute('**/mobile/api/message', serverError)
+    chatExtra = { state: 'Working', queued: [{ id: 1, text: prompted, time: new Date().toISOString() }] }
+    await failure.click().catch(() => {})
+    await page.locator('.failed-message').getByRole('button', { name: 'Retry', exact: true }).click()
+    await checking.waitFor()
+    assert.equal((await readPending())['%45'][0].seen, 1, 'The queued copy from another sender is not this Retry')
+    await endCheck()
+    await page.getByRole('button', { name: '1 queued · 1 not sent', exact: true }).waitFor()
+    chatExtra.queued.push({ id: 2, text: prompted, time: new Date().toISOString() })
+    await pendingGone()
+
     // The server still holds the send: the check goes on. It says so only to a read that asks.
     await start()
     await sendLost()
@@ -393,6 +467,71 @@ async function main() {
     currentThread = thread
     await page.unroute('**/mobile/api/message', loseReply)
     console.log('A lost reply shows "Checking delivery…", and "Not sent" only after a finished check')
+
+    // B1619: Tether pressed Enter, but Claude's prompt hooks held the record back longer than the server waits.
+    let unconfirmedSends = 0
+    const unconfirmed = async route => {
+      unconfirmedSends++
+      return route.fulfill({ status: 503, json: { code: 'delivery-unconfirmed', draft: false, error: 'Delivery is unconfirmed.' } })
+    }
+    const checkedUnknown = page.getByRole('button', { name: '1 delivery unknown', exact: true })
+    await page.route('**/mobile/api/message', unconfirmed)
+    // The hooks end and the record arrives.
+    await start([{ ...record('before', long), time: new Date(Date.now() - 60000).toISOString() }])
+    await sendLost(long)
+    assert.equal(await page.getByText('Delivery is unconfirmed.').count(), 0, 'A message that can still arrive shows no error')
+    messages = [...messages, record('hooked', long)]
+    await pendingGone()
+    // The hooks run past the check time: the check goes on while Claude works.
+    await start()
+    await sendLost(long)
+    chatExtra = { state: 'Working' }
+    await endCheck()
+    await page.waitForTimeout(1500)
+    assert.equal(await checking.count(), 1)
+    messages = [record('hooked-late', long)]
+    await pendingGone()
+    // A hook blocked it: Claude stops with no record. Enter was pressed, so this is not "Not sent" and has no Retry.
+    await start()
+    await sendLost(long)
+    await endCheck()
+    await checkedUnknown.click()
+    assert.match(await card.textContent(), /Delivery unknown\. Check the terminal\./)
+    assert.doesNotMatch(await card.textContent(), /Not sent/)
+    assert.equal(await card.getByRole('button', { name: 'Retry', exact: true }).count(), 0)
+    assert.equal(unconfirmedSends, 3, 'Tether never sends the message again by itself')
+    messages = [record('hooked-later', long)]
+    await pendingGone()
+    // A long turn does not keep the check open for ever.
+    await start()
+    await sendLost(long)
+    chatExtra = { state: 'Working' }
+    const stuck = await readPending()
+    stuck['%45'][0].checkUntil = Date.now() - 50000
+    await replacePending(stuck)
+    await open()
+    await checkedUnknown.waitFor()
+    // Another conversation in the pane works: its state says nothing about this message.
+    await start()
+    await sendLost(long)
+    currentThread = 'next-thread'
+    chatExtra = { state: 'Working' }
+    await endCheck()
+    await checkedUnknown.waitFor()
+    currentThread = thread
+    // Any other server refusal still says "Not sent" with Retry.
+    await page.unroute('**/mobile/api/message', unconfirmed)
+    const refusedSend = route => route.fulfill({ status: 503, json: { draft: false, error: 'Tether could not read the tab.' } })
+    await page.route('**/mobile/api/message', refusedSend)
+    await start()
+    await page.locator('.composer textarea').fill(long)
+    await page.getByRole('button', { name: 'Send message', exact: true }).click()
+    await failure.click()
+    assert.match(await card.textContent(), /Not sent: Tether could not read the tab\./)
+    assert.equal(await card.getByRole('button', { name: 'Retry', exact: true }).count(), 1)
+    await page.unroute('**/mobile/api/message', refusedSend)
+    chatExtra = {}
+    console.log('An unconfirmed Enter is checked while the hooks run, and never ends as "Not sent"')
 
     const agy = 'agy-fixture'
     const agyPrompt = 'Check the release logs. Report only errors.'

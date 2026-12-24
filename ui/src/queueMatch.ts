@@ -22,21 +22,34 @@ function normal(text: string) {
   return line.replace(/^(?:!\s*)+/, '!')
 }
 
+// Claude queues the shell command "!ls" as "ls", and "!! ls" as "! ls": without its first "!" (2.1.358, B1627).
+const shellQueued = (text: string) => /^!\s*(\S.*)$/.exec(squash(text))?.[1]
+
 /** B331: which queue entries this message box did not send itself. Each local bubble takes at most one entry.
  *  An exact match (whitespace aside) comes first: two prompts can share a long start, and hiding another sender's prompt
  *  is worse than showing one twice. Claude's display text equals the sent text (2124 queued prompts, 21 Nov 2026).
  *  B638: Codex cuts long entries (a "…" row, a clipped URL) and marks them partial. Only those match by prefix: the
  *  server's prefix, which ends at the first clipped token, as words can follow a clipped URL.
+ *  B1627: a local shell command takes only Claude's entry without its first "!", after every exact match: the entry "! ls"
+ *  is "!! ls", not "!ls". Only Codex sets kind, and it keeps the "!".
  *  The entries left came from other senders: Friday, another device or the terminal. */
 export function matchQueued<T extends QueueEntry>(entries: T[], local: { text: string }[]): { foreign: T[]; matches: (T | undefined)[] } {
   const texts = entries.map(entry => normal(entry.text))
   const localTexts = local.map(item => normal(item.text))
   const used = new Set<number>()
-  const matches = localTexts.map(text => {
-    const index = texts.findIndex((other, at) => !used.has(at) && other === text)
+  const commands = local.map(item => shellQueued(item.text))
+  const matches = localTexts.map((text, localIndex) => {
+    const index = texts.findIndex((other, at) => !used.has(at) && other === text && (entries[at].kind || !commands[localIndex]))
     if (index < 0) return undefined
     used.add(index)
     return entries[index]
+  })
+  commands.forEach((command, localIndex) => {
+    if (matches[localIndex]) return
+    const index = command ? entries.findIndex((entry, at) => !used.has(at) && !entry.kind && squash(entry.text) === command) : -1
+    if (index < 0) return
+    used.add(index)
+    matches[localIndex] = entries[index]
   })
   const prefixes = entries.map(entry => entry.partial ? normal(entry.prefix ?? entry.text.trimEnd().replace(/…$/, '')) : '')
   localTexts.forEach((text, localIndex) => {
