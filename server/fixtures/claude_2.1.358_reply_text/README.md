@@ -1,0 +1,14 @@
+# Claude Code 2.1.358 reply text captures
+
+Captured from Claude Code 2.1.358 (`claude --model haiku`) on a private tmux server (`capture-pane -p -e`) at 120x40
+and 48x40 (B1290). Workspace paths are replaced with `/workspace/probe-repo` and OSC 8 terminal links are stripped.
+
+While Claude writes reply text it shows no spinner row. The session registry reads `busy` in all of these frames.
+- `text_*`: an empty input box. The mode row shows `esc to interrupt`, then `← for agents` for the first seconds
+  (`text_agents_*`), or after the task count and cut at the pane edge (`text_task_48`).
+- `draft_*`, `shell_draft_*`: a typed draft hides the hint.
+
+No turn runs in these frames:
+- `ended_*`: after a turn, with a background shell (`ended_task_120`) or a draft that reads `esc to interrupt` (`ended_draft_*`).
+- `quote_120`: Claude's reply repeats the mode row with the hint.
+- `prompt_*`: an open permission prompt.

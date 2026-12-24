@@ -4047,6 +4047,7 @@ def _idle_status_rows(agent, screen, folders, repo, branch, width, *, codex_box=
 
 
 CLAUDE_SPINNER = detection_rules.pattern('claude', 'SPINNER')
+CLAUDE_STATUS_MARKS = tuple('✻✶✽✢·*')  # the first character of a spinner, turn-end or wait row
 
 
 def _claude_composer_bounds(lines, anchor):
@@ -4091,6 +4092,42 @@ def claude_screen_working(plain_screen, styled=None):
         if CLAUDE_SPINNER.match(_claude_status_row(lines, index, top)):
             return True
     return False
+
+
+def claude_replying(entry, styled, draft):
+    """Whether Claude writes reply text now, when no spinner row shows it (B1290). Only Stop asks, just before Escape.
+    Two sources must agree. The screen: the verified prompt footer, so the agent bar, the tasks pill or a notice that
+    takes Escape is refused. It must show "esc to interrupt"; Claude hides that hint behind a draft, and then no
+    "✻ Baked for…" or "✻ Waiting for…" row may close the reply. The session registry, read after the frame: this
+    conversation is busy, and not only waiting for a background agent. draft: the input box holds text."""
+    import footer  # footer imports this module
+
+    lines = prompt_actions.plain(styled).splitlines()
+    if claude_screen_working('\n'.join(lines), styled) is not False:
+        return False
+    row = claude_prompt_row(lines, styled)
+    if row is None:
+        return False
+    if CLAUDE_SHELL_ROW.match(lines[row]):
+        hinted = False  # claude_screen_working verified this box and its "! for shell mode" footer
+    else:
+        mode, *actions = (footer.mode_screen(styled).get('mode_row') or '').split(' · ')
+        # mode_screen knows every part of the row; the last one can be cut at the pane edge ("esc to interru…").
+        hinted = any(action.startswith('esc') for action in actions)
+        # "enter to view tasks", also when cut to "e…" or "…": the tasks pill has the keys.
+        if not mode or not hinted and any(action.startswith(('e', '…')) for action in actions):
+            return False
+    if not hinted:
+        if not draft:
+            return False
+        for line in reversed(lines[:row - 1]):
+            if line.startswith(('● ', '❯ ')):
+                break
+            if line.startswith(CLAUDE_STATUS_MARKS):
+                return False
+    registry, unreadable = claude_registry_read(entry)
+    return (not unreadable and bool(entry.get('thread')) and registry.get('sessionId') == entry['thread']
+            and claude_hooks.claude_busy(entry, registry))
 
 
 # The hint row while a draft is typed mid-turn, and the Plan mode label Codex adds to any hint row (footer.rs).
@@ -6311,7 +6348,8 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep, *, require_working=Fa
             frame = capture(entry, run, styled=True)
             # A ✦ card can stay on screen while Claude works; Escape still interrupts the turn there.
             kind, _ = screen_key_prompt(entry, frame, run)
-            if kind or claude_screen_working(prompt_actions.plain(frame), frame) is not True:
+            if kind or not (claude_screen_working(prompt_actions.plain(frame), frame)
+                            or claude_replying(entry, frame, bool(before))):
                 raise ScreenPromptChanged(entry)
         if duplicate:
             return {'restored': ''}

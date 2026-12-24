@@ -13,6 +13,7 @@ import terminal_input as terminal
 BOX = '──────────\n❯\n──────────'
 REAL_DROP = terminal.drop_double_escape
 SCREENS = Path(__file__).with_name('fixtures') / 'claude_2.1.337_screen_keys'
+REPLY = SCREENS.with_name('claude_2.1.358_reply_text')
 
 
 class StopTurnTests(unittest.TestCase):
@@ -252,6 +253,98 @@ class StopTurnTests(unittest.TestCase):
             ]
             self.assertEqual(self.stop(), {'restored': 'write about rivers'})
             self.clear.assert_called_with(self.entry, self.run, expect=['write about rivers'])
+
+
+class ReplyTextStopTests(unittest.TestCase):
+    """B1290: Claude shows no spinner while it writes reply text. Real 2.1.358 captures."""
+    THREAD = 'e864ad36-3495-42f0-8d75-2bee0342d7b5'
+
+    def setUp(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.registry = folder / '42.json'
+        self.entry = {'id': '%stop', 'agent': 'claude', 'thread': self.THREAD, 'registry': str(self.registry)}
+        self.enterContext(patch.object(terminal, 'verify'))
+        self.enterContext(patch.object(terminal, '_escape_seen', {}))
+        self.capture = self.enterContext(patch.object(terminal, 'capture'))
+        self.status()
+
+    def status(self, status='busy', thread=THREAD):
+        self.registry.write_text(json.dumps({'pid': 42, 'sessionId': thread, 'status': status}))
+
+    def frame(self, name):
+        return (REPLY / (name + '.ansi')).read_text()
+
+    def keys(self, frame):
+        """The keys Stop sends on this frame, or None when it refuses."""
+        self.capture.return_value = frame
+        terminal._escape_seen.clear()
+        run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=''))
+        try:
+            terminal.stop_turn(self.entry, run=run, sleep=Mock(), require_working=True)
+        except terminal.ScreenPromptChanged:
+            self.assertFalse([item for item in run.call_args_list if 'send-keys' in item.args[0]])
+            return None
+        return [item.args[0][-1] for item in run.call_args_list if 'send-keys' in item.args[0]]
+
+    def test_reply_text_gets_one_escape(self):
+        for name in ('text_120', 'text_agents_120', 'text_agents_48', 'text_plan_48', 'text_task_48',
+                     'draft_120', 'draft_48', 'shell_draft_120', 'shell_draft_48'):
+            with self.subTest(name=name):
+                frame = self.frame(name)
+                self.assertIs(terminal.claude_screen_working(terminal.ANSI_SGR.sub('', frame), frame), False)
+                self.assertEqual(self.keys(frame), ['Escape'])
+
+    def test_no_turn_gets_no_key(self):
+        # The registry can still read busy just after a turn ends, so the screen alone must refuse these too.
+        for name in ('ended_120', 'ended_48', 'ended_task_120', 'quote_120', 'prompt_120', 'prompt_48'):
+            for status in ('busy', 'idle', 'shell'):
+                with self.subTest(name=name, status=status):
+                    self.status(status)
+                    self.assertIsNone(self.keys(self.frame(name)))
+        self.status('idle')
+        for name in ('ended_draft_120', 'ended_draft_48', 'text_120', 'draft_120', 'shell_draft_48'):
+            with self.subTest(name=name):
+                self.assertIsNone(self.keys(self.frame(name)))
+
+    def test_the_registry_must_prove_this_turn(self):
+        for name in ('text_120', 'draft_48', 'shell_draft_120'):
+            frame = self.frame(name)
+            with self.subTest(name=name, registry='another conversation'):
+                self.status(thread='11111111-3495-42f0-8d75-2bee0342d7b5')
+                self.assertIsNone(self.keys(frame))
+            for text in ('{"status": "bu', '[]', '{}'):
+                with self.subTest(name=name, registry=text):
+                    self.registry.write_text(text)
+                    self.assertIsNone(self.keys(frame))
+            with self.subTest(name=name, registry='background agent wait'):
+                self.status()
+                with patch.object(terminal.claude_hooks, 'claude_busy', return_value=False):
+                    self.assertIsNone(self.keys(frame))
+
+    def test_a_draft_over_a_finished_or_waiting_turn_gets_no_key(self):
+        # Claude keeps the registry busy while a background workflow runs after the turn.
+        for name in ('draft_48', 'shell_draft_120'):
+            lines = self.frame(name).split('\n')
+            top = max(i for i, line in enumerate(lines) if terminal.ANSI_SGR.sub('', line).startswith('─')
+                      and terminal.ANSI_SGR.sub('', lines[i + 1])[:1] in ('❯', '!'))
+            for row in ('✻ Waiting for 1 dynamic workflow to finish', '✻ Brewed for 8s · done 11:07 PM'):
+                with self.subTest(name=name, row=row):
+                    self.assertIsNone(self.keys('\n'.join([*lines[:top], row, '', *lines[top:]])))
+
+    def test_another_control_below_the_box_gets_no_key(self):
+        # Escape closes the agent bar, leaves the tasks pill or cancels the wait here; it does not stop the turn.
+        frame = self.frame('draft_48')
+        mode = '(shift+tab to cycle)'
+        self.assertIn(mode, frame)
+        for text in ('· enter to view tasks', '· enter to vi…', '· e…', '· …', '· esc to cancel', '· a new control'):
+            with self.subTest(text=text):
+                self.assertIsNone(self.keys(frame.replace(mode, text)))
+        folder = REPLY.parent
+        for path in (*folder.glob('claude_*_agent_bar/*.ansi'), folder / 'claude_2.1.325_usage_limit/auto_continue.txt'):
+            text = path.read_text()
+            if any(hint in text for hint in ('enter to view', 'to select', 'Esc to cancel')):
+                with self.subTest(path=path.name):
+                    self.assertIsNone(self.keys(text))
 
 
 if __name__ == '__main__':

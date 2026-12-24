@@ -1,0 +1,40 @@
+ [38;5;174m▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code [0m[38;5;248mv2.1.358[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀  [38;5;248mHaiku 5.5 with medium effort · Claude Ultra[39m
+ [38;5;174m▝▝   ▝▝   [38;5;248m/workspace/probe-repo[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mWithout any tool, write about 900 words of plain prose on how tides work. No headings, no lists.[39m
+
+[38;5;231m[49m●[39m Tides are the rise and fall of the sea, and they come from the Moon's gravity, with the Sun playing a smaller part.
+  Gravity is strongest for whatever is closest to the Moon, so the side of Earth facing the Moon is pulled a little
+  harder than Earth's center, and the center is pulled a little harder than the far side. Earth is a solid body, but its
+  oceans are free to move, so the water on the near side bulges toward the Moon. The far side also bulges, though for a
+  different reason. Earth and the Moon orbit a shared center of mass, and that orbital motion throws the oceans on the
+  far side outward, much as you feel pushed against a car door in a sharp turn. The result is two bulges of water, one
+  facing the Moon and one facing away, and Earth's solid surface spins beneath them.
+
+  This is why most coastlines see two high tides and two low tides in a typical day. Earth rotates once every 24 hours,
+  but the Moon moves along its orbit as well, so a given spot on the coast takes about 24 hours and 50 minutes to return
+  to the same position relative to the Moon. That extra time explains why high tide arrives roughly 50 minutes later
+  each day. Each bulge sweeps past a point on the coast in about six hours and 12 minutes, which gives the rhythm of
+  high water, then low water, then high water again.
+
+  The Sun raises tides too, and it does so for the same reason as the Moon, only more weakly. Although the Sun is far
+  larger than the Moon, it is so distant that the
+
+[3m[38;5;248m∷ Interrupted · What should Claude do instead?[0m
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ esc to interrupt
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [38;5;248mHaiku 5.5 | ctx 9% (34k/1000k) | 7d 33% | b1290 | b1290-stop-text[39m
+  [38;5;220m⏵⏵ auto mode on [38;5;248m(shift+tab to cycle)[39m
+
+
+
+
+
+
+
+
+
