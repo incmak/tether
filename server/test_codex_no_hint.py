@@ -2,7 +2,7 @@
 alone only inside Codex's exact frame, with that blank last row, the cursor in the draft's last word, and text that
 opens no menu. B1672: a last word "@file" or "$skill" gets a space, and the cursor must be past it. B1674: a "/command"
 gets one Enter, and only when the open menu selects that command or the command menu is closed. B1675: with a picture
-attached there is no hint row, so the status block is the last row. Text and pictures are pasted one part at a time.
+attached there is no hint row, so the last rows must be the status rows of the empty box. Text and pictures are pasted one part at a time.
 Real captures: fixtures/codex_*_no_hint/."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from pathlib import Path
@@ -47,12 +47,19 @@ PICTURES = {
     'picture-text-120': (f'See {PICTURE} and tell me OK', ('See', 'See [Image #1]'), 'and tell me OK'),
     'picture-text-60': (f'See {PICTURE} and tell me OK', ('See', 'See [Image #1]'), 'and tell me OK'),
     'picture-warning-60': (f'See {PICTURE} and tell me OK', ('See', 'See [Image #1]'), 'and tell me OK'),
+    'picture-word-wrap-60': (f'See {PICTURE} and tell @sam', ('See', 'See [Image #1]'), 'and tell @sam '),
     'picture-mention-60': (f'See {PICTURE} and tell @sam', ('See', 'See [Image #1]'), 'and tell @sam '),
     'picture-status-60': (f'See {PICTURE} and tell @sam', ('See', 'See [Image #1]'), 'and tell @sam '),
     'picture-lines-60': (f'{PICTURE} {PICTURE_2}\nLine two\n\nLine four', ('[Image #1]', '[Image #1] [Image #2]'),
                          '\nLine two\n\nLine four'),
     'picture-long-120': (f'{PICTURE} ' + 'word ' * 239 + 'done.', ('[Image #1]',), 'word ' * 239 + 'done.'),
 }
+
+
+# The empty box before each 60-column draft with a picture: its status rows must be the same.
+IDLE_60 = {name: 'picture-empty-60' for name in [*PICTURES, 'picture-wrap-60'] if name.endswith('-60')}
+IDLE_60.update({'picture-status-60': 'picture-status-empty-60', 'picture-warning-60': 'picture-status-empty-60',
+                'picture-word-wrap-60': 'picture-word-wrap-empty-60'})
 
 
 def load(version, name):
@@ -65,6 +72,8 @@ def width_of(name):
 
 
 def idle(version, name):
+    if name in IDLE_60:
+        return load(version, IDLE_60[name])
     return load(version, 'empty-120' if width_of(name) == 120 else 'wrapped-status-empty-60')
 
 
@@ -419,13 +428,13 @@ class CodexNoHintTest(unittest.TestCase):
                 for shown in (screen, one_blank):
                     self.refuse(version, name, shown, 'Reply with OK.', state=(0, 1, *cursor(shown, 120)))
 
-    def picture(self, version, name, last=None, state=None, message=None):
+    def picture(self, version, name, last=None, state=None, message=None, **entry):
         text, boxes, pasted = PICTURES[name]
         last, width, self.step = last or load(version, name), width_of(name), .5
         column, row = cursor(last, width)
         run = PictureScreen(idle(version, name), width, [*boxes, last],
                             state or (1, 1, column + pasted.endswith(' '), row))
-        return run, lambda: terminal_input.submit(dict(CODEX, agent_version=version), message or text, run)
+        return run, lambda: terminal_input.submit(dict(CODEX, agent_version=version, **entry), message or text, run)
 
     def refuse_picture(self, *args, **options):
         run, send = self.picture(*args, **options)
@@ -449,8 +458,12 @@ class CodexNoHintTest(unittest.TestCase):
         message = f"Look at this picture {'and think well ' * 12}{PICTURE} {'then reply with one word only ' * 6}OK"
         for version, name, screen, width in each(['picture-wrap-60']):
             with self.subTest(version=version):
-                draft = terminal_input.prompt_draft(dict(CODEX, agent_version=version), Screen(screen, width),
-                                                    _blank_hint=True)
+                entry = dict(CODEX, agent_version=version)
+                with self.assertRaisesRegex(RuntimeError, 'cannot verify the Codex input box'):
+                    terminal_input.prompt_draft(entry, Screen(screen, width), _blank_hint=True)
+                empty = terminal_input.prompt_draft(entry, Screen(idle(version, name), width))
+                draft = terminal_input.prompt_draft(dict(entry, codex_idle_status=empty.codex_status),
+                                                    Screen(screen, width), _blank_hint=True)
                 self.assertEqual(terminal_input._codex_picture_labels(draft, message),
                                  message.replace(PICTURE, '[Image #1]'))
                 self.assertIsNone(terminal_input._codex_picture_labels(draft, message.replace('word', 'work')))
@@ -481,18 +494,79 @@ class CodexNoHintTest(unittest.TestCase):
                     self.assertTrue(screen.endswith('\n') and not screen.endswith('\n\n'))
                     self.refuse_picture(version, name, screen + hint + '\n')
 
+    def test_a_hint_that_reads_like_a_wrapped_status_is_refused(self):
+        for version, name, screen, _ in each(['picture-text-60', 'picture-word-wrap-60']):
+            rows = screen.rstrip('\n').split('\n')
+            for hint in ('  ctrl+c again to quit', '  · Paste pending. Review the draft before sending.'):
+                with self.subTest(version=version, name=name, hint=hint):
+                    self.refuse_picture(version, name, '\n'.join([*rows[:-1], rows[-1] + ' ·', hint, '']))
+            with self.subTest(version=version, name=name, status='changed'):
+                self.refuse_picture(version, name, screen.replace('probe-1 default', 'probe-2 default'))
+
+    def test_a_long_text_with_a_picture_is_confirmed_by_the_full_text(self):
+        full = '[Image #1] ' + 'word ' * 239 + 'done.'
+        for version, name, _, _ in each(['picture-long-120']):
+            with self.subTest(version=version, tab='with a conversation'):
+                run, send = self.picture(version, name)
+                with patch('injected_prompts.anchor', return_value=('file', 7)) as anchor, \
+                        patch.object(terminal_input, '_confirm_transcript', return_value=None) as confirm:
+                    send()
+                self.assertEqual((anchor.call_count, run.keys.count('Enter')), (1, 1))
+                self.assertEqual(confirm.call_args.args[1:3], (full, ('file', 7)))
+            with self.subTest(version=version, tab='new'):
+                run, send = self.picture(version, name, pending_conversation=True)
+                with patch.object(terminal_input, '_confirm_new_codex', return_value=None) as confirm:
+                    send()
+                self.assertEqual((confirm.call_args.args[1], run.keys.count('Enter')), (full, 1))
+            with self.subTest(version=version, tab='not in the transcript'):
+                run, send = self.picture(version, name)
+                with patch.object(terminal_input, '_confirm_transcript',
+                                  side_effect=terminal_input.DeliveryUncertain('no record')), \
+                        self.assertRaises(terminal_input.DeliveryUncertain):
+                    send()
+                self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def test_a_mention_after_a_picture_label_needs_the_space(self):
+        parts = terminal_input._codex_picture_parts(f'{PICTURE} @sam {PICTURE_2}')
+        self.assertEqual(parts, [PICTURE, '@sam ', PICTURE_2])
+        shown = terminal_input._codex_picture_text(parts[:2])
+        self.assertEqual(shown, '[Image #1] @sam ')
+        self.assertEqual(terminal_input.codex_send_menu(shown), 'after-space')
+        self.assertEqual(terminal_input._codex_picture_text(parts), '[Image #1] @sam [Image #2] ')
+        for version, name, screen, width in each(['picture-text-120']):
+            with self.subTest(version=version, cursor='on the mention, so its menu is open'):
+                self.step = .5
+                run = PictureScreen(idle(version, name), width, ['[Image #1]', '[Image #1] @sam', screen])
+                with self.assertRaises(terminal_input.DraftUnverified):
+                    terminal_input.submit(dict(CODEX, agent_version=version), f'{PICTURE} @sam {PICTURE_2}', run)
+                self.assertEqual(run.count, 2)
+                self.assertNotIn('Enter', run.keys)
+
     def test_only_a_picture_leaves_out_the_hint_row(self):
         for version, name, screen, _ in each(['one-row-120', 'one-row-60', 'wrapped-status-60']):
             with self.subTest(version=version, name=name):
                 self.refuse(version, name, screen[:-1])
 
+    def test_a_typed_label_is_not_read_as_a_picture(self):
+        for version, name, screen, width in each(['picture-text-120']):
+            entry = dict(CODEX, agent_version=version)
+            status = terminal_input.prompt_draft(entry, Screen(idle(version, name), width)).codex_status
+            shown = PictureScreen(screen, width, [screen]).one_row(screen, '[Image #1] See [Image #1]')
+            draft = terminal_input.prompt_draft(dict(entry, codex_idle_status=status), Screen(shown, width),
+                                                _blank_hint=True)
+            self.assertIn('[Image #1] See [Image #1]', draft[-1])
+            self.assertIsNone(terminal_input._codex_picture_labels(draft, f'{PICTURE} See [Image #1]'))
+
     def test_a_real_search_or_menu_with_a_picture_is_refused(self):
         for version in VERSIONS:
             with self.subTest(version=version, screen='search'):
-                self.assertIn('  reverse-i-search: ', plain(load(version, 'picture-search-120')))
+                rows = plain(load(version, 'picture-search-120'))
+                self.assertIn('  reverse-i-search: ', rows)
+                self.assertIn('› See [Image #1] and tell me OK', [row.rstrip() for row in rows])
                 self.refuse_picture(version, 'picture-text-120', load(version, 'picture-search-120'), (1, 1, 20, 39))
             with self.subTest(version=version, screen='menu'):
-                self.refuse_picture(version, 'picture-text-120', load(version, 'picture-menu-120'), (1, 1, 28, 37),
+                self.assertIn('› See [Image #1] and tell @sam', [row.rstrip() for row in plain(load(version, 'picture-menu-120'))])
+                self.refuse_picture(version, 'picture-text-120', load(version, 'picture-menu-120'), (1, 1, 30, 37),
                                     PICTURES['picture-mention-60'][0])
 
     def test_a_cursor_off_the_last_word_with_a_picture_is_refused(self):

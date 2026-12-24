@@ -5191,6 +5191,7 @@ class _DraftRows(list):
         self.height = height
         self.width = width
         self.pane_width = None  # set for Codex by _captured_draft, from the capture that shows these rows
+        self.codex_status = None  # set for Codex by _captured_draft: the rows between the frame and the last row
         self.scrolled = scrolled
         self.exact_codex_wrap = exact_codex_wrap
         self.claude_wrap = claude_wrap
@@ -5321,21 +5322,21 @@ def _codex_menu_ready(lines, styled, start, end, menu, cursor):
         choice is not None and not choice.startswith('/') and choice == (typed[-1].split() or [''])[-1])
 
 
-def _codex_status_block(lines, start, end):
+def _codex_status_block(lines, start, end, idle_status):
     """The status rows below a framed draft when no hint is on the screen, else None. The footer's last row is blank, or
     with a picture attached Codex leaves that row out (B1675, footer rows in composer_layout.rs of 0.177.3 and 0.180.0).
-    A hint such as "Paste pending.", which blocks Enter, would then be the last row. So each later row must continue
-    the status: Codex wraps it at a "·", and ends a row it cuts with "…"."""
+    A hint such as "Paste pending.", which blocks Enter, would then be the last row, and Codex wraps the status at any
+    word, so its text proves nothing. The rows must be idle_status: the ones above the hint in the empty box that this
+    send started from."""
     below = lines[end + 1:]
     if below and not below[-1].strip():
         return below[:-1]
-    if re.search(r'\[Image\s+#\d+\]', ' '.join(row.strip() for row in lines[start:end])) and all(
-            row.startswith('  · ') or above.rstrip().endswith(' ·') for above, row in zip(below, below[1:])):
+    if below == idle_status and re.search(r'\[Image\s+#\d+\]', ' '.join(row.strip() for row in lines[start:end])):
         return below
     return None
 
 
-def _codex_blank_hint(lines, styled, start, frame, cursor, menu=True):
+def _codex_blank_hint(lines, styled, start, frame, cursor, menu=True, idle_status=None):
     """True when the status block alone proves the box (B1669): Codex 0.177.3 and 0.180.0 leave the hint row blank for
     a draft in an idle tab with no warnings. cursor: from _capture_with_cursor, so the last row of the screen is
     the hint row, and a hint ("ctrl+c again to quit", "reverse-i-search:") would fill it. A draft with a picture has
@@ -5344,7 +5345,7 @@ def _codex_blank_hint(lines, styled, start, frame, cursor, menu=True):
     menu (codex_send_menu): with 'after-space' that word can open a menu, so the cursor must be past it, or the draft
     must be a pasted-text label. A "/command" can have its own menu open (_codex_menu_ready)."""
     top, end = frame
-    below = _codex_status_block(lines, start, end)
+    below = _codex_status_block(lines, start, end, idle_status)
     before = lines[end - 1].rstrip()
     if menu != 'after-space' or _CODEX_PASTE_LABEL_END.search(before):
         before = re.sub(r'\S+$', '', before)  # The last row, up to its last word.
@@ -5364,12 +5365,12 @@ def _codex_blank_hint(lines, styled, start, frame, cursor, menu=True):
             and CODEX_STATUS_START.match(below[0].strip()) is not None)
 
 
-def _codex_draft_end(lines, styled, start, *, read_only=False, width=None, cursor=None, menu=False):
+def _codex_draft_end(lines, styled, start, *, read_only=False, width=None, cursor=None, menu=False, idle_status=None):
     # The blank just above the contiguous footer is outside the composer. Earlier blank rows are content.
     frame = codex_frame_state(lines, start, width)
     if frame is None:
         return None
-    if frame and _codex_blank_hint(lines, styled, start, frame, cursor, menu):
+    if frame and _codex_blank_hint(lines, styled, start, frame, cursor, menu, idle_status):
         return frame[1]
     lines = codex_unframed(lines, start, width)
     last = next((index for index in range(len(lines) - 1, start, -1) if lines[index].strip()), start)
@@ -5592,7 +5593,8 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
         raise _unverified_restart_prompt(entry, action='use the draft')  # Enter could run another command.
     if (verified_box or raw_codex) and agent == 'codex':
         if codex_composer_row(lines, pane_width) != start and not (
-                menu and frame and _codex_blank_hint(lines, styled.split('\n'), start, frame, cursor, menu)):
+                menu and frame and _codex_blank_hint(lines, styled.split('\n'), start, frame, cursor, menu,
+                                                     entry.get('codex_idle_status'))):
             raise _unverified_restart_prompt(entry)
         if raw_codex:
             return codex_draft_rows(entry, styled, lines, start, raw=True, width=pane_width)
@@ -5606,7 +5608,7 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
     elif agent == 'codex':
         styled_rows = styled.split('\n')
         bounds = _codex_draft_end(lines, styled_rows, start, read_only=read_only, width=pane_width, cursor=cursor,
-                                  menu=menu)
+                                  menu=menu, idle_status=entry.get('codex_idle_status'))
         rule = (frame[1] if frame and bounds is None and not read_only and idle_facts is None
                 and claude_input_box(lines, start) else None)
         # Some narrow Codex screens have the verified frame (codex_frame_state) and nothing below its closing rule.
@@ -5672,6 +5674,9 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
                               scroll_margin=scroll_margin, agent=agent, shell=shell)
     rows.blank_rows = agent == 'codex' and codex_blank_only(lines, start, end)
     rows.pane_width = pane_width
+    if agent == 'codex' and frame and complete:
+        last = next(index for index in range(len(lines) - 1, -1, -1) if lines[index].strip())
+        rows.codex_status = lines[end + 1:last]
     return rows
 
 
@@ -7148,23 +7153,31 @@ def _codex_picture_parts(message):
             if (part := piece.removeprefix(' ') if index and not index % 2 else piece)]
 
 
-def _codex_picture_labels(draft, message):
-    """The exact box text when `draft` is Codex's form of a message with uploaded pictures, else None. Codex numbers the
-    labels from 1 in an empty box and adds a space after each one (0.177.3, B1631; with text, B1675). A text part over
-    1000 characters is one label with its length. As for Claude, a label does not show what it holds, so the caller
-    needs the same proofs. Only a version whose wrap Tether knows: the last space can add a row."""
-    if not getattr(draft, 'complete', True) or not getattr(draft, 'exact_codex_wrap', False):
-        return None
-    labels, count = '', 0
-    for part in _codex_picture_parts(message):
+def _codex_picture_text(parts, *, box=False):
+    """The text of these pastes in Codex. It numbers the pictures' labels from 1 in an empty box and adds a space after
+    each one (0.177.3, B1631; with text, B1675). box: as the box shows it, with a part over 1000 characters as one label
+    with its length. Codex records the full text (expand_pending_pastes in chat_composer.rs)."""
+    text, count = '', 0
+    for part in parts:
         if re.fullmatch(_uploaded_image(), part):
             count += 1
-            labels += f'[Image #{count}] '
-        elif EXACT_DRAFT_PLACEHOLDER.search(part):
-            return None  # Typed text that looks like a label.
+            text += f'[Image #{count}] '
         else:
-            labels += part if len(part) <= 1000 else f'[Pasted Content {len(part)} chars]'
-    return labels if count and _codex_draft_matches(draft, labels) else None
+            text += f'[Pasted Content {len(part)} chars]' if box and len(part) > 1000 else part
+    return text
+
+
+def _codex_picture_labels(draft, message):
+    """The exact box text when `draft` is Codex's form of a message with uploaded pictures, else None. As for Claude, a
+    label does not show what it holds, so the caller needs the same proofs. Only a version whose wrap Tether knows: the
+    last space can add a row."""
+    if not getattr(draft, 'complete', True) or not getattr(draft, 'exact_codex_wrap', False):
+        return None
+    parts = _codex_picture_parts(message)
+    if EXACT_DRAFT_PLACEHOLDER.search(message) or not any(re.fullmatch(_uploaded_image(), part) for part in parts):
+        return None  # Typed text that looks like a label, or no picture.
+    labels = _codex_picture_text(parts, box=True)
+    return labels if _codex_draft_matches(draft, labels) else None
 
 
 def _picture_labels(agent, draft, message):
@@ -7912,7 +7925,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         if new_codex:
             try:
                 # Codex can hold the message for its startup, so use the whole send budget (B1364).
-                return _confirm_new_codex(entry, message, entered_at, run, max(.5, send_by - time.monotonic()))
+                return _confirm_new_codex(entry, recorded, entered_at, run, max(.5, send_by - time.monotonic()))
             except DeliveryUncertain:
                 try:
                     held = prompt_draft(draft_entry, run, _startup=True)
@@ -7921,9 +7934,9 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 if getattr(held, 'starting', False) and any(held):
                     raise DeliveryUncertain(DeliveryUncertain.STARTUP_MESSAGE) from None
                 raise
-        # Claude and Codex 0.177.3 record the labels of pictures, not their paths.
-        return _confirm_transcript(entry, pictures or message, anchor, budget=budget, **options)
+        return _confirm_transcript(entry, recorded, anchor, budget=budget, **options)
 
+    recorded = message  # The text that the transcript must show.
     typed_since = int(time.time())  # whole seconds, like #{client_activity}: a key in this second counts as typed
     # The box shows labels for these messages. A Codex "/command" with a picture is left for the user to review.
     with_pictures = agent in ENTER_POLL and _uploaded_pictures(message) > 0 or (
@@ -7935,7 +7948,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
 
     def codex_shows(count):
         """Wait for Codex to draw the first `count` parts, one label for each picture. The hint row can be blank."""
-        menu = with_pictures and codex_send_menu(''.join(parts[:count]))
+        menu = with_pictures and codex_send_menu(_codex_picture_text(parts[:count]))
         while True:
             last = not with_pictures or time.monotonic() >= pictures_by
             try:
@@ -7958,6 +7971,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             verify(entry, run, leave_copy_mode=not index)
             if not index:
                 empty = empty_prompt(draft_entry, run, **({'busy_ok': True} if agy_prompt and not idle_only else {}))
+                if agent == 'codex':
+                    draft_entry = dict(draft_entry, codex_idle_status=getattr(empty, 'codex_status', None))
                 if unchecked is not None and _codex_unchecked_refusal(empty, typed, parts):
                     raise DraftUnverified(unchecked=unchecked, pasted=False)
                 if codex_command:  # Counted while the box is empty: an open menu can hide an old notice.
@@ -8058,13 +8073,17 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     if not full_draft and first_pictures and _picture_labels(agent, current, typed) == first_pictures:
                         pictures = first_pictures
                         full_draft = True
+                        # Claude and Codex 0.177.3 record the labels of pictures, not their paths.
+                        recorded = pictures if agent == 'claude' else _codex_picture_text(parts)
                     if agent == 'claude':
                         current_placeholder = _claude_placeholder_number(current, message)
                         long_draft = (not full_draft and not attempt and empty_verified and len(parts) == 1
                                       and current_placeholder is not None and current_placeholder == first_placeholder)
                     else:
                         long_draft = (not full_draft and not attempt and empty_verified and len(parts) == 1
-                                      and _long_draft(agent, current, typed))
+                                      and _long_draft(agent, current, typed)
+                                      # The label of a long text beside a picture shows only its length (B1675).
+                                      or pictures is not None and pictures != recorded)
                     if not full_draft and not long_draft:
                         if not attempt and getattr(current, 'complete', True) and any(current):
                             # A draft Tether could read shows other text: it refuses Enter (B1343 rule A).
