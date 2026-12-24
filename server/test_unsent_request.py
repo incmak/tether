@@ -230,14 +230,22 @@ class ClaudeStaleRequestTests(unittest.TestCase):
         pointer = review_links.injected_prompts._pointer_line(
             f'/srv/user/.cache/mobile-tmux/prompt-files/{"c5d9" * 8}.txt', review_links._request_label('aaaa1111'))
         for width in (120, 160):
-            rows = terminal._DraftRows(terminal._claude_wrap_line(pointer, width - 2), width=width - 2, claude_wrap=True,
-                                       complete=True, height=40)
+            # The composer is four cells narrower than the pane, and capture-pane drops spaces at the end of a row.
+            rows = terminal._DraftRows([row.rstrip(' ') for row in terminal._claude_wrap_line(pointer, width - 4)],
+                                       width=width - 4, claude_wrap=True, complete=True, height=40)
             with self.subTest(width=width), patch.object(review_links.paths, 'CACHE', Path('/srv/user/.cache/mobile-tmux')), \
                     patch.object(review_links, 'clear_own_claude_draft', side_effect=lambda _, is_own: is_own(rows)) as clear, \
                     patch('builtins.print') as cleared:
                 review_links.clear_unsent_request(self.entry, request('bbbb2222'))
                 clear.assert_called_once()
                 cleared.assert_not_called()
+
+    def test_a_pane_left_in_scrollback_does_not_block_the_request(self):
+        # B1049 review round 2: an empty box in copy mode refused the request that submit would have sent.
+        run = Mock(return_value=Mock(stdout=''))
+        with patch.object(terminal, 'prompt_draft', return_value=[]):
+            self.assertFalse(terminal.clear_own_claude_draft(self.entry, lambda *_: True, run))
+        self.assertEqual([call.kwargs for call in terminal.verify.call_args_list], [{'leave_copy_mode': True}])
 
     def test_an_input_box_that_cannot_be_verified_is_left_alone(self):
         run = Mock(return_value=Mock(stdout=''))

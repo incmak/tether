@@ -6674,7 +6674,7 @@ def clear_own_claude_draft(entry, is_own, run=subprocess.run):
         run([paths.TMUX, 'send-keys', '-t', entry['id'], *keys], check=True, capture_output=True, timeout=5)
 
     try:
-        verify(entry, run)
+        verify(entry, run, leave_copy_mode=True)  # as submit does for every message
         draft = read()
         if not (draft and any(draft) and getattr(draft, 'complete', True) and is_own(draft)):
             return False
