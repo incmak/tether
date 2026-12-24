@@ -5232,11 +5232,12 @@ CODEX_EXACT_WRAP_VERSIONS = frozenset({'0.170.0', '0.172.0', '0.177.3', '0.180.0
 def codex_menu_text(message):
     """The kind of Codex menu that this pasted message can open, where Enter picks a menu row instead of sending
     (rust-v0.177.3 and rust-v0.180.0 chat_composer.rs sync_popup_state): 'command' for a leading "/", 'mention' for a
-    last word "@file" or "$skill", else ''. The cursor is at the end after a paste, so no other word can open one."""
+    last word "@file" or "$skill", else ''. The cursor is at the end after a paste, so no other word can open one.
+    A first word with a second "/" is a path, which Codex reads as text (slash_input.rs)."""
     words = message.split()
     if not words:
         return ''
-    return 'command' if words[0].startswith('/') else 'mention' if words[-1].startswith(('@', '$')) else ''
+    return 'command' if words[0].startswith('/') and '/' not in words[0][1:] else 'mention' if words[-1].startswith(('@', '$')) else ''
 
 
 def codex_paste_text(message):
@@ -5248,17 +5249,65 @@ def codex_paste_text(message):
 _CODEX_PASTE_LABEL_END = re.compile(r'\[Pasted Content \d+ chars\](?: #\d+)?$')
 
 
-def _codex_blank_hint(lines, styled, start, frame, cursor, after_space=False):
+_CODEX_MENU_ROW = re.compile(r'\x1b\[1;(?:7|[\d;]*48;[25];[\d;]*)m› ')  # The selected row: reversed, or a fill.
+
+
+def _codex_menu_choice(lines, styled, top):
+    """The first word of the selected row in the Codex menu that ends just above row `top`, or None. Other rows and
+    wrapped descriptions are indented."""
+    for index in range(top - 1, -1, -1):
+        if lines[index].startswith('› '):
+            return (lines[index][2:].split() or [None])[0] if _CODEX_MENU_ROW.match(styled[index]) else None
+        if not lines[index].startswith('  ') or not lines[index].strip():
+            break
+    return None
+
+
+# The last row of a panel that took the place of the composer: "/status", "/permissions", "/skills".
+_CODEX_PANEL_LEGEND = re.compile(r'\x1b\[(?:0;)?1mesc\x1b\[0;2m (?:back|close)\x1b\[0m$')
+
+
+def _codex_panel_open(lines, styled, start, width):
+    rows = styled.rstrip().split('\n')
+    return bool(_CODEX_PANEL_LEGEND.search(rows[-1])) and (start is None or codex_frame(lines, start, width) is None)
+
+
+def codex_send_menu(message):
+    """What must be true of Codex's menus before Enter sends this message (_codex_blank_hint, _codex_menu_ready)."""
+    kind = codex_menu_text(message)
+    words = message.split()
+    if kind == 'command' and len(words) == 1:
+        return 'command'
+    if kind == 'mention' or kind and words[-1].startswith(('@', '$')):
+        return 'after-space'
+    return 'arguments' if kind else True
+
+
+def _codex_menu_ready(lines, styled, start, end, menu):
+    """True when Enter runs exactly the typed "/command" (B1674; slash_input.rs and slash_argument.rs, rust-v0.177.3 and
+    rust-v0.180.0). 'command': the menu is open and Enter runs its selected row, so that row must be the command. A short
+    pane hides the menu, which proves nothing. 'arguments': the command menu is closed. A menu of argument values can be
+    open, and there Enter sends the typed text."""
+    top = start - 1
+    typed = [row[2:].strip() for row in lines[start:end]]
+    choice = _codex_menu_choice(lines, styled, top)
+    if menu == 'command':
+        return choice is not None and choice.lower() == ''.join(typed).lower()
+    return menu == 'arguments' and (top < 1 or not lines[top - 1].strip() or choice == (typed[-1].split() or [''])[-1])
+
+
+def _codex_blank_hint(lines, styled, start, frame, cursor, menu=True):
     """True when the status block alone proves the box (B1669): Codex 0.177.3 and 0.180.0 leave the hint row blank for
     a draft in an idle tab with no warnings. cursor: from _capture_with_cursor, so the last row of the screen is
     the hint row, and a hint ("ctrl+c again to quit", "reverse-i-search:") would fill it. Codex indents typed
     rows, so they cannot close the frame. An open menu blanks the hint too, and a short pane can hide the menu, so
-    the cursor must be in or after the draft's last word. With after_space=True that word can open a menu
-    (codex_menu_text), so the cursor must be past it, or the draft must be a pasted-text label."""
+    the cursor must be in or after the draft's last word. menu (codex_send_menu): with 'after-space' that word can open
+    a menu, so the cursor must be past it, or the draft must be a pasted-text label. A "/command" can have its own
+    menu open (_codex_menu_ready)."""
     top, end = frame
     below = lines[end + 1:-1]
     before = lines[end - 1].rstrip()
-    if not after_space or _CODEX_PASTE_LABEL_END.search(before):
+    if menu != 'after-space' or _CODEX_PASTE_LABEL_END.search(before):
         before = re.sub(r'\S+$', '', before)  # The last row, up to its last word.
     elif not before and (lines[end - 1].rstrip(' ') or codex_wrap._display_width(lines[end - 2].rstrip())
                          >= codex_wrap._display_width(lines[end]) - 1):
@@ -5270,17 +5319,18 @@ def _codex_blank_hint(lines, styled, start, frame, cursor, after_space=False):
     return (cursor is not None and cursor[1] == end - 1 and cursor[0] > codex_wrap._display_width(before)
             and marker is not None
             and not styled[start].startswith('\x1b[2m', marker.end()) and ''.join(lines[start:end])[1:].strip() != ''
-            and not lines[-1].strip() and not (top and lines[top - 1].strip())
+            and not lines[-1].strip()
+            and (not (top and lines[top - 1].strip()) or _codex_menu_ready(lines, styled, start, end, menu))
             and 0 < len(below) <= 5 and all(CODEX_FOOTER_INDENT.match(row) for row in below)
             and CODEX_STATUS_START.match(below[0].strip()) is not None)
 
 
-def _codex_draft_end(lines, styled, start, *, read_only=False, width=None, cursor=None, after_space=False):
+def _codex_draft_end(lines, styled, start, *, read_only=False, width=None, cursor=None, menu=False):
     # The blank just above the contiguous footer is outside the composer. Earlier blank rows are content.
     frame = codex_frame_state(lines, start, width)
     if frame is None:
         return None
-    if frame and _codex_blank_hint(lines, styled, start, frame, cursor, after_space):
+    if frame and _codex_blank_hint(lines, styled, start, frame, cursor, menu):
         return frame[1]
     lines = codex_unframed(lines, start, width)
     last = next((index for index in range(len(lines) - 1, start, -1) if lines[index].strip()), start)
@@ -5291,7 +5341,8 @@ def _codex_draft_end(lines, styled, start, *, read_only=False, width=None, curso
     # Typed text can spell a footer hint. Codex styles the key, even while the composer is full.
     if not read_only and ANSI_SGR.search(styled[start]) and not _CODEX_STYLED_HINT.search(styled[last]):
         slash_menu = (lines[start][1:].lstrip().startswith('/') and start >= 2
-                      and '\x1b[1;7m' in styled[start - 2])
+                      and (_codex_menu_ready(lines, styled, start, end, menu) if menu
+                           else '\x1b[1;7m' in styled[start - 2]))
         if not slash_menu:
             return None
         return end if codex_input_box(lines, start, end, slash_menu=True) else None
@@ -5363,7 +5414,7 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
     return _captured_draft(entry, run, styled, read_only=read_only, verified_box=verified_box, raw_codex=raw_codex,
                            busy_ok=busy_ok, _size_retry=_size_retry, width=width, exact_codex_wrap=exact_codex_wrap,
                            known_box=_known_box, idle_facts=_idle_facts, pane_width=pane_width, cursor=cursor,
-                           after_space=_blank_hint == 'after-space')
+                           menu=_blank_hint)
 
 
 def _input_draft_complete(agent, rows):
@@ -5424,7 +5475,7 @@ def _refuse_claude_question(entry, styled):
 
 def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_codex=False,
                     busy_ok=False, _size_retry=True, exact=False, width=None, exact_codex_wrap=False,
-                    known_box=False, idle_facts=None, pane_width=None, cursor=None, after_space=False):
+                    known_box=False, idle_facts=None, pane_width=None, cursor=None, menu=False):
     agent = entry['agent']
     screen = ANSI_SGR.sub('', styled)
     if known_box and any(separator in screen for separator in EXTRA_LINE_BREAKS):
@@ -5441,6 +5492,9 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
         start = claude_prompt_row(lines, styled)  # the shell row must also match its colours before any key
     else:
         start = next((i for i in reversed(range(len(lines))) if lines[i].startswith(markers)), None)
+    if menu == 'command' and _codex_panel_open(lines, styled, start, pane_width):
+        raise _PickerOpen('Codex has a panel open. Close it in the tab, then send again.',
+                          title=_draft_picker_title(agent, screen, styled, lines))
     # The "!" of a shell-mode draft is the marker; the rows below put it back so the draft reads as typed.
     shell = agent == 'claude' and start is not None and lines[start].startswith('!')
     if start is None:
@@ -5494,6 +5548,9 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
         # A rule that is not the exact frame, or a frame without the measured pane width: refuse before any
         # legacy or narrow fallback reads it (B1323). An exact read decides a close, which ends the pane.
         raise _unverified_restart_prompt(entry, **({} if read_only else {'action': 'use the draft'}))
+    if menu in ('command', 'arguments') and lines[start][1:].lstrip().startswith('/') and not _codex_menu_ready(
+            lines, styled.split('\n'), start, _codex_composer_end(lines, start, pane_width), menu):
+        raise _unverified_restart_prompt(entry, action='use the draft')  # Enter could run another command.
     if (verified_box or raw_codex) and agent == 'codex':
         if codex_composer_row(lines, pane_width) != start:
             raise _unverified_restart_prompt(entry)
@@ -5509,7 +5566,7 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
     elif agent == 'codex':
         styled_rows = styled.split('\n')
         bounds = _codex_draft_end(lines, styled_rows, start, read_only=read_only, width=pane_width, cursor=cursor,
-                                  after_space=after_space)
+                                  menu=menu)
         rule = (frame[1] if frame and bounds is None and not read_only and idle_facts is None
                 and claude_input_box(lines, start) else None)
         # Some narrow Codex screens have the verified frame (codex_frame_state) and nothing below its closing rule.
@@ -7185,7 +7242,7 @@ def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_rest
                    expected_rows=None, pictures=None, blank_hint=False, startup_by=None):
     """Wait for bracketed paste to appear, or check the draft after Enter. `pictures`: the labels that stand for
     `submitted` in the box (_picture_labels). `blank_hint`: a draft may have a blank Codex hint row;
-    'after-space': only with the cursor past the last word (_codex_blank_hint).
+    see codex_send_menu for its values.
     `startup_by`: after Enter, wait until then while Codex holds the message for its startup (B1364). With no budget
     this returns the held draft at once, with `starting` set."""
     options = {'_size_retry': False, '_known_box': True, 'busy_ok': True} if expected_rows is not None else {}
@@ -7209,8 +7266,9 @@ def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_rest
         except RuntimeError as exc:
             if submitted is not None and isinstance(exc, _PickerOpen):
                 command = submitted.split(maxsplit=1)[0] if submitted.startswith('/') else ''
-                if exc.title and _COMMAND_PICKERS[entry['agent']].get(command) == exc.title:
-                    return []  # The verified slash command opened its picker after Enter.
+                known = _COMMAND_PICKERS[entry['agent']].get(command)
+                if known == exc.title if known else blank_hint == 'command' and exc.title is None:
+                    return []  # The verified slash command opened its picker or panel after Enter.
                 raise
             if 'approval' in str(exc):
                 if present:  # Enter would answer the approval, so do not ask for it
@@ -7852,7 +7910,9 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             except RuntimeError as exc:
                 raise DraftUnverified() from exc
         budget = PICTURE_PASTE_BUDGET if only_pictures else PASTE_BUDGET
-        blank_hint = agent == 'codex' and {'': True, 'mention': 'after-space', 'command': False}[codex_menu_text(message)]
+        blank_hint = agent == 'codex' and codex_send_menu(message)
+        # Codex puts an unknown command back in the box, so a second Enter would run it again (B1674).
+        codex_command = agent == 'codex' and codex_menu_text(message) == 'command'
         startup_by = send_by if agent == 'codex' else None
         if agent == 'codex' and only_pictures:
             budget = max(0, pictures_by - time.monotonic())  # codex_shows used part of it.
@@ -7944,7 +8004,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         return confirmed(confirm(allow_queue=True))
                     confirm()
                     return confirmed()
-                draft = wait_for_draft(draft_entry, run, present=False, budget=.3,
+                draft = wait_for_draft(draft_entry, run, present=False, budget=2 if codex_command else .3,
                                        submitted=typed, expected_restore=expected_restore, pictures=pictures,
                                        blank_hint=blank_hint, startup_by=startup_by)
                 if not any(draft):
@@ -7952,7 +8012,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 if same_stash:
                     confirm()
                     return confirmed()
-                if attempt == 3:
+                if attempt == 3 or codex_command:
                     break
                 verify(entry, run)
                 draft = wait_for_draft(draft_entry, run, present=False, budget=.2,
@@ -7961,7 +8021,9 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 if not any(draft):
                     return confirmed()
                 attempt += 1
-            raise DeliveryUncertain()
+            if not (codex_command and f"Unrecognized command '{message.split()[0]}'" in ' '.join(
+                    capture(entry, run).split())):
+                raise DeliveryUncertain()
         except Exception as exc:
             if enter_attempted and not isinstance(exc, DeliveryUncertain):
                 if agent == 'claude':
@@ -7973,6 +8035,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         pass
                 raise DeliveryUncertain() from exc
             raise
+        raise DraftError(f'Codex does not know the command {message.split()[0]}, so it did nothing. '
+                         'The text is still in its input box.')
     except (DraftError, UnconfirmedDelivery):
         raise
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:

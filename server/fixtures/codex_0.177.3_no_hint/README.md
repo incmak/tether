@@ -15,6 +15,13 @@ on the screen. The files keep that blank last row, so do not strip their end.
   at column 2 after the space of `mention-fill` and at column 3 after the space of `mention-full`.
 - `mention-emoji`, `mention-joined`: emoji whose width in Codex differs from the sum of their characters.
 - `mention-wide-space`: the word leaves one free column, and the wide space (U+3000) after it wrapped.
+- `command`: `/status` before Enter (B1674). The menu is open, and Enter runs its selected row. `command-short` is the
+  same in a pane of 8 rows. In `command-prefix` the draft is `/stat`, but the selected row is `/status`.
+- `command-args`, `command-value`, `command-unknown`: `/rename probe name`, `/usage daily` and `/foo bar` before Enter.
+  The space closes the command menu.
+- `command-permissions`: `/permissions` before Enter.
+- `command-panel`, `command-permissions-panel`: after Enter, a panel takes the place of the composer.
+- `command-unknown-after`: after Enter on `/foo bar`, Codex puts the text back.
 - `inline-search`: Ctrl+R in a tab started with `--no-alt-screen`. Blank rows follow the real hint row there.
 - `empty`, `wrapped-status-empty`: the empty box, which has its hint row. Sleep refuses the made-up model name, so
   these are not named `idle`.

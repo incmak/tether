@@ -518,6 +518,12 @@ class CapturedScreenTests(unittest.TestCase):
                 if agent == 'antigravity' and not narrow_agy:
                     typed_screen = typed_screen.rstrip('\n') + '\n' + status.rjust(fixture['width']) + '\n'
 
+                if agent == 'codex':  # Codex draws the menu above the box, and Enter runs its selected row (B1674).
+                    rows = typed_screen.split('\n')
+                    start = next(i for i, row in enumerate(rows) if terminal.ANSI_SGR.sub('', row).startswith('› '))
+                    rows[start - 1:start - 1] = [f'\x1b[1;7m› {message}\x1b[0m']
+                    typed_screen = '\n'.join(rows)
+
                 def run(argv, **kwargs):
                     if argv[1] == 'send-keys':
                         self.assertEqual(argv[-1], 'Enter')

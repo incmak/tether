@@ -1,6 +1,7 @@
 """B1669: an idle Codex tab with a draft and no warnings leaves the hint row blank. A send accepts the status block
 alone only inside Codex's exact frame, with that blank last row, the cursor in the draft's last word, and text that
-opens no menu. B1672: a last word "@file" or "$skill" gets a space, and the cursor must be past it.
+opens no menu. B1672: a last word "@file" or "$skill" gets a space, and the cursor must be past it. B1674: a "/command"
+gets one Enter, and only when the open menu selects that command or the command menu is closed.
 Real captures: fixtures/codex_*_no_hint/."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from pathlib import Path
@@ -31,6 +32,12 @@ MENTIONS = {
 }
 # Codex 0.177.3 leaves a stray cell after this emoji, so the draft does not match there.
 MENTIONS_0180 = {'mention-emoji-full-60': ('Reply OK @' + 'x' * 45 + '\u26a0\ufe0f', (3, 36), (2, 36))}
+
+COMMANDS = {
+    'command-120': '/status', 'command-60': '/status', 'command-short-120': '/status',
+    'command-permissions-60': '/permissions', 'command-args-120': '/rename probe name',
+    'command-args-60': '/rename probe name', 'command-value-60': '/usage daily', 'command-unknown-60': '/foo bar',
+}
 
 
 def load(version, name):
@@ -87,6 +94,19 @@ class Screen(Pane):
             screen, _ = terminal_input.split_pane_width(result.stdout)
             result.stdout = f"{screen}tether-cursor={','.join(map(str, self.state))}\ntether-width={self.width}\n"
         return result
+
+
+class CommandScreen(Screen):
+    """Shows `after` once Enter is pressed."""
+
+    def __init__(self, screen, width, typed, after):
+        super().__init__(screen, width, typed)
+        self.after = after, Screen(after, width).state
+
+    def __call__(self, command, **kwargs):
+        if command[1] == 'send-keys' and command[-1] == 'Enter':
+            self.screen, self.state = self.after
+        return super().__call__(command, **kwargs)
 
 
 class CodexNoHintTest(unittest.TestCase):
@@ -177,9 +197,9 @@ class CodexNoHintTest(unittest.TestCase):
     def test_the_text_that_can_open_a_menu(self):
         for message in ('/stat', '/rename a b', ' /review @a'):
             self.assertEqual(terminal_input.codex_menu_text(message), 'command', message)
-        for message in ('about @', 'a\n$demo', 'about @sam ', '@sam'):
+        for message in ('about @', 'a\n$demo', 'about @sam ', '@sam', '/tmp/a.png @sam'):
             self.assertEqual(terminal_input.codex_menu_text(message), 'mention', message)
-        for message in ('Reply OK.', 'Ask @sam and $demo now', 'mail a@b.c', 'server/a.py', ''):
+        for message in ('Reply OK.', 'Ask @sam and $demo now', 'mail a@b.c', 'server/a.py', '', '/tmp/a.png', '/tmp/a.png what is this'):
             self.assertFalse(terminal_input.codex_menu_text(message), message)
 
     def test_a_last_mention_gets_a_space_and_one_enter(self):
@@ -225,6 +245,65 @@ class CodexNoHintTest(unittest.TestCase):
                     with patch.object(terminal_input, '_confirm_transcript', return_value=None):
                         terminal_input.submit(dict(CODEX, agent_version=version), message, run)
                     self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def command(self, version, name, after):
+        run = CommandScreen(idle(version, name), width_of(name), load(version, name), after)
+        return run, lambda: terminal_input.submit(dict(CODEX, agent_version=version), COMMANDS[name], run)
+
+    def test_a_command_gets_one_enter(self):
+        for version, name, _, _ in each(COMMANDS):
+            with self.subTest(version=version, name=name):
+                run, send = self.command(version, name, idle(version, name))
+                send()
+                self.assertEqual(run.pastes, [COMMANDS[name]])
+                self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def test_a_command_that_opens_a_panel_is_sent(self):
+        for version in VERSIONS:
+            for name, panel in (('command-120', 'command-panel-120'), ('command-60', 'command-panel-60'),
+                                ('command-permissions-60', 'command-permissions-panel-60')):
+                with self.subTest(version=version, name=name):
+                    run, send = self.command(version, name, load(version, panel))
+                    send()
+                    self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def test_an_unknown_command_gets_one_enter_and_a_clear_error(self):
+        for version in VERSIONS:
+            with self.subTest(version=version):
+                run, send = self.command(version, 'command-unknown-60', load(version, 'command-unknown-after-60'))
+                with self.assertRaisesRegex(terminal_input.DraftError, 'does not know the command /foo'):
+                    send()
+                self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def test_a_command_that_stays_in_the_box_gets_no_second_enter(self):
+        for version in VERSIONS:
+            with self.subTest(version=version):
+                run, send = self.command(version, 'command-60', load(version, 'command-60'))
+                with self.assertRaises(terminal_input.DeliveryUncertain):
+                    send()
+                self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def test_a_menu_that_selects_another_command_is_refused(self):
+        for version, name, screen, _ in each(['command-prefix-120', 'command-prefix-60']):
+            with self.subTest(version=version, name=name):
+                self.refuse(version, name, screen, '/stat')
+        for version, name, screen, width in each(['command-120', 'command-60']):
+            rows = screen.split('\n')
+            first = next(index for index, row in enumerate(plain(screen)) if row.startswith('› /status '))
+            top = rules(plain(screen), width)[0]
+            for label, changed in (
+                    ('no menu', rows[:first] + [''] * (top - first) + rows[top:]),
+                    ('no selected style', [*rows[:first], plain(screen)[first], *rows[first + 1:]]),
+                    ('a row that is not a menu row', [*rows[:top - 1], 'text', *rows[top:]])):
+                with self.subTest(version=version, name=name, label=label):
+                    self.refuse(version, name, '\n'.join(changed), '/status')
+
+    def test_arguments_with_the_command_menu_still_open_are_refused(self):
+        for version, name, screen, width in each(['command-args-60']):
+            with self.subTest(version=version):
+                rows = screen.split('\n')
+                rows[rules(plain(screen), width)[0] - 1] = '\x1b[1;7m› /rename  rename the current thread\x1b[0m'
+                self.refuse(version, name, '\n'.join(rows), COMMANDS[name])
 
     def test_a_cursor_that_does_not_prove_the_box_is_refused(self):
         for version, name, screen, _ in each(['one-row-120']):
