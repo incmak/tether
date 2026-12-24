@@ -6920,11 +6920,13 @@ def _picture_labels(agent, draft, message):
 def _long_draft(agent, draft, message):
     """Check the shape and all the text that the agent exposes for a long paste."""
     if getattr(draft, 'scrolled', False):
-        if (_collapsed_draft(draft, agent) or draft.width is None or draft.width <= 0
-                or not _codex_draft_exceeds_rows(message, draft.width, len(draft))):
+        if _collapsed_draft(draft, agent) or draft.width is None or draft.width <= 0:
             return False
         if getattr(draft, 'exact_codex_wrap', False):
+            # The exact rows prove the overflow. The minimum below can count too few rows and refuse a real draft (B1426).
             return _codex_draft_matches(draft, message, scrolled=True)
+        if not _codex_draft_exceeds_rows(message, draft.width, len(draft)):
+            return False
         offset = len(message)
         for index in range(len(draft) - 1, -1, -1):
             row = draft[index]
