@@ -14,6 +14,7 @@ DEFAULT_WORKER_URL = 'http://127.0.0.1:7688'
 ACTIONS = ('snooze', 'dnd', 'stop_today', 'calls_on', 'answer', 'unsure')
 BYPASS = re.compile(r'^(?:send|agent):', re.IGNORECASE)
 UNTIL_QUESTION = 'Until when? For example: no calls for 3 hours.'
+SEND_HINT = "Or reply 'send: <your text>' to send it to the tab."
 DEFAULT_QUESTION = ("Do you want me to change calls, or send this to the agent? "
                     "Reply 'send: <your text>' to send it.")
 
@@ -48,12 +49,13 @@ def _response(value):
     return value
 
 
-def classify(text, now_local_iso, *, url=None):
-    """Allow time for the brain lock and the command decision."""
+def classify(text, now_local_iso, question='', *, url=None):
+    """question: what the card asked, so a bare "Yes" reads as its answer.
+    Allow time for the brain lock and the command decision."""
     base = url or os.environ.get('TETHER_CALL_WORKER_URL') or DEFAULT_WORKER_URL
     try:
         request = Request(base.rstrip('/') + '/command',
-                          data=json.dumps({'text': text, 'now_local': now_local_iso}).encode(),
+                          data=json.dumps({'question': question, 'now_local': now_local_iso, 'text': text}).encode(),
                           headers={'Content-Type': 'application/json'}, method='POST')
         try:
             with urlopen(request, timeout=8) as response:
@@ -91,7 +93,7 @@ def _next_day_start(local, start):
         day += timedelta(days=1)
 
 
-def interpret(text, *, now, zone, classify):
+def interpret(text, *, now, zone, classify, question=''):
     match = BYPASS.match(text)
     if match:
         return Command('answer', answer_text=text[match.end():].lstrip())
@@ -99,7 +101,7 @@ def interpret(text, *, now, zone, classify):
         return Command('answer')
     local = datetime.fromtimestamp(now, zone)
     try:
-        result = _response(classify(text, local.isoformat()))
+        result = _response(classify(text, local.isoformat(), question))
     except BrainBusy:
         raise
     except Exception:
@@ -119,7 +121,8 @@ def interpret(text, *, now, zone, classify):
     if action == 'stop_today':
         return Command(action, until=_next_day_start(local, DEFAULT_SETTINGS['day_start']), local_now=local)
     if action == 'unsure':
-        return Command(action, question=result.get('question', '').strip() or DEFAULT_QUESTION)
+        asked = result.get('question', '').strip()
+        return Command(action, question=f'{asked} {SEND_HINT}' if asked else DEFAULT_QUESTION)
     return Command(action)
 
 

@@ -24,7 +24,7 @@ class WorkerTests(unittest.TestCase):
         self.worker = call_worker.Worker(self.synth, self.stt, self.brain)
         self.turn = dict(tab='Tab name', urgent='Urgent ask', context='Context.', last_reply='Last reply',
                          transcript='Mak’s words', phase='turn', other_asks=2)
-        self.command = dict(text='Stop calling for 2 hours', now_local='2026-11-22T10:11:12+05:30')
+        self.command = dict(text='Stop calling for 2 hours', question='Pick a plan.', now_local='2026-11-22T10:11:12+05:30')
 
     def request(self, path, data=None, kind='application/json', *, headers=None, ready=True):
         handler = object.__new__(call_worker.Handler)
@@ -127,6 +127,9 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(self.request('/command', self.command)[1], {'action': 'unsure'})
         for bad in ('2026-10-25', '2026-10-25T10:30:00', '2026-02-31T10:30:00+05:30', None):
             self.assertEqual(self.request('/command', dict(self.command, now_local=bad))[0], 400)
+        for bad in (None, 5, 'x' * 601):
+            self.assertEqual(self.request('/command', dict(self.command, question=bad))[0], 400)
+        self.assertEqual(self.request('/command', dict(self.command, question=''))[0], 200)
 
     def test_brain_transport_error_is_unavailable(self):
         self.brain.side_effect = TimeoutError('private text')
@@ -154,19 +157,29 @@ class WorkerTests(unittest.TestCase):
         brain._request.assert_called_with(call_worker.COMMAND_PROMPT, self.command, 4, True)
 
     def test_json_schema_shapes_pass_decision_schema(self):
-        samples = dict(until='2026-11-22T11:00:00+05:30', minutes=60, text='Yes.', say='It passed.', question='Pause?')
+        samples = dict(until='2026-11-22T11:00:00+05:30', minutes=60, text='Yes.', say='It passed.', question='Pause?', means='Wants quiet.')
         for command in (False, True):
             shapes = call_worker.decision_json_schema(command)['anyOf']
             for shape in shapes:
                 self.assertFalse(shape['additionalProperties'])
                 self.assertEqual(shape['required'], list(shape['properties']))
-                fields = {name: samples[name] for name in shape['properties'] if name != 'action'}
+                fields = {name: samples[name] for name in shape['properties'] if name not in ('action', 'about')}
+                about = {'about': shape['properties']['about']['enum'][0]} if command else {}
                 for action in shape['properties']['action']['enum']:
                     with self.subTest(command=command, action=action, fields=fields):
-                        raw = json.dumps({'action': action, **fields})
-                        self.assertEqual(call_worker.decision_schema(raw, command), json.loads(raw))
+                        raw = json.dumps({**about, 'action': action, **fields})
+                        expected = {'action': action, **{k: v for k, v in fields.items() if k != 'means'}}
+                        self.assertEqual(call_worker.decision_schema(raw, command), expected)
             actions = {a for shape in shapes for a in shape['properties']['action']['enum']}
             self.assertEqual(actions, set(call_worker.COMMANDS if command else call_worker.ACTIONS))
+
+    def test_midnight_written_as_24_00_is_the_end_of_that_day(self):
+        for until in ('2026-11-30T24:00:00+05:30', '2026-11-30T24:00+05:30'):
+            result = call_worker.decision_schema(json.dumps({'action': 'dnd', 'until': until}), True)
+            self.assertEqual(result, {'action': 'dnd', 'until': '2026-12-01T00:00:00+05:30'})
+        for until in ('2026-11-30T24:30:00+05:30', '2026-11-30T24:00:00'):
+            self.assertEqual(call_worker.decision_schema(json.dumps({'action': 'dnd', 'until': until}), True),
+                             {'action': 'unsure'})
 
     def claude_brain(self, reply):
         import friday_agent
