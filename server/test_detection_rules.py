@@ -16,7 +16,7 @@ import terminal_replies
 # module, (rules file, JSON name), public attribute, original text, original flags
 ORIGINALS = [
     ('terminal_input', ('claude', 'SPINNER'), 'CLAUDE_SPINNER',
-     r"^[✻✶✽✢·*]\s+[^\W\d_](?:[^\W\d_]|[-'’ ])*…(?:\s*\((?:\d+(?:h|m|s)\b|[↑↓]\s*\d)|\s*$)", 0),
+     r"^[✻✶✽✢·*]\s+[^\W\d_](?:[^\W\d_]|[-'’ ])*…(?:\s*\((?:running [A-Za-z]+ hook(?:s… \d+/\d+)? · )?(?:\d+(?:h|m|s)\b|[↑↓]\s*\d)|\s*$)", 0),
     ('terminal_input', ('common', 'APPROVAL_QUESTION'), 'APPROVAL_QUESTION', (r'^(?:Claude has written up a plan.*Would you like to proceed|Ready to code\?|Quick safety check|'
     r'Run this command\?|Would you like to \w+|Do you want to (?:proceed|allow|approve|make this edit|create)|'
     r'Do you trust|Trust this (?:folder|directory|project|repository)|Allow access to|Allow this|'

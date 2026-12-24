@@ -41,6 +41,18 @@ class ClaudeWorkingTests(unittest.TestCase):
                     self.assertIs(terminal.claude_screen_working(terminal.prompt_actions.plain(screen)),
                                   screen_working)
 
+    def test_a_hook_that_still_runs_does_not_hide_the_spinner(self):
+        # B1678: the ask bridge hook outlives a prompt that was answered in the terminal.
+        group = 'claude_2.1.358_permission_hook'
+        shown = fixture('approved_running.txt', group)
+        row = '(running PermissionRequest hooks… 1/2 · 5s · '
+        self.assertIn(row, shown)
+        for text in (row, '(running PermissionRequest hook · 2s · ', '(running PermissionRequest hooks… 2/3 · ↓ 8.0k · '):
+            with self.subTest(text=text):
+                self.assertIs(terminal.claude_screen_working(shown.replace(row, text)), True)
+        self.assertIs(terminal.claude_screen_working(shown.replace(row, '(running late · ')), False)
+        self.assertIsNone(terminal.claude_screen_working(fixture('dialog.txt', group)))
+
     def test_reply_and_draft_text_do_not_signal_working(self):
         idle = fixture('idle_reply_quotes_status.txt').splitlines()
         top = next(index for index, row in enumerate(idle) if row.startswith('─'))

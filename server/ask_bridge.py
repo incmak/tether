@@ -713,8 +713,26 @@ class Pending:
             else:
                 item['spinner'] = ((screen_at if first is None else first) if spinner is True else None, screen_at)
 
+    def evidence(self, entry):
+        """Add the calls that ended in the transcript to the hook evidence. Read files only while a request is open."""
+        resolved, turn_at, seen = self.lifecycle(entry)
+        with self.lock:
+            agents = {item['agent']['id'] if item['agent'] else None for item in self.records.values()
+                      if item['identity'] == identity(entry) and item['state'] in ('pending', 'answered')}
+        if agents and entry.get('transcript'):
+            main = Path(entry['transcript'])
+            for agent in agents:
+                if agent is None:
+                    path = main
+                elif re.fullmatch(r'[\w-]+', agent):
+                    path = main.with_suffix('') / 'subagents' / f'agent-{agent}.jsonl'
+                else:
+                    continue
+                resolved = [*resolved, *claude_hooks.finished_calls(path, agent)]
+        return resolved, turn_at, seen
+
     def poll(self, entry, body):
-        dead, lifecycle = self.dead_processes(entry), self.lifecycle(entry)
+        dead, lifecycle = self.dead_processes(entry), self.evidence(entry)
         with self.lock:
             self.prune(dead)
             item = self.lookup(entry, body)
@@ -727,7 +745,7 @@ class Pending:
             return {'state': 'retired' if state == 'closing' else state}
 
     def retire(self, entry, body):
-        dead, lifecycle = self.dead_processes(entry), self.lifecycle(entry)
+        dead, lifecycle = self.dead_processes(entry), self.evidence(entry)
         with self.lock:
             self.prune(dead)
             item = self.lookup(entry, body)
@@ -746,7 +764,7 @@ class Pending:
         if not body.keys() <= {'session', 'thread', 'id', 'nonce', 'requestId', 'choice', 'answers', 'message'}:
             raise ValueError('Unexpected answer fields.')
         digest = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
-        dead, lifecycle = self.dead_processes(entry), self.lifecycle(entry)
+        dead, lifecycle = self.dead_processes(entry), self.evidence(entry)
         with self.lock:
             self.prune(dead)
             item = self.lookup(entry, body)
@@ -775,7 +793,7 @@ class Pending:
 
     def screen_attention(self, entry, *, spinner=None, screen_at=None, bridge_on=True):
         dead = self.dead_processes(entry)
-        lifecycle = self.lifecycle(entry) if bridge_on else None
+        lifecycle = self.evidence(entry) if bridge_on else None
         with self.lock:
             self.prune(dead)
             if bridge_on:

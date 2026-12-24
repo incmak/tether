@@ -3,6 +3,7 @@ import unittest_isolated  # noqa: F401
 import contextlib
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import hashlib
 import hmac
 from http.client import HTTPConnection, IncompleteRead, RemoteDisconnected
@@ -532,6 +533,60 @@ class StoreTests(unittest.TestCase):
         card = self.store.attention(ENTRY, spinner=True, screen_at=self.now + 4.1)
         self.assertEqual((card['id'], card['waiting']), (child['id'], 1))
         self.assertEqual(self.store.poll(ENTRY, main), {'state': 'retired'})
+
+    def test_a_prompt_approved_in_the_terminal_closes_while_the_command_runs(self):
+        # B1678: captured frames. The dialog keeps the card; the running command closes it.
+        handle = self.register()
+        frames = FIXTURES.parent / 'claude_2.1.358_permission_hook'
+        shown = (frames / 'dialog.txt').read_text()
+        with patch.object(bridge, 'enabled', return_value=True), patch.object(bridge, 'pending', self.store), \
+                patch.object(terminal_input, 'capture', side_effect=lambda *a, **k: shown), \
+                patch.object(terminal_input, 'login_capture', return_value=''), \
+                patch.object(terminal_input, 'login_progress', return_value=None), \
+                patch.object(terminal_input, 'capture_quota_notices'):
+            for _ in range(30):
+                self.now += 10
+                self.assertEqual(self.store.poll(ENTRY, handle), {'state': 'pending'})
+                self.assertEqual(server.read_screen_status(ENTRY)['state'], 'Input needed')
+            shown = (frames / 'approved_running.txt').read_text()
+            self.now += 1
+            self.assertEqual(server.read_screen_status(ENTRY)['state'], 'Input needed')
+            self.now += 1
+            self.assertEqual(server.read_screen_status(ENTRY)['state'], 'Working')
+
+    def transcript(self, path, *records):
+        lines = []
+        for kind, identifier, value in records:
+            if kind == 'call':
+                part = dict(type='tool_use', id=identifier, name=value['tool_name'], input=value['tool_input'])
+            else:
+                part = dict(type='tool_result', tool_use_id=identifier, is_error=True, content='Permission denied.')
+            stamp = datetime.fromtimestamp(value if kind == 'end' else self.now, timezone.utc).isoformat()
+            lines.append(json.dumps(dict(type='assistant' if kind == 'call' else 'user',
+                                         timestamp=stamp.replace('+00:00', 'Z'), message={'content': [part]})))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('\n'.join(lines) + '\n')
+
+    def test_a_call_that_claude_denied_itself_closes_from_the_transcript(self):
+        # B1678: Claude's removal check denies an unanswered call after two minutes and runs no hook for it.
+        child = fixture('subagent-bash')
+        main = Path(self.enterContext(tempfile.TemporaryDirectory())) / (ENTRY['thread'] + '.jsonl')
+        entry = dict(ENTRY, transcript=str(main))
+        for data, path in ((BASH, main),
+                           (child, main.with_suffix('') / 'subagents' / f"agent-{child['agent_id']}.jsonl")):
+            with self.subTest(agent=data.get('agent_id')):
+                handle = self.register(data, entry)
+                other = dict(data, tool_input={'command': 'true'})
+                for records in ([('call', 'a', data)],
+                                [('call', 'a', data), ('end', 'a', self.now - 1)],
+                                [('call', 'a', data), ('call', 'b', other), ('end', 'b', self.now + 1)],
+                                [('call', 'a', data), ('call', 'b', data), ('end', 'b', self.now + 1)],
+                                [('end', 'a', self.now + 1)]):
+                    self.transcript(path, *records)
+                    self.assertEqual(self.store.poll(entry, handle), {'state': 'pending'})
+                self.transcript(path, ('call', 'a', data), ('end', 'a', self.now + 1))
+                self.assertEqual(self.store.poll(entry, handle), {'state': 'retired'})
+                self.settle_hooks(entry)
 
     def test_status_spinner_timestamps_use_the_bridge_clock(self):
         self.register()

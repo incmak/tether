@@ -493,6 +493,45 @@ def transcript_newer(path, reported):
     return False
 
 
+def finished_calls(path, agent=None):
+    """Read tool calls that ended, from a bounded tail of a Claude transcript.
+
+    Claude Code 2.1.358 denies some calls itself (its removal check, after two minutes without an answer) and runs no
+    hook for that. The tool result in the transcript is then the only record. A call counts only when every call with
+    the same tool and input has its result, so a finished twin never stands for a prompt that is still open.
+    """
+    from datetime import datetime
+    calls, ended = {}, {}
+    try:
+        with open(path, 'rb') as stream:
+            stream.seek(0, 2)
+            start = max(0, stream.tell() - 262144)
+            stream.seek(start)
+            if start:
+                stream.readline()
+            lines = stream.readlines()
+    except OSError:
+        return []
+    for line in lines:
+        if b'"tool_use' not in line:
+            continue
+        try:
+            record = json.loads(line)
+            if record.get('type') not in ('assistant', 'user'):
+                continue
+            for part in record['message']['content']:
+                if record['type'] == 'assistant' and part['type'] == 'tool_use':
+                    calls[part['id']] = part['name'], hashlib.sha256(canonical_input(part['input'])).hexdigest()
+                elif record['type'] == 'user' and part['type'] == 'tool_result':
+                    ended[part['tool_use_id']] = datetime.fromisoformat(
+                        record['timestamp'].replace('Z', '+00:00')).timestamp()
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            continue
+    waiting = {call for identifier, call in calls.items() if identifier not in ended}
+    return [dict(tool=call[0], digest=call[1], agent=agent, at=ended[identifier])
+            for identifier, call in calls.items() if identifier in ended and call not in waiting]
+
+
 def elapsed(started, now):
     seconds = max(0, int(now - started))
     return f'{seconds // 60}m {seconds % 60}s' if seconds >= 60 else f'{seconds}s'
