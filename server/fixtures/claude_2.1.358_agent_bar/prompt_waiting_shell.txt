@@ -1,0 +1,40 @@
+❯ Start exactly three background tasks for a local Stop test. Use Agent with description "Stop canary agent",
+  subagent_type general-purpose, model haiku, and run_in_background true. Its prompt must be: "Run Bash sleep 601 with
+  run_in_background true and timeout 600000. Wait for that shell to finish before you reply. Then reply done.". Use
+  that quoted text verbatim as the Agent prompt. The subagent must not start any other tools. Use Bash with command
+  "sleep 600", run_in_background true and timeout 600000. Use Monitor with description "Stop canary monitor", command
+  "sleep 599" and timeout_ms 600000. Do not substitute tools or commands. After starting the three tasks, reply without
+  waiting.
+
+● Agent(Stop canary agent)
+  ⎿  Backgrounded agent (↓ to manage · ctrl+o to expand)
+
+  Ran 1 shell command
+
+● Monitor(Stop canary monitor)
+  ⎿  Monitor started · task b9il0qihm · timeout 10m
+
+● All three background tasks are started for the Stop test, and I'm not waiting on them:
+
+  - Agent "Stop canary agent" (general-purpose, haiku, background): told to run sleep 601 in the background, wait for
+    it, then reply "done".
+  - Bash (background, timeout 600000): sleep 600.
+  - Monitor "Stop canary monitor" (timeout 600000): sleep 599. It expires in about 10 minutes.
+
+✻ Waiting for 1 background agent to finish
+
+● Agent "Stop canary agent" is waiting on its own background work · 3s
+
+● The "Stop canary agent" has stopped with its own sleep 601 still running in the background. Its reply so far is
+  interim, and it says it will reply "done" once that shell finishes. The Bash sleep 600 and the Monitor sleep 599 are
+  still running as well. I'm not waiting on any of them.
+
+✻ Sautéed for 7s · done 9:26 AM · 2 shells, 1 monitor still running
+                                                                                                                /buddy
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ don't ask on · 2 shells, 1 monitor · ↓ to manage
+
+  ● main
+  ◯ general-purpose  waiting on 1 shell · Stop canary agent · since 9:26 AM

@@ -567,7 +567,7 @@ class ModeTests(unittest.TestCase):
     def test_claude_353_mode_screens_and_cycle(self):
         # B1556: "? for shortcuts", "/plan to plan first" and a part cut to a bare "…" refused every mode switch.
         fixtures = Path(__file__).parent / 'fixtures'
-        for version, width in ((v, w) for v in ('2.1.353', '2.1.354', '2.1.355', '2.1.356', '2.1.357') for w in (120, 47)):
+        for version, width in ((v, w) for v in ('2.1.353', '2.1.354', '2.1.355', '2.1.356', '2.1.357', '2.1.358') for w in (120, 47)):
             cycle = [footer.mode_screen((fixtures / f'claude_{version}_modes/{mode}_{width}.ansi').read_text())
                      for mode in ('default', 'accept', 'plan', 'auto')]
             for start, target, presses in ((0, 'auto', 3), (1, 'default', 3), (3, 'default', 1)):
@@ -578,6 +578,11 @@ class ModeTests(unittest.TestCase):
         press = Mock()
         self.assertEqual(footer.set_mode(lambda: hint, press, 'auto'), {'mode': 'auto'})
         press.assert_not_called()
+        # 2.1.357 cuts the hint 3 columns before the pane edge, which refused every mode switch at 49 to 70 columns.
+        for width, cut in ((60, '/plan to plan f…'), (70, '/plan to p…')):
+            with self.subTest(width=width):
+                hint = footer.mode_screen((fixtures / f'claude_2.1.358_modes/auto_plan_hint_{width}.ansi').read_text())
+                self.assertTrue(hint.get('mode_row', '').endswith(cut), hint.get('mode_problem'))
 
     def test_manual_mode_label_is_exact_after_parsing(self):
         for suffix in (' · esc to interrupt', ' · ← for agents'):
@@ -600,17 +605,17 @@ class ModeTests(unittest.TestCase):
         cases = (
             (screen('❯', below='  ⏸ foo mode on'), None,
              "Unknown permission mode '⏸ foo mode on'. A newer Claude Code version may have changed it; "
-             'Tether checked the modes on 2.1.357. Use the terminal view.'),
+             'Tether checked the modes on 2.1.358. Use the terminal view.'),
             (screen('❯', below='  ⏸ foo mode on'), '2.1.340',
              "Unknown permission mode '⏸ foo mode on'. Claude Code 2.1.340 may have changed it; "
-             'Tether checked the modes on 2.1.357. Use the terminal view.'),
-            (screen('❯', below='  ⏸ foo mode on'), '2.1.357',
-             "Unknown permission mode '⏸ foo mode on'. Tether does not know this label on Claude Code 2.1.357. "
+             'Tether checked the modes on 2.1.358. Use the terminal view.'),
+            (screen('❯', below='  ⏸ foo mode on'), '2.1.358',
+             "Unknown permission mode '⏸ foo mode on'. Tether does not know this label on Claude Code 2.1.358. "
              'Use the terminal view.'),
             ('No input box', '2.1.340', 'Cannot read the permission mode. Claude Code 2.1.340 may have changed it; '
-             'Tether checked the modes on 2.1.357. Widen the pane or use the terminal view.'),
+             'Tether checked the modes on 2.1.358. Widen the pane or use the terminal view.'),
             ('No input box', None, 'Cannot read the permission mode. A newer Claude Code version may have changed it; '
-             'Tether checked the modes on 2.1.357. Widen the pane or use the terminal view.'),
+             'Tether checked the modes on 2.1.358. Widen the pane or use the terminal view.'),
         )
         for frame, version, message in cases:
             with self.subTest(frame=frame, version=version):
@@ -736,7 +741,7 @@ class ModeTests(unittest.TestCase):
              '^Tether cannot verify the Claude input box.'),
             (manual.replace('⏸ manual mode on', 'Manual permissions active'),
              '^Cannot read the permission mode. Claude Code 2.1.340 may have changed it; Tether checked the modes on '
-             '2.1.357.'),
+             '2.1.358.'),
         )
         for frame, message in refused:
             self.assertNotEqual(frame, manual)
@@ -799,7 +804,7 @@ class ModeTests(unittest.TestCase):
                     'esc to interrupt · ← for …', '…', '? for shortcuts · …'):
             row = '  ⏸ manual mode on · ' + cut
             width = footer.terminal_columns(row)
-            for pane, accepted in ((width, True), (width + 1, True), (width + 2, True), (width + 3, False),
+            for pane, accepted in ((width, True), (width + 1, True), (width + 3, True), (width + 4, False),
                                    (width + 20, False)):
                 frame = manual.replace('  ⏸ manual mode on', row).replace('─' * 60, '─' * pane)
                 with self.subTest(cut=cut, pane=pane):
