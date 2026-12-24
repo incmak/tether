@@ -79,6 +79,9 @@ def fingerprints():
                                                    # test_codex_0177_frame checks them.
                                                    'codex_0.177.3_composer', 'codex_0.177.3_approval',
                                                    'codex_0.177.3_trust',
+                                                   # B1668's Codex model names with a space:
+                                                   # test_codex_spaced_model checks them.
+                                                   'codex_0.180.0_spaced_model',
                                                    # B1337/B1329's Codex 0.177.3 model list, effort and max-settle
                                                    # captures: test_codex_0177_model checks them.
                                                    'codex_0.177.3_model',

@@ -36,7 +36,7 @@ CARD_KEYS = {
 AGENT = re.compile(r'^\s*([●◯○])\s+(\S+)(?:\s{2,}(.*?))?(?:\s{2,}(\d[\dhms ]*\S.*))?\s*$')
 AGENT_LOOSE = re.compile(r'^\s*([●◯○])\s+(\S+)\s(.*)$')
 CODEX_CONTEXT = re.compile(r'\bContext\s+(\d+(?:\.\d+)?)%\s+(left|used)\b|(\d+(?:\.\d+)?)%\s+context\s+(left|used)\b', re.I)
-CODEX_MODEL = re.compile(r'^\s*([\w.-]+)(?:\s+(default|' + codex_efforts.PATTERN + r'))?'
+CODEX_MODEL = re.compile(r'^\s*(' + codex_efforts.MODEL_NAME + r'|[\w.-]+)(?:\s+(default|' + codex_efforts.PATTERN + r'))?'
                          r'(?:\s+(fast|ultrafast))?\s+·', re.I)
 CODEX_KEY_HINT = re.compile(r'(?:^|·)\s*esc\s+\S', re.I)
 

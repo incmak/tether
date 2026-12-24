@@ -1337,6 +1337,10 @@ def confirmation_matches(agent, message, expected, *, effort=None):
     wanted = codex_effort_id(effort) if effort else None
     if agent == 'codex':
         label = CODEX_RECEIPT_SCOPE.sub('', label)
+        # The /model list shows "GPT-6.1 Terra" (every GPT name from 0.180.0), the receipt its slug "gpt-6.1-terra" (B1668).
+        # Only the expected name is folded: "gpt-6.2-codex max" is a model and an effort, not "GPT-6.2 Codex Max".
+        if label.startswith(slug := expected.replace(' ', '-')):
+            expected = slug
     if label == expected:
         # A Codex Advanced Reasoning choice needs an effort in the receipt.
         return agent != 'codex' or wanted not in codex_efforts.ADVANCED

@@ -1670,6 +1670,9 @@ cwd = "worker"
                 elif source == 'codex_0.177.3_composer':  # B1323: the test tab's worktree, at 120 and 60 columns.
                     cwd, repo = '~/work/sample-wt/x9999-codex-0177-screen', 'x9999-codex-0177-screen'
                     width = 60 if file.stem.endswith('-60') else 120
+                elif source == 'codex_0.180.0_spaced_model':  # B1668: each capture has its own folder.
+                    width = 60 if file.stem.endswith('-60') else 120
+                    cwd = f"/tmp/x9999-codex-{'01773' if '-0177-' in file.stem else '01800'}-w{width}/sample-project-folder"
                 elif source.startswith('codex') and 'working' in source:
                     cwd = '~/.cache/b559p' if 'tip_kept' in file.stem else '~/proj'
                 facts = facts or (cwd, repo, 'main', width)

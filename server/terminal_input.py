@@ -3822,8 +3822,8 @@ CODEX_STARTUP = re.compile(r'  >_ OpenAI Codex \(v\d+\.\d+\.\d+\)')
 # The complete settled logo in codex_0.170.0_restart/idle.ansi. The left margin changes with pane width.
 CODEX_STARTUP_ART_ROWS = 17
 CODEX_STARTUP_ART_SHA256 = 'f58a7b6c6e311096a01200ebcff7600ab22014dba05bccd9dd7258866221f49c'
-# GPT-<dotted version> and optional name words ("GPT-6.2-Sol", "GPT-6-Luna", "GPT-6.1"), then the effort and speed.
-CODEX_IDLE_MODEL = re.compile(r'GPT-\d+(?:\.\d+)*(?:-[A-Z][A-Za-z0-9]*)*'
+# The model name ("GPT-6.2-Sol", "GPT-6.2 Sol"), then the effort and speed.
+CODEX_IDLE_MODEL = re.compile(codex_efforts.MODEL_NAME +
                               r'(?: (?:default|' + codex_efforts.PATTERN + r'))?(?: (?:fast|ultrafast))?')
 CODEX_IDLE_STATUS_FIELD = re.compile(
     r'No changes|\+\d+ -\d+|Ask for approval|Approve for me|granular'
@@ -4713,7 +4713,7 @@ def small_pane_reason(entry, run=subprocess.run):
 # model ("GPT-6.2-Sol max · ~/project ·") and wraps anywhere (a long folder path fills whole rows), then one hint row
 # ("← for agents · ? for shortcuts", with an optional "⚠ 4 warnings · f2 to view"). Every row must fit: a phrase
 # somewhere in the rows is not enough (R8). Codex indents every footer row by exactly two spaces, wrapped rows too.
-CODEX_STATUS_START = re.compile(r'^[A-Za-z][\w.-]*\d[\w.-]*'
+CODEX_STATUS_START = re.compile(r'^(?:' + codex_efforts.MODEL_NAME + r'|[A-Za-z][\w.-]*\d[\w.-]*)'
                                 r'(?:\s+(?:default|' + codex_efforts.PATTERN + r'))?'
                                 r'(?:\s+(?:fast|ultrafast))?\s+·(?:\s|$)', re.I)
 CODEX_FOOTER_INDENT = re.compile(r'^  \S')
