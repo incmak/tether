@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from agy_test_screens import with_draft
 from own_time import own_time
 import terminal_input as terminal
 from prompt_actions import plain
@@ -588,7 +589,7 @@ class AntigravityQueue1525Tests(unittest.TestCase):
                         change_history(history)
                     return Mock()
                 self.assertEqual(command[1], 'capture-pane')
-                return Mock(stdout=after if enters else plain(before))
+                return Mock(stdout=after if enters else with_draft(plain(before), message))
 
             with (patch.object(terminal, 'verify'),
                   patch.object(terminal.time, 'sleep'),

@@ -20,6 +20,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
 import agents
+from agy_test_screens import with_draft
 import agy_vertex
 import antigravity
 import antigravity_provider as provider
@@ -566,6 +567,7 @@ sys.stdin.readline()
             transcript.mkdir()  # A non-file produces no native receipt or baseline.
         else:
             transcript.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        pasted_screen = pasted_screen or with_draft(screen, folder_note + prompt.strip())
         keys = []
         pasted = False
 

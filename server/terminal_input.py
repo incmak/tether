@@ -4713,6 +4713,7 @@ def agy_unverified_box(entry=None):
 AGY_WORKING = 'Antigravity is working. Send the command when it finishes.'
 AGY_BUSY_HINT = 'esc to cancel'
 AGY_QUEUE_HINT = ' (alt+m to send immediately)'
+AGY_QUEUE_HINT_WIDTH = 40
 AGY_STATUS_ROW = detection_rules.pattern('antigravity', 'AGY_STATUS_ROW')
 AGY_STATUS_TIP = detection_rules.pattern('antigravity', 'AGY_STATUS_TIP')
 AGY_QUEUED_LAST = detection_rules.pattern('antigravity', 'AGY_QUEUED_LAST')
@@ -4925,7 +4926,15 @@ def _antigravity_queue_rows(rows, start):
 
 
 def _antigravity_has_queue_row(rows, start):
-    return start >= 2 and AGY_QUEUED_LAST.fullmatch(rows[start - 2]) is not None
+    if start < 2:
+        return False
+    if AGY_QUEUED_LAST.fullmatch(rows[start - 2]):
+        return True
+    # Below 40 columns agy 1.6.3 leaves the send hint out (B1226), and a bare ▸ row can be a collapsed thought. The
+    # footer then has to show the queue.
+    footer = next((row for row in reversed(rows) if row), '')
+    return (len(rows[start - 1]) < AGY_QUEUE_HINT_WIDTH and rows[start - 2].startswith('▸ ')
+            and _antigravity_footer_hint(footer) == AGY_QUEUE_FOOTER)
 
 
 def _antigravity_footer_hint(footer):
@@ -5982,36 +5991,92 @@ def _agy_composer_text(styled, screen):
     return re.sub(r'\s', '', ''.join(found[0]))
 
 
+def _agy_cells(char):
+    if unicodedata.category(char) in ('Mn', 'Me', 'Cf'):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in 'WF' else 1
+
+
+def _agy_wrapped(line, usable):
+    """The rows agy draws for one line of a draft, trailing spaces cut. B1226: about 1700 random pastes into agy 1.6.3
+    at 36, 50 and 120 columns gave this rule. A word goes to the next row with the spaces after it when both do not
+    fit, and only a word longer than a row breaks inside."""
+    rows, filled = [''], 0
+    word, cells = '', 0
+    for char in line:
+        size = _agy_cells(char)
+        word, cells = word + char, cells + size
+        if char.isspace():
+            if filled + cells > usable:
+                rows.append('')
+                filled = 0
+        elif cells + size > usable:
+            if rows[-1]:
+                rows.append('')
+        else:
+            continue
+        rows[-1] += word
+        filled, word, cells = filled + cells, '', 0
+    if filled + cells > usable:
+        rows.append('')
+    rows[-1] += word
+    return [row.rstrip() for row in rows]
+
+
+# agy folds a long paste into this one row: from 11 lines (1.5.25) or 16 lines (1.6.3), or about 1000 characters.
+AGY_FOLDED = re.compile(r'\[Pasted text #[1-9]\d*(?: \+(\d+) lines| (\d+) chars)\]')
+AGY_FOLD_LINES = 11
+AGY_FOLD_CHARS = 1000
+
+
+def _agy_plain_cells(text):
+    """False when agy and tmux can disagree about a character's width, so spaces and row breaks can move."""
+    return not any(unicodedata.category(char) in ('Mn', 'Me', 'Mc', 'Cf', 'Zl', 'Zp', 'Sk', 'So') and ord(char) > 127
+                   for char in text)
+
+
+def _agy_ink(text):
+    """The characters of a text that a capture always keeps: no spaces, joiners or variation selectors."""
+    return ''.join(char for char in text if not char.isspace() and unicodedata.category(char) != 'Cf'
+                   and not '\ufe00' <= char <= '\ufe0f')
+
+
 def agy_draft_is(rows, width, text):
-    """B1415 r4 replay: True only when agy's composer rows show exactly `text`, spaces kept. Captures of agy 1.5.30 at
-    50 and 120 columns (wrap_capture.py) show how it word-wraps a draft into width - 3 columns: spaces that still fit
-    on a wrapped row are dropped, spaces past the width start the next row, a word that would reach the last column
-    moves down, and only a word longer than a row breaks inside, on a full row. So a row break may drop a run of the
-    text's spaces only there, only when they fit on the row and the next word does not. A single row must match
-    exactly. Trailing spaces of the text cannot show (tmux trims them) and are the only other allowance."""
-    want = text.rstrip(' ')
-    if not rows or not want:
+    """True only when agy's composer rows show exactly `text` as agy draws it (B1415 r4 replay, B1226). `rows` come from
+    _agy_composer_rows and `width` is the rule's width. agy removes the line breaks at the end of a paste and draws a
+    tab as four spaces. Spaces at a row's end cannot show, because tmux trims them.
+    - A long draft shows only its end, under '↑ N more lines': the rows shown and the number must both fit.
+    - A folded paste shows only its size, so only the size can be compared.
+    - With emoji and other characters of unsure width the spaces are not compared, only everything else."""
+    lines = text.rstrip('\n').replace('\t', '    ').split('\n')
+    if not rows or not text.strip():
         return False
-    usable = width - 3 if width else None
-    at = 0
-    for index, row in enumerate(rows):
-        if not want.startswith(row, at):
-            return False
-        at += len(row)
-        if index == len(rows) - 1:
-            break
-        following = rows[index + 1]
-        lead = len(following) - len(following.lstrip(' '))
-        dropped = len(want[at:]) - len(want[at:].lstrip(' ')) - lead
-        word = following.lstrip(' ').split(' ')[0]
-        if usable is None or dropped < 0 or len(row) + dropped > usable or not word:
-            return False
-        if len(row) + dropped + lead + len(word) <= usable - 1:
-            return False  # the next word fits on this row, so agy did not wrap here
-        if dropped + lead == 0 and len(row) != usable:
-            return False  # agy breaks inside a word only on a full row
-        at += dropped
-    return at == len(want)
+    if len(rows) == 1 and (fold := AGY_FOLDED.fullmatch(rows[0])):
+        if fold[1] and len(lines) >= AGY_FOLD_LINES:
+            return int(fold[1]) == len(lines)
+        if fold[2] and len(text) >= AGY_FOLD_CHARS:
+            return int(fold[2]) == len(text)
+    if width is None:
+        return len(lines) == len(rows) == 1 and rows[0] == lines[0].rstrip()
+    more = AGY_COUNT_ROW.fullmatch(rows[0])
+    capped = more and more[1] == '↑'
+    if not _agy_plain_cells(text):
+        want = _agy_ink(text)
+        shown = _agy_ink(''.join(rows[1:]))
+        return bool(want) and (_agy_ink(''.join(rows)) == want or bool(capped and shown and want.endswith(shown)))
+    want = [row for line in lines for row in _agy_wrapped(line, width - 3)]
+    if capped and want[1 - len(rows):] == rows[1:] \
+            and int(re.search(r'\d+', rows[0])[0]) == len(want) - len(rows) + 1:
+        return True
+    return _agy_trim(rows) == _agy_trim(want)
+
+
+def _agy_trim(rows):
+    """The rows without the blank ones at the end: a last word that fills its row leaves a blank row for the cursor."""
+    end = len(rows)
+    while end and not rows[end - 1]:
+        end -= 1
+    return rows[:end]
 
 
 def antigravity_type_enter_text(text):
@@ -6255,8 +6320,6 @@ class DeliveryUnknown(UnconfirmedDelivery):
 
 
 def _antigravity_queue_matches(row, message):
-    if not row.endswith(AGY_QUEUE_HINT):
-        return False
     preview = row.removeprefix('▸ ').removesuffix(AGY_QUEUE_HINT)
     shown = ' '.join(preview.split())
     lines = message.replace('\t', '    ').strip().splitlines()
@@ -6326,6 +6389,49 @@ def _antigravity_history_matches(path, mark, thread, key):
     return False
 
 
+# B1226: the footer under a composer that holds a plain message: one of agy's hints or none, then its status or none.
+# The model's name is any short name, because agy takes the names from its server (compare AGY_KNOWN_MODELS).
+_AGY_MODEL = r'[A-Z][\w.-]*(?: [\w.()-]+){0,4} · (?:low|medium|high|xhigh)'
+AGY_PROMPT_FOOTER = re.compile(
+    '(?:' + re.escape(AGY_BUSY_HINT) + '|' + re.escape(AGY_QUEUE_FOOTER) + ')?'
+    r'(?:(?:^| ) +(?:(?:accept-edits|auto|plan) · )?'
+    rf'(?:Orchestrator(?: · {_AGY_MODEL})?|{_AGY_MODEL})(?: · [1-9]\d* task\(s\) · /tasks)?)?')
+# A final word with @ opens agy's file list, and Enter then picks a file and sends nothing. A space after it does not.
+AGY_FINAL_MENTION = re.compile(r'(?:^|\s)@\S*\s*$')
+
+
+def agy_paste_text(message):
+    return message.rstrip() + ' ' if AGY_FINAL_MENTION.search(message) else message
+
+
+def _agy_prompt_screen(entry, run, message):
+    """The plain rows and the composer bounds of a screen that shows exactly this message and nothing that could take
+    the Enter (B1226). A loaded host can draw the paste late, so read again for AGY_COMMAND_BUDGET, then refuse."""
+    deadline = time.monotonic() + AGY_COMMAND_BUDGET
+    while True:
+        verify(entry, run)
+        styled = capture(entry, run, styled=True, join_wrapped=True)
+        screen = ANSI_SGR.sub('', styled)
+        if approval(screen, agent='antigravity'):
+            raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
+        rows = [row.rstrip() for row in screen.splitlines()]
+        found = _agy_composer_rows(styled, screen)
+        frame = _antigravity_composer(rows)
+        known = bool(found and frame and AGY_PROMPT_FOOTER.fullmatch(frame[2]))
+        if known and agy_draft_is(*found, agy_paste_text(message)):
+            return rows, frame[:2]
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(.05)
+    if not known:
+        raise RuntimeError(agy_unverified_box(entry))
+    if (sends := _pointer_sends.get()) is not None:
+        sends.add(('unsent', entry['id'], message))
+    raise RuntimeError('The Antigravity input box does not show exactly this message, so Tether did not press Enter. '
+                       'Someone may have typed in it.'
+                       + ('' if _agent_version(entry) == AGY_CHECKED_VERSION else agy_screen_changed(entry)))
+
+
 def antigravity_submit(entry, message, run, *, idle_only=False):
     """Send Enter once and look for a native user step or a matching new queue row."""
     _refuse_acp_screen_write(entry)
@@ -6342,14 +6448,7 @@ def antigravity_submit(entry, message, run, *, idle_only=False):
     stamp, after = None, None
     if same_process and live['thread'] == thread:
         stamp, after, _ = antigravity.delivery_log(live['transcript'])
-    screen = capture(entry, run, join_wrapped=True)
-    if approval(screen, agent='antigravity'):
-        raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
-    lines = screen.splitlines()
-    box = antigravity_input_box(lines, busy_ok=True)
-    if box is None:
-        raise RuntimeError(agy_unverified_box(entry))
-    rows = [row.rstrip() for row in lines]
+    rows, box = _agy_prompt_screen(entry, run, message)
     # A verified busy box admits an unknown spinner only when it has the queue footer and last row.
     check_queue = _antigravity_working_above(rows, box[0]) is not False
     if idle_only and check_queue:
@@ -6359,6 +6458,8 @@ def antigravity_submit(entry, message, run, *, idle_only=False):
     history_path = root / 'history.jsonl'
     history_mark = _antigravity_history_mark(history_path) if check_queue else None
     evidence = {'after': after, 'since': int(time.time()), 'key': antigravity.attempt_key(message)}
+    if (sends := _pointer_sends.get()) is not None:
+        sends.add(('entered', entry['id'], message))
     try:
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
         for _ in range(8 if after is not None or check_queue else 0):
@@ -6382,11 +6483,9 @@ def antigravity_submit(entry, message, run, *, idle_only=False):
             lines = ANSI_SGR.sub('', styled).splitlines()
             if approval(styled, agent='antigravity') or (box := antigravity_input_box(lines, busy_ok=True)) is None:
                 continue
-            queue = _antigravity_queue_rows([row.rstrip() for row in lines], box[0])
-            if not queue:
-                continue
-            last = queue[-1]
-            if (AGY_QUEUED_LAST.fullmatch(last) and _antigravity_queue_matches(last, message)
+            rows = [row.rstrip() for row in lines]
+            queue = _antigravity_queue_rows(rows, box[0])
+            if (_antigravity_has_queue_row(rows, box[0]) and _antigravity_queue_matches(queue[-1], message)
                     and not any(_prompt_draft_rows(entry, styled, lines, *box))
                     and (_antigravity_queue_advanced(queued_before, queue, clipped_before)
                          or _antigravity_history_matches(history_path, history_mark, thread, evidence['key']))):
@@ -7368,8 +7467,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
 
     if agent != 'claude':
         expected_restore = None
-    parts = [message]
     agy_prompt = agent == 'antigravity' and not re.match(r'^/[\w.:-]+(?:\s|$)', message.lstrip())
+    parts = [agy_paste_text(message) if agy_prompt else message]
     if agent == 'antigravity' and not agy_prompt:
         command_name = message.lstrip().split()[0][1:].lower()
         if refusal := AGY_REFUSED_COMMANDS.get(command_name):
@@ -7472,8 +7571,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         if agent == 'antigravity':
             if approval(capture(entry, run), agent=agent):
                 raise RuntimeError('An approval appeared during delivery. Check Termius before retrying.')
-            sends.add(('entered', entry['id'], message))  # both submits below press Enter
             if not agy_prompt:
+                sends.add(('entered', entry['id'], message))
                 entered = True  # it presses Enter first: a later failure may follow a sent command
                 return antigravity_command_submit(entry, message, run)
             delivery = antigravity_submit(entry, message, run, **({'idle_only': True} if idle_only else {}))
