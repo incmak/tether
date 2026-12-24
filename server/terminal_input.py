@@ -5230,36 +5230,57 @@ CODEX_EXACT_WRAP_VERSIONS = frozenset({'0.170.0', '0.172.0', '0.177.3', '0.180.0
 
 
 def codex_menu_text(message):
-    """True when Codex can open a menu for this pasted message, where Enter picks a menu row instead of sending
-    (rust-v0.177.3 and rust-v0.180.0 chat_composer.rs sync_popup_state). The cursor is at the end after a paste, so
-    only the last word ("@file", "$skill") or a leading "/" can open one."""
+    """The kind of Codex menu that this pasted message can open, where Enter picks a menu row instead of sending
+    (rust-v0.177.3 and rust-v0.180.0 chat_composer.rs sync_popup_state): 'command' for a leading "/", 'mention' for a
+    last word "@file" or "$skill", else ''. The cursor is at the end after a paste, so no other word can open one."""
     words = message.split()
-    return bool(words) and (words[0].startswith('/') or words[-1].startswith(('@', '$')))
+    if not words:
+        return ''
+    return 'command' if words[0].startswith('/') else 'mention' if words[-1].startswith(('@', '$')) else ''
 
 
-def _codex_blank_hint(lines, styled, start, frame, cursor):
+def codex_paste_text(message):
+    """The text to paste for this message. A space after a last word "@file" or "$skill" keeps Codex's menu closed
+    (B1672), and Codex trims it when it sends."""
+    return message + ' ' if codex_menu_text(message) == 'mention' and not message[-1].isspace() else message
+
+
+_CODEX_PASTE_LABEL_END = re.compile(r'\[Pasted Content \d+ chars\](?: #\d+)?$')
+
+
+def _codex_blank_hint(lines, styled, start, frame, cursor, after_space=False):
     """True when the status block alone proves the box (B1669): Codex 0.177.3 and 0.180.0 leave the hint row blank for
     a draft in an idle tab with no warnings. cursor: from _capture_with_cursor, so the last row of the screen is
     the hint row, and a hint ("ctrl+c again to quit", "reverse-i-search:") would fill it. Codex indents typed
     rows, so they cannot close the frame. An open menu blanks the hint too, and a short pane can hide the menu, so
-    the cursor must be in or after the draft's last word, and the caller must check that word (codex_menu_text)."""
+    the cursor must be in or after the draft's last word. With after_space=True that word can open a menu
+    (codex_menu_text), so the cursor must be past it, or the draft must be a pasted-text label."""
     top, end = frame
     below = lines[end + 1:-1]
-    before = re.sub(r'\S+$', '', lines[end - 1].rstrip())  # The last row, up to its last word.
+    before = lines[end - 1].rstrip()
+    if not after_space or _CODEX_PASTE_LABEL_END.search(before):
+        before = re.sub(r'\S+$', '', before)  # The last row, up to its last word.
+    elif not before and (lines[end - 1].rstrip(' ') or codex_wrap._display_width(lines[end - 2].rstrip())
+                         >= codex_wrap._display_width(lines[end]) - 1):
+        # The word fills the row above, or a wide space (U+3000) after it wrapped, so the start of this row is still
+        # the end of the word.
+        before = '  '
     marker = _CODEX_STYLED_PROMPT.match(styled[start])  # A disabled composer has a dim marker, an empty one dim text.
-    return (cursor is not None and cursor[1] == end - 1 and cursor[0] > _terminal_columns(before) and marker is not None
+    # Codex places the cursor by its own widths: an emoji such as U+26A0 U+FE0F has two columns there.
+    return (cursor is not None and cursor[1] == end - 1 and cursor[0] > codex_wrap._display_width(before)
+            and marker is not None
             and not styled[start].startswith('\x1b[2m', marker.end()) and ''.join(lines[start:end])[1:].strip() != ''
             and not lines[-1].strip() and not (top and lines[top - 1].strip())
             and 0 < len(below) <= 5 and all(CODEX_FOOTER_INDENT.match(row) for row in below)
             and CODEX_STATUS_START.match(below[0].strip()) is not None)
 
 
-def _codex_draft_end(lines, styled, start, *, read_only=False, width=None, cursor=None):
+def _codex_draft_end(lines, styled, start, *, read_only=False, width=None, cursor=None, after_space=False):
     # The blank just above the contiguous footer is outside the composer. Earlier blank rows are content.
     frame = codex_frame_state(lines, start, width)
     if frame is None:
         return None
-    if frame and _codex_blank_hint(lines, styled, start, frame, cursor):
+    if frame and _codex_blank_hint(lines, styled, start, frame, cursor, after_space):
         return frame[1]
     lines = codex_unframed(lines, start, width)
     last = next((index for index in range(len(lines) - 1, start, -1) if lines[index].strip()), start)
@@ -5341,7 +5362,8 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
         styled = capture(entry, run, styled=True)
     return _captured_draft(entry, run, styled, read_only=read_only, verified_box=verified_box, raw_codex=raw_codex,
                            busy_ok=busy_ok, _size_retry=_size_retry, width=width, exact_codex_wrap=exact_codex_wrap,
-                           known_box=_known_box, idle_facts=_idle_facts, pane_width=pane_width, cursor=cursor)
+                           known_box=_known_box, idle_facts=_idle_facts, pane_width=pane_width, cursor=cursor,
+                           after_space=_blank_hint == 'after-space')
 
 
 def _input_draft_complete(agent, rows):
@@ -5402,7 +5424,7 @@ def _refuse_claude_question(entry, styled):
 
 def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_codex=False,
                     busy_ok=False, _size_retry=True, exact=False, width=None, exact_codex_wrap=False,
-                    known_box=False, idle_facts=None, pane_width=None, cursor=None):
+                    known_box=False, idle_facts=None, pane_width=None, cursor=None, after_space=False):
     agent = entry['agent']
     screen = ANSI_SGR.sub('', styled)
     if known_box and any(separator in screen for separator in EXTRA_LINE_BREAKS):
@@ -5486,7 +5508,8 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
             raise _unverified_restart_prompt(entry)
     elif agent == 'codex':
         styled_rows = styled.split('\n')
-        bounds = _codex_draft_end(lines, styled_rows, start, read_only=read_only, width=pane_width, cursor=cursor)
+        bounds = _codex_draft_end(lines, styled_rows, start, read_only=read_only, width=pane_width, cursor=cursor,
+                                  after_space=after_space)
         rule = (frame[1] if frame and bounds is None and not read_only and idle_facts is None
                 and claude_input_box(lines, start) else None)
         # Some narrow Codex screens have the verified frame (codex_frame_state) and nothing below its closing rule.
@@ -7161,12 +7184,13 @@ def tracked_tether_delivery(entry, text, label, kind, *, tabs=None, sender=None,
 def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_restore=None, allow_scrolled=False,
                    expected_rows=None, pictures=None, blank_hint=False, startup_by=None):
     """Wait for bracketed paste to appear, or check the draft after Enter. `pictures`: the labels that stand for
-    `submitted` in the box (_picture_labels). `blank_hint`: a draft may have a blank Codex hint row.
+    `submitted` in the box (_picture_labels). `blank_hint`: a draft may have a blank Codex hint row;
+    'after-space': only with the cursor past the last word (_codex_blank_hint).
     `startup_by`: after Enter, wait until then while Codex holds the message for its startup (B1364). With no budget
     this returns the held draft at once, with `starting` set."""
     options = {'_size_retry': False, '_known_box': True, 'busy_ok': True} if expected_rows is not None else {}
     if blank_hint:
-        options['_blank_hint'] = True
+        options['_blank_hint'] = blank_hint
     if startup_by is not None:
         options['_startup'] = True
     deadline = time.monotonic() + budget
@@ -7711,16 +7735,21 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         raise DraftError(AGY_UNCHECKABLE)
     if agent == 'antigravity' and not agy_prompt and message[:1].isspace():
         raise DraftError(AGY_LEADING_SPACE)
+    version = (_agent_version(entry) or '').removeprefix('v') if agent in ENTER_POLL else ''
+    unchecked = version if agent == 'codex' and version not in CODEX_EXACT_WRAP_VERSIONS else None
+    typed = message  # The text that the input box must show.
     if agent == 'codex':
+        # Codex adds the space after a picture's label itself. An unchecked version gets the message as it is.
+        if unchecked is None and not _uploaded_pictures(message):
+            typed = codex_paste_text(message)
+        parts = [typed]
         # Codex can consume a whole paste as an image. Give each upload its own paste and keep the prose separate.
         image = rf'(?<!\S)({_uploaded_image()})(?=\s|$)'
-        separated = re.split(image, message)
+        separated = re.split(image, typed)
         if _uploaded_pictures(message):
             parts = message.split(' ')  # Codex adds the space after each label itself.
         elif len(separated) > 1:
             parts = [part for part in separated if part]
-    version = (_agent_version(entry) or '').removeprefix('v') if agent in ENTER_POLL else ''
-    unchecked = version if agent == 'codex' and version not in CODEX_EXACT_WRAP_VERSIONS else None
     draft_entry = dict(entry, agent_version=version) if agent == 'codex' and unchecked is None else entry
     same_stash = expected_restore == message
     if same_stash:
@@ -7769,7 +7798,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             verify(entry, run, leave_copy_mode=not index)
             if not index:
                 empty = empty_prompt(draft_entry, run, **({'busy_ok': True} if agy_prompt and not idle_only else {}))
-                if unchecked is not None and _codex_unchecked_refusal(empty, message, parts):
+                if unchecked is not None and _codex_unchecked_refusal(empty, typed, parts):
                     raise DraftUnverified(unchecked=unchecked, pasted=False)
                 if hidden_candidate:
                     # Seed TYPED_STAMP without overwriting any existing stamp so a collapsed paste requires positive
@@ -7823,7 +7852,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             except RuntimeError as exc:
                 raise DraftUnverified() from exc
         budget = PICTURE_PASTE_BUDGET if only_pictures else PASTE_BUDGET
-        blank_hint = agent == 'codex' and not codex_menu_text(message)
+        blank_hint = agent == 'codex' and {'': True, 'mention': 'after-space', 'command': False}[codex_menu_text(message)]
         startup_by = send_by if agent == 'codex' else None
         if agent == 'codex' and only_pictures:
             budget = max(0, pictures_by - time.monotonic())  # codex_shows used part of it.
@@ -7844,7 +7873,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         try:
             while True:
                 if starting:  # Seen under hold(), which must stay short, so the wait is here (B1364).
-                    if not any(wait_for_draft(draft_entry, run, present=False, budget=.3, submitted=message,
+                    if not any(wait_for_draft(draft_entry, run, present=False, budget=.3, submitted=typed,
                                               pictures=pictures, blank_hint=blank_hint, startup_by=startup_by)):
                         return confirmed()
                     verify(entry, run)
@@ -7854,7 +7883,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     # Labels hide which files they stand for, so they always need this second read (B1631).
                     if attempt or settle or hold is not None or first_pictures:
                         current = wait_for_draft(draft_entry, run, present=not attempt, budget=0,
-                                                 submitted=message if attempt else None, expected_restore=expected_restore,
+                                                 submitted=typed if attempt else None, expected_restore=expected_restore,
                                                  allow_scrolled=empty_verified and not attempt, pictures=pictures,
                                                  blank_hint=blank_hint, startup_by=startup_by if attempt else None)
                     if attempt and not any(current):
@@ -7863,7 +7892,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         continue  # Codex already took an Enter.
                     # 2026-12-04, Mak's choice: a hidden long paste can go through after an empty box
                     # shows our paste shape. Use the transcript after Enter to confirm the full message.
-                    full_draft = getattr(current, 'complete', True) and _pending_draft(current, message)
+                    full_draft = getattr(current, 'complete', True) and _pending_draft(current, typed)
                     if not full_draft and first_pictures and _picture_labels(agent, current, message) == first_pictures:
                         pictures = first_pictures
                         full_draft = True
@@ -7873,7 +7902,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                                       and current_placeholder is not None and current_placeholder == first_placeholder)
                     else:
                         long_draft = (not full_draft and not attempt and empty_verified and len(parts) == 1
-                                      and _long_draft(agent, current, message))
+                                      and _long_draft(agent, current, typed))
                     if not full_draft and not long_draft:
                         if not attempt and getattr(current, 'complete', True) and any(current):
                             # A draft Tether could read shows other text: it refuses Enter (B1343 rule A).
@@ -7916,7 +7945,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     confirm()
                     return confirmed()
                 draft = wait_for_draft(draft_entry, run, present=False, budget=.3,
-                                       submitted=message, expected_restore=expected_restore, pictures=pictures,
+                                       submitted=typed, expected_restore=expected_restore, pictures=pictures,
                                        blank_hint=blank_hint, startup_by=startup_by)
                 if not any(draft):
                     return confirmed()
@@ -7927,7 +7956,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     break
                 verify(entry, run)
                 draft = wait_for_draft(draft_entry, run, present=False, budget=.2,
-                                       submitted=message, expected_restore=expected_restore, pictures=pictures,
+                                       submitted=typed, expected_restore=expected_restore, pictures=pictures,
                                        blank_hint=blank_hint, startup_by=startup_by)
                 if not any(draft):
                     return confirmed()

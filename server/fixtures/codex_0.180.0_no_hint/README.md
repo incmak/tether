@@ -10,6 +10,12 @@ on the screen. The files keep that blank last row, so do not strip their end.
 - `wrapped-status`: a status line of six items that wraps to a second row.
 - `menu`: a draft that ends in `@sam`. The open menu blanks the hint row too, and there Enter picks a menu row.
 - `hidden-menu`: the same in a pane of 8 rows. The menu is open, but Codex has no room to draw it.
+- `mention`: the same `@sam` draft pasted with a space after it, before Enter (B1672). The space closes the menu.
+- `mention-fill`, `mention-full`: the word leaves one free column, or none. The cursor is then on the empty next row,
+  at column 2 after the space of `mention-fill` and at column 3 after the space of `mention-full`.
+- `mention-emoji`, `mention-joined`: emoji whose width in Codex differs from the sum of their characters.
+- `mention-wide-space`: the word leaves one free column, and the wide space (U+3000) after it wrapped.
+- `mention-emoji-full`: an emoji fills the row. Codex 0.177.3 leaves a stray cell there, so Tether refuses that draft.
 - `inline-search`: Ctrl+R in a tab started with `--no-alt-screen`. Blank rows follow the real hint row there.
 - `empty`, `wrapped-status-empty`: the empty box, which has its hint row. Sleep refuses the made-up model name, so
   these are not named `idle`.

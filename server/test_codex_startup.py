@@ -77,6 +77,16 @@ class CodexStartupTest(unittest.TestCase):
                     self.assertEqual(run.keys.count('Enter'), 1, run.keys)
                     self.assertFalse(run.held)
 
+    def test_a_held_message_that_ends_in_a_file_name_is_confirmed_once(self):
+        # Tether pastes a space after "@file" (B1672), and the held draft shows that text.
+        message = MESSAGE.replace(' OK.', ' @a.')
+        for case in CASES:
+            with self.subTest(case=case):
+                entry, run = self.pane(case, ends=self.now + 2)
+                run.waiting, run.typed = (text.replace(MESSAGE, message) for text in (run.waiting, run.typed))
+                terminal_input.submit(entry, message, run)
+                self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
     def test_a_long_startup_says_that_codex_holds_the_message(self):
         for case in CASES:
             with self.subTest(case=case):

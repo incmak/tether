@@ -1,6 +1,7 @@
 """B1669: an idle Codex tab with a draft and no warnings leaves the hint row blank. A send accepts the status block
 alone only inside Codex's exact frame, with that blank last row, the cursor in the draft's last word, and text that
-opens no menu. Real captures: fixtures/codex_*_no_hint/."""
+opens no menu. B1672: a last word "@file" or "$skill" gets a space, and the cursor must be past it.
+Real captures: fixtures/codex_*_no_hint/."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from pathlib import Path
 import unittest
@@ -17,6 +18,19 @@ MESSAGES = {
     'two-rows-120': DRAFTS['two-rows-120'],
     'lookalike-60': 'Reply OK.\n' + '─' * 60 + '\n  probe-1 default · /tmp/wsample00',
 }
+
+# Drafts that end in a mention and the pasted space (B1672), with the real cursor: (message, cursor, cursor after Left).
+# After Left the cursor touches the word, so its menu is open.
+MENTIONS = {
+    'mention-60': ('Reply OK about @sam', (22, 36), (21, 36)),
+    'mention-fill-60': ('Reply OK @' + 'x' * 46, (2, 36), (58, 35)),
+    'mention-full-60': ('Reply OK @' + 'x' * 47, (3, 36), (2, 36)),
+    'mention-emoji-60': ('Reply OK about here @sam\u2764\ufe0f', (29, 36), (28, 36)),
+    'mention-joined-60': ('\U0001f469\u200d\U0001f4bb check @sam', (16, 36), (15, 36)),
+    'mention-wide-space-60': ('@' + 'x' * 55 + '\u3000', (4, 36), (2, 36)),
+}
+# Codex 0.177.3 leaves a stray cell after this emoji, so the draft does not match there.
+MENTIONS_0180 = {'mention-emoji-full-60': ('Reply OK @' + 'x' * 45 + '\u26a0\ufe0f', (3, 36), (2, 36))}
 
 
 def load(version, name):
@@ -44,6 +58,11 @@ def each(names=tuple(MESSAGES)):
     return [(version, name, load(version, name), width_of(name)) for version in VERSIONS for name in names]
 
 
+def mentions():
+    return [(*case, *MENTIONS[case[1]]) for case in each(MENTIONS)] + [
+        ('0.180.0', name, load('0.180.0', name), width_of(name), *case) for name, case in MENTIONS_0180.items()]
+
+
 def cursor(screen, width):
     """The (column, row) after the last character of the framed draft, where a paste leaves the cursor."""
     lines = plain(screen)
@@ -57,10 +76,13 @@ class Screen(Pane):
     def __init__(self, screen, width, typed=None, state=None):
         super().__init__(screen, width, typed)
         shown = typed or screen
+        self.pastes = []
         self.state = state or ((1, 1, *cursor(shown, width)) if rules(plain(shown), width) else (1, 1, 2, 0))
 
     def __call__(self, command, **kwargs):
         result = super().__call__(command, **kwargs)
+        if 'load-buffer' in command:
+            self.pastes.append(kwargs['input'].decode())
         if any('tether-cursor=' in part for part in command):
             screen, _ = terminal_input.split_pane_width(result.stdout)
             result.stdout = f"{screen}tether-cursor={','.join(map(str, self.state))}\ntether-width={self.width}\n"
@@ -153,10 +175,56 @@ class CodexNoHintTest(unittest.TestCase):
                 self.refuse(version, name, screen, 'L1\nL2\nL3\n@sam')
 
     def test_the_text_that_can_open_a_menu(self):
-        for message in ('/stat', '/rename a b', 'about @', 'a\n$demo', 'about @sam ', '@sam'):
-            self.assertTrue(terminal_input.codex_menu_text(message), message)
+        for message in ('/stat', '/rename a b', ' /review @a'):
+            self.assertEqual(terminal_input.codex_menu_text(message), 'command', message)
+        for message in ('about @', 'a\n$demo', 'about @sam ', '@sam'):
+            self.assertEqual(terminal_input.codex_menu_text(message), 'mention', message)
         for message in ('Reply OK.', 'Ask @sam and $demo now', 'mail a@b.c', 'server/a.py', ''):
             self.assertFalse(terminal_input.codex_menu_text(message), message)
+
+    def test_a_last_mention_gets_a_space_and_one_enter(self):
+        for version, name, screen, width, message, at, _ in mentions():
+            for sent in (message, message + ' '):
+                with self.subTest(version=version, name=name, sent=sent[-2:]):
+                    run = Screen(load(version, 'wrapped-status-empty-60'), width, screen, (1, 1, *at))
+                    terminal_input.submit(dict(CODEX, agent_version=version), sent, run)
+                    self.assertEqual(run.pastes, [sent if sent[-1].isspace() else sent + ' '])
+                    self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def test_a_cursor_that_touches_the_last_mention_is_refused(self):
+        for version, name, screen, _, message, at, left in mentions():
+            for column, row in (left, (at[0], at[1] - 1), (0, at[1])):
+                with self.subTest(version=version, name=name, column=column, row=row):
+                    self.refuse(version, name, screen, message, (1, 1, column, row))
+
+    def test_only_a_mention_gets_a_space(self):
+        for message, pasted in (('about @sam', 'about @sam '), ('a\n$demo', 'a\n$demo '), ('@', '@ '),
+                                ('about @sam ', 'about @sam '), ('about @sam\n', 'about @sam\n'),
+                                ('/stat', '/stat'), ('/review @a', '/review @a'), ('Ask @sam now', 'Ask @sam now'),
+                                ('Reply OK.', 'Reply OK.'), ('', '')):
+            self.assertEqual(terminal_input.codex_paste_text(message), pasted)
+
+    def test_an_unchecked_version_gets_the_message_without_the_space(self):
+        _, name, screen, width = each(['one-row-120'])[0]
+        run = Screen(idle('0.180.0', name), width, screen.replace('Reply with OK.', 'It costs $5'))
+        with self.assertRaises(terminal_input.DraftUnverified):
+            terminal_input.submit(dict(CODEX, agent_version='0.181.0'), 'It costs $5', run)
+        self.assertEqual(run.pastes, ['It costs $5'])
+        self.assertNotIn('Enter', run.keys)
+
+    def test_a_long_paste_label_needs_no_space_after_it(self):
+        for version, name, screen, width in each(['one-row-120']):
+            message = 'word ' * 239 + '@sam'
+            for label, sent in (('[Pasted Content 1200 chars]', True), ('[Pasted Content 1199 chars]', False)):
+                with self.subTest(version=version, label=label):
+                    shown = screen.replace('Reply with OK.', label)
+                    if not sent:
+                        self.refuse(version, name, shown, message)
+                        continue
+                    run = Screen(idle(version, name), width, shown)
+                    with patch.object(terminal_input, '_confirm_transcript', return_value=None):
+                        terminal_input.submit(dict(CODEX, agent_version=version), message, run)
+                    self.assertEqual(run.keys.count('Enter'), 1, run.keys)
 
     def test_a_cursor_that_does_not_prove_the_box_is_refused(self):
         for version, name, screen, _ in each(['one-row-120']):
