@@ -4674,6 +4674,8 @@ class DeliveryUncertain(UnconfirmedDelivery):
                      'Check the tab before you retry.')
     STARTUP_MESSAGE = ('Codex is still starting. It holds your message and sends it when startup ends, '
                        'so do not send it again. If no answer comes, check the tab.')
+    QUEUED_MESSAGE = ('Codex shows the start of your message in its queue and sends it when it is ready, '
+                      'so do not send it again. If no answer comes, check the tab.')
     HANDOFF_MESSAGE = ('Tether sent the message but could not save its handoff state. '
                        'Check the tab before you retry.')
     HOST_MESSAGE = ('Tether sent the message to Antigravity but lost the answer, so delivery is unconfirmed. '
@@ -7961,8 +7963,79 @@ def _claude_command_input(record):
     return f'{match[1]} {match[2] or ""}'.strip() if match else None
 
 
-def _confirm_transcript(entry, message, anchor, *, allow_queue=False, budget=5):
-    """Require a new user prompt in this pane's transcript within the post-Enter budget."""
+def _codex_history_mark():
+    """Where Codex's prompt history ends now, or None when Tether cannot read it."""
+    try:
+        info = os.stat(paths.CODEX / 'history.jsonl')
+    except FileNotFoundError:
+        return {'file': None, 'offset': 0}
+    except OSError:
+        return None
+    return {'file': [info.st_dev, info.st_ino], 'offset': info.st_size}
+
+
+def _codex_history_has(entry, message, mark):
+    """True when Codex wrote this exact prompt for this conversation to its history after `mark`. Codex does that as it
+    takes the prompt. The transcript gets a prompt for a running turn only after the next tool call (B1680)."""
+    try:
+        with open(paths.CODEX / 'history.jsonl', 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if mark['file'] not in (None, [info.st_dev, info.st_ino]) or info.st_size < mark['offset']:
+                return False
+            stream.seek(mark['offset'])
+            lines = stream.read().split(b'\n')[:-1]  # The last part is empty or not complete yet.
+    except OSError:
+        return False
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(record, dict) and entry.get('thread') and record.get('session_id') == entry['thread']
+                and record.get('text') == message.strip()):
+            return True
+    return False
+
+
+def _codex_queued_copies(entry, message, run):
+    """How many entries of Codex's queue preview show this message or its start. None: the queue could not be read."""
+    import codex_queue
+
+    try:
+        styled, width = capture_with_width(entry, run)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return None
+    screen = ANSI_SGR.sub('', styled)
+    if not codex_queue.VISIBLE_TITLE.search(screen) and codex_queue.ENTRY not in screen:
+        return 0  # The startup box shows no hint next to a draft, so parse() cannot verify it.
+    entries = codex_queue.parse(screen, width) if width else None
+    if entries is None:
+        return None
+    text = ''.join(message.split())
+    copies = 0
+    for item in entries:
+        shown = ''.join(item.get('prefix', item['text']).split())
+        copies += bool(shown) and (text.startswith(shown) if item['partial'] else text == shown)
+    return copies
+
+
+def _codex_holds(entry, message, run, queued_before):
+    """What to say when Codex visibly still holds an unconfirmed message, or None. The preview cuts a long message, so
+    this never proves the delivery (B1680)."""
+    try:
+        box = prompt_draft(entry, run, _startup=True)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return None
+    if any(box):
+        return DeliveryUncertain.STARTUP_MESSAGE if getattr(box, 'starting', False) else None
+    if queued_before is not None and (_codex_queued_copies(entry, message, run) or 0) > queued_before:
+        return DeliveryUncertain.QUEUED_MESSAGE
+    return None
+
+
+def _confirm_transcript(entry, message, anchor, *, allow_queue=False, budget=5, history=None):
+    """Require a new user prompt in this pane's transcript within the post-Enter budget. history: a _codex_history_mark
+    from before Enter, when Codex's own prompt history can prove it too."""
     from history import records
     from injected_prompts import timestamp_ms
 
@@ -7978,6 +8051,8 @@ def _confirm_transcript(entry, message, anchor, *, allow_queue=False, budget=5):
     boundary = offset == 0
     deadline = time.monotonic() + budget
     while True:
+        if history is not None and _codex_history_has(entry, message, history):
+            return 'submitted'
         try:
             with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
                 info = os.fstat(stream.fileno())
@@ -8129,19 +8204,15 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
 
     def confirm(**options):
         budget = max(.5, min(5, send_by - time.monotonic()))
-        if new_codex:
-            try:
+        try:
+            if new_codex:
                 # Codex can hold the message for its startup, so use the whole send budget (B1364).
                 return _confirm_new_codex(entry, recorded, entered_at, run, max(.5, send_by - time.monotonic()))
-            except DeliveryUncertain:
-                try:
-                    held = prompt_draft(draft_entry, run, _startup=True)
-                except (OSError, RuntimeError, subprocess.SubprocessError):
-                    held = None
-                if getattr(held, 'starting', False) and any(held):
-                    raise DeliveryUncertain(DeliveryUncertain.STARTUP_MESSAGE) from None
-                raise
-        return _confirm_transcript(entry, recorded, anchor, budget=budget, **options)
+            return _confirm_transcript(entry, recorded, anchor, budget=budget, history=history, **options)
+        except DeliveryUncertain:
+            if agent == 'codex' and (held := _codex_holds(draft_entry, recorded, run, queued_before)):
+                raise DeliveryUncertain(held) from None
+            raise
 
     recorded = message  # The text that the transcript must show.
     typed_since = int(time.time())  # whole seconds, like #{client_activity}: a key in this second counts as typed
@@ -8300,7 +8371,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         # The agent can swallow an Enter that arrives right behind a bracketed paste, leaving the
         # message sitting in the input box. Give it the old .3 + .2 seconds before retrying.
         enter_attempted = False
-        anchor = None
+        anchor = history = queued_before = None
         attempt, starting = 0, False
         try:
             while True:
@@ -8361,6 +8432,9 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                             anchor = transcript_anchor(entry)
                         except OSError:
                             pass  # Without a transcript, Enter can still send the draft, but cannot confirm it.
+                    if agent == 'codex' and long_draft and not attempt:
+                        history = _codex_history_mark()
+                        queued_before = _codex_queued_copies(entry, recorded, run)
                     if not attempt:
                         entered_at = time.time_ns() // 1_000_000
                     enter_attempted = True  # send-keys can time out after tmux receives the key.
