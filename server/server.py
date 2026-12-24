@@ -1278,9 +1278,10 @@ def monitor_notices():
             attention.STORE.observe(loud, shared_status, notification_reply_turn,
                                     lambda entry: timeline(entry['id'])['finished'], notification_version,
                                     followup_for=blocking_ask_owners())
-            digest = attention.STORE.digest_due()
-            if digest:
-                notify(digest, False)
+            digest = attention.STORE.digest_due(confirm=True)
+            if digest:  # It counts as sent only when a browser accepted it.
+                threading.Thread(target=lambda: push.send_all(digest, False) and attention.STORE.digest_sent(),
+                                 daemon=True).start()
         except Exception as exc:  # Attention mode must never stop the monitor
             print(f'attention observe failed: {exc!r}', file=sys.stderr)
         try:
