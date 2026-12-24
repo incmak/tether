@@ -5233,10 +5233,15 @@ def _codex_blank_hint(lines, styled, start, frame, cursor, after_space=False):
     before = lines[end - 1].rstrip()
     if not after_space or _CODEX_PASTE_LABEL_END.search(before):
         before = re.sub(r'\S+$', '', before)  # The last row, up to its last word.
-    elif not before and _terminal_columns(lines[end - 2].rstrip()) >= _terminal_columns(lines[end]) - 1:
-        before = '  '  # The word fills the row above, so the start of this row is still the end of the word.
+    elif not before and (lines[end - 1].rstrip(' ') or codex_wrap._display_width(lines[end - 2].rstrip())
+                         >= codex_wrap._display_width(lines[end]) - 1):
+        # The word fills the row above, or a wide space (U+3000) after it wrapped, so the start of this row is still
+        # the end of the word.
+        before = '  '
     marker = _CODEX_STYLED_PROMPT.match(styled[start])  # A disabled composer has a dim marker, an empty one dim text.
-    return (cursor is not None and cursor[1] == end - 1 and cursor[0] > _terminal_columns(before) and marker is not None
+    # Codex places the cursor by its own widths: an emoji such as U+26A0 U+FE0F has two columns there.
+    return (cursor is not None and cursor[1] == end - 1 and cursor[0] > codex_wrap._display_width(before)
+            and marker is not None
             and not styled[start].startswith('\x1b[2m', marker.end()) and ''.join(lines[start:end])[1:].strip() != ''
             and not lines[-1].strip() and not (top and lines[top - 1].strip())
             and 0 < len(below) <= 5 and all(CODEX_FOOTER_INDENT.match(row) for row in below)
@@ -7678,9 +7683,12 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         raise DraftError(AGY_UNCHECKABLE)
     if agent == 'antigravity' and not agy_prompt and message[:1].isspace():
         raise DraftError(AGY_LEADING_SPACE)
+    version = (_agent_version(entry) or '').removeprefix('v') if agent in ENTER_POLL else ''
+    unchecked = version if agent == 'codex' and version not in CODEX_EXACT_WRAP_VERSIONS else None
     typed = message  # The text that the input box must show.
     if agent == 'codex':
-        if not _uploaded_pictures(message):  # Codex adds the space after a picture's label itself.
+        # Codex adds the space after a picture's label itself. An unchecked version gets the message as it is.
+        if unchecked is None and not _uploaded_pictures(message):
             typed = codex_paste_text(message)
         parts = [typed]
         # Codex can consume a whole paste as an image. Give each upload its own paste and keep the prose separate.
@@ -7690,8 +7698,6 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             parts = message.split(' ')  # Codex adds the space after each label itself.
         elif len(separated) > 1:
             parts = [part for part in separated if part]
-    version = (_agent_version(entry) or '').removeprefix('v') if agent in ENTER_POLL else ''
-    unchecked = version if agent == 'codex' and version not in CODEX_EXACT_WRAP_VERSIONS else None
     draft_entry = dict(entry, agent_version=version) if agent == 'codex' and unchecked is None else entry
     same_stash = expected_restore == message
     if same_stash:

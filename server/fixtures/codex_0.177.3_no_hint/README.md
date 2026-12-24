@@ -13,6 +13,8 @@ on the screen. The files keep that blank last row, so do not strip their end.
 - `mention`: the same `@sam` draft pasted with a space after it, before Enter (B1672). The space closes the menu.
 - `mention-fill`, `mention-full`: the word leaves one free column, or none. The cursor is then on the empty next row,
   at column 2 after the space of `mention-fill` and at column 3 after the space of `mention-full`.
+- `mention-emoji`, `mention-joined`: emoji whose width in Codex differs from the sum of their characters.
+- `mention-wide-space`: the word leaves one free column, and the wide space (U+3000) after it wrapped.
 - `inline-search`: Ctrl+R in a tab started with `--no-alt-screen`. Blank rows follow the real hint row there.
 - `empty`, `wrapped-status-empty`: the empty box, which has its hint row. Sleep refuses the made-up model name, so
   these are not named `idle`.

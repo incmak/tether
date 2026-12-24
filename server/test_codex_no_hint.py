@@ -25,7 +25,12 @@ MENTIONS = {
     'mention-60': ('Reply OK about @sam', (22, 36), (21, 36)),
     'mention-fill-60': ('Reply OK @' + 'x' * 46, (2, 36), (58, 35)),
     'mention-full-60': ('Reply OK @' + 'x' * 47, (3, 36), (2, 36)),
+    'mention-emoji-60': ('Reply OK about here @sam\u2764\ufe0f', (29, 36), (28, 36)),
+    'mention-joined-60': ('\U0001f469\u200d\U0001f4bb check @sam', (16, 36), (15, 36)),
+    'mention-wide-space-60': ('@' + 'x' * 55 + '\u3000', (4, 36), (2, 36)),
 }
+# Codex 0.177.3 leaves a stray cell after this emoji, so the draft does not match there.
+MENTIONS_0180 = {'mention-emoji-full-60': ('Reply OK @' + 'x' * 45 + '\u26a0\ufe0f', (3, 36), (2, 36))}
 
 
 def load(version, name):
@@ -51,6 +56,11 @@ def rules(lines, width):
 
 def each(names=tuple(MESSAGES)):
     return [(version, name, load(version, name), width_of(name)) for version in VERSIONS for name in names]
+
+
+def mentions():
+    return [(*case, *MENTIONS[case[1]]) for case in each(MENTIONS)] + [
+        ('0.180.0', name, load('0.180.0', name), width_of(name), *case) for name, case in MENTIONS_0180.items()]
 
 
 def cursor(screen, width):
@@ -173,18 +183,16 @@ class CodexNoHintTest(unittest.TestCase):
             self.assertFalse(terminal_input.codex_menu_text(message), message)
 
     def test_a_last_mention_gets_a_space_and_one_enter(self):
-        for version, name, screen, width in each(MENTIONS):
-            message, at, _ = MENTIONS[name]
+        for version, name, screen, width, message, at, _ in mentions():
             for sent in (message, message + ' '):
                 with self.subTest(version=version, name=name, sent=sent[-2:]):
                     run = Screen(load(version, 'wrapped-status-empty-60'), width, screen, (1, 1, *at))
                     terminal_input.submit(dict(CODEX, agent_version=version), sent, run)
-                    self.assertEqual(run.pastes, [message + ' '])
+                    self.assertEqual(run.pastes, [sent if sent[-1].isspace() else sent + ' '])
                     self.assertEqual(run.keys.count('Enter'), 1, run.keys)
 
     def test_a_cursor_that_touches_the_last_mention_is_refused(self):
-        for version, name, screen, _ in each(MENTIONS):
-            message, at, left = MENTIONS[name]
+        for version, name, screen, _, message, at, left in mentions():
             for column, row in (left, (at[0], at[1] - 1), (0, at[1])):
                 with self.subTest(version=version, name=name, column=column, row=row):
                     self.refuse(version, name, screen, message, (1, 1, column, row))
@@ -195,6 +203,14 @@ class CodexNoHintTest(unittest.TestCase):
                                 ('/stat', '/stat'), ('/review @a', '/review @a'), ('Ask @sam now', 'Ask @sam now'),
                                 ('Reply OK.', 'Reply OK.'), ('', '')):
             self.assertEqual(terminal_input.codex_paste_text(message), pasted)
+
+    def test_an_unchecked_version_gets_the_message_without_the_space(self):
+        _, name, screen, width = each(['one-row-120'])[0]
+        run = Screen(idle('0.180.0', name), width, screen.replace('Reply with OK.', 'It costs $5'))
+        with self.assertRaises(terminal_input.DraftUnverified):
+            terminal_input.submit(dict(CODEX, agent_version='0.181.0'), 'It costs $5', run)
+        self.assertEqual(run.pastes, ['It costs $5'])
+        self.assertNotIn('Enter', run.keys)
 
     def test_a_long_paste_label_needs_no_space_after_it(self):
         for version, name, screen, width in each(['one-row-120']):
