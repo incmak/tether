@@ -3010,6 +3010,8 @@ def _antigravity_review_state(rows, *, request_key=None, clean=display_text):
         steps[(position, not numbered)] = (index, record)
     state = {'replies': {}, 'interrupted': []}
     current = None
+    unfinished = (review_links.REPLY_PENDING, review_links.REPLY_BACKGROUND)
+    running = {}  # background tasks of the current review request
     for _, (index, record) in sorted(steps.items()):
         kind = record.get('type')
         status = record.get('status')
@@ -3027,9 +3029,10 @@ def _antigravity_review_state(rows, *, request_key=None, clean=display_text):
                     state['interrupted'] = [key for key in state['interrupted'] if key != 'worker']
                 current = None
                 continue
-            if current is not None and state['replies'].get(current) is review_links.REPLY_PENDING:
+            if current is not None and state['replies'].get(current) in unfinished:
                 state['replies'][current] = ''
             current = None
+            running.clear()
             text = message['text']
             if request_key is None:
                 match = review_links.REQUEST_PATTERN.search(text)
@@ -3045,8 +3048,11 @@ def _antigravity_review_state(rows, *, request_key=None, clean=display_text):
                     replies.pop(next(iter(replies)))
                 state['interrupted'] = [key for key in state['interrupted'] if key != current and key in replies]
         elif current is not None:
+            if (request_key is None and antigravity.track_tasks(running, record) and not running
+                    and state['replies'].get(current) is review_links.REPLY_BACKGROUND):
+                state['replies'][current] = review_links.REPLY_PENDING
             if status in ('CANCELED', 'CANCELLED'):
-                if state['replies'].get(current) is review_links.REPLY_PENDING:
+                if state['replies'].get(current) in unfinished:
                     state['replies'][current] = ''
                     if current not in state['interrupted']:
                         state['interrupted'].append(current)
@@ -3054,7 +3060,10 @@ def _antigravity_review_state(rows, *, request_key=None, clean=display_text):
             elif kind == 'AGENT_RESPONSE' or (kind == 'PLANNER_RESPONSE' and not record.get('tool_calls')):
                 message = antigravity_message(record, index, clean)
                 if status in (None, 'DONE') and message and message['text'].strip():
-                    state['replies'][current] = message['text']
+                    # agy resumes by itself when its task ends, so only a verdict counts until then (B1537).
+                    state['replies'][current] = (review_links.REPLY_BACKGROUND
+                                                 if running and not review_links.is_verdict(message['text'])
+                                                 else message['text'])
                 else:
                     state['replies'][current] = review_links.REPLY_PENDING
             elif (kind == 'PLANNER_RESPONSE' and record.get('tool_calls')) or kind in ('GENERIC', 'ERROR_MESSAGE'):

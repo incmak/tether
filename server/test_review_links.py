@@ -382,6 +382,20 @@ class ReviewLinksTests(unittest.TestCase):
         self.observe()
         self.assert_stall_notice(refreshed['request_id'], resent=True)
 
+    def test_reviewer_with_a_background_task_gets_half_an_hour_then_one_resend(self):
+        # B1537: the progress message is not sent to the worker, and a task that never ends does not hold the link.
+        self.bind()
+        self.review_reply = lambda entry, request_id: review_links.REPLY_BACKGROUND
+        self.request_review()
+        request_id = self.links()[0]['request_id']
+        self.send.reset_mock()
+        while self.links()[0].get('background_idle_ticks', 0) < review_links.BACKGROUND_IDLE_TICKS - 1:
+            self.observe(elapsed=2)
+        self.send.assert_not_called()
+        self.alert.assert_not_called()
+        self.assertNotIn('pending_idle_ticks', self.links()[0])
+        self.assertNotIn('background_idle_ticks', self.deliver_resend(request_id))
+
     def test_worker_notice_retries_after_second_stall_and_watcher_restart(self):
         self.reply.return_value = '  Latest reviewer\nreply  '
         request_id = self.stall_review()

@@ -405,6 +405,41 @@ _CUT_ARG_NOTE = 'Antigravity kept only the start of this in its transcript.'
 _BACKGROUND_NOTE = 'Continued in the background. Antigravity does not update this record when it finishes.'
 
 
+_TASK_STARTED = re.compile(r'^Tool is running as a background task with task id: (\S+)\nTask Description: (Timer: )?',
+                           re.M)
+_TASK_KILLED = re.compile(r'Task "([^"\s]+)" cancelled\.')
+_TASK_MESSAGE = re.compile(r'<SYSTEM_MESSAGE>\n\[Message\] timestamp=\S+ sender=(\S+) priority=\S+ content=(.*)')
+_TASK_ENDED = re.compile(r'Task id "([^"\s]+)" (?:finished|was canceled) with result:')
+_TASKS_STOPPED = '[Notice] All your subagents and background tasks have been stopped'
+
+
+def track_tasks(running, record):
+    """Update `running` ({task id: is a timer}) from one transcript row. True when the row ends a task (B1537).
+
+    agy never rewrites the RUNNING row of a background task. The end is a later row: a system message, or the result
+    of the agent's own kill, whose message can come much later. A timer that fires sends its prompt and no end."""
+    content = record.get('content')
+    if not isinstance(content, str):
+        return False
+    before = len(running)
+    if record.get('type') == 'GENERIC':
+        if record.get('status') == 'RUNNING':
+            if started := _TASK_STARTED.search(content):
+                running[started[1]] = started[2] is not None
+        elif killed := _TASK_KILLED.fullmatch(_strip_generic_headers(content).strip()):
+            running.pop(killed[1], None)
+    elif record.get('type') == 'SYSTEM_MESSAGE' and record.get('source') == 'SYSTEM':
+        if message := _TASK_MESSAGE.search(content):
+            sender, text = message.groups()
+            if sender == 'system' and text.startswith(_TASKS_STOPPED):
+                running.clear()
+            elif ended := _TASK_ENDED.match(text):
+                running.pop(ended[1], None)
+            elif running.get(sender):
+                del running[sender]
+    return len(running) < before
+
+
 def _decode_agy_arg(raw):
     """Decode one transcript tool argument, returning (value, cut).
 
