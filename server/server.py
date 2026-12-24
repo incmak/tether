@@ -2704,7 +2704,7 @@ def notification_reply_turn(entry, records=None):
         latest_step, latest_text, latest_turn = None, '', None
         for index, record in reversed(list(enumerate(records))):
             if entry['agent'] == 'antigravity':
-                message = antigravity_message(record, index, display_text)
+                message = antigravity_message(antigravity.full_reply(record, entry['transcript']), index, display_text)
                 if message and message['role'] == 'assistant':
                     step = record.get('step_index')
                     turn = step if type(step) is int else None
@@ -2953,6 +2953,9 @@ REVIEW_PARSER_VERSION = 4  # Bump when the review parser state or transcript int
 REVIEW_PARSERS = parser_store.ParserStore('review', REVIEW_PARSER_VERSION, pending=review_links.REPLY_PENDING)
 
 
+AGY_FULL_REPLY_WAIT = 5  # seconds; up to 0.1 s in 881 conversations (agy 1.6.3 and earlier)
+
+
 def _read_antigravity_rows(path):
     """Read a stable, complete Antigravity transcript export; None when incomplete, corrupt, too large, or changing."""
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as stream:
@@ -2977,6 +2980,9 @@ def _read_antigravity_rows(path):
     if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
             after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
         return None
+    rows = [antigravity.full_reply(row, path) for row in rows]
+    if time.time() - before.st_mtime < AGY_FULL_REPLY_WAIT and any(row.get('reply_cut') for row in rows):
+        return None  # agy writes the full text just after the cut one: the next read has it
     return rows
 
 

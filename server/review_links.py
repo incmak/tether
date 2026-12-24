@@ -27,6 +27,7 @@ import time
 import unicodedata
 
 import agents
+import antigravity
 import audit
 import commit_gate
 import continuations
@@ -1518,7 +1519,10 @@ def _digest(text):
 def _bounded_reply(reply, reviewer):
     if len(reply) <= 12000:
         return reply
-    return reply[:12000] + f"\n\n[Cut at 12000 characters. Full reply: {reviewer.get('transcript', '')}]"
+    source = reviewer.get('transcript', '')
+    if source and reviewer.get('agent') == 'antigravity':
+        source = antigravity.full_log(source)  # transcript.jsonl has long replies with the middle cut out
+    return reply[:12000] + f'\n\n[Cut at 12000 characters. Full reply: {source}]'
 
 
 def _lost(link, reason, cap=None):
