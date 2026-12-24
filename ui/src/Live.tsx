@@ -526,7 +526,7 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
         ...(auth?.confirm_token ? { confirm_token: auth.confirm_token } : {}),
         ...(auth?.op_id ? { op_id: auth.op_id } : {}),
         ...(auth?.backlog_item ? { backlog_item: auth.backlog_item } : {}),
-      }, 5000)
+      }, { wait: 5000 })
       watches.current.set(pane.id, { lastId: before ? lastReply(before)?.id ?? null : null, since: Date.now(), name: paneTitle(pane) })
       setWatching(watches.current.size)
       // 'queued': the agent was busy, so the prompt waits in its input queue until the current step ends.

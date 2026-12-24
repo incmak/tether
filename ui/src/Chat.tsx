@@ -99,7 +99,7 @@ import { CodexTrustCard } from './CodexTrust'
 import { useCodexTrust } from './codexTrustState'
 import { HOLD_MS } from './gesture'
 import { foreignQueued, matchQueued, type QueueEntry } from './queueMatch'
-import { arrivals, DELIVERY_CHECK, FOLDER_NOTE, HOOK_WAIT, inEntered, newSendId, replyLost, sameCommand, slashCommand, squash } from './delivery'
+import { arrivals, COPY_MARGIN, DELIVERY_CHECK, FOLDER_NOTE, HOOK_WAIT, inEntered, newSendId, replyLost, sameCommand, slashCommand, squash } from './delivery'
 import { restoreReadingAnchor, takeReadingAnchor } from './readingAnchor'
 import type { ReadingAnchor } from './readingAnchor'
 
@@ -249,7 +249,6 @@ const PENDING_TTL = 1800000
 const SLASH_CHECK = 3000
 const BTW_TIMEOUT = 10000
 const DELIVERY_RECHECK = 3000
-const COPY_MARGIN = 30000  // Claude can record a queued prompt with a time up to 13 s before its queue time
 const keepPending = (item: Pending) => item.deliveryUnknown !== undefined || item.checkUntil !== undefined || (!item.terminal && item.recoveredImageText) || Date.now() - item.at < PENDING_TTL
 function keepPendingOnLoad(item: Pending) {
   if (keepPending(item)) return true

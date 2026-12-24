@@ -18,19 +18,20 @@ const apiMod = load('src/api.ts', { './zone': load('src/zone.ts') })
 const uploadPaths = load('src/uploadPaths.ts')
 const shellCommand = load('src/shellCommand.ts', { './terminalText': load('src/terminalText.ts') })
 const queueMatch = load('src/queueMatch.ts', { './uploadPaths': uploadPaths, './shellCommand': shellCommand })
-const { postMessage, sendMessage, DELIVERY_UNKNOWN } = load('src/delivery.ts', { './api': apiMod,
+const { postMessage, sendMessage } = load('src/delivery.ts', { './api': apiMod,
   './queueMatch': queueMatch, './shellCommand': shellCommand, './uploadPaths': uploadPaths })
-const { ApiError } = apiMod
+const { ApiError, DELIVERY_UNKNOWN } = apiMod
 
 const lost = () => { throw new DOMException('lost', 'NetworkError') }
 const pressed = () => { throw new ApiError(503, 'Delivery is unconfirmed.', false, false, 'delivery-unconfirmed') }
 
-/** A server with one handler for each route. `ids` lists the ids of the posted messages, `sends` answers sends=1. */
-function server({ message, sends = () => ({ entered: [], enteredSince: 0 }), chat = () => ({ messages: [] }) }) {
+/** A server with one handler for each route. `ids` lists the ids of the posted messages, `sends` answers sends=1,
+ *  `before` answers a chat read before the first post and `chat` answers each read after it. */
+function server({ message, sends = () => ({ entered: [], enteredSince: 0 }), before = () => ({ thread: 't', messages: [] }), chat = () => ({ messages: [] }) }) {
   const ids = [], counts = { sends: 0, chat: 0 }
   const api = async (route, body) => {
     if (route === 'message') { ids.push(body.send); return message(ids.length, body) }
-    if (route.startsWith('chat?')) return route.includes('sends=1') ? { messages: [], ...sends(++counts.sends, ids) } : chat(++counts.chat)
+    if (route.startsWith('chat?')) return route.includes('sends=1') ? { messages: [], ...sends(++counts.sends, ids) } : ids.length ? chat(++counts.chat) : before()
     throw new Error(route)
   }
   return { api, ids, counts }
@@ -116,7 +117,7 @@ test('sendMessage waits for the message while the prompt hooks run', async () =>
   let checking = 0
   const { api, ids } = server({ message: pressed,
     chat: n => ({ thread: 't', state: 'Working', messages: n < 20 ? [{ ...said(same.message), time: new Date(Date.now() - 60000).toISOString() }] : [said(same.message)] }) })
-  const { error, ms } = await timed(() => sendMessage(api, same, () => checking++))
+  const { error, ms } = await timed(() => sendMessage(api, same, { onChecking: () => checking++ }))
   assert.equal(error, undefined)
   assert.ok(ms > 20000, 'It goes on after 10 seconds because the agent works')
   assert.equal(checking, 1)
@@ -132,9 +133,7 @@ test('a message in the queue of the agent has arrived', async () => {
 test('sendMessage says "Delivery unknown" when the chat never shows it', async () => {
   for (const [name, state, thread, low, high] of [['the agent stopped', 'Idle', 't', 10000, 13000], ['a long turn', 'Working', 't', 60000, 63000], ['another chat', 'Working', 'other', 0, 1000]]) {
     const same = body()
-    // An equal prompt that waited in the queue before this send is not this one.
-    const { api, ids } = server({ message: pressed, chat: () => ({ state, thread, messages: [],
-      queued: [{ text: same.message, time: new Date(Date.now() - 120000).toISOString() }] }) })
+    const { api, ids } = server({ message: pressed, chat: () => ({ state, thread, messages: [] }) })
     const { error, ms } = await timed(() => sendMessage(api, same))
     assert.equal(error?.message, DELIVERY_UNKNOWN, name)
     assert.ok(ms >= low && ms <= high, `${name}: ${ms} ms`)
@@ -146,4 +145,60 @@ test('a chat that cannot be read does not end the check early', async () => {
   const same = body()
   const { api } = server({ message: pressed, chat: n => n < 15 ? lost() : { thread: 't', state: 'Idle', messages: [said(same.message)] } })
   assert.equal((await timed(() => sendMessage(api, same))).error, undefined)
+})
+
+test('an equal prompt that was there before the send is not this one', async () => {
+  const at = ms => new Date(Date.now() + ms).toISOString()
+  const cases = {
+    // Codex gives a queue entry no time.
+    'still in the Codex queue': [text => ({ queued: [{ text, time: null, kind: 'queued' }] }), text => ({ messages: [], queued: [{ text, time: null, kind: 'queued' }] })],
+    'left the Codex queue': [text => ({ queued: [{ text, time: null, kind: 'queued' }] }), text => ({ messages: [said(text)], queued: [] })],
+    'left the Claude queue with an earlier time': [text => ({ queued: [{ text, time: at(-120000) }] }), text => ({ messages: [{ ...said(text), time: at(-130000) }], queued: [] })],
+    'in the chat one second before': [text => ({ messages: [{ ...said(text), time: at(-1000) }] }), (text, first) => ({ messages: first.messages })],
+  }
+  for (const [name, [before, after]] of Object.entries(cases)) for (const arrives of [false, true]) {
+    const same = body()
+    let first
+    const { api } = server({ message: pressed,
+      before: () => first = { thread: 't', state: 'Working', messages: [], ...before(same.message) },
+      chat: () => { const data = after(same.message, first); return { thread: 't', state: 'Idle', ...data, messages: [...data.messages, ...arrives ? [said(same.message)] : []] } } })
+    const { error } = await timed(() => sendMessage(api, same))
+    assert.equal(error?.message, arrives ? undefined : DELIVERY_UNKNOWN, `${name}, ${arrives ? 'and this one arrives' : 'and this one does not'}`)
+  }
+})
+
+test('without the earlier chat an unconfirmed send stays unknown', async () => {
+  const same = body()
+  const { api } = server({ message: pressed, before: lost, chat: () => ({ thread: 't', state: 'Idle', messages: [said(same.message)] }) })
+  assert.equal((await timed(() => sendMessage(api, same))).error?.message, DELIVERY_UNKNOWN)
+  const clear = server({ message: () => ({ accepted: true }), before: lost })
+  assert.equal((await timed(() => sendMessage(clear.api, body()))).error, undefined)
+})
+
+test('the check says that it runs as soon as the reply is lost', async () => {
+  let checking = 0, first
+  const { api } = server({ message: lost, sends: () => { first ??= checking; return { entered: [], enteredSince: 0 } } })
+  await timed(() => postMessage(api, body(), { onChecking: () => checking++ }))
+  assert.deepEqual([first, checking], [1, 1])
+})
+
+test('a closed reply box ends the check, but never the send', async () => {
+  for (const message of [lost, pressed]) {
+    const life = new AbortController()
+    const { api, ids, counts } = server({ message, sends: () => ({ entered: [], enteredSince: 0, sending: true }), chat: () => ({ thread: 't', state: 'Working', messages: [] }) })
+    const { error, ms } = await timed(() => { setTimeout(() => life.abort(), 3000); return sendMessage(api, body(), { signal: life.signal }) })
+    assert.equal(error?.name, 'AbortError')
+    assert.ok(ms <= 5000, `${ms} ms`)
+    assert.equal(ids.length, 1)
+    assert.ok(counts.sends + counts.chat <= 4, 'No read follows the close')
+  }
+  // Closed while the post was open, and the server confirms the message.
+  const closed = new AbortController()
+  const { api } = server({ message: () => { closed.abort(); return { accepted: true } } })
+  assert.equal((await timed(() => sendMessage(api, body(), { signal: closed.signal }))).error, undefined)
+})
+
+test('no text says that a message of unknown delivery was not sent', () => {
+  assert.equal(apiMod.prefixedErrorText(new Error(DELIVERY_UNKNOWN), 'That did not send. '), DELIVERY_UNKNOWN)
+  assert.equal(apiMod.prefixedErrorText(new ApiError(409, 'Changed.'), 'That did not send. '), 'That did not send. Changed.')
 })

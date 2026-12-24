@@ -497,7 +497,7 @@ def _reviews(row, worker):
     """Whether this saved row links a reviewer to the worker. It gives the answer of review_links.reviewed_by(), and
     a test compares the two. Loading review_links costs more CPU than the rest of the prompt hook (B1656)."""
     return (isinstance(row, dict) and row.get('worker') == worker and row.get('cap') is not True
-            and not isinstance(row.get('saved_at'), (int, float))
+            and type(row.get('saved_at')) not in (int, float)
             and (row.get('worker_thread') is None or isinstance(row['worker_thread'], str))
             and isinstance(row.get('reviewer'), str) and re.fullmatch(r'%[0-9]+', row['reviewer']) is not None)
 

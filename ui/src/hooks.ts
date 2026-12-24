@@ -150,6 +150,15 @@ let focusHistory: HTMLElement[] = []
 function pruneFocusHistory() {
   focusHistory = focusHistory.filter(item => item.isConnected)
 }
+/** The signal of this mount, for work that must not go on after the component leaves. Read it in an event handler. */
+export function useLife() {
+  const life = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const controller = life.current = new AbortController()
+    return () => controller.abort()
+  }, [])
+  return useCallback(() => life.current!.signal, [])
+}
 let tracking = false
 /** Start the focus history. main.tsx calls it once; tests that do not call it get the plain opener only. */
 export function trackFocus() {

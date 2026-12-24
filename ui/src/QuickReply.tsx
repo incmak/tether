@@ -5,7 +5,7 @@ import { ArrowUp } from 'lucide-react'
 import { ApiError, askAnswerError, bridgeNoticeMatches, bridgeOf, bridgeReplyNotice, chatMessages, errorText, postAskAnswer, screenKeysFor } from './api'
 import type { Api, Approval, AskAnswer, AskBridge, Attention, BridgeNotice, ChatData, Choice, DialogAction, Pane, PromptAction } from './api'
 import { ChoiceDock } from './Dock'
-import { usePolling } from './hooks'
+import { useLife, usePolling } from './hooks'
 import { agentNames, agoSeconds, paneTitle } from './Sidebar'
 import { shownWorking } from './paneState'
 import { CHECKING, sendMessage } from './delivery'
@@ -28,6 +28,7 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
   const [checking, setChecking] = useState(false)
   const [replyNotice, setReplyNotice] = useState<BridgeNotice | null>(null)
   const writing = useRef(false)
+  const life = useLife()
   const input = useRef<HTMLTextAreaElement>(null)
   const focusedNotice = useRef<typeof replyNotice>(null)
   const focusOnOpen = useRef(focus)
@@ -70,13 +71,16 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
     if (!data || plan || error || disabled || writing.current) return false
     writing.current = true
     setBusy(true); setSendError('')
+    const signal = life()
     try {
       const thread = data.thread ?? null
-      if (path === 'message') await sendMessage(api, { session: pane.id, thread, message: text }, () => setChecking(true))
+      if (path === 'message') await sendMessage(api, { session: pane.id, thread, message: text }, { onChecking: () => setChecking(true), signal })
       else await api(path, { session: pane.id, thread, holdEpoch: data.holdEpoch, ...body })
+      if (signal.aborted) return true  // closed: this pane's reply can be open again with new text
       onSuccess(answered)
       return true
     } catch (failure) {
+      if (signal.aborted) return false
       if (failure instanceof ApiError && failure.status === 409) {
         setSendError(failure.hold || (screenKeys !== undefined && path === 'key') ? errorText(failure) : 'The chat changed. Check it, then try again.')
         await refresh()

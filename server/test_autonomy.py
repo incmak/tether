@@ -473,6 +473,7 @@ class Hook(Base):
         link = {'worker': '%7', 'reviewer': '%12', 'name': 'Fix'}
         stores = [[], [link], [dict(link, worker_thread='t', source=True, held=True)], [dict(link, cap=False)],
                   [dict(link, cap=True)], [dict(link, saved_at=1)], [dict(link, saved_at=4e9)], [dict(link, saved_at='x')],
+                  [dict(link, saved_at=True)],
                   [dict(link, worker='%8')], [dict(link, worker='%77')], [dict(link, reviewer=None)],
                   [dict(link, reviewer='gone')], [dict(link, worker_thread=5)], [None, 'x', {}, link], link, None,
                   [{'cap': True, 'worker': '%7', 'worker_thread': None, 'name': 'Fix', 'rounds': 3}, link]]
