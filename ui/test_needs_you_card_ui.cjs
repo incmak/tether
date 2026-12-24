@@ -179,8 +179,9 @@ async function main() {
     check('no page errors', pageErrors.length === 0, pageErrors.join('; '))
   } finally {
     if (page) await page.close().catch(() => {})
-    if (server) await new Promise(resolve => server.close(resolve))
+    // The browser goes first: server.close() waits for each socket that it still holds open.
     if (browser) await browser.close().catch(() => {})
+    if (server) await new Promise(resolve => server.close(resolve))
   }
   if (failed) process.exit(1)
 }

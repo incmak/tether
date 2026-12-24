@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict')
 const { mkdirSync, readFileSync } = require('node:fs')
 const http = require('node:http')
+const net = require('node:net')
 const { resolve } = require('node:path')
 const { gzipSync } = require('node:zlib')
 const { chromium } = require('playwright-core')
@@ -444,7 +445,7 @@ async function main() {
   const { createServer } = await import('vite')
   const evidence = process.env.TETHER_BROWSER_TEST_SHOTS || resolve(__dirname, '../.work-notes/2026-11-14-selkies-live')
   mkdirSync(evidence, { recursive: true })
-  let browser, server, liveServer, closedPort
+  let browser, server, liveServer, closedServer, closedPort
   // The live view has its own origin: a second server on another port stands in for Tether's live listener.
   liveServer = http.createServer((req, res) => {
     if (!req.url.startsWith('/browser/live/')) { res.statusCode = 404; res.end(); return }
@@ -467,7 +468,9 @@ async function main() {
   })
   await new Promise(done => liveServer.listen(0, '127.0.0.1', done))
   const livePort = liveServer.address().port
-  { const probe = http.createServer(); await new Promise(done => probe.listen(0, '127.0.0.1', done)); closedPort = probe.address().port; await new Promise(done => probe.close(done)) }
+  // A port that never answers. Hold it: another test could listen on a freed port while this one runs.
+  closedServer = net.createServer(socket => socket.destroy())
+  await new Promise(done => closedServer.listen(0, '127.0.0.1', done)); closedPort = closedServer.address().port
   const fixture = `
     import React from 'react'; import {createRoot} from 'react-dom/client';
     import '/chat/src/index.css';
@@ -911,6 +914,7 @@ async function main() {
     await browser?.close()
     await server?.close()
     liveServer?.close()
+    closedServer?.close()
   }
 }
 module.exports = { assertRetinaDesktop }

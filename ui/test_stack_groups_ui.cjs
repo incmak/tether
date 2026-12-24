@@ -186,6 +186,10 @@ async function mockStacks(page, { count = 1, theme, titles = TITLES, rejectColor
         for (const item of session) if (item.group === data.group) item.group = ''
         return json({ ok: true })
       }
+      case 'task-tree/close-plan': {
+        const pane = url.searchParams.get('pane')
+        return json({ plan: 'c'.repeat(64), task: { pane, name: pane, undo: true }, idle: [], working: [] })
+      }
       default: return json({})
     }
   })

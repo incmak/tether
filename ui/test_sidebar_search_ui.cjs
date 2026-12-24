@@ -14,6 +14,7 @@ const fixture = {
   'autonomy/review': emptyApiFixtures['autonomy/review'],
   reminders: emptyApiFixtures.reminders,
   undo: emptyApiFixtures.undo,
+  chat: { messages: [], state: 'Idle', busy: false, earlier: 0, writable: true, approval: null },
   sessions: { default_thread: null, sessions: [
     pane('%1', 'tether', 'Voice mode latency', { group: 'g1' }),
     pane('%2', 'tether', 'Backlog search', { agent: 'codex', worktree: 'b77-search' }),

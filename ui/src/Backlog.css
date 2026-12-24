@@ -65,7 +65,7 @@
 button.backlog-grip { position: relative; display: grid; place-items: center; flex: none; width: 16px; min-width: 0; height: 22px; min-height: 0; margin-left: -4px; padding: 0; border: 0; border-radius: 4px; background: none; color: var(--muted); cursor: grab; touch-action: none; }
 button.backlog-grip::before { content: ''; position: absolute; width: 40px; height: 40px; left: 50%; top: 50%; transform: translate(-50%, -50%); }
 @media (hover: hover) { button.backlog-grip:not(:disabled):hover { background: var(--hover); color: var(--text); } }
-.backlog-box { width: 20px; height: 20px; min-width: 20px; min-height: 20px; flex: none; margin: 1px 0 0; accent-color: var(--accent); cursor: pointer; }
+.backlog-box { width: 24px; height: 24px; min-width: 24px; min-height: 24px; flex: none; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .backlog-body { display: grid; gap: 6px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .backlog-text-line { font-weight: 500; color: var(--text); }
 .backlog-row.done .backlog-text-line { color: var(--muted); font-weight: 400; text-decoration: line-through; }
@@ -99,7 +99,7 @@ button.backlog-grip::before { content: ''; position: absolute; width: 40px; heig
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 1.6; font-variant-numeric: tabular-nums;
 }
 .backlog-tag > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-button.backlog-tag { min-height: 22px; cursor: pointer; }
+button.backlog-tag { min-height: 24px; cursor: pointer; }
 @media (hover: hover) { button.backlog-tag:not(:disabled):hover { background: var(--hover); color: var(--text); } }
 button.backlog-tag-open {
   border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
@@ -165,7 +165,6 @@ button.backlog-resize:focus-visible { outline: 2px solid var(--accent); outline-
 @media (pointer: coarse) {
   .backlog-row { padding: 12px 12px 10px; font-size: 15px; }
   .backlog-sheet input.backlog-input { font-size: 16px; }
-  .backlog-box { width: 20px; height: 20px; margin-top: 2px; }
   .backlog-actions .icon-button { width: 34px; height: 34px; }
   button.backlog-tag { padding-block: 2px; }
 }

@@ -28,7 +28,8 @@ export function ImageViewer({ image, close, notice, onAdd, onShow, onDetails, it
     onKeyDown={event => {
       if (event.altKey || event.ctrlKey || event.metaKey || (event.target as HTMLElement).closest('video, audio, .viewer-stage.zoomed')) return
       if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); event.stopPropagation(); move(event.key === 'ArrowLeft' ? -1 : 1) }
-      if (grouped && (event.key === 'Home' || event.key === 'End')) { event.preventDefault(); event.stopPropagation(); show(event.key === 'Home' ? 0 : items.length - 1) }
+      // In the error text, Home and End scroll the text.
+      if (grouped && !(event.target as HTMLElement).closest('.viewer-error') && (event.key === 'Home' || event.key === 'End')) { event.preventDefault(); event.stopPropagation(); show(event.key === 'Home' ? 0 : items.length - 1) }
     }}>{image && <ViewerContent image={image} close={close} onAdd={onAdd} onShow={onShow} onDetails={onDetails}
       move={move} index={grouped ? index : 0} total={grouped ? items.length : 1} items={grouped ? items : []} onSelect={onSelect} />}
     {image && notice}

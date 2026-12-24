@@ -1135,7 +1135,7 @@ test('tablet chat shares one bar, expands the composer, and widens the closed-pa
   await measureWhen(strip, ({ node }) => node.scrollLeft === 0)
   await strip.getByRole('tab').last().focus()
   await measureWhen(strip, ({ node }) => node.contains(document.activeElement) && node.scrollLeft > 0)
-  await visible(narrowChat.locator(':scope > .chat-header + .task-chips + .opened-by'))
+  await visible(narrowChat.locator(':scope > .chat-header + .task-chip-row + .opened-by'))
   assert.deepEqual(narrow.errors, [])
   await context.close()
 })

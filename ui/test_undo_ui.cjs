@@ -129,6 +129,7 @@ async function main() {
       return route.abort('blockedbyclient')
     })
     await page.addInitScript(() => {
+      if (window !== window.top) return // a sandboxed frame has no localStorage
       if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('off'))
       localStorage.clear()
       localStorage.setItem('tmux-chat.prefs.synced', '1')

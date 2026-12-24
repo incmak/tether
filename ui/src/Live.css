@@ -206,7 +206,7 @@
   .live-center:has(.live-problem) .live-status { font-size: 12px; line-height: 1.25; }
   .live-problem { font-size: 13px; line-height: 1.25; }
   .live[data-asking="true"] .live-center .live-orb { display: none; }
-  .live[data-asking="true"] .live-approval { max-height: calc(100cqh - 220px); }
+  .live[data-asking="true"] .live-approval { max-height: calc(100cqh - 268px); }
   .live[data-asking="true"] .live-approval small { display: none; }
   .live-window .live-stage { gap: 6px; }
   .live-window .live-center .live-orb { --orb: 72px; }

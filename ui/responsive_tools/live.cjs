@@ -77,7 +77,7 @@ async function main() {
   page.on('pageerror',error=>errors.push(error.message))
   await page.emulateMedia({reducedMotion:'reduce',colorScheme:'light'})
   await page.routeWebSocket('**/*',socket=>socket.close())
-  let detailMode='ok', trustMode='untrusted', terminalMode='ok'
+  let detailMode='ok', trustMode='untrusted', terminalMode='ok', terminalHeld, releaseTerminal
   const prefs = prefsStore()
   await page.route('**/*',async route=>{
    const req=route.request(),url=new URL(req.url())
@@ -97,7 +97,7 @@ async function main() {
     if(req.method()!=='GET')return route.fulfill({json:{ok:true,state:'stopped'}})
     return route.fulfill({json:fixture[endpoint]||{}})
    }
-   if(url.pathname.startsWith('/terminal/live/')&&!url.searchParams.has('arg')){if(terminalMode==='loading')await new Promise(resolve=>setTimeout(resolve,900));if(terminalMode==='down')return route.fulfill({status:503,body:'fixture terminal unavailable'})}
+   if(url.pathname.startsWith('/terminal/live/')){if(terminalMode==='loading')await terminalHeld;if(terminalMode==='down')return route.fulfill({status:503,json:{error:'The live terminal is not running.'}})}
    if(url.pathname.startsWith('/terminal/live/'))return route.fulfill({contentType:'text/html',body:'<!doctype html><html><body><pre>fixture terminal</pre></body></html>'})
    if(url.pathname.endsWith('/sw.js'))return route.fulfill({status:404,body:''})
    if(url.origin===origin&&url.pathname.startsWith('/chat/'))return route.continue()
@@ -156,8 +156,8 @@ async function main() {
    await shot(`live-full-${width}`);await fit('.live',`${width} Live full fits`);await audit('.live',`${width} Live full controls fit`);await voiceFits(`${width} full voice stays between header and approval`)
    if(width===1440){await page.locator('.live-problem').evaluate(el=>{el.textContent='The voice connection closed. Using the basic voice instead.'});await voiceFits('1440 recoverable voice fallback');await shot('live-recoverable-1440')}
    await page.getByRole('button',{name:'End Live mode'}).click();await page.getByRole('button',{name:'Terminals',exact:true}).click();await page.locator('.live-terminal-wrap').waitFor();await shot(`terminals-${width}`);await fit('.live-terminal-wrap',`${width} terminal fits`)
-   await page.getByRole('button',{name:'Chats',exact:true}).click();terminalMode='loading';await page.getByRole('button',{name:'Terminals',exact:true}).click();await page.getByText('Connecting to the terminal…',{exact:true}).waitFor();await shot(`terminals-connecting-${width}`);await fit('.live-terminal-empty',`${width} terminal connecting fits`);await page.locator('.live-terminal-wrap').waitFor()
-   await page.getByRole('button',{name:'Chats',exact:true}).click();terminalMode='down';await page.getByRole('button',{name:'Terminals',exact:true}).click();await page.getByText('The live terminal is not running.',{exact:true}).waitFor();await shot(`terminals-down-${width}`);await fit('.live-terminal-empty',`${width} terminal down fits`);await audit('.live-terminal-empty',`${width} terminal error controls fit`);terminalMode='ok';await page.locator('.live-terminal-empty').getByRole('button',{name:'Try again',exact:true}).click();await page.locator('.live-terminal-wrap').waitFor();await shot(`terminals-retry-${width}`);check(`${width} terminal retry reconnects`,true)
+   await page.getByRole('button',{name:'Chats',exact:true}).click();terminalHeld=new Promise(resolve=>{releaseTerminal=resolve});terminalMode='loading';await page.getByRole('button',{name:'Terminals',exact:true}).click();await page.getByText('Connecting to the terminal…',{exact:true}).waitFor();await shot(`terminals-connecting-${width}`);await fit('.live-terminal-wrap',`${width} terminal connecting fits`);releaseTerminal();await page.locator('.live-terminal-wrap').waitFor()
+   await page.getByRole('button',{name:'Chats',exact:true}).click();terminalMode='down';await page.getByRole('button',{name:'Terminals',exact:true}).click();await page.getByText('Could not connect to the terminal.',{exact:true}).waitFor();await shot(`terminals-down-${width}`);await fit('.live-terminal-empty',`${width} terminal down fits`);await audit('.live-terminal-empty',`${width} terminal error controls fit`);terminalMode='ok';await page.locator('.live-terminal-empty').getByRole('button',{name:'Try again',exact:true}).click();await page.locator('.live-terminal-wrap').waitFor();await shot(`terminals-retry-${width}`);check(`${width} terminal retry reconnects`,true)
    if(width===320){const saved=fixture.sessions;fixture.sessions={sessions:[],default_thread:null};await page.goto(`${origin}/chat/`);await page.getByRole('button',{name:'Terminals',exact:true}).click();await page.getByRole('heading',{name:'No chat is open',exact:true}).waitFor();await shot('terminals-empty-320');await fit('.home-blank','320 empty terminal fits');await page.getByRole('button',{name:'Choose a chat',exact:true}).click();check('320 empty terminal opens chat chooser',await page.locator('dialog.drawer[open]').count()===1);await page.keyboard.press('Escape');fixture.sessions=saved}
   }
   check('no page errors',errors.length===0,errors.join('; '))

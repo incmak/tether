@@ -54,6 +54,7 @@ const fixture = {
   reminders: emptyApiFixtures.reminders,
   undo: emptyApiFixtures.undo,
   sessions: { sessions: [], default_thread: null },
+  chat: { messages: [], state: 'Idle', busy: false, earlier: 0, writable: true, approval: null },
   footer: { observed: false, notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, 'codex-runs': { pane: '', running: 0, runs: [] },

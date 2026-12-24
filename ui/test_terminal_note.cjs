@@ -209,7 +209,9 @@ async function main() {
     await chip.waitFor({ state: 'detached' })
     await queue.waitFor()
     assert.deepEqual((await readPending()).map(item => item.text), ['Next prompt'])
-    assert.deepEqual(writes, [['message', { session: pane.id, thread, message: 'Next prompt' }]])
+    const [[endpoint, { send, ...message }], ...others] = writes
+    assert.match(send, /^[0-9a-f-]{36}$/, 'the send carries its own id, for the delivery check')
+    assert.deepEqual([[endpoint, message], ...others], [['message', { session: pane.id, thread, message: 'Next prompt' }]])
     console.log('Codex /status fast also shows a note. Dismiss, new chat activity, a late record, and a new send remove notes')
 
     const start = Date.now()

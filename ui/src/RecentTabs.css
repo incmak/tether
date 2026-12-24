@@ -255,7 +255,7 @@
 .recent-tab-label.single-line { display: flex; align-items: center; line-height: 1.25; }
 .recent-tab-label small {
   color: var(--muted);
-  font-size: 10.5px;
+  font-size: 11px;
   line-height: 1.2;
   font-weight: 400;
   overflow: hidden;
