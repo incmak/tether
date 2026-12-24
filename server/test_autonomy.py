@@ -12,12 +12,14 @@ from types import SimpleNamespace
 from unittest import mock
 
 import autonomy
+import autonomy_setup
 import advisor
 import approval
 import audit
 import codex_level
 import decisions
 import lessons
+import lessons_check
 import paths
 import projects
 import review_links
@@ -428,9 +430,10 @@ class Hook(Base):
         for agent in ('claude', 'codex'):
             for linked, broken in ((None, False), ({'%7': ['%12']}, False), ({'%8': ['%12']}, False), (None, True)):
                 with self.subTest(agent=agent, linked=linked, broken=broken):
-                    found = mock.Mock(side_effect=OSError('store')) if broken else mock.Mock(return_value=linked or {})
-                    with mock.patch.object(review_links, 'reviewed_by', found):
-                        out = json.loads(autonomy.hook_output({'cwd': '/work'}, env, tmux, agent=agent))
+                    review_links.FILE.parent.mkdir(parents=True, exist_ok=True)
+                    review_links.FILE.write_text('[{' if broken else json.dumps(
+                        [{'worker': worker, 'reviewer': names[0]} for worker, names in (linked or {}).items()]))
+                    out = json.loads(autonomy.hook_output({'cwd': '/work'}, env, tmux, agent=agent))
                     text = out['hookSpecificOutput']['additionalContext']
                     self.assertEqual(autonomy.REVIEW_DONE in text, linked == {'%7': ['%12']})
         # The real store: a saved link to this pane gives the line.
@@ -463,6 +466,38 @@ class Hook(Base):
         self.assertEqual(shown.returncode, 0)
         self.assertEqual(shown.stdout, autonomy.rules(autonomy.resolve()) + '\n\n' +
                          autonomy.reviewer_rules(reviewers()) + '\n')
+
+
+    def test_the_review_line_agrees_with_review_links(self):
+        """B1656: the hook reads the link rows itself, because loading review_links slows every prompt."""
+        link = {'worker': '%7', 'reviewer': '%12', 'name': 'Fix'}
+        stores = [[], [link], [dict(link, worker_thread='t', source=True, held=True)], [dict(link, cap=False)],
+                  [dict(link, cap=True)], [dict(link, saved_at=1)], [dict(link, saved_at=4e9)], [dict(link, saved_at='x')],
+                  [dict(link, worker='%8')], [dict(link, worker='%77')], [dict(link, reviewer=None)],
+                  [dict(link, reviewer='gone')], [dict(link, worker_thread=5)], [None, 'x', {}, link], link, None,
+                  [{'cap': True, 'worker': '%7', 'worker_thread': None, 'name': 'Fix', 'rounds': 3}, link]]
+        review_links.FILE.parent.mkdir(parents=True, exist_ok=True)
+        seen = set()
+        for rows in stores:
+            with self.subTest(rows=rows):
+                review_links.FILE.write_text(json.dumps(rows))
+                expected = '%7' in review_links.reviewed_by()
+                self.assertEqual(autonomy.review_line('%7'), [autonomy.REVIEW_DONE] if expected else [])
+                seen.add(expected)
+        self.assertEqual(seen, {True, False})
+
+    def test_the_prompt_hook_loads_no_web_or_terminal_code(self):
+        """B1656: every prompt waits for this process. approval alone loads aiohttp through pywebpush."""
+        code = ('import json, sys, autonomy; autonomy.hook_output({"cwd": "/work", "prompt": "hi"}); '
+                'print(json.dumps(sorted(sys.modules)))')
+        env = dict(os.environ, MOBILE_TMUX_CONFIG=str(paths.CONFIG), TETHER_HOME=str(paths.TETHER),
+                   MOBILE_TMUX_TMUX='/bin/false', TMUX='/fixture', TMUX_PANE='%7')
+        done = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, env=env, timeout=10,
+                              cwd=Path(autonomy.__file__).parent, check=True)
+        loaded = set(json.loads(done.stdout))
+        self.assertIn('codex_level', loaded)
+        self.assertEqual(loaded & {'approval', 'push', 'pywebpush', 'aiohttp', 'delegate', 'review_links',
+                                   'terminal_input', 'autonomy_setup', 'lessons_check'}, set())
 
 
 class Http(Base):
@@ -498,7 +533,7 @@ class Http(Base):
                     ({'action': 'ping-off'}, 'disable_ping', ()),
                     ({'action': 'ping-test'}, 'test_ping', ())):
                 with self.subTest(action=body['action']), mock.patch.object(
-                        autonomy.autonomy_setup, function, return_value={'ok': True, 'code': 0, 'detail': ''}) as action:
+                        autonomy_setup, function, return_value={'ok': True, 'code': 0, 'detail': ''}) as action:
                     handler = Handler(route, body)
                     autonomy.post(handler)
                     action.assert_called_once_with(*args)
@@ -511,7 +546,7 @@ class Http(Base):
         for action, function in (('hook', 'install_hook'), ('ping', 'save_ping'),
                                  ('ping-off', 'disable_ping'), ('ping-test', 'test_ping')):
             with self.subTest(action=action), mock.patch.object(
-                    autonomy.autonomy_setup, function, side_effect=ValueError('Specific reason.')):
+                    autonomy_setup, function, side_effect=ValueError('Specific reason.')):
                 handler = Handler(autonomy.PATH + '/setup', {'action': action})
                 autonomy.post(handler)
                 self.assertEqual((handler.status, handler.body), (400, {'error': 'Specific reason.'}))
@@ -596,7 +631,7 @@ class Http(Base):
         self.assertEqual(handler.body['catalog']['claude']['latest']['name'], 'Fable 5.2')
         self.assertEqual(handler.body['latest'], {'claude': 'Fable 5.2', 'codex': None})
         self.assertEqual(handler.body['efforts'], ['low', 'medium', 'high', 'xhigh', 'max'])
-        self.assertEqual(handler.body['models'], {'claude': [{'slug': s, 'name': n} for s, n in autonomy.delegate.CLAUDE_MODELS], 'codex': []})
+        self.assertEqual(handler.body['models'], {'claude': [{'slug': s, 'name': n} for s, n in autonomy.model_catalog.CLAUDE_MODELS], 'codex': []})
         handler = Handler(body={'level': 4})
         autonomy.post(handler)
         self.assertEqual((handler.status, handler.body['global']), (200, 4))
@@ -1044,8 +1079,8 @@ class Learning(Base):
     def test_review_check_get_fallback_and_post_without_passkey(self):
         route = autonomy.PATH + '/review'
         running = {'state': 'running', 'advice': {}}
-        with mock.patch.object(autonomy.lessons_check, 'status', return_value=running), \
-                mock.patch.object(autonomy.lessons_check, 'start', return_value=running) as start, \
+        with mock.patch.object(lessons_check, 'status', return_value=running), \
+                mock.patch.object(lessons_check, 'start', return_value=running) as start, \
                 mock.patch.object(approval, 'require') as require:
             handler = Handler(route, {'action': 'check'})
             autonomy.post(handler)
@@ -1056,16 +1091,16 @@ class Learning(Base):
             autonomy.get(shown)
             self.assertEqual(shown.body, handler.body)
         for error in (OSError('bad cache'), ValueError('invalid'), RuntimeError('unexpected')):
-            with mock.patch.object(autonomy.lessons_check, 'status', side_effect=error):
+            with mock.patch.object(lessons_check, 'status', side_effect=error):
                 handler = Handler(route)
                 autonomy.get(handler)
                 self.assertEqual((handler.status, handler.body['check']), (200, {'state': 'idle'}))
 
     def test_review_check_conflict_and_disabled_advisor(self):
-        for message, code in ((autonomy.lessons_check.BUSY, 409),
+        for message, code in ((lessons_check.BUSY, 409),
                               ('Turn on the advisor in Settings › Agents & roles first.', 400),
                               ('There are no lessons to check.', 400)):
-            with mock.patch.object(autonomy.lessons_check, 'start', side_effect=ValueError(message)):
+            with mock.patch.object(lessons_check, 'start', side_effect=ValueError(message)):
                 handler = Handler(autonomy.PATH + '/review', {'action': 'check'})
                 autonomy.post(handler)
                 self.assertEqual((handler.status, handler.body), (code, {'error': message}))

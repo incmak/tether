@@ -5,7 +5,6 @@ import os
 import threading
 
 import codex_level
-import delegate
 import paths
 import model_catalog
 
@@ -55,10 +54,10 @@ def valid_choice(agent, model, effort, *, signin=None, check_catalog=True):
         if any(row['slug'] == model and (row.get('available') is False or row.get('access') == 'checking') for row in rows):
             return False
         return (model in ('latest', *(row['slug'] for row in rows),
-                         *(slug for slug, _ in delegate.CLAUDE_MODELS))
-                and effort in ('auto', *delegate.EFFORTS))
+                         *(slug for slug, _ in model_catalog.CLAUDE_MODELS))
+                and effort in ('auto', *model_catalog.EFFORTS))
     if agent == 'antigravity':
-        if effort not in ('auto', *delegate.EFFORTS):
+        if effort not in ('auto', *model_catalog.EFFORTS):
             return False
         if not check_catalog or model in ('auto', 'latest'):
             return True
