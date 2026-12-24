@@ -10,3 +10,5 @@ the hints on the left. While a draft is typed, the label is the whole row.
 - `send-draft`, `send-sent`: the message `Reply with the single word OK.` in the box, and the screen after Enter.
 
 The model name `probe-1` belongs to the probe. The probe folders were replaced with `/tmp/wsample00` (same width).
+
+`popup-*`: the `/model`, `/status` and `@sam` popups open, in Plan mode at 120 columns. `popup-normal-*`: the same in normal mode.

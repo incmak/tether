@@ -4021,7 +4021,7 @@ def _idle_status_rows(agent, screen, folders, repo, branch, width, *, codex_box=
     if end is None:
         end = composer_end
     below = [row for row in lines[end + 1:] if row]
-    if any(CODEX_QUEUE_HINT.match(row) or INTERRUPT_CUT.fullmatch(row.strip()) for row in below):
+    if any(CODEX_QUEUE_HINT.match(codex_without_plan(row)) or INTERRUPT_CUT.fullmatch(row.strip()) for row in below):
         return False
     below = [row[2:] for row in below]
     if lines[start].startswith('»') and below and below[0] == 'U L T R A':
@@ -4198,9 +4198,17 @@ def claude_replying(entry, styled, run=subprocess.run):
 CODEX_QUEUE_HINT = re.compile(r'^  tab to queue message(?=\s{2,}⚠|$)')
 # Codex 0.177.3 and 0.180.0 put the label on the right, with the warnings after it, and one space can be all that
 # separates it from the hint (rust-v0.177.3 passive_hints.rs; fixtures codex_*_plan_mode/; B1699). While a draft is
-# typed the label is the whole row. Earlier versions join it to the hint with " · ".
-CODEX_PLAN_MODE = re.compile(r'(?: +·)? +Plan mode(?: \([^)]*to cycle\))?'
-                             r'(?: · ⚠ \d+ (?:warnings? · f2 to view|· f2)$|(?=\s{2,}⚠|$))')
+# typed the label is alone, with its cycle hint or a warning. Earlier versions join it to the hint with " · ".
+_PLAN_LABEL = r'Plan mode(?: \([^)]*to cycle\))?'
+_PLAN_WARNING = r' · ⚠ \d+ (?:warnings? · f2 to view|· f2)'
+CODEX_PLAN_MODE = re.compile(rf'(?<=\S) · {_PLAN_LABEL}(?=\s{{2,}}⚠|$)'  # joined to the hint
+                             rf'|^  {_PLAN_LABEL}(?=\s{{2,}}⚠|$)'  # joined, the whole hint
+                             rf'|(?<=[^ ·]) +{_PLAN_LABEL}(?:{_PLAN_WARNING})?$'  # on the right of a hint
+                             r'|^ {3,}Plan mode \([^)]*to cycle\)$'  # alone on the right
+                             rf'|^ {{2,}}{_PLAN_LABEL}{_PLAN_WARNING}$')
+# Alone and bare on the right, the label is all that an open popup or a disabled composer leaves on the hint row.
+# It proves nothing, so codex_input_box reads the row as blank.
+CODEX_PLAN_BARE = re.compile(r'^ {3,}Plan mode$')
 
 
 def codex_without_plan(row):
@@ -4932,6 +4940,8 @@ def codex_input_box(lines, start, end, *, slash_menu=False, width=None):
     rows = [line.rstrip() for line in lines[end + 1:] if line.strip()]
     if lines[start].startswith('»') and rows and rows[0].strip() == 'U L T R A':
         rows = rows[1:]
+    if rows and CODEX_PLAN_BARE.match(rows[-1]):
+        rows = rows[:-1]
     if not all(CODEX_FOOTER_INDENT.match(row) for row in rows):
         return False
     rest = [row.strip() for row in rows]
@@ -5369,9 +5379,7 @@ class _DraftRows(list):
 _CODEX_WARNINGS_ONLY = re.compile(r'^\s+⚠ \d+ (?:warnings? · f2 to view|· f2)$')
 # When Codex knows the terminal's colors, tmux writes each text color and fill as its own code after bold, dim or reset.
 _SGR_COLOURS = r'(?:\x1b\[[34]8;(?:5;\d+|2;\d+;\d+;\d+)m)*'
-# A bold key, or the magenta Plan mode label: a typed draft in Plan mode leaves no key on the row (B1699).
-_CODEX_STYLED_HINT = re.compile(r'\x1b\[(?:\d+;)*1(?:;\d+)*m' + _SGR_COLOURS + r'(?:\?|←|tab|f2)\x1b\['
-                                r'|\x1b\[(?:35|38;5;5)mPlan mode\x1b\[')
+_CODEX_STYLED_HINT = re.compile(r'\x1b\[(?:\d+;)*1(?:;\d+)*m' + _SGR_COLOURS + r'(?:\?|←|tab|f2|shift\+tab)\x1b\[')
 _CODEX_STYLED_PROMPT = re.compile(r'^\x1b\[1m(?:\x1b\[[0-9;]*m)*›\x1b\[0m' + _SGR_COLOURS + ' ')
 _CODEX_HIDDEN_ROWS = re.compile(r'\x1b\[(?:\d+;)*2(?:;\d+)*m([↑↓])(?:\x1b\[[0-9;]*m)?' + _SGR_COLOURS + r'\s*$')
 

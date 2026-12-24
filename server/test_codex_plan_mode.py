@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from own_time import own_time
 
+import model_picker
 import terminal_input
 from test_codex_0177_draft import CODEX
 from test_codex_no_hint import Screen, cursor, plain
@@ -85,11 +86,47 @@ class CodexPlanModeTest(unittest.TestCase):
         self.assertEqual(plain(before)[-1], '  ← for agents                Plan mode')
         for row in ('  ← for agentsPlan mode', '  ← for agents Plan mode x', '  ← for agents x Plan mode',
                     '  ← for agents     Plan model', '  for agents      Plan mode',
-                    '  ← for agents     Plan mode · ⚠ warning · f2', '  ← for agents     Plan mode ⚠1'):
+                    '  ← for agents     Plan mode · ⚠ warning · f2', '  ← for agents     Plan mode ⚠1',
+                    ' \x1b[38;5;5mPlan mode\x1b[39m', '  · \x1b[38;5;5mPlan mode\x1b[39m', ' · \x1b[38;5;5mPlan mode\x1b[39m',
+                    '  \x1b[1m←\x1b[0m for agents   ·   \x1b[38;5;5mPlan mode\x1b[39m',
+                    '  \x1b[1m←\x1b[0m for agents  \x1b[38;5;5mPlan mode\x1b[39m  ⚠ 1 · f2',
+                    '                \x1b[38;5;5mPlan mode\x1b[39m'):  # bare: a popup or a disabled composer
             with self.subTest(row=row):
                 with self.assertRaises(RuntimeError):
                     self.send('0.180.0', 40, before=with_last_row(before, row))
                 self.assertEqual((self.keys, self.pasted), ([], False))
+
+    def verdicts(self, screen):
+        lines, styled = plain(screen), screen.split('\n')
+        start = max(index for index, line in enumerate(lines) if line.startswith('›'))
+        return (terminal_input.codex_composer_row(lines, 120),
+                *(terminal_input._codex_draft_end(lines, styled, start, width=120, cursor=cursor(screen, 120), menu=menu)
+                  is not None for menu in (False, True, 'command', 'arguments', 'after-space')),
+                terminal_input.codex_input_box(lines, start, start + 1, slash_menu=True, width=120))
+
+    def test_an_open_popup_reads_as_it_does_in_normal_mode(self):
+        for version in VERSIONS:
+            for name in ('model', 'status', 'at'):
+                with self.subTest(version=version, popup=name):
+                    screen = load(version, f'popup-{name}', 120)
+                    self.assertEqual(plain(screen)[-1].strip(), 'Plan mode')
+                    plan = self.verdicts(screen)
+                    self.assertEqual(plan[1:], self.verdicts(load(version, f'popup-normal-{name}', 120))[1:])
+                    if name == 'at':
+                        self.assertEqual(plan[:-1], (None, False, False, False, False, False))
+
+    def test_the_model_picker_types_nothing_in_plan_mode(self):
+        for version in VERSIONS:
+            for width in (40, 120):
+                with self.subTest(version=version, width=width):
+                    run = Screen(load(version, 'idle', width), width)
+                    with patch.object(model_picker, 'close'), \
+                            patch.object(terminal_input, 'verify'), \
+                            patch.object(terminal_input, 'live_status', return_value={'state': 'Idle'}), \
+                            patch.object(terminal_input, 'empty_prompt'), \
+                            self.assertRaisesRegex(model_picker.PickerError, 'Plan mode'):
+                        model_picker.open_picker(dict(CODEX, agent_version=version), run)
+                    self.assertEqual((run.keys, run.pasted), ([], False))
 
     def test_typed_text_that_spells_the_label_is_not_a_footer(self):
         for version in VERSIONS:
@@ -113,6 +150,8 @@ class CodexPlanModeTest(unittest.TestCase):
                 with self.subTest(version=version, width=width):
                     footer = plain(load(version, 'busydraft', width))[-1]
                     self.assertTrue(terminal_input.codex_screen_working('› words\n\n' + footer))
+                    rows = ['  Worked for 5s • 12:00', '', '› words', '', '  GPT-6.2-Sol medium · ~/x · Context 0% used', footer]
+                    self.assertFalse(terminal_input._idle_status_rows('codex', '\n'.join(rows), set(), 'x', 'main', 120))
 
 
 if __name__ == '__main__':
