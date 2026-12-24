@@ -1420,7 +1420,7 @@ function App() {
   } : null
   const removeFromRecent = (id: string) => {
     // Read the chips on screen: Tab row mode has its own group, which leaves out tabs the row already shows.
-    const recentStrip = () => document.querySelector<HTMLElement>('#recent-tabs, .recent-inline > .recent-tabs')
+    const recentStrip = () => document.querySelector<HTMLElement>('#recent-tabs, .recent-inline:not([data-cramped="true"]) > .recent-tabs')
     const list = [...recentStrip()?.querySelectorAll<HTMLElement>('.recent-open') ?? []].map(chip => chip.dataset.recentPane)
     const idx = list.indexOf(id)
     const nextId = idx >= 0 ? (list[idx + 1] ?? list[idx - 1]) : undefined

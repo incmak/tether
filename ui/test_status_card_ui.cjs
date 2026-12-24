@@ -133,7 +133,7 @@ async function main() {
       await card.waitFor()
     }
     // The bar measures in an animation frame and React paints after it: wait for this row's text, not for a frame.
-    const exactly = text => new RegExp(`^${text}$`)
+    const exactly = text => new RegExp(`^${text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`)
     const showsMineBarAt = async (id, text) => {
       const scroll = live('section.chat-panel[data-pane="%1"] .chat-scroll')
       await scroll.evaluate(async (node, id) => {
