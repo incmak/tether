@@ -3941,6 +3941,7 @@ def _idle_status_rows(agent, screen, folders, repo, branch, width, *, codex_box=
     else:
         start, end = max(i for i, row in enumerate(lines) if row.startswith('›')), None
     composer_end = _codex_composer_end(lines, start, width)
+    blank_hint = codex_blank_hint(lines, start, composer_end, width)
     lines = codex_unframed(lines, start, width)
     above = [row for row in lines[:start] if row]
     for _ in range(2):  # The usage notice and the background row can each sit above the composer.
@@ -3967,9 +3968,9 @@ def _idle_status_rows(agent, screen, folders, repo, branch, width, *, codex_box=
         below.pop(0)
     # The final hint row was verified by the composer reader. Validate the preceding model and fields,
     # allowing Codex to break a path at '/' or '-' or wrap a field between words.
-    if len(below) <= 1:
+    status_rows = below if blank_hint else below[:-1]
+    if not status_rows:
         return True
-    status_rows = below[:-1]
     # Codex can clip its third native status row at a separator. Require the exact layout seen at the pane width.
     if (len(status_rows) == 3 and status_rows[-1].endswith(' ·…')
             and _terminal_columns(status_rows[-1]) + 5 == width):
@@ -4144,6 +4145,8 @@ def codex_composer_row(lines, width=None):
     if codex_frame_state(lines, start, width) is None:
         return None  # a rule that is not the exact frame, or one that does not span the pane
     end = _codex_composer_end(lines, start, width)
+    if codex_blank_hint(lines, start, end, width):
+        return start if codex_input_box(lines, start, end, width=width) else None
     lines = _codex_hint_mapped(codex_unframed(lines, start, width), end)
     return start if codex_input_box(lines, start, end) else None
 
@@ -4722,13 +4725,28 @@ CODEX_HINT_ROW = re.compile(rf'^{CODEX_HINT}(?:\s+·\s+{CODEX_HINT})*'
                             r'(?:\s{2,}⚠\s+\d+\s+(?:warnings?\s+·\s+f2\s+to\s+view|·\s+f2))?$')
 
 
+def codex_blank_hint(lines, start, end, width=None):
+    """True when Codex left its hint row blank (B1669): the exact frame closes at end, footer rows follow it without a
+    gap, and only the last row of the screen is blank. Codex 0.177.3 and 0.180.0 draw this for a draft in an idle tab
+    with no warnings (chat_composer.rs: a passive mode draws no left hint). Typed rows cannot look like it: Codex
+    indents them, so they never close the frame. Any other hint ("ctrl+c again to quit") fills that last row.
+    An open "/", "@" or "$" menu blanks the hint too, and there Enter picks the menu's row. Codex draws the menu
+    against the top rule, so the row above that rule must be blank."""
+    frame = codex_frame(lines, start, width)
+    return (frame is not None and frame[1] == end and len(lines) > end + 2 and not lines[-1].strip()
+            and not (frame[0] and lines[frame[0] - 1].strip())
+            and all(row.strip() for row in lines[end + 1:-1]))
+
+
 def codex_input_box(lines, start, end, *, slash_menu=False, width=None):
     """True when the Codex input ends at a blank line and only Codex's own footer follows: an optional status block
-    that starts with the model row or the Ultra banner, and the hint row last. The slash menu can hide the hint.
+    that starts with the model row or the Ultra banner, and the hint row last. The slash menu can hide the hint, and
+    the hint row can be blank below a framed draft (codex_blank_hint).
     Codex 0.177.3 can draw the blank padding rows above and below the input as rules (codex_frame_state); width is
     the measured pane width those rules must span."""
     if codex_frame_state(lines, start, width) is None:
         return False
+    blank_hint = codex_blank_hint(lines, start, end, width)
     lines = codex_unframed(lines, start, width)
     if end >= len(lines):
         return slash_menu
@@ -4744,7 +4762,7 @@ def codex_input_box(lines, start, end, *, slash_menu=False, width=None):
         return False
     if rest and CODEX_HINT_ROW.fullmatch(rest[-1]):
         rest.pop()
-    elif not slash_menu:
+    elif not slash_menu and not (blank_hint and rest):
         return False
     return not rest or (CODEX_STATUS_START.match(rest[0]) is not None
                         and not any(NUMBERED_ITEM.match(row) for row in rest[1:]))
@@ -5191,6 +5209,8 @@ def _codex_draft_end(lines, styled, start, *, read_only=False, width=None):
     frame = codex_frame_state(lines, start, width)
     if frame is None:
         return None
+    if frame and width is not None and codex_blank_hint(lines, start, frame[1], width):
+        return frame[1] if codex_input_box(lines, start, frame[1], width=width) else None
     lines = codex_unframed(lines, start, width)
     last = next((index for index in range(len(lines) - 1, start, -1) if lines[index].strip()), start)
     end = frame[1] if frame else next((index for index in range(last - 1, start, -1) if not lines[index].strip()), start)

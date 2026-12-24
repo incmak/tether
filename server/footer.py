@@ -10,7 +10,7 @@ import codex_efforts
 from model_picker import codex_effort_id
 from choice_state import claude_question_open, terminal_columns
 from terminal_input import (ANSI_SGR, CLAUDE_SHELL_HINT, _codex_composer_end, claude_input_box_bottom, claude_shell_row,
-                            codex_composer_row, codex_unframed, dim_prompt_text)
+                            codex_blank_hint, codex_composer_row, codex_unframed, dim_prompt_text)
 
 RULE = re.compile(r'^─+')
 EFFORT = re.compile(r'[○◔◐◕●]\s*(low|medium|high|xhigh|max)\b', re.I)
@@ -46,8 +46,10 @@ def codex_screen(screen):
     lines = ANSI_SGR.sub('', screen).splitlines()
     if (start := codex_composer_row(lines)) is not None:
         end = _codex_composer_end(lines, start)
+        blank_hint = codex_blank_hint(lines, start, end)
         lines = codex_unframed(lines, start)
-        status = [line.strip() for line in lines[end + 1:] if line.strip()][:-1]
+        status = [line.strip() for line in lines[end + 1:] if line.strip()]
+        status = status if blank_hint else status[:-1]
         if len(status) > 1 and CODEX_MODEL.match(status[0]):
             # A verified composer footer can wrap the context field onto another physical row.
             lines = [*lines[:end], ' '.join(status)]

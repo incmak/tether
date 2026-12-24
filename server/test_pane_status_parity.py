@@ -91,6 +91,8 @@ def fingerprints():
                                                    # B1181's Codex 0.180.0 wrapped drafts: test_codex_unchecked_draft
                                                    # checks them.
                                                    'codex_0.180.0_draft',
+                                                   # B1669's drafts with no hint row: test_codex_no_hint checks them.
+                                                   'codex_0.177.3_no_hint', 'codex_0.180.0_no_hint',
                                                    # B1170's Codex 0.144.1 trust card (synthesised from its snapshot):
                                                    # test_codex_trust_card checks it.
                                                    'codex_0.144.1_trust',

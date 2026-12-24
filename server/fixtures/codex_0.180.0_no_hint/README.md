@@ -1,0 +1,16 @@
+# Codex 0.180.0 drafts with no hint row
+
+These screens came from Codex 0.180.0 TUI panes in a private tmux on Linux (B1669). The last number is the pane width.
+
+An idle tab with a draft and no warnings leaves the footer's hint row blank. The status block is then the last text
+on the screen. The files keep that blank last row, so do not strip their end.
+
+- `one-row`, `two-rows`: a pasted draft before Enter. `two-rows` is the `two-rows-120` message of `codex_0.177.3_draft`.
+- `lookalike`: a typed rule and a typed status row. Codex indents both inside its own rules.
+- `wrapped-status`: a status line of six items that wraps to a second row.
+- `menu`: a draft that ends in `@sam`. The open menu blanks the hint row too, and there Enter picks a menu row.
+- `empty`, `wrapped-status-empty`: the empty box, which has its hint row. Sleep refuses the made-up model name, so
+  these are not named `idle`.
+
+The model name `probe-1` and a local endpoint that answers "OK" belong to the probe. The probe folders were replaced
+with `/tmp/wsample00` and the thread ids with zeros (same width).
