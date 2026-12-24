@@ -141,6 +141,9 @@ def fingerprints():
                                                    'antigravity_1.5.30_mcp',
                                                    # B1532's agy 1.5.32 URL choosers: test_agy_url_approval checks them.
                                                    'antigravity_1.5.32_url',
+                                                   # B1560's agy 1.6.3 Orchestrator footers: test_agy_orchestrator checks
+                                                   # them.
+                                                   'antigravity_1.6.3_orchestrator',
                                                    # B1415's agy 1.5.30 composer wrap captures: test_agy_chooser_keys
                                                    # checks them.
                                                    'antigravity_1.5.30_wrap'))
