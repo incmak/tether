@@ -60,7 +60,9 @@ async function main() {
         if (endpoint === 'stream') return route.fulfill({ status: 204 })
         if (endpoint === 'message') {
           const sent = request.postDataJSON()
-          sends.push(sent)
+          const { send, ...content } = sent
+          assert.equal(typeof send, 'string', 'Each send carries its own id (B1659)')
+          sends.push(content)
           if (currentAgent === 'antigravity') {
             if (loseAgyResponse === 504) return route.fulfill({ status: 504, body: '' })
             if (loseAgyResponse) return route.abort('failed')
@@ -502,6 +504,45 @@ async function main() {
     assert.equal(unconfirmedSends, 3, 'Tether never sends the message again by itself')
     messages = [record('hooked-later', long)]
     await pendingGone()
+    // B1659: the reply is lost, so only the server's list says that Enter was pressed.
+    await page.unroute('**/mobile/api/message', unconfirmed)
+    const sentIds = []
+    const loseEntered = route => { sentIds.push(route.request().postDataJSON().send); return route.abort('failed') }
+    await page.route('**/mobile/api/message', loseEntered)
+    const report = (entered, since = 0) => ({ entered, enteredSince: since })
+    // The hooks run past the check time, then one blocks the message.
+    await start()
+    await sendLost(long)
+    chatExtra = { state: 'Working', ...report([sentIds.at(-1)]) }
+    await endCheck()
+    await page.waitForTimeout(1500)
+    assert.equal(await checking.count(), 1, 'The check goes on while the hooks run')
+    chatExtra = report([sentIds.at(-1)])
+    await checkedUnknown.click()
+    assert.doesNotMatch(await card.textContent(), /Not sent/)
+    assert.equal(await card.getByRole('button', { name: 'Retry', exact: true }).count(), 0)
+    messages = [record('hooked-lost', long)]
+    await pendingGone()
+    // The server restarted after the send, so its list cannot say.
+    await start()
+    await sendLost(long)
+    chatExtra = report([], Date.now() + 60000)
+    await endCheck()
+    await checkedUnknown.waitFor()
+    // The list goes back far enough and has only another send: this one never reached Enter.
+    await start()
+    await sendLost(long)
+    chatExtra = report([sentIds.at(-2)])
+    await endCheck()
+    await failure.click()
+    assert.equal(await card.getByRole('button', { name: 'Retry', exact: true }).count(), 1)
+    // A Retry is a new send with its own id.
+    await card.getByRole('button', { name: 'Retry', exact: true }).click()
+    await checking.waitFor()
+    assert.equal(new Set(sentIds).size, 4)
+    assert.equal((await readPending())['%45'][0].sendId, sentIds.at(-1))
+    await page.unroute('**/mobile/api/message', loseEntered)
+    await page.route('**/mobile/api/message', unconfirmed)
     // A long turn does not keep the check open for ever.
     await start()
     await sendLost(long)

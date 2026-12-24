@@ -3390,7 +3390,10 @@ def submit_locked(message, config, *, user=False, exact=False, reply_watch=None,
                 resume_check[0], pane, run=subprocess.run, pending=True)):
             try:
                 delivery = terminal_submit(config, wrapped, **terminal_options)
+                send_timing.entered()
             except Exception as exc:
+                if isinstance(exc, UnconfirmedDelivery):
+                    send_timing.entered()
                 _log_failed_send(config, wrapped, exc, time.time() - started)
                 raise
     thread = helper_tabs.verified_thread(config)
@@ -5291,11 +5294,11 @@ class Handler(BaseHTTPRequestHandler):
                 if query.get('watch') == ['1']:
                     with WATCHING_LOCK:
                         WATCHED[config['id']] = time.monotonic()
-                # B1625: a delivery check asks if a send is still open. Look before the chat is read: when
-                # none is open, a message that arrived is in the chat that follows.
-                sending = query.get('sends') == ['1'] and send_timing.sending(config['id'])
+                # A delivery check asks if a send is still open (B1625) and which sends reached Enter (B1659). Look
+                # before the chat is read: when none is open, a message that arrived is in the chat that follows.
+                sends = send_timing.report(config['id']) if query.get('sends') == ['1'] else {}
                 payload = chat_payload(config, query.get('mode') == ['shell'], window_limit(query), preview=query.get('preview') == ['1'] and query.get('watch') == ['1'])
-                self.respond(200, with_version(dict(payload, sending=True) if sending else payload))
+                self.respond(200, with_version(dict(payload, **sends) if sends else payload))
             elif path == '/mobile/api/screen':
                 query = parse_qs(urlsplit(self.path).query)
                 config = choose(query.get('session', [None])[0])
@@ -5653,7 +5656,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise ValueError('Invalid request.')
             if self.path == '/mobile/api/message':
-                send_timing.open_send(body.get('session'))
+                send_timing.open_send(body.get('session'), body.get('send'))
             if answer_gate.handles(self.path, body) and (refused := answer_gate.refusal(self, body, path=self.path)):
                 self.respond(*refused)
                 return

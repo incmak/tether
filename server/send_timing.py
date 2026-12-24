@@ -1,4 +1,5 @@
 """Measure POST send phases and report long holds of the shared send lock."""
+from collections import deque
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import wraps
@@ -15,6 +16,11 @@ _request = ContextVar('send_timing', default=None)
 SEND_SETTLE = 5
 _sends_lock = threading.Lock()
 _open_sends = {}  # pane -> [open sends, monotonic time when the last one ended]
+# B1659: the sends that may have reached the agent, by the id that the page gave them. A page that lost the reply reads
+# them here: a prompt hook can hold the chat record back for a long time, or block it, so a missing record proves nothing.
+ENTERED_MAX = 1000
+_entered = deque()  # (pane, id, wall time)
+_entered_since = time.time()  # the list is complete for sends after this time
 
 
 class _RequestTiming:
@@ -22,6 +28,7 @@ class _RequestTiming:
         self.started = time.perf_counter()
         self.durations = {}
         self.pane = None
+        self.send_id = None
 
     def add(self, name, seconds):
         self.durations[name] = self.durations.get(name, 0) + seconds
@@ -57,8 +64,8 @@ def timed_post(post):
     return handle
 
 
-def open_send(pane):
-    """Count this message request as an open send to `pane` until the request ends."""
+def open_send(pane, send_id=None):
+    """Count this message request as an open send to `pane` until the request ends. send_id: the page's id for it."""
     timing = _request.get()
     if timing is None or timing.pane is not None or not isinstance(pane, str):
         return
@@ -68,6 +75,20 @@ def open_send(pane):
             del _open_sends[other]
         _open_sends.setdefault(pane, [0, now])[0] += 1
     timing.pane = pane
+    if isinstance(send_id, str) and 0 < len(send_id) <= 64:
+        timing.send_id = send_id
+
+
+def entered():
+    """Note that this message request pressed Enter, or may have. Call it before the request ends."""
+    global _entered_since
+    timing = _request.get()
+    if timing is None or timing.send_id is None:
+        return
+    with _sends_lock:
+        _entered.append((timing.pane, timing.send_id, time.time()))
+        if len(_entered) > ENTERED_MAX:
+            _entered_since = _entered.popleft()[2]
 
 
 def _close_send(timing):
@@ -84,6 +105,16 @@ def sending(pane):
     with _sends_lock:
         count, ended = _open_sends.get(pane, (0, None))
         return count > 0 or (ended is not None and time.monotonic() - ended < SEND_SETTLE)
+
+
+def report(pane):
+    """What a delivery check asks about `pane`: is a send open, which sends may have reached the agent, and since when
+    (epoch ms) that list is complete."""
+    is_open = sending(pane)  # first: a send notes its Enter before it ends
+    with _sends_lock:
+        found = {'entered': [send_id for other, send_id, _ in _entered if other == pane],
+                 'enteredSince': int(_entered_since * 1000)}
+    return dict(found, sending=True) if is_open else found
 
 
 def phase(name):

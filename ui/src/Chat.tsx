@@ -241,7 +241,7 @@ const MODES: Record<string, string> = { default: 'Manual', accept: 'Accept edits
 const AGY_MODES: Record<string, string> = { auto: 'Auto', 'accept-edits': 'Accept edits', plan: 'Plan', default: 'Default' }
 const modeKey = (mode?: string | null) => (['accept', 'plan', 'auto', 'bypass'].find(key => (mode ?? '').toLowerCase().includes(key)) ?? 'default')
 // What the terminal is waiting for, as a drawer above the message box: the question, then each real option.
-interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; reviewDraft?: boolean; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; sentAt?: number; checkUntil?: number; unconfirmed?: boolean; terminal?: { lastId: string | null; unconfirmed?: boolean } }
+interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; reviewDraft?: boolean; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; sentAt?: number; checkUntil?: number; unconfirmed?: boolean; sendId?: string; terminal?: { lastId: string | null; unconfirmed?: boolean } }
 // Ordinary queue entries expire. Keep uncertain sends and recovered text until they are resolved.
 const PENDING_KEY = 'tether.pending'
 const PENDING_TTL = 1800000
@@ -392,6 +392,11 @@ function afterTranscript(item: Pending, data: ChatData, all: Pending[]): Pending
     failed: 'Image delivered, but the message text was not sent.', offline: false, recoveredImageText: true }
 }
 
+/** B1659: the message may have reached the agent. The reply said so, or the reply was lost and the server's list has this
+ *  send, or the list does not go back to this send. */
+const mayHaveEntered = (item: Pending, data: ChatData) => !!item.unconfirmed || (data.entered !== undefined
+  && (!item.sendId || data.entered.includes(item.sendId) || (item.sentAt ?? 0) < (data.enteredSince ?? 0)))
+
 /** B1625: what a chat read says about a send whose reply was lost. The same item means the check is not finished. */
 function afterDeliveryCheck(item: Pending, data: ChatData, all: Pending[]): Pending | null {
   const next = afterTranscript(item, data, all)
@@ -403,7 +408,8 @@ function afterDeliveryCheck(item: Pending, data: ChatData, all: Pending[]): Pend
   }
   if (Date.now() < item.checkUntil!) return item
   if (data.sending) return item
-  if (item.unconfirmed && !changedThread(item, data) && data.state === 'Working' && Date.now() < item.checkUntil! + HOOK_WAIT) return item
+  const entered = mayHaveEntered(item, data)
+  if (entered && !changedThread(item, data) && data.state === 'Working' && Date.now() < item.checkUntil! + HOOK_WAIT) return item
   // Codex can still hold the message in a queue that Tether could not read (an approval hides it), or in an entry that
   // shows its image differently. Without a turn there is no queue.
   if (data.agent === 'codex' && !['Idle', 'Stopped', 'Sleeping', 'Shell'].includes(data.state)
@@ -411,7 +417,7 @@ function afterDeliveryCheck(item: Pending, data: ChatData, all: Pending[]): Pend
   const settled = { ...item, checkUntil: undefined, at: Date.now() }
   // A command can run without a chat record, another chat cannot show this message, and the chat data has no Antigravity
   // queue. After an Enter without a record, a hook can have blocked the message. None of these proves "Not sent".
-  return item.unconfirmed || command || changedThread(item, data) || data.agent === 'antigravity' ? { ...settled, deliveryUnknown: null } : { ...settled, failed: NO_ANSWER, offline: true }
+  return entered || command || changedThread(item, data) || data.agent === 'antigravity' ? { ...settled, deliveryUnknown: null } : { ...settled, failed: NO_ANSWER, offline: true }
 }
 
 // ttyd's page exposes its xterm.js terminal as window.term. Only the parts used here.
@@ -1540,7 +1546,9 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     // Equal prompts that are on their way or already here must not count as this one. The server clock is known to about a second.
     const baseline = retryOf?.sentAt !== undefined ? { sentAt: retryOf.sentAt, seen: retryOf.seen }
       : deliveryBaseline(fresh, { text, key }, serverNow() - 2000, pending.filter(item => item !== bangItem && item.id !== retryOf?.id))
-    const accepted = await write('message', { session: pane.id, thread, message: text, ...(activePane.agent === 'shell' ? { mode: 'shell' } : {}) })
+    // eslint-disable-next-line react-hooks/purity -- The runtime invokes this send handler on message submission, never render.
+    const sendId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
+    const accepted = await write('message', { session: pane.id, thread, message: text, send: sendId, ...(activePane.agent === 'shell' ? { mode: 'shell' } : {}) })
     const failure = lastFailure.current
     const deliveryUnknown = activePane.agent === 'antigravity' && failure instanceof ApiError ? failure.deliveryUnknown : undefined
     // Keep a message that failed on the server as a "Not sent" bubble with Retry, and clear the box.
@@ -1559,7 +1567,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         thread, at, deliveryUnknown, reviewDraft: lost && !!images && failure instanceof ApiError && failure.code === 'draft-unverified',
         sentAt: noReply ? baseline.sentAt : retryOf?.sentAt,
         // eslint-disable-next-line react-hooks/purity -- as above
-        checkUntil: noReply ? Date.now() + DELIVERY_CHECK : undefined, unconfirmed,
+        checkUntil: noReply ? Date.now() + DELIVERY_CHECK : undefined, unconfirmed, sendId: noReply ? sendId : undefined,
         failed: lost && !noReply ? errorText(failure) : undefined, offline: false }
       setPending(list => {
         const queued = list.filter(other => !other.terminal)
