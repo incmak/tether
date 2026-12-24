@@ -839,6 +839,16 @@ sys.stdin.readline()
         self.assertIsNotNone(stamp)
         self.assertEqual((latest, confirmed), (7, True))
 
+    def test_invalid_native_bytes_leave_a_cut_request_unmatched(self):
+        full = b'a' * 10 + b'\xff' + b'x' * 4200
+        raw = b'<USER_REQUEST>\n' + full + b'\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nsynthetic context\n'
+        content = (raw[:2048] + b'\n<truncated %d bytes>\n' % (len(raw) - 4096) + raw[-2048:]).decode('utf-8', 'replace')
+        content = content.replace('\ufffd', '?')  # one byte, so the marker keeps its place
+        row = {'step_index': 7, 'type': 'USER_INPUT', 'truncated_fields': ['content'], 'content': content}
+        read = Mock(return_value=full)
+        self.assertIsNone(antigravity.native_input_key(row, read))
+        read.assert_called_once()
+
     def test_confirmed_automated_send_is_submitted_even_when_state_was_working(self):
         entry = dict(self.agy_entry(), thread='12345678-1234-4123-8123-000000000001')
         prompt = 'Summarize the latest review.'

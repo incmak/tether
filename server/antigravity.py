@@ -1238,7 +1238,6 @@ REQUEST_OPEN = b'<USER_REQUEST>\n'
 REQUEST_CLOSE = b'\n</USER_REQUEST>\n<ADDITIONAL_METADATA>'
 EXPORT_HALF = 2048  # agy 1.5.21 to 1.6.3 keeps this many bytes at each end of a long text in transcript.jsonl.
 EXPORT_CUT = re.compile(rb'\n<truncated [0-9]+ bytes>\n')
-REPLY_CUT = '[Antigravity cut the middle out of this reply'
 
 
 def user_request(content):
@@ -1391,7 +1390,7 @@ def full_reply(record, transcript):
         return dict(record, content=_full_content(str(path), step, record['type'], record.get('created_at'), content))
     except (LookupError, TypeError):  # TypeError: a malformed step or time that cannot be a cache key
         pass
-    notice = (f'\n\n{REPLY_CUT}, and Tether could not read the full text. '
+    notice = (f'\n\n[Antigravity cut the middle out of this reply, and Tether could not read the full text. '
               f"Read it in the Antigravity tab's terminal, or look for step {step} in {path}.]\n\n")
     raw = content.encode('utf-8', 'surrogatepass')
     if marker := _export_marker(raw):
@@ -1414,9 +1413,9 @@ def native_input_key(record, read_full):
     _, closing_tag, metadata = exported.rpartition(REQUEST_CLOSE)
     if full is None or not closing_tag:
         return None
-    if _exported(REQUEST_OPEN + full + closing_tag + metadata) != content:
-        return None
     try:
+        if _exported(REQUEST_OPEN + full + closing_tag + metadata) != content:
+            return None
         return attempt_key(full.decode('utf-8'))
     except UnicodeError:
         return None
@@ -1491,7 +1490,7 @@ def transcript_message(record, index, clean):
     if not content.strip():
         return None
     return {'id': str(record.get('step_index', index)), 'role': 'user' if kind == 'USER_INPUT' else 'assistant',
-            'text': content, 'time': record.get('created_at')}
+            'text': content, 'time': record.get('created_at'), **({'reply_cut': True} if record.get('reply_cut') else {})}
 
 
 def snapshot(entry, clean, read_records, normalize_usage):

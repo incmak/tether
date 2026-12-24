@@ -1,6 +1,7 @@
 """B1612: agy cuts the middle out of a long reply in transcript.jsonl and keeps it whole in transcript_full.jsonl."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 
+import io
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import shutil
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import antigravity
 import helper_tabs
@@ -17,6 +18,7 @@ import server
 
 FIXTURE = Path(__file__).parent / 'fixtures/antigravity_1.6.2_cut_reply'
 REQUEST = '004ed9ce'
+NOTICE = '[Antigravity cut the middle out of this reply'
 
 
 def rows(path):
@@ -114,7 +116,7 @@ class CutReplyTests(unittest.TestCase):
         self.whole.unlink()
         antigravity._full_content.cache_clear()
         reply = server.last_reply(self.entry)
-        self.assertIn(antigravity.REPLY_CUT, reply)
+        self.assertIn(NOTICE, reply)
         self.assertNotIn('<truncated', reply)
 
     def test_wait_gives_the_whole_1_6_3_reply_and_says_when_it_is_cut(self):
@@ -128,15 +130,32 @@ class CutReplyTests(unittest.TestCase):
         def wait():
             with patch.object(helper_tabs, 'load', return_value=(True, record)), patch.object(helper_tabs, 'check'), \
                     patch.object(helper_tabs, 'mark_reported'), patch.object(helper_tabs, 'verified_thread', return_value='t'):
-                return helper_tabs.poll({'pane': '%13'}, caller, [caller, helper], None, lambda _: {'state': 'Idle'},
-                                        server.last_reply, lambda _: {'finished': 1001}, now=lambda: 1010)
+                return helper_tabs.poll({'pane': '%13'}, caller, [caller, helper], None, lambda _: {'state': 'Idle'}, server.last_reply,
+                                        lambda _: {'finished': 1001}, now=lambda: 1010, reply_cut=server.reply_cut)
 
         self.assertEqual(wait(), {'status': 'finished', 'pane': '%13', 'reply': whole, 'truncated': False})
         self.whole.unlink()
         antigravity._full_content.cache_clear()
         result = wait()
         self.assertEqual((result['status'], result['truncated']), ('finished', True))
-        self.assertIn(antigravity.REPLY_CUT, result['reply'])
+        self.assertIn(NOTICE, result['reply'])
+        # A whole reply that quotes the notice is not cut.
+        records = rows(self.path)
+        self.write(self.path, [records[0], {**records[-1], 'content': result['reply'], 'truncated_fields': []}])
+        self.assertEqual(wait(), dict(result, truncated=False))
+
+    def test_the_agent_routes_pass_the_cut_flag(self):
+        for module, path in ((server.agent_tabs, server.agent_tabs.PATH), (server.coordinator, server.coordinator.PATH)):
+            with self.subTest(path), patch.object(module, 'serve') as serve:
+                raw = b'{"action": "wait"}'
+                handler = object.__new__(server.Handler)
+                handler.path, handler.command, handler.client_address = path, 'POST', ('127.0.0.1', 1234)
+                handler.rfile = io.BytesIO(raw)
+                handler.headers = {'Host': 'localhost', 'Origin': 'http://localhost', 'X-Codex-Mobile': '1',
+                                   'Content-Length': str(len(raw))}
+                handler.deny, handler.respond = Mock(return_value=False), Mock()
+                handler.do_POST()
+                self.assertIs(serve.call_args.kwargs['reply_cut'], server.reply_cut)
 
 
 if __name__ == '__main__':

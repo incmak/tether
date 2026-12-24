@@ -20,7 +20,6 @@ import threading
 import time
 import unicodedata
 
-import antigravity
 from antigravity_provider import GEMINI_KEY, VERTEX
 import attention
 import optimizations
@@ -457,7 +456,7 @@ def _approval_prompt(text, options):
     return choices[:MAX_PROMPT]
 
 
-def poll(body, caller, entries, run, status, last_reply, timeline, now=time.time):
+def poll(body, caller, entries, run, status, last_reply, timeline, now=time.time, reply_cut=None):
     pane = _pane(body)
     running = {'status': 'running', 'pane': pane}
     with record_lock():
@@ -505,7 +504,7 @@ def poll(body, caller, entries, run, status, last_reply, timeline, now=time.time
     if turn_seen:
         mark_reported(pane, caller['id'], verified_thread(caller), run, now)
         return {'status': 'finished', 'pane': pane, 'reply': reply[:MAX_REPLY],
-                'truncated': len(reply) > MAX_REPLY or antigravity.REPLY_CUT in reply}
+                'truncated': len(reply) > MAX_REPLY or bool(reply_cut and reply_cut(helper, reply))}
     if current - record['sent_at'] >= NO_TURN_GRACE:
         return {'status': 'no_turn', 'pane': pane, 'state': state}
     return dict(running, state=state)
