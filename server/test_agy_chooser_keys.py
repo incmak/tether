@@ -48,6 +48,9 @@ COMMANDS = {
     '1.6.2 four 50': FIXTURES / 'antigravity_1.6.2_approval' / 'command_four_50.ansi',
     '1.6.3 four 120': FIXTURES / 'antigravity_1.6.3_approval' / 'command_four_120.ansi',
     '1.6.3 four 50': FIXTURES / 'antigravity_1.6.3_approval' / 'command_four_50.ansi',
+    '1.6.3 Orchestrator 120': FIXTURES / 'antigravity_1.6.3_orchestrator' / 'command_four_120.ansi',
+    '1.6.3 Orchestrator 85': FIXTURES / 'antigravity_1.6.3_orchestrator' / 'command_four_85.ansi',
+    '1.6.3 Orchestrator 50': FIXTURES / 'antigravity_1.6.3_orchestrator' / 'command_four_50.ansi',
 }
 # The same chooser live on agy 1.5.30 after each Down (default mode, `sleep 2`): only the cursor mark moves. At 50
 # columns rows 2 and 3 wrap, and `capture-pane -e` pads the selected row's wrapped line; `-p` drops the padding.

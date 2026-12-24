@@ -43,6 +43,11 @@ class PaneView(unittest.TestCase):
         self.assertEqual(pane_view.split_mouse(b'a\x1b[<64;1'), (b'a', 0, b'\x1b[<64;1'))  # finished on the next read
         self.assertEqual(pane_view.split_mouse(b'\x1b[A'), (b'\x1b[A', 0, b''))
 
+    def test_a_finger_drag_scrolls_one_line_for_each_row(self):
+        up, down = (b'\x1b[<%d;5;3M' % button for button in (pane_view.TOUCH_UP, pane_view.TOUCH_DOWN))
+        self.assertEqual(pane_view.split_mouse(up * 4 + down + b'x'), (b'x', 3, b''))
+        self.assertEqual(pane_view.split_mouse(up + down, True, top=30), (b'\x1b[<64;5;33M\x1b[<65;5;33M', 0, b''))
+
     def test_scrolled_back_shows_a_tag_and_hides_the_cursor(self):
         drawn = pane_view.frame((0, 1, 1, 20, 2), ['a', 'b'], rows=2, back=6, history=40)
         self.assertIn('[6/40]', drawn)

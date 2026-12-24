@@ -401,110 +401,144 @@ def set_mode(read, press, target, sleep=time.sleep, tries=6, version=None):
 
 
 AGY_MODES = ('auto', 'plan', 'default', 'accept-edits')
-AGY_CHECKED_MODES = '1.5.31'
+AGY_CHECKED_MODES = '1.6.3'
 
 
 def antigravity_mode_screen(styled):
-    """Read Antigravity CLI's active permission mode from a verified idle or working composer screen (agy 1.5.31)."""
-    from terminal_input import (AGY_BUSY_HINT, AGY_KNOWN_EFFORTS, AGY_QUEUE_FOOTER, AGY_TASKS_STATUS,
-                                _antigravity_composer, _antigravity_has_queue_row, _antigravity_working_above,
-                                antigravity_input_box, approval)
+    """Read Antigravity CLI's active permission mode from a verified idle or working composer screen (agy 1.6.3).
 
+    A narrow pane drops the mode from the footer. Then the grey hint in the empty input box names auto, plan and
+    accept-edits. Default has no hint, and neither has a session that still starts, so an empty box proves no mode.
+    `composer` marks a verified composer that shows no status at all: Shift+Tab can only change the mode there.
+    """
+    from terminal_input import (AGY_BUSY_HINT, AGY_KNOWN_EFFORTS, AGY_ORCHESTRATOR_STATUS, AGY_QUEUE_FOOTER,
+                                AGY_TASKS_STATUS, _antigravity_composer, _antigravity_has_queue_row,
+                                _antigravity_working_above, antigravity_hint_mode, antigravity_input_box, approval)
+
+    unread = {'observed': False, 'mode': ''}
     plain = ANSI_SGR.sub('', styled)
     if approval(plain, agent='antigravity'):
-        return {'observed': False, 'mode': ''}
+        return unread
     rows = [line.rstrip() for line in plain.splitlines()]
     if antigravity_input_box(rows, busy_ok=True) is None:
-        return {'observed': False, 'mode': ''}
+        return unread
     box = _antigravity_composer(rows)
     if box is None:
-        return {'observed': False, 'mode': ''}
+        return unread
     start, _, footer_row = box
     working = _antigravity_working_above(rows, start)
     queued = _antigravity_has_queue_row(rows, start)
     if footer_row.startswith(AGY_BUSY_HINT):
         if working is not True or queued:
-            return {'observed': False, 'mode': ''}
+            return unread
         rest = footer_row[len(AGY_BUSY_HINT):]
-        if not rest.startswith('  '):
-            return {'observed': False, 'mode': ''}
-        status = rest.strip()
     elif footer_row.startswith(AGY_QUEUE_FOOTER):
         if not queued:
-            return {'observed': False, 'mode': ''}
+            return unread
         rest = footer_row[len(AGY_QUEUE_FOOTER):]
-        if not rest.startswith('  '):
-            return {'observed': False, 'mode': ''}
-        status = rest.strip()
     elif working is not False or queued:
-        return {'observed': False, 'mode': ''}
+        return unread
     elif footer_row.startswith('? for shortcuts'):
         rest = footer_row[len('? for shortcuts'):]
-        if not rest.startswith('  '):
-            return {'observed': False, 'mode': ''}
-        status = rest.strip()
-    elif footer_row.startswith('  '):
-        status = footer_row.strip()
     else:
-        return {'observed': False, 'mode': ''}
-    if not status:
-        return {'observed': False, 'mode': ''}
+        rest = footer_row
+    if rest and not rest.startswith('  '):
+        return unread
+    status = rest.strip()
     tasks = AGY_TASKS_STATUS.fullmatch(status)
     base = tasks[1] if tasks else status
     parts = [part.strip() for part in base.split(' · ')]
-    if len(parts) == 3 and parts[1] and parts[2] in AGY_KNOWN_EFFORTS:
+    if base in AGY_ORCHESTRATOR_STATUS or len(parts) == 2 and parts[0] and parts[1] in AGY_KNOWN_EFFORTS:
+        return {'observed': True, 'mode': 'default'}
+    if (' · '.join(parts[1:]) in AGY_ORCHESTRATOR_STATUS
+            or len(parts) == 3 and parts[1] and parts[2] in AGY_KNOWN_EFFORTS):
         if parts[0] in ('auto', 'plan', 'accept-edits'):
             return {'observed': True, 'mode': parts[0]}
         return {'observed': True, 'mode': '', 'mode_problem': f'Unknown Antigravity mode {parts[0]!r}.'}
-    if len(parts) == 2 and parts[0] and parts[1] in AGY_KNOWN_EFFORTS:
-        return {'observed': True, 'mode': 'default'}
-    return {'observed': False, 'mode': ''}
+    if status:
+        return unread  # Not a status that Tether knows.
+    if mode := antigravity_hint_mode(styled):
+        return {'observed': True, 'mode': mode}
+    return {**unread, 'composer': True}
+
+
+def wait_antigravity_modes(read, sleep=time.sleep, now=time.monotonic, hold=3, limit=8):
+    """Wait until a session that just started has its modes. Presses nothing.
+
+    agy 1.6.3 shows its composer first, then a footer that reads as default, and up to 2 seconds later it adds auto to
+    the Shift+Tab cycle and moves itself there. So auto on the screen, or any mode for `hold` seconds, means it is ready.
+    """
+    end = now() + limit
+    mode = since = None
+    while now() < end:
+        seen = read().get('mode') or None
+        if seen == 'auto':
+            return
+        if seen != mode:
+            mode, since = seen, now()
+        elif mode and now() - since >= hold:
+            return
+        sleep(.15)
 
 
 def set_antigravity_mode(read, press, target, sleep=time.sleep, tries=6):
-    """Press Shift+Tab until Antigravity's verified footer shows target mode (agy 1.5.28)."""
+    """Press Shift+Tab until Antigravity's verified screen shows target mode (agy 1.6.3).
+
+    A refusal must not leave another mode on, because accept-edits and auto approve by themselves. The modes form a
+    ring, so a target that never shows ends where the switch began. A verified composer that hides its mode does not
+    stop the ring; every other unreadable screen does.
+    """
     if target not in AGY_MODES:
         raise ValueError('Unknown mode.')
+    checked = f'Tether checked modes on Antigravity CLI {AGY_CHECKED_MODES}. Use the terminal view.'
+    result = read()
+    if result.get('mode_problem'):
+        raise RuntimeError(f"{result['mode_problem']} {checked}")
+    if result.get('composer'):
+        raise RuntimeError('Cannot read Antigravity’s mode from the screen, so Tether did not change it. The pane may be '
+                           f'too narrow to show it, or Antigravity may still be starting. {checked}')
+    if not result.get('observed'):
+        raise RuntimeError('Cannot read Antigravity’s mode from the screen. An Antigravity update may have changed it; '
+                           + checked)
+    start = current = result.get('mode')
+    if start not in AGY_MODES:
+        raise RuntimeError(f'Unknown Antigravity mode {start!r}. {checked}')
+    if start == target:
+        return {'mode': target}
 
-    def current_mode():
-        result = read()
-        if not result.get('observed'):
-            raise RuntimeError(
-                'Cannot read Antigravity’s mode from the screen. An Antigravity update may have changed it; '
-                f'Tether checked modes on Antigravity CLI {AGY_CHECKED_MODES}. Use the terminal view.'
-            )
-        if result.get('mode_problem'):
-            raise RuntimeError(
-                f"{result['mode_problem']} Tether checked modes on Antigravity CLI {AGY_CHECKED_MODES}. "
-                'Use the terminal view.'
-            )
-        mode = result.get('mode')
-        if mode not in AGY_MODES:
-            raise RuntimeError(
-                f'Unknown Antigravity mode {mode!r}. Tether checked modes on Antigravity CLI {AGY_CHECKED_MODES}. '
-                'Use the terminal view.'
-            )
-        return mode
-
-    current = current_mode()
-    seen = [current]
+    moved = ' Tether had already pressed Shift+Tab, so the mode may have changed. Check it in the terminal.'
+    seen, unseen = [start], ''
     for _ in range(tries):
-        if current == target:
-            return {'mode': target}
         press()
-        now = current
         for _ in range(12):
             sleep(.15)
-            now = current_mode()
-            if now != current:
+            try:
+                result = read()
+            except RuntimeError as error:
+                error.args = (str(error) + moved,)
+                raise
+            mode = result.get('mode')
+            if mode in AGY_MODES and mode != current:
                 break
-        current = now
-        if current in seen:
-            break
-        seen.append(current)
-    if current == target:
-        return {'mode': target}
-    raise RuntimeError(f'{target} mode is not offered in this session. Modes found: {", ".join(seen)}.')
+        if mode not in AGY_MODES:
+            if not result.get('composer') and not result.get('mode_problem'):
+                raise RuntimeError('Cannot read Antigravity’s mode from the screen.' + moved + ' ' + checked)
+            current = None
+            unseen = result.get('mode_problem') or unseen or (
+                f'Tether cannot see {target} mode in this pane. Make the pane wider and try again.')
+            continue
+        if mode == target:
+            return {'mode': target}
+        if mode == start and current != start:
+            reason = unseen or (f'Antigravity does not offer {target} mode in this session now. '
+                                f'Modes found: {", ".join(seen)}.')
+            raise RuntimeError(f'{reason} The mode is still {start}.')
+        current = mode
+        if mode not in seen:
+            seen.append(mode)
+    if current == start:
+        raise RuntimeError(f'Antigravity did not react to Shift+Tab. The mode is still {start}. {checked}')
+    raise RuntimeError(f'Tether could not switch to {target} mode or back to {start}.' + moved)
 
 
 def card_actions(lines, start):

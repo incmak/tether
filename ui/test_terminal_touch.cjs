@@ -29,7 +29,7 @@ function terminal() {
   return { emit, sent, win, term }
 }
 
-test('vertical drags report one SGR wheel step per cell with the correct direction and position', () => {
+test('vertical drags send one touch scroll report per cell with the correct direction and position', () => {
   const { emit, sent } = terminal()
   emit('touchstart', 39, 51)
   assert.equal(emit('touchmove', 39, 57), false)
@@ -38,7 +38,7 @@ test('vertical drags report one SGR wheel step per cell with the correct directi
   emit('touchmove', 39, 83)
   emit('touchmove', 39, 71)
   emit('touchend', 39, 71)
-  assert.deepEqual(sent, ['\x1b[<64;3;5M', '\x1b[<64;3;7M', '\x1b[<64;3;7M', '\x1b[<65;3;6M'])
+  assert.deepEqual(sent, ['\x1b[<96;3;5M', '\x1b[<96;3;7M', '\x1b[<96;3;7M', '\x1b[<97;3;6M'])
 })
 
 test('dragging outside the grid clamps the coordinates, and attaching twice leaves one listener', () => {
@@ -47,7 +47,7 @@ test('dragging outside the grid clamps the coordinates, and attaching twice leav
   emit('touchstart', 211, 28)
   emit('touchmove', 214, 16)
   emit('touchend', 214, 16)
-  assert.deepEqual(sent, ['\x1b[<65;20;1M'])
+  assert.deepEqual(sent, ['\x1b[<97;20;1M'])
 })
 
 test('a tap and a horizontal drag keep the native default', () => {

@@ -4821,6 +4821,9 @@ def _antigravity_composer(rows):
     footer = ''
     if index >= 0 and not re.fullmatch(r'─{3,}', rows[index]):
         footer = rows[index]
+        if len(footer) - len(footer.lstrip()) < 2 and index and len(footer) == len(rows[index - 1]) \
+                and _antigravity_known_status(footer.strip()):
+            footer = '  ' + footer.strip()  # With a draft, agy 1.6.3 lets the status fill the whole width (B1561).
         if not AGY_FOOTER.fullmatch(footer):
             return None
         index -= 1
@@ -5732,6 +5735,13 @@ def hint_prompt_text(styled, marker):
     return _antigravity_placeholder_text(
         styled, marker, start=start, end=end, width=len(lines[start - 1].rstrip())
     ) or ''
+
+
+def antigravity_hint_mode(styled):
+    """The mode that agy's exact grey hint in the empty input box names, or ''. Default has no hint."""
+    hint = hint_prompt_text(styled, '>')
+    return next((mode for mode, start in (('auto', 'Auto mode: '), ('accept-edits', 'Accept-edits mode: '),
+                                          ('plan', 'Plan mode: ')) if hint.startswith(start)), '')
 
 
 def dim_prompt_text(styled):
@@ -6902,8 +6912,13 @@ AGY_KNOWN_MODELS = ('Gemini 4 Hydrogen', 'Gemini 4 Carbon', 'Gemini 4 Neon',
                     'Gemini Hydrogen', 'Gemini Carbon', 'Gemini Neon', 'Gemini Helium')
 AGY_KNOWN_EFFORTS = ('low', 'medium', 'high', 'xhigh')
 AGY_KNOWN_MODES = ('', 'accept-edits · ', 'auto · ', 'plan · ')
-AGY_MENU_STATUS = frozenset(f'{mode}{model} · {effort}' for mode in AGY_KNOWN_MODES
-                            for model in AGY_KNOWN_MODELS for effort in AGY_KNOWN_EFFORTS)
+# Orchestrator: its planner's model and effort follow the name. agy leaves both out when the row is too narrow for them
+# (live, 1.6.3, every mode from 120 to 32 columns). The planners and efforts are the ones its picker offers (B1560).
+AGY_ORCHESTRATOR_STATUS = ('Orchestrator',
+                           *(f'Orchestrator · Gemini Neon · {effort}' for effort in ('low', 'medium', 'high', 'xhigh')),
+                           *(f'Orchestrator · Gemini Carbon · {effort}' for effort in ('low', 'medium', 'high')))
+AGY_MENU_STATUS = frozenset(mode + status for mode in AGY_KNOWN_MODES for status in (
+    *(f'{model} · {effort}' for model in AGY_KNOWN_MODELS for effort in AGY_KNOWN_EFFORTS), *AGY_ORCHESTRATOR_STATUS))
 AGY_TASKS_STATUS = re.compile(r'(.+) · [1-9]\d* task\(s\) · /tasks')
 
 
