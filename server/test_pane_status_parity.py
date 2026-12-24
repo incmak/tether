@@ -99,6 +99,9 @@ def fingerprints():
                                                    # test_codex_startup and
                                                    # test_codex_01773_picture_draft check them.
                                                    'codex_0.177.3_startup', 'codex_0.180.0_startup',
+                                                   # B1680's captures of a long message that Codex holds:
+                                                   # test_codex_held_long checks them.
+                                                   'codex_0.177.3_held_long', 'codex_0.180.0_held_long',
                                                    # B1170's Codex 0.144.1 trust card (synthesised from its snapshot):
                                                    # test_codex_trust_card checks it.
                                                    'codex_0.144.1_trust',

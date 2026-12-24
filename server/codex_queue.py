@@ -184,7 +184,9 @@ def _parse_with_key(plain_screen, width, *, include_rows=False):
         if end == 0:
             break
         earlier, body, previous = _section_start(lines, end)
-        if previous is None and not _entry_row(lines[end - 1]):
+        # Codex puts one blank row between sections. Text above more blank rows is not the queue, for example the folder
+        # row of the start banner, which is indented like an entry (B1680).
+        if previous is None and (header - end > 1 or not _entry_row(lines[end - 1])):
             break
         if previous is None or previous >= order or header - end != 1:
             return 'unexpected row'

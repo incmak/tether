@@ -78,6 +78,7 @@ SAFE_JOB_ERRORS = frozenset((
     terminal_input.DeliveryUncertain.ENTER_MESSAGE,
     terminal_input.DeliveryUncertain.HANDOFF_MESSAGE,
     terminal_input.DeliveryUncertain.STARTUP_MESSAGE,
+    terminal_input.DeliveryUncertain.QUEUED_MESSAGE,
     'The draft transcript changed.',
     'There is an unsent draft in the agent input. Clear it, then send again.',
     'The message contains terminal control characters.',
