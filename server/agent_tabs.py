@@ -7,6 +7,7 @@ import re
 import time
 import subprocess
 
+import agents
 import antigravity_accounts
 import antigravity_provider
 import audit
@@ -545,6 +546,52 @@ def _working_tabs(caller, entries, status):
     return {'session': session, 'working': working, 'unknown': unknown}
 
 
+START_WAIT = 25  # seconds; more than the shell's startup plus project_launch.UPDATE_WAIT
+START_POLL = 0.25
+START_STEADY = 1  # An agent that exits at once (a bad binary or option) did not start.
+
+
+def _start_problem(pane, agent, run):
+    """None when the agent runs in its new pane, else why not (B1077). A slow agent or one that shows a first-run or
+    trust screen has a process, so it counts. Call without the pane write lock."""
+    deadline = time.monotonic() + START_WAIT
+    seen = since = None
+    while True:
+        try:
+            pid = agents.running_agent(pane, run)
+        except (OSError, subprocess.SubprocessError):
+            pid = None  # Not read this time.
+        now = time.monotonic()
+        if pid is None or pid != seen:
+            seen, since = pid, now
+        elif now - since >= START_STEADY:
+            return None
+        if now >= deadline + (0 if pid is None else START_STEADY):
+            break
+        time.sleep(START_POLL)
+    try:
+        screen = run([paths.TMUX, 'capture-pane', '-p', '-J', '-t', pane], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        screen = ''
+    output = '\n'.join([line.rstrip() for line in screen.splitlines() if line.strip()][-8:])[-1000:]
+    return (f'{agent} is not running in the new tab {pane} after {START_WAIT} s. The tab is still open and its task did '
+            f'not start. Look at it, or run close --pane {pane} before you start another. '
+            + (f'Its last output:\n{output}' if output else 'It shows no output.'))
+
+
+def _respond_started(handler, caller, request, run, result):
+    """Answer a start: success only when the agent runs. A failed start keeps its tab, so the reply names it, but not
+    its review link: that tab can neither review nor be reviewed. An ACP start already proved its host and prompt."""
+    pane = result['pane']
+    problem = None if request.get('channel') == 'acp' else _start_problem(pane, request['agent'], run)
+    review = delegate.normalize_review(request.get('review', False))
+    if problem and review == 'new':
+        review_links.remove(caller['id'], pane)
+    elif problem and review == 'source':
+        review_links.remove(pane, caller['id'])
+    handler.respond(*((502, {**result, 'error': problem}) if problem else (201, result)))
+
+
 def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, status, send, timeline, fresh=None,
            task_tree=None, send_lock=None, fresh_status=None,
            web_draft=None, watching=None, screen_write=None, user_prompt_at=None, last_turn=None, reply_cut=None):
@@ -641,9 +688,10 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
         warning = (antigravity_accounts.mismatch_warning(fresh, run=run)
                    if request['agent'] == 'antigravity' and _expected_agy_credential(request) is None else None)
         launch_notice = launch_info.get('fallback_notice')
-        handler.respond(201, {'pane': pane, 'name': name, 'worktree': made,
-                              **({'launch_notice': launch_notice} if launch_notice else {}),
-                              **({'warning': warning} if warning else {})})
+        _respond_started(handler, caller, request, run,
+                         {'pane': pane, 'name': name, 'worktree': made,
+                          **({'launch_notice': launch_notice} if launch_notice else {}),
+                          **({'warning': warning} if warning else {})})
         return
     if body.get('action') == 'claims':
         handler.respond(200, {'gone': _gone_claims(body.get('lines'), (fresh or sessions)(), run)})
@@ -753,4 +801,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                           for entry, _ in _test_tabs(caller, entries, run)]}
         else:
             raise ValueError('Unknown action.')
+    if action == 'start':
+        _respond_started(handler, caller, request, run, result[1])
+        return
     handler.respond(*result)

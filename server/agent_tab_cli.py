@@ -19,8 +19,8 @@ GONE = 4
 NEEDS_INPUT = 5
 NO_TURN = 6
 POLL = 2
-# Allow 120 s for Git, 60 s for dependencies, and 10 s for the request to finish.
-WORKTREE_TIMEOUT = 190
+# Allow 120 s for Git, 60 s for dependencies, 30 s for the agent to start, and 10 s for the request to finish.
+WORKTREE_TIMEOUT = 220
 
 
 class Parser(argparse.ArgumentParser):
@@ -188,7 +188,7 @@ def main(argv=None):
         opener, request = connection(body)
         if not waiting:
             timeout = (WORKTREE_TIMEOUT if 'worktree' in body
-                       else 60 if body['action'] == 'send' or body.get('test') or body.get('channel') == 'acp'
+                       else 60 if body['action'] in ('send', 'start')
                        else 30)
             with opener.open(request, timeout=timeout) as response:
                 result = json.loads(response.read(262144))

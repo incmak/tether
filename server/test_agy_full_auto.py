@@ -321,6 +321,7 @@ class FallbackVisibilityTests(unittest.TestCase):
         with mock.patch.object(agent_tabs.delegate, 'validate', return_value=caller), \
                 mock.patch.object(agent_tabs.delegate, 'start', side_effect=fake_start), \
                 mock.patch.object(agent_tabs, '_start_group') as grp, \
+                mock.patch.object(agent_tabs, '_start_problem', return_value=None), \
                 mock.patch.object(agent_tabs.audit, 'record'), \
                 mock.patch.object(agent_tabs.undo, 'record_tab_start'), \
                 mock.patch.object(agent_tabs.antigravity_accounts, 'mismatch_warning', return_value=None):

@@ -369,6 +369,7 @@ class AntigravityAccountsTests(unittest.TestCase):
                 'model': 'gemini-4-neon-high', 'message': 'Do work'}
         with (patch.object(agent_tabs.auth, 'session_value', return_value='hook-secret'),
               patch.object(agent_tabs.caller_pane, 'gate', return_value=True),
+              patch.object(agent_tabs, '_start_problem', return_value=None),
               patch.object(agent_tabs.groups, 'group_of_pane', return_value=('$1', None)),
               patch.object(agent_tabs.delegate, 'start', return_value=('%99', 'Do work'))):
             agent_tabs.serve(handler, body, sessions=lambda: [caller, old_tab], folder=lambda _: str(self.home),
