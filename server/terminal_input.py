@@ -2620,7 +2620,7 @@ def codex_model_card(menu):
     return question in CODEX_CARD_HEADINGS or question.startswith(model_picker.CODEX_EFFORT_HEADER)
 
 
-CODEX_POPUP_ROW = re.compile(r'\s*(?:›\s*)?\d+\.\s')
+CODEX_POPUP_ROW = re.compile(r'\s*(?:›\s*)?\d+\.\s|› {5}\S')  # from row 10 the number is blank
 
 
 def codex_picker_shown(screen):

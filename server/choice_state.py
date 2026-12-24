@@ -877,6 +877,35 @@ def ask_review(frame):
 CODEX_MAX_ROWS = 8  # MAX_POPUP_ROWS in codex-rs tui/src/bottom_pane/popup_consts.rs
 
 
+# Codex numbers rows 1 to 9. From row 10 it draws blanks in place of "10. ", so the name starts in column 6 (B1717).
+CODEX_ROW_NUMBER = re.compile(r'[› ] (\d+)\. ')
+CODEX_UNNUMBERED = re.compile(r'([› ]) {5}(\S.*)')
+
+
+def codex_number_rows(lines, names=()):
+    """Write the numbers back into the rows of a Codex list that draws them as blanks, from the numbered row above in
+    the same window. A window with no numbered row takes its first number from the model name in names, Codex's own
+    catalog order. A row that gets no number stays as drawn. Numbering keeps each row's width."""
+    out, number = [], 0
+    for line in lines:
+        if match := CODEX_ROW_NUMBER.match(line):
+            number = int(match[1])
+        elif match := CODEX_UNNUMBERED.fullmatch(line.rstrip()):
+            name = re.split(r'\s{2,}', match[2])[0].removesuffix(' (current)')
+            if number >= 9:
+                number += 1
+            elif names.count(name) == 1 and names.index(name) >= 9:
+                number = names.index(name) + 1
+            else:
+                number = 0
+            if number:
+                line = f'{match[1]} {number}. {match[2]}'
+        elif line.strip() and not line.startswith('     '):
+            number = 0  # not a row or its wrapped description: another list starts
+        out.append(line)
+    return out
+
+
 def codex_window_ok(ids, selected, current, marks, *, scrolls):
     """One check of a Codex list as drawn, shared by the model picker and the numbered card (review r2 #3): numbers
     that count up by one, one cursor row and at most one current row. A list that scrolls shows at most 8 rows and ↑
@@ -897,6 +926,7 @@ def codex_window_complete(ids, marks, total):
 def codex_numbered_menu(frame):
     """Verify a complete numbered settings panel before it can accept keys."""
     rows = _rows(frame)
+    rows = list(zip(codex_number_rows([text for text, _ in rows]), (styles for _, styles in rows)))
     footer = _footer(rows)
     if footer is None:
         return None
