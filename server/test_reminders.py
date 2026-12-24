@@ -1014,7 +1014,7 @@ class HttpTests(Base):
         self.assertIn('elif reminders.handles(path):\n                reminders.get(self)', source)
         self.assertIn('not reminders.handles(self.path)', source)
         self.assertIn('if reminders.handles(self.path):\n                reminders.serve(self, body)', source)
-        self.assertLess(source.index('ThreadingHTTPServer((host, port), Handler)'), source.index('REMINDERS.start()'))
+        self.assertLess(source.index('TetherHTTPServer((host, port), Handler)'), source.index('REMINDERS.start()'))
 
 
 class DeliveryTests(Base):
