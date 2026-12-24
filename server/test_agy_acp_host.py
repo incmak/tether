@@ -5,6 +5,7 @@ import io
 import json
 import os
 import pty
+import select
 import selectors
 from pathlib import Path
 import signal
@@ -1764,6 +1765,28 @@ class Tether:
         self.proc.wait(5)
         self.proc.stdin.close()
         self.proc.stdout.close()
+
+
+class FakeTetherTest(unittest.TestCase):
+    def test_a_host_that_exits_around_a_send_ends_the_stream(self):
+        """B1643: a host that exits with a line unread resets the connection; the helper still reports the end."""
+        for how in ('unread line', 'closed before the send'):
+            with self.subTest(how), tempfile.TemporaryDirectory(prefix='acph') as tmp, \
+                    socket.socket(socket.AF_UNIX) as listener:
+                listener.bind(f'{tmp}/s')
+                listener.listen(1)
+                listener.settimeout(15)
+                tether = Tether(self)
+                tether.command({'connect': f'{tmp}/s'})
+                host = listener.accept()[0]
+                with host:
+                    if how == 'unread line':
+                        tether.command({'send': {'id': 'late'}})
+                        self.assertTrue(select.select([host], [], [], 15)[0])
+                tether.lines.wait(lambda line: '"eof"' in line)
+                tether.command({'send': {'id': 'later'}})
+                tether.command({'unlisten': True})  # the helper still answers after a send to a closed host
+                tether.lines.wait(lambda line: 'unlistened' in line)
 
 
 class EndToEndTest(unittest.TestCase):
