@@ -437,6 +437,14 @@ async function main() {
     await replacePending(stuck)
     await open()
     await checkedUnknown.waitFor()
+    // Another conversation in the pane works: its state says nothing about this message.
+    await start()
+    await sendLost(long)
+    currentThread = 'next-thread'
+    chatExtra = { state: 'Working' }
+    await endCheck()
+    await checkedUnknown.waitFor()
+    currentThread = thread
     // Any other server refusal still says "Not sent" with Retry.
     await page.unroute('**/mobile/api/message', unconfirmed)
     const refusedSend = route => route.fulfill({ status: 503, json: { draft: false, error: 'Tether could not read the tab.' } })

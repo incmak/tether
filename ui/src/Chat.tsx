@@ -373,7 +373,7 @@ function afterDeliveryCheck(item: Pending, data: ChatData): Pending | null {
   }
   if (Date.now() < item.checkUntil!) return item
   if (data.sending) return item
-  if (item.unconfirmed && data.state === 'Working' && Date.now() < item.checkUntil! + HOOK_WAIT) return item
+  if (item.unconfirmed && !changedThread(item, data) && data.state === 'Working' && Date.now() < item.checkUntil! + HOOK_WAIT) return item
   // Codex can still hold the message in a queue that Tether could not read (an approval hides it), or in an entry that
   // shows its image differently. Without a turn there is no queue.
   if (data.agent === 'codex' && !['Idle', 'Stopped', 'Sleeping', 'Shell'].includes(data.state)
