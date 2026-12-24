@@ -106,10 +106,12 @@ SEND_GAP = 6
 DEFER_PROBE_GAP = 10
 TRANSCRIPT_TAIL_BYTES = 256 * 1024
 PENDING_IDLE_TICKS = 150  # about five minutes of Idle polls with an incomplete reply
+BACKGROUND_IDLE_TICKS = 900  # about 30 minutes; agy resumed after at most 14 minutes in 734 such waits (B1537)
 RESEND_TICKS = 60
 STALL_NOTICE_WAIT_TICKS = 60
 STALL_NOTICE_UNREADABLE_TICKS = 30
 REPLY_PENDING = object()  # the request reached the transcript and its turn has yet to end
+REPLY_BACKGROUND = object()  # the turn ended on a progress message while the reviewer's own background task runs
 REPLY_INTERRUPTED = object()  # the transcript records a deliberate interruption
 UNDELIVERED_SOURCE = 'review-undelivered'
 UNDELIVERED_FIELDS = ('undelivered_notice_sent', 'undelivered_notice_error')
@@ -192,8 +194,8 @@ def _sanitize(row):
     row.pop('approval_used', None)  # used approvals now live outside the link store
     for fields, check in (
         ((*COUNTS, 'limit', 'grant_rounds', 'mak_grants', 'parent_missing', 'confirm_ticks', 'lost_ticks', 'idle_ticks',
-          'pending_idle_ticks', 'scope_ticks', 'verify_ticks', 'deferrals', 'resend_ticks', 'stall_notice_ticks',
-          'stall_notice_unreadable_ticks'),
+          'pending_idle_ticks', 'background_idle_ticks', 'scope_ticks', 'verify_ticks', 'deferrals', 'resend_ticks',
+          'stall_notice_ticks', 'stall_notice_unreadable_ticks'),
          lambda value: type(value) is int and value >= 0),
         (('created', 'saved_at'), lambda value: type(value) in (int, float)),
         ((*PARENT_FIELDS, 'review_turn_at', 'upgrade_at', 'auto_started', 'stall_notice_at'), _is_time),
@@ -1512,6 +1514,13 @@ def resume_stalled(worker, reviewer, request_id, action, *, last_reply=None, rev
         return dict(link)
 
 
+def is_verdict(reply):
+    """Whether a reviewer reply is a verdict by its form: an approval, a deferral or a findings report with IDs."""
+    reply = reply.strip()
+    return (reply.upper().startswith('APPROVED') or DEFERRED.match(reply) is not None
+            or review_progress.parse(reply) is not None)
+
+
 def _digest(text):
     return hashlib.sha256((text or '').encode()).hexdigest()
 
@@ -1704,7 +1713,7 @@ def _peer_progress(cap, binding, peers, entries, review_reply):
         if not isinstance(request, str) or not re.fullmatch(r'[0-9a-f]{8}', request):
             return False
         text = _call(lambda entry: review_reply(entry, request), entry)
-        if peer.get('awaiting') and (text is None or text is REPLY_PENDING):
+        if peer.get('awaiting') and (text is None or text is REPLY_PENDING or text is REPLY_BACKGROUND):
             waiting = True
             continue
         if not isinstance(text, str) or review_progress.needs_mak(text):
@@ -3348,13 +3357,15 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         reviewer_state = status(reviewer)['state']
         anchored = review_reply is not None and link.get('request_id')
         reply = review_reply(reviewer, link['request_id']) if anchored and reviewer_state == 'Idle' else None
-        pending = reply is REPLY_PENDING
+        background = reply is REPLY_BACKGROUND
+        pending = background or reply is REPLY_PENDING
         if _task_allowance_spent(cap):
             _pause_at_limit(cap, link)
             link['awaiting'] = False
         elif reviewer_state == 'Working':
             link['reviewer_seen_working'] = True
             link.pop('pending_idle_ticks', None)
+            link.pop('background_idle_ticks', None)
         elif reviewer_state == 'Idle' and not pending and link.pop('reviewer_busy_send', False) and not anchored:
             return link
         elif reply is REPLY_INTERRUPTED:
@@ -3365,7 +3376,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             if pending:
                 # The transcript has the request. Give its turn longer to finish or show Working again.
                 link.pop('idle_ticks', None)
-                counter, limit = 'pending_idle_ticks', PENDING_IDLE_TICKS
+                counter, limit = (('background_idle_ticks', BACKGROUND_IDLE_TICKS) if background
+                                  else ('pending_idle_ticks', PENDING_IDLE_TICKS))
             else:
                 counter, limit = 'idle_ticks', 30
             link[counter] = link.get(counter, 0) + 1
@@ -3669,8 +3681,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                     mentioned = MENTIONED_COMMIT.search(reply)
                     reply_effect['verdict'] = approved, named or (mentioned[1].lower() if mentioned else None)
         if not link['awaiting']:
-            for key in ('wait_ticks', 'idle_ticks', 'pending_idle_ticks', 'reviewer_before', 'reviewer_seen_working',
-                        'retries', 'request_id', 'send_reply', 'verify_ticks'):
+            for key in ('wait_ticks', 'idle_ticks', 'pending_idle_ticks', 'background_idle_ticks', 'reviewer_before',
+                        'reviewer_seen_working', 'retries', 'request_id', 'send_reply', 'verify_ticks'):
                 link.pop(key, None)
         return link
     # Settle the answer first. A later tick can send work that was pending before the notice.
@@ -4070,8 +4082,9 @@ def _record_request(link, request):
     _clear_resend(link)
     if 'scope_recovery_sent' in request:
         _clear_follow_up(link)
-    for field in ('deferred', 'request_scope', 'stall_resent', 'pending_idle_ticks', 'send_reply', 'stale_commit',
-                  'stale_delivered', 'stale_unreadable', 'confirm_commit', 'follow_up_folder', 'follow_up_git_dir',
+    for field in ('deferred', 'request_scope', 'stall_resent', 'pending_idle_ticks', 'background_idle_ticks',
+                  'send_reply', 'stale_commit', 'stale_delivered', 'stale_unreadable', 'confirm_commit',
+                  'follow_up_folder', 'follow_up_git_dir',
                   'review_folder', 'review_git_dir',
                   'review_repo', 'review_commit', 'review_clean', 'empty_turn', 'held_work', 'named_paused', 'working_since',
                   *SCOPE_RETRY_FIELDS):

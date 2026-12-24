@@ -717,6 +717,67 @@ class AntigravityReviewLoopTests(unittest.TestCase):
             out.write('{"step_index": 8, "type": "PLANNER')
         self.assertIsNone(server.review_reply(reviewer, 'bbbb2222'))
 
+    def background_rows(self):
+        text = (FIXTURES / 'antigravity_1.5.32_background_task/transcript.jsonl').read_text(encoding='utf-8')
+        return {row['step_index']: row for row in map(json.loads, text.splitlines())}
+
+    def background_reply(self, *rows):
+        path = self.folder / 'background.jsonl'
+        write_jsonl(path, rows)
+        return server.review_reply(agy_entry(id='%20', thread=REVIEWER_THREAD, transcript=str(path)), '57cfed20')
+
+    def test_progress_message_is_no_verdict_while_the_reviewer_waits_for_its_background_task(self):
+        # B1537: the real B1533 review. Tether sent steps 106 and 113 to the worker as findings.
+        rows = list(self.background_rows().values())
+        states = [self.background_reply(*rows[:count]) for count in range(1, len(rows) + 1)]
+        waiting, pending = review_links.REPLY_BACKGROUND, review_links.REPLY_PENDING
+        self.assertEqual(states[:-1], [pending, pending, waiting, pending, pending, waiting, pending])
+        self.assertEqual(states[-1], 'APPROVED 8f0355d80572416f9963a545b7f8c150fbf944f1')
+
+    def test_only_a_verdict_passes_while_a_background_task_runs(self):
+        rows = self.background_rows()
+        request, started, progress, finished = (rows[step] for step in (4, 105, 106, 108))
+        task = f'{REVIEWER_THREAD}/task-105'
+
+        def reply(text, step=106):
+            return {**progress, 'step_index': step, 'content': text}
+
+        def message(sender, text):
+            return {**finished, 'content': '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-17T11:43:29Z '
+                                           f'sender={sender} priority=MESSAGE_PRIORITY_HIGH content={text}\n'
+                                           '</SYSTEM_MESSAGE>'}
+
+        report = '1. foo.py:3 is wrong.\nOpen finding IDs: foo\nFixed finding IDs: none\nNeeds Mak: no'
+        for text in (f'APPROVED {"a" * 40}', 'DEFERRED: nothing changed.', report):
+            with self.subTest(text=text):
+                self.assertEqual(self.background_reply(request, started, reply(text)), text)
+        findings = '1. foo.py:3 is wrong.'
+        self.assertIs(self.background_reply(request, started, reply(findings)), review_links.REPLY_BACKGROUND)
+        timer = {**started, 'content': started['content'].replace('Description: ', 'Description: Timer: 30s, Prompt: ')}
+        killed = {**started, 'step_index': 107, 'status': 'DONE',
+                  'content': f'Created At: 2026-12-17T17:13:35+05:30\nTask "{task}" cancelled.'}
+        for name, start, end in (
+                ('finished', started, finished),
+                ('canceled', started, message(task, f'Task id "{task}" was canceled with result:')),
+                ('killed', started, killed),
+                ('restart', started, message('system', '[Notice] All your subagents and background tasks have been '
+                                                       'stopped due to server restart.')),
+                ('timer', timer, message(task, 'Check the tests.'))):
+            with self.subTest(end=name):
+                self.assertIs(self.background_reply(request, start, reply('Waiting.'), end), review_links.REPLY_PENDING)
+                self.assertEqual(self.background_reply(request, start, end, reply(findings, 109)), findings)
+        for name, end in (('another task', message(f'{REVIEWER_THREAD}/task-9',
+                                                   f'Task id "{REVIEWER_THREAD}/task-9" finished with result:')),
+                          ('still running', message(task, 'Background command is still running after 60s: x'))):
+            with self.subTest(no_end=name):
+                self.assertIs(self.background_reply(request, started, end, reply(findings, 109)),
+                              review_links.REPLY_BACKGROUND)
+        # A task of an earlier turn, such as a dev server, holds back no later review.
+        self.assertEqual(self.background_reply({**started, 'step_index': 1}, request, reply(findings)), findings)
+        earlier = {**request, 'step_index': 1, 'content': request['content'].replace('57cfed20', 'aaaa1111')}
+        self.assertEqual(self.background_reply(earlier, {**started, 'step_index': 2}, request, reply(findings)),
+                         findings)
+
     def test_antigravity_worker_reply_and_done_report_gate_review_requests(self):
         path = self.folder / 'worker.jsonl'
         worker = agy_entry(id='%12', thread=THREAD, transcript=str(path))
