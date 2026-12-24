@@ -1,0 +1,83 @@
+/* The timeline. One scrolling box; code, tables and diffs scroll inside their own. */
+.chat { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; height: 100%; }
+.scroll { flex: 1; min-height: 0; overflow: hidden auto; overflow-anchor: none; overscroll-behavior: contain; outline-offset: -2px; }
+.rows { max-width: 792px; margin: 0 auto; padding: var(--s2) var(--s4) var(--s6); overflow-wrap: anywhere; }
+.rows .plain { white-space: pre-wrap; }
+.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--s2); min-height: var(--target); }
+.chat-empty { margin: auto; padding: var(--s6) var(--s4); text-align: center; }
+.late { animation: late 300ms step-end; }
+@keyframes late { from { opacity: 0; } }
+.to-end { position: absolute; right: max(var(--s3), calc(50% - 380px)); bottom: var(--s3); display: flex; align-items: center; justify-content: center; gap: var(--s2); min-width: var(--target); padding: 0 var(--s2); border-radius: 22px; box-shadow: 0 2px 8px rgb(0 0 0 / .16); }
+.run-head { display: flex; align-items: center; gap: var(--s2); padding-right: var(--s4); border-bottom: 1px solid var(--line); }
+.run-head button { display: flex; flex: none; align-items: center; gap: var(--s1); padding-left: var(--s2); }
+
+/* Messages */
+.say { position: relative; margin: var(--s4) 0; font-size: var(--chat-text); outline-offset: 4px; }
+.say:focus:not(:focus-visible) { outline: none; }
+.say.agent { font: var(--chat-text)/1.6 var(--serif); margin: var(--s4) 0 var(--s6); }
+.say.you, .say.other { width: fit-content; max-width: min(85%, 640px); padding: 10px 14px; border-radius: var(--sheet); background: var(--bubble); }
+.say.you { margin-left: auto; }
+.say.other { background: none; border: 1px solid var(--line); }
+.say footer { position: absolute; top: 100%; z-index: 1; display: flex; align-items: center; font-family: var(--sans); background: var(--bg); opacity: 0; pointer-events: none; }
+.say.agent footer { left: 0; }
+.say.you footer { right: 0; }
+.say:focus-within footer { opacity: 1; pointer-events: auto; }
+@media (hover: hover) { .say:hover footer { opacity: 1; pointer-events: auto; } }
+.say.agent footer { margin-top: calc(-1 * var(--s1)); }
+.copy { display: inline-flex; align-items: center; justify-content: center; gap: var(--s1); min-width: var(--target); padding: 0 var(--s1); color: var(--muted); }
+
+/* Lines that open: tools, thoughts, notes */
+.fold { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: var(--s2); width: 100%; margin: 0 calc(-1 * var(--s2)); padding: 0 var(--s2); text-align: left; font-size: 14px; }
+.fold { width: calc(100% + 2 * var(--s2)); }
+.fold > svg { color: var(--muted); transition: rotate 120ms; }
+.fold[aria-expanded="true"] > svg { rotate: 90deg; }
+.fold b { font-weight: 600; }
+.fold-end { max-width: 45vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
+.error > .fold-end { color: var(--error); }
+.attention > .fold-end { color: var(--attention-ink); }
+.fold.loud { color: var(--text); }
+.group { margin-left: 7px; padding-left: var(--s4); border-left: 1px solid var(--line); }
+.to-run { margin-left: var(--s3); color: var(--accent-ink); }
+.note { padding: var(--s1) 0; }
+.spin { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin 900ms linear infinite; }
+@keyframes spin { to { rotate: 1turn; } }
+@media (max-width: 599px) {
+  .fold.loud > .fold-end { grid-area: 2 / 2; max-width: none; padding-bottom: 6px; }
+  .fold.loud { padding-top: 6px; }
+}
+
+/* Tool detail */
+.detail { min-height: 64px; padding: var(--s1) 0 var(--s4) var(--s6); }
+.detail pre { max-height: 360px; overflow: auto; padding: var(--s3); border: 1px solid var(--line); border-radius: var(--radius); background: var(--sidebar); font: 13px/1.55 var(--mono); tab-size: 4; overflow-wrap: normal; }
+.part header { display: flex; align-items: center; justify-content: space-between; }
+.part:first-child pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff { padding: var(--s2) 0 !important; }
+.diff span { display: block; width: max-content; min-width: 100%; padding: 0 var(--s3); }
+.added { background: color-mix(in srgb, var(--done) 16%, transparent); }
+.gone { background: color-mix(in srgb, var(--error) 14%, transparent); }
+.hunk { color: var(--pin); }
+.pictures { display: flex; flex-wrap: wrap; gap: var(--s2); padding: var(--s1) 0; }
+.pictures img { display: block; width: 104px; height: 104px; object-fit: cover; border: 1px solid var(--line); border-radius: var(--radius); background: var(--sidebar); }
+
+/* Markdown */
+.markdown > * + * { margin-top: var(--s4); }
+.markdown :is(h1, h2, h3, h4) { font: 600 17px/1.35 var(--sans); }
+.markdown h1 { font-size: 20px; }
+.markdown > :is(h1, h2, h3, h4):not(:first-child) { margin-top: var(--s6); }
+.markdown > :is(h1, h2, h3, h4) + * { margin-top: var(--s2); }
+.markdown :is(ul, ol) { padding-left: 24px; }
+.markdown ul { list-style: disc; }
+.markdown ol { list-style: decimal; }
+.markdown li + li, .markdown li > * + * { margin-top: var(--s1); }
+.markdown .contains-task-list { list-style: none; padding-left: 0; }
+.markdown blockquote { margin-inline: 0; padding-left: var(--s4); border-left: 2px solid var(--line); color: var(--muted); }
+.markdown hr { border: 0; border-top: 1px solid var(--line); }
+.markdown code { font: .82em var(--mono); }
+.markdown :not(pre) > code { padding: 2px 4px; border-radius: 4px; background: var(--bubble); }
+.markdown table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; font: 14px/1.45 var(--sans); overflow-wrap: normal; }
+.markdown :is(td, th) { min-width: 7em; max-width: 24em; padding: 6px 10px; border: 1px solid var(--line); text-align: left; vertical-align: top; }
+.path { text-decoration: underline dotted; text-underline-offset: 3px; }
+.code { position: relative; }
+.code pre { overflow: auto; padding: var(--s3) var(--s4); border: 1px solid var(--line); border-radius: var(--radius); background: var(--sidebar); font: 13px/1.6 var(--mono); tab-size: 4; overflow-wrap: normal; }
+.code pre code { font: inherit; }
+.code .copy { position: absolute; top: 1px; right: 1px; background: var(--sidebar); opacity: .8; }
