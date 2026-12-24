@@ -6744,9 +6744,10 @@ def _claude_wrap_line(line, width):
 def _claude_pending_draft(draft, message):
     """Verify a Claude composer capture against wrap-ansi({hard: true, trim: false}).
 
-    Claude replaces each tab with four ASCII spaces before wrapping, strips leading ASCII spaces on wrapped
-    continuation rows, and capture-pane trims trailing ASCII spaces on non-last rows (the last row keeps trailing
-    spaces strict so a reverse-video cursor after a trailing space still distinguishes message from message + ' ').
+    Claude replaces each tab with four ASCII spaces before wrapping and strips leading ASCII spaces on wrapped
+    continuation rows. capture-pane drops trailing ASCII spaces, so they cannot be compared. The last row shows them
+    only when Claude draws its own cursor after them, as 2.1.337 did: then they must match. 2.1.358 does not, and a
+    message that ends with spaces looks the same as one without them (B1389). Claude trims them on Enter.
     Refuses missing/non-positive width or any row wider than the composer width (inconsistent geometry).
     """
     width = getattr(draft, 'width', None)
@@ -6761,19 +6762,17 @@ def _claude_pending_draft(draft, message):
     if any(_terminal_columns(row) > width + (1 if shell and index == 0 else 0)
            for index, row in enumerate(draft)):
         return False
-    logical = text.split('\n')
     expected = []
-    for line_index, line in enumerate(logical):
-        wrapped = _claude_wrap_line(line, width)
-        for vis_index, row in enumerate(wrapped):
+    for line_index, line in enumerate(text.split('\n')):
+        for vis_index, row in enumerate(_claude_wrap_line(line, width)):
             if vis_index > 0:
                 row = row.lstrip(' ')
-            if not (line_index == len(logical) - 1 and vis_index == len(wrapped) - 1):
-                row = row.rstrip(' ')
             if shell and line_index == 0 and vis_index == 0:
                 row = '!' + row
             expected.append(row)
-    return list(draft) == expected
+    shown = bool(draft) and draft[-1].endswith(' ')
+    last = len(expected) - 1
+    return list(draft) == [row if shown and index == last else row.rstrip(' ') for index, row in enumerate(expected)]
 
 
 def _pending_draft(draft, message):
@@ -7564,7 +7563,9 @@ def _confirm_transcript(entry, message, anchor, *, allow_queue=False, budget=5):
                                     and message.startswith('!') and isinstance(record, dict)):
                                 text = _claude_shell_input(record)  # Claude runs "!" drafts in its shell.
                             if text is not None:
-                                if text == message or text == expected:
+                                # Claude trims blanks at the end of a typed prompt (live 2.1.358, B1389).
+                                if text in (message, expected) or (entry['agent'] == 'claude'
+                                                                   and text == expected.rstrip()):
                                     return 'queued' if queued else 'submitted'
                                 if entry['agent'] == 'claude' and (wrapper := _CLAUDE_PASTE_WRAPPER.fullmatch(text)):
                                     if wrapper[2] in (message, expected):
