@@ -14,6 +14,10 @@ from test_agy_file_approval import ChooserHarness
 
 FOLDER = Path(__file__).with_name('fixtures') / 'antigravity_1.6.4_denied'
 STANDING = (2, 3, 5, 6)
+# The version note on a tab that runs another version, and on a tab with no known version. Both must name 1.6.4 as the
+# version Tether checked, so the tab's own version is never 1.6.4 here.
+NOTES = {'1.7.0': r'knows this question from Antigravity CLI 1\.6\.4\. This tab runs Antigravity CLI 1\.7\.0\.',
+         None: r'version of this tab is unknown\. Tether checked this question on Antigravity CLI 1\.6\.4\.'}
 WIDTHS = (120, 50)
 DENY_HERE = "No, and always deny for commands that start with 'touch' in this conversation"
 
@@ -69,7 +73,7 @@ UNKNOWN = {
 class DeniedCommandTests(ChooserHarness):
     def setUp(self):
         super().setUp()
-        self.entry['agent_version'] = '1.6.4'
+        self.entry['agent_version'] = '1.7.0'
 
     def show_rows(self, width, start=1):
         """The card with the cursor on row `start`; each arrow then shows the real capture of the row it reaches."""
@@ -123,7 +127,7 @@ class DeniedCommandTests(ChooserHarness):
                 for row in STANDING:
                     with self.subTest(width=width, start=start, row=row):
                         shown = self.show_rows(width, start)
-                        with self.assertRaisesRegex(RuntimeError, r'standing permissions.*Antigravity CLI 1\.6\.4\.'):
+                        with self.assertRaisesRegex(RuntimeError, r'standing permissions.*' + NOTES['1.7.0']):
                             terminal.respond_approval(self.entry, shown['id'], choice=row, run=self.run_tmux)
                         self.assertEqual(self.keys, [])
 
@@ -139,7 +143,7 @@ class DeniedCommandTests(ChooserHarness):
                 self.assertFalse(shown['actionable'])
                 self.keys.clear()
                 for answer in ({'choice': 1}, {'choice': 4}, {'choice': 5}, {'action': 'approve'}):
-                    with self.assertRaises(RuntimeError):
+                    with self.assertRaisesRegex(RuntimeError, NOTES['1.7.0']):
                         terminal.respond_approval(self.entry, shown['id'], run=self.run_tmux, **answer)
                 self.assertEqual(self.keys, [])
 
@@ -157,11 +161,28 @@ class DeniedCommandTests(ChooserHarness):
         self.assertEqual(self.keys, ['Down'])
 
     def test_no_raw_key_answers_it_and_the_refusal_names_1_6_4(self):
-        for width in WIDTHS:
-            for row in range(1, 7):
-                with self.subTest(width=width, row=row):
-                    with self.assertRaisesRegex(terminal.AntigravityCommandKeyRefused, r'Antigravity CLI 1\.6\.4\.'):
-                        terminal.refuse_agy_question_screen(self.entry, screen(width, row))
+        screens = {f'{width} row {row}': screen(width, row) for width in WIDTHS for row in range(1, 7)}
+        screens.update((name, change(screen(width))) for name, (width, change) in UNKNOWN.items())
+        for width in WIDTHS:  # the pane is too short: the question, or the question and row 1, scrolled off
+            text = screen(width)
+            screens[f'{width} no question'] = text.partition('Run this command?\n')[2]
+            screens[f'{width} last rows'] = text[text.index('  4. No, cancel'):]
+        for version, note in NOTES.items():
+            self.entry['agent_version'] = version
+            for name, text in screens.items():
+                with self.subTest(version=version, name=name):
+                    with self.assertRaisesRegex(terminal.AntigravityCommandKeyRefused, note):
+                        terminal.refuse_agy_question_screen(self.entry, text)
+                    self.assertRegex(terminal.agy_screen_note(self.entry, text), note)
+
+    def test_the_four_row_chooser_keeps_its_version(self):
+        # Its rows have no "always deny", also when the command itself has these words.
+        path = FOLDER.with_name('antigravity_1.6.4_approval') / 'command_four_120.ansi'
+        text = plain(path.read_text())
+        quoted = text.replace('Run this command?', '   echo always deny for commands\n\nRun this command?')
+        self.assertNotEqual(quoted, text)
+        for shown in (text, quoted):
+            self.assertIn('question from Antigravity CLI 1.5.30.', terminal.agy_screen_note(self.entry, shown))
 
     def test_other_agents_do_not_read_it_as_an_antigravity_chooser(self):
         for agent in ('codex', 'claude'):

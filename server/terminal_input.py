@@ -841,10 +841,11 @@ def agy_question_refusal(entry, screen):
     if card and card['_agy_mcp'] or agy_mcp_question_screen(lines):
         return AntigravityMcpKeyRefused(entry)
     if card and card['_agy_run_question'] or agy_run_question_screen(lines):
-        return AntigravityCommandKeyRefused(entry)
+        return AntigravityCommandKeyRefused(entry, agy_run_version(screen))
     if card and card['_agy_question']:
         if card['_agy_question'] == AGY_COMMAND_QUESTION:
-            return AntigravityCommandKeyRefused(entry, AGY_DENIED_VERSION if card['_agy_denied'] else AGY_SHORT_VERSION)
+            checked = AGY_DENIED_VERSION if card['_agy_denied'] else agy_run_version(screen)
+            return AntigravityCommandKeyRefused(entry, checked)
         return AntigravityFileKeyRefused(entry)
     if card or agy_question_on_screen(lines):
         # A known chooser in a form Tether cannot parse gets its own message; any other question the general one.
@@ -924,6 +925,14 @@ def agy_run_question_screen(lines):
     return False
 
 
+def agy_run_version(screen):
+    """The agy version Tether captured this "Run this command?" on. "always deny for commands" under the question means
+    the chooser after a denial (AGY_DENIED_COMMAND), also with changed rows. When the question scrolled off, the whole
+    screen counts."""
+    rows = ' '.join(screen.split()).rpartition(AGY_COMMAND_QUESTION)[2]
+    return AGY_DENIED_VERSION if AGY_DENIED_WORDS.search(rows) else AGY_SHORT_VERSION
+
+
 def agy_question_words(entry, screen):
     """B1360 r3 #3, B1415: the words of an agy chooser on a screen Tether cannot read otherwise, such as a question
     that wraps or scrolled off the pane: the refusal for that chooser, which names the version as on the chooser
@@ -934,7 +943,7 @@ def agy_question_words(entry, screen):
     if AGY_HOST_WORDS.search(words):
         return AntigravityHostKeyRefused(entry)  # before the file words: both choosers say "Yes, allow access"
     if AGY_RUN_WORDS.search(words):
-        return AntigravityCommandKeyRefused(entry)
+        return AntigravityCommandKeyRefused(entry, agy_run_version(screen))
     if AGY_FILE_WORDS.search(words):
         return AntigravityFileKeyRefused(entry)
     return None
@@ -953,6 +962,7 @@ AGY_MCP_WORDS = re.compile(r'allow calling|calling this tool|allow tool call|den
                            re.IGNORECASE)
 AGY_HOST_WORDS = re.compile(r'allow access to this url|always (?:allow|deny) access to', re.IGNORECASE)
 AGY_RUN_WORDS = re.compile(r'run this command|yes, run command|no, cancel', re.IGNORECASE)
+AGY_DENIED_WORDS = re.compile(r'always deny for commands', re.IGNORECASE)
 AGY_FILE_WORDS = re.compile(r'allow creation of this file|accept this file edit|allow access to this file'
                             r'|yes, allow creation|no, deny creation|yes, accept this change|no, reject this change'
                             r'|yes, allow access|no, deny access', re.IGNORECASE)
@@ -7892,7 +7902,7 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
                 or same_as is not None and (not current['actionable'] or any(
                     current.get(field) != same_as.get(field)
                     for field in ('_once', '_reject', '_agy_command', '_agy_chooser', '_agy_short', '_agy_mcp',
-                                  '_agy_mcp_tool')))
+                                  '_agy_mcp_tool', '_agy_denied')))
                 or claude and key is not None and key not in current['_keys']):
             if claude:
                 raise ScreenPromptChanged(entry)
