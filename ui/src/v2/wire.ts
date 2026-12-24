@@ -152,7 +152,7 @@ const retry = async () => {
   link({ kind: 'retry' })
   const reply = await request('health', {})
   const value = reply.body['value']
-  const shape = typeof value === 'object' && value !== null && 'shape' in value && typeof value.shape === 'string' ? value.shape : ''
+  const shape = typeof value === 'object' && value !== null && 'shape' in value && typeof value['shape'] === 'string' ? value['shape'] : ''
   link({ kind: 'health', status: reply.status, shape })
   if (reply.status === 200) open()
   else if (now.link.kind === 'lost') fail()
