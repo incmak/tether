@@ -1,0 +1,22 @@
+  [90m/srv/agyrun/abcdefg[39m
+
+[90m─────────────────────────────────[39m
+[1m[34m> Edit the file .env in this folder[0m
+[1m[34m  with your edit tool: replace A=1[0m
+[1m[34m  with B=2. Do nothing else.[0m
+
+[33m●[39m [1m[33mEdited[0m 1 file [37m(ctrl+o to expand)[39m
+
+[1m[33mPending edit[0m
+[90m────────────────────────────────────
+
+[1m[37m/srv/agyrun/abcdefg/.env[0m  [32m+1[39m [31m-1[39m
+[37m  [90m1 [39m[48;5;131m [31m-  [39mA=[33m1[39m
+[37m[49m  [90m1 [39m[48;5;65m [32m+  [39mB=[33m2[39m
+
+[1m[49mAccept this file edit?[0m
+[94m> 1. Yes, accept this change[39m
+  2. No, reject this change
+
+  [1m[94m↑/↓[0m[90m Navigate · [1m[94mf[0m[90m full diff[39m
+[90mesc to[39m  [33m⚑ 1 needs you[2m[39m · alt+[ agents

@@ -1,0 +1,22 @@
+  [90muser@example.com      (Google AI Ultra)[39m
+  [90mGemini Neon (Medium)[39m
+  [90m/srv/agyrun/abcdefg[39m
+
+[90m─────────────────────────────────────────────[39m
+[1m[34m> Run this shell command with your command[0m
+[1m[34m  tool: curl --version. Do nothing else.[0m
+
+[33m●[39m [1m[33mRan[0m [37m(curl --version)[39m [37m(ctrl+o to expand)[39m
+
+[1m[33mCommand[0m
+[90m────────────────────────────────────────────────
+
+[1m[37mRequesting permission for:[0m
+[37m   curl --version[39m
+
+[1mRun this command?[0m
+[94m> 1. Yes, run command[39m
+  2. No, cancel
+
+  [1m[94m↑/↓[0m[90m Navigate · [1m[94mtab[0m[90m Amend · [1m[94mctrl+g[0m[90m edit/expand[39m
+[90mesc to cancel[39m       [33m⚑ 1 needs you[2m[39m · alt+[ agents

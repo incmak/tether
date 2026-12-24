@@ -1,0 +1,22 @@
+
+[90m─────────────────────────────────[39m
+[1m[34m> Run this shell command with your[0m
+[1m[34m  command tool: curl --version. Do[0m
+[1m[34m  nothing else.[0m
+
+[33m●[39m [1m[33mRan[0m [37m(curl -...)[39m [37m(ctrl+o to[39m
+[37mexpand)[39m
+
+[1m[33mCommand[0m
+[90m────────────────────────────────────
+
+[1m[37mRequesting permission for:[0m
+
+[37m   curl --version[39m
+
+[1mRun this command?[0m
+[94m> 1. Yes, run command[39m
+  2. No, cancel
+
+  [1m[94m↑/↓[0m[90m Navigate · [1m[94mtab[0m[90m Amend · [1m[94mctrl+g[0m
+[90mesc to[39m  [33m⚑ 1 needs you[2m[39m · alt+[ agents

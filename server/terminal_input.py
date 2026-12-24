@@ -680,6 +680,10 @@ AGY_DIFF_HEAD = re.compile(r'(?P<path>\S.*?)  (?:\+(?P<added>\d+)(?: -(?P<remove
 AGY_DIFF_ROW = re.compile(r' *\d+  ([+-])(?:  .*)?')
 AGY_DIFF_FOOTERS = tuple((f'  ↑/↓ Navigate{amend} · f full diff{review}', bool(amend))
                          for amend in ('', ' · tab Amend') for review in ('', ' · ctrl+r Review'))
+# With No selected, a pane too narrow for the whole footer (under 40 columns) shows it on two rows (live, 1.6.4, 34 to
+# 39 columns, fixtures/antigravity_1.6.4_narrow; B1544). _agy_unwrap_footer reads them as the one footer.
+AGY_DIFF_NO_FOOTER = '  ↑/↓ Navigate · tab Amend · f full diff'
+AGY_DIFF_NO_ROWS = ['  ↑/↓ Navigate · tab Amend', '  f full diff']
 # The Antigravity choosers Tether answers, keyed by their one-line question, as captured live (B967, B1359): the
 # 1.5.25 command chooser (fixtures/antigravity_1.5.25_approval, the same in 1.5.30) and the 1.5.30 file choosers
 # (fixtures/antigravity_1.5.30_approval). A file chooser stands under its title and a rule, then a blank row and the
@@ -787,6 +791,12 @@ AGY_SHORT_COMMAND = {
                      for review in ('', ' · ctrl+r Review')),
     'extra': None}
 AGY_REQUEST_HEAD = 'Requesting permission for:'
+# In a pane under 39 columns agy 1.6.4 breaks that row at the pane's edge as if its color codes took columns, so a piece
+# of the row, a piece of a color code or nothing stands on a row of its own. By pane width, exactly as captured
+# (fixtures/antigravity_1.6.4_narrow, B1544); any other break refuses.
+AGY_SPLIT_HEAD = {38: ('Requesting permission for:', 'm'), 37: ('Requesting permission for:', '[m'),
+                  36: ('Requesting permission for:', ''), 35: ('Requesting permission for', ':'),
+                  34: ('Requesting permission fo', 'r:')}
 AGY_COMMAND_NOT_WHOLE = ('Tether cannot confirm the whole command that Antigravity asks to run, so it offers only No. '
                          'Open the terminal to read the command and run it there.')
 AGY_COMMAND_KEYS = ('Answer Antigravity\'s "Run this command?" with the buttons on its card: Tether checks the command '
@@ -1020,15 +1030,28 @@ def _agy_pane_width(lines, start):
 
 def _agy_footer(spec, row, width):
     """The set of "names tab Amend" values the footer row can have (None: the chooser has no such rule); empty for an
-    unknown row. The row is a known footer, or one that the pane cut at its right edge (live: the command footer at 50
-    columns). A cut row counts only when every footer it can be names "tab Amend" the same way."""
+    unknown row. The row is a known footer, or exactly what a pane of this width shows of one that is wider (live: the
+    command footer at 50 columns). A cut just after a blank leaves the row one column short of the edge, because the
+    capture drops that blank (live: the command footer at 36 and 48 columns, B1544). A cut row counts only when every
+    footer it can be names "tab Amend" the same way."""
     whole = {amend for text, amend in spec['footers'] if row == text}
     if whole or spec.get('mcp'):
         return whole  # the MCP chooser takes its whole footer only: a cut one can hide a hint (B1360 r1 #3)
-    cut = {amend for text, amend in spec['footers'] if text.startswith(row)}
-    if len(cut) != 1 or width is None or _terminal_columns(row) != width or len(row) < len('  ↑/↓ Navigate'):
+    if width is None or len(row) < len('  ↑/↓ Navigate'):
         return set()
-    return cut
+    cut = {amend for text, amend in spec['footers']
+           if _terminal_columns(text) > width and row == text[:width].rstrip()}
+    return cut if len(cut) == 1 else set()
+
+
+def _agy_unwrap_footer(lines, width):
+    """The lines with a create or edit chooser's footer that agy put on two rows (AGY_DIFF_NO_ROWS) as its one row, so
+    one line fewer; the same lines when the pane is wide enough for the footer or does not show those two rows."""
+    if width is None or width >= _terminal_columns(AGY_DIFF_NO_FOOTER):
+        return lines
+    at = next((i for i in range(len(lines) - 2, -1, -1)
+               if [line.rstrip() for line in lines[i:i + 2]] == AGY_DIFF_NO_ROWS), None)
+    return lines if at is None else [*lines[:at], AGY_DIFF_NO_FOOTER, *lines[at + 2:]]
 
 
 def _agy_request(spec, request, width):
@@ -1051,9 +1074,10 @@ def _agy_request(spec, request, width):
 
 def _agy_command_request(lines, start):
     """The request above AGY_SHORT_COMMAND's question exactly as captured, or None: anything else is an unknown variant
-    and stays read-only (B1391 r1 #4). The question starts at the left edge. Above it: the head row, the command rows
-    (the first indented 3 spaces, no blank or rule row) and one blank row. Above the head: a blank row under the rule,
-    then at most a "Reason: ..." paragraph. Above the rule: the "Command" title, or the top of a short pane.
+    and stays read-only (B1391 r1 #4). The question starts at the left edge. Above it: the head row (in a narrow pane
+    its two rows, AGY_SPLIT_HEAD), the command rows (the first indented 3 spaces, no blank or rule row) and one blank
+    row. Above the head: a blank row under the rule, then at most a "Reason: ..." paragraph. Above the rule: the
+    "Command" title, or the top of a short pane.
     `whole` (B1391 r1 #6): the title is on screen and the command takes one row. agy wraps a long command at the left
     edge and drops the space there, so Tether cannot prove a wrapped command row by row: it gets No only.
     `from`: the title row (or the rule). approval() keeps the rows from there to the end, without the choice cursor, as
@@ -1062,10 +1086,12 @@ def _agy_command_request(lines, start):
     rows = [line.rstrip() for line in lines]
     if rows[start] != AGY_COMMAND_QUESTION or not start or rows[start - 1]:
         return None
-    at = next((i for i in range(start - 2, -1, -1) if rows[i] == AGY_REQUEST_HEAD), None)
+    split = AGY_SPLIT_HEAD.get(_agy_pane_width(lines, start))
+    at, head = next(((i, len(head)) for i in range(start - 2, -1, -1) for head in (split, (AGY_REQUEST_HEAD,))
+                     if head and tuple(rows[i:i + len(head)]) == head), (None, 0))
     if at is None:
         return None
-    block = rows[at + 1:start - 1]
+    block = rows[at + head:start - 1]
     if not block or not re.match(r'   \S', block[0]) or any(not row or RULE_LINE.match(row) for row in block):
         return None
     top = next((i for i in range(at - 1, -1, -1) if re.fullmatch(r'─{10,}', rows[i])), None)
@@ -1193,6 +1219,8 @@ def _agy_chooser(spec, frame, lines, start, question_end, choices, options, sele
             and not (frame and _agy_request(spec, [line.rstrip() for line in lines[frame + 1:start]], width))):
         return False
     tail = [line.rstrip() for line in lines[last if spec.get('mcp') or spec.get('denied') else choices[-1][0] + 1:]]
+    if spec['footers'] is AGY_DIFF_FOOTERS:
+        tail = _agy_unwrap_footer(tail, width)
     if spec['extra'] and len(tail) > 2 and spec['extra'].fullmatch(tail[2]):
         del tail[2]
     if len(tail) < 3 or tail[0] or any(tail[3:]):
@@ -1224,8 +1252,10 @@ def _agy_mcp_rows(spec, frame, lines, start, choices, matches, last):
 
 def _agy_rows_wrap(lines, choices, last, width):
     """No row is wider than the pane. A row may wrap only as agy wraps it (live, 50 columns): each wrapped line starts
-    at the left edge, and its first word would not fit on the line above (B1360 r1 #3). Any other split refuses: a
-    split in the middle of a word joins with a space, so the row or the name does not match."""
+    at the left edge, and its first word would not fit on the line above (B1360 r1 #3). agy fills the first line to the
+    pane's edge and each wrapped line to 2 columns before it (every wrapped row of 163 captures, 30 to 60 columns,
+    1.5.25 to 1.6.4; B1544). Any other split refuses: a split in the middle of a word joins with a space, so the row or
+    the name does not match."""
     if width is None:
         return False
     ends = [choice[0] for choice in choices[1:]] + [last]
@@ -1234,8 +1264,9 @@ def _agy_rows_wrap(lines, choices, last, width):
             return False
         for at in range(choice[0] + 1, end):
             part = lines[at].rstrip()
-            if (not re.match(r'\S', part) or _terminal_columns(part) > width
-                    or _terminal_columns(lines[at - 1].rstrip()) + 1 + _terminal_columns(part.split()[0]) <= width):
+            above = width if at == choice[0] + 1 else width - 2
+            if (not re.match(r'\S', part) or _terminal_columns(part) > width - 2
+                    or _terminal_columns(lines[at - 1].rstrip()) + 1 + _terminal_columns(part.split()[0]) <= above):
                 return False
     return True
 
@@ -2013,10 +2044,21 @@ def agy_cursor_moved(base, screen, rows, footer=None):
     chooser rows that start on the given lines: every other cell is equal, each changed line swaps "> " and "  "
     at the left edge only, and exactly one of those rows has the mark (B1415: none or two is not a move). On a create
     or edit chooser (agy_amend_footer) the footer line must be the one agy draws for the row the mark is on, changed
-    or not (r2 #4). Any other change returns False, even one that agy later reverts."""
+    or not (r2 #4). In a narrow pane that footer takes two rows with No selected and one with Yes (AGY_DIFF_NO_ROWS): the
+    rows below it move by one, or in a full pane the top row leaves the screen or comes back (live, 1.6.4, B1544).
+    Any other change returns False, even one that agy later reverts."""
     old, new = base.splitlines(), screen.splitlines()
     if len(old) != len(new):
         return False
+    if footer is not None:
+        old, new = (_agy_unwrap_footer(lines, footer['width']) for lines in (old, new))
+        if len(old) != len(new):
+            short, long = sorted((old, new), key=len)
+            full = bool(long[-1].strip())
+            short[:] = [long[0], *short] if full else [*short, '']
+            if full and short is old:  # the base lost its top row: its rows now stand one lower
+                rows = {at + 1 for at in rows}
+                footer = {'at': footer['at'] + 1, 'by_row': {at + 1: row for at, row in footer['by_row'].items()}}
     marked = [at for at in rows if at < len(new) and new[at].startswith('> ')]
     if len(marked) != 1:
         return False
@@ -2036,12 +2078,14 @@ AGY_DIFF_QUESTIONS = ('Allow creation of this file?', 'Accept this file edit?')
 
 def agy_amend_footer(card, screen):
     """The footer a cursor move may change on this verified agy approval: {'at': its line, 'by_row': the footer for
-    each chooser row's line}, or None. Only a create or edit chooser whose footer is the one agy draws for the
-    selected row has one."""
+    each chooser row's line, 'width': the pane's}, or None. Only a create or edit chooser whose footer is the one agy
+    draws for the selected row has one."""
     if card.get('_agy_question') not in AGY_DIFF_QUESTIONS:
         return None
     rows_at = card['_agy_rows_at']
     lines = [line.rstrip() for line in screen.splitlines()]
+    width = _agy_pane_width(lines, rows_at[0])
+    lines = _agy_unwrap_footer(lines, width)
     at = [i for i, line in enumerate(lines) if line in AGY_AMEND_FOOTERS.values()]
     if len(at) != 1:
         return None
@@ -2049,7 +2093,7 @@ def agy_amend_footer(card, screen):
     by_row = {line: AGY_AMEND_FOOTERS[review, row > 0] for row, line in enumerate(rows_at)}
     if lines[at[0]] != by_row[rows_at[card['_selected']]]:
         return None
-    return {'at': at[0], 'by_row': by_row}
+    return {'at': at[0], 'by_row': by_row, 'width': width}
 
 
 class AntigravityPanelKeyRefused(ScreenPromptChanged):
@@ -7570,10 +7614,10 @@ def _antigravity_menu_footer(row):
     return _antigravity_known_status(row[len(AGY_BUSY_HINT):].strip())
 
 
-# agy 1.6.0 ends the last row of its own open chooser with this text, after the mode, model and effort or, on a narrow
-# pane, in their place. Below 43 columns it cuts "esc to cancel" to keep the text whole (live, every width from 30 to
-# 60 columns). Two agy programs that both wait each show 1, so the count is of this program's conversations: another
-# count means a question this chooser does not show, and refuses.
+# agy 1.6.0 ends the last row of its own open chooser with this text, after the mode, model, effort and task count
+# (1.6.4, B1544) or, on a narrow pane, in their place. Below 43 columns it cuts "esc to cancel" to keep the text whole
+# (live, every width from 30 to 60 columns). Two agy programs that both wait each show 1, so the count is of this
+# program's conversations: another count means a question this chooser does not show, and refuses.
 AGY_NEEDS_YOU = '⚑ 1 needs you · alt+[ agents'
 
 
@@ -7586,7 +7630,8 @@ def _agy_needs_you_footer(row, width):
     if not row.startswith(AGY_BUSY_HINT + '  ') or not row.endswith(AGY_NEEDS_YOU):
         return False
     status = row[len(AGY_BUSY_HINT):-len(AGY_NEEDS_YOU)]
-    return not status.strip() or status.endswith(' · ') and status.strip().removesuffix(' ·') in AGY_MENU_STATUS
+    return not status.strip() or (
+        status.endswith(' · ') and _antigravity_known_status(status.strip().removesuffix(' ·')))
 
 
 def _antigravity_draft_footer(row):
