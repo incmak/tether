@@ -654,6 +654,16 @@ class CodexNoHintTest(unittest.TestCase):
                     ('no fill above the draft', [*rows[:draft - 1], '', *rows[draft:]]),
                     ('text above the draft', [*rows[:draft - 1], FILL + 'text', *rows[draft:]]),
                     ('another fill above the draft', [*rows[:draft - 1], other, *rows[draft:]]),
+                    ('a gap in the fill above the draft', [*rows[:draft - 1], FILL + '  \x1b[49m  ' + FILL, *rows[draft:]]),
+                    ('unfilled spaces above the draft', [*rows[:draft - 1], '  ' + FILL, *rows[draft:]]),
+                    ('part of the fill above the draft', [*rows[:draft - 1], FILL + '   \x1b[49m', FILL + rows[draft],
+                                                          *rows[draft + 1:]]),
+                    ('a second filled row above the draft', [*rows[:draft - 2], FILL, *rows[draft - 1:]]),
+                    ('a fill after the status row', [*rows[:draft + 2], status + FILL, *rows[draft + 3:]]),
+                    ('another fill after the status row', [*rows[:draft + 2], status + other, *rows[draft + 3:]]),
+                    ('a filled second status row', [*rows[:draft + 2], status, FILL + '  more status\x1b[49m',
+                                                    *rows[draft + 3:]]),
+                    ('a filled last row', [*rows[:-2], FILL, '']),
                     ('another fill in the draft', [*rows[:draft], rows[draft].replace('with', other + 'with' + FILL),
                                                    *rows[draft + 1:]]),
                     ('no fill below the draft', [*rows[:draft + 1], '\x1b[49m', *rows[draft + 2:]]),
@@ -673,6 +683,68 @@ class CodexNoHintTest(unittest.TestCase):
                           (1, 1, 8, row)):
                 with self.subTest(version=version, name=name, state=state):
                     self.refuse(version, name, screen, FILLED[name], state)
+
+    def test_a_filled_box_that_is_not_exact_has_no_other_way_to_enter(self):
+        # A hint row or an open command menu proves a box without a fill, so a wrong fill must refuse before that.
+        other = '\x1b[48;2;45;48;51m'
+        for version, name, screen, width in each(['fill-one-row-60', 'command-fill-60']):
+            message = '/status' if name.startswith('command') else FILLED[name]
+            start = f'fill-empty-{width}'
+            rows = screen.split('\n')
+            if message != '/status':
+                rows[-2] = '  ⚠ 1 warning · \x1b[1mf2\x1b[0m to view'
+            draft = max(index for index, row in enumerate(plain(screen)) if row.startswith('›'))
+            word = message[1:4]
+            with self.subTest(version=version, name=name, label='exact'):
+                run = CommandScreen(load(version, start), width, '\n'.join(rows), load(version, start))
+                terminal_input.submit(dict(CODEX, agent_version=version), message, run)
+                self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+            for label, changed in (
+                    ('another fill in the draft', [*rows[:draft], rows[draft].replace(word, other + word + FILL),
+                                                   *rows[draft + 1:]]),
+                    ('a filled status row', [*rows[:draft + 2], rows[draft + 2].replace('\x1b[49m', '') + '\x1b[49m',
+                                             *rows[draft + 3:]]),
+                    ('no fill above the draft', [*rows[:draft - 1], '\x1b[49m', FILL + rows[draft], *rows[draft + 1:]]),
+                    ('part of the fill above the draft', [*rows[:draft - 1], FILL + '   \x1b[49m', FILL + rows[draft],
+                                                          *rows[draft + 1:]]),
+                    ('text above the draft', [*rows[:draft - 1], FILL + 'text', *rows[draft:]]),
+                    ('no fill below the draft', [*rows[:draft + 1], '\x1b[49m', *rows[draft + 2:]])):
+                with self.subTest(version=version, name=name, label=label):
+                    self.assertNotEqual(changed, rows)
+                    self.refuse(version, start, '\n'.join(changed), message)
+
+    def test_an_empty_filled_box_that_is_not_exact_gets_no_paste(self):
+        for version, name, screen, width in each([f'fill-empty-{width}' for width in (120, 60, 40)]):
+            with self.subTest(version=version, name=name):
+                rows = screen.split('\n')
+                box = next(index for index, row in enumerate(plain(screen)) if row.startswith('›'))
+                self.assertTrue(rows[box - 1].endswith(FILL))
+                rows[box - 1:box + 1] = [FILL + '   \x1b[49m', FILL + rows[box]]
+                run, commands = Screen('\n'.join(rows), width, load(version, f'fill-one-row-{width}')), []
+
+                def record(command, run=run, commands=commands, **kwargs):
+                    commands.append(command[1])
+                    return run(command, **kwargs)
+
+                with self.assertRaisesRegex(RuntimeError, 'cannot verify the Codex input box'):
+                    terminal_input.submit(dict(CODEX, agent_version=version), 'Reply with OK.', record)
+                self.assertNotIn('paste-buffer', commands)
+                self.assertEqual(run.keys, [])
+
+    def test_the_browsing_footer_under_the_filled_box_is_not_a_panel(self):
+        # Codex keeps the box while the user looks through the transcript (prompt_navigation.rs of 0.180.0).
+        for hints in ([('↑↓/jk', 'scroll'), ('←→/hl', 'prompts'), ('↵', 'rewind'), ('esc', 'back')], [('esc', 'back')]):
+            footer = '\x1b[49m  \x1b[38;2;99;168;248mBrowsing' + ''.join(
+                f'\x1b[0;2m · \x1b[0;1m\x1b[38;2;221;221;221m{key}\x1b[0;2m {action}' for key, action in hints) + '\x1b[0m'
+            for version, name, screen, width in each(['command-fill-120', 'command-fill-60']):
+                with self.subTest(version=version, name=name, hints=len(hints)):
+                    status = max(index for index, row in enumerate(plain(screen)) if row.startswith('  probe-1 default'))
+                    after = '\n'.join([*screen.split('\n')[:status], footer, ''])
+                    self.assertRegex(footer, terminal_input._CODEX_PANEL_LEGEND)
+                    run = CommandScreen(load(version, f'fill-empty-{width}'), width, screen, after)
+                    with self.assertRaises(terminal_input.DeliveryUncertain):
+                        terminal_input.submit(dict(CODEX, agent_version=version), '/status', run)
+                    self.assertEqual(run.keys.count('Enter'), 1, run.keys)
 
     def test_a_typed_status_row_does_not_end_the_filled_box(self):
         for version, name, screen, width in each(['fill-lookalike-60']):

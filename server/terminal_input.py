@@ -5286,7 +5286,7 @@ _CODEX_PANEL_LEGEND = re.compile(r'\x1b\[(?:0;)?1m' + _SGR_COLOURS + r'esc\x1b\[
 
 def _codex_panel_open(lines, styled, start, width):
     rows = styled.rstrip().split('\n')
-    return bool(_CODEX_PANEL_LEGEND.search(rows[-1])) and (start is None or codex_frame(lines, start, width) is None)
+    return bool(_CODEX_PANEL_LEGEND.search(rows[-1])) and not _codex_draft_frame(lines, rows, start, width)
 
 
 def _codex_unknown_notices(screen, message):
@@ -5351,18 +5351,27 @@ def _row_fills(styled):
 
 
 def _codex_fill_frame(lines, styled, start):
-    """The (top, bottom) blank padding rows of the composer that Codex fills when it can read the terminal background
-    (B1681; user_message_style in chat_composer.rs of 0.177.3 and 0.180.0), or (). One fill must cover the row above
-    the prompt marker and every row down to the status row, which starts without it. Typed text cannot set a fill, so
-    a typed status row cannot end the box."""
-    rows = _row_fills(styled)
+    """The composer that Codex fills when it can read the terminal background (B1681; user_message_style in
+    chat_composer.rs of 0.177.3 and 0.180.0), with the same three answers as codex_frame_state. (top, bottom): the blank
+    padding rows of the exact box. (): no fill touches the composer. None: a fill is present but is not the exact box.
+    One fill must cover the row above the prompt marker and every row down to the status row, and nothing outside
+    them: not the row above the box, and no cell from the status row to the end of the screen. Typed text cannot set a
+    fill, so a typed status row cannot end the box. A message in the chat has the same fill and a blank row below it."""
+    rows = _row_fills(styled)[:len(lines)]
+    if not any(end or under - {None} for under, end in rows[max(start - 1, 0):]):
+        return ()
     fill = rows[start - 1][1] if start else None
-    if fill is None or fill[0] != 48 or lines[start - 1].strip():
-        return ()
-    status = next((index for index in range(start, len(lines))
-                   if rows[index] != ({fill} if lines[index] else set(), fill)), None)
-    if status is None or status < start + 2 or rows[status][0] != {None} or lines[status - 1].strip():
-        return ()
+    if fill is None or (fill[:2], len(fill)) not in (((48, 5), 3), ((48, 2), 5)) or lines[start - 1].strip():
+        return None
+
+    def filled(index, colour):
+        return rows[index] == ({colour} if lines[index] else set(), colour)
+
+    status = next((index for index in range(start, len(lines)) if not filled(index, fill)), None)
+    if (not filled(start - 1, fill) or start > 1 and rows[start - 2][1] == fill
+            or status is None or status < start + 2 or lines[status - 1].strip() or not lines[status].strip()
+            or not all(filled(index, None) for index in range(status, len(lines)))):
+        return None
     return start - 1, status - 1
 
 
