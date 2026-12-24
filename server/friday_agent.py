@@ -57,7 +57,8 @@ except ImportError:
     import write_auth
     from terminal_input import DeliveryUncertain
 
-UNCONFIRMED_DELIVERY = (DeliveryUncertain.ENTER_MESSAGE, DeliveryUncertain.HANDOFF_MESSAGE)
+UNCONFIRMED_DELIVERY = (DeliveryUncertain.ENTER_MESSAGE, DeliveryUncertain.HANDOFF_MESSAGE,
+                        DeliveryUncertain.HOST_MESSAGE)
 ASK_WAIT = friday_ask.STALE + 15  # The server marks a question stopped at STALE; read that sentence.
 ASK_UNAVAILABLE = 'Friday could not get Claude’s answer.'
 

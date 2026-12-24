@@ -1,5 +1,6 @@
 """Focused unit & integration tests for B1363 stage 2: wiring agy_acp_host into opt-in Antigravity ACP tabs."""
 import unittest_isolated  # noqa: F401
+import contextlib
 import io
 import json
 import os
@@ -104,6 +105,7 @@ class _FakeHostServer:
         self.pending = []
         self.config_options = json.loads(json.dumps(CONFIG_OPTIONS))
         self.received = []
+        self.lose_prompt_reply = False  # take the prompt, then drop the connection without an answer
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.bind(str(self.socket_path))
@@ -163,6 +165,8 @@ class _FakeHostServer:
                     op = req['op']
                     if op in ('hello', 'snapshot'):
                         reply = {'id': rid, 'ok': True, 'result': self.snapshot()}
+                    elif op == 'prompt' and self.lose_prompt_reply:
+                        break
                     elif op == 'prompt':
                         if self.state != 'idle':
                             reply = {'id': rid, 'ok': False, 'code': 'busy', 'error': 'Antigravity is working.'}
@@ -955,6 +959,28 @@ class ServerHttpRouteTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(payload['accepted'])
         self.assertEqual(self.host.received[-1]['option_id'], 'allow')
+
+    def test_a_prompt_whose_host_reply_is_lost_is_not_sent_again_by_a_replay(self):
+        """B1660: the host has the prompt, so the op_id stays claimed. A prompt the host refused can go again."""
+        server.write_auth.reset_state()
+        self.addCleanup(server.write_auth.reset_state)
+        for case, sends in (('lost', 1), ('busy', 2)):
+            with self.subTest(case=case), contextlib.redirect_stderr(io.StringIO()):
+                self.host.received.clear()
+                self.host.lose_prompt_reply = case == 'lost'
+                self.host.state = 'idle' if case == 'lost' else 'working'
+                body = {'session': '%42', 'thread': self.host.session_id, 'message': 'run check',
+                        'op_id': f'op-b1660-{case}'}
+                first, again = (self._post('/mobile/api/message', body) for _ in range(2))
+                self.assertEqual(sum(r['op'] == 'prompt' for r in self.host.received), sends)
+                self.assertEqual((first[0], again[0]), (503, 503))
+                if case == 'lost':
+                    self.assertEqual(first[1]['error'], terminal_input.DeliveryUncertain.HOST_MESSAGE)
+                    self.assertEqual(first[1]['code'], 'delivery-unconfirmed')
+                    self.assertEqual(again[1], {**first[1], 'replayed': True})
+                else:
+                    self.assertNotIn('code', first[1])
+                    self.assertNotIn('replayed', again[1])
 
     def test_acp_ask_answer_route_and_key_refusal(self):
         self.host.pending = [{

@@ -80,6 +80,10 @@ class HostStale(HostError):
     """The pending request, turn, or host instance is no longer current (maps to HTTP 409)."""
 
 
+class PromptUncertain(HostError):
+    """The host got the prompt, but its answer was lost. Antigravity may have the prompt."""
+
+
 class HostMismatch(HostError):
     """A candidate socket's hello snapshot did not match its ready file."""
 
@@ -1296,6 +1300,8 @@ def send_prompt(entry, message, *, proof=None, idle_only=False, pool=None, run=N
     if idle_only and (snap.get('state') != 'idle' or snap.get('turn') is not None):
         raise RuntimeError('Antigravity is working. Wait for the turn to end.')
     reply = sess.call('prompt', timeout=15.0, session=snap['session_id'], text=message)
+    if reply is None or reply.get('code') == 'outcome_unknown':  # None: a reply raced the deadline
+        raise PromptUncertain((reply or {}).get('error') or 'Antigravity did not confirm the prompt in time.')
     if not isinstance(reply, dict) or reply.get('ok') is not True:
         code = reply.get('code') if isinstance(reply, dict) else 'error'
         msg = (reply.get('error') if isinstance(reply, dict) else None) or 'Could not send prompt to Antigravity.'

@@ -28,9 +28,10 @@ Authority stays valid only until the operation takes effect:
   SIGKILL under ``_reap_lock`` (retrying every error except ESRCH) and calls ``os._exit(3)`` at once, with no
   in-process recovery or cleanup. Input guards (malformed frames, duplicate keys, NaN/Infinity, stale ids, peer
   refusals) refuse and continue; protocol violations from agy end the session and exit 3.
-- Answer outcomes (three states): ``HostClient`` settles an ``answer`` as (1) ``ok: True`` when the host confirms it;
+- Answer and prompt outcomes (three states): ``HostClient`` settles an ``answer`` or a ``prompt`` as
+  (1) ``ok: True`` when the host confirms it;
   (2) ``ok: False`` with a host error or ``session_ended`` when it provably never reached the host write; or
-  (3) ``ok: False, code: 'outcome_unknown', sent: True, confirmed: False`` on EOF or deadline after the answer was
+  (3) ``ok: False, code: 'outcome_unknown', sent: True, confirmed: False`` on EOF or deadline after it was
   sent to the host.
 - Once a close, a signal or the end of agy's stream is observed before ``os.write()`` starts, every write from Tether
   is refused. By design, no userland check can close the kernel/userland window between checking signals/hangup and
@@ -2676,11 +2677,11 @@ class HostClient:
     Tracks every open request sent to the host with a unique never-reused internal token and wire-verified ID.
     Each request settles exactly once:
     - with the host's reply line when one arrives; or
-    - for an ``answer`` already written to the host socket (``wire_sent=True``), with
+    - for an ``answer`` or a ``prompt`` already written to the host socket (``wire_sent=True``), with
       ``{'id': rid, 'ok': False, 'code': 'outcome_unknown', 'sent': True, 'confirmed': False, ...}`` on EOF,
       deadline, or client failure (never claiming failure once the host may have started writing Allow); or
-    - with ``{'id': rid, 'ok': False, 'code': 'session_ended', ...}`` for all other ops or an ``answer`` that
-      provably never reached the host socket.
+    - with ``{'id': rid, 'ok': False, 'code': 'session_ended', ...}`` for all other ops, or for an ``answer`` or
+      a ``prompt`` that provably never reached the host socket.
     """
 
     def __init__(self, socket_path=None, *, sock=None, on_event=None, on_close=None,
@@ -2730,10 +2731,11 @@ class HostClient:
 
     @staticmethod
     def _unconfirmed_reply(entry, reason):
-        if entry['op'] in ('answer', 'answer_elicitation') and entry['wire_sent']:
+        if entry['op'] in ('answer', 'answer_elicitation', 'prompt') and entry['wire_sent']:
+            what = 'prompt' if entry['op'] == 'prompt' else 'answer'
             return {
                 'id': entry['rid'], 'ok': False, 'code': 'outcome_unknown', 'sent': True, 'confirmed': False,
-                'error': f'The answer was sent to the host, but its outcome is unknown ({reason}).',
+                'error': f'The {what} was sent to the host, but its outcome is unknown ({reason}).',
             }
         return {
             'id': entry['rid'], 'ok': False, 'code': 'session_ended',

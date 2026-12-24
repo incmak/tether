@@ -4541,6 +4541,8 @@ class DeliveryUncertain(UnconfirmedDelivery):
                      'Check the tab before you retry.')
     HANDOFF_MESSAGE = ('Tether sent the message but could not save its handoff state. '
                        'Check the tab before you retry.')
+    HOST_MESSAGE = ('Tether sent the message to Antigravity but lost the answer, so delivery is unconfirmed. '
+                    'Check the tab before you retry.')
 
     def __init__(self, message=None):
         super().__init__(message or self.ENTER_MESSAGE)
@@ -4691,7 +4693,7 @@ def codex_input_box(lines, start, end, *, slash_menu=False, width=None):
                         and not any(NUMBERED_ITEM.match(row) for row in rest[1:]))
 
 
-AGY_CHECKED_VERSION = '1.6.3'  # Stop, the composer and the model picker
+AGY_CHECKED_VERSION = '1.6.4'  # Stop, the composer and the model picker
 AGY_SCREEN_CHANGED = (f' An Antigravity update may have changed the screen. '
                       f'Tether recognizes Antigravity CLI {AGY_CHECKED_VERSION}.')
 AGY_UNVERIFIED_BOX = ('Cannot verify the Antigravity input box on screen. '
@@ -7489,6 +7491,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 return agy_acp.send_prompt(entry, message, proof=proof, idle_only=idle_only, run=run)
             except agy_acp.HostStale as exc:
                 raise ConversationChanged(str(exc)) from exc
+            except agy_acp.PromptUncertain as exc:
+                raise DeliveryUncertain(DeliveryUncertain.HOST_MESSAGE) from exc
     # Codex removes every control character but newline and tab from a paste (sanitize_user_text), and a terminal
     # draws none, so no draft check could show that one is gone (Codex review r1 of B1358): refuse C1 as well as C0.
     if any(unicodedata.category(c) == 'Cc' and c not in '\n\t' for c in message):
