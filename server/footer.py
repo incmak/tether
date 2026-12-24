@@ -243,15 +243,18 @@ def parse(styled, *, visible_keys=False):
 
 MODES = ('default', 'accept', 'plan', 'auto', 'bypass')
 # The exact mode labels Claude Code prints, after parse() drops a trailing '(shift+tab to cycle)'. mode_key also reads
-# hook state with them; bypass is the label claude_hooks.MODES uses, with no screen capture.
+# hook state with them.
 MODE_LABELS = {'⏸ manual mode on': 'default', '⏵⏵ accept edits on': 'accept', '⏸ plan mode on': 'plan',
                '⏵⏵ auto mode on': 'auto', '⏵⏵ bypass permissions on': 'bypass'}
 # The labels set_mode acts on: each was captured on screen and switched live (server/fixtures/claude_2.1.337_modes).
 SWITCH_LABELS = {label: key for label, key in MODE_LABELS.items() if key != 'bypass'}
+# Labels mode_screen can also verify, so that Stop can read the row (B1698, server/fixtures/claude_2.1.358_reply_text).
+# set_mode presses no key on them.
+STOP_LABELS = ('⏵⏵ bypass permissions on', "⏵⏵ don't ask on")
 # The newest Claude Code version whose mode labels were captured and switched live.
 CHECKED_MODES = '2.1.358'
 # The whole mode row as shown: a label, the cycle hint only right after it, then ' · ' parts.
-MODE_ROW = re.compile('(?P<label>' + '|'.join(map(re.escape, SWITCH_LABELS)) +
+MODE_ROW = re.compile('(?P<label>' + '|'.join(map(re.escape, (*SWITCH_LABELS, *STOP_LABELS))) +
                       r')(?: \(shift\+tab to cycle\))?(?P<rest>(?: · .*)?)')
 # The parts seen after the mode row's label in server/fixtures. Counts use the words of subagent_stop.TASK_COUNT.
 MODE_SUFFIX_ACTIONS = ('esc to interrupt', '← for agents', '↓ to manage', '↓ to resume subagent', 'enter to view tasks',
@@ -299,7 +302,7 @@ def mode_screen(styled):
     (any number, a custom status line can use several), then exactly one mode row, then only agent rows. The mode row
     must match MODE_ROW as shown, with known parts; only a row that reaches the pane edge (the bottom rule's width) may
     end in a part cut with '…'. A verified row is stored in 'mode_row'; any other shape sets 'mode_problem'.
-    set_mode acts only on a verified row."""
+    set_mode acts only on a verified row with one of SWITCH_LABELS."""
     result = parse(styled)
     if not result['observed']:
         return result

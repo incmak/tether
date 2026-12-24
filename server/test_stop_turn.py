@@ -293,14 +293,17 @@ class ReplyTextStopTests(unittest.TestCase):
     def with_mode_row(self, name, row):
         """The frame with another mode row. A row that ends in '…' must reach the pane edge, as Claude draws it."""
         lines = self.frame(name).split('\n')
-        at = max(i for i, line in enumerate(lines) if ' mode on' in self.plain(line))
+        at = max(i for i, line in enumerate(lines) if self.plain(line).startswith(('  ⏵⏵ ', '  ⏸ ')))
         lines[at] = row
         return '\n'.join(lines)
 
     def test_reply_text_gets_one_escape(self):
         for name in ('text_120', 'text_agents_120', 'text_agents_48', 'text_plan_48', 'text_task_48', 'text_notice_120',
                      'text_notice_48', 'text_effort_48', 'draft_120', 'draft_48', 'draft_notice_120', 'draft_effort_48',
-                     'shell_draft_120', 'shell_draft_48', 'shell_draft_notice_120'):
+                     'shell_draft_120', 'shell_draft_48', 'shell_draft_notice_120',
+                     # B1698: bypass permissions and don't ask mode.
+                     'bypass_text_120', 'bypass_text_48', 'bypass_task_60', 'bypass_draft_48',
+                     'dontask_text_120', 'dontask_text_48', 'dontask_task_48', 'dontask_draft_120'):
             with self.subTest(name=name):
                 self.assertEqual(self.keys(self.frame(name)), ['Escape'])
 
@@ -321,15 +324,27 @@ class ReplyTextStopTests(unittest.TestCase):
         # The registry can still read busy just after a turn ends, so the screen alone must refuse these too.
         for name in ('ended_120', 'ended_48', 'ended_task_120', 'ended_draft_120', 'ended_draft_48', 'quote_120',
                      'prompt_120', 'prompt_48', 'interrupted_draft_120', 'interrupted_draft_48', 'interrupted_shell_120',
-                     'interrupted_shell_48'):
+                     'interrupted_shell_48', 'bypass_fresh_120', 'bypass_ended_60', 'bypass_ended_task_48',
+                     'bypass_interrupted_draft_48', 'bypass_quote_60', 'dontask_fresh_48', 'dontask_ended_task_48',
+                     'dontask_interrupted_draft_120', 'dontask_quote_120'):
             for status in ('busy', 'idle', 'shell'):
                 with self.subTest(name=name, status=status):
                     self.status(status)
                     self.assertIsNone(self.keys(self.frame(name)))
         self.status('idle')
-        for name in ('text_120', 'draft_120', 'shell_draft_48'):
+        for name in ('text_120', 'draft_120', 'shell_draft_48', 'bypass_text_120', 'bypass_draft_48', 'dontask_text_48',
+                     'dontask_draft_120'):
             with self.subTest(name=name):
                 self.assertIsNone(self.keys(self.frame(name)))
+
+    def test_an_unknown_mode_label_gets_no_key(self):
+        for name in ('bypass_text_120', 'dontask_text_120'):
+            for label in ('⏵⏵ bypass permission on', '⏵⏵ bypass permissions off', '⏵⏵ Bypass permissions on',
+                          '⏸ bypass permissions on', "⏵⏵ don't ask", '⏵⏵ don’t ask on', "⏸ don't ask on",
+                          '⏵⏵ new mode on'):
+                with self.subTest(name=name, label=label):
+                    row = f'  {label} (shift+tab to cycle) · esc to interrupt'
+                    self.assertIsNone(self.keys(self.with_mode_row(name, row)))
 
     def test_the_registry_must_prove_this_turn(self):
         for name in ('text_120', 'draft_48', 'shell_draft_120'):
@@ -374,7 +389,7 @@ class ReplyTextStopTests(unittest.TestCase):
 
     def test_another_control_below_the_box_gets_no_key(self):
         # Escape closes the agent bar, leaves the tasks pill or cancels the wait here; it does not stop the turn.
-        for name in ('pill_120', 'pill_48'):
+        for name in ('pill_120', 'pill_48', 'bypass_pill_48', 'dontask_pill_48'):
             with self.subTest(name=name):
                 self.assertIsNone(self.keys(self.frame(name)))
         # A draft hides "esc to interrupt", so a cut part can hide "enter to view tasks". Each row reaches the edge.

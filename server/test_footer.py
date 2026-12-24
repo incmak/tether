@@ -680,8 +680,8 @@ class ModeTests(unittest.TestCase):
             footer.set_mode(lambda: footer.mode_screen(frame), Mock(), 'auto', version='2.1.337')
 
     def test_set_mode_checks_the_mode_row_as_shown(self):
-        # Review of f7537359: a hint inside a later part, a cut part away from the pane edge, the bypass label
-        # (no screen capture), and a draft that quotes mode rows.
+        # Review of f7537359: a hint inside a later part, a cut part away from the pane edge, the bypass label,
+        # and a draft that quotes mode rows.
         manual = (MODE_SCREENS / 'idle_manual_120col.txt').read_text()
         refused = (
             (manual.replace('⏸ manual mode on', '⏸ manual mode on · esc (shift+tab to cycle) to interrupt'),
@@ -772,6 +772,20 @@ class ModeTests(unittest.TestCase):
                     footer.set_mode(lambda: footer.mode_screen(manual), press, target)
                 press.assert_not_called()
 
+    def test_mode_switch_refuses_the_modes_only_stop_reads(self):
+        # B1698: Stop needs the verified row in bypass permissions and don't ask mode. The switch still presses no key.
+        folder = MODE_SCREENS.with_name('claude_2.1.358_reply_text')
+        for name, label in (('bypass_text_120', '⏵⏵ bypass permissions on'), ('bypass_ended_60', '⏵⏵ bypass permissions on'),
+                            ('dontask_text_120', "⏵⏵ don't ask on"), ('dontask_quote_120', "⏵⏵ don't ask on")):
+            result = footer.mode_screen((folder / f'{name}.ansi').read_text())
+            self.assertTrue(result['mode_row'].startswith(label))
+            for target in ('default', 'accept', 'plan', 'auto'):
+                with self.subTest(name=name, target=target):
+                    press = Mock()
+                    with self.assertRaisesRegex(RuntimeError, f"^Unknown permission mode .{label}"):
+                        footer.set_mode(lambda: result, press, target, sleep=lambda _: None)
+                    press.assert_not_called()
+
     def test_unindented_row_in_the_box_never_presses(self):
         # Review of 3a4cf20d, at both captured widths: the box holds only draft rows (empty or indented two spaces).
         for width in (60, 120):
@@ -840,8 +854,10 @@ class ModeTests(unittest.TestCase):
                 with self.subTest(file=file.relative_to(fixtures)):
                     if choice_state.claude_question_open(text):  # the box shows, but the dialog has the keys (B1407)
                         self.assertEqual(result.get('mode_problem'), footer.QUESTION_OPEN)
-                    elif result.get('mode_problem', '').startswith('Unknown row under the permission mode'):
-                        # The mode switch refuses a notice on its own row. Only Stop reads past the known ones (B1290).
+                    elif result.get('mode_problem', '').startswith(('Unknown row under the permission mode',
+                                                                    'Unknown text after the permission mode')):
+                        # The mode switch refuses a notice on its own row, and a row cut right after a separator
+                        # ("·…"). Only Stop reads past the known ones (B1290, B1698).
                         self.assertNotIn('mode_problem', footer.mode_screen(terminal_input.claude_stop_frame(text)))
                     else:
                         self.assertEqual('mode_problem' in result, not box)
