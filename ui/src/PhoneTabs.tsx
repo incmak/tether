@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
-import { AudioLines, Ellipsis, Factory, Folder, Globe, Home, Images, MessageCircle, SquareTerminal } from 'lucide-react'
+import { ArrowLeft, AudioLines, Ellipsis, Factory, Folder, Globe, Home, Images, MessageCircle, SquareTerminal } from 'lucide-react'
 import { ASSISTANT } from './assistant'
+import { backToV2 } from './backToV2'
 import type { Screen } from './Rail'
 import './ExplorerPhone.css'
 
@@ -95,6 +96,9 @@ export function PhoneNavigation({ screen, waiting = 0, onScreen, onLive, onFrida
   const popup = more && <>
     <div className={`phone-more-backdrop${railClass}`} aria-hidden="true" onClick={() => setMoreTarget(null)} />
     <div ref={menu} id={MORE_MENU} className={`phone-more-menu${railClass}`} role="menu" aria-label="More" onKeyDown={onMenuKey}>
+      {backToV2 && <button type="button" role="menuitem" onClick={backToV2}>
+        <span className="phone-tab-icon"><ArrowLeft size={22} aria-hidden="true" /></span><span>Back to v2</span>
+      </button>}
       <button type="button" role="menuitem" aria-current={screen === 'share' ? 'page' : undefined} onClick={() => choose(() => onScreen('share'))}>
         <span className="phone-tab-icon"><Images size={22} aria-hidden="true" /></span><span>Share</span>
       </button>

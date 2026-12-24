@@ -69,7 +69,7 @@ def choose(web: Handler) -> None:
     fresh.write_text(json.dumps({'schema': 1, 'ui': ui}))
     os.replace(fresh, FILE)
     web.send_response(303)
-    web.send_header('Location', '/chat/v2/' if ui == 'v2' else '/chat/?ui=v1')
+    web.send_header('Location', '/chat/v2/' if ui == 'v2' else '/chat/')
     web.send_header('Cache-Control', 'no-store')
     web.send_header('Content-Length', '0')
     web.end_headers()
