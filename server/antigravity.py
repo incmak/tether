@@ -2,7 +2,7 @@
 from contextlib import closing, contextmanager, ExitStack
 from datetime import datetime, timezone
 import difflib
-from functools import cache
+from functools import cache, lru_cache
 import hashlib
 import json
 import math
@@ -1236,7 +1236,7 @@ def ensure_status_line(home=None, *, binary=_UNSET, script=None):
 USER_REQUEST = re.compile(r'\A<USER_REQUEST>(.*)</USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>.*)?\s*\Z', re.DOTALL)
 REQUEST_OPEN = b'<USER_REQUEST>\n'
 REQUEST_CLOSE = b'\n</USER_REQUEST>\n<ADDITIONAL_METADATA>'
-EXPORT_HALF = 2048  # agy 1.5.21 keeps this many bytes at each end of the wrapped request.
+EXPORT_HALF = 2048  # agy 1.5.21 to 1.6.3 keeps this many bytes at each end of a long text in transcript.jsonl.
 EXPORT_CUT = re.compile(rb'\n<truncated [0-9]+ bytes>\n')
 
 
@@ -1329,6 +1329,69 @@ def full_user_inputs(thread, root=None):
         yield read
 
 
+def _exported(raw):
+    """The cut text agy writes to transcript.jsonl for these bytes, or None when they are short enough to stay whole."""
+    omitted = len(raw) - 2 * EXPORT_HALF
+    if omitted <= 0:
+        return None
+    projected = raw[:EXPORT_HALF] + f'\n<truncated {omitted} bytes>\n'.encode() + raw[-EXPORT_HALF:]
+    # Go JSON replaces each invalid byte if an export cut falls inside a UTF-8 character.
+    return ''.join('\ufffd' if '\udc80' <= char <= '\udcff' else char
+                   for char in projected.decode('utf-8', 'surrogateescape'))
+
+
+def full_log(transcript):
+    """The file where agy keeps every record whole, next to transcript.jsonl."""
+    return Path(transcript).with_name('transcript_full.jsonl')
+
+
+@lru_cache(maxsize=512)  # The key holds the cut text, so a hit stays correct. A LookupError is not cached.
+def _full_content(path, step, kind, created_at, cut):
+    """The whole text of one cut step, from transcript_full.jsonl. It must cut to exactly the text in transcript.jsonl:
+    a reply can quote agy's cut marker, so the marker alone proves nothing."""
+    try:
+        with open(path, 'rb') as stream:
+            for line in stream:
+                if len(line) <= 2 * EXPORT_HALF:
+                    continue
+                try:
+                    record = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if (isinstance(record, dict) and isinstance(content := record.get('content'), str)
+                        and (record.get('step_index'), record.get('type'), record.get('created_at')) == (step, kind, created_at)
+                        and _exported(content.encode('utf-8', 'surrogatepass')) == cut):
+                    return content
+    except OSError:
+        pass
+    raise LookupError(step)
+
+
+def full_reply(record, transcript):
+    """The record with its whole reply. agy cuts the middle out of a long reply in transcript.jsonl, names the field in
+    `truncated_fields` and keeps the whole text in transcript_full.jsonl (B1612). When that text cannot be read, the
+    reply says where it is cut, and the record has `reply_cut`."""
+    content, fields = record.get('content'), record.get('truncated_fields')
+    if (record.get('type') not in ('PLANNER_RESPONSE', 'AGENT_RESPONSE') or not isinstance(content, str)
+            or not isinstance(fields, list) or 'content' not in fields):
+        return record
+    path = full_log(transcript)
+    step = record.get('step_index')
+    try:
+        return dict(record, content=_full_content(str(path), step, record['type'], record.get('created_at'), content))
+    except (LookupError, TypeError):  # TypeError: a malformed step or time that cannot be a cache key
+        pass
+    notice = (f'\n\n[Antigravity cut the middle out of this reply, and Tether could not read the full text. '
+              f"Read it in the Antigravity tab's terminal, or look for step {step} in {path}.]\n\n")
+    raw = content.encode('utf-8', 'surrogatepass')
+    marker = next((found for found in EXPORT_CUT.finditer(raw) if EXPORT_HALF <= found.start() <= EXPORT_HALF + 6), None)
+    if marker:
+        head, tail = (part.decode('utf-8', 'surrogatepass') for part in (raw[:marker.start()], raw[marker.end():]))
+    else:  # Another agy version may cut elsewhere. Keep the verdict line first and the status line last.
+        head, _, tail = content.partition('\n')
+    return dict(record, content=(head + notice + tail).rstrip(), reply_cut=True)
+
+
 def native_input_key(record, read_full):
     content = record.get('content')
     truncated = record.get('truncated_fields', [])
@@ -1336,7 +1399,6 @@ def native_input_key(record, read_full):
             or record.get('source', 'USER_EXPLICIT') != 'USER_EXPLICIT'):
         return None
     exported = content.encode('utf-8', 'surrogatepass')
-    # Go JSON replaces each invalid byte if an export cut falls inside a UTF-8 character.
     cut = exported.startswith(REQUEST_OPEN) and any(
         EXPORT_HALF <= marker.start() <= EXPORT_HALF + 6
         and EXPORT_HALF <= len(exported) - marker.end() <= EXPORT_HALF + 6
@@ -1347,14 +1409,7 @@ def native_input_key(record, read_full):
     _, closing_tag, metadata = exported.rpartition(REQUEST_CLOSE)
     if full is None or not closing_tag:
         return None
-    raw = REQUEST_OPEN + full + closing_tag + metadata
-    omitted = len(raw) - 2 * EXPORT_HALF
-    if omitted <= 0:
-        return None
-    projected = raw[:EXPORT_HALF] + f'\n<truncated {omitted} bytes>\n'.encode() + raw[-EXPORT_HALF:]
-    text = ''.join('\ufffd' if '\udc80' <= char <= '\udcff' else char
-                   for char in projected.decode('utf-8', 'surrogateescape'))
-    if text != content:
+    if _exported(REQUEST_OPEN + full + closing_tag + metadata) != content:
         return None
     try:
         return attempt_key(full.decode('utf-8'))
@@ -1483,7 +1538,7 @@ def snapshot(entry, clean, read_records, normalize_usage):
                         if parsed is not None:
                             latest_steps = parsed
                             steps_stale = False
-            message = transcript_message(record, index, clean)
+            message = transcript_message(full_reply(record, entry['transcript']), index, clean)
             if message:
                 message['id'] = identifier
                 if numbered and kind == 'USER_INPUT' and (key := native_input_key(record, read_full)):
