@@ -6,6 +6,7 @@ import io
 from itertools import count
 from functools import partial
 import json
+import re
 """Checks for session creation, shell input, and pre-conversation trust dialogs."""
 import os
 import shlex

@@ -147,6 +147,7 @@ const needsKey = () => ({ status: 403, json: keys.length ? { error: 'Approve wit
 
 async function main() {
   let browser, page, server, failed = 0
+  let unconfirmed = false  // B1657: the server pressed Enter and saw no record of the message
   const posts = [], pageErrors = [], unexpected = new Set()
   const check = (name, ok, why = '') => { if (ok) console.log(`ok ${name}`); else { failed++; console.log(`FAIL ${name} ${why}`) } }
   try {
@@ -232,6 +233,7 @@ async function main() {
             autonomy = { ...autonomy, learning }; return route.fulfill({ json: autonomy })
           }
           if (endpoint === 'autonomy/decisions') return route.fulfill({ json: { entry: { id: 'abcd1234', date: '2026-11-12', question: body.question, answer: body.answer }, project: 'e89e1e21b318' } })
+          if (endpoint === 'message' && unconfirmed) return route.fulfill({ status: 503, json: { error: 'Tether pressed Enter, so delivery is unconfirmed.', draft: false, code: 'delivery-unconfirmed' } })
           if (endpoint.startsWith('attention/')) return route.fulfill({ json: { ask: null, waiting: 1 } })
           return route.fulfill({ json: { ok: true } })
         }
@@ -354,6 +356,34 @@ async function main() {
       await deck.getByRole('button', { name: 'Done' }).click()
       await deck.waitFor({ state: 'hidden' })
       check(`${at} Done closes`, true)
+      // B1657: an unconfirmed reply is checked in the chat. The card stays until the message shows.
+      const chat = fixture.chat
+      for (const closed of [false, true]) {
+        unconfirmed = true
+        fixture.chat = { ...chat, busy: true, state: 'Working' }
+        await page.goto(`${origin}/chat/`, { waitUntil: 'load' })
+        await deck.waitFor()
+        await deck.locator('textarea').fill('Use staging.')
+        await deck.getByLabel('Remember for this project').check()
+        await deck.locator('textarea').focus()
+        const from = posts.length
+        await page.keyboard.press('Control+Enter')
+        await deck.getByText('Checking delivery…').waitFor()
+        check(`${at} the card stays during the check`, await deck.locator('textarea').inputValue() === 'Use staging.' && !(await overflow()))
+        if (closed) { await page.keyboard.press('Escape'); await deck.waitFor({ state: 'hidden' }) }
+        fixture.chat = { ...fixture.chat, messages: [{ id: '9', role: 'user', text: 'Use staging.', time: new Date().toISOString() }] }
+        if (closed) await page.waitForTimeout(4500)
+        else await deck.getByText('Run npm install?').waitFor()
+        const after = posts.slice(from).map(post => post.endpoint)
+        check(`${at} ${closed ? 'closing the deck ends the check: nothing is saved later' : 'the message shows: next card, one send'}`,
+          after.filter(name => name === 'message').length === 1 && after.includes('autonomy/decisions') === !closed, JSON.stringify(after))
+      }
+      unconfirmed = false
+      fixture.chat = chat
+      await page.goto(`${origin}/chat/`, { waitUntil: 'load' })
+      await deck.waitFor()
+      await page.keyboard.press('Escape')
+      await deck.waitFor({ state: 'hidden' })
       // Settings: autonomy level and reviewers.
       if (width < 800) await page.getByRole('button', { name: /menu|sessions|open the list/i }).first().click().catch(() => {})
       await page.getByRole('button', { name: 'Settings' }).first().click()

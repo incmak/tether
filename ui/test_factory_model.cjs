@@ -746,6 +746,7 @@ test('advisors never lead the phase even when their tools are newest', () => {
       './api': { errorText: err => String(err) },
       './attention': { askAction: () => Promise.resolve(), splitToday: () => ({ today: [], older: [] }) },
       './CommandHistory': { CommandHistory: () => null },
+      './delivery': { sendMessage: () => Promise.resolve() },
       './FactoryRulesPanel': rulesMod,
       './factorySound': { SOUND_SPEC: [], playFactoryCue: () => false, unlockFactoryAudio: noop },
       './needs': { inboxItems: () => [] },

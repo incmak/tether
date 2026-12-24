@@ -24,13 +24,10 @@ import review_scope
 import sleep_state
 import terminal_input
 import worktrees
+from model_catalog import CLAUDE_MODELS, EFFORTS
 from terminal_input import PROFILE_NAME, UUID, antigravity_command, new_window_after
 
 
-CLAUDE_MODELS = [('fable', 'Fable'), ('opus', 'Opus'), ('sonnet', 'Sonnet'), ('haiku', 'Haiku'),
-                 ('claude-fable-5-2', 'Fable 5.2'), ('claude-opus-5-5', 'Opus 5.5'), ('claude-sonnet-5-5', 'Sonnet 5.5'),
-                 ('claude-haiku-5-5', 'Haiku 5.5')]
-EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 # A reviewer tab with no effort of its own starts at high (Mak, 2026-12-09: high for bug fixes and all reviews).
 REVIEW_EFFORT = 'high'
 

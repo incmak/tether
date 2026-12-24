@@ -687,13 +687,15 @@ def action_ack(name, args, result, *, call_turn_count=0):
     to_chat = ' to ' + chat if chat else ''
     # 'queued': the agent was busy; the prompt waits in its input queue, so "sent" would overclaim.
     queued = field('delivery') == 'queued'
+    # 'unconfirmed': Enter was pressed, but the agent has not shown the prompt yet (B1657).
+    end = ', but not confirmed yet.' if field('delivery') == 'unconfirmed' else '.'
     if name == 'send_to_chat':
         if call_turn_count:
             attachment = f' with {call_turn_count} call turns.'
             if queued:
                 return 'Queued' + (' for ' + chat if chat else '') + attachment + ' It is busy.'
-            return 'Sent' + to_chat + attachment
-        return f'Queued for {chat}. It is busy.' if queued and chat else 'Queued.' if queued else f'Sent{to_chat}.'
+            return 'Sent' + to_chat + attachment[:-1] + end
+        return f'Queued for {chat}. It is busy.' if queued and chat else 'Queued.' if queued else f'Sent{to_chat}{end}'
     if name == 'answer_approval':
         decision = field('decision') or args.get('decision')
         if decision in ('approve', 'deny'):
@@ -718,7 +720,7 @@ def action_ack(name, args, result, *, call_turn_count=0):
         if queued:
             return f'Queued {item} for {chat}. It is busy.' if item and chat else 'Queued.'
         sent = 'Sent ' + item if item else 'Sent'
-        return f'{sent}{to_chat}.'
+        return f'{sent}{to_chat}{end}'
     if name == 'reminder_add':
         saved = result.get('set')
         if not isinstance(saved, list) or not saved or result.get('failed'):

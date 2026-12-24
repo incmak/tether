@@ -1293,6 +1293,20 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(self.post('/mobile/api/message', {'message': 'Plain message.'})[0], 200)
             send.assert_called_once_with(ENTRY, 'Plain message.', user=True)
 
+    def test_message_with_an_operation_id_checks_the_live_epoch(self):
+        """The pane list carries no epoch, so a current epoch was refused as a changed tab (B1657)."""
+        self.addCleanup(server.write_auth.reset_state)
+        old = self.store.epoch(ENTRY['id'])
+        self.store.hold_counts[ENTRY['id']] = 7
+        fresh = self.store.epoch(ENTRY['id'])
+        with patch.object(server, 'send_text', return_value='submitted') as send:
+            status, payload = self.post('/mobile/api/message', {'message': 'Hi.', 'op_id': 'epoch-old', 'holdEpoch': old})
+            self.assertEqual((status, payload.get('stale')), (409, True))
+            send.assert_not_called()
+            status, payload = self.post('/mobile/api/message', {'message': 'Hi.', 'op_id': 'epoch-new', 'holdEpoch': fresh})
+            self.assertEqual((status, payload.get('delivery')), (200, 'submitted'))
+            send.assert_called_once()
+
     def test_pending_bridge_does_not_intercept_interactive_terminal_websocket(self):
         self.register()
         value = handler('/terminal/live/?arg=%259', method='GET')

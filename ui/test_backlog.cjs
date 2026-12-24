@@ -101,7 +101,7 @@ assert.equal(b.startItem(targeted.raw, 0, 'claude · pane %9')(withTarget),
 const sendOut = { exports: {} }
 runInNewContext(ts.transpileModule(readFileSync('src/backlogSend.ts', 'utf8'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-}).outputText, { exports: sendOut.exports })
+}).outputText, { exports: sendOut.exports, require: name => { assert.equal(name, './delivery'); return {} } })
 assert.equal(
   sendOut.exports.itemPrompt(targeted, 'backlog-cli'),
   'Backlog item B27: Speed up open\n- Target: chat opens under 1 s on 3G\n- Target: Linux test host\n- check HTTP/2\n\nWhen it is finished, run `backlog-cli done B27 "what you did: the commit, PR or outcome"`.',

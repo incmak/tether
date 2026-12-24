@@ -4,14 +4,16 @@ const { runInNewContext } = require('node:vm')
 const ts = require('typescript')
 const terminal = {}
 runInNewContext(ts.transpileModule(readFileSync('src/terminalText.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, { exports: terminal })
-const source = ts.createSourceFile('Chat.tsx', readFileSync('src/Chat.tsx', 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
-const names = ['squash', 'sameCommand', 'matches']
-const declarations = source.statements.filter(node => ts.isVariableStatement(node) && node.declarationList.declarations.some(item => names.includes(item.name.getText(source))))
+const declarations = Object.entries({ 'delivery.ts': ['squash', 'sameCommand'], 'Chat.tsx': ['matches'] }).flatMap(([file, names]) => {
+  const source = ts.createSourceFile(file, readFileSync(`src/${file}`, 'utf8'), ts.ScriptTarget.Latest, true, file.endsWith('x') ? ts.ScriptKind.TSX : ts.ScriptKind.TS)
+  return source.statements.filter(node => ts.isVariableStatement(node) && node.declarationList.declarations.some(item => names.includes(item.name.getText(source))))
+    .map(node => node.getText(source).replace(/^export /, ''))
+})
 const decoder = {}
 runInNewContext(ts.transpileModule(readFileSync('src/shellCommand.ts', 'utf8'), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText, { exports: decoder, require: name => { assert.equal(name, './terminalText'); return terminal } })
 const context = { shellCommand: decoder.shellCommand }
 const compile = text => ts.transpileModule(text, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText
-runInNewContext(compile(declarations.map(node => node.getText(source)).join('\n') + '\nglobalThis.matches = matches;'), context)
+runInNewContext(compile(declarations.join('\n') + '\nglobalThis.matches = matches;'), context)
 const command = 'systemctl --user restart tether.service'
 const text = '! ` ' + command + ' `\n\n```text\nFailed to connect to bus: No medium found\n```\n\nExit code: 1'
 assert.equal(context.matches([{ role: 'user', text }], '!' + command), 1, 'An executed command must leave the pending queue')

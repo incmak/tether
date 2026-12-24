@@ -2012,6 +2012,13 @@ def _check_tab_write(entry, thread, *, bind=True):
         raise pane_transition.Conflict(sleep_tabs.ASLEEP)
 
 
+def _live_write_target(config):
+    """The pane with its current hold epoch, for write_auth's identity check. The pane list does not carry one."""
+    if config.get('agent') != 'claude':
+        return config
+    return dict(config, holdEpoch=ask_bridge.pending.sample_epoch(config))
+
+
 def _check_pane_write(body, *, bind=False):
     """Check a named pane under SEND_LOCK when the handler writes it. With bind, return the current pane list
     that the check read, or None."""
@@ -6810,7 +6817,7 @@ class Handler(BaseHTTPRequestHandler):
                             else None
                         )
                         auth_result = write_auth.authorize_pane_write(
-                            config,
+                            _live_write_target(config),
                             expected_thread=thread,
                             expected_hold_epoch=body.get('holdEpoch'),
                             confirm_token=confirm_token,
@@ -6884,7 +6891,7 @@ class Handler(BaseHTTPRequestHandler):
                         else:
                             confirm_binding = None
                         auth_result = write_auth.authorize_pane_write(
-                            config,
+                            _live_write_target(config),
                             expected_thread=thread,
                             expected_hold_epoch=body.get('holdEpoch'),
                             confirm_token=confirm_token,

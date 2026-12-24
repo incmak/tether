@@ -8,8 +8,9 @@ import { errorText } from './api'
 import { askAction } from './attention'
 import type { Waiting } from './attention'
 import { sendToTab } from './backlogSend'
+import { CHECKING } from './delivery'
 import { withApproval } from './approval'
-import { useModal } from './hooks'
+import { useLife, useModal } from './hooks'
 import { age } from './needs'
 import { useNow } from './attention'
 import { chatTitle } from './Sidebar'
@@ -40,6 +41,7 @@ export function ActionDeck({ api, items, sessions, review, onOpen, onClose, onUp
   const [index, setIndex] = useState(0)
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState('')
+  const life = useLife()
   const queue = [...first, ...deckOrder(items).map(item => item.pane.id).filter(id => !first.includes(id))]
   const live = queue.map(id => items.find(item => item.pane.id === id)).filter((item): item is Waiting => !!item && !done.includes(cardKey(item)))
   const at = Math.min(index, Math.max(0, live.length - 1))
@@ -67,7 +69,9 @@ export function ActionDeck({ api, items, sessions, review, onOpen, onClose, onUp
     finally { setBusy(false) }
   }
   const send = (text: string, remember: boolean) => void run(async () => {
-    await sendToTab(api, pane, text)
+    // Closing the deck ends the delivery check, so nothing below runs later behind a closed deck.
+    await sendToTab(api, pane, text, { onChecking: () => setStatus(CHECKING), signal: life() })
+    setStatus('')
     if (!remember) return
     // The reply went out, so the card is done even when the save fails; say so instead of offering a resend.
     try { await withApproval(api, 'autonomy/decisions', 'decision-save', { pane: pane.id, question: ask.next || '', answer: text }) }

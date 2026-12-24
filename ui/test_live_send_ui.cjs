@@ -63,11 +63,19 @@ async function exercise(browser, code, width) {
     const page = await context.newPage()
     page.setDefaultTimeout(5000)
     const writes = []
+    let unconfirmed = false
     await page.route('**/*', route => {
       const request = route.request()
       const url = new URL(request.url())
       if (url.origin !== origin) return route.abort('blockedbyclient')
-      if (request.method() === 'POST') writes.push({ path: url.pathname, body: request.postDataJSON() })
+      if (request.method() === 'POST') {
+        const sent = request.postDataJSON()
+        if (url.pathname === '/mobile/api/message') {
+          assert.equal(typeof sent.send, 'string', 'Each send has an id')
+          delete sent.send
+        }
+        writes.push({ path: url.pathname, body: sent })
+      }
       switch (url.pathname) {
         case '/': return route.fulfill({ contentType: 'text/html', body: '<!doctype html><div id="root"></div>' })
         case '/mobile/api/live/agent': return route.fulfill({ json: { ok: true } })
@@ -78,6 +86,7 @@ async function exercise(browser, code, width) {
           if (request.postDataJSON().session === claude.id) {
             return route.fulfill({ status: 409, json: { hold: true, error: holdError } })
           }
+          if (unconfirmed) return route.fulfill({ status: 503, json: { code: 'delivery-unconfirmed', draft: false, error: 'Delivery is unconfirmed.' } })
           return route.fulfill({ json: { ok: true } })
         case '/mobile/api/projects/backlog-start':
           assert.equal(request.method(), 'POST')
@@ -152,6 +161,14 @@ async function exercise(browser, code, width) {
         confirm_token: 'v1.n.1.s', op_id: 'op_1234567890abcdef',
       },
     }], 'Authorized send_to_chat forwards confirm_token and op_id')
+
+    // B1657: an Enter without a record is not a failure. Friday must not offer to send it again.
+    unconfirmed = true
+    const note = 'Not confirmed yet. Do not send it again. Check the chat first.'
+    assert.deepEqual(await call('send_to_chat', send), { ...submitted, delivery: 'unconfirmed', note })
+    assert.deepEqual(await call('backlog_send', backlog), { ...submitted, item: 'B12', delivery: 'unconfirmed', note })
+    unconfirmed = false
+    writes.length = 0
 
     // B354: typing inside Friday sends a text turn into the same active conversation and renders it.
     await page.fill('#live-type-input', 'What is running?')

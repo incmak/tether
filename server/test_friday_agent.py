@@ -990,6 +990,14 @@ class FridayRulesTests(unittest.TestCase):
                          'Queued B12 for Docs. It is busy.')
         self.assertEqual(ack('backlog_send', {}, {'ok': True, 'chat': 'Docs', 'item': 'B12'}), 'Sent B12 to Docs.')
 
+    def test_action_ack_says_when_a_send_is_not_confirmed(self):
+        ack = friday.action_ack
+        sent = {'ok': True, 'chat': 'Docs', 'item': 'B12', 'delivery': 'unconfirmed'}
+        self.assertEqual(ack('send_to_chat', {}, sent), 'Sent to Docs, but not confirmed yet.')
+        self.assertEqual(ack('send_to_chat', {}, sent, call_turn_count=3),
+                         'Sent to Docs with 3 call turns, but not confirmed yet.')
+        self.assertEqual(ack('backlog_send', {}, sent), 'Sent B12 to Docs, but not confirmed yet.')
+
     def test_topic_note_acknowledgements_use_confirmed_results(self):
         for name, result, expected in (
                 ('hold_note', {'topic': 'Urgent Call Spec', 'added': 1}, 'Noted for Urgent Call Spec.'),

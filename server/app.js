@@ -35,6 +35,10 @@ let hookCard = null, hookNotice = null, holdEpoch, acpTurn = null;
 const pendingMessages = new Map();
 const MAX_PENDING = 10, PENDING_LIFETIME = 30 * 60000, SHRINK_AFTER = 20000;
 const newestId = () => { let best = -1; for (const id of rendered.keys()) best = Math.max(best, parseFloat(id) || -1); return best; };
+// B1657: a send whose result is not known yet, by session and thread. The draft stays until the chat shows the message.
+const unsureSends = new Map();
+const DELIVERY_CHECK = 10000, HOOK_WAIT = 50000, DELIVERY_UNKNOWN = 'Delivery unknown. Check the chat before you send it again.';
+let queuedNow = [];   // the agent's queue in the last chat read
 const launches = new Map();
 let startupTimer;
 function scheduleStartupPoll() { clearTimeout(startupTimer); startupTimer = setTimeout(refresh, 250); }
@@ -910,6 +914,31 @@ function openStream() {
   };
   stream.addEventListener('idle', () => { lastPush = Date.now(); });
 }
+// The text that Send posts now: attached files go first, as plain paths. A lone shortcut name sends its full text.
+function composed() {
+  const typed = input.value.trim();
+  const alias = savedShortcuts.find(item => item.name.toLowerCase() === typed.toLowerCase());
+  const files = agent === 'shell' ? [] : attachments.get(attachmentKey()) || [];
+  return {files, message: [...files.map(file => file.path), alias ? alias.text : typed].filter(Boolean).join(' ')};
+}
+// How often the chat shows this text after a history position: as your message or in the agent's queue.
+function copies(data, text, after) {
+  return data.messages.filter(message => message.role === 'user' && message.source !== 'tether' && sameText(message.text, text) && !(parseFloat(message.id) <= after)).length
+    + (data.queued || []).filter(entry => sameText(entry.text, text)).length;
+}
+function checkUnsureSend(data) {
+  const key = selected + ':' + thread, item = unsureSends.get(key);
+  if (!item) return;
+  const arrived = copies(data, item.text, item.after) > item.seen, waited = Date.now() - item.time;
+  if (!arrived && (waited < DELIVERY_CHECK || (waited < DELIVERY_CHECK + HOOK_WAIT && (data.state === 'Working' || data.busy)))) return;
+  unsureSends.delete(key);
+  if (!arrived) { showNotice(DELIVERY_UNKNOWN); return; }
+  if (composed().message === item.text) {
+    input.value = ''; saveDraft(); resizeInput();
+    attachments.delete(key); renderAttachments();
+  }
+  showNotice('Delivered.', true);
+}
 async function refresh(pushed) {
   if (!selected || document.hidden) return;
   if (refreshing) { if (pushed) queuedPush = pushed; return; }
@@ -927,8 +956,17 @@ async function refresh(pushed) {
     if (version !== generation) return;
     if (thread !== data.thread) {
       if (hookNotice) showNotice('');
+      const oldKey = attachmentKey(), unsure = unsureSends.get(oldKey), first = !thread && unsure && {draft: input.value, files: attachments.get(oldKey)};
+      if (unsure) { unsureSends.delete(oldKey); if (!first) showNotice(DELIVERY_UNKNOWN); }
+      if (first) { input.value = ''; attachments.delete(oldKey); }
       saveDraft(); thread = data.thread; windowLimit = 150; loadingEarlier = null; rendered.clear(); chat.replaceChildren(); initial = true;
       try { input.value = localStorage.getItem(storageKey()) || ''; } catch { input.value = ''; }
+      // The first message gives a new conversation its thread. Its draft and its delivery check move there.
+      if (first) {
+        input.value = first.draft; saveDraft();
+        if (first.files) attachments.set(attachmentKey(), first.files);
+        unsureSends.set(attachmentKey(), unsure);
+      }
       resizeInput();
     }
     agent = data.agent; writable = data.writable;
@@ -1058,6 +1096,8 @@ async function refresh(pushed) {
     const pending = pendingMessages.get(selected + ':' + thread) || [];
     // Confirmed = a user message with the same text that arrived after this one was sent (by position in the history, not by clock).
     const confirmed = item => data.messages.some(message => message.role === 'user' && message.source !== 'tether' && sameText(message.text, item.text) && !(parseFloat(message.id) <= item.after));
+    queuedNow = data.queued || [];
+    checkUnsureSend(data);
     const matched = new Set(pending.filter(confirmed));
     let last = -1, dropped = 0;
     pending.forEach((item, position) => { if (matched.has(item)) last = position; });
@@ -1456,10 +1496,7 @@ modelSheet.addEventListener('click', event => {  // a tap on the dimmed area clo
 modelSheet.addEventListener('close', () => { if (!input.disabled) input.focus({preventScroll: true}); });
 document.querySelector('#compose').addEventListener('submit', async event => {
   event.preventDefault();
-  const typed = input.value.trim();
-  const alias = savedShortcuts.find(item => item.name.toLowerCase() === typed.toLowerCase());  // a lone shortcut name sends its full text
-  const files = agent === 'shell' ? [] : attachments.get(attachmentKey()) || [];
-  const message = [...files.map(file => file.path), alias ? alias.text : typed].filter(Boolean).join(' ');   // attached files go first, as plain paths
+  const {files, message} = composed();
   if (!message || sending) return;
   if (!files.length && agent !== 'shell' && message.startsWith('!')) { runShell(message.slice(1).trim()); return; }  // run here, in the tab's folder, for every agent
   if (!writable || pendingApproval) return;
@@ -1467,24 +1504,32 @@ document.querySelector('#compose').addEventListener('submit', async event => {
   if (!files.length && agent !== 'shell' && message === '/model') {  // pick from a list instead of typing into the agent's own picker
     input.value = ''; saveDraft(); resizeInput(); openModelSheet(); return;
   }
+  const key = session + ':' + conversation;
+  if (unsureSends.get(key)?.text === message) { showNotice('Checking delivery…'); return; }
+  const seen = (pendingMessages.get(key) || []).filter(item => sameText(item.text, message)).length + queuedNow.filter(entry => sameText(entry.text, message)).length;
   sending = true; send.disabled = true; input.disabled = true;
   for (const tab of tabs.querySelectorAll('button')) tab.disabled = true;
   showNotice('Sending…');
   try {
     const response = await fetch('/mobile/api/message', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({message, session, thread: conversation, mode: agent === 'shell' ? 'shell' : 'chat'})});
+      body: JSON.stringify({message, session, thread: conversation, mode: agent === 'shell' ? 'shell' : 'chat'})}).catch(error => { error.unsure = true; throw error; });
+    if (response.status === 502 || response.status === 504) { const failure = new Error('Tether did not answer.'); failure.unsure = true; throw failure; }
     if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('Sign in again before sending. Your draft is saved.');
     const data = await response.json();
-    if (!response.ok) { const failure = new Error(data.error || 'Message was not accepted.'); failure.draft = !!data.draft; throw failure; }
-    const key = session + ':' + conversation;
+    if (!response.ok) { const failure = new Error(data.error || 'Message was not accepted.'); failure.draft = !!data.draft; failure.unsure = data.code === 'delivery-unconfirmed'; throw failure; }
+    unsureSends.delete(key);
     const pending = pendingMessages.get(key) || [];
     if (agent !== 'shell') pending.push({text: message, time: Date.now(), after, delivery: ['claude', 'antigravity'].includes(agent) ? data.delivery : 'submitted'});
     pendingMessages.set(key, pending);
     input.value = ''; saveDraft(); resizeInput();
-    attachments.delete(session + ':' + conversation); renderAttachments();
+    attachments.delete(key); renderAttachments();
     showNotice(['claude', 'antigravity'].includes(agent) && data.delivery === 'queued' ? 'Queued in ' + (agentNames[agent] || agent) + '; delivered when its current work allows' : 'Submitted to terminal; waiting for agent history', true);
     await refresh(); bottom();
-  } catch (error) { showNotice(error.message); clearDraftButton.hidden = !error.draft; }
+  } catch (error) {
+    // The message may have arrived: a prompt hook can hold it, or only the answer was lost. The chat reads decide.
+    if (error.unsure && agent !== 'shell') { unsureSends.set(key, {text: message, time: Date.now(), after, seen}); showNotice('Checking delivery…'); }
+    else { showNotice(error.message); clearDraftButton.hidden = !error.draft; }
+  }
   finally {
     sending = false; send.disabled = !writable || !!pendingApproval; input.disabled = !writable || !!pendingApproval;
     if (!input.disabled && !modelDialog.open) input.focus({preventScroll: true});

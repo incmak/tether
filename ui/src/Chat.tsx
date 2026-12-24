@@ -99,6 +99,7 @@ import { CodexTrustCard } from './CodexTrust'
 import { useCodexTrust } from './codexTrustState'
 import { HOLD_MS } from './gesture'
 import { foreignQueued, matchQueued, type QueueEntry } from './queueMatch'
+import { arrivals, COPY_MARGIN, DELIVERY_CHECK, FOLDER_NOTE, HOOK_WAIT, inEntered, newSendId, replyLost, sameCommand, slashCommand, squash } from './delivery'
 import { restoreReadingAnchor, takeReadingAnchor } from './readingAnchor'
 import type { ReadingAnchor } from './readingAnchor'
 
@@ -247,14 +248,7 @@ const PENDING_KEY = 'tether.pending'
 const PENDING_TTL = 1800000
 const SLASH_CHECK = 3000
 const BTW_TIMEOUT = 10000
-// B1625: the reply to a send was lost, but the message can still arrive. Only a chat read that starts this long after the
-// failure can say "Not sent", and only when the server has no send to this pane open (ChatData.sending).
-const DELIVERY_CHECK = 10000
 const DELIVERY_RECHECK = 3000
-// B1619: the server pressed Enter but saw no record in time (code 'delivery-unconfirmed'). Claude writes the record only
-// after its prompt hooks end, so the check goes on this much longer while the agent works. It never ends as "Not sent".
-const HOOK_WAIT = 50000
-const COPY_MARGIN = 30000  // Claude can record a queued prompt with a time up to 13 s before its queue time
 const keepPending = (item: Pending) => item.deliveryUnknown !== undefined || item.checkUntil !== undefined || (!item.terminal && item.recoveredImageText) || Date.now() - item.at < PENDING_TTL
 function keepPendingOnLoad(item: Pending) {
   if (keepPending(item)) return true
@@ -271,11 +265,7 @@ const pendingByPane = new Map<string, Pending[]>((() => {
 function savePending() {
   try { localStorage.setItem(PENDING_KEY, JSON.stringify(Object.fromEntries([...pendingByPane].filter(([, list]) => list.length)))) } catch { /* storage full or blocked: keep them in memory */ }
 }
-const squash = (text: string) => text.replace(/\s+/g, ' ').trim()
-const slashCommand = (text: string) => /^\/[^\s/]+(?:\s|$)/.test(text.trim())
 const commandOf = (text: string) => text.trim().split(/\s+/, 1)[0]
-// Claude stores a shell command "!ls" as "! ls", and "!! ls" as "! ! ls". Compare with the "!" marks joined, so a run command leaves the queue.
-const sameCommand = (text: string) => text.replace(/^(?:!\s*)+/, '!')
 const matches = (messages: ChatMessage[], key: string, images = false) => messages.filter(item => {
   if (item.role !== 'user') return false
   if (images && (item.images ?? 0) > 0) return true
@@ -316,25 +306,6 @@ function runningShell(command: string | undefined, list: Pending[]) {
   if (command === undefined) return
   const key = squash(command).slice(0, 40)
   return list.find(item => !item.failed && item.text.trim().startsWith('!') && squash(item.text.trim().slice(1)).slice(0, 40) === key)
-}
-
-// The server puts this note before the first prompt after a `!cd` (shell_log.py).
-const FOLDER_NOTE = /^\[Working directory changed to .+? Run commands and resolve relative paths there\.\] /
-
-/** Copies of a prompt that reached the agent since `since` (server time): in the transcript or in the agent's queue.
- *  A prompt shorter than its 80-character key must match in full, so "ok" is not found in "look at the logs".
- *  Claude can wrap a slash command in other text, so a command only has to be in there. */
-function arrivals(data: ChatData, item: Pick<Pending, 'text' | 'key'>, since: number) {
-  const key = sameCommand(item.key), images = imagesOnly(item.text)
-  const recent = data.messages.filter(message => {
-    if (message.role !== 'user' || Date.parse(message.time) < since) return false
-    if (images && (message.images ?? 0) > 0) return true
-    const shell = shellCommand(message.text)
-    const text = sameCommand(squash(shell ? `!${shell.command}` : message.text.replace(FOLDER_NOTE, '')))
-    if (slashCommand(item.key)) return text.includes(key)
-    return item.key.length < 80 ? text === key : text.startsWith(key)
-  })
-  return recent.length + (data.queued ?? []).filter(entry => matchQueued([entry], [item]).matches[0]).length
 }
 
 /** The sends that this chat read does not show in the transcript or as the running command. The list can be older than the read (B1627). */
@@ -392,10 +363,9 @@ function afterTranscript(item: Pending, data: ChatData, all: Pending[]): Pending
     failed: 'Image delivered, but the message text was not sent.', offline: false, recoveredImageText: true }
 }
 
-/** B1659: the message may have reached the agent. The reply said so, or the reply was lost and the server's list has this
- *  send, or the list does not go back to this send. `sentAt` cannot tell that: a Retry or an equal prompt moves it back. */
-const mayHaveEntered = (item: Pending, data: ChatData) => !!item.unconfirmed || (data.entered !== undefined
-  && (!item.sendId || data.entered.includes(item.sendId) || (item.postedAt ?? 0) < (data.enteredSince ?? 0)))
+/** B1659: the message may have reached the agent: the reply said so, or it was lost and the server's list does not rule
+ *  it out. `sentAt` cannot tell that: a Retry or an equal prompt moves it back. */
+const mayHaveEntered = (item: Pending, data: ChatData) => !!item.unconfirmed || inEntered(data, item.sendId, item.postedAt)
 
 /** B1625: what a chat read says about a send whose reply was lost. The same item means the check is not finished. */
 function afterDeliveryCheck(item: Pending, data: ChatData, all: Pending[]): Pending | null {
@@ -1546,8 +1516,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     // Equal prompts that are on their way or already here must not count as this one. The server clock is known to about a second.
     const baseline = retryOf?.sentAt !== undefined ? { sentAt: retryOf.sentAt, seen: retryOf.seen }
       : deliveryBaseline(fresh, { text, key }, serverNow() - 2000, pending.filter(item => item !== bangItem && item.id !== retryOf?.id))
-    // eslint-disable-next-line react-hooks/purity -- The runtime invokes this send handler on message submission, never render.
-    const sendId = crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
+    const sendId = newSendId()
     const postedAt = serverNow() - 2000 // the server clock is known to about a second
     const accepted = await write('message', { session: pane.id, thread, message: text, send: sendId, ...(activePane.agent === 'shell' ? { mode: 'shell' } : {}) })
     const failure = lastFailure.current
@@ -1558,7 +1527,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     // No answer (offline, timeout, a proxy without its server): the message can still arrive. Check the chat first (B1625).
     // The same goes for an Enter whose result the server did not see in time: a Retry could send it twice (B1619).
     const unconfirmed = lost && failure instanceof ApiError && failure.code === 'delivery-unconfirmed'
-    const noReply = lost && (unconfirmed || !(failure instanceof ApiError) || failure.status === 502 || failure.status === 504)
+    const noReply = lost && (unconfirmed || replyLost(failure))
     const keep = lost || deliveryUnknown !== undefined
     if (keep) setSendError('')
     if ((accepted || keep) && activePane.agent !== 'shell' && key) {

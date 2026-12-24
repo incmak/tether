@@ -847,9 +847,12 @@ export function errorText(error: unknown) {
   return `Something went wrong in Tether.${error instanceof Error && error.message ? ` (${error.name}: ${error.message})` : ''}`
 }
 
+// B1657: the message may have arrived, so no text may say that it did not.
+export const DELIVERY_UNKNOWN = 'Delivery unknown. Open the chat to check before you send it again.'
+
 export function prefixedErrorText(error: unknown, prefix: string) {
   const text = errorText(error)
-  return error instanceof ApiError && error.hold ? text : prefix + text
+  return (error instanceof ApiError && error.hold) || text === DELIVERY_UNKNOWN ? text : prefix + text
 }
 export interface CatalogItem { name: string; description: string; kind: 'builtin' | 'skill' | 'command'; aliases?: string[]; hint?: string; takesArg?: boolean; opens?: 'panel' | 'picker' | 'native' | 'refused' }
 export interface Catalog { commands: CatalogItem[]; plugins: { name: string; source: string; enabled: boolean }[]; mcp: { name: string; source: string }[]; note: string }

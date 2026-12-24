@@ -33,6 +33,7 @@ import { answered, heard, remember, type Hero, type Line, type Spoken } from './
 import './Live.css'
 import { zoneParts } from './zone'
 import { shownWorking } from './paneState'
+import { postMessage } from './delivery'
 
 // Live mode: talk to the agents hands-free. The orb listens, the words go to the target pane,
 // and the reply comes back as one or two spoken sentences. Colors come from the Settings color scheme.
@@ -86,6 +87,7 @@ const answerRow = (approval: Approval, id: number | null | undefined, label: Reg
   ? null : approval.options?.find(option => !option.free && Number(option.id) === id && label.test(option.text)) ?? null
 const yesOption = (approval: Approval) => answerRow(approval, approval.answers?.approve, /^yes\b/i)
 const noOption = (approval: Approval) => answerRow(approval, approval.answers?.reject, /^no\b/i)
+const UNCONFIRMED_NOTE = 'Not confirmed yet. Do not send it again. Check the chat first.'
 // Voice and Friday cannot show the whole request: Approve for a card that must be read whole is a tap on the card.
 const NEEDS_THE_CARD = 'Read the whole request on the card, then tap Approve.'
 // eslint-disable-next-line react-refresh/only-export-components -- The approval selector is exported for unit tests.
@@ -518,21 +520,24 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
       const before = await live.current.api<ChatData>(`chat?session=${encodeURIComponent(pane.id)}&limit=4`).catch(() => null)
       const targetThread = thread ?? before?.thread ?? pane.thread ?? null
       const holdEpoch = before?.thread === targetThread ? before.holdEpoch : pane.holdEpoch
-      const sent = await live.current.api<{ delivery?: string }>('message', {
+      // Friday waits 30 seconds for a tool, so look for a lost reply only briefly.
+      const delivery = await postMessage(live.current.api, {
         session: pane.id, thread: targetThread, holdEpoch, message: text,
         ...(auth?.confirm_token ? { confirm_token: auth.confirm_token } : {}),
         ...(auth?.op_id ? { op_id: auth.op_id } : {}),
         ...(auth?.backlog_item ? { backlog_item: auth.backlog_item } : {}),
-      })
+      }, { wait: 5000 })
       watches.current.set(pane.id, { lastId: before ? lastReply(before)?.id ?? null : null, since: Date.now(), name: paneTitle(pane) })
       setWatching(watches.current.size)
       // 'queued': the agent was busy, so the prompt waits in its input queue until the current step ends.
-      return sent?.delivery === 'queued' ? 'queued' as const : 'submitted' as const
+      // 'unconfirmed': Tether pressed Enter, but the agent has not shown the message yet.
+      return delivery
     },
     async send(pane: Pane, text: string) {
       go('sending')
       try {
-        await flow.current.deliver(pane, text)
+        const delivery = await flow.current.deliver(pane, text)
+        if (delivery === 'unconfirmed') { await flow.current.say(ASSISTANT, 'Sent, but not confirmed yet.'); return }
         voice.current?.cue('sent')
         showReply({ who: name(pane), text: '' })
         flow.current.listenOrWork()
@@ -642,7 +647,7 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
           }
         : undefined
       const delivery = await flow.current.deliver(bound.pane, String(prompt), bound.thread, auth)
-      return { ok: true, chat: paneTitle(bound.pane), delivery }
+      return { ok: true, chat: paneTitle(bound.pane), delivery, ...(delivery === 'unconfirmed' && { note: UNCONFIRMED_NOTE }) }
     },
     answer_approval: async ({ chat, decision, pane: paneId, ticket, confirm_token, op_id }) => {
       const bound = boundApproval(live.current.agents, epochs.current, paneId, ticket, String(chat ?? ''))
@@ -743,7 +748,7 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
       const delivery = await flow.current.deliver(pane, itemPrompt(item, data.command), bound.thread, auth)
       const who = [pane.agent, `pane ${pane.id}`, `chat ${bound.thread}`].join(' · ')
       await live.current.api(`${BACKLOG_PATH}-start`, { item: item.ref, who }).catch(() => null)
-      return { ok: true, item: item.ref, chat: paneTitle(pane), delivery }
+      return { ok: true, item: item.ref, chat: paneTitle(pane), delivery, ...(delivery === 'unconfirmed' && { note: UNCONFIRMED_NOTE }) }
     },
     reminder_add: async ({ reminders: asked }) => addReminders(live.current.api, asked),
     reminder_list: async () => listReminders(live.current.api),

@@ -19,17 +19,15 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+# Every prompt waits for `autonomy.py hook`, so import here only what the hook uses. approval, autonomy_setup and
+# lessons_check serve only the web routes and load there (B1656).
 import codex_level  # noqa: E402
 import claude_advisor  # noqa: E402
 import advisor  # noqa: E402
-import approval  # noqa: E402
 import audit  # noqa: E402
-import autonomy_setup  # noqa: E402
 import decisions  # noqa: E402
-import delegate  # noqa: E402
 import model_catalog  # noqa: E402
 import lessons  # noqa: E402
-import lessons_check  # noqa: E402
 import paths  # noqa: E402
 import prompt_context  # noqa: E402
 from codex_level import hook_project  # noqa: E402
@@ -120,7 +118,7 @@ PROJECT_ID = codex_level.PROJECT_ID
 SLUG = codex_level.SLUG
 TIERS = ('critical', 'normal', 'light')
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
-CLAUDE_REVIEW_MODELS = tuple(model for model, _ in delegate.CLAUDE_MODELS)  # what a new tab accepts
+CLAUDE_REVIEW_MODELS = tuple(model for model, _ in model_catalog.CLAUDE_MODELS)  # what a new tab accepts
 TIER_DEFAULT = {'agent': 'auto', 'model': 'auto', 'effort': 'auto'}
 _SETTINGS_LOCK = threading.Lock()
 
@@ -218,7 +216,7 @@ def advisor_label(choice):
     else:
         names = {row['slug']: row['name'] for row in provider['models']}
         if choice['agent'] == 'claude':
-            names.update({slug: name for slug, name in delegate.CLAUDE_MODELS if slug not in names})
+            names.update({slug: name for slug, name in model_catalog.CLAUDE_MODELS if slug not in names})
             names.update({family: row['name'] for family in model_catalog.FAMILIES
                           for row in provider['models'] if row['slug'].startswith(f'claude-{family}-')})
         label = names.get(choice['model'], choice['model'])
@@ -495,13 +493,22 @@ REVIEW_DONE = ('A reviewer tab checks your work. Tether asks it when your turn e
                'the reviewer.')
 
 
+def _reviews(row, worker):
+    """Whether this saved row links a reviewer to the worker. It gives the answer of review_links.reviewed_by(), and
+    a test compares the two. Loading review_links costs more CPU than the rest of the prompt hook (B1656)."""
+    return (isinstance(row, dict) and row.get('worker') == worker and row.get('cap') is not True
+            and type(row.get('saved_at')) not in (int, float)
+            and (row.get('worker_thread') is None or isinstance(row['worker_thread'], str))
+            and isinstance(row.get('reviewer'), str) and re.fullmatch(r'%[0-9]+', row['reviewer']) is not None)
+
+
 def review_line(pane):
     """B1267: a worker with a linked reviewer learns when Tether asks that reviewer. A read error leaves it out."""
     if not re.fullmatch(r'%[0-9]+', pane):
         return []
     try:
-        import review_links  # noqa: PLC0415 - autonomy loads before review_links in the server
-        return [REVIEW_DONE] if pane in review_links.reviewed_by() else []
+        rows = json.loads((paths.CACHE / 'review-links.json').read_text())
+        return [REVIEW_DONE] if any(_reviews(row, pane) for row in rows) else []
     except Exception:  # noqa: BLE001 - a hook must never stop a prompt
         return []
 
@@ -592,7 +599,7 @@ def state(pid=None):
             'advisor': {key: settings[key] for key in ('main', 'second')}, 'catalog': catalog,
             'latest': {agent: value['latest']['name'] if value['latest'] else None
                        for agent, value in catalog.items()},
-            'models': {'claude': [{'slug': slug, 'name': name} for slug, name in delegate.CLAUDE_MODELS], 'codex': models}, 'efforts': list(EFFORTS)}
+            'models': {'claude': [{'slug': slug, 'name': name} for slug, name in model_catalog.CLAUDE_MODELS], 'codex': models}, 'efforts': list(EFFORTS)}
     result['learning'] = {'enabled': lessons.enabled(), 'global': lessons.global_entries(),
                           'global_wins': lessons.global_wins(), 'limits': lessons.limits()}
     try:
@@ -607,10 +614,12 @@ def state(pid=None):
 
 
 def setup_state():
+    import autonomy_setup
     return {'hook': autonomy_setup.hook_status(), 'ping': autonomy_setup.ping_status()}
 
 
 def review_state():
+    import lessons_check
     result = lessons.review()
     try:
         check = lessons_check.status()
@@ -646,6 +655,7 @@ def get(handler):
 
 
 def _setup(body):
+    import autonomy_setup
     action = body.get('action')
     test = None
     if action == 'hook':
@@ -690,6 +700,7 @@ def _decisions(body):
 
 
 def _lessons(handler, body, payload):
+    import approval
     actions = set(payload) & {'enabled', 'remove', 'edit', 'promote', 'remove_global', 'keep', 'keep_global',
                               'promote_win', 'remove_win', 'remove_global_win'}
     if len(actions) != 1:
@@ -760,6 +771,7 @@ def _save_reviewers(settings, *, signins=None):
 
 
 def _save_level(handler, body, payload, pid):
+    import approval
     undo = body.get('undo', False)
     if not isinstance(undo, bool):
         raise LevelError(400, 'Undo must be true or false.')
@@ -793,6 +805,8 @@ def _save_level(handler, body, payload, pid):
 
 def post(handler):
     """Set autonomy options, perform an explicit setup action, or save/delete a project answer."""
+    import approval
+    import lessons_check
     try:
         route = handler.path.split('?', 1)[0]
         size = int(handler.headers.get('Content-Length', '0') or 0)

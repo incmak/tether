@@ -89,7 +89,7 @@ test('approval cards preserve local state by text and submit the latest instance
     react: state.hooks,
     './Dock': { ChoiceDock: dock.component },
     './api': load('src/api.ts', {}),
-    './hooks': { usePolling: () => ({ data: getData(), refresh: async () => {} }) },
+    './hooks': { useLife: () => () => new AbortController().signal, usePolling: () => ({ data: getData(), refresh: async () => {} }) },
     './Sidebar': { agentNames: { claude: 'Claude' }, chatTitle: () => pane.label, paneTitle: () => pane.label },
     './paneState': load('src/paneState.ts', {}),
   })

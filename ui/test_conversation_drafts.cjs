@@ -416,13 +416,34 @@ async function main() {
           const quickBox = page.locator('.side-pin-quick textarea')
           const message = 'Quick reply to keep'
           await quickBox.fill(message)
-          assert.deepEqual(await refuse(page, hold, 'message', () => quickBox.press('Enter'),
-            { error: applying, hold: true }), { session: pane.id, thread: pane.thread, message })
+          const { send, ...sent } = await refuse(page, hold, 'message', () => quickBox.press('Enter'),
+            { error: applying, hold: true })
+          assert.ok(send)
+          assert.deepEqual(sent, { session: pane.id, thread: pane.thread, message })
           await checkRefusal(page, applying, chatChanged)
           assert.equal(await quickBox.inputValue(), message)
           await refuse(page, hold, 'message', () => quickBox.press('Enter'), { error: 'Conversation changed.' })
           await page.getByText(chatChanged, { exact: true }).waitFor()
           assert.equal(await quickBox.inputValue(), message)
+        })
+      await run('A Quick Reply closed during the delivery check does not touch the next one', width,
+        { initial: working, prefs: { sidePins: [{ pane: pane.id }] } }, async ({ page, advance, hold }) => {
+          await page.locator('.side-pin-bubble, .pins-status-chip').click()
+          const toggle = page.locator('.side-pin-action')
+          await toggle.click()
+          const quickBox = page.locator('.side-pin-quick textarea')
+          const said = { id: '9', text: 'First reply', role: 'user' }
+          await quickBox.fill(said.text)
+          await refuse(page, hold, 'message', () => quickBox.press('Enter'),
+            { error: 'Tether pressed Enter, so delivery is unconfirmed.', draft: false, code: 'delivery-unconfirmed' }, 503)
+          await page.locator('.side-pin-quick').getByText('Checking delivery…').waitFor()
+          await toggle.click()
+          await quickBox.waitFor({ state: 'detached' })
+          await toggle.click()
+          await quickBox.and(page.locator(':enabled')).fill('Second reply')
+          await advance(pane.thread, { ...working, messages: [{ id: '8', text: 'The first one arrived', role: 'assistant', time }, { ...said, time: new Date().toISOString() }] })
+          await page.waitForTimeout(4500)  // longer than the time between two reads of the check
+          assert.equal(await quickBox.inputValue(), 'Second reply', 'The old check must not close or clear the new reply')
         })
       await run('same pane reset isolates drafts and offers explicit recovery', width, {}, async ({ page, box, advance }) => {
         await box.fill('Old conversation draft')
