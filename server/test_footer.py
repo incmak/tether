@@ -849,7 +849,7 @@ class ModeTests(unittest.TestCase):
                 press.assert_not_called()
         # Claude cuts the label with no "…" only when the whole label does not fit the pane.
         manual = (MODE_SCREENS / 'idle_manual_60col.txt').read_text()
-        for part in ('2', '2 back', '2 background', '2 background tas'):
+        for part in ('2', '2 back', '2 background', '2 background task'):
             row = '  ⏸ manual mode on · ' + part
             full = footer.terminal_columns('  ⏸ manual mode on · 2 background tasks')
             for pane, accepted in ((full + 1, True), (full + 2, False), (full + 20, False)):
@@ -857,7 +857,10 @@ class ModeTests(unittest.TestCase):
                 with self.subTest(part=part, pane=pane):
                     self.assertEqual('mode_row' in footer.mode_screen(frame), accepted)
         for row, pane in (('  ⏸ manual mode on · 2 backgrounds', 44), ('  ⏸ manual mode on · 2 ·', 26),
-                          ('  ⏸ manual mode on · 1 shell ·', 60)):
+                          ('  ⏸ manual mode on · 1 shell ·', 60), ('  ⏸ manual mode on · 1 background task', 60),
+                          # "1" is the start of "1 shell, 1 monitor"; "background tasks" means 2 or more.
+                          ('  ⏸ manual mode on · 1', 28), ('  ⏸ manual mode on · 0', 28),
+                          ('  ⏸ manual mode on · 2 background', 30)):  # wider than the pane
             frame = manual.replace('  ⏸ manual mode on', row).replace('─' * 60, '─' * pane)
             with self.subTest(row=row, pane=pane):
                 self.assertNotIn('mode_row', footer.mode_screen(frame))
@@ -870,8 +873,8 @@ class ModeTests(unittest.TestCase):
                 frame = (folder / (name + '.ansi')).read_text()
                 self.assertEqual(footer.mode_screen(frame)['mode_problem'], footer.AGENT_VIEW)
                 press = Mock()
-                with self.assertRaisesRegex(RuntimeError, '^' + re.escape(footer.AGENT_VIEW)):
-                    footer.set_mode(lambda: footer.mode_screen(frame), press, 'plan')
+                with self.assertRaisesRegex(RuntimeError, '^' + re.escape(footer.AGENT_VIEW) + '$'):
+                    footer.set_mode(lambda: footer.mode_screen(frame), press, 'plan', version='2.1.358')
                 press.assert_not_called()
 
     def test_mode_screen_accepts_every_captured_footer(self):

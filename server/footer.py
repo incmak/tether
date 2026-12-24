@@ -260,7 +260,7 @@ MODE_ROW = re.compile('(?P<label>' + '|'.join(map(re.escape, (*SWITCH_LABELS, *S
 # "N background tasks", which 2.1.358 shows for tasks of different kinds, such as a shell and an agent (B1707).
 MODE_SUFFIX_ACTIONS = ('esc to interrupt', '← for agents', '↓ to manage', '↓ to resume subagent', 'enter to view tasks',
                        '? for shortcuts', '/plan to plan first')
-MODE_SUFFIX_COUNT = r'\d+ (?:shells?|monitors?|(?:local |background )?agents?|background tasks?)'
+MODE_SUFFIX_COUNT = r'\d+ (?:shells?|monitors?|(?:local |background )?agents?|background tasks)'
 MODE_SUFFIX_COUNTS = re.compile(rf'{MODE_SUFFIX_COUNT}(?:, {MODE_SUFFIX_COUNT})*')
 
 
@@ -297,7 +297,7 @@ def _cut_task_count(part, room):
     room: the columns from the row's end to the pane edge. Claude keeps 2 of them free, so only a label that does not
     fit in the rest can be cut."""
     number = re.match(r'\d+', part)
-    if not number:
+    if not number or int(number[0]) < 2 or room < 0:  # kinds differ, so there are at least 2 tasks
         return False
     label = f'{number[0]} background tasks'
     return label.startswith(part) and len(label) - len(part) > room - 2
@@ -370,6 +370,8 @@ def mode_screen(styled):
             result['mode_problem'] = f'Unknown text after the permission mode: {part!r}.'
             return result
     result['mode_row'] = row.strip()
+    # A last part that is not whole was cut at the pane edge, with or without '…', and can hide the parts after it.
+    result['mode_cut'] = bool(parts) and not known_mode_suffix(parts[-1], False)
     return result
 
 
@@ -399,8 +401,8 @@ def set_mode(read, press, target, sleep=time.sleep, tries=6, version=None):
         if result.get('observed') is False or not mode:
             raise RuntimeError(f"Cannot read the permission mode. {_changed(version, 'this screen')} "
                                'Widen the pane or use the terminal view.')
-        if result.get('mode_problem') == QUESTION_OPEN:
-            raise RuntimeError(QUESTION_OPEN)
+        if result.get('mode_problem') in (QUESTION_OPEN, AGENT_VIEW):  # not a footer that a new version changed
+            raise RuntimeError(result['mode_problem'])
         if result.get('mode_problem'):
             raise RuntimeError(f"{result['mode_problem']} {_changed(version, 'this footer')} Use the terminal view.")
         current = SWITCH_LABELS.get(mode)
