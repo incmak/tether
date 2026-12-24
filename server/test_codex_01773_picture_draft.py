@@ -181,7 +181,7 @@ class PictureDraftTests(unittest.TestCase):
         self.entry['agent_version'] = '0.999.0'
         self.refuse(Pane(self.screens(1, 120), 120), paths(1))
 
-    def test_other_files_and_text_with_a_picture_get_no_enter(self):
+    def test_a_label_that_is_not_the_whole_message_gets_no_enter(self):
         for message in ('/tmp/image.png', 'Read the image', f'look {paths(1)}', f'{paths(1)} look',
                         str(terminal.uploads.ROOT / 'notes.txt')):
             with self.subTest(message=message):

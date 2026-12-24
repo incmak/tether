@@ -5321,16 +5321,30 @@ def _codex_menu_ready(lines, styled, start, end, menu, cursor):
         choice is not None and not choice.startswith('/') and choice == (typed[-1].split() or [''])[-1])
 
 
+def _codex_status_block(lines, start, end):
+    """The status rows below a framed draft when no hint is on the screen, else None. The footer's last row is blank, or
+    with a picture attached Codex leaves that row out (B1675, footer rows in composer_layout.rs of 0.177.3 and 0.180.0).
+    A hint such as "Paste pending.", which blocks Enter, would then be the last row. So each later row must continue
+    the status: Codex wraps it at a "·", and ends a row it cuts with "…"."""
+    below = lines[end + 1:]
+    if below and not below[-1].strip():
+        return below[:-1]
+    if re.search(r'\[Image\s+#\d+\]', ' '.join(row.strip() for row in lines[start:end])) and all(
+            row.startswith('  · ') or above.rstrip().endswith(' ·') for above, row in zip(below, below[1:])):
+        return below
+    return None
+
+
 def _codex_blank_hint(lines, styled, start, frame, cursor, menu=True):
     """True when the status block alone proves the box (B1669): Codex 0.177.3 and 0.180.0 leave the hint row blank for
     a draft in an idle tab with no warnings. cursor: from _capture_with_cursor, so the last row of the screen is
-    the hint row, and a hint ("ctrl+c again to quit", "reverse-i-search:") would fill it. Codex indents typed
-    rows, so they cannot close the frame. An open menu blanks the hint too, and a short pane can hide the menu, so
-    the cursor must be in or after the draft's last word. menu (codex_send_menu): with 'after-space' that word can open
-    a menu, so the cursor must be past it, or the draft must be a pasted-text label. A "/command" can have its own
-    menu open (_codex_menu_ready)."""
+    the hint row, and a hint ("ctrl+c again to quit", "reverse-i-search:") would fill it. A draft with a picture has
+    no hint row (_codex_status_block). Codex indents typed rows, so they cannot close the frame. An open menu blanks
+    the hint too, and a short pane can hide the menu, so the cursor must be in or after the draft's last word.
+    menu (codex_send_menu): with 'after-space' that word can open a menu, so the cursor must be past it, or the draft
+    must be a pasted-text label. A "/command" can have its own menu open (_codex_menu_ready)."""
     top, end = frame
-    below = lines[end + 1:-1]
+    below = _codex_status_block(lines, start, end)
     before = lines[end - 1].rstrip()
     if menu != 'after-space' or _CODEX_PASTE_LABEL_END.search(before):
         before = re.sub(r'\S+$', '', before)  # The last row, up to its last word.
@@ -5344,7 +5358,7 @@ def _codex_blank_hint(lines, styled, start, frame, cursor, menu=True):
     return (cursor is not None and cursor[1] == end - 1 and cursor[0] > codex_wrap._display_width(before)
             and marker is not None
             and not styled[start].startswith('\x1b[2m', marker.end()) and ''.join(lines[start:end])[1:].strip() != ''
-            and not lines[-1].strip()
+            and below is not None
             and (not (top and lines[top - 1].strip()) or _codex_menu_ready(lines, styled, start, end, menu, cursor))
             and 0 < len(below) <= 5 and all(CODEX_FOOTER_INDENT.match(row) for row in below)
             and CODEX_STATUS_START.match(below[0].strip()) is not None)
@@ -5577,7 +5591,8 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
             lines, styled.split('\n'), start, _codex_composer_end(lines, start, pane_width), menu, cursor):
         raise _unverified_restart_prompt(entry, action='use the draft')  # Enter could run another command.
     if (verified_box or raw_codex) and agent == 'codex':
-        if codex_composer_row(lines, pane_width) != start:
+        if codex_composer_row(lines, pane_width) != start and not (
+                menu and frame and _codex_blank_hint(lines, styled.split('\n'), start, frame, cursor, menu)):
             raise _unverified_restart_prompt(entry)
         if raw_codex:
             return codex_draft_rows(entry, styled, lines, start, raw=True, width=pane_width)
@@ -7125,14 +7140,31 @@ def _claude_picture_labels(draft, message):
     return labels if _claude_pending_draft(draft, labels) else None
 
 
+def _codex_picture_parts(message):
+    """The separate pastes for a Codex message: each uploaded picture alone, and the text between them. Codex adds a
+    space after a picture's label itself, so the text after a picture leaves its first space out."""
+    pieces = re.split(rf'(?<!\S)({_uploaded_image()})(?=\s|$)', message)
+    return [part for index, piece in enumerate(pieces)
+            if (part := piece.removeprefix(' ') if index and not index % 2 else piece)]
+
+
 def _codex_picture_labels(draft, message):
-    """_claude_picture_labels for Codex, which numbers from 1 in an empty box and adds a space after each label
-    (0.177.3, B1631). Only a version whose wrap Tether knows: the last space can add a row."""
-    count = _uploaded_pictures(message)
-    if not count or not getattr(draft, 'complete', True) or not getattr(draft, 'exact_codex_wrap', False):
+    """The exact box text when `draft` is Codex's form of a message with uploaded pictures, else None. Codex numbers the
+    labels from 1 in an empty box and adds a space after each one (0.177.3, B1631; with text, B1675). A text part over
+    1000 characters is one label with its length. As for Claude, a label does not show what it holds, so the caller
+    needs the same proofs. Only a version whose wrap Tether knows: the last space can add a row."""
+    if not getattr(draft, 'complete', True) or not getattr(draft, 'exact_codex_wrap', False):
         return None
-    labels = ''.join(f'[Image #{number}] ' for number in range(1, count + 1))
-    return labels if _codex_draft_matches(draft, labels) else None
+    labels, count = '', 0
+    for part in _codex_picture_parts(message):
+        if re.fullmatch(_uploaded_image(), part):
+            count += 1
+            labels += f'[Image #{count}] '
+        elif EXACT_DRAFT_PLACEHOLDER.search(part):
+            return None  # Typed text that looks like a label.
+        else:
+            labels += part if len(part) <= 1000 else f'[Pasted Content {len(part)} chars]'
+    return labels if count and _codex_draft_matches(draft, labels) else None
 
 
 def _picture_labels(agent, draft, message):
@@ -7853,10 +7885,9 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         parts = [typed]
         # Codex can consume a whole paste as an image. Give each upload its own paste and keep the prose separate.
         image = rf'(?<!\S)({_uploaded_image()})(?=\s|$)'
-        separated = re.split(image, typed)
-        if _uploaded_pictures(message):
-            parts = message.split(' ')  # Codex adds the space after each label itself.
-        elif len(separated) > 1:
+        if unchecked is None or _uploaded_pictures(message):
+            parts = _codex_picture_parts(typed)
+        elif len(separated := re.split(image, typed)) > 1:
             parts = [part for part in separated if part]
     draft_entry = dict(entry, agent_version=version) if agent == 'codex' and unchecked is None else entry
     same_stash = expected_restore == message
@@ -7890,21 +7921,26 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 if getattr(held, 'starting', False) and any(held):
                     raise DeliveryUncertain(DeliveryUncertain.STARTUP_MESSAGE) from None
                 raise
-        # Claude and Codex 0.177.3 record a message of only pictures as its labels.
+        # Claude and Codex 0.177.3 record the labels of pictures, not their paths.
         return _confirm_transcript(entry, pictures or message, anchor, budget=budget, **options)
 
     typed_since = int(time.time())  # whole seconds, like #{client_activity}: a key in this second counts as typed
-    only_pictures = agent in ENTER_POLL and _uploaded_pictures(message) > 0
+    # The box shows labels for these messages. A Codex "/command" with a picture is left for the user to review.
+    with_pictures = agent in ENTER_POLL and _uploaded_pictures(message) > 0 or (
+        agent == 'codex' and unchecked is None and codex_menu_text(message) != 'command'
+        and re.search(image, typed) is not None)
     pictures = None  # the labels in the box, once two reads show the same ones
-    hidden_candidate = only_pictures or agent == 'claude' and _paste_too_long(agent, version, message, parts)
-    pictures_by = time.monotonic() + PICTURE_PASTE_BUDGET if only_pictures else 0
+    hidden_candidate = with_pictures or agent == 'claude' and _paste_too_long(agent, version, message, parts)
+    pictures_by = time.monotonic() + PICTURE_PASTE_BUDGET if with_pictures else 0
 
     def codex_shows(count):
-        """Wait for Codex to draw the first `count` pictures, one label for each paste."""
+        """Wait for Codex to draw the first `count` parts, one label for each picture. The hint row can be blank."""
+        menu = with_pictures and codex_send_menu(''.join(parts[:count]))
         while True:
-            last = not only_pictures or time.monotonic() >= pictures_by
+            last = not with_pictures or time.monotonic() >= pictures_by
             try:
-                if _codex_parts_shown(prompt_draft(draft_entry, run, verified_box=True), parts[:count], image):
+                if _codex_parts_shown(prompt_draft(draft_entry, run, verified_box=True, _blank_hint=menu),
+                                      parts[:count], image):
                     return True
             except RuntimeError:  # Codex may be redrawing the box.
                 if last:
@@ -7972,15 +8008,15 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 proof['delivered'] = True  # The native receipt or queue row confirmed delivery.
             return delivery
         empty_verified = getattr(empty, 'complete', True)
-        if agent == 'codex' and only_pictures:
+        if agent == 'codex' and with_pictures:
             try:
                 codex_shows(len(parts))  # The checks below refuse a draft that never got there.
             except RuntimeError as exc:
                 raise DraftUnverified() from exc
-        budget = PICTURE_PASTE_BUDGET if only_pictures else PASTE_BUDGET
+        budget = PICTURE_PASTE_BUDGET if with_pictures else PASTE_BUDGET
         blank_hint = agent == 'codex' and codex_send_menu(message)
         startup_by = send_by if agent == 'codex' else None
-        if agent == 'codex' and only_pictures:
+        if agent == 'codex' and with_pictures:
             budget = max(0, pictures_by - time.monotonic())  # codex_shows used part of it.
         first_draft = wait_for_draft(draft_entry, run, present=True, budget=budget,
                                      allow_scrolled=empty_verified, blank_hint=blank_hint)
@@ -7990,7 +8026,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             time.sleep(settle)
             verify(entry, run)
         first_placeholder = _claude_placeholder_number(first_draft, message) if agent == 'claude' else None
-        first_pictures = _picture_labels(agent, first_draft, message) if only_pictures and empty_verified else None
+        first_pictures = _picture_labels(agent, first_draft, typed) if with_pictures and empty_verified else None
         # The agent can swallow an Enter that arrives right behind a bracketed paste, leaving the
         # message sitting in the input box. Give it the old .3 + .2 seconds before retrying.
         enter_attempted = False
@@ -8019,7 +8055,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     # 2026-12-04, Mak's choice: a hidden long paste can go through after an empty box
                     # shows our paste shape. Use the transcript after Enter to confirm the full message.
                     full_draft = getattr(current, 'complete', True) and _pending_draft(current, typed)
-                    if not full_draft and first_pictures and _picture_labels(agent, current, message) == first_pictures:
+                    if not full_draft and first_pictures and _picture_labels(agent, current, typed) == first_pictures:
                         pictures = first_pictures
                         full_draft = True
                     if agent == 'claude':

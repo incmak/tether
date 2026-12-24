@@ -26,6 +26,13 @@ on the screen. The files keep that blank last row, so do not strip their end.
 - `command-permissions`: `/permissions` before Enter.
 - `command-panel`, `command-permissions-panel`: after Enter, a panel takes the place of the composer.
 - `command-unknown-after`: after Enter on `/foo bar`, Codex puts the text back.
+- `picture-text`, `picture-mention`, `picture-lines`, `picture-long`, `picture-wrap`: a draft with uploaded pictures
+  and text, before Enter (B1675). With a picture attached Codex draws no hint row, so the status block is the last row.
+  `picture-long` holds a pasted text of 1200 characters.
+- `picture-status`: the same under a status line that wraps to a second row. `picture-warning`: with a warning, which has
+  its own row under the status.
+- `picture-search`: Ctrl+R while a picture is in the draft. The search has its own row under the status.
+- `picture-menu`: Left after `@sam ` in a draft with a picture. The menu is open again.
 - `inline-search`: Ctrl+R in a tab started with `--no-alt-screen`. Blank rows follow the real hint row there.
 - `empty`, `wrapped-status-empty`: the empty box, which has its hint row. Sleep refuses the made-up model name, so
   these are not named `idle`.

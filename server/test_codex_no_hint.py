@@ -1,7 +1,8 @@
 """B1669: an idle Codex tab with a draft and no warnings leaves the hint row blank. A send accepts the status block
 alone only inside Codex's exact frame, with that blank last row, the cursor in the draft's last word, and text that
 opens no menu. B1672: a last word "@file" or "$skill" gets a space, and the cursor must be past it. B1674: a "/command"
-gets one Enter, and only when the open menu selects that command or the command menu is closed.
+gets one Enter, and only when the open menu selects that command or the command menu is closed. B1675: with a picture
+attached there is no hint row, so the status block is the last row. Text and pictures are pasted one part at a time.
 Real captures: fixtures/codex_*_no_hint/."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from pathlib import Path
@@ -38,6 +39,19 @@ COMMANDS = {
     'command-permissions-60': '/permissions', 'command-args-120': '/rename probe name',
     'command-args-60': '/rename probe name', 'command-value-60': '/usage daily', 'command-unknown-60': '/foo bar',
     'command-values-120': '/raw on', 'command-values-60': '/raw on',
+}
+
+PICTURE, PICTURE_2 = (str(terminal_input.uploads.ROOT / f'0000000{number}-image.png') for number in (1, 2))
+# Drafts with pictures and text (B1675): (message, the box after each paste before the last one, the last paste).
+PICTURES = {
+    'picture-text-120': (f'See {PICTURE} and tell me OK', ('See', 'See [Image #1]'), 'and tell me OK'),
+    'picture-text-60': (f'See {PICTURE} and tell me OK', ('See', 'See [Image #1]'), 'and tell me OK'),
+    'picture-warning-60': (f'See {PICTURE} and tell me OK', ('See', 'See [Image #1]'), 'and tell me OK'),
+    'picture-mention-60': (f'See {PICTURE} and tell @sam', ('See', 'See [Image #1]'), 'and tell @sam '),
+    'picture-status-60': (f'See {PICTURE} and tell @sam', ('See', 'See [Image #1]'), 'and tell @sam '),
+    'picture-lines-60': (f'{PICTURE} {PICTURE_2}\nLine two\n\nLine four', ('[Image #1]', '[Image #1] [Image #2]'),
+                         '\nLine two\n\nLine four'),
+    'picture-long-120': (f'{PICTURE} ' + 'word ' * 239 + 'done.', ('[Image #1]',), 'word ' * 239 + 'done.'),
 }
 
 
@@ -97,6 +111,34 @@ class Screen(Pane):
         return result
 
 
+class PictureScreen(Screen):
+    """Shows boxes[n] after paste n + 1. A box is a screen, or the text of a one-row draft in the last screen."""
+
+    def __init__(self, screen, width, boxes, state=None):
+        super().__init__(screen, width, boxes[-1], state)
+        self.typed, self.last, self.count = None, self.state, 0
+        self.boxes = [self.one_row(boxes[-1], box) for box in boxes[:-1]] + [boxes[-1]]
+
+    def one_row(self, screen, text):
+        rows = screen.split('\n')
+        top, end = rules(plain(screen), self.width)[-2:]
+        hint = [] if '[Image' in text or 'warning' in screen else ['']  # The blank hint row of a draft without a picture.
+        return '\n'.join([''] * (end - top - 2) + rows[len(hint):top + 1] + ['\x1b[1m\x1b[39m›\x1b[0m ' + text]
+                         + rows[end:] + hint)
+
+    def __call__(self, command, **kwargs):
+        if command[1] == 'paste-buffer':
+            result = super().__call__(command, **kwargs)
+            self.typed = self.boxes[min(self.count, len(self.boxes) - 1)]
+            self.count += 1
+            self.state = self.last if self.count >= len(self.boxes) else (1, 1, *cursor(self.typed, self.width))
+            return result
+        result = super().__call__(command, **kwargs)
+        if command[1] == 'show-options':
+            result.stdout = '1\n'  # The last key in this pane: long ago.
+        return result
+
+
 class CommandScreen(Screen):
     """Shows `after` once Enter is pressed."""
 
@@ -114,11 +156,11 @@ class CodexNoHintTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(terminal_input, 'verify'))
         self.enterContext(patch.object(terminal_input, 'small_pane_reason', return_value=None))
-        self.now = 1000.0
+        self.now, self.step = 1000.0, .01
         self.enterContext(own_time(terminal_input, monotonic=lambda: self.now, sleep=self.sleep))
 
     def sleep(self, seconds):
-        self.now += max(seconds, .01)
+        self.now += max(seconds, self.step)
 
     def refuse(self, version, name, screen, message=None, state=None):
         run = Screen(idle(version, name), width_of(name), screen, state)
@@ -376,6 +418,103 @@ class CodexNoHintTest(unittest.TestCase):
                 one_blank = screen.rstrip('\n') + '\n\n'
                 for shown in (screen, one_blank):
                     self.refuse(version, name, shown, 'Reply with OK.', state=(0, 1, *cursor(shown, 120)))
+
+    def picture(self, version, name, last=None, state=None, message=None):
+        text, boxes, pasted = PICTURES[name]
+        last, width, self.step = last or load(version, name), width_of(name), .5
+        column, row = cursor(last, width)
+        run = PictureScreen(idle(version, name), width, [*boxes, last],
+                            state or (1, 1, column + pasted.endswith(' '), row))
+        return run, lambda: terminal_input.submit(dict(CODEX, agent_version=version), message or text, run)
+
+    def refuse_picture(self, *args, **options):
+        run, send = self.picture(*args, **options)
+        with self.assertRaises(terminal_input.DraftUnverified):
+            send()
+        self.assertTrue(run.count)
+        self.assertNotIn('Enter', run.keys)
+
+    def test_each_real_draft_with_a_picture_gets_one_enter(self):
+        for version, name, screen, _ in each(PICTURES):
+            with self.subTest(version=version, name=name):
+                self.assertNotEqual(plain(screen)[-1], '')
+                run, send = self.picture(version, name)
+                with patch.object(terminal_input, '_confirm_transcript', return_value=None):
+                    send()
+                self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+                self.assertEqual(run.count, len(PICTURES[name][1]) + 1)
+                self.assertEqual(run.pastes[-1], PICTURES[name][2])
+
+    def test_a_wrapped_draft_with_a_picture_is_read(self):
+        message = f"Look at this picture {'and think well ' * 12}{PICTURE} {'then reply with one word only ' * 6}OK"
+        for version, name, screen, width in each(['picture-wrap-60']):
+            with self.subTest(version=version):
+                draft = terminal_input.prompt_draft(dict(CODEX, agent_version=version), Screen(screen, width),
+                                                    _blank_hint=True)
+                self.assertEqual(terminal_input._codex_picture_labels(draft, message),
+                                 message.replace(PICTURE, '[Image #1]'))
+                self.assertIsNone(terminal_input._codex_picture_labels(draft, message.replace('word', 'work')))
+
+    def test_a_picture_that_does_not_show_stops_the_pastes(self):
+        for version, name, screen, width in each(['picture-text-120', 'picture-text-60']):
+            with self.subTest(version=version, name=name):
+                self.step = .5
+                run = PictureScreen(idle(version, name), width, ['See', 'See', screen])
+                with self.assertRaises(terminal_input.DraftUnverified):
+                    terminal_input.submit(dict(CODEX, agent_version=version), PICTURES[name][0], run)
+                self.assertEqual(run.count, 2)
+                self.assertNotIn('Enter', run.keys)
+
+    def test_another_draft_with_a_picture_is_refused(self):
+        for version, name, screen, _ in each(['picture-text-120', 'picture-text-60']):
+            for old, new in (('and tell', 'and sell'), ('OK', 'OK z'), ('#1]', '#2]'), ('See ', '')):
+                with self.subTest(version=version, name=name, new=new):
+                    changed = new.join(screen.rsplit(old, 1))
+                    self.assertNotEqual(changed, screen)
+                    self.refuse_picture(version, name, changed)
+
+    def test_a_hint_under_a_draft_with_a_picture_is_refused(self):
+        for version, name, screen, _ in each(['picture-text-120', 'picture-text-60', 'picture-status-60']):
+            for hint in ('  Paste pending. Review the draft before sending.', '  ctrl+c again to quit',
+                         '  esc again to edit previous message', '  reverse-i-search: '):
+                with self.subTest(version=version, name=name, hint=hint):
+                    self.assertTrue(screen.endswith('\n') and not screen.endswith('\n\n'))
+                    self.refuse_picture(version, name, screen + hint + '\n')
+
+    def test_only_a_picture_leaves_out_the_hint_row(self):
+        for version, name, screen, _ in each(['one-row-120', 'one-row-60', 'wrapped-status-60']):
+            with self.subTest(version=version, name=name):
+                self.refuse(version, name, screen[:-1])
+
+    def test_a_real_search_or_menu_with_a_picture_is_refused(self):
+        for version in VERSIONS:
+            with self.subTest(version=version, screen='search'):
+                self.assertIn('  reverse-i-search: ', plain(load(version, 'picture-search-120')))
+                self.refuse_picture(version, 'picture-text-120', load(version, 'picture-search-120'), (1, 1, 20, 39))
+            with self.subTest(version=version, screen='menu'):
+                self.refuse_picture(version, 'picture-text-120', load(version, 'picture-menu-120'), (1, 1, 28, 37),
+                                    PICTURES['picture-mention-60'][0])
+
+    def test_a_cursor_off_the_last_word_with_a_picture_is_refused(self):
+        for version, name, screen, width in each(['picture-text-60', 'picture-mention-60']):
+            column, row = cursor(screen, width)
+            for state in ((0, 1, column, row), (1, 0, column, row), (1, 1, 8, row), (1, 1, column, row - 1)):
+                with self.subTest(version=version, name=name, state=state):
+                    self.refuse_picture(version, name, state=state)
+
+    def test_a_typed_label_or_a_command_with_a_picture_stays_for_review(self):
+        self.step = .5
+        for version, name, screen, width in each(['picture-text-120']):
+            for before, after in (('See [Image #1]', 'OK'), ('/rename', 'x')):
+                with self.subTest(version=version, before=before):
+                    boxes = [before, f'{before} [Image #1]', screen]
+                    run = PictureScreen(idle(version, name), width, boxes)
+                    boxes[-1] = run.one_row(screen, f'{before} [Image #1] {after}')
+                    run = PictureScreen(idle(version, name), width, boxes)
+                    with self.assertRaises(terminal_input.DraftUnverified):
+                        terminal_input.submit(dict(CODEX, agent_version=version), f'{before} {PICTURE} {after}', run)
+                    self.assertTrue(run.count)
+                    self.assertNotIn('Enter', run.keys)
 
     def test_a_disabled_or_empty_box_is_refused(self):
         for version, name, screen, _ in each(['one-row-120']):
