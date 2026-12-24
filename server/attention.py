@@ -10,11 +10,13 @@ The state lives in one JSON file (paths.ATTENTION), written atomically, so asks 
 """
 from contextlib import contextmanager
 from datetime import datetime
+from functools import partial
 import hashlib
 import json
 import os
 import re
 import secrets
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,6 +25,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import audit
+import damaged_file
 import needs
 import paths
 import tether_zone
@@ -39,8 +42,11 @@ RETENTION = 30 * 86400
 TURN_REFRESH_INTERVAL = 86400
 TURN_HISTORY_LIMIT = 50
 URGENT_GRACE = 180
+SEND_TRIES = 3  # an urgent ping or a daily summary that was not sent is tried again, at most this often
+SEND_RETRY = 660  # seconds between tries: longer than one try, and than the ping limit of one per tab in 600 s
 FOLLOWUP_LIMIT = 8
 FOLLOWUP_RETRY = 3600
+STORE_MAPS = ('asks', 'seen', 'turns', 'legacy', 'parked', 'deferred_alerts')
 LIMIT = 160
 CALL_LIMIT = 300
 QUIET = 8  # seconds after you answer a prompt in which the same prompt, still on screen, does not start a new ask
@@ -171,6 +177,22 @@ def age_text(seconds):
     return f'{int(seconds // 86400)} days'
 
 
+def _send_ping(ask, finish):
+    """Start the ping. False: it did not start. None: finish(sent) gets the result from the ping's own thread."""
+    def run(argv, **options):
+        sent = False
+        try:
+            result = subprocess.run(argv, **options)
+            sent = result.returncode == 0
+            return result
+        except subprocess.TimeoutExpired:
+            sent = True  # it may have gone out: do not send it twice
+            raise
+        finally:
+            finish(sent)
+    return None if urgent_ping.send(ask, runner=run) else False
+
+
 class Attention:
     """Live asks and dismissed prompts belong to panes. Turns read and parked reply asks belong to conversations.
 
@@ -178,7 +200,7 @@ class Attention:
     latest ties the transcript's latest reply occurrence to that marker.
     """
 
-    def __init__(self, path=None, clock=time.time, on_urgent=urgent_ping.send, log=audit):
+    def __init__(self, path=None, clock=time.time, on_urgent=None, log=audit):
         self.path, self.clock = Path(path or paths.ATTENTION), clock
         self.on_urgent, self.log = on_urgent, log
         self.lock = threading.Lock()
@@ -187,6 +209,7 @@ class Attention:
         self._alert_misses, self._seen_alert_misses, self._deferred_alert_misses = {}, {}, {}
         self.checked, self.latest, self.quiet = {}, {}, {}
         self._needs_save = False
+        self._damaged = None  # why the file on disk could not be used; _save keeps a copy before it replaces it
         data = self._load()
         self.asks, self.seen, self.digest = data['asks'], data['seen'], data['digest']
         self.turns, self.parked, self.deferred_alerts = data['turns'], data['parked'], data['deferred_alerts']
@@ -197,9 +220,13 @@ class Attention:
     def _load(self):
         try:
             data = json.loads(self.path.read_text())
-        except (OSError, ValueError):
+            if not isinstance(data, dict) or any(not isinstance(data.get(key) or {}, dict) for key in STORE_MAPS):
+                raise ValueError('unknown shape')
+        except FileNotFoundError:
             data = {}
-        data = data if isinstance(data, dict) else {}
+        except (OSError, ValueError, RecursionError) as exc:
+            print(f'Attention: could not read the saved asks: {exc!r}', file=sys.stderr)
+            data, self._damaged = {}, exc
         asks = {pane: ask for pane, ask in (data.get('asks') or {}).items()
                 if isinstance(ask, dict) and PANE.match(str(pane))
                 and ask.get('kind') in ('reply', 'approval', 'plan', 'question', 'alert')
@@ -247,7 +274,7 @@ class Attention:
         rules = data.get('rules')
         stale = rules.get('stale') if isinstance(rules, dict) else None
         digest = data.get('digest') if isinstance(data.get('digest'), dict) else {}
-        hour = digest.get('hour')
+        hour, tries, retry_at = digest.get('hour'), digest.get('tries'), digest.get('retry_at')
         followup = data.get('followup') if isinstance(data.get('followup'), dict) else {}
         day, retry = followup.get('day'), followup.get('retry_at')
         saved_undos = data.get('undos')
@@ -265,7 +292,10 @@ class Attention:
                 'rules': {'stale': stale if isinstance(stale, bool) else True},
                 'digest': {'enabled': digest.get('enabled') is True,
                            'hour': hour if isinstance(hour, int) and 0 <= hour <= 23 else 9,
-                           'sent': digest.get('sent') if isinstance(digest.get('sent'), str) else None}}
+                           'sent': digest.get('sent') if isinstance(digest.get('sent'), str) else None,
+                           'day': digest.get('day') if isinstance(digest.get('day'), str) else None,
+                           'tries': tries if type(tries) is int else 0,
+                           'retry_at': retry_at if type(retry_at) in (int, float) else 0}}
 
     def _prune(self, now):
         changed = False
@@ -287,6 +317,9 @@ class Attention:
         temp = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            if self._damaged:
+                damaged_file.keep(self.path, self._damaged)
+                self._damaged = None
             fd, temp = tempfile.mkstemp(prefix='.attention-', dir=self.path.parent)
             with os.fdopen(fd, 'w') as stream:
                 json.dump({'version': 1, 'asks': self.asks, 'seen': self.seen, 'digest': self.digest,
@@ -415,7 +448,7 @@ class Attention:
             if process_key:
                 ask['process'] = process_key
             if urgent:
-                ask.update(ping_due=now + URGENT_GRACE, pinged=False)
+                ask.update(ping_due=now + URGENT_GRACE, pinged=False, ping_try=None)
             self._save(now)
             return self.public(ask)
 
@@ -825,7 +858,7 @@ class Attention:
                 else:
                     ask['call'] = call
                 if is_new_urgent:
-                    ask.update(ping_due=now + URGENT_GRACE, pinged=False)
+                    ask.update(ping_due=now + URGENT_GRACE, pinged=False, ping_try=None)
                 elif not urgent:
                     ask.pop('ping_due', None)
             elif ask and ask['kind'] == 'reply':
@@ -869,7 +902,7 @@ class Attention:
         return False
 
     def due_pings(self, now=None):
-        """Send due urgent pings once, after recording the attempts on disk."""
+        """Send due urgent pings. Each try is saved first; an ask counts as pinged once its ping was sent."""
         now = self.clock() if now is None else now
         notifications = []
         changed = False
@@ -878,20 +911,37 @@ class Attention:
                 due = ask.get('ping_due')
                 if due is None or due > now or ask.get('pinged'):
                     continue
+                tries, retry_at = ask.get('ping_try') or (0, 0)
+                if now < retry_at:
+                    continue
                 # Opened, snoozed or moved to Later during the grace: you already know, so no ping.
                 snoozed = (ask.get('snoozed_until') or 0) > now
                 sendable = ask.get('urgent') is True and ask.get('opened') is False and not snoozed and not ask.get('later')
-                ask['pinged'] = True
                 changed = True
-                if sendable:
-                    notifications.append(self.public(ask))
+                if sendable and tries < SEND_TRIES:
+                    ask['ping_try'] = [tries + 1, now + SEND_RETRY]
+                    notifications.append((self.public(ask), due))
+                else:
+                    ask['pinged'] = True
             if changed:
                 self._save(now)
-        for ask in notifications:
+        for ask, due in notifications:
+            finish = partial(self._ping_sent, ask['id'], due)
             try:
-                self.on_urgent(ask)
+                sent = self.on_urgent(ask) if self.on_urgent else _send_ping(ask, finish)
             except Exception:  # A notification must never stop observation.
-                pass
+                sent = False
+            if sent is not None:
+                finish(sent)
+
+    def _ping_sent(self, ask_id, due, sent):
+        """Record a ping that went out. due tells a late result from the next urgent question of the same ask."""
+        with self.lock:
+            # By id: the ask can move to another pane, or wait between panes, while its ping goes out.
+            ask = next((ask for ask in (*self.asks.values(), *self.parked.values()) if ask['id'] == ask_id), None)
+            if sent and ask and ask.get('ping_due') == due:
+                ask['pinged'] = True
+                self._save(self.clock())
 
     def clear(self, pane, thread=None, save=True, *, ask_id=None):
         """You answered the pane (any write that submits text to it). Returns True when an ask cleared."""
@@ -1122,15 +1172,30 @@ class Attention:
     def digest_settings(self):
         return {'enabled': self.digest['enabled'], 'hour': self.digest['hour']}
 
-    def digest_due(self, now=None):
-        """The daily summary notification, once a day at the chosen hour (Tether time), when something waits."""
+    def digest_sent(self):
+        """The summary from digest_due(confirm=True) went out: it does not come back that day."""
+        with self.lock:
+            self.digest['sent'] = self.digest['day']
+            self._save(self.clock())
+
+    def digest_due(self, now=None, confirm=False):
+        """The daily summary notification, once a day at the chosen hour (Tether time), when something waits.
+
+        confirm: the caller calls digest_sent() after a send that worked. Until then the summary comes back, at most
+        SEND_TRIES times a day. Without confirm it counts as sent at once."""
         now = now or tether_zone.now()
         today = now.strftime('%Y-%m-%d')
         if not self.digest['enabled'] or now.hour < self.digest['hour'] or self.digest.get('sent') == today:
             return None
         epoch = self.clock()
         with self.lock:
-            self.digest['sent'] = today
+            if confirm:
+                tries = self.digest['tries'] if self.digest['day'] == today else 0
+                if tries >= SEND_TRIES or tries and epoch < self.digest['retry_at']:
+                    return None
+                self.digest.update(day=today, tries=tries + 1, retry_at=epoch + SEND_RETRY)
+            else:
+                self.digest['sent'] = today
             self._save(epoch)
         asks = self.waiting()
         review_count = 0
@@ -1142,6 +1207,8 @@ class Attention:
         except Exception:  # A lesson review must not stop the existing digest.
             pass
         if not asks and not review_count:
+            if confirm:
+                self.digest_sent()  # nothing to say today
             return None
         if asks:
             oldest = age_text(max(0, self.clock() - asks[0]['since']))

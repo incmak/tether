@@ -51,10 +51,13 @@ interface DictationOptions {
 // Share browser speech and the recorder fallback between task and chat input.
 export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone, onFinished }: DictationOptions) {
   const [listening, setListening] = useState(false)
+  const [preparing, setPreparing] = useState(false)
   const [transcribing, setTranscribing] = useState(false)
   const [source, setSource] = useState<VoiceSource | null>(null)
   const [seconds, setSeconds] = useState(0)
   const [error, setError] = useState('')
+  // Set while a start waits for the chime or the microphone. A stop then cancels the start.
+  const starting = useRef<{ cancelled: boolean } | null>(null)
   const recorder = useRef<MediaRecorder | null>(null)
   const stopSpeech = useRef<(() => void) | null>(null)
   const finalDraft = useRef<Promise<string> | null>(null)
@@ -68,15 +71,32 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
     disposed.current = false
     return () => { disposed.current = true; cleanupRecording.current?.() }
   }, [])
+  // Waits for one step of a start. The step may still end after a stop, so the caller checks cancelled then.
+  async function prepare<T>(step: () => Promise<T>) {
+    const start = { cancelled: false }
+    let value: T | undefined, failure: unknown
+    starting.current = start
+    setSeconds(0); setPreparing(true)
+    try { value = await step() } catch (error) { failure = error }
+    if (starting.current === start) { starting.current = null; setPreparing(false) }
+    return { value, failure, cancelled: start.cancelled || disposed.current }
+  }
+  const active = () => !!starting.current || !!stopSpeech.current || !!recorder.current
+  function stop() {
+    if (starting.current) {
+      starting.current.cancelled = true; starting.current = null
+      setPreparing(false); setSource(null); setError('')
+    }
+    stopSpeech.current?.()
+    if (recorder.current && recorder.current.state !== 'inactive') recorder.current.stop()
+  }
   async function toggle() {
     // The backup is closing, or the server converts the last dictation: a new one would race its text.
     if (rescuing.current || converting.current) return
-    if (stopSpeech.current) { stopSpeech.current(); return }
-    if (recorder.current) { if (recorder.current.state !== 'inactive') recorder.current.stop(); return }
+    if (active()) { stop(); return }
     stopSpeaking()
     setError('')
-    if (chime) { prepareChime(); await playChime() }
-    if (disposed.current) return
+    if (chime) { prepareChime(); if ((await prepare(playChime)).cancelled) return }
     const Recognition = speechConstructor()
     const android = isAndroidBrowser(navigator)
     let speechDeafUntil = 0
@@ -309,14 +329,17 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
     let stream: MediaStream
     let heardBefore = false
     if (adopt) { stream = adopt.stream; heardBefore = adopt.level?.stop() ?? false } else {
-      try { stream = await navigator.mediaDevices.getUserMedia(AUDIO) } catch (failure) {
+      const { value: opened, failure, cancelled } = await prepare(() => navigator.mediaDevices.getUserMedia(AUDIO))
+      if (cancelled) { opened?.getTracks().forEach(track => track.stop()); return }
+      if (!opened) {
         reportVoice({ kind: 'dictation', event: 'mic-error', detail: failure instanceof DOMException ? failure.name : '' })
         setSource(null)
         setError(failure instanceof DOMException && failure.name === 'NotAllowedError' ? 'Allow microphone access for this site, then try again.' : 'Could not start the microphone. Close other apps that use it, then try again.')
         return
       }
+      stream = opened
     }
-    if (disposed.current) { if (adopt) closeBackup(adopt); else stream.getTracks().forEach(track => track.stop()); return }
+    if (disposed.current) { if (adopt) closeBackup(adopt); return }
     const label = stream.getAudioTracks()[0]?.label
     const type = adopt ? adopt.type : recorderType()
     let active: MediaRecorder
@@ -430,11 +453,12 @@ export function useDictation({ text, setText, chime, handsFree, onHandsFreeDone,
   }
   const canRecord = !!speechConstructor() || canServerRecord()
   return {
-    listening, transcribing, source, seconds, error, setError, canRecord,
-    active: () => !!stopSpeech.current || !!recorder.current,
+    // A start counts as listening, so each mic button shows Stop from the first tap.
+    listening: listening || preparing, preparing, transcribing, source, seconds, error, setError, canRecord,
+    active,
     toggle,
     cancelConverting: () => converting.current?.abort(),
-    stop: () => { stopSpeech.current?.(); if (recorder.current && recorder.current.state !== 'inactive') recorder.current.stop() },
+    stop,
     finalText: () => finalDraft.current,
   }
 }

@@ -19,8 +19,9 @@ import time
 import unicodedata
 
 try:
-    from . import factory_labels, file_lock, paths
+    from . import damaged_file, factory_labels, file_lock, paths
 except ImportError:
+    import damaged_file
     import factory_labels
     import file_lock
     import paths
@@ -336,8 +337,19 @@ def _validate_loaded_state(data):
     }
 
 
-def _read_state_from_dir(dir_fd, *, strict_symlink=False):
-    """Read and validate `groups.json` inside `dir_fd` without following symlinks."""
+def _damaged(for_write, why):
+    """The empty state for a damaged store. A writer replaces the file next, so it first keeps a copy."""
+    LOG.warning('Corrupt Factory goals store; falling back to empty default: %s', why)
+    if for_write is not None:
+        damaged_file.keep(for_write / STORE_FILE_NAME, why)
+    return _empty_state()
+
+
+def _read_state_from_dir(dir_fd, *, for_write=None):
+    """Read and validate `groups.json` inside `dir_fd` without following symlinks.
+
+    for_write: the store directory, when the caller will replace the file. An unreadable file then raises.
+    """
     try:
         fd = os.open(STORE_FILE_NAME, _READ_FLAGS, dir_fd=dir_fd)
     except FileNotFoundError:
@@ -345,10 +357,10 @@ def _read_state_from_dir(dir_fd, *, strict_symlink=False):
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             LOG.warning('Refusing to follow symlink for Factory goals store.')
-            if strict_symlink:
+            if for_write is not None:
                 raise
             return _empty_state()
-        if strict_symlink:
+        if for_write is not None:
             raise
         LOG.warning('Could not open Factory goals store: %s', exc)
         return _empty_state()
@@ -357,12 +369,11 @@ def _read_state_from_dir(dir_fd, *, strict_symlink=False):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             LOG.warning('Factory goals store is not a regular file.')
-            if strict_symlink:
+            if for_write is not None:
                 raise OSError(errno.EINVAL, 'Store path is not a regular file.', STORE_FILE_NAME)
             return _empty_state()
         if info.st_size > MAX_FILE_BYTES:
-            LOG.warning('Factory goals store exceeds size limit (%d bytes).', info.st_size)
-            return _empty_state()
+            return _damaged(for_write, f'{info.st_size} bytes exceed the size limit')
         with os.fdopen(fd, 'rb') as stream:
             fd = None
             raw = stream.read(MAX_FILE_BYTES + 1)
@@ -371,14 +382,12 @@ def _read_state_from_dir(dir_fd, *, strict_symlink=False):
             os.close(fd)
 
     if len(raw) > MAX_FILE_BYTES:
-        LOG.warning('Factory goals store exceeds size limit.')
-        return _empty_state()
+        return _damaged(for_write, 'it exceeds the size limit')
     try:
         parsed = json.loads(raw.decode('utf-8'))
         return _validate_loaded_state(parsed)
     except (UnicodeDecodeError, ValueError, RecursionError) as exc:
-        LOG.warning('Corrupt Factory goals store; falling back to empty default: %s', exc)
-        return _empty_state()
+        return _damaged(for_write, exc)
 
 
 def _write_state_atomic(directory, dir_fd, state):
@@ -491,7 +500,7 @@ def load_state():
         with _locked_read() as dir_fd:
             if dir_fd is None:
                 return _empty_state()
-            return _read_state_from_dir(dir_fd, strict_symlink=False)
+            return _read_state_from_dir(dir_fd)
     except OSError as exc:
         LOG.warning('Could not read Factory goals store: %s', exc)
         return _empty_state()
@@ -503,7 +512,7 @@ def rename_bay(bay_id, name, version=None):
     clean_name = _clean_name(name)
     expected = _clean_version(version)
     with _locked_write() as (directory, dir_fd):
-        state = _read_state_from_dir(dir_fd, strict_symlink=True)
+        state = _read_state_from_dir(dir_fd, for_write=directory)
         _check_version(state, expected)
         previous = state['renames'].get(bay_id)
         if previous == clean_name:
@@ -524,7 +533,7 @@ def reset_rename(bay_id, version=None):
     bay_id = _clean_bay_id(bay_id)
     expected = _clean_version(version)
     with _locked_write() as (directory, dir_fd):
-        state = _read_state_from_dir(dir_fd, strict_symlink=True)
+        state = _read_state_from_dir(dir_fd, for_write=directory)
         _check_version(state, expected)
         previous = state['renames'].pop(bay_id, None)
         if previous is None:
@@ -542,7 +551,7 @@ def move_task(task_id, bay_id, version=None):
     bay_id = _clean_bay_id(bay_id)
     expected = _clean_version(version)
     with _locked_write() as (directory, dir_fd):
-        state = _read_state_from_dir(dir_fd, strict_symlink=True)
+        state = _read_state_from_dir(dir_fd, for_write=directory)
         _check_version(state, expected)
         previous = state['moves'].get(task_id)
         if previous == bay_id:
@@ -563,7 +572,7 @@ def remove_move(task_id, version=None):
     task_id = _clean_task_id(task_id)
     expected = _clean_version(version)
     with _locked_write() as (directory, dir_fd):
-        state = _read_state_from_dir(dir_fd, strict_symlink=True)
+        state = _read_state_from_dir(dir_fd, for_write=directory)
         _check_version(state, expected)
         previous = state['moves'].pop(task_id, None)
         if previous is None:
@@ -581,7 +590,7 @@ def create_bay(name, project='all', version=None):
     clean_project = _clean_project(project)
     expected = _clean_version(version)
     with _locked_write() as (directory, dir_fd):
-        state = _read_state_from_dir(dir_fd, strict_symlink=True)
+        state = _read_state_from_dir(dir_fd, for_write=directory)
         _check_version(state, expected)
         if len(state['custom_bays']) >= MAX_OVERRIDES:
             raise GoalError(f'At most {MAX_OVERRIDES} custom bays are allowed.')
@@ -602,7 +611,7 @@ def delete_bay(bay_id, version=None):
     bay_id = _clean_bay_id(bay_id)
     expected = _clean_version(version)
     with _locked_write() as (directory, dir_fd):
-        state = _read_state_from_dir(dir_fd, strict_symlink=True)
+        state = _read_state_from_dir(dir_fd, for_write=directory)
         _check_version(state, expected)
         removed_bay = state['custom_bays'].pop(bay_id, None)
         if removed_bay is None:
@@ -641,7 +650,7 @@ def apply_ai_labels(labels, version=None, *, clear_bay_ids=None):
         sanitized[clean_id] = _sanitize_ai_label(entry)
 
     with _locked_write() as (directory, dir_fd):
-        state = _read_state_from_dir(dir_fd, strict_symlink=True)
+        state = _read_state_from_dir(dir_fd, for_write=directory)
         _check_version(state, expected)
 
         now = _now()
@@ -702,7 +711,7 @@ def clear_ai_labels(bay_ids=None, version=None):
     expected = _clean_version(version)
     target_ids = _clean_bay_id_list(bay_ids, 'bay_ids')
     with _locked_write() as (directory, dir_fd):
-        state = _read_state_from_dir(dir_fd, strict_symlink=True)
+        state = _read_state_from_dir(dir_fd, for_write=directory)
         _check_version(state, expected)
         removed = {}
         if target_ids is None:

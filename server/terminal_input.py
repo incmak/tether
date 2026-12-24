@@ -4114,21 +4114,45 @@ def claude_stop_frame(styled):
 REVERSE_VIDEO = re.compile(r'\x1b\[(?:\d;)*7(?:;\d)*m')
 
 
-def claude_footer_focus(styled):
-    """'pill', 'row' or 'agent view' when a control under Claude's input box has the keys, so that Escape only leaves
-    it (B1700). '' when the input box has them.
-    Claude draws the focused tasks pill in reverse video. Its text alone is not enough: a draft hides "enter to view
-    tasks" and a narrow pane cuts it. A selected agent bar row starts with "❯". In the agent view "main" is hollow."""
+def _claude_footer_rows(styled):
+    """(styled row, plain row) for each row under Claude's input box."""
     rows = styled.splitlines()
     plain = [ANSI_SGR.sub('', row).rstrip() for row in rows]
     rule = next((i for i in reversed(range(len(rows))) if plain[i].startswith('─')), len(rows))
-    below = list(zip(rows, plain))[rule + 1:]
+    return list(zip(rows, plain))[rule + 1:]
+
+
+def _claude_pill_focused(below):
+    return any(text.startswith(('  ⏵', '  ⏸')) and (' · enter to view' in text or REVERSE_VIDEO.search(row))
+               for row, text in below)
+
+
+def claude_footer_focus(styled):
+    """'pill' or 'row' when a control under Claude's input box has the keys, so that Escape only leaves it (B1700).
+    'agent view' when the screen shows a background agent's own chat, whatever has the keys there: its spinner and its
+    Escape belong to that agent, not to the main turn (B1704). '' when the main chat's input box has the keys.
+    Claude draws the focused tasks pill in reverse video. Its text alone is not enough: a draft hides "enter to view
+    tasks" and a narrow pane cuts it. A selected agent bar row starts with "❯". In the agent view "main" is hollow."""
+    below = _claude_footer_rows(styled)
+    if any(re.fullmatch(r'[❯ ] ◯ main', text) or text.startswith(('  ⏵', '  ⏸')) and ' · esc to stop' in text
+           for _, text in below):
+        return 'agent view'
     if any(re.match(r'❯ [●◯] ', text) for _, text in below):
-        return 'agent view' if any(re.fullmatch(r'(?:❯| ) ◯ main', text) for _, text in below) else 'row'
-    if any(text.startswith(('  ⏵', '  ⏸')) and (' · enter to view' in text or REVERSE_VIDEO.search(row))
-           for row, text in below):
-        return 'pill'
-    return ''
+        return 'row'
+    return 'pill' if _claude_pill_focused(below) else ''
+
+
+def _agent_view_focus(styled):
+    """What has the keys in a background agent's own chat, as (place, number of agent bar rows): 'box', 'pill', or how
+    many rows the selected row is below "main" (0: "main" itself). None when this is not that chat with "main" first."""
+    below = _claude_footer_rows(styled)
+    bar = [text for _, text in below if re.match(r'[❯ ] [●◯] ', text)]
+    if not bar or bar[0] not in ('❯ ◯ main', '  ◯ main'):
+        return None
+    selected = [index for index, text in enumerate(bar) if text.startswith('❯')]
+    if len(selected) > 1:
+        return None
+    return selected[0] if selected else 'pill' if _claude_pill_focused(below) else 'box', len(bar)
 
 
 def claude_replying(entry, styled, run=subprocess.run):
@@ -6395,6 +6419,40 @@ def _leave_claude_footer(entry, run, sleep, *, pressed):
     raise ScreenPromptChanged(entry)
 
 
+def _leave_agent_view(entry, frame, run, sleep):
+    """Go from a background agent's own chat back to the main chat and return its frame, with "main" still selected in
+    the agent bar. The agent keeps running: Escape would stop it, so select "main" with Down or Up, then press Enter
+    (B1704, checked on Claude Code 2.1.358). Each key needs a new frame that shows what the last key did."""
+    registry, unreadable = claude_registry_read(entry)
+    if unreadable or registry.get('sessionId') != entry.get('thread') or not claude_hooks.claude_busy(entry, registry):
+        raise ScreenPromptChanged(entry)  # no main turn to stop, so leave the terminal as it is
+    focus = _agent_view_focus(frame)
+    for _ in range(12):  # Claude shows at most 6 bar rows and the pill
+        if focus is None or screen_key_prompt(entry, frame, run)[0]:
+            break
+        place, rows = focus
+        key, expected = (('Down', ('pill', 0)) if place == 'box' else ('Down', (0,)) if place == 'pill'
+                         else ('Up', (place - 1,)) if place else ('Enter', ()))
+        verify(entry, run)
+        run([paths.TMUX, 'send-keys', '-t', entry['id'], key], check=True, capture_output=True, timeout=5)
+        for _ in range(20):
+            sleep(.2)
+            frame = capture(entry, run, styled=True)
+            if key == 'Enter':
+                if (claude_footer_focus(frame) == 'row'
+                        and any(text == '❯ ● main' for _, text in _claude_footer_rows(frame))):
+                    return frame
+            elif (now := _agent_view_focus(frame)) != focus:
+                break
+        else:
+            break
+        # Another row count means that an agent started or ended, so the selection can have moved without this key.
+        if now is None or now[1] != rows or now[0] not in expected:
+            break
+        focus = now
+    raise ScreenPromptChanged(entry)
+
+
 def stop_turn(entry, run=subprocess.run, sleep=time.sleep, *, require_working=False):
     """Interrupt Claude and return text it restores into a previously empty input."""
     if entry.get('agent') != 'claude':
@@ -6409,12 +6467,16 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep, *, require_working=Fa
         prompt_after = _claude_transcript_mark(entry)
         if require_working:
             frame = capture(entry, run, styled=True)
-            _require_claude_turn(entry, frame, run)
-            if focus := claude_footer_focus(frame):
-                if focus == 'agent view':  # the next Escape would stop the agent on screen, not this turn
+            focus = claude_footer_focus(frame)
+            if focus == 'agent view':
+                if duplicate:  # an Escape went out just now, so this frame may not show what has the keys
                     raise ScreenPromptChanged(entry)
+                frame = _leave_agent_view(entry, frame, run, sleep)
+            _require_claude_turn(entry, frame, run)
+            if focus:  # after the agent view, "main" is still selected in the agent bar
                 _leave_claude_footer(entry, run, sleep, pressed=duplicate)
                 duplicate = False
+                verify(entry, run)  # the waits take seconds; the pane can run another conversation by now
                 try:  # a selected "❯ ● main" row reads as the input box, so read the draft again
                     before = [line for line in prompt_draft(entry, run) if line]
                 except RuntimeError:

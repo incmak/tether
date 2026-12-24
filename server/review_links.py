@@ -31,6 +31,7 @@ import antigravity
 import audit
 import commit_gate
 import continuations
+import damaged_file
 import helper_tabs
 import injected_prompts
 import notification_priority
@@ -492,9 +493,14 @@ def _migrate(rows, cutoff):
 def _load_rows():
     try:
         rows = json.loads(FILE.read_text())
-    except (FileNotFoundError, ValueError):
+        if not isinstance(rows, list):
+            raise ValueError('not a list')
+        return rows
+    except FileNotFoundError:
         return []
-    return rows if isinstance(rows, list) else []
+    except (ValueError, RecursionError) as exc:
+        damaged_file.keep(FILE, exc)  # the next write replaces the file
+        return []
 
 
 def _needs_migration(rows):
