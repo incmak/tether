@@ -1331,13 +1331,22 @@ def full_user_inputs(thread, root=None):
 
 def _exported(raw):
     """The cut text agy writes to transcript.jsonl for these bytes, or None when they are short enough to stay whole."""
-    omitted = len(raw) - 2 * EXPORT_HALF
-    if omitted <= 0:
+    start, end = EXPORT_HALF, len(raw) - EXPORT_HALF
+    if end <= start:
         return None
-    projected = raw[:EXPORT_HALF] + f'\n<truncated {omitted} bytes>\n'.encode() + raw[-EXPORT_HALF:]
-    # Go JSON replaces each invalid byte if an export cut falls inside a UTF-8 character.
-    return ''.join('\ufffd' if '\udc80' <= char <= '\udcff' else char
-                   for char in projected.decode('utf-8', 'surrogateescape'))
+    # agy leaves out a character that the cut would split, and counts it (56 of 56 real rows, 1 to 24 Dec 2026).
+    while start and raw[start] & 0xC0 == 0x80:
+        start -= 1
+    while end < len(raw) and raw[end] & 0xC0 == 0x80:
+        end += 1
+    return (raw[:start] + f'\n<truncated {end - start} bytes>\n'.encode() + raw[end:]).decode('utf-8', 'surrogatepass')
+
+
+def _export_marker(exported):
+    """The marker agy put between the two halves. The text can quote other markers."""
+    return next((marker for marker in EXPORT_CUT.finditer(exported)
+                 if EXPORT_HALF - 3 <= marker.start() <= EXPORT_HALF
+                 and EXPORT_HALF - 3 <= len(exported) - marker.end() <= EXPORT_HALF), None)
 
 
 def full_log(transcript):
@@ -1384,8 +1393,7 @@ def full_reply(record, transcript):
     notice = (f'\n\n[Antigravity cut the middle out of this reply, and Tether could not read the full text. '
               f"Read it in the Antigravity tab's terminal, or look for step {step} in {path}.]\n\n")
     raw = content.encode('utf-8', 'surrogatepass')
-    marker = next((found for found in EXPORT_CUT.finditer(raw) if EXPORT_HALF <= found.start() <= EXPORT_HALF + 6), None)
-    if marker:
+    if marker := _export_marker(raw):
         head, tail = (part.decode('utf-8', 'surrogatepass') for part in (raw[:marker.start()], raw[marker.end():]))
     else:  # Another agy version may cut elsewhere. Keep the verdict line first and the status line last.
         head, _, tail = content.partition('\n')
@@ -1399,19 +1407,15 @@ def native_input_key(record, read_full):
             or record.get('source', 'USER_EXPLICIT') != 'USER_EXPLICIT'):
         return None
     exported = content.encode('utf-8', 'surrogatepass')
-    cut = exported.startswith(REQUEST_OPEN) and any(
-        EXPORT_HALF <= marker.start() <= EXPORT_HALF + 6
-        and EXPORT_HALF <= len(exported) - marker.end() <= EXPORT_HALF + 6
-        for marker in EXPORT_CUT.finditer(exported))
-    if not cut:
+    if not (exported.startswith(REQUEST_OPEN) and _export_marker(exported)):
         return None if 'content' in truncated else attempt_key(user_request(content))
     full = read_full(record['step_index'], record.get('created_at'))
     _, closing_tag, metadata = exported.rpartition(REQUEST_CLOSE)
     if full is None or not closing_tag:
         return None
-    if _exported(REQUEST_OPEN + full + closing_tag + metadata) != content:
-        return None
     try:
+        if _exported(REQUEST_OPEN + full + closing_tag + metadata) != content:
+            return None
         return attempt_key(full.decode('utf-8'))
     except UnicodeError:
         return None
@@ -1486,7 +1490,7 @@ def transcript_message(record, index, clean):
     if not content.strip():
         return None
     return {'id': str(record.get('step_index', index)), 'role': 'user' if kind == 'USER_INPUT' else 'assistant',
-            'text': content, 'time': record.get('created_at')}
+            'text': content, 'time': record.get('created_at'), **({'reply_cut': True} if record.get('reply_cut') else {})}
 
 
 def snapshot(entry, clean, read_records, normalize_usage):

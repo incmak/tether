@@ -442,7 +442,7 @@ def codex_standing_rules(resolved, codex_resolved):
     level = resolved['level']
     codex = codex_resolved['level']
     return '\n'.join([
-        f'Autonomy level {level} ({LEVELS[level][0]}). Codex level {codex} ({codex_level.LEVELS[codex][0]}).',
+        f'Autonomy level {level} ({LEVELS[level][0]}). {codex_level.label(codex)}.',
         *(['Proceed on a known reversible choice.'] if level == 5 else []),
         SAFETY,
         FINAL_LINE,

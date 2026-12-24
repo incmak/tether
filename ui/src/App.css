@@ -383,7 +383,7 @@ label.broadcast-row { cursor: pointer; }
 /* The + sheet's layer is a popover in the top layer: no z-index of a chat overlay can paint over it. */
 .attach-layer { position: fixed; inset: 0; width: auto; height: auto; max-width: none; max-height: none; margin: 0; padding: 0; border: 0; background: transparent; color: inherit; overflow: visible; }
 .attach-layer > .attach-backdrop { display: block; position: absolute; inset: 0; }
-.attach-layer > .attach-menu { position: fixed; left: clamp(8px, var(--attach-left, 16px), calc(100vw - var(--attach-menu-width) - 8px)); width: var(--attach-menu-width); min-width: 0; bottom: var(--attach-bottom, 72px); max-height: max(44px, calc(100dvh - var(--attach-bottom, 72px) - 8px)); overflow-y: auto; overscroll-behavior: contain; }
+.attach-layer > .attach-menu { position: fixed; left: clamp(8px, var(--attach-left, 16px), calc(100vw - var(--attach-menu-width) - 8px)); width: var(--attach-menu-width); min-width: 0; top: var(--attach-top, auto); bottom: var(--attach-bottom, 72px); max-height: max(44px, var(--attach-room, calc(100dvh - 80px))); overflow-y: auto; overscroll-behavior: contain; }
 .attach-menu { --attach-menu-width: 264px; position: absolute; bottom: 52px; left: 0; z-index: 5; width: max-content; min-width: 264px; max-width: calc(100vw - 48px); padding: 6px; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--surface); box-shadow: 0 6px 24px #0000001f; overscroll-behavior: contain; }
 .attach-menu > button { display: flex; align-items: center; gap: 12px; width: 100%; min-height: var(--control-lg); padding: 0 12px; border-radius: var(--radius); font-size: 15px; white-space: nowrap; text-align: left; }
 .attach-menu button svg { flex: none; }
@@ -413,7 +413,7 @@ label.broadcast-row { cursor: pointer; }
   .attach-layer > .attach-menu { background: var(--sidebar); }
   .attach-grip { margin-bottom: 6px; }
   .attach-head { display: grid; grid-template-columns: 44px 1fr 44px; align-items: center; margin: 0 -6px 12px; }
-  .attach-head h2 { grid-column: 2; text-align: center; font-size: 17px; font-weight: 600; font-family: inherit; }
+  .attach-head strong { grid-column: 2; text-align: center; font-size: 17px; font-weight: 600; font-family: inherit; }
   .attach-head .icon-button { grid-row: 1; grid-column: 1; width: 44px; height: 44px; }
   .attach-tiles { border-bottom: 0; padding-bottom: 0; margin-bottom: 12px; }
   .attach-tiles button { padding: 16px 4px 14px; gap: 10px; border-radius: 22px; background: var(--surface); }

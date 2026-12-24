@@ -1051,7 +1051,7 @@ def agy_hook_output(data, *, launch_dir, env=os.environ, tmux=None, base=None, f
             pass
         codex_commits = []
         try:
-            text = codex_level.hook_text(hook_data, env=env, tmux=tmux, defer=codex_commits)
+            text = codex_level.hook_text(hook_data, env=env, tmux=tmux, agent='antigravity', defer=codex_commits)
             if text:
                 parts.append(text)
                 commits.extend(codex_commits)

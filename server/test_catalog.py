@@ -8,6 +8,7 @@ from unittest import mock
 
 import catalog
 import catalog_metadata
+import server
 
 
 def listing(names, content, initial=True):
@@ -225,6 +226,34 @@ class CodexCatalogTests(unittest.TestCase):
         with mock.patch.object(Path, 'exists', return_value=False):
             items = catalog.codex_catalog(str(cwd))['commands']
         self.assertEqual([item['name'] for item in items if item['kind'] == 'skill'], ['$local'])
+
+
+class CatalogRoute(unittest.TestCase):
+    """New task asks for the commands of the agent it will start (?agent=), which can differ from the tab's own."""
+
+    def request(self, query):
+        handler = object.__new__(server.Handler)
+        handler.path = '/mobile/api/catalog?session=%251' + query
+        handler.deny = mock.Mock(return_value=False)
+        handler.respond = mock.Mock()
+        config = {'id': '%1', 'agent': 'claude', 'transcript': '/srv/t.jsonl'}
+        with mock.patch.object(server, 'choose', return_value=config), \
+                mock.patch.object(server, 'tab_folder', return_value='/srv/project'), \
+                mock.patch.object(server.catalog, 'catalog', return_value={'commands': []}) as read:
+            handler.do_GET()
+        return handler.respond.call_args.args, read
+
+    def test_own_agent_keeps_its_transcript_and_another_agent_gets_none(self):
+        for query, agent, transcript in (('', 'claude', '/srv/t.jsonl'), ('&agent=claude', 'claude', '/srv/t.jsonl'),
+                                         ('&agent=codex', 'codex', None), ('&agent=antigravity', 'antigravity', None)):
+            (status, _), read = self.request(query)
+            self.assertEqual(status, 200)
+            read.assert_called_once_with(agent, '/srv/project', transcript)
+
+    def test_unknown_agent_is_refused(self):
+        (status, reply), read = self.request('&agent=../etc')
+        self.assertEqual((status, reply), (400, {'error': 'Choose Claude, Codex or Antigravity.'}))
+        read.assert_not_called()
 
 
 if __name__ == '__main__':
