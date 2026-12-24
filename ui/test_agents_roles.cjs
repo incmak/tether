@@ -137,7 +137,7 @@ const rolesState = {
   routes: {},
   agents: {
     'new-tabs': ['last', 'claude', 'codex', 'antigravity'],
-    lane: ['codex'],
+    lane: ['codex', 'antigravity'],
     test: ['same', 'claude', 'codex', 'antigravity'],
     background: ['auto', 'none', 'claude', 'codex'],
     advisor: ['none', 'claude', 'codex', 'antigravity'],
@@ -167,8 +167,9 @@ assert.equal(model.ROLE_DEFS.length, 9)
 assert.deepEqual(plain(model.ROLE_GROUPS), ['Doing the work', 'Before they ask you', 'After they finish'])
 assert.deepEqual(plain(model.LANE_LEVEL_NAMES), ['Off', 'Review only', 'Assist', 'Split', 'Implementer first', 'Implementer does all'])
 
-// 2. Supported agents follow server rolesState.agents (lane is Codex-only until phase 5; background keeps Claude/Codex and shows Antigravity disabled).
-assert.deepEqual(plain(model.supportedAgentIds('lane', rolesState, catalog)), ['codex'])
+// 2. Supported agents follow server rolesState.agents (lane takes Codex and Antigravity; background keeps Claude/Codex and shows Antigravity disabled).
+assert.deepEqual(plain(model.supportedAgentIds('lane', rolesState, catalog)), ['codex', 'antigravity'])
+assert.deepEqual(plain(model.supportedAgentIds('lane', null, catalog)), ['codex', 'antigravity'])
 assert.deepEqual(plain(model.supportedAgentIds('critical', rolesState, catalog)), ['claude', 'codex', 'antigravity'])
 assert.deepEqual(plain(model.supportedAgentIds('advisor', rolesState, catalog)), ['claude', 'codex', 'antigravity'])
 assert.deepEqual(plain(model.supportedAgentIds('background', rolesState, catalog)), ['claude', 'codex'])

@@ -195,9 +195,7 @@ class WriteTests(Base):
         roles.set_role('advisor', choice('codex', 'foundry', 'latest', 'high', paid=True))
         self.assertEqual(roles.read()['roles']['advisor']['signin'], 'foundry')
 
-    def test_antigravity_works_on_review_and_advice_and_is_refused_on_lane_and_background(self):
-        with self.assertRaises(roles.RoleError):
-            roles.set_role('lane', choice('antigravity', fast=False))
+    def test_antigravity_works_on_review_and_advice_and_is_refused_on_background(self):
         # Background jobs refuse antigravity with the safe-headless reason and expose it in disabled_agents.
         self.assertNotIn('antigravity', roles.AGENTS['background'])
         self.assertEqual(roles.read()['disabled_agents']['background']['antigravity'], roles.BACKGROUND_AGY_DISABLED)
@@ -222,6 +220,22 @@ class WriteTests(Base):
         roles.set_role('test', choice('antigravity', 'vertex', 'gemini-4-neon', 'low'))
         self.assertEqual(roles.read()['roles']['test'], choice('antigravity', 'vertex', 'gemini-4-neon', 'low'))
         self.agy.assert_called_with('vertex')
+
+    def test_the_lane_takes_antigravity_and_keeps_the_codex_options(self):
+        roles.set_role('lane', choice('codex', model='gpt-a', effort='high', fast=True))
+        with patch.object(antigravity_models, 'models', return_value=AGY_ROWS):
+            roles.set_role('lane', choice('antigravity', 'google', 'gemini-4-neon', 'high', fast=False))
+        lane = roles.read()['roles']['lane']
+        self.assertEqual((lane['agent'], lane['signin'], lane['model'], lane['effort'], lane['fast']),
+                         ('antigravity', 'google', 'gemini-4-neon', 'high', False))
+        self.assertIn('--signin google --model gemini-4-neon-high ', codex_level.rules({'level': 3, 'source': 'global'}))
+        self.assertEqual(codex_level.read_run(), {'model': 'gpt-a', 'effort': 'high', 'fast': True})
+        for value in (choice('antigravity', 'gemini-key', fast=False), choice('antigravity', 'vertex', fast=False),
+                      choice('antigravity', 'google', 'gemini-9', fast=False), choice('claude', fast=False)):
+            with self.subTest(value=value), self.assertRaises(roles.RoleError):
+                roles.set_role('lane', value)
+        roles.set_role('lane', choice('codex', model='gpt-a', effort='low', fast=False))
+        self.assertIn('codex-lane', codex_level.rules({'level': 3, 'source': 'global'}))
 
     def test_own_roles_check_against_their_own_agent(self):
         bad = [choice('antigravity', 'vertex', 'gemini-9'), choice('antigravity', 'google', 'gemini-4-neon', 'max'),

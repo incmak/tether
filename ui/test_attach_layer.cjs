@@ -14,7 +14,7 @@ function fakeLayer(withPopover = true) {
   if (withPopover) layer.showPopover = () => calls.push('showPopover')
   return { layer, calls, vars }
 }
-const anchor = (left, top) => ({ getBoundingClientRect: () => ({ left, top }) })
+const anchor = (left, top) => ({ getBoundingClientRect: () => ({ left, top, bottom: top + 44 }) })
 
 // It enters the top layer, then sits 8px above the + button, at the button's left edge.
 let f = fakeLayer()
@@ -29,14 +29,23 @@ placeAttachLayer(f.layer, anchor(-30, 900), 800)
 assert.equal(f.vars['--attach-left'], '8px')
 assert.equal(f.vars['--attach-bottom'], '8px')
 
+// New task sits near the top of the screen: the menu opens below + there, so no row is cut. A chat's + at the bottom of a short
+// window still opens it above.
+f = fakeLayer()
+placeAttachLayer(f.layer, anchor(217, 168), 800)
+assert.deepEqual([f.vars['--attach-top'], f.vars['--attach-bottom'], f.vars['--attach-room']], ['220px', 'auto', '572px'])
+f = fakeLayer()
+placeAttachLayer(f.layer, anchor(217, 300), 360)
+assert.deepEqual([f.vars['--attach-top'], f.vars['--attach-bottom'], f.vars['--attach-room']], ['auto', '68px', '284px'])
+
 // A browser without the Popover API still gets a placed sheet.
 f = fakeLayer(false)
 placeAttachLayer(f.layer, anchor(20, 500), 600)
 assert.equal(f.vars['--attach-bottom'], '108px')
 
 // The menu renders only inside the manual popover layer, and the layer CSS adds no z-index race.
-const composer = readFileSync('src/Composer.tsx', 'utf8')
-const layerAt = composer.indexOf('<div className="attach-layer" popover="manual" ref={layer}><div className="attach-backdrop"')
+const composer = readFileSync('src/AttachMenu.tsx', 'utf8')
+const layerAt = composer.indexOf('<div className="attach-layer" popover="manual" ref={layer}')
 assert.ok(layerAt > 0, 'the sheet opens in a manual popover layer')
 assert.ok(composer.indexOf('className="attach-menu"') > layerAt, 'the menu is inside the layer')
 assert.equal((composer.match(/className="attach-menu"/g) || []).length, 1)

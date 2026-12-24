@@ -52,14 +52,13 @@ PAID = frozenset({('codex', 'foundry'), ('antigravity', antigravity_provider.GEM
 ROUTES = tuple(f'{agent}:{signin}' for agent, signin in sorted(PAID))
 LIMIT_USD = 10.0
 MAX_USD = 1000.0
-# Which agents each role takes. Phase 3 enables Antigravity on advisor, second advisor and reviewers;
-# the lane runs Codex only until phase 5. 'last' is the agent of the last new tab; 'same' is the agent of the tab
+# Which agents each role takes. The lane runs Antigravity in a helper tab (codex_level.py). 'last' is the agent of the last new tab; 'same' is the agent of the tab
 # that asks; 'auto' lets Tether choose; 'none' turns the role off.
 AGENTS = {
     'new-tabs': ('last', 'claude', 'codex', 'antigravity'),
     'test': ('same', 'claude', 'codex', 'antigravity'),
     'background': ('auto', 'claude', 'codex', 'none'),
-    'lane': ('codex',),
+    'lane': ('codex', 'antigravity'),
     'advisor': ('claude', 'codex', 'antigravity', 'none'),
     'second': ('claude', 'codex', 'antigravity', 'none'),
     **{tier: ('auto', 'claude', 'codex', 'antigravity', 'none') for tier in TIERS},
@@ -171,7 +170,7 @@ def read(now=None):
     extras = {role: value if isinstance(value, dict) else {} for role, value in stored['roles'].items()}
     settings = advisor.read()
     reviewers = autonomy.read_reviewers()
-    run = codex_level.read_run()
+    lane = codex_level.lane()
     roles = {}
     for role in ROLES:
         extra = extras.get(role, {})
@@ -180,7 +179,7 @@ def read(now=None):
         elif role == 'background':
             choice = {'agent': _background(), 'model': 'auto', 'effort': 'auto'}
         elif role == 'lane':
-            choice = {'agent': 'codex', 'model': run['model'], 'effort': run['effort'], 'fast': run['fast'],
+            choice = {**{key: lane[key] for key in ('agent', 'model', 'effort', 'fast')},
                       'level': codex_level.resolve()['global']}
         elif role in ('advisor', 'second'):
             choice = dict(settings['main' if role == 'advisor' else 'second'])
@@ -197,6 +196,7 @@ def read(now=None):
             'carried_over': [dict(row) for row in CARRIED_OVER]}
 
 
+LANE_GOOGLE_ONLY = 'The implementer lane runs Antigravity on Google sign-in.'
 REVIEWER_FREE_ONLY = 'A reviewer tab uses a free sign-in until the next update.'
 
 
@@ -223,6 +223,8 @@ def signin_disabled_reason(role, agent, signin):
         return None
     if agent == 'antigravity' and signin == antigravity_provider.VERTEX and role != 'test':
         return antigravity_provider.VERTEX_TEST_ONLY
+    if role == 'lane' and agent == 'antigravity' and signin != 'google':
+        return LANE_GOOGLE_ONLY
     if role in TIERS and is_paid(agent, signin):
         return REVIEWER_FREE_ONLY
     return None
@@ -531,7 +533,7 @@ def _check(role, choice):
     disabled = signin_disabled_reason(role, agent, signin)
     if disabled:
         raise RoleError(400, disabled)
-    if role in OWN or (agent == 'antigravity' and role in ('advisor', 'second', *TIERS)):
+    if role in OWN or (agent == 'antigravity' and role in ('lane', 'advisor', 'second', *TIERS)):
         _check_model(agent, signin, choice['model'], choice['effort'])
     if role in ('new-tabs', 'test'):
         _check_launch(agent, signin, choice['model'])
@@ -583,7 +585,7 @@ def set_role(role, choice):
         before = read()['roles'][role]
         if role == 'background':
             prefs_sync.save({'mainModel': choice['agent']})
-        elif role == 'lane':
+        elif role == 'lane' and choice['agent'] == 'codex':
             with codex_level._SETTINGS_LOCK:
                 old_run = codex_level.read_run()
                 run = {'model': choice['model'], 'effort': choice['effort'], 'fast': choice['fast']}
@@ -626,6 +628,11 @@ def set_role(role, choice):
         extra = {'agent': choice['agent'], 'signin': choice['signin'], 'paid': choice['paid']}
         if role in OWN:
             extra.update(model=choice['model'], effort=choice['effort'])
+        if role == 'lane' and choice['agent'] == 'antigravity':
+            # The hook that gives the lane's rules reads no model list, so keep the ID a start passes.
+            launch, _ = advisor.launch_choice('antigravity', choice['model'], choice['effort'], signin='google',
+                                              default_effort='medium')
+            extra.update(model=choice['model'], effort=choice['effort'], launch=launch)
         stored['roles'][role] = extra
         if role == 'advisor' and choice['agent'] == 'none':
             stored['roles']['second'] = {'agent': 'none', 'signin': 'auto', 'paid': False}

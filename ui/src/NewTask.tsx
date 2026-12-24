@@ -5,7 +5,11 @@ import { SESSION_NAME, SESSION_NAME_HELP, errorText } from './api'
 import type { Api, Pane, SessionsData } from './api'
 import { useModal, usePopover } from './hooks'
 import type { Anchor } from './hooks'
+import { useAttachMenu } from './AttachMenu'
 import { uploadFile } from './Composer'
+import { Suggestions } from './Suggest'
+import type { SuggestHandle } from './Suggest'
+import { Tools } from './Sheets'
 import { ChatPicker, resumeChat, resumeInNewSession } from './ChatPicker'
 import { AgentIcon, agentNames } from './Sidebar'
 import type { Session } from './Sidebar'
@@ -138,6 +142,8 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
   const [uploading, setUploading] = useState(0)
   const urls = useRef(new Set<string>())
   const field = useRef<HTMLTextAreaElement>(null)
+  const suggest = useRef<SuggestHandle>(null)
+  const [tools, setTools] = useState(false)
   const controller = useRef<AbortController | null>(null)
   const creating = useRef(false)
   const dictation = useDictation({ text, setText, chime, onFinished: () => { if (finePointer()) field.current?.focus() } })
@@ -179,11 +185,22 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
   const canReview = kind !== 'session' && agentPane && !!pane?.writable && !vertexPane
   const canReviewNew = canReview && canContext
   const canAttach = kind !== 'session' && !!pane
+  // "@" and "/" offer what the chosen agent has in this tab's folder. Another folder has other files and commands.
+  const suggestPane = useMemo(() => canAttach && pane && folder === null ? { ...pane, agent: worker } : undefined, [canAttach, pane, folder, worker])
+  const suggestAgent = worker === pane?.agent ? undefined : worker
+  const attachMenu = useAttachMenu({ disabled: pending || uploading > 0, attach, setError,
+    insertTrigger: suggestPane && insertTrigger, onTools: suggestPane && (() => setTools(true)) })
   const problem = kind === 'stack' ? groupNameError(name, session?.groups) : kind === 'session' && !SESSION_NAME.test(name.trim()) ? SESSION_NAME_HELP : ''
   const nameContext = () => ({ task: text, folder: folder ?? startFolder,
     tabs: kind === 'stack' ? session?.panes.map(item => item.pane_name || item.agent_name || '').filter(Boolean).slice(0, 12) : undefined,
     taken: kind === 'stack' ? ['Unstacked', 'Main', ...(session?.groups ?? []).map(group => group.name)] : taken?.slice(0, 200) })
-  // Pasted files use the composer's upload. Their saved paths go in the task, as they do in a chat message.
+  // As in the composer: "/" only works at the start, "@" goes after the text.
+  function insertTrigger(mark: '@' | '/') {
+    const next = mark === '/' ? '/' + text.replace(/^\//, '') : text + (text && !/\s$/.test(text) ? ' ' : '') + '@'
+    setText(next)
+    requestAnimationFrame(() => { const at = mark === '/' ? 1 : next.length; field.current?.focus(); field.current?.setSelectionRange(at, at) })
+  }
+  // Added and pasted files use the composer's upload. Their saved paths go in the task, as they do in a chat message.
   async function attach(list: File[]) {
     if (!pane) return
     setError('')
@@ -299,9 +316,9 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
     ? kind === 'session' ? 'Making session…' : `Starting ${choices.find(item => item.id === model)?.label ?? agentNames[worker]}…`
     : kind === 'stack' ? text.trim() || files.length || review === 'new' ? 'Make stack and start' : 'Make empty stack'
     : kind === 'session' ? 'Create session' : 'Create'
-  return <dialog {...modal} {...popover} className={['sheet task-pop', at && 'popover', !at && 'task-sheet', kind !== 'tab' && 'task-wide', pending && 'working', opening && 'opening'].filter(Boolean).join(' ')}
+  return <><dialog {...modal} {...popover} className={['sheet task-pop', at && 'popover', !at && 'task-sheet', kind !== 'tab' && 'task-wide', pending && 'working', opening && 'opening'].filter(Boolean).join(' ')}
     {...(kind === 'stack' ? { 'aria-labelledby': 'task-title' } : { 'aria-label': title })}
-    onCancel={event => { event.stopPropagation(); if (!pending) modal.onCancel(event); else event.preventDefault() }}>
+    onCancel={event => { event.stopPropagation(); if (event.target !== event.currentTarget) return /* a file picker closed without a choice */; if (!pending) modal.onCancel(event); else event.preventDefault() }}>
     {opening && <div className="task-open">
       {head}
       {kind === 'session'
@@ -323,7 +340,11 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
         <textarea ref={field} value={shell ? '' : text} rows={3} maxLength={20000} readOnly={listening || transcribing || pending} disabled={shell} aria-label={kind === 'tab' ? 'Task' : 'First task'} placeholder={placeholder}
           onChange={event => { setText(event.target.value); setError(''); dictation.setError('') }}
           onPaste={event => { if (event.clipboardData.files.length) { event.preventDefault(); if (!canAttach) setError('Attach files after the session starts.'); else if (!pending) void attach(Array.from(event.clipboardData.files)) } }}
-          onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void create() } }} />
+          onKeyDown={event => {
+            if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void create() }
+            else if (!event.nativeEvent.isComposing && suggest.current?.key(event)) { event.preventDefault(); event.stopPropagation() }
+          }} />
+        {suggestPane && !pending && <Suggestions ref={suggest} api={api} pane={suggestPane} agent={suggestAgent} draft={text} setDraft={setText} focus={() => field.current?.focus()} run={value => { setText(value + ' '); field.current?.focus() }} sendAnyway={() => {}} />}
         {files.length + uploading > 0 && <ul className="attachments task-files" aria-label="Attached files">
           {files.map(file => <li key={file.path} className="chip">
             {file.url ? <img className="task-thumb" src={file.url} alt="" /> : <Paperclip size={13} />}<span>{file.name}</span>
@@ -331,7 +352,9 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
           </li>)}
           {uploading > 0 && <li className="chip task-uploading"><Spinner size={13} /><span>Uploading…</span></li>}
         </ul>}
+        {canAttach && attachMenu.inputs}
         <div className="task-foot">
+          {canAttach && attachMenu.button}
           <div className="task-agents" role="radiogroup" aria-label="Agent">
             {(kind === 'session' ? STARTERS : WORKERS).filter(choice => choice !== 'antigravity' || agyOk || agyLost).map(choice => <button type="button" key={choice} role="radio" aria-checked={agent === choice} disabled={pending || (choice === 'antigravity' && !agyOk)} className={agent === choice ? 'on' : ''} onClick={() => { if (choice === 'shell') dictation.stop(); setAgent(choice) }}>
               <AgentIcon agent={choice} size={14} />{agentNames[choice]}
@@ -378,4 +401,5 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
       </button>
     </form>}
   </dialog>
+  {tools && suggestPane && <Tools api={api} pane={suggestPane} agent={suggestAgent} onClose={() => setTools(false)} onPick={value => { setText(value); setTools(false) }} />}</>
 }

@@ -181,6 +181,41 @@ class Rules(Base):
         self.assertIn('for this project', codex_level.rules({'level': 2, 'source': 'project'}))
 
 
+class AntigravityLane(Base):
+    def setUp(self):
+        super().setUp()
+        self.store({'agent': 'antigravity', 'model': 'auto', 'effort': 'high', 'launch': None})
+
+    def store(self, lane):
+        path = codex_level.paths.CONFIG / 'roles.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'roles': {'lane': lane}}))
+
+    def test_every_level_names_the_helper_tab_and_no_codex_run(self):
+        for level in range(1, 6):
+            text = codex_level.rules({'level': level, 'source': 'global'})
+            self.assertIn(f'Implementer lane level {level} of 5', text)
+            self.assertIn('start --agent antigravity --signin google --effort high ', text)
+            self.assertEqual('stay with you' in text, level < 5)
+            for word in ('codex-lane', 'codex exec', 'Codex level', '-m '):
+                self.assertNotIn(word, text)
+        off = codex_level.rules({'level': 0, 'source': 'global'})
+        self.assertIn('Do not use Antigravity.', off)
+        self.assertNotIn('--agent antigravity', off)
+        self.assertEqual(codex_level.label(3), 'Implementer lane level 3 (Split), with Antigravity')
+
+    def test_an_antigravity_tab_is_told_not_to_start_helpers(self):
+        text = codex_level.rules({'level': 5, 'source': 'global'}, 'antigravity')
+        self.assertIn('Do not start other Antigravity tabs', text)
+        self.assertNotIn('--agent antigravity', text)
+
+    def test_a_bad_store_never_reaches_the_command(self):
+        self.store({'agent': 'antigravity', 'model': 'x', 'effort': '; rm', 'launch': 'x; rm'})
+        self.assertNotIn('rm', codex_level.rules({'level': 3, 'source': 'global'}).split('--signin google', 1)[1][:20])
+        self.store('antigravity')
+        self.assertEqual(codex_level.lane()['agent'], 'codex')
+
+
 class Hook(Base):
     def test_pane_project_from_tmux(self):
         calls = []

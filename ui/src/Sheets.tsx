@@ -425,11 +425,11 @@ export function ResumeChat({ api, chat, sessions, onClose, onOpened }: { api: Ap
 export type { SettingsStart } from './Settings'
 
 // Everything the agent in this pane can use: tap a command or skill to put it in the message box.
-export function Tools({ api, pane, onPick, onClose }: { api: Api; pane: Pane; onPick: (text: string) => void; onClose: () => void }) {
+export function Tools({ api, pane, agent, onPick, onClose }: { api: Api; pane: Pane; agent?: string; onPick: (text: string) => void; onClose: () => void }) {
   const modal = useModal(true, onClose)
   const [catalog, setCatalog] = useState<Catalog | null>(null)
   const [error, setError] = useState('')
-  useEffect(() => { loadCatalog(api, pane.id).then(setCatalog, failure => setError(errorText(failure))) }, [api, pane.id])
+  useEffect(() => { loadCatalog(api, pane.id, agent).then(setCatalog, failure => setError(errorText(failure))) }, [api, pane.id, agent])
   const groups = catalog ? [
     { title: 'Skills', items: catalog.commands.filter(item => item.kind === 'skill') },
     { title: 'Commands', items: catalog.commands.filter(item => item.kind !== 'skill') },

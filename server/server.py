@@ -4972,7 +4972,12 @@ class Handler(BaseHTTPRequestHandler):
                 config = choose(query.get('session', [None])[0])
                 folder = tab_folder(config)
                 if path == '/mobile/api/catalog':
-                    self.respond(200, catalog.catalog(config['agent'], folder, config.get('transcript')))
+                    # New task asks what another agent has in this tab's folder. The transcript belongs to the tab's own agent.
+                    agent = query.get('agent', [config['agent']])[0]
+                    if agent not in (config['agent'], 'claude', 'codex', 'antigravity'):
+                        self.respond(400, {'error': 'Choose Claude, Codex or Antigravity.'})
+                        return
+                    self.respond(200, catalog.catalog(agent, folder, config.get('transcript') if agent == config['agent'] else None))
                 else:
                     self.respond(200, {'files': catalog.find_files(folder, query.get('q', [''])[0][:200])})
             elif path == '/mobile/api/footer':

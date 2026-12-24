@@ -6,20 +6,23 @@ import type { Api, Catalog, CatalogItem, Pane } from './api'
 
 // Keep the last successful catalog while one request per pane refreshes it.
 const catalogs = new Map<string, { at: number; value?: Catalog; pending?: Promise<Catalog> }>()
-export function loadCatalog(api: Api, pane: string) {
-  const cached = catalogs.get(pane) ?? { at: 0 }
+// agent: ask what another agent has in this pane's folder (New task). Without it: the pane's own agent.
+const catalogKey = (pane: string, agent?: string) => agent ? `${pane} ${agent}` : pane
+export function loadCatalog(api: Api, pane: string, agent?: string) {
+  const key = catalogKey(pane, agent)
+  const cached = catalogs.get(key) ?? { at: 0 }
   if (cached.pending) return cached.pending
   if (cached.value && Date.now() - cached.at < 10_000) return Promise.resolve(cached.value)
-  cached.pending = api<Catalog>(`catalog?session=${encodeURIComponent(pane)}`).then(value => {
+  cached.pending = api<Catalog>(`catalog?session=${encodeURIComponent(pane)}${agent ? `&agent=${agent}` : ''}`).then(value => {
     cached.value = value
     cached.at = Date.now()
     return value
   }, failure => {
     if (cached.value) return cached.value
-    catalogs.delete(pane)
+    catalogs.delete(key)
     throw failure
   }).finally(() => { cached.pending = undefined })
-  catalogs.set(pane, cached)
+  catalogs.set(key, cached)
   return cached.pending
 }
 
@@ -40,11 +43,12 @@ function trigger(draft: string, agent: Pane['agent']) {
 // check(text) is true when the text starts with a command the agent does not have; the list then offers fixes.
 // The agent would run its closest command for a partial name, or reply "Unknown command".
 export interface SuggestHandle { key: (event: React.KeyboardEvent) => boolean; check: (text: string) => boolean }
-interface Props { api: Api; pane: Pane; draft: string; setDraft: (text: string) => void; focus: () => void; run: (text: string) => void; sendAnyway: () => void }
+interface Props { api: Api; pane: Pane; agent?: string; draft: string; setDraft: (text: string) => void; focus: () => void; run: (text: string) => void; sendAnyway: () => void }
 
-export const Suggestions = forwardRef<SuggestHandle, Props>(function Suggestions({ api, pane, draft, setDraft, focus, run, sendAnyway }, ref) {
-  const [catalogState, setCatalogState] = useState<{ pane: string; data?: Catalog; error?: string }>()
-  const currentCatalog = catalogState?.pane === pane.id ? catalogState : undefined
+export const Suggestions = forwardRef<SuggestHandle, Props>(function Suggestions({ api, pane, agent, draft, setDraft, focus, run, sendAnyway }, ref) {
+  const [catalogState, setCatalogState] = useState<{ key: string; data?: Catalog; error?: string }>()
+  const paneKey = catalogKey(pane.id, agent)
+  const currentCatalog = catalogState?.key === paneKey ? catalogState : undefined
   const catalog = currentCatalog?.data
   const catalogError = currentCatalog?.error
   const [files, setFiles] = useState<{ query: string; list: string[] } | null>(null)
@@ -58,13 +62,13 @@ export const Suggestions = forwardRef<SuggestHandle, Props>(function Suggestions
   useEffect(() => {
     if (pane.agent === 'shell') return
     let live = true
-    const cached = catalogs.get(pane.id)
-    const show = (data: Catalog) => { if (live) setCatalogState({ pane: pane.id, data }) }
+    const cached = catalogs.get(paneKey)
+    const show = (data: Catalog) => { if (live) setCatalogState({ key: paneKey, data }) }
     if (cached?.value) void Promise.resolve(cached.value).then(show)
-    const request = wantsCommands || !cached?.value ? loadCatalog(api, pane.id) : cached.pending
-    request?.then(show, failure => { if (live) setCatalogState({ pane: pane.id, error: errorText(failure) }) })
+    const request = wantsCommands || !cached?.value ? loadCatalog(api, pane.id, agent) : cached.pending
+    request?.then(show, failure => { if (live) setCatalogState({ key: paneKey, error: errorText(failure) }) })
     return () => { live = false }
-  }, [api, pane.id, pane.agent, wantsCommands])
+  }, [api, pane.id, pane.agent, agent, paneKey, wantsCommands])
   const fileQuery = found?.kind === 'file' ? found.query : null
   useEffect(() => {
     if (fileQuery === null) return
