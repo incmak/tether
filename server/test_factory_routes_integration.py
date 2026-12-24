@@ -341,6 +341,30 @@ class CommandSendIntegrationTests(unittest.TestCase):
         self.assertEqual(payload2['delivery'], 'unknown')
         send_text.assert_not_called()
 
+    def test_a_send_after_enter_is_not_repeated_by_command_execute(self):
+        """B1658: Claude and Codex raise DeliveryUncertain where Antigravity raises DeliveryUnknown."""
+        entry = {'id': '%22', 'name': 'Claude', 'agent': 'claude', 'thread': 'thr-1', 'writable': True, 'state': 'Idle'}
+        for op_id, error, sends in (('claude_uncertain_01', terminal_input.DeliveryUncertain(), 1),
+                                    ('claude_refused_0001', terminal_input.DraftUnverified(), 2)):
+            body = {'text': '@%22 run check', 'op_id': op_id, 'expected': {'pane': '%22', 'thread': 'thr-1'}}
+            with self.subTest(error=error), patch.object(auth, 'signed_in', return_value=True), \
+                    patch.object(auth, 'tailscale_signed_in', return_value=False), \
+                    patch.object(server, '_command_sessions', return_value=[dict(entry)]), \
+                    patch.object(server, 'choose', return_value=dict(entry)), \
+                    patch.object(server, '_check_tab_write'), \
+                    patch.object(server, '_prepare_resume_message', return_value=None), \
+                    patch.object(server, 'send_text', side_effect=error) as send_text:
+                answers = []
+                for _ in range(2):
+                    handler = make_handler(command_router.EXECUTE_PATH, body)
+                    handler.do_POST()
+                    answers.append(response_of(handler))
+            self.assertEqual(send_text.call_count, sends)
+            for status, payload in answers:
+                self.assertEqual((status, payload['ok'], payload['error']), (503, False, str(error)))
+                self.assertEqual(payload.get('delivery'), 'unknown' if sends == 1 else None)
+            self.assertEqual(answers[1][1].get('replayed', False), sends == 1)
+
 
 class CommandApprovalIntegrationTests(unittest.TestCase):
     def setUp(self):

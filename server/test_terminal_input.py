@@ -572,6 +572,28 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
                 self.assert_delivery(call.sleep(.2), self.verify, self.capture, self.enter,
                                      call.sleep(.3), self.capture, call.sleep(.2), self.verify, self.capture)
 
+    def test_a_failure_after_enter_is_an_unconfirmed_delivery(self):
+        # B1658: the command may have run, so a replay of the same send must not press Enter again.
+        approval = FIXTURES / 'antigravity_1.5.22_working' / 'approval_command.ansi'
+        with self.assertRaises(terminal.DeliveryUncertain):
+            self.submit('/help', self.empty, self.help_draft, approval)
+        self.assertEqual(self.tmux.mock_calls.count(self.enter), 1)
+
+        def timed_out(args, **options):
+            if args[-1] == 'Enter':
+                raise subprocess.TimeoutExpired(args, 5)
+
+        with patch.object(self.tmux, 'run', side_effect=timed_out), self.assertRaises(terminal.DeliveryUncertain):
+            self.submit('/help', self.empty, self.help_draft)
+
+        def no_pane(args, **options):
+            if args[-1] == 'Enter':
+                raise subprocess.CalledProcessError(1, args, stderr=b"can't find pane: %45")
+
+        # tmux sent no key, so this stays a refusal and a replay may send.
+        with patch.object(self.tmux, 'run', side_effect=no_pane), self.assertRaises(subprocess.CalledProcessError):
+            self.submit('/help', self.empty, self.help_draft)
+
     slash126 = FIXTURES / 'antigravity_1.5.26_slash'
 
     def test_agy_1_5_26_commands_get_one_enter(self):
@@ -855,8 +877,9 @@ class AntigravitySlashSubmitTests(unittest.TestCase):
                              call.sleep(.3), self.capture)
 
     def test_a_retry_reads_once_and_refuses_a_changed_draft(self):
-        with self.assertRaisesRegex(terminal.DraftError, 'The agent input changed during delivery'):
+        with self.assertRaises(terminal.DeliveryUncertain) as error:  # the first Enter may have run it (B1658)
             self.submit('/help', self.empty, self.help_draft, self.help_draft, self.partial)
+        self.assertIn('The agent input changed during delivery', str(error.exception.__cause__))
         self.assert_delivery(call.sleep(.2), self.verify, self.capture, self.enter,
                              call.sleep(.3), self.capture, call.sleep(.2), self.verify, self.capture)
 
