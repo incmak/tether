@@ -7705,6 +7705,31 @@ def _confirm_transcript(entry, message, anchor, *, allow_queue=False, budget=5):
         time.sleep(min(.05, remaining))
 
 
+def _confirm_new_codex(entry, message, at, run, budget):
+    """Require this prompt in the conversation that a new Codex pane began with it (B1676). The pane had no transcript
+    before Enter, so find it by the pane's own word, as verify_codex does: the rollout its process holds open, or its
+    title. A folder or time guess never counts."""
+    from agents import codex_recheck
+
+    deadline = time.monotonic() + budget
+    while True:
+        try:
+            fresh = codex_recheck(entry, run)
+        except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+            fresh = None  # Codex may be writing its index; the next read can succeed.
+        if (fresh and fresh.get('codex_binding') in ('open', 'title') and not fresh.get('pending_conversation')
+                and not fresh.get('codex_unresolved')):
+            try:
+                return _confirm_transcript(dict(entry, transcript=fresh['transcript']), message,
+                                           {'at': at, 'offset': 0, 'file': None}, budget=0)
+            except DeliveryUncertain:
+                pass  # The prompt is not written yet, or the index does not have the new conversation yet.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise DeliveryUncertain()
+        time.sleep(min(.2, remaining))
+
+
 def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expected_restore=None, idle_only=False):
     """Send a verified draft and record positive delivery evidence in proof when requested."""
     if isinstance(entry, dict) and entry.get('agent_channel') == 'acp':
@@ -7766,8 +7791,22 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
 
     send_by = time.monotonic() + SEND_BUDGET
 
+    new_codex = agent == 'codex' and bool(entry.get('pending_conversation'))
+
     def confirm(**options):
         budget = max(.5, min(5, send_by - time.monotonic()))
+        if new_codex:
+            try:
+                # Codex can hold the message for its startup, so use the whole send budget (B1364).
+                return _confirm_new_codex(entry, message, entered_at, run, max(.5, send_by - time.monotonic()))
+            except DeliveryUncertain:
+                try:
+                    held = prompt_draft(draft_entry, run, _startup=True)
+                except (OSError, RuntimeError, subprocess.SubprocessError):
+                    held = None
+                if getattr(held, 'starting', False) and any(held):
+                    raise DeliveryUncertain(DeliveryUncertain.STARTUP_MESSAGE) from None
+                raise
         # Claude and Codex 0.177.3 record a message of only pictures as its labels.
         return _confirm_transcript(entry, pictures or message, anchor, budget=budget, **options)
 
@@ -7923,6 +7962,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                             anchor = transcript_anchor(entry)
                         except OSError:
                             pass  # Without a transcript, Enter can still send the draft, but cannot confirm it.
+                    if not attempt:
+                        entered_at = time.time_ns() // 1_000_000
                     enter_attempted = True  # send-keys can time out after tmux receives the key.
                     sends.add(('entered', entry['id'], message))
                     try:
