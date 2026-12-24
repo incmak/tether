@@ -170,17 +170,24 @@ async function beginRecovery({ page, hold }, action) {
   return text => release(action === 'Stop' ? { restored: text } : { text })
 }
 
+// Each message has its own id, so that the page can ask what the server did with it.
+function messageBody(request) {
+  const { op_id: op, ...body } = request.postDataJSON()
+  assert.match(op, /^[A-Za-z0-9_-]{8,64}$/)
+  return body
+}
+
 async function sendFromBox(page, box, thread, message) {
   await box.fill(message)
   const [request] = await Promise.all([requestFor(page, 'message'), box.press('Control+Enter')])
-  assert.deepEqual(request.postDataJSON(), { session: pane.id, thread, message })
+  assert.deepEqual(messageBody(request), { session: pane.id, thread, message })
 }
 
 async function refuse(page, hold, endpoint, act, json, status = 409) {
   const release = hold(endpoint)
   const [request] = await Promise.all([requestFor(page, endpoint), act()])
   release({ status, json })
-  return request.postDataJSON()
+  return endpoint === 'message' ? messageBody(request) : request.postDataJSON()
 }
 
 async function checkRefusal(page, text, other) {
@@ -444,7 +451,7 @@ async function main() {
         await box.fill('/clear')
         await page.getByRole('option', { name: /clear/i }).waitFor()
         const [request] = await Promise.all([requestFor(page, 'message'), box.press('Control+Enter')])
-        assert.deepEqual(request.postDataJSON(), { session: pane.id, thread: pane.thread, message: '/clear' })
+        assert.deepEqual(messageBody(request), { session: pane.id, thread: pane.thread, message: '/clear' })
         await draftIs(page, box, '')
         await advance(second)
         assert(await box.evaluate(input => input === document.activeElement), 'A reset from the composer must retain focus')
@@ -569,7 +576,7 @@ async function main() {
           { name: 'fresh.txt', session: pane.id, thread: second },
         ])
         const [send] = await Promise.all([requestFor(page, 'message'), page.getByRole('button', { name: 'Send message', exact: true }).click()])
-        assert.deepEqual(send.postDataJSON(), { session: pane.id, thread: second, message: '/fixture/uploads/fresh.txt' })
+        assert.deepEqual(messageBody(send), { session: pane.id, thread: second, message: '/fixture/uploads/fresh.txt' })
         await page.getByRole('button', { name: 'Remove fresh.txt', exact: true }).waitFor({ state: 'hidden' })
       })
     }

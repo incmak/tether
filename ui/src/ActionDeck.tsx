@@ -8,6 +8,7 @@ import { errorText } from './api'
 import { askAction } from './attention'
 import type { Waiting } from './attention'
 import { sendToTab } from './backlogSend'
+import { CHECKING } from './delivery'
 import { withApproval } from './approval'
 import { useModal } from './hooks'
 import { age } from './needs'
@@ -67,7 +68,8 @@ export function ActionDeck({ api, items, sessions, review, onOpen, onClose, onUp
     finally { setBusy(false) }
   }
   const send = (text: string, remember: boolean) => void run(async () => {
-    await sendToTab(api, pane, text)
+    await sendToTab(api, pane, text, () => setStatus(CHECKING))
+    setStatus('')
     if (!remember) return
     // The reply went out, so the card is done even when the save fails; say so instead of offering a resend.
     try { await withApproval(api, 'autonomy/decisions', 'decision-save', { pane: pane.id, question: ask.next || '', answer: text }) }

@@ -35,7 +35,8 @@ async function main() {
     let currentAgent = 'codex'
     let agyEvidence
     let loseAgyResponse = false
-    let chatExtra = {}
+    let chatExtra = {}, receipt = null
+    const receiptReads = []
     const stored = { '%45': [{ id: 1, text: draft, key: draft.slice(0, 80), seen: 0, thread }],
       '%46': [{ id: 2, text: draft, key: draft.slice(0, 80), seen: 0, thread: otherPane.thread }] }
     await page.addInitScript(initial => {
@@ -58,8 +59,14 @@ async function main() {
         if (endpoint === 'prefs') return route.fulfill({ json: request.method() === 'GET' ? prefs.get() : prefs.post(request.postDataJSON()) })
         if (endpoint === 'chat') chatReads.push(url.search)
         if (endpoint === 'stream') return route.fulfill({ status: 204 })
+        if (endpoint === 'command/receipt') {
+          receiptReads.push(url.searchParams.get('op'))
+          if (receipt === 'lost') return route.abort('failed')
+          return route.fulfill({ json: receipt ? { found: true, receipt: { op_id: 'fixture', at: 1, result: receipt } } : { found: false, receipt: null } })
+        }
         if (endpoint === 'message') {
-          const sent = request.postDataJSON()
+          const { op_id: op, ...sent } = request.postDataJSON()
+          assert.match(op, /^[A-Za-z0-9_-]{8,64}$/, 'Each send has an id')
           sends.push(sent)
           if (currentAgent === 'antigravity') {
             if (loseAgyResponse === 504) return route.fulfill({ status: 504, body: '' })
@@ -241,7 +248,7 @@ async function main() {
       await replacePending(saved)
       await open()
     }
-    const start = async (list = []) => { messages = list; chatExtra = {}; onLost = undefined; await replacePending({}); await open() }
+    const start = async (list = []) => { messages = list; chatExtra = {}; receipt = null; onLost = undefined; await replacePending({}); await open() }
     currentAgent = 'claude'
     currentThread = thread
     retryMessages = undefined
@@ -465,7 +472,61 @@ async function main() {
     await pendingGone()
     chatExtra = {}
     currentThread = thread
+
+    // B1659: the chat does not show the message, but the server's receipt says what happened to the send.
+    // Enter was pressed: this is never "Not sent", and the check goes on while the hooks run.
+    await start()
+    await sendLost()
+    const [sentOp] = (await readPending())['%45'].map(item => item.op)
+    assert.match(sentOp, /^[A-Za-z0-9_-]{8,64}$/)
+    receipt = { error: 'Delivery is unconfirmed.', draft: false, code: 'delivery-unconfirmed' }
+    chatExtra = { state: 'Working' }
+    await endCheck()
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('tether.pending'))['%45'][0].unconfirmed)
+    assert.equal(receiptReads.at(-1), sentOp)
+    assert.equal(await checking.count(), 1)
+    chatExtra = {}
+    await page.getByRole('button', { name: '1 delivery unknown', exact: true }).waitFor()
+    assert.equal(await failure.count(), 0, 'No "Not sent" after Enter')
+    messages = [record('receipt-late', prompted)]
+    await pendingGone()
+
+    // The server accepted it: an ordinary queued message.
+    await start()
+    await sendLost()
+    receipt = { accepted: true, delivery: 'submitted' }
+    await endCheck()
+    await page.getByRole('button', { name: '1 queued', exact: true }).waitFor()
+    assert.equal(await failure.count(), 0)
+    assert.equal((await readPending())['%45'][0].op, undefined, 'An answered send does not keep its id')
+    messages = [record('receipt-accepted', prompted)]
+    await pendingGone()
+
+    // The receipt cannot be read: ask again. No receipt: "Not sent", and Retry uses the id again.
+    await start()
+    await sendLost()
+    const lostOp = (await readPending())['%45'][0].op
+    receipt = 'lost'
+    await endCheck()
+    await page.waitForTimeout(1500)
+    assert.equal(await checking.count(), 1)
+    assert.equal(await failure.count(), 0, 'An unread receipt must not say "Not sent"')
+    receipt = null
+    await failure.click()
     await page.unroute('**/mobile/api/message', loseReply)
+    const retried = page.waitForRequest(request => request.url().endsWith('/mobile/api/message'))
+    await page.locator('.failed-message').getByRole('button', { name: 'Retry', exact: true }).click()
+    assert.equal((await retried).postDataJSON().op_id, lostOp)
+    await pendingGone()
+    // An answered refusal does not keep the id: its Retry is a new send.
+    const refuseOnce = route => route.fulfill({ status: 500, json: { error: 'Fixture error' } })
+    await start()
+    await page.route('**/mobile/api/message', refuseOnce)
+    await page.locator('.composer textarea').fill(prompted)
+    await page.getByRole('button', { name: 'Send message', exact: true }).click()
+    await failure.waitFor()
+    assert.equal((await readPending())['%45'][0].op, undefined)
+    await page.unroute('**/mobile/api/message', refuseOnce)
     console.log('A lost reply shows "Checking delivery…", and "Not sent" only after a finished check')
 
     // B1619: Tether pressed Enter, but Claude's prompt hooks held the record back longer than the server waits.

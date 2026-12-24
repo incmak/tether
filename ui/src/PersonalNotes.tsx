@@ -7,6 +7,7 @@ import { agentTabs, startTab } from './backlogSend'
 import { usePanelPoll } from './panelProps'
 import { Bone } from './Skeleton'
 import { VoiceField } from './VoiceField'
+import { sendMessage } from './delivery'
 import './PersonalNotes.css'
 
 export type NoteKind = 'todo' | 'note' | 'later'
@@ -142,7 +143,7 @@ function KindRadioGroup({ value, onChange, label }: { value: NoteKind; onChange:
 /** Send directly to the conversation thread shown in the picker; the server rejects a changed thread (409). */
 async function sendBoundToTab(api: Api, pane: Pane, message: string) {
   if (!pane.thread) throw new Error('This tab has no active conversation yet.')
-  await api('message', { session: pane.id, thread: pane.thread, message })
+  await sendMessage(api, { session: pane.id, thread: pane.thread, message })
   return pane.thread
 }
 

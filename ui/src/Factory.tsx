@@ -107,6 +107,7 @@ import { useDictation } from './useDictation'
 import type { VoiceSource } from './useDictation'
 import type { WorkBoard } from './work'
 import { answerItem } from './work'
+import { sendMessage } from './delivery'
 import { fmtDate, sameDay, useTetherZone } from './zone'
 import './Factory.css'
 
@@ -1767,7 +1768,7 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
           return
         }
         sentPane = targetPane
-        await api('message', {
+        await sendMessage(api, {
           session: targetPane.id,
           thread: targetPane.thread ?? null,
           message: body,

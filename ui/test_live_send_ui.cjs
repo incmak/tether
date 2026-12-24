@@ -55,6 +55,7 @@ const unbound = { error: 'This send has no confirmed chat. Nothing was sent.' }
 const message = { path: '/mobile/api/message', body: {
   session: '%41', thread: 'bound-thread', message: 'Check the docs.',
 } }
+const FRIDAY_OP = 'op_1234567890abcdef'
 const submitted = { ok: true, chat: 'Docs Later', delivery: 'submitted' }
 
 async function exercise(browser, code, width) {
@@ -63,11 +64,19 @@ async function exercise(browser, code, width) {
     const page = await context.newPage()
     page.setDefaultTimeout(5000)
     const writes = []
+    let unconfirmed = false
     await page.route('**/*', route => {
       const request = route.request()
       const url = new URL(request.url())
       if (url.origin !== origin) return route.abort('blockedbyclient')
-      if (request.method() === 'POST') writes.push({ path: url.pathname, body: request.postDataJSON() })
+      if (request.method() === 'POST') {
+        const sent = request.postDataJSON()
+        if (url.pathname === '/mobile/api/message') {
+          assert.match(sent.op_id, /^[A-Za-z0-9_-]{8,64}$/, 'Each send has an id')
+          if (sent.op_id !== FRIDAY_OP) delete sent.op_id
+        }
+        writes.push({ path: url.pathname, body: sent })
+      }
       switch (url.pathname) {
         case '/': return route.fulfill({ contentType: 'text/html', body: '<!doctype html><div id="root"></div>' })
         case '/mobile/api/live/agent': return route.fulfill({ json: { ok: true } })
@@ -78,6 +87,7 @@ async function exercise(browser, code, width) {
           if (request.postDataJSON().session === claude.id) {
             return route.fulfill({ status: 409, json: { hold: true, error: holdError } })
           }
+          if (unconfirmed) return route.fulfill({ status: 503, json: { code: 'delivery-unconfirmed', draft: false, error: 'Delivery is unconfirmed.' } })
           return route.fulfill({ json: { ok: true } })
         case '/mobile/api/projects/backlog-start':
           assert.equal(request.method(), 'POST')
@@ -142,16 +152,24 @@ async function exercise(browser, code, width) {
     // B356: confirm_token + op_id + backlog_item are forwarded intact on authorized Friday writes.
     await update([pane])
     assert.deepEqual(
-      await call('send_to_chat', { ...send, confirm_token: 'v1.n.1.s', op_id: 'op_1234567890abcdef' }),
+      await call('send_to_chat', { ...send, confirm_token: 'v1.n.1.s', op_id: FRIDAY_OP }),
       submitted,
     )
     assert.deepEqual(writes.splice(0), [{
       path: '/mobile/api/message',
       body: {
         session: '%41', thread: 'bound-thread', message: 'Check the docs.',
-        confirm_token: 'v1.n.1.s', op_id: 'op_1234567890abcdef',
+        confirm_token: 'v1.n.1.s', op_id: FRIDAY_OP,
       },
     }], 'Authorized send_to_chat forwards confirm_token and op_id')
+
+    // B1657: an Enter without a record is not a failure. Friday must not offer to send it again.
+    unconfirmed = true
+    const note = 'Not confirmed yet. Do not send it again. Check the chat first.'
+    assert.deepEqual(await call('send_to_chat', send), { ...submitted, delivery: 'unconfirmed', note })
+    assert.deepEqual(await call('backlog_send', backlog), { ...submitted, item: 'B12', delivery: 'unconfirmed', note })
+    unconfirmed = false
+    writes.length = 0
 
     // B354: typing inside Friday sends a text turn into the same active conversation and renders it.
     await page.fill('#live-type-input', 'What is running?')

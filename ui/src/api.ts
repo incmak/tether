@@ -595,7 +595,7 @@ export interface GroupInfo { id: string; name: string; project: string; color?: 
 export interface SessionsData { sessions: Pane[]; default_thread: string | null; auto_resume?: AutoResumeData; groups?: Record<string, GroupInfo[]>; unstacked_at?: Record<string, number> }
 export interface AntigravityDelivery { after: number | null; since: number; key: string }
 
-function readDelivery(value: unknown): AntigravityDelivery | null {
+export function readDelivery(value: unknown): AntigravityDelivery | null {
   if (!isObject(value)) return null
   const { after, since, key } = value
   if ((after !== null && (typeof after !== 'number' || !Number.isSafeInteger(after) || after < -1))

@@ -99,6 +99,9 @@ import { CodexTrustCard } from './CodexTrust'
 import { useCodexTrust } from './codexTrustState'
 import { HOLD_MS } from './gesture'
 import { foreignQueued, matchQueued, type QueueEntry } from './queueMatch'
+import { arrivals, DELIVERY_CHECK, FOLDER_NOTE, HOOK_WAIT, readSendReceipt, replyLost, sameCommand, slashCommand, squash } from './delivery'
+import type { SendReceipt } from './delivery'
+import { makeOpId } from './factoryApi'
 import { restoreReadingAnchor, takeReadingAnchor } from './readingAnchor'
 import type { ReadingAnchor } from './readingAnchor'
 
@@ -241,19 +244,13 @@ const MODES: Record<string, string> = { default: 'Manual', accept: 'Accept edits
 const AGY_MODES: Record<string, string> = { auto: 'Auto', 'accept-edits': 'Accept edits', plan: 'Plan', default: 'Default' }
 const modeKey = (mode?: string | null) => (['accept', 'plan', 'auto', 'bypass'].find(key => (mode ?? '').toLowerCase().includes(key)) ?? 'default')
 // What the terminal is waiting for, as a drawer above the message box: the question, then each real option.
-interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; reviewDraft?: boolean; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; sentAt?: number; checkUntil?: number; unconfirmed?: boolean; terminal?: { lastId: string | null; unconfirmed?: boolean } }
+interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; reviewDraft?: boolean; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; sentAt?: number; checkUntil?: number; unconfirmed?: boolean; op?: string; terminal?: { lastId: string | null; unconfirmed?: boolean } }
 // Ordinary queue entries expire. Keep uncertain sends and recovered text until they are resolved.
 const PENDING_KEY = 'tether.pending'
 const PENDING_TTL = 1800000
 const SLASH_CHECK = 3000
 const BTW_TIMEOUT = 10000
-// B1625: the reply to a send was lost, but the message can still arrive. Only a chat read that starts this long after the
-// failure can say "Not sent", and only when the server has no send to this pane open (ChatData.sending).
-const DELIVERY_CHECK = 10000
 const DELIVERY_RECHECK = 3000
-// B1619: the server pressed Enter but saw no record in time (code 'delivery-unconfirmed'). Claude writes the record only
-// after its prompt hooks end, so the check goes on this much longer while the agent works. It never ends as "Not sent".
-const HOOK_WAIT = 50000
 const COPY_MARGIN = 30000  // Claude can record a queued prompt with a time up to 13 s before its queue time
 const keepPending = (item: Pending) => item.deliveryUnknown !== undefined || item.checkUntil !== undefined || (!item.terminal && item.recoveredImageText) || Date.now() - item.at < PENDING_TTL
 function keepPendingOnLoad(item: Pending) {
@@ -271,11 +268,7 @@ const pendingByPane = new Map<string, Pending[]>((() => {
 function savePending() {
   try { localStorage.setItem(PENDING_KEY, JSON.stringify(Object.fromEntries([...pendingByPane].filter(([, list]) => list.length)))) } catch { /* storage full or blocked: keep them in memory */ }
 }
-const squash = (text: string) => text.replace(/\s+/g, ' ').trim()
-const slashCommand = (text: string) => /^\/[^\s/]+(?:\s|$)/.test(text.trim())
 const commandOf = (text: string) => text.trim().split(/\s+/, 1)[0]
-// Claude stores a shell command "!ls" as "! ls", and "!! ls" as "! ! ls". Compare with the "!" marks joined, so a run command leaves the queue.
-const sameCommand = (text: string) => text.replace(/^(?:!\s*)+/, '!')
 const matches = (messages: ChatMessage[], key: string, images = false) => messages.filter(item => {
   if (item.role !== 'user') return false
   if (images && (item.images ?? 0) > 0) return true
@@ -316,25 +309,6 @@ function runningShell(command: string | undefined, list: Pending[]) {
   if (command === undefined) return
   const key = squash(command).slice(0, 40)
   return list.find(item => !item.failed && item.text.trim().startsWith('!') && squash(item.text.trim().slice(1)).slice(0, 40) === key)
-}
-
-// The server puts this note before the first prompt after a `!cd` (shell_log.py).
-const FOLDER_NOTE = /^\[Working directory changed to .+? Run commands and resolve relative paths there\.\] /
-
-/** Copies of a prompt that reached the agent since `since` (server time): in the transcript or in the agent's queue.
- *  A prompt shorter than its 80-character key must match in full, so "ok" is not found in "look at the logs".
- *  Claude can wrap a slash command in other text, so a command only has to be in there. */
-function arrivals(data: ChatData, item: Pick<Pending, 'text' | 'key'>, since: number) {
-  const key = sameCommand(item.key), images = imagesOnly(item.text)
-  const recent = data.messages.filter(message => {
-    if (message.role !== 'user' || Date.parse(message.time) < since) return false
-    if (images && (message.images ?? 0) > 0) return true
-    const shell = shellCommand(message.text)
-    const text = sameCommand(squash(shell ? `!${shell.command}` : message.text.replace(FOLDER_NOTE, '')))
-    if (slashCommand(item.key)) return text.includes(key)
-    return item.key.length < 80 ? text === key : text.startsWith(key)
-  })
-  return recent.length + (data.queued ?? []).filter(entry => matchQueued([entry], [item]).matches[0]).length
 }
 
 /** The sends that this chat read does not show in the transcript or as the running command. The list can be older than the read (B1627). */
@@ -389,7 +363,22 @@ function afterTranscript(item: Pending, data: ChatData, all: Pending[]): Pending
   // Older Codex versions could take an image from a combined paste and drop the prose.
   const key = squash(images.rest).slice(0, 80)
   return { ...item, text: images.rest, key, seen: matches(data.messages, key), thread: data.thread,
-    failed: 'Image delivered, but the message text was not sent.', offline: false, recoveredImageText: true }
+    failed: 'Image delivered, but the message text was not sent.', offline: false, recoveredImageText: true, op: undefined }
+}
+
+/** B1659: a check would end without the message in the chat. The server's receipt can know more than the chat. */
+const needsReceipt = (item: Pending, next: Pending | null) => !!item.op && !item.unconfirmed && !!next && next !== item && (next.failed === NO_ANSWER || next.deliveryUnknown === null)
+
+/** B1659: end such a check with the server's receipt. undefined: not read yet, so keep the check open. */
+function afterReceipt(item: Pending, next: Pending | null, receipt: SendReceipt | null | undefined, data: ChatData, all: Pending[]): Pending | null {
+  if (!receipt) return item
+  if (receipt.state === 'accepted') return changedThread(item, data) ? null : { ...item, op: undefined, checkUntil: undefined }
+  if (receipt.state === 'unconfirmed') {
+    const pressed = { ...item, op: undefined, unconfirmed: true }
+    return afterDeliveryCheck(pressed, data, all.map(other => other === item ? pressed : other))
+  }
+  if (receipt.state === 'unknown') return { ...item, op: undefined, checkUntil: undefined, at: Date.now(), deliveryUnknown: receipt.evidence }
+  return next
 }
 
 /** B1625: what a chat read says about a send whose reply was lost. The same item means the check is not finished. */
@@ -1230,6 +1219,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   }, [api, pane.id, limit])
   // End a delivery check with a read that starts after the check time. A chat that cannot be read decides nothing: try again.
   const checkAt = Math.min(...pending.flatMap(item => item.checkUntil ?? []))
+  const pendingNow = useRef(pending)
+  useLayoutEffect(() => { pendingNow.current = pending }, [pending])
   useEffect(() => {
     if (!Number.isFinite(checkAt)) return
     let timer: number, stopped = false
@@ -1238,13 +1229,22 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       const fresh = await readChat()
       if (stopped) return
       if (fresh && fresh.session === pane.id) {
-        setPending(list => list.flatMap(item => item.checkUntil === undefined || item.checkUntil > started ? [item] : afterDeliveryCheck(item, fresh, list) ?? []))
+        const due = (item: Pending) => item.checkUntil !== undefined && item.checkUntil <= started
+        const open = pendingNow.current.filter(item => due(item) && needsReceipt(item, afterDeliveryCheck(item, fresh, pendingNow.current)))
+        // Read the receipts after the chat: a send that was open before the chat read has its receipt now.
+        const receipts = new Map(await Promise.all(open.map(async item => [item.op!, await readSendReceipt(api, item.op!)] as const)))
+        if (stopped) return
+        setPending(list => list.flatMap(item => {
+          if (!due(item)) return [item]
+          const next = afterDeliveryCheck(item, fresh, list)
+          return (needsReceipt(item, next) ? afterReceipt(item, next, receipts.get(item.op!), fresh, list) : next) ?? []
+        }))
       }
       timer = window.setTimeout(check, DELIVERY_RECHECK)  // the effect stops this when no check is left
     }
     timer = window.setTimeout(check, Math.max(0, checkAt - Date.now()))
     return () => { stopped = true; window.clearTimeout(timer) }
-  }, [checkAt, pane.id, readChat, setPending])
+  }, [api, checkAt, pane.id, readChat, setPending])
   useEffect(() => {
     if (!toast) return
     const timer = setTimeout(() => setToast(''), 6000)
@@ -1540,7 +1540,9 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     // Equal prompts that are on their way or already here must not count as this one. The server clock is known to about a second.
     const baseline = retryOf?.sentAt !== undefined ? { sentAt: retryOf.sentAt, seen: retryOf.seen }
       : deliveryBaseline(fresh, { text, key }, serverNow() - 2000, pending.filter(item => item !== bangItem && item.id !== retryOf?.id))
-    const accepted = await write('message', { session: pane.id, thread, message: text, ...(activePane.agent === 'shell' ? { mode: 'shell' } : {}) })
+    // Only a send without an answer keeps its id. A Retry then gets the server's first answer instead of sending twice (B1659).
+    const op = retryOf?.op ?? makeOpId()
+    const accepted = await write('message', { session: pane.id, thread, message: text, op_id: op, ...(activePane.agent === 'shell' ? { mode: 'shell' } : {}) })
     const failure = lastFailure.current
     const deliveryUnknown = activePane.agent === 'antigravity' && failure instanceof ApiError ? failure.deliveryUnknown : undefined
     // Keep a message that failed on the server as a "Not sent" bubble with Retry, and clear the box.
@@ -1549,13 +1551,13 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     // No answer (offline, timeout, a proxy without its server): the message can still arrive. Check the chat first (B1625).
     // The same goes for an Enter whose result the server did not see in time: a Retry could send it twice (B1619).
     const unconfirmed = lost && failure instanceof ApiError && failure.code === 'delivery-unconfirmed'
-    const noReply = lost && (unconfirmed || !(failure instanceof ApiError) || failure.status === 502 || failure.status === 504)
+    const noReply = lost && (unconfirmed || replyLost(failure))
     const keep = lost || deliveryUnknown !== undefined
     if (keep) setSendError('')
     if ((accepted || keep) && activePane.agent !== 'shell' && key) {
       // eslint-disable-next-line react-hooks/purity -- The runtime invokes this send handler on message submission; these timestamps follow the awaited write, never render.
       const at = retryOf?.at ?? Date.now()
-      const item: Pending = { ...retryOf, id: retryOf?.id ?? at, text, key, seen: noReply && !images ? baseline.seen : seen, imagesSeen: retryOf?.imagesSeen ?? images?.imageOnly,
+      const item: Pending = { ...retryOf, id: retryOf?.id ?? at, op: noReply && !unconfirmed ? op : undefined, text, key, seen: noReply && !images ? baseline.seen : seen, imagesSeen: retryOf?.imagesSeen ?? images?.imageOnly,
         thread, at, deliveryUnknown, reviewDraft: lost && !!images && failure instanceof ApiError && failure.code === 'draft-unverified',
         sentAt: noReply ? baseline.sentAt : retryOf?.sentAt,
         // eslint-disable-next-line react-hooks/purity -- as above

@@ -1,6 +1,7 @@
 // Hands a backlog item to an agent: the Backlog sheet's Send panel and Friday's backlog_send use these.
 import type { Api, ChatData, Pane } from './api'
 import type { Item } from './backlogItems'
+import { sendMessage } from './delivery'
 
 /** What a chat gets with an item: the item, its details, and how to close it. */
 export function itemPrompt(item: Item, command?: string) {
@@ -15,10 +16,10 @@ export function itemPrompt(item: Item, command?: string) {
 }
 
 /** Send a message to a tab's current chat, as Friday does: the server refuses a chat that changed. */
-export async function sendToTab(api: Api, pane: Pane, message: string) {
+export async function sendToTab(api: Api, pane: Pane, message: string, onChecking?: () => void) {
   const before = await api<ChatData>(`chat?session=${encodeURIComponent(pane.id)}&limit=4`).catch(() => null)
   const thread = before?.thread ?? pane.thread ?? null
-  await api('message', { session: pane.id, thread, message })
+  await sendMessage(api, { session: pane.id, thread, message }, onChecking)
   return thread
 }
 

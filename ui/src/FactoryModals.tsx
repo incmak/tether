@@ -18,6 +18,7 @@ import type { AlertLogEntry, CueKind, SoundPrefs } from './factorySound'
 import { inboxItems } from './needs'
 import { answerError, captureAnswer, sendAnswer } from './useAnswers'
 import { answerItem } from './work'
+import { sendMessage } from './delivery'
 import { fmtDate, fmtTime, sameDay, useTetherZone } from './zone'
 
 const FOCUSABLE_SELECTOR = [
@@ -288,7 +289,7 @@ export function AnswerModal({
       if (ask.workItem) {
         await answerItem(api, ask.workItem, { text: clean })
       } else if (pane) {
-        await api('message', {
+        await sendMessage(api, {
           session: pane.id,
           thread: pane.thread ?? null,
           message: clean,
