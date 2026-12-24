@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+    <meta name="theme-color" content="#F7F5F0" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#262624" media="(prefers-color-scheme: dark)" />
+    <link rel="icon" type="image/svg+xml" href="/chat/icon.svg" />
+    <link rel="apple-touch-icon" href="/chat/apple-touch-icon.png" />
+    <link rel="manifest" href="/chat/manifest.webmanifest" />
+    <title>Tether v2</title>
+    <script>
+      // The saved theme before the first paint. Then: if the app does not start twice in a row, open v1.
+      try { const p = JSON.parse(localStorage.getItem('tmux-chat.prefs.v1') || '{}'); if (p.theme === 'light' || p.theme === 'dark') document.documentElement.dataset.theme = p.theme } catch {}
+      setTimeout(() => {
+        const key = 'tether-v2-failed-starts'
+        try {
+          if (document.documentElement.dataset.ready) { sessionStorage.removeItem(key); return }
+          const failed = Number(sessionStorage.getItem(key) || 0) + 1
+          sessionStorage.setItem(key, String(failed))
+          if (failed < 2) location.reload(); else location.replace('/chat/?ui=v1')
+        } catch { if (!document.documentElement.dataset.ready) location.replace('/chat/?ui=v1') }
+      }, 8000)
+    </script>
+    <style>
+      html { background: #f7f5f0; color: #67655d; } html[data-theme="dark"] { background: #262624; color: #b1ada3; }
+      @media (prefers-color-scheme: dark) { html:not([data-theme="light"]) { background: #262624; color: #b1ada3; } }
+      .boot { padding: 2rem; font: 16px/1.5 system-ui, sans-serif; } .boot a { color: inherit; }
+    </style>
+  </head>
+  <body>
+    <div id="root"><p class="boot">Loading Tether v2… <a href="/chat/?ui=v1">Open v1</a></p></div>
+    <script type="module" src="./main.tsx"></script>
+  </body>
+</html>

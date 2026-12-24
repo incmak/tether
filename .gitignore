@@ -1,5 +1,6 @@
 node_modules/
 /ui/dist/
+/ui/dist-v2/
 __pycache__/
 *.pyc
 .pytest_cache/

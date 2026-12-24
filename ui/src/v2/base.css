@@ -1,0 +1,104 @@
+/* v1's colour tokens by name and value, then the few rules that every v2 screen shares. */
+:root {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  font-size: 16px;
+  color: #302f2b;
+  background: #f7f5f0;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  --bg: #f7f5f0;
+  --sidebar: #eeece5;
+  --surface: #fcfbf8;
+  --bubble: #eae7de;
+  --text: #302f2b;
+  --muted: #67655d;  /* muted text: 4.5:1 on each surface, also --hover and --bubble (test_contrast.cjs) */
+  --line: #d9d6cd;
+  --hover: #e6e3da;
+  --accent: #c96442;       /* borders, focus rings, icons, marks: 3:1 */
+  --accent-text: #fffaf5;
+  --accent-fill: #b55a3b;  /* filled controls: --accent-text on it is 4.5:1 */
+  --accent-ink: #8d462e;   /* accent-colored text: 4.5:1 on each surface. Both tones come from tones.ts; test_contrast.cjs checks them. */
+  --attention: #8c6b22;
+  --attention-ink: #735718; /* attention-colored small text: 5.3:1 on --hover */
+  --done: #2f8a68;
+  --pin: #3f6f8f;
+  --advisor: #6b4fc4;
+  --error: #a43b31;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color: #e9e6df;
+    background: #262624;
+    --bg: #262624;
+    --sidebar: #20201e;
+    --surface: #30302c;
+    --bubble: #383832;
+    --text: #e9e6df;
+    --muted: #b1ada3;
+    --line: #48473f;
+    --hover: #363630;
+    --accent-ink: #de9f8a;
+    --attention: #d9b761;
+    --attention-ink: #d9b761;
+    --done: #62c49c;
+    --pin: #8db8d6;
+    --advisor: #b8a4ff;
+    --error: #f09888;
+  }
+}
+:root[data-theme="dark"] {
+  --advisor: #b8a4ff;
+  color-scheme: dark;
+  color: #e9e6df;
+  background: #262624;
+  --bg: #262624;
+  --sidebar: #20201e;
+  --surface: #30302c;
+  --bubble: #383832;
+  --text: #e9e6df;
+  --muted: #b1ada3;
+  --line: #48473f;
+  --hover: #363630;
+  --accent-ink: #de9f8a;
+  --attention: #d9b761;
+  --attention-ink: #d9b761;
+  --done: #62c49c;
+  --pin: #8db8d6;
+  --error: #f09888;
+}
+:root[data-theme="light"] { color-scheme: light; }
+:root { --chat-text: 17px; }
+:root[data-text-size="small"] { --chat-text: 15px; }
+:root[data-text-size="large"] { --chat-text: 19px; }
+* { box-sizing: border-box; }
+:root { --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s6: 24px; --small: 13px; --row: 15px; --title: 20px; --radius: 8px; --sheet: 12px; --bar: 48px; --target: 32px;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace; --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --serif: ui-serif, "Source Serif 4", Georgia, serif; }
+@media (pointer: coarse) { :root { --target: 44px; } }
+*, *::before, *::after { box-sizing: border-box; }
+html, body, #root { height: 100%; margin: 0; }
+html, body { overflow: hidden; overscroll-behavior: none; }
+body { background: var(--bg); color: var(--text); font: var(--row)/1.45 var(--sans); -webkit-text-size-adjust: 100%; }
+h1, h2, h3, p, ul, ol, pre, dl, dd { margin: 0; padding: 0; }
+ul, ol { list-style: none; }
+button, input, textarea, select { font: inherit; color: inherit; }
+textarea, input { font-size: 16px; }
+a { color: var(--accent-ink); }
+button { min-height: var(--target); padding: 0 var(--s3); border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); cursor: pointer; touch-action: manipulation; }
+button.bare { border-color: transparent; background: none; }
+button.main { border-color: var(--accent-fill); background: var(--accent-fill); color: var(--accent-text); }
+button.danger { color: var(--error); }
+button:disabled, button[aria-disabled="true"] { color: var(--muted); background: none; border-color: var(--line); cursor: default; }
+@media (hover: hover) { button:not(:disabled):not(.main):hover { background: var(--hover); } }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.muted { color: var(--muted); }
+.small { font-size: var(--small); }
+.error { color: var(--error); }
+.attention { color: var(--attention-ink); }
+.done { color: var(--done); }
+.mono { font-family: var(--mono); }
+.clip { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }

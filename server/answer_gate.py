@@ -65,6 +65,8 @@ POST_ROUTES = {
             'browser/extension/pair', 'browser/extension/revoke', 'browser/new', 'browser/close', 'browser/show',
             'browser/navigate', 'browser/history', 'browser/input', 'browser/window-view', 'browser/device',
             'browser/bookmarks/add', 'browser/bookmarks/remove'),
+    **_rows(MAK, 'changes the model, effort or Ultracode of a tab, checks usage, or switches the page Mak sees',
+            'v2/controls', 'v2/check', '/mobile/ui'),
     **_rows(MAK, 'decides a review: grant, stall, a link that resets the round cap, or a stop',
             'review-grant', 'review-stalled', 'review-link', 'review-stop'),
     **_rows(MAK, 'changes what agents may do: autonomy, levels, gates, limits, launch flags, trust, roles, passkeys, '
