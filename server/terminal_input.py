@@ -4533,12 +4533,16 @@ class DraftUnverified(RuntimeError):
 class UnconfirmedDelivery(RuntimeError):
     """The message may have been submitted. Sending it again may duplicate it."""
 
+    delivery = 'unknown'  # command_router keeps the op_id of such a send, so a replay does not send again (B1658)
+
 
 class DeliveryUncertain(UnconfirmedDelivery):
     ENTER_MESSAGE = ('Tether pressed Enter but could not read the tab afterward, so delivery is unconfirmed. '
                      'Check the tab before you retry.')
     HANDOFF_MESSAGE = ('Tether sent the message but could not save its handoff state. '
                        'Check the tab before you retry.')
+    HOST_MESSAGE = ('Tether sent the message to Antigravity but lost the answer, so delivery is unconfirmed. '
+                    'Check the tab before you retry.')
 
     def __init__(self, message=None):
         super().__init__(message or self.ENTER_MESSAGE)
@@ -4689,7 +4693,7 @@ def codex_input_box(lines, start, end, *, slash_menu=False, width=None):
                         and not any(NUMBERED_ITEM.match(row) for row in rest[1:]))
 
 
-AGY_CHECKED_VERSION = '1.6.3'  # Stop, the composer and the model picker
+AGY_CHECKED_VERSION = '1.6.4'  # Stop, the composer and the model picker
 AGY_SCREEN_CHANGED = (f' An Antigravity update may have changed the screen. '
                       f'Tether recognizes Antigravity CLI {AGY_CHECKED_VERSION}.')
 AGY_UNVERIFIED_BOX = ('Cannot verify the Antigravity input box on screen. '
@@ -6511,32 +6515,43 @@ def antigravity_command_submit(entry, message, run):
     _refuse_acp_screen_write(entry)
     time.sleep(.2)
     sent = ''.join(message.split())
-    for attempt in range(4):
-        ready = _antigravity_wait_ready(entry, run, message, poll=not attempt)
-        if ready != 'ours':
-            if attempt:
-                return  # The earlier Enter took effect during the retry pause.
-            if ready == 'hidden':
-                raise RuntimeError(agy_unverified_box(entry))
-            raise DraftError('The command did not reach the Antigravity input box, '
-                             'so Tether did not press Enter. Send it again.')
-        run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
-        time.sleep(.3)
-        try:
-            draft = prompt_draft(entry, run)
-        except PaneTooSmall:
-            raise
-        except RuntimeError as exc:
-            if 'approval' in str(exc):
+    entered = False
+    try:
+        for attempt in range(4):
+            ready = _antigravity_wait_ready(entry, run, message, poll=not attempt)
+            if ready != 'ours':
+                if attempt:
+                    return  # The earlier Enter took effect during the retry pause.
+                if ready == 'hidden':
+                    raise RuntimeError(agy_unverified_box(entry))
+                raise DraftError('The command did not reach the Antigravity input box, '
+                                 'so Tether did not press Enter. Send it again.')
+            entered = True  # send-keys can time out after tmux receives the key.
+            try:
+                run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
+            except subprocess.CalledProcessError as refused:
+                entered = bool(attempt) or not _tmux_no_target(refused)
                 raise
-            return  # The slash menu can replace the input box.
-        if not any(draft):
-            return
-        if ((entry.get('_review') or '\n' not in message.strip())
-                and not ''.join(''.join(draft).split()).startswith(sent[:30])):
-            return  # The command opened a menu.
-        if attempt < 3:
-            time.sleep(.2)
+            time.sleep(.3)
+            try:
+                draft = prompt_draft(entry, run)
+            except PaneTooSmall:
+                raise
+            except RuntimeError as exc:
+                if 'approval' in str(exc):
+                    raise
+                return  # The slash menu can replace the input box.
+            if not any(draft):
+                return
+            if ((entry.get('_review') or '\n' not in message.strip())
+                    and not ''.join(''.join(draft).split()).startswith(sent[:30])):
+                return  # The command opened a menu.
+            if attempt < 3:
+                time.sleep(.2)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        if entered:
+            raise DeliveryUncertain() from exc  # The command may have run (B1658).
+        raise
     raise DraftError('The message reached the agent input but was not submitted. Clear it, then send again.')
 
 
@@ -6872,6 +6887,11 @@ def _long_draft(agent, draft, message):
 _pointer_sends = ContextVar('pointer_sends', default=None)
 # tmux errors from a failed target or server lookup: tmux stops before it sends a key.
 _TMUX_NO_TARGET = re.compile(r"can't find (?:pane|window|session)|no server running|error connecting to")
+
+
+def _tmux_no_target(refused):
+    stderr = refused.stderr or b''
+    return bool(_TMUX_NO_TARGET.search(stderr.decode('utf-8', 'replace') if isinstance(stderr, bytes) else stderr))
 
 
 def needs_prompt_file(entry, text):
@@ -7471,6 +7491,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 return agy_acp.send_prompt(entry, message, proof=proof, idle_only=idle_only, run=run)
             except agy_acp.HostStale as exc:
                 raise ConversationChanged(str(exc)) from exc
+            except agy_acp.PromptUncertain as exc:
+                raise DeliveryUncertain(DeliveryUncertain.HOST_MESSAGE) from exc
     # Codex removes every control character but newline and tab from a paste (sanitize_user_text), and a terminal
     # draws none, so no draft check could show that one is gone (Codex review r1 of B1358): refuse C1 as well as C0.
     if any(unicodedata.category(c) == 'Cc' and c not in '\n\t' for c in message):
@@ -7664,10 +7686,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                             raise
                         long_draft = True  # The transcript is the way to settle an ambiguous Enter.
                     except subprocess.CalledProcessError as refused:
-                        stderr = refused.stderr or b''
-                        if isinstance(stderr, bytes):
-                            stderr = stderr.decode('utf-8', 'replace')
-                        if attempt or not _TMUX_NO_TARGET.search(stderr):
+                        if attempt or not _tmux_no_target(refused):
                             raise  # An earlier Enter may have sent the message, or tmux failed after the lookup.
                         # tmux found no pane to send to, so it sent no key (B1343 rule A).
                         enter_attempted = False

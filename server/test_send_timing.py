@@ -99,6 +99,33 @@ class HeaderTests(MessageHandler, unittest.TestCase):
                 status, _, body = self.post('message', message='test')
                 self.assertEqual((status, body.get('code'), body['error']), (503, code, str(error)))
 
+    def test_a_replay_after_enter_answers_the_same_and_does_not_send_again(self):
+        """B1658: only a send refused before Enter releases its op_id for a real retry."""
+        server.write_auth.reset_state()
+        self.addCleanup(server.write_auth.reset_state)
+        uncertain = terminal_input.DeliveryUncertain
+        for index, (error, sends) in enumerate((
+                (uncertain(), 1), (uncertain(uncertain.HANDOFF_MESSAGE), 1),
+                (terminal_input.DraftUnverified(), 2), (terminal_input.DraftError('There is an unsent draft.'), 2),
+                (RuntimeError('No pane.'), 2))):
+            with self.subTest(error=error), redirect_stderr(io.StringIO()), \
+                    patch.object(server, 'send_text', side_effect=error) as send:
+                first = self.post('message', message='test', op_id=f'op-b1658-{index:04}')
+                again = self.post('message', message='test', op_id=f'op-b1658-{index:04}')
+                self.assertEqual(send.call_count, sends)
+                self.assertEqual((first[0], again[0]), (503, 503))
+                self.assertEqual(again[2], {**first[2], **({'replayed': True} if sends == 1 else {})})
+
+    def test_a_failure_after_the_delivery_does_not_release_the_op(self):
+        server.write_auth.reset_state()
+        self.addCleanup(server.write_auth.reset_state)
+        with redirect_stderr(io.StringIO()), patch.object(server, 'send_text', return_value='submitted') as send, \
+                patch.object(server.attention.STORE, 'clear', side_effect=RuntimeError('state')):
+            self.post('message', message='test', op_id='op-b1658-clear')
+            status, _, body = self.post('message', message='test', op_id='op-b1658-clear')
+        send.assert_called_once()
+        self.assertEqual((status, body['accepted'], body['replayed']), (200, True, True))
+
     def test_a_message_is_an_open_send_until_it_ends_and_settles(self):
         """B1625: a page that lost the reply must not say "Not sent" while the send waits for the lock."""
         now = Clock()

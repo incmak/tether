@@ -1,6 +1,6 @@
 """O1: agy 1.6.0 ends the last row of an open chooser with "⚑ 1 needs you · alt+[ agents". Tether answers the choosers
 again, on that row exactly as captured (fixtures/antigravity_1.6.0_approval). agy 1.6.1 renamed its models in that row
-("Gemini Neon", before "Gemini 4 Neon"; fixtures/antigravity_1.6.1_approval); 1.6.2 and 1.6.3 draw the same row."""
+("Gemini Neon", before "Gemini 4 Neon"; fixtures/antigravity_1.6.1_approval); 1.6.2 to 1.6.4 draw the same row."""
 import unittest_isolated  # noqa: F401
 
 from pathlib import Path
@@ -12,7 +12,7 @@ from prompt_actions import plain
 
 FOLDER = Path(__file__).with_name('fixtures') / 'antigravity_1.6.0_approval'
 RENAMED = FOLDER.with_name('antigravity_1.6.1_approval')
-SAME_ROW = [FOLDER.with_name(f'antigravity_{version}_approval') for version in ('1.6.2', '1.6.3')]
+SAME_ROW = [FOLDER.with_name(f'antigravity_{version}_approval') for version in ('1.6.2', '1.6.3', '1.6.4')]
 FLAG = '⚑ 1 needs you · alt+[ agents'
 STATUS = 'auto · Gemini 4 Neon · medium'
 # The MCP, URL and 2-row command choosers get Approve from the transcript, not from the screen alone.

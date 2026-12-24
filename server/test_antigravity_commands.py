@@ -161,14 +161,14 @@ class AntigravityModeSwitchingTests(unittest.TestCase):
                          "Unknown Antigravity mode 'turbo'.")
         with self.assertRaises(RuntimeError) as caught:
             footer.set_antigravity_mode(lambda: footer.antigravity_mode_screen(unknown), lambda: None, 'plan', sleep=lambda _: None)
-        self.assertIn('Antigravity CLI 1.6.3', str(caught.exception))
+        self.assertIn('Antigravity CLI 1.6.4', str(caught.exception))
 
         # Panel open is not a verified mode screen: must refuse naming the checked version.
         panel = (FIXTURES / 'panels' / 'context.txt').read_text(encoding='utf-8')
         self.assertFalse(footer.antigravity_mode_screen(panel)['observed'])
         with self.assertRaises(RuntimeError) as caught2:
             footer.set_antigravity_mode(lambda: footer.antigravity_mode_screen(panel), lambda: None, 'plan', sleep=lambda _: None)
-        self.assertIn('Antigravity CLI 1.6.3', str(caught2.exception))
+        self.assertIn('Antigravity CLI 1.6.4', str(caught2.exception))
 
     def test_set_antigravity_mode_cycles_with_btab(self):
         order = ['auto', 'plan', 'default', 'accept-edits']

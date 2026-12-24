@@ -6919,13 +6919,21 @@ class Handler(BaseHTTPRequestHandler):
                             op_settled = True
                         self.respond(503, payload)
                         return
-                    attention.STORE.clear(config['id'], config.get('thread'))  # you answered the tab
+                    except DeliveryUncertain as exc:
+                        # Enter was pressed, so a replay gets this answer and sends nothing (B1658). The body is the
+                        # one that the handler at the end of do_POST gives the first request.
+                        if op_claimed:
+                            write_auth.finish_op(op_id, {'error': str(exc), 'draft': False,
+                                                         'code': 'delivery-unconfirmed', '_http_status': 503})
+                            op_settled = True
+                        raise
                     payload = {'accepted': True, 'delivery': delivery}
                     if op_id is not None:
                         payload['op_id'] = op_id
-                    if op_claimed:
+                    if op_claimed:  # before any other step: a later failure must not release a delivered send
                         write_auth.finish_op(op_id, payload)
                         op_settled = True
+                    attention.STORE.clear(config['id'], config.get('thread'))  # you answered the tab
                     self.respond(200, payload)
                 except write_auth.ConfirmError as exc:
                     self.respond(exc.status, {'error': str(exc), 'reason': exc.reason})
