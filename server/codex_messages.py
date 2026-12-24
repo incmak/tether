@@ -56,6 +56,9 @@ def parts(payload):
     image_tags = _image_tags(content)
     copied = bool(copied_pictures(payload))  # Keep the "[Image #N]" labels, as Claude does; the chat has the pictures.
     image_numbers = {match[1] for match in image_tags.values()}
+    # A new task holds the path of each attached picture in its text as well (delegate.write_pictures). Show it once.
+    typed = '\n'.join(part['text'] for index, part in enumerate(content) if index not in image_tags and isinstance(part, dict)
+                      and part.get('type') == 'input_text' and isinstance(part.get('text'), str))
     image_end = None
     result = []
     for index, part in enumerate(content):
@@ -74,7 +77,9 @@ def parts(payload):
                 continue
         text = part.get('text')
         if index in image_tags:
-            text = '' if copied else image_tags[index][2]
+            text = image_tags[index][2]
+            if copied or re.search(rf'(?<!\S){re.escape(text)}(?!\S)', typed):
+                text = ''
             image_end = index
         elif part.get('type') == 'input_image' and index - 1 in image_tags:
             image_end = index

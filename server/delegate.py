@@ -440,11 +440,24 @@ def agy_full_auto():
     return antigravity_provider.full_auto_enabled()
 
 
+def write_pictures(agent, message):
+    """The file with the uploaded pictures of a new Codex task, or None. Codex keeps a path in its first prompt as plain
+    text, so --image must attach the picture (B1695). The path also stays in the text: it shows which picture is meant.
+    A deleted picture stays a path, and so does one in a folder with a comma, which Codex takes as two pictures.
+    message: only the task, because the turns of another chat can hold pictures too."""
+    if agent != 'codex':
+        return None
+    found = dict.fromkeys(re.findall(rf'(?<!\S){terminal_input._uploaded_image()}(?=\s|$)', message))
+    pictures = [picture for picture in found if ',' not in picture and os.path.isfile(picture)]
+    return write_prompt(','.join(pictures)) if pictures else None
+
+
 def launch_command(entry, agent, path, name, *, context=False, profile=None, model=None, effort=None, credential=None,
                    agent_started=False, hooks_dir=None, agy_settings=None, agy_home=None, agy_mode=None,
-                   agy_binary=None):
+                   agy_binary=None, pictures=None):
     """agent_started: an agent or a review opened this tab. Codex then hides its rate-limit model nudge, which nobody
-    would answer (B1214). tether-codex adds the same flag on a resume in this pane (project_launch.agent_started_tab)."""
+    would answer (B1214). tether-codex adds the same flag on a resume in this pane (project_launch.agent_started_tab).
+    pictures: the file from write_pictures."""
     if credential is not None and agent in ('claude', 'codex'):
         raise ValueError('Choose a supported Antigravity credential.')
     if agent == 'claude':
@@ -462,6 +475,9 @@ def launch_command(entry, agent, path, name, *, context=False, profile=None, mod
             command += f' -c {shlex.quote("model_reasoning_effort=" + effort)}'
         if agent_started:
             command += ' -c notice.hide_rate_limit_model_nudge=true'
+        if pictures is not None:
+            # Codex splits the value at commas. The "=" is needed: "--image FILE" would take the prompt as a picture too.
+            command += f' --image="$(cat {shlex.quote(str(pictures))})"'
     elif agent == 'antigravity':
         command = antigravity_command(credential, mode=agy_mode, full_auto=agy_full_auto(),
                                       hooks_dir=hooks_dir, extra_settings=agy_settings, home=agy_home,
@@ -630,6 +646,7 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         command = launch_command(entry, agent, path, name, context=context, profile=profile, model=body.get('model'),
                                  effort=effort, credential=credential,
                                  agent_started=agent_started, hooks_dir=hooks_dir,
+                                 pictures=write_pictures(agent, body['message']),
                                  **({'agy_settings': agy_settings} if agy_settings else {}),
                                  **({'agy_binary': agy_binary} if agy_binary else {}),
                                  **({'agy_home': agy_home, 'agy_mode': agy_mode} if agent == 'antigravity' else {}))
@@ -747,6 +764,7 @@ def launch_in(pane, task, run=subprocess.run, *, worktree_handle=None, launch_in
                 agy_binary = antigravity_trust.session_binary(agy_settings)
         command = launch_command(None, agent, path, name, profile=profile, model=task.get('model'),
                                  effort=task.get('effort'), credential=credential, hooks_dir=hooks_dir,
+                                 pictures=write_pictures(agent, task['message']),
                                  **({'agy_settings': agy_settings} if agy_settings else {}),
                                  **({'agy_binary': agy_binary} if agy_binary else {}),
                                  **({'agy_home': agy_home, 'agy_mode': agy_mode} if agent == 'antigravity' else {}))

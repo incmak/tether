@@ -53,6 +53,14 @@ class InternalMessageTests(unittest.TestCase):
         row['payload']['content'] = [{'type': 'input_image', 'image_url': 'data:image/png;base64,private'}]
         self.assertEqual(self.parse(row)[0]['text'], '[Image attachment]')
 
+    def test_a_new_task_shows_an_attached_picture_once(self):
+        # B1695: --image adds the tag, and the task's text keeps the path.
+        for task in ('Fix this: /uploads/image1.png\nThen stop.', '/uploads/image1.png'):
+            with self.subTest(task=task):
+                self.assertEqual(self.parse(self.image_record(extra=task))[0]['text'], task)
+        messages = self.parse(self.image_record(extra='Keep /uploads/image1.png.bak'))
+        self.assertEqual(messages[0]['text'], '/uploads/image1.png\nKeep /uploads/image1.png.bak')
+
     def image_record(self, count=1, extra=None):
         content = []
         for number in range(1, count + 1):
