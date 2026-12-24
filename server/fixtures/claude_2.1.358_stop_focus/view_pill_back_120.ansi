@@ -1,0 +1,40 @@
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mFirst use Bash once with run_in_background true and the command: python3 -c "import time; time.sleep(160)"   Then Use[39m
+  [38;5;231mthe Agent tool once, subagent_type general-purpose, run_in_background true, description "Probe agent", prompt: Use [39m
+  [38;5;231mBash once in the foreground with the command python3 -c "import time; time.sleep(150)" and then reply done.   Then [39m
+  [38;5;231mreply with the word started and end your turn.[39m
+
+[38;5;114m[49m● [1m[39mBash[0m(python3 -c "import time; time.sleep(160)")
+  [38;5;248m⎿  Running in the background (↓ to manage)[39m
+
+[38;5;114m● [1m[39mAgent[0m(Probe agent)
+  [38;5;248m⎿  [39mBackgrounded agent [38;5;248m(↓ to manage · ctrl+o to expand)[39m
+
+[38;5;231m● [39mstarted
+
+  Waiting on: the background sleep (b70d31i8p, about 160 s) and the Probe agent (ad08d21af689b4ab2, about 150 s). I'll
+  report when each finishes.
+
+[38;5;248m✻ Waiting for [1m1 [0m[38;5;248mbackground agent to finish[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mUse Bash once in the foreground (not in the background) with the command: python3 -c "import time; time.sleep(75)"   [39m
+  [38;5;231mThen reply done.[39m
+
+[38;5;248m[49m●[39m [1mBash[0m(python3 -c "import time; time.sleep(75)")
+  [38;5;248m⎿  Running… (13s)[39m
+     [38;5;248m(ctrl+b twice to run in background)[39m
+
+[38;5;174m✢ Philosophizing…[38;5;216m [38;5;248m(23s · ↓ 98 tokens)[39m
+  [38;5;248m⎿  Tip: Size a workflow in your prompt: try [38;5;153m"use at most 5 agents"[38;5;248m, or set a default with [38;5;153mDynamic workflow size [38;5;248min[39m
+     [38;5;153m/config[39m
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[38;5;248m❯ [39m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;248mHaiku 5.5 | ctx 9% (34k/1000k) | 7d 45% | empty | main[39m
+  [38;5;248m↑/↓ to select[39m
+
+[38;5;153m❯ [1m● main[0m
+  [38;5;248m◯ general-purpose  Probe agent[39m                                                                  [38;5;248m27s · ↓ 21.6k tokens[39m
+

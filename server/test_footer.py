@@ -854,6 +854,8 @@ class ModeTests(unittest.TestCase):
                 with self.subTest(file=file.relative_to(fixtures)):
                     if choice_state.claude_question_open(text):  # the box shows, but the dialog has the keys (B1407)
                         self.assertEqual(result.get('mode_problem'), footer.QUESTION_OPEN)
+                    elif terminal_input.claude_footer_focus(text) == 'agent view':
+                        self.assertIn('mode_problem', result)  # the keys go to a background agent's own chat (B1704)
                     elif result.get('mode_problem', '').startswith(('Unknown row under the permission mode',
                                                                     'Unknown text after the permission mode')):
                         # The mode switch refuses a notice on its own row, and a row cut right after a separator

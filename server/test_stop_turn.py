@@ -408,7 +408,8 @@ class ReplyTextStopTests(unittest.TestCase):
         paths = [path for path in (*folder.glob('claude_*_agent_bar/*.txt'),
                                    folder / 'claude_2.1.325_usage_limit/auto_continue.txt')
                  if any(hint in path.read_text() for hint in ('enter to view', 'to select', 'Esc to cancel'))
-                 and not terminal.claude_screen_working(path.read_text())]  # B1290 adds only the screens without a spinner
+                 and not terminal.claude_screen_working(path.read_text())  # B1290 adds only the screens without a spinner
+                 and terminal.claude_footer_focus(path.read_text()) != 'agent view']  # B1704: FooterFocusStopTests
         self.assertGreater(len(paths), 3)
         for path in paths:
             with self.subTest(path=path.name):
@@ -432,9 +433,10 @@ class FooterFocusStopTests(unittest.TestCase):
         return (folder / (name + '.ansi')).read_text()
 
     def stop(self, *screens, redraws=0):
-        """Press Stop. screens: the frame before any key, then after each Escape, which Claude draws `redraws` waits
-        later. Returns (frame shown when each Escape went out, the result or None for a refusal)."""
+        """Press Stop. screens: the frame before any key, then after each key, which Claude draws `redraws` waits
+        later. Returns (frame shown when each key went out, the result or None for a refusal). self.keys: the keys."""
         shown, waits, sent = [0], [0], []
+        self.keys = []
 
         def sleep(_):
             if waits[0]:
@@ -443,7 +445,7 @@ class FooterFocusStopTests(unittest.TestCase):
 
         def run(args, **_kwargs):
             if 'send-keys' in args:
-                self.assertEqual(args[-1], 'Escape')
+                self.keys.append(args[-1])
                 sent.append(shown[0])
                 if shown[0] + 1 < len(screens):
                     waits[0] = redraws + 1
@@ -468,7 +470,7 @@ class FooterFocusStopTests(unittest.TestCase):
                     terminal._escape_seen.clear()
                     sent, result = self.stop(self.frame(focused), self.frame(left), self.frame('pill_interrupted_120'),
                                              redraws=redraws)
-                    self.assertEqual(sent, [0, 1])
+                    self.assertEqual((sent, self.keys), ([0, 1], ['Escape', 'Escape']))
                     self.assertEqual(result, {'restored': ''})
 
     def test_a_plain_working_screen_still_gets_one_escape(self):
@@ -485,16 +487,93 @@ class FooterFocusStopTests(unittest.TestCase):
         for name in ('pill_120', 'draft_pill_48', 'agent_row_48'):
             with self.subTest(name=name):
                 self.assertEqual(self.stop(self.frame(name)), ([0], None))
+                self.assertEqual(self.keys, ['Escape'])
 
     def test_a_turn_that_ends_meanwhile_gets_no_second_escape(self):
         for ended in (self.frame('pill_interrupted_120'), self.frame('ended_120', REPLY), self.frame('prompt_120', REPLY)):
             self.assertEqual(self.stop(self.frame('pill_120'), ended), ([0], None))
 
-    def test_the_agent_view_gets_no_key(self):
-        # There the next Escape stops the agent on screen, not this turn.
-        for name in ('agent_view_120', 'agent_view_48'):
+    # B1704: the frames from an agent's own chat back to the main chat, and the keys between them.
+    VIEWS = {
+        'box_120': (('view_box_120', 'view_main_120', 'view_back_120'), ['Down', 'Enter']),
+        'box_48': (('view_box_48', 'view_main_48', 'view_back_48'), ['Down', 'Enter']),
+        'row_120': (('agent_view_120', 'view_main_120', 'view_back_120'), ['Up', 'Enter']),
+        'row_48': (('agent_view_48', 'view_main_48', 'view_back_48'), ['Up', 'Enter']),
+        'two_agents': (('view_two_2_120', 'view_two_1_120', 'view_two_main_120', 'view_two_back_120'),
+                       ['Up', 'Up', 'Enter']),
+        'draft': (('view_draft_box_120', 'view_draft_main_120', 'view_draft_back_120'), ['Down', 'Enter']),
+        'pill_120': (('view_pill_box_120', 'view_pill_120', 'view_pill_main_120', 'view_pill_back_120'),
+                     ['Down', 'Down', 'Enter']),
+        'pill_48': (('view_pill_box_48', 'view_pill_48', 'view_pill_main_48', 'view_pill_back_48'),
+                    ['Down', 'Down', 'Enter']),
+    }
+
+    def test_stop_goes_back_to_the_main_chat_before_it_interrupts(self):
+        # In the agent's chat Escape stops the agent on screen, not this turn.
+        for case, (names, keys) in self.VIEWS.items():
+            left = 'draft_left_120' if case == 'draft' else 'row_left_120'
+            for redraws in (0, 9):
+                with self.subTest(case=case, redraws=redraws):
+                    terminal._escape_seen.clear()
+                    sent, result = self.stop(*map(self.frame, (*names, left, 'pill_interrupted_120')), redraws=redraws)
+                    self.assertEqual(self.keys, [*keys, 'Escape', 'Escape'])
+                    self.assertEqual(sent, list(range(len(self.keys))))
+                    self.assertEqual(result, {'restored': ''})
+
+    def test_no_escape_goes_out_while_the_agent_view_shows(self):
+        for case, (names, keys) in self.VIEWS.items():
+            for last in range(len(names) - 1):  # Claude ignores the key after this frame
+                with self.subTest(case=case, last=names[last]):
+                    self.assertEqual(self.stop(*map(self.frame, names[:last + 1]))[1], None)
+                    self.assertEqual(self.keys, keys[:last + 1])
+
+    def test_a_frame_that_the_key_does_not_explain_ends_the_way_back(self):
+        lines = self.frame('view_two_1_120').split('\n')
+        del lines[max(i for i, line in enumerate(lines) if 'general-purpose' in line)]
+        gone = '\n'.join(lines)
+        self.assertEqual(terminal._agent_view_focus(gone), (1, 2))
+        for name, start, after, key in (
+                ('an agent row went away', self.frame('view_two_2_120'), gone, 'Up'),
+                ('two rows at once', self.frame('view_two_2_120'), self.frame('view_two_main_120'), 'Up'),
+                ('the selection went away', self.frame('view_two_2_120'), self.frame('view_box_120'), 'Up'),
+                ('an agent row, not main', self.frame('view_box_120'), self.frame('agent_view_120'), 'Down'),
+                ('the main chat too early', self.frame('view_box_120'), self.frame('row_left_120'), 'Down'),
+                ('an approval', self.frame('view_box_120'), self.frame('prompt_120', REPLY), 'Down')):
             with self.subTest(name=name):
-                self.assertEqual(self.stop(self.frame(name)), ([], None))
+                self.assertEqual(self.stop(start, after), ([0], None))
+                self.assertEqual(self.keys, [key])
+
+    def test_an_idle_main_chat_gets_no_escape(self):
+        with patch.object(terminal.claude_hooks, 'claude_busy', return_value=False):
+            self.assertEqual(self.stop(self.frame('view_box_120')), ([], None))
+        # The registry can say busy for the agent alone; then the main chat itself shows no turn.
+        self.assertEqual(self.stop(*map(self.frame, ('view_box_120', 'view_main_120', 'view_idle_back_120'))),
+                         ([0, 1], None))
+        self.assertEqual(self.keys, ['Down', 'Enter'])
+
+    def test_an_agent_view_without_its_main_row_gets_no_key(self):
+        for name in ('view_box_120', 'view_box_48'):
+            frame = '\n'.join(line for line in self.frame(name).split('\n')
+                              if not terminal.ANSI_SGR.sub('', line).rstrip().endswith('◯ main'))
+            with self.subTest(name=name):
+                self.assertEqual(terminal.claude_footer_focus(frame), 'agent view')
+                self.assertEqual(self.stop(frame), ([], None))
+
+    def test_the_agent_view_after_a_recent_escape_gets_no_key(self):
+        with patch.object(terminal, 'drop_double_escape', return_value=True):  # the frame can be older than that key
+            self.assertEqual(self.stop(self.frame('agent_view_120')), ([], None))
+
+    def test_the_conversation_is_checked_before_each_key(self):
+        # verify runs at the start, before each key in the agent's chat, and before the Escape that stops the turn.
+        names, keys = self.VIEWS['box_120']
+        frames = [self.frame(name) for name in (*names, 'row_left_120', 'pill_interrupted_120')]
+        for passed, pressed in ((1, []), (2, ['Down']), (3, ['Down', 'Enter', 'Escape'])):
+            effects = [None] * passed + [terminal.ConversationChanged('changed')]
+            with self.subTest(passed=passed), patch.object(terminal, 'verify', side_effect=effects):
+                terminal._escape_seen.clear()
+                with self.assertRaises(terminal.ConversationChanged):
+                    self.stop(*frames)
+                self.assertEqual(self.keys, pressed)
 
     def test_a_recent_escape_is_not_sent_again_before_the_redraw(self):
         frames = [self.frame(name) for name in ('pill_120', 'pill_left_120', 'pill_interrupted_120')]
@@ -516,6 +595,8 @@ class FooterFocusStopTests(unittest.TestCase):
     def test_focus_is_read_only_from_claudes_own_footer_rows(self):
         for name, focus in (('pill_48', 'pill'), ('draft_pill_120', 'pill'), ('main_row_120', 'row'),
                             ('agent_row_48', 'row'), ('agent_view_48', 'agent view'), ('pill_left_120', ''),
+                            ('view_box_120', 'agent view'), ('view_box_48', 'agent view'),
+                            ('view_pill_48', 'agent view'), ('view_back_48', 'row'),
                             ('draft_left_48', ''), ('row_left_48', '')):
             with self.subTest(name=name):
                 self.assertEqual(terminal.claude_footer_focus(self.frame(name)), focus)
