@@ -159,7 +159,8 @@ const retry = async () => {
 }
 export const tryNow = () => { close(); void retry() }
 
-export const show = (chat: string) => {
+export const show = (next: string | null) => {
+  const chat = next ?? ''
   if (chat === showing) return
   showing = chat
   if (source !== null || now.link.kind !== 'lost') open()

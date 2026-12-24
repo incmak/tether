@@ -104,10 +104,6 @@ def agent_refused(web: Handler, path: str) -> bool:
     return bool(answer_gate.early(path) and answer_gate.gate(web, path=path))
 
 
-def from_mak(web: Handler) -> bool:
-    return bool(answer_gate.from_mak(web))
-
-
 def entry(order: int, raw: object) -> Entry:
     row = Obj(sleep_state.read_entry(raw))      # a sleeping pane keeps its agent, thread and transcript under `sleeping`
     agent, label = AGENTS.get(row.text('agent'), ('shell', 'Shell'))

@@ -7,7 +7,7 @@ from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 
 from v2.codec import parse
-from v2.v1 import CONFIG, Handler, from_mak, same_origin
+from v2.v1 import CONFIG, Handler, agent_refused, same_origin
 
 log = logging.getLogger(__name__)
 FILE = CONFIG / 'ui-choice.json'
@@ -36,9 +36,9 @@ def chosen() -> Ui:
 
 
 def opens_v2(path: str, healthy: bool) -> bool:
-    """?ui= in the address applies to this address only and stores nothing."""
-    asked = parse_qs(urlsplit(path).query).get('ui', [''])[0]
-    return healthy and (asked == 'v2' or (asked != 'v1' and chosen() == 'v2'))
+    """Links that only v1 can open (go=, shared=) and ?ui=v1 always open v1."""
+    asked = parse_qs(urlsplit(path).query, keep_blank_values=True)
+    return healthy and asked.get('ui') != ['v1'] and not asked.keys() & {'go', 'shared'} and chosen() == 'v2'
 
 
 def page(web: Handler, problem: str) -> None:
@@ -52,7 +52,9 @@ def page(web: Handler, problem: str) -> None:
 def choose(web: Handler) -> None:
     """A form cannot send X-Codex-Mobile, so an Origin that matches is required here."""
     web.close_connection = True
-    if not same_origin(web) or not from_mak(web):
+    if agent_refused(web, '/mobile/ui'):
+        return
+    if not same_origin(web):
         web.respond(403, 'Reload the page and try again.', 'text/plain')
         return
     size = web.headers.get('Content-Length', '')
@@ -66,7 +68,7 @@ def choose(web: Handler) -> None:
     fresh.write_text(json.dumps({'schema': 1, 'ui': ui}))
     os.replace(fresh, FILE)
     web.send_response(303)
-    web.send_header('Location', f'/chat/?ui={ui}')
+    web.send_header('Location', '/chat/v2/' if ui == 'v2' else '/chat/?ui=v1')
     web.send_header('Cache-Control', 'no-store')
     web.send_header('Content-Length', '0')
     web.end_headers()

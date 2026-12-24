@@ -8,7 +8,7 @@ import { createRequire } from 'node:module'
 import { dirname, extname, resolve } from 'node:path'
 import { brotliCompressSync, constants } from 'node:zlib'
 
-const liveGuard: Plugin = {
+export const liveGuard: Plugin = {
   name: 'live-guard',
   apply: 'build',
   configResolved(config) {
@@ -35,7 +35,7 @@ export function buildStamp(root: string, git: Git = args => execFileSync('git', 
   }
 }
 let stamp: ReturnType<typeof buildStamp> = null
-const commitStamp: Plugin = {
+export const commitStamp: Plugin = {
   name: 'commit-stamp',
   apply: 'build',
   configResolved(config) { stamp = buildStamp(config.root) },
@@ -127,7 +127,7 @@ export function brotliFiles(dir: string) {
   }
   return written
 }
-const brotliAssets: Plugin = {
+export const brotliAssets: Plugin = {
   name: 'brotli-assets',
   apply: 'build',
   writeBundle(options) { if (options.dir) brotliFiles(resolve(options.dir, 'assets')) },

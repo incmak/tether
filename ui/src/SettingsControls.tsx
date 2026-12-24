@@ -191,6 +191,8 @@ export function SystemSettings({ api, onReload }: { api: Api; onReload: () => vo
     <section className="settings-group" aria-labelledby="settings-system"><h3 id="settings-system">Tether</h3>
       {(error || updateError) && <p className="error" role="alert">{error || updateError}</p>}
       <div className="switch-row"><span><strong>Updates</strong><small>{status ? `Version ${status.current} · ${status.mode === 'off' ? 'Checks off' : status.checking ? 'Checking…' : status.available ? `${status.latest} available` : status.latest ? 'Up to date' : 'No release data'}` : <><Bone w="12em" /><span className="sk-label" role="status">Checking the version…</span></>}</small></span><button type="button" className="secondary" aria-haspopup="dialog" onClick={openReleaseNotes}>{status?.available ? 'Release notes' : 'What’s new'}</button></div>
+      {/* A plain form: server/v2/choice.py answers with a redirect, so it needs no script. */}
+      <form className="switch-row" method="post" action="/mobile/ui"><span><strong>Try Tether v2</strong><small>Opens the new chat page. v1 stays installed. Switch back in its menu.</small></span><button type="submit" name="ui" value="v2" className="secondary">Open v2</button></form>
       <div className="switch-row"><span><strong>Reload Tether</strong><small>Unsent drafts stay.</small></span><button type="button" className="secondary" onClick={onReload}>Reload</button></div>
     </section>
     {notesOpen && <ReleaseNotesDialog open={notesOpen} release={notesEntry} loading={notesLoading} onClose={() => setNotesOpen(false)} />}

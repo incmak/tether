@@ -9,7 +9,7 @@ import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from v2 import choice, controls
 from v2.accounts import Accounts
@@ -45,6 +45,7 @@ class Running:
     accounts: Accounts
     stopping: threading.Event = field(default_factory=threading.Event)
     seen: float = 0.0                                            # when a stream was last open
+    began: dict[str, float] = field(default_factory=dict)        # loop name -> when it first did work
     passes: dict[str, float] = field(default_factory=dict)       # loop name -> when its last pass ended
 
     def wanted(self) -> bool:
@@ -55,6 +56,7 @@ class Running:
         while not self.stopping.wait(every):
             if not self.wanted():
                 continue
+            self.began.setdefault(name, time.monotonic())
             try:
                 step()
                 self.passes[name] = time.monotonic()
@@ -90,7 +92,7 @@ def problem() -> str:
         return 'It did not start.'
     if not (UI / 'index.html').is_file():
         return 'Its page is not built.'
-    last = _live[0].passes.get('tabs')
+    last = _live[0].passes.get('tabs', _live[0].began.get('tabs'))
     if last is not None and _live[0].wanted() and time.monotonic() - last > 120:
         return 'It has not read the tabs for 2 minutes.'
     return ''
@@ -102,12 +104,10 @@ def handles(path: str) -> bool:
 
 def get(web: Handler, path: str) -> bool:
     """False = v1 serves it."""
-    if path != '/mobile/ui' and not path.startswith(('/chat/', API)):
-        return False
     try:
-        if path == '/chat/':
-            return _front(web)
-        if path.startswith('/chat/') and not path.startswith('/chat/v2/'):
+        if path in ('/chat/', '/chat/v2') or path.startswith('/chat/v2/'):
+            return _page(web, path)
+        if path != '/mobile/ui' and not path.startswith(API):
             return False
         if not web.deny():
             _get(web, path)
@@ -117,30 +117,38 @@ def get(web: Handler, path: str) -> bool:
         _fail(web, why.status, why.code, str(why))
     except FAULTS:
         log.exception('v2 GET %s failed', path)
-        if path.startswith('/chat/'):
+        if path == '/chat/':
             return False
         _fail(web, 503, 'v2-fault', 'Tether v2 could not answer. The server log has the reason.')
     return True
 
 
-def _front(web: Handler) -> bool:
+def _page(web: Handler, path: str) -> bool:
+    """The pages are public, like v1's: the data behind them needs the cookie."""
+    if path != '/chat/':
+        if path == '/chat/v2':
+            _go(web, '/chat/v2/')
+        else:
+            _file(web, unquote(path.removeprefix('/chat/v2/')))
+        return True
     if not choice.opens_v2(web.path, not problem()):
         return False
     query = urlsplit(web.path).query
+    _go(web, '/chat/v2/' + (f'?{query}' if query else ''))
+    return True
+
+
+def _go(web: Handler, where: str) -> None:
     web.send_response(302)
-    web.send_header('Location', '/chat/v2/' + (f'?{query}' if query else ''))
+    web.send_header('Location', where)
     web.send_header('Cache-Control', 'no-store')
     web.send_header('Content-Length', '0')
     web.end_headers()
-    return True
 
 
 def _get(web: Handler, path: str) -> None:
     if path == '/mobile/ui':
         choice.page(web, problem())
-        return
-    if path.startswith('/chat/v2/'):
-        _file(web, path.removeprefix('/chat/v2/'))
         return
     if not _live:
         raise Bad(503, 'v2-fault', 'Tether v2 did not start.')
@@ -171,12 +179,23 @@ def _number(asked: dict[str, str], key: str) -> int:
 
 
 def _file(web: Handler, name: str) -> None:
-    target = (UI / (name or 'index.html')).resolve()
-    if UI.resolve() not in target.parents or not target.is_file():
-        raise Bad(404, 'not-found', 'This page is from an older build. Reload it.')
-    kind = mimetypes.guess_type(target.name)[0] or 'application/octet-stream'
-    web.respond(200, target.read_bytes(), 'text/javascript' if target.suffix == '.js' else kind,
-                'max-age=31536000, immutable' if target.parent.name == 'assets' else 'no-cache')
+    root = UI.resolve()
+    target = (root / name).resolve()
+    if target != root and root not in target.parents:
+        raise Bad(404, 'not-found', 'Tether has no such page.')
+    if root / 'assets' in target.parents:
+        if not target.is_file():
+            raise Bad(404, 'not-found', 'This page is from an older build. Reload it.')
+        packed = target.with_name(target.name + '.br')
+        small = packed.is_file() and 'br' in web.headers.get('Accept-Encoding', '').replace(',', ' ').split()
+        kind = 'text/javascript' if target.suffix == '.js' else mimetypes.guess_type(target.name)[0]
+        web.respond(200, (packed if small else target).read_bytes(), kind or 'application/octet-stream',
+                    'max-age=31536000, immutable',
+                    {'Vary': 'Accept-Encoding'} | ({'Content-Encoding': 'br'} if small else {}))
+    elif (root / 'index.html').is_file():
+        web.respond(200, (root / 'index.html').read_bytes(), 'text/html', 'no-cache')
+    else:
+        _go(web, '/chat/?ui=v1')
 
 
 def _frame(row: Row) -> dict[str, Json]:

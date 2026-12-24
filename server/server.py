@@ -3371,6 +3371,14 @@ def _log_failed_send(config, message, exc, seconds):
         pass  # A closed journal must not replace the send's own error.
 
 
+def settle_op(op_id, result):
+    """Keep the answer of a send on disk, so a page can ask for it after a restart. A failed save never fails the send."""
+    try:
+        write_auth.finish_op(op_id, result, persist=True)
+    except OSError as error:  # the receipt is in memory already: only a restart loses it
+        logging.getLogger(__name__).warning('Could not save the receipt of a send: %s', error)
+
+
 def submit_locked(message, config, *, user=False, exact=False, reply_watch=None, resume_check=None,
                   on_sent=None, hold=None, expected_restore=None, idle_only=False):
     """submit for a caller that holds SEND_LOCK already. reply_watch: the watch of the slash reply this send captures.
@@ -6925,7 +6933,7 @@ class Handler(BaseHTTPRequestHandler):
                     if op_id is not None:
                         payload['op_id'] = op_id
                     if op_claimed:
-                        write_auth.finish_op(op_id, payload)
+                        settle_op(op_id, payload)
                         op_settled = True
                     self.respond(200, payload)
                 except write_auth.ConfirmError as exc:
@@ -6989,7 +6997,7 @@ class Handler(BaseHTTPRequestHandler):
                         if op_id is not None:
                             payload['op_id'] = op_id
                         if op_claimed:
-                            write_auth.finish_op(op_id, dict(payload, _http_status=503))
+                            settle_op(op_id, dict(payload, _http_status=503))
                             op_settled = True
                         self.respond(503, payload)
                         return
@@ -6997,15 +7005,15 @@ class Handler(BaseHTTPRequestHandler):
                         # Enter was pressed, so a replay gets this answer and sends nothing (B1658). The body is the
                         # one that the handler at the end of do_POST gives the first request.
                         if op_claimed:
-                            write_auth.finish_op(op_id, {'error': str(exc), 'draft': False,
-                                                         'code': 'delivery-unconfirmed', '_http_status': 503})
+                            settle_op(op_id, {'error': str(exc), 'draft': False,
+                                              'code': 'delivery-unconfirmed', '_http_status': 503})
                             op_settled = True
                         raise
                     payload = {'accepted': True, 'delivery': delivery}
                     if op_id is not None:
                         payload['op_id'] = op_id
                     if op_claimed:  # before any other step: a later failure must not release a delivered send
-                        write_auth.finish_op(op_id, payload)
+                        settle_op(op_id, payload)
                         op_settled = True
                     attention.STORE.clear(config['id'], config.get('thread'))  # you answered the tab
                     self.respond(200, payload)
