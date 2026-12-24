@@ -2334,6 +2334,54 @@ class ReviewLinksTests(unittest.TestCase):
         self.send.assert_not_called()
         self.assertNotIn('reviewer_dialog', self.links()[0])
 
+    def test_request_that_keeps_failing_tells_the_worker_once_after_a_minute(self):
+        # B1688: an unsent request in an Antigravity reviewer's box blocked every retry for 70 minutes, and no tab heard it.
+        def send(entry, text, state):
+            if entry is self.reviewer and self.blocked:
+                raise DraftError('There is an unsent draft in the agent input.')
+
+        def sent_to(entry):
+            return [call.args[1] for call in self.send.call_args_list if call.args[0] is entry]
+
+        self.blocked = True
+        self.send.side_effect = send
+        with own_time(review_links, time=Mock(return_value=1000)) as now:
+            self.request_review()
+            now.return_value = 1059
+            self.observe()
+            self.assertEqual(sent_to(self.worker), [])
+            now.return_value = 1060
+            self.observe()
+            notice, = sent_to(self.worker)
+            self.assertIn('did not reach reviewer tab %12: each try failed for a minute', notice)
+            self.assertEqual(review_links._relay_source(notice), review_links.UNDELIVERED_SOURCE)
+            # The worker answers the notice in its own turn. That turn is not new work and the request still waits.
+            self.turn_source = Mock(return_value=(review_links.UNDELIVERED_SOURCE, None, None))
+            self.observe(**{'%13': 'Working'})
+            self.observe(**{'%13': 'Idle'})
+            now.return_value = 2000
+            self.observe()
+            self.assertEqual(len(sent_to(self.worker)), 1)
+            self.assertTrue(self.links()[0]['seen_working'])
+            self.blocked = False
+            self.send.reset_mock()
+            self.observe()
+        self.assertEqual(len(sent_to(self.reviewer)), 1)
+        link = self.links()[0]
+        self.assertTrue(link['awaiting'])
+        for field in review_links.BLOCKED_FIELDS:
+            self.assertNotIn(field, link)
+
+    def test_a_reviewer_that_moves_on_starts_a_new_minute(self):
+        self.send.side_effect = DraftError('There is an unsent draft in the agent input.')
+        self.reviewer['agent'] = 'antigravity'
+        self.request_review()
+        self.assertIn('reviewer_blocked', self.links()[0])
+        self.observe(**{'%12': 'Unavailable'})
+        self.assertIn('reviewer_blocked', self.links()[0])
+        self.observe(**{'%12': 'Working'})
+        self.assertNotIn('reviewer_blocked', self.links()[0])
+
     def test_draft_and_runtime_errors_retry_and_success_resets_retries(self):
         self.observe(**{'%13': 'Working'})
         self.send.side_effect = [DraftError('draft'), RuntimeError('unavailable'), None]
@@ -12846,7 +12894,9 @@ class ReviewLinksTests(unittest.TestCase):
                     clock.return_value = 1061
                     self.observe()
 
-                self.assertEqual(self.request_send.call_count, 3)
+                # B1688: after a minute of failures the worker hears it once.
+                self.assertEqual([call.args[0]['id'] for call in self.request_send.call_args_list],
+                                 ['%12', '%12', '%12', '%13'])
                 link, = self.links()
                 self.assertNotIn('scope_recovery', link)
                 self.assertTrue(link['seen_working'])

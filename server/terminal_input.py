@@ -6614,6 +6614,33 @@ def clear_draft(entry, run=subprocess.run, *, expect=None, raw_codex=False, befo
     raise DraftError('Could not clear the draft. Clear it in Termius.')
 
 
+def clear_own_agy_draft(entry, is_own, run=subprocess.run):
+    """Empty agy's input box when is_own(rows, width) proves that Tether typed all of it (B1688). Return True when it did
+    and False, with no key sent, when the box is empty or holds anything else.
+    Ctrl+E and Ctrl+U clear a draft without line breaks, also a wrapped one (checked live, agy 1.6.4). They go once: a
+    draft that is still there may hold someone's text now, so no more keys follow (B1140)."""
+    _refuse_acp_screen_write(entry)
+
+    def read(**options):
+        verify(entry, run, **options)
+        styled = capture(entry, run, styled=True, join_wrapped=True)
+        return styled, ANSI_SGR.sub('', styled)
+
+    styled, screen = read(leave_copy_mode=True)  # as submit does for every message
+    found = _agy_composer_rows(styled, screen)
+    frame = _antigravity_composer([row.rstrip() for row in screen.splitlines()])
+    if not (found and frame and not found[2] and not approval(screen, agent='antigravity')
+            and _agy_prompt_footer(frame[2]) and is_own(*found[:2])):
+        return False
+    run([paths.TMUX, 'send-keys', '-t', entry['id'], 'C-e', 'C-u'], check=True, capture_output=True, timeout=5)
+    deadline = time.monotonic() + AGY_COMMAND_BUDGET
+    while _agy_composer_text(*read()) != '':
+        if time.monotonic() >= deadline:
+            raise DraftError('Tether could not clear its own unsent text in the Antigravity input box.')
+        time.sleep(.05)
+    return True
+
+
 QUEUE_HINT = 'Press up to edit queued messages'
 
 

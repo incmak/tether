@@ -246,6 +246,7 @@ def live_ancestors(host):
         return "'none'"
     return ' '.join(['https://%s http://%s:%d https://%s:%d' % (name, name, MAIN_PORT, name, MAIN_PORT)] + prefs_sync.host_origins())
 SEND_LOCK = send_timing.SendLock()
+SEND_FINISH = 10  # seconds a stop waits for a send; Antigravity's check after Enter alone takes up to 4
 side_question.SEND_LOCK = SEND_LOCK  # the copy key waits for a message that Tether types
 WATCHING = {}
 WATCHED = {}
@@ -3566,6 +3567,8 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
                 stashed = stash_quiet_draft(config)
                 if stashed is not None:
                     options['expected_restore'] = stashed
+            elif config.get('agent') == 'antigravity':
+                review_links.clear_unsent_request(config, message)
 
         try:
             if receipt:
@@ -3612,6 +3615,13 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
         if stashed:
             restore_check(config, stashed)
         return result
+
+
+def finish_send():
+    """B1688: a restart that lands between the paste and Enter leaves the text unsent in the tab's input box. Wait for the
+    send in progress, and keep the lock so that no other send starts before the process ends."""
+    if SEND_LOCK.acquire(timeout=SEND_FINISH):
+        review_links.finish_deliveries(2)
 
 
 def _task_stop_notice(config, task, body):
@@ -7411,7 +7421,12 @@ if __name__ == '__main__':
             store=outcome_store, entries=fresh_sessions, folder_of=tab_folder, tmux_id=watch_tmux_id,
             changed=forget_sessions))
     atexit.register(watch_runner.stop)
-    parser_store.install_sigterm_flush((coordinator.FEED.parser_store, REVIEW_PARSERS), cleanup=watch_runner.stop)
+
+    def stop_sends():
+        watch_runner.stop()  # first: its thread can wait for the lock that finish_send keeps
+        finish_send()
+
+    parser_store.install_sigterm_flush((coordinator.FEED.parser_store, REVIEW_PARSERS), cleanup=stop_sends)
     watch_runner.start()
     task_sources.start()
     threading.Thread(target=tmux_names.watch, daemon=True).start()  # tmux renames flow back into pane names

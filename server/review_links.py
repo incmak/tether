@@ -40,6 +40,7 @@ import review_progress
 import review_scope
 import shell_log
 from terminal_input import DeliveryUncertain, DraftError, DraftUnverified, UnconfirmedDelivery, tracked_tether_delivery
+from terminal_input import agy_draft_is, clear_own_agy_draft
 
 FILE = paths.CACHE / 'review-links.json'
 USED_FILE = FILE.with_name(FILE.stem + '-used.json')
@@ -247,6 +248,10 @@ def _sanitize(row):
         for field in DIALOG_FIELDS:
             if row.get(field) is not True or 'reviewer_dialog' not in row:
                 row.pop(field, None)
+        if not _is_time(row.get('reviewer_blocked')):
+            row.pop('reviewer_blocked', None)
+        if row.get('reviewer_blocked_sent') is not True or 'reviewer_blocked' not in row:
+            row.pop('reviewer_blocked_sent', None)
         if 'stall_notice_sent' not in row:
             row.pop('stall_notice_at', None)
         if 'stall_notice' not in row:
@@ -1761,6 +1766,10 @@ REQUEST_PATTERN = re.compile(
     r'(?:' + re.escape(REQUEST_POINTER)
     + r'|\[Tether review\]\s+The\s+\S+\s+tab\s+“.{0,300}?”\s+\(%[0-9]+\)\s+finished\s+a\s+turn\.\s+'
     + r'\s+'.join(re.escape(word) for word in INTRO.split()) + r')\s+Review\s+id:\s+([0-9a-f]{8})\.', re.S)
+# B1688: the worker that a request names, and a request's file pointer in an input box, without its white space.
+REQUEST_WORKER = re.compile(r'\[Tether review\] The \S+ tab “.{0,300}?” \((%[0-9]+)\) finished a turn\. ', re.S)
+REQUEST_DRAFT = re.compile(re.escape(REQUEST_POINTER.replace(' ', ''))
+                           + r"Reviewid:([0-9a-f]{8})\.Readthefulltextin.*?([0-9a-f]{32}\.txt)'?")
 
 
 def _follow_up_change(link, worker, scope):
@@ -2096,6 +2105,15 @@ def _cancel_send(link, delivery, intent, *, prompt=None, feedback=None, prior_fe
         finally:
             if not keep_reservation:
                 _release(key, delivery)
+
+
+def finish_deliveries(timeout):
+    """Wait until each message that left is recorded on its link, then stop every later write (B1688): a request that was
+    sent and not recorded goes out again after a restart. The caller holds SEND_LOCK and the process is about to end."""
+    deadline = time.monotonic() + timeout
+    while _feedback_in_flight and time.monotonic() < deadline:
+        time.sleep(.02)
+    _lock.acquire(timeout=max(0, deadline - time.monotonic()))
 
 
 def _release(key, delivery, *, writing=False):
@@ -2597,6 +2615,22 @@ def _send_dialog_notice(link, cap, snapshot, entries, status, send, clear, deliv
         link['reviewer_dialog_sent'] = True
 
 
+def _send_blocked_notice(link, cap, snapshot, entries, status, send, clear, delivery, request_send):
+    """Tell the worker once that its request kept failing before Tether typed anything (B1688)."""
+    since = link['reviewer_blocked']
+    if link.get('reviewer_blocked_sent') or link.get('stalled') or time.time() - since < BLOCKED_AFTER:
+        return
+    worker = entries.get(link['worker'])
+    if (worker is None or helper_tabs._thread(worker) != link.get('worker_thread')
+            or not _reviewer_ready(link, entries)):
+        return
+    text = f"{UNDELIVERED_HEAD}A review request did not reach reviewer tab {link['reviewer']}: {BLOCKED_REASON} {UNDELIVERED_TAIL}"
+    if _send_worker(link, cap, snapshot, worker, text, 'Idle', send, clear, entries, delivery,
+                    kind=UNDELIVERED_SOURCE, notice=('reviewer_blocked', since), intent=('reviewer_blocked_sent', True),
+                    guarded_send=request_send, ready_state=status):
+        link['reviewer_blocked_sent'] = True
+
+
 def _prompt_kind(marker):
     return marker if isinstance(marker, str) else marker[0]  # old stores have no send time
 
@@ -2748,6 +2782,11 @@ UNDELIVERED_TAIL = ('The review is not approved: do not push, deploy or merge on
 DIALOG_STATES = ('Approval', 'Input needed')
 DIALOG_REASON = 'it waits on a dialog or an approval, so Tether cannot send the request.'
 DIALOG_FIELDS = ('reviewer_dialog', 'reviewer_dialog_sent')
+# A send that fails before the paste leaves no delivery error, so it was retried in silence for hours (B1688).
+BLOCKED_AFTER = 60  # seconds
+BLOCKED_REASON = ('each try failed for a minute, most likely because its input box holds unsent text. '
+                  'Tether keeps trying.')
+BLOCKED_FIELDS = ('reviewer_blocked', 'reviewer_blocked_sent')
 UNDELIVERED_PROMPT = re.compile(
     rf'{re.escape(UNDELIVERED_HEAD)}(?:Review request [0-9a-f]{{8}}|A review request) did not reach reviewer tab '
     rf'%[0-9]+: [^\r\n]* {re.escape(UNDELIVERED_TAIL)}')
@@ -2791,16 +2830,45 @@ def _stall_message(text):
     return STALL_PROMPT.fullmatch(text) or STALL_POINTER_PATTERN.fullmatch(text)
 
 
+def _request_label(request_id):
+    return f'{REQUEST_POINTER} Review id: {request_id}.'
+
+
 def track_delivery(entry, text, *, folder_note, prepare_draft=None):
     """Keep the request ID and prompt source when the review text moves to a file."""
     request = REQUEST_PATTERN.match(text)
     if request:
-        label = f'{REQUEST_POINTER} Review id: {request[1]}.'
+        label = _request_label(request[1])
     elif stall := _stall_message(text):
         label = f"{STALL_POINTER} Review id: {stall['request_id']}."
     else:
         label = REVIEW_POINTERS.get(_relay_source(text), '[Tether review]')
     return tracked_tether_delivery(entry, folder_note + text, label, 'review', prepare_draft=prepare_draft)
+
+
+def clear_unsent_request(entry, text):
+    """Before the review request `text` goes to an Antigravity tab, remove an older request for the same worker that
+    Tether pasted there and never sent, for example because a restart killed it before Enter (B1688)."""
+    if entry.get('agent') != 'antigravity' or not (worker := REQUEST_WORKER.match(text)):
+        return
+    if clear_own_agy_draft(entry, lambda rows, width: _own_request_draft(rows, width, worker[1])):
+        print(f'Cleared an unsent Tether review request in {entry["id"]}', file=sys.stderr, flush=True)
+
+
+def _own_request_draft(rows, width, worker):
+    """True only when agy's box shows exactly the file pointer of a review request that Tether wrote for `worker`: the
+    file is in Tether's own folder and holds the request with the id on the screen."""
+    shown = REQUEST_DRAFT.fullmatch(re.sub(r'\s', '', ''.join(rows)))
+    if not shown:
+        return False
+    name = shown[2]
+    path = (paths.CACHE / 'prompt-files' / name).absolute()
+    pointer = injected_prompts._pointer_line(str(path), _request_label(shown[1]))
+    if not agy_draft_is(rows, width, pointer):
+        return False
+    request = _relay_text(injected_prompts.prompt_file_text(name) or '')
+    found, owner = REQUEST_PATTERN.match(request), REQUEST_WORKER.match(request)
+    return bool(found and owner and found[1] == shown[1] and owner[1] == worker)
 
 
 def prompt_source(entry, record, text):
@@ -3257,7 +3325,8 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     summary = source == 'review-summary'
     stall_turn = source == 'review-stall'
     # The worker's reply to a dialog notice is not new work, but the work it finished before still waits (B1214).
-    dialog_turn = source == UNDELIVERED_SOURCE and link.get('reviewer_dialog_sent', False)
+    dialog_turn = source == UNDELIVERED_SOURCE and bool(link.get('reviewer_dialog_sent')
+                                                        or link.get('reviewer_blocked_sent'))
     if (queued_resend and source in ('user', 'tether', 'review-feedback') and not clipped
             and started_at is not None and finished_at is not None
             and finished_at >= started_at >= link.get('resend_at', float('inf'))):
@@ -3814,6 +3883,9 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         ready = reviewer_state == 'Idle' or (
             recovery is None and not link.get('named_paused')
             and reviewer_state == 'Working' and reviewer.get('agent') == 'claude')
+        if not ready and reviewer_state != 'Unavailable':
+            for field in BLOCKED_FIELDS:  # the reviewer moved on; a later failure starts a new minute
+                link.pop(field, None)
         if not ready or not clear(link['reviewer']) or recovery is not None and not reviewer.get('writable'):
             if recovery is not None and _scope_recovery_expired(cap):
                 _drop_scope_recovery(cap)
@@ -4040,7 +4112,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 # A named retry restarts a review only on a confirmed send.
                 delivered = bool(resend) and not (named or link.get('named_paused'))
             except (DraftError, RuntimeError):
-                pass
+                link.setdefault('reviewer_blocked', time.time())
             if resend and not delivered and 'delivery_error' not in link:
                 _cancel_send(link, delivery, intent)
         if not delivered and recovery is not None and _scope_recovery_expired(cap):
@@ -4087,7 +4159,7 @@ def _record_request(link, request):
                   'follow_up_folder', 'follow_up_git_dir',
                   'review_folder', 'review_git_dir',
                   'review_repo', 'review_commit', 'review_clean', 'empty_turn', 'held_work', 'named_paused', 'working_since',
-                  *SCOPE_RETRY_FIELDS):
+                  *BLOCKED_FIELDS, *SCOPE_RETRY_FIELDS):
         link.pop(field, None)
     link.update(request, seen_working=False, awaiting=True, reviewer_seen_working=False)
     link.pop('findings_open', None)  # B1267: this request carries the worker's answer to the findings
@@ -4385,6 +4457,9 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                     if current.get('reviewer_dialog') and updated.get('reviewer_dialog'):
                         _send_dialog_notice(updated, cap, snapshot, by_pane, fresh if fresh is not None else status,
                                             send, clear, delivery, request_send)
+                    if current.get('reviewer_blocked') and updated.get('reviewer_blocked'):
+                        _send_blocked_notice(updated, cap, snapshot, by_pane, fresh if fresh is not None else status,
+                                             send, clear, delivery, request_send)
                 if updated is not None and updated != current:
                     if not updated['seen_working']:
                         updated.pop('working_since', None)

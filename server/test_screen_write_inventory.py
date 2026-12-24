@@ -32,6 +32,7 @@ WRITES = {
     'terminal_input:antigravity_submit': ('C', 'Antigravity only.'),
     'terminal_input:answer_program': ('B', 'The shell message route reserves before refreshing shell identity.'),
     'terminal_input:clear_draft': ('A', '/clear-draft, /input-draft, /unqueue and Stop. Review cleanup inherits its B reservation.'),
+    'terminal_input:clear_own_agy_draft': ('B', 'review_send before delivery, Antigravity only.'),
     'terminal_input:choose_permissions_tab': ('A', '/key with permissionsTab, checks the dialog before each arrow.'),
     'terminal_input:close_agy_panel': ('C', 'Antigravity only.'),
     'terminal_input:close_info_panel': ('B', 'Inherits the submit reservation.'),
