@@ -3,6 +3,7 @@ alone only inside Codex's exact frame, with that blank last row, the cursor in t
 opens no menu. B1672: a last word "@file" or "$skill" gets a space, and the cursor must be past it. B1674: a "/command"
 gets one Enter, and only when the open menu selects that command or the command menu is closed. B1675: with a picture
 attached there is no hint row, so the last rows must be the status rows of the empty box. Text and pictures are pasted one part at a time.
+B1681: when Codex can read the terminal background it fills the box and draws no rules.
 Real captures: fixtures/codex_*_no_hint/."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from pathlib import Path
@@ -55,6 +56,17 @@ PICTURES = {
     'picture-long-120': (f'{PICTURE} ' + 'word ' * 239 + 'done.', ('[Image #1]',), 'word ' * 239 + 'done.'),
 }
 
+# Drafts in the filled box (B1681).
+FILLED = {
+    **{f'fill-one-row-{width}': 'Reply with OK.' for width in (120, 60, 40)},
+    **{f'fill-two-rows-{width}': DRAFTS['two-rows-120'] for width in (120, 60, 40)},
+    'fill-256-60': 'Reply with OK.',
+    'fill-lines-60': 'First line.\n\n  indented second line that is short\nlast line',
+    'fill-lookalike-60': MESSAGES['lookalike-60'],
+}
+FILLED_COMMANDS = {f'fill-command-args-{width}': '/rename probe name' for width in (120, 60, 40)}
+FILL = '\x1b[48;2;44;48;51m'
+
 
 # The empty box before each 60-column draft with a picture: its status rows must be the same.
 IDLE_60 = {name: 'picture-empty-60' for name in [*PICTURES, 'picture-wrap-60'] if name.endswith('-60')}
@@ -72,6 +84,8 @@ def width_of(name):
 
 
 def idle(version, name):
+    if name.startswith('fill-'):
+        return load(version, f'fill-empty-{width_of(name)}')
     if name in IDLE_60:
         return load(version, IDLE_60[name])
     return load(version, 'empty-120' if width_of(name) == 120 else 'wrapped-status-empty-60')
@@ -95,9 +109,12 @@ def mentions():
 
 
 def cursor(screen, width):
-    """The (column, row) after the last character of the framed draft, where a paste leaves the cursor."""
+    """The (column, row) after the last character of the draft, where a paste leaves the cursor."""
     lines = plain(screen)
-    row = rules(lines, width)[-1] - 1
+    if found := rules(lines, width):
+        row = found[-1] - 1
+    else:  # A filled box: the draft, a blank row, the status row.
+        row = max((index for index, line in enumerate(lines) if line.startswith('  probe-1 default')), default=2) - 2
     return terminal_input._terminal_columns(lines[row].rstrip()), row
 
 
@@ -108,7 +125,7 @@ class Screen(Pane):
         super().__init__(screen, width, typed)
         shown = typed or screen
         self.pastes = []
-        self.state = state or ((1, 1, *cursor(shown, width)) if rules(plain(shown), width) else (1, 1, 2, 0))
+        self.state = state or (1, 1, *cursor(shown, width))
 
     def __call__(self, command, **kwargs):
         result = super().__call__(command, **kwargs)
@@ -601,6 +618,81 @@ class CodexNoHintTest(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, 'cannot verify the Codex input box'):
                         terminal_input.prompt_draft(dict(CODEX, agent_version=version), Screen(empty, 120),
                                                     _blank_hint=True)
+
+    def test_each_real_draft_in_the_filled_box_gets_one_enter(self):
+        for version, name, screen, width in each(FILLED):
+            with self.subTest(version=version, name=name):
+                self.assertFalse(rules(plain(screen), width))
+                run = Screen(idle(version, name), width, screen)
+                terminal_input.submit(dict(CODEX, agent_version=version), FILLED[name], run)
+                self.assertEqual(run.pastes, [FILLED[name]])
+                self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def test_a_command_in_the_filled_box_gets_one_enter(self):
+        cases = [(name, message, name.replace('args-', 'args-after-')) for name, message in FILLED_COMMANDS.items()]
+        cases += [(f'command-fill-{width}', '/status', f'fill-command-panel-{width}') for width in (120, 60)]
+        for version in VERSIONS:
+            for name, message, after in cases:
+                with self.subTest(version=version, name=name):
+                    width = width_of(name)
+                    run = CommandScreen(load(version, f'fill-empty-{width}'), width, load(version, name),
+                                        load(version, after))
+                    terminal_input.submit(dict(CODEX, agent_version=version), message, run)
+                    self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def test_a_filled_box_that_is_not_exact_is_refused(self):
+        other = '\x1b[48;2;45;48;51m'
+        for version, name, screen, _ in each(['fill-one-row-120', 'fill-one-row-60', 'fill-one-row-40']):
+            rows = screen.split('\n')
+            draft = next(index for index, row in enumerate(plain(screen)) if row.startswith('›'))
+            status = rows[draft + 2]
+            self.assertTrue(rows[draft - 1].endswith(FILL))
+            self.assertEqual((rows[draft + 1], rows[-2:]), ('', ['', '']))
+            self.assertIn('\x1b[49m  ', status)
+            for label, changed in (
+                    ('no fill', [row.replace(FILL, '') for row in rows]),
+                    ('no fill above the draft', [*rows[:draft - 1], '', *rows[draft:]]),
+                    ('text above the draft', [*rows[:draft - 1], FILL + 'text', *rows[draft:]]),
+                    ('another fill above the draft', [*rows[:draft - 1], other, *rows[draft:]]),
+                    ('another fill in the draft', [*rows[:draft], rows[draft].replace('with', other + 'with' + FILL),
+                                                   *rows[draft + 1:]]),
+                    ('no fill below the draft', [*rows[:draft + 1], '\x1b[49m', *rows[draft + 2:]]),
+                    ('no blank row below the draft', [*rows[:draft + 1], *rows[draft + 2:], '']),
+                    ('a status row with the fill', [*rows[:draft + 2], status.replace('\x1b[49m', ''),
+                                                    *rows[draft + 3:]]),
+                    ('a status row with part of the fill', [
+                        *rows[:draft + 2], status.replace('\x1b[49m  ', '  \x1b[49m'), *rows[draft + 3:]]),
+                    ('an unknown status row', [*rows[:draft + 2], '\x1b[49m  ctrl+c again to quit', *rows[draft + 3:]]),
+                    ('an unknown last row', [*rows[:-2], '  ctrl+c again to quit', '']),
+                    ('a menu that Tether does not know', [*rows[:draft - 2], '  a menu row', *rows[draft - 1:]])):
+                with self.subTest(version=version, name=name, label=label):
+                    self.assertNotEqual(changed, rows)
+                    self.refuse(version, name, '\n'.join(changed), FILLED[name])
+            column, row = cursor(screen, width_of(name))
+            for state in ((0, 1, column, row), (1, 0, column, row), (1, 1, column, row - 1), (1, 1, column, row + 1),
+                          (1, 1, 8, row)):
+                with self.subTest(version=version, name=name, state=state):
+                    self.refuse(version, name, screen, FILLED[name], state)
+
+    def test_a_typed_status_row_does_not_end_the_filled_box(self):
+        for version, name, screen, width in each(['fill-lookalike-60']):
+            with self.subTest(version=version):
+                draft = terminal_input.prompt_draft(dict(CODEX, agent_version=version), Screen(screen, width),
+                                                    _blank_hint=True)
+                self.assertIn('probe-1 default · /tmp/wsample00', draft[-1])
+                self.refuse(version, name, screen, 'Reply OK.')
+
+    def test_a_filled_box_that_reaches_the_last_row_is_refused(self):
+        for version, name, screen, _ in each(['fill-one-row-60']):
+            with self.subTest(version=version):
+                self.refuse(version, name, screen[:screen.index('\x1b[49m  ')], FILLED[name])
+
+    def test_a_closed_command_menu_in_the_filled_box_is_refused(self):
+        for version in VERSIONS:
+            for width in (120, 60):
+                with self.subTest(version=version, width=width):
+                    screen = load(version, f'command-fill-{width}')
+                    self.refuse(version, f'fill-empty-{width}', screen.replace('/status ', '/statusline '), '/status')
 
 
 if __name__ == '__main__':

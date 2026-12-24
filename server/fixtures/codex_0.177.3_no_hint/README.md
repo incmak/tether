@@ -22,6 +22,11 @@ on the screen. The files keep that blank last row, so do not strip their end.
 - `command-values`: `/raw on` before Enter, with Codex's menu of argument values open.
 - `command-fill`: `/status` when Codex knows the terminal's background. The selected row has a fill, and the box has no
   rules.
+- `fill-*`: the filled box (B1681). Codex fills the box, with one blank row above and below the draft, and draws no
+  rules when it can read the terminal's background. `fill-empty` is the empty box, `fill-256` has 256 colors, `fill-lines`
+  has a blank row in the draft, and `fill-lookalike` ends in a typed rule and status row. `fill-command-args` is
+  `/rename probe name` before Enter, and `fill-command-args-after` the box after it. `fill-command-panel` is the panel of
+  `/status`.
 - `command-permissions`: `/permissions` before Enter.
 - `command-panel`, `command-permissions-panel`: after Enter, a panel takes the place of the composer.
 - `command-unknown-after`: after Enter on `/foo bar`, Codex puts the text back.

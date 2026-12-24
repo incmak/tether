@@ -5200,9 +5200,11 @@ class _DraftRows(list):
 
 
 _CODEX_WARNINGS_ONLY = re.compile(r'^\s+⚠ \d+ (?:warnings? · f2 to view|· f2)$')
-_CODEX_STYLED_HINT = re.compile(r'\x1b\[(?:\d+;)*1(?:;\d+)*m(?:\?|←|tab|f2)\x1b\[')
-_CODEX_STYLED_PROMPT = re.compile(r'^\x1b\[1m(?:\x1b\[[0-9;]*m)*›\x1b\[0m ')
-_CODEX_HIDDEN_ROWS = re.compile(r'\x1b\[(?:\d+;)*2(?:;\d+)*m([↑↓])(?:\x1b\[[0-9;]*m)?\s*$')
+# When Codex knows the terminal's colors, tmux writes each text color and fill as its own code after bold, dim or reset.
+_SGR_COLOURS = r'(?:\x1b\[[34]8;(?:5;\d+|2;\d+;\d+;\d+)m)*'
+_CODEX_STYLED_HINT = re.compile(r'\x1b\[(?:\d+;)*1(?:;\d+)*m' + _SGR_COLOURS + r'(?:\?|←|tab|f2)\x1b\[')
+_CODEX_STYLED_PROMPT = re.compile(r'^\x1b\[1m(?:\x1b\[[0-9;]*m)*›\x1b\[0m' + _SGR_COLOURS + ' ')
+_CODEX_HIDDEN_ROWS = re.compile(r'\x1b\[(?:\d+;)*2(?:;\d+)*m([↑↓])(?:\x1b\[[0-9;]*m)?' + _SGR_COLOURS + r'\s*$')
 
 # Codex 0.177.3 and 0.180.0 take Enter while they start: they hold the message in the box, show this hint and send it
 # once when startup ends (rust-v0.177.3 startup_draft_input.rs, chatwidget/startup_submission.rs; B1364).
@@ -5278,7 +5280,8 @@ def _codex_menu_choice(lines, styled, top):
 
 
 # The last row of a panel that took the place of the composer: "/status", "/permissions", "/skills".
-_CODEX_PANEL_LEGEND = re.compile(r'\x1b\[(?:0;)?1mesc\x1b\[0;2m (?:back|close)(?:\x1b\[0m)?$')
+_CODEX_PANEL_LEGEND = re.compile(r'\x1b\[(?:0;)?1m' + _SGR_COLOURS + r'esc\x1b\[0;2m' + _SGR_COLOURS
+                                 + r' (?:back|close)(?:\x1b\[0m)?' + _SGR_COLOURS + '$')
 
 
 def _codex_panel_open(lines, styled, start, width):
@@ -5322,6 +5325,53 @@ def _codex_menu_ready(lines, styled, start, end, menu, cursor):
         choice is not None and not choice.startswith('/') and choice == (typed[-1].split() or [''])[-1])
 
 
+def _row_fills(styled):
+    """For each styled row: the fill colors under its characters, and the fill at its end. SGR state crosses rows, and
+    tmux leaves out the spaces at the end of a row, so a blank filled row has no characters."""
+    fill, rows = None, []
+    for row in styled:
+        under = set()
+        for part in re.split(r'(\x1b\[[0-9;]*m)', row):
+            if ANSI_SGR.fullmatch(part):
+                codes = [int(code or 0) for code in part[2:-1].split(';')]
+                at = 0
+                while at < len(codes):
+                    code, size = codes[at], 1
+                    if code in (38, 48, 58) and at + 1 < len(codes):
+                        size = {5: 3, 2: 5}.get(codes[at + 1], 2)
+                    if code in (0, 49):
+                        fill = None
+                    elif code == 48 or 40 <= code <= 47 or 100 <= code <= 107:
+                        fill = tuple(codes[at:at + size])
+                    at += size
+            elif part:
+                under.add(fill)
+        rows.append((under, fill))
+    return rows
+
+
+def _codex_fill_frame(lines, styled, start):
+    """The (top, bottom) blank padding rows of the composer that Codex fills when it can read the terminal background
+    (B1681; user_message_style in chat_composer.rs of 0.177.3 and 0.180.0), or (). One fill must cover the row above
+    the prompt marker and every row down to the status row, which starts without it. Typed text cannot set a fill, so
+    a typed status row cannot end the box."""
+    rows = _row_fills(styled)
+    fill = rows[start - 1][1] if start else None
+    if fill is None or fill[0] != 48 or lines[start - 1].strip():
+        return ()
+    status = next((index for index in range(start, len(lines))
+                   if rows[index] != ({fill} if lines[index] else set(), fill)), None)
+    if status is None or status < start + 2 or rows[status][0] != {None} or lines[status - 1].strip():
+        return ()
+    return start - 1, status - 1
+
+
+def _codex_draft_frame(lines, styled, start, width):
+    """codex_frame_state, or the filled box (_codex_fill_frame) when no rule touches the composer."""
+    frame = codex_frame_state(lines, start, width)
+    return _codex_fill_frame(lines, styled, start) if frame == () else frame
+
+
 def _codex_status_block(lines, start, end, idle_status):
     """The status rows below a framed draft when no hint is on the screen, else None. The footer's last row is blank, or
     with a picture attached Codex leaves that row out (B1675, footer rows in composer_layout.rs of 0.177.3 and 0.180.0).
@@ -5336,21 +5386,21 @@ def _codex_status_block(lines, start, end, idle_status):
     return None
 
 
-def _codex_blank_hint(lines, styled, start, frame, cursor, menu=True, idle_status=None):
-    """True when the status block alone proves the box (B1669): Codex 0.177.3 and 0.180.0 leave the hint row blank for
-    a draft in an idle tab with no warnings. cursor: from _capture_with_cursor, so the last row of the screen is
-    the hint row, and a hint ("ctrl+c again to quit", "reverse-i-search:") would fill it. A draft with a picture has
-    no hint row (_codex_status_block). Codex indents typed rows, so they cannot close the frame. An open menu blanks
-    the hint too, and a short pane can hide the menu, so the cursor must be in or after the draft's last word.
-    menu (codex_send_menu): with 'after-space' that word can open a menu, so the cursor must be past it, or the draft
-    must be a pasted-text label. A "/command" can have its own menu open (_codex_menu_ready)."""
+def _codex_blank_hint(lines, styled, start, frame, cursor, width, menu=True, idle_status=None):
+    """True when the status block alone proves the box (B1669): Codex 0.177.3 and 0.180.0 leave the hint row blank for a
+    draft in an idle tab with no warnings. frame: from _codex_draft_frame. cursor: from _capture_with_cursor, so the
+    last row of the screen is the hint row, and a hint ("ctrl+c again to quit", "reverse-i-search:") would fill it. A
+    draft with a picture has no hint row (_codex_status_block). Codex indents typed rows, so they cannot close the
+    frame. An open menu blanks the hint too, and a short pane can hide the menu, so the cursor must be in or after the
+    draft's last word. menu (codex_send_menu): with 'after-space' that word can open a menu, so the cursor must be past
+    it, or the draft must be a pasted-text label. A "/command" can have its own menu open (_codex_menu_ready)."""
     top, end = frame
     below = _codex_status_block(lines, start, end, idle_status)
     before = lines[end - 1].rstrip()
     if menu != 'after-space' or _CODEX_PASTE_LABEL_END.search(before):
         before = re.sub(r'\S+$', '', before)  # The last row, up to its last word.
     elif not before and (lines[end - 1].rstrip(' ') or codex_wrap._display_width(lines[end - 2].rstrip())
-                         >= codex_wrap._display_width(lines[end]) - 1):
+                         >= width - 1):
         # The word fills the row above, or a wide space (U+3000) after it wrapped, so the start of this row is still
         # the end of the word.
         before = '  '
@@ -5367,10 +5417,10 @@ def _codex_blank_hint(lines, styled, start, frame, cursor, menu=True, idle_statu
 
 def _codex_draft_end(lines, styled, start, *, read_only=False, width=None, cursor=None, menu=False, idle_status=None):
     # The blank just above the contiguous footer is outside the composer. Earlier blank rows are content.
-    frame = codex_frame_state(lines, start, width)
+    frame = _codex_draft_frame(lines, styled, start, width)
     if frame is None:
         return None
-    if frame and _codex_blank_hint(lines, styled, start, frame, cursor, menu, idle_status):
+    if frame and _codex_blank_hint(lines, styled, start, frame, cursor, width, menu, idle_status):
         return frame[1]
     lines = codex_unframed(lines, start, width)
     last = next((index for index in range(len(lines) - 1, start, -1) if lines[index].strip()), start)
@@ -5583,18 +5633,19 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
         # A draft row that starts with a box character would otherwise end the draft early (B572).
         raise UnverifiedBox('Cannot verify the Claude input box on screen. '
                             'Open the pane in Terminals to see what it shows.')
-    frame = codex_frame_state(lines, start, pane_width) if agent == 'codex' else ()
+    frame = _codex_draft_frame(lines, styled.split('\n'), start, pane_width) if agent == 'codex' else ()
     if frame is None or (frame and pane_width is None and (exact or not read_only)):
         # A rule that is not the exact frame, or a frame without the measured pane width: refuse before any
         # legacy or narrow fallback reads it (B1323). An exact read decides a close, which ends the pane.
         raise _unverified_restart_prompt(entry, **({} if read_only else {'action': 'use the draft'}))
     if menu in ('command', 'arguments') and lines[start][1:].lstrip().startswith('/') and not _codex_menu_ready(
-            lines, styled.split('\n'), start, _codex_composer_end(lines, start, pane_width), menu, cursor):
+            lines, styled.split('\n'), start, frame[1] if frame else _codex_composer_end(lines, start, pane_width),
+            menu, cursor):
         raise _unverified_restart_prompt(entry, action='use the draft')  # Enter could run another command.
     if (verified_box or raw_codex) and agent == 'codex':
         if codex_composer_row(lines, pane_width) != start and not (
-                menu and frame and _codex_blank_hint(lines, styled.split('\n'), start, frame, cursor, menu,
-                                                     entry.get('codex_idle_status'))):
+                menu and frame and _codex_blank_hint(lines, styled.split('\n'), start, frame, cursor, pane_width,
+                                                     menu, entry.get('codex_idle_status'))):
             raise _unverified_restart_prompt(entry)
         if raw_codex:
             return codex_draft_rows(entry, styled, lines, start, raw=True, width=pane_width)
