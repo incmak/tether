@@ -15,6 +15,7 @@ BOX = '──────────\n❯\n──────────'
 REAL_DROP = terminal.drop_double_escape
 SCREENS = Path(__file__).with_name('fixtures') / 'claude_2.1.337_screen_keys'
 REPLY = SCREENS.with_name('claude_2.1.358_reply_text')
+FOCUS = SCREENS.with_name('claude_2.1.358_stop_focus')
 
 
 class StopTurnTests(unittest.TestCase):
@@ -412,6 +413,119 @@ class ReplyTextStopTests(unittest.TestCase):
         for path in paths:
             with self.subTest(path=path.name):
                 self.assertIsNone(self.keys(path.read_text()))
+
+
+class FooterFocusStopTests(unittest.TestCase):
+    """B1700: with the tasks pill or an agent bar row focused, Escape only leaves it and the turn runs on.
+    Real 2.1.358 captures."""
+    THREAD = ReplyTextStopTests.THREAD
+
+    def setUp(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        registry = folder / '42.json'
+        registry.write_text(json.dumps({'pid': 42, 'sessionId': self.THREAD, 'status': 'busy'}))
+        self.entry = {'id': '%stop', 'agent': 'claude', 'thread': self.THREAD, 'registry': str(registry)}
+        self.enterContext(patch.object(terminal, 'verify'))
+        self.enterContext(patch.object(terminal, '_escape_seen', {}))
+
+    def frame(self, name, folder=FOCUS):
+        return (folder / (name + '.ansi')).read_text()
+
+    def stop(self, *screens, redraws=0):
+        """Press Stop. screens: the frame before any key, then after each Escape, which Claude draws `redraws` waits
+        later. Returns (frame shown when each Escape went out, the result or None for a refusal)."""
+        shown, waits, sent = [0], [0], []
+
+        def sleep(_):
+            if waits[0]:
+                waits[0] -= 1
+                shown[0] += not waits[0]
+
+        def run(args, **_kwargs):
+            if 'send-keys' in args:
+                self.assertEqual(args[-1], 'Escape')
+                sent.append(shown[0])
+                if shown[0] + 1 < len(screens):
+                    waits[0] = redraws + 1
+            return subprocess.CompletedProcess([], 0, stdout='')
+
+        def capture(*_args, styled=False, **_kwargs):
+            return screens[shown[0]] if styled else terminal.ANSI_SGR.sub('', screens[shown[0]])
+
+        with patch.object(terminal, 'capture', side_effect=capture):
+            try:
+                return sent, terminal.stop_turn(self.entry, run=run, sleep=sleep, require_working=True)
+            except terminal.ScreenPromptChanged:
+                return sent, None
+
+    def test_stop_leaves_the_control_then_interrupts(self):
+        for focused, left in (('pill_120', 'pill_left_120'), ('pill_60', 'pill_left_120'), ('pill_48', 'pill_left_48'),
+                              ('main_row_120', 'row_left_120'), ('agent_row_120', 'row_left_120'),
+                              ('agent_row_48', 'row_left_48'), ('draft_pill_120', 'draft_left_120'),
+                              ('draft_pill_48', 'draft_left_48')):
+            for redraws in (0, 9):  # 9 waits: 2 s, as a loaded server took. The second Escape needs the new frame.
+                with self.subTest(focused=focused, redraws=redraws):
+                    terminal._escape_seen.clear()
+                    sent, result = self.stop(self.frame(focused), self.frame(left), self.frame('pill_interrupted_120'),
+                                             redraws=redraws)
+                    self.assertEqual(sent, [0, 1])
+                    self.assertEqual(result, {'restored': ''})
+
+    def test_a_plain_working_screen_still_gets_one_escape(self):
+        for name in ('pill_left_120', 'pill_left_48', 'row_left_120', 'row_left_48', 'draft_left_120', 'draft_left_48'):
+            with self.subTest(name=name):
+                terminal._escape_seen.clear()
+                self.assertEqual(self.stop(self.frame(name), self.frame('pill_interrupted_120'))[0], [0])
+
+    def test_reply_text_can_start_while_the_control_closes(self):
+        self.assertEqual(self.stop(self.frame('pill_120'), self.frame('text_120', REPLY),
+                                   self.frame('ended_120', REPLY)), ([0, 1], {'restored': ''}))
+
+    def test_a_control_that_stays_is_not_a_stop(self):
+        for name in ('pill_120', 'draft_pill_48', 'agent_row_48'):
+            with self.subTest(name=name):
+                self.assertEqual(self.stop(self.frame(name)), ([0], None))
+
+    def test_a_turn_that_ends_meanwhile_gets_no_second_escape(self):
+        for ended in (self.frame('pill_interrupted_120'), self.frame('ended_120', REPLY), self.frame('prompt_120', REPLY)):
+            self.assertEqual(self.stop(self.frame('pill_120'), ended), ([0], None))
+
+    def test_the_agent_view_gets_no_key(self):
+        # There the next Escape stops the agent on screen, not this turn.
+        for name in ('agent_view_120', 'agent_view_48'):
+            with self.subTest(name=name):
+                self.assertEqual(self.stop(self.frame(name)), ([], None))
+
+    def test_a_recent_escape_is_not_sent_again_before_the_redraw(self):
+        frames = [self.frame(name) for name in ('pill_120', 'pill_left_120', 'pill_interrupted_120')]
+        with patch.object(terminal, 'drop_double_escape', return_value=True):
+            self.assertEqual(self.stop(frames[0]), ([], None))
+            with patch.object(terminal, 'claude_footer_focus', side_effect=['pill', '']):
+                self.assertEqual(self.stop(*frames[1:]), ([0], {'restored': ''}))
+
+    def test_a_prompt_restored_after_a_selected_row_is_returned(self):
+        restored = self.frame('pill_interrupted_120').split('\n')
+        row = max(i for i, line in enumerate(restored) if terminal.ANSI_SGR.sub('', line).startswith('❯'))
+        restored[row] = '❯\xa0write about rivers'
+        with patch.object(terminal, 'claude_draft_text', return_value='write about rivers'), \
+                patch.object(terminal, 'clear_draft') as clear:
+            sent, result = self.stop(self.frame('main_row_120'), self.frame('row_left_120'), '\n'.join(restored))
+        self.assertEqual((sent, result), ([0, 1], {'restored': 'write about rivers'}))
+        clear.assert_called_once()
+
+    def test_focus_is_read_only_from_claudes_own_footer_rows(self):
+        for name, focus in (('pill_48', 'pill'), ('draft_pill_120', 'pill'), ('main_row_120', 'row'),
+                            ('agent_row_48', 'row'), ('agent_view_48', 'agent view'), ('pill_left_120', ''),
+                            ('draft_left_48', ''), ('row_left_48', '')):
+            with self.subTest(name=name):
+                self.assertEqual(terminal.claude_footer_focus(self.frame(name)), focus)
+        frame = self.frame('draft_left_120')
+        status = frame.replace('Haiku 5.5', '\x1b[7mHaiku 5.5 · enter to view\x1b[0m')  # the user's own status line
+        self.assertNotEqual(status, frame)
+        self.assertEqual(terminal.claude_footer_focus(status), '')
+        colour = frame.replace('\x1b[38;5;44m1 shell', '\x1b[38;5;7m1 shell')  # colour 7, not reverse video
+        self.assertNotEqual(colour, frame)
+        self.assertEqual(terminal.claude_footer_focus(colour), '')
 
 
 if __name__ == '__main__':

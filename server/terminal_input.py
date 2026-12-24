@@ -4111,6 +4111,26 @@ def claude_stop_frame(styled):
     return '\n'.join(rows)
 
 
+REVERSE_VIDEO = re.compile(r'\x1b\[(?:\d;)*7(?:;\d)*m')
+
+
+def claude_footer_focus(styled):
+    """'pill', 'row' or 'agent view' when a control under Claude's input box has the keys, so that Escape only leaves
+    it (B1700). '' when the input box has them.
+    Claude draws the focused tasks pill in reverse video. Its text alone is not enough: a draft hides "enter to view
+    tasks" and a narrow pane cuts it. A selected agent bar row starts with "❯". In the agent view "main" is hollow."""
+    rows = styled.splitlines()
+    plain = [ANSI_SGR.sub('', row).rstrip() for row in rows]
+    rule = next((i for i in reversed(range(len(rows))) if plain[i].startswith('─')), len(rows))
+    below = list(zip(rows, plain))[rule + 1:]
+    if any(re.match(r'❯ [●◯] ', text) for _, text in below):
+        return 'agent view' if any(re.fullmatch(r'(?:❯| ) ◯ main', text) for _, text in below) else 'row'
+    if any(text.startswith(('  ⏵', '  ⏸')) and (' · enter to view' in text or REVERSE_VIDEO.search(row))
+           for row, text in below):
+        return 'pill'
+    return ''
+
+
 def claude_replying(entry, styled, run=subprocess.run):
     """Whether Claude writes reply text now, when no spinner row shows it (B1290). Only Stop asks, just before Escape.
     Two sources must agree. The screen: the verified prompt footer, so the agent bar, the tasks pill or a dialog that
@@ -6353,6 +6373,28 @@ def stop_antigravity(entry, run=subprocess.run, *, turn=None):
     return {}
 
 
+def _require_claude_turn(entry, frame, run):
+    """Refuse unless this frame shows a running turn that Escape can interrupt."""
+    # A ✦ card can stay on screen while Claude works; Escape still interrupts the turn there.
+    kind, _ = screen_key_prompt(entry, frame, run)
+    frame = claude_stop_frame(frame)
+    if kind or not (claude_screen_working(prompt_actions.plain(frame), frame) or claude_replying(entry, frame, run)):
+        raise ScreenPromptChanged(entry)
+
+
+def _leave_claude_footer(entry, run, sleep, *, pressed):
+    """Escape out of the tasks pill or the agent bar, and return once a new frame shows the turn still running with
+    the keys back in the input box. pressed: an Escape went out just now, so only wait for its redraw."""
+    if not pressed:
+        run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'], check=True, capture_output=True, timeout=5)
+    for _ in range(20):  # a loaded server took 1.8 s to redraw
+        sleep(.2)
+        frame = capture(entry, run, styled=True)
+        if not claude_footer_focus(frame):
+            return _require_claude_turn(entry, frame, run)
+    raise ScreenPromptChanged(entry)
+
+
 def stop_turn(entry, run=subprocess.run, sleep=time.sleep, *, require_working=False):
     """Interrupt Claude and return text it restores into a previously empty input."""
     if entry.get('agent') != 'claude':
@@ -6367,12 +6409,16 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep, *, require_working=Fa
         prompt_after = _claude_transcript_mark(entry)
         if require_working:
             frame = capture(entry, run, styled=True)
-            # A ✦ card can stay on screen while Claude works; Escape still interrupts the turn there.
-            kind, _ = screen_key_prompt(entry, frame, run)
-            frame = claude_stop_frame(frame)
-            if kind or not (claude_screen_working(prompt_actions.plain(frame), frame)
-                            or claude_replying(entry, frame, run)):
-                raise ScreenPromptChanged(entry)
+            _require_claude_turn(entry, frame, run)
+            if focus := claude_footer_focus(frame):
+                if focus == 'agent view':  # the next Escape would stop the agent on screen, not this turn
+                    raise ScreenPromptChanged(entry)
+                _leave_claude_footer(entry, run, sleep, pressed=duplicate)
+                duplicate = False
+                try:  # a selected "❯ ● main" row reads as the input box, so read the draft again
+                    before = [line for line in prompt_draft(entry, run) if line]
+                except RuntimeError:
+                    before = None
         if duplicate:
             return {'restored': ''}
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'],
