@@ -88,6 +88,16 @@ class HeaderTests(MessageHandler, unittest.TestCase):
                          'choose;dur=125.000, status;dur=250.000, lock;dur=375.000, submit;dur=500.000, '
                          'other;dur=125.000, total;dur=1375.000')
 
+    def test_only_a_send_after_enter_says_delivery_unconfirmed(self):
+        """B1619: the chat checks its transcript for this code. A refusal before Enter must keep its Retry."""
+        for error, code in ((terminal_input.DeliveryUncertain(), 'delivery-unconfirmed'),
+                            (terminal_input.DeliveryUncertain(terminal_input.DeliveryUncertain.HANDOFF_MESSAGE), 'delivery-unconfirmed'),
+                            (terminal_input.DraftUnverified(), 'draft-unverified'),
+                            (terminal_input.DraftError('There is an unsent draft.'), None), (RuntimeError('No pane.'), None)):
+            with self.subTest(error=error), patch.object(server, 'send_text', side_effect=error), redirect_stderr(io.StringIO()):
+                status, _, body = self.post('message', message='test')
+                self.assertEqual((status, body.get('code'), body['error']), (503, code, str(error)))
+
     def test_a_message_is_an_open_send_until_it_ends_and_settles(self):
         """B1625: a page that lost the reply must not say "Not sent" while the send waits for the lock."""
         now = Clock()
