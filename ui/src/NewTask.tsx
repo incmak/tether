@@ -184,7 +184,8 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
   const canContext = kind !== 'session' && agentPane && !!pane?.thread && UUID.test(pane.thread)
   const canReview = kind !== 'session' && agentPane && !!pane?.writable && !vertexPane
   const canReviewNew = canReview && canContext
-  const canAttach = kind !== 'session' && !!pane
+  // The server saves a file only for a tab with a running agent that takes input.
+  const canAttach = kind !== 'session' && agentPane && !!pane?.writable
   // "@" and "/" offer what the chosen agent has in this tab's folder. Another folder has other files and commands.
   const suggestPane = useMemo(() => canAttach && pane && folder === null ? { ...pane, agent: worker } : undefined, [canAttach, pane, folder, worker])
   const suggestAgent = worker === pane?.agent ? undefined : worker
@@ -339,7 +340,7 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
       <div className="task-field">
         <textarea ref={field} value={shell ? '' : text} rows={3} maxLength={20000} readOnly={listening || transcribing || pending} disabled={shell} aria-label={kind === 'tab' ? 'Task' : 'First task'} placeholder={placeholder}
           onChange={event => { setText(event.target.value); setError(''); dictation.setError('') }}
-          onPaste={event => { if (event.clipboardData.files.length) { event.preventDefault(); if (!canAttach) setError('Attach files after the session starts.'); else if (!pending) void attach(Array.from(event.clipboardData.files)) } }}
+          onPaste={event => { if (event.clipboardData.files.length) { event.preventDefault(); if (!canAttach) setError(kind === 'session' ? 'Attach files after the session starts.' : 'Attach files from a tab with a running agent.'); else if (!pending) void attach(Array.from(event.clipboardData.files)) } }}
           onKeyDown={event => {
             if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); void create() }
             else if (!event.nativeEvent.isComposing && suggest.current?.key(event)) { event.preventDefault(); event.stopPropagation() }

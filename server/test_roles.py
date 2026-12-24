@@ -231,7 +231,8 @@ class WriteTests(Base):
         self.assertIn('--signin google --model gemini-4-neon-high ', codex_level.rules({'level': 3, 'source': 'global'}))
         self.assertEqual(codex_level.read_run(), {'model': 'gpt-a', 'effort': 'high', 'fast': True})
         for value in (choice('antigravity', 'gemini-key', fast=False), choice('antigravity', 'vertex', fast=False),
-                      choice('antigravity', 'google', 'gemini-9', fast=False), choice('claude', fast=False)):
+                      choice('antigravity', 'google', 'gemini-9', fast=False), choice('claude', fast=False),
+                      choice('antigravity', 'auto', fast=False), choice('antigravity', 'google', fast='yes')):
             with self.subTest(value=value), self.assertRaises(roles.RoleError):
                 roles.set_role('lane', value)
         roles.set_role('lane', choice('codex', model='gpt-a', effort='low', fast=False))

@@ -171,7 +171,7 @@ def label(level):
 
 
 def _agy(text):
-    return text.replace('Codex', 'Antigravity')
+    return text.replace('a Codex', 'an Antigravity').replace('Codex', 'Antigravity')
 
 
 def _agy_rules(resolved, choice, agent):
@@ -180,7 +180,7 @@ def _agy_rules(resolved, choice, agent):
     where = 'for this project' if resolved['source'] == 'project' else 'for all projects'
     lines = [f'Implementer lane level {level} of {len(LEVELS) - 1} ({_agy(LEVELS[level][0])}), with Antigravity, '
              f'set by the user {where}.']
-    if level and agent == 'antigravity':
+    if agent == 'antigravity':
         # Each helper tab gets these rules too: without this line it would start helpers of its own, without end.
         return '\n'.join([*lines, 'You are the lane agent. Do your task yourself. Do not start other Antigravity tabs for it.'])
     lines.append(_agy(RULES[level]))

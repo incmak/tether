@@ -197,7 +197,7 @@ class AntigravityLane(Base):
             self.assertIn(f'Implementer lane level {level} of 5', text)
             self.assertIn('start --agent antigravity --signin google --effort high ', text)
             self.assertEqual('stay with you' in text, level < 5)
-            for word in ('codex-lane', 'codex exec', 'Codex level', '-m '):
+            for word in ('codex-lane', 'codex exec', 'Codex level', '-m ', 'a Antigravity'):
                 self.assertNotIn(word, text)
         off = codex_level.rules({'level': 0, 'source': 'global'})
         self.assertIn('Do not use Antigravity.', off)
@@ -208,6 +208,8 @@ class AntigravityLane(Base):
         text = codex_level.rules({'level': 5, 'source': 'global'}, 'antigravity')
         self.assertIn('Do not start other Antigravity tabs', text)
         self.assertNotIn('--agent antigravity', text)
+        off = codex_level.rules({'level': 0, 'source': 'global'}, 'antigravity')
+        self.assertNotIn('Do not use Antigravity', off)
 
     def test_a_bad_store_never_reaches_the_command(self):
         self.store({'agent': 'antigravity', 'model': 'x', 'effort': '; rm', 'launch': 'x; rm'})

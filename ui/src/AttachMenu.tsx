@@ -148,7 +148,7 @@ export function useAttachMenu({ disabled, attach, setError, insertTrigger, onToo
       }}><Plus size={21} /></button>
     {menu && <div className="attach-layer" popover="manual" ref={layer} onTouchStart={event => event.stopPropagation()}><div className="attach-backdrop" aria-hidden="true" onClick={() => setMenu(false)} /><div id={menuId} className="attach-menu" role="menu" aria-label="Add to message" onKeyDown={menuKey}>
       <span className="attach-grip" aria-hidden="true" />
-      <div className="attach-head" role="none"><button role="menuitem" type="button" tabIndex={-1} className="icon-button" aria-label="Close" onClick={closeMenu}><X size={22} /></button><h2 aria-hidden="true">Add to message</h2></div>
+      <div className="attach-head" role="none"><button role="menuitem" type="button" tabIndex={-1} className="icon-button" aria-label="Close" onClick={closeMenu}><X size={22} /></button><strong aria-hidden="true">Add to message</strong></div>
       <div className="attach-tiles" role="group" aria-label="Photos and files">
         <button role="menuitem" type="button" tabIndex={-1} onClick={() => { closeMenu(); camera.current?.click() }}><span><Camera size={24} /></span>Camera</button>
         <button role="menuitem" type="button" tabIndex={-1} onClick={() => { closeMenu(); photos.current?.click() }}><span><ImagePlus size={24} /></span>Photos</button>

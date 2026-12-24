@@ -219,12 +219,12 @@ def disabled_agents():
 
 def signin_disabled_reason(role, agent, signin):
     """Why this role cannot launch on this (agent, signin) yet, or None when allowed."""
-    if signin == 'auto':
-        return None
     if agent == 'antigravity' and signin == antigravity_provider.VERTEX and role != 'test':
         return antigravity_provider.VERTEX_TEST_ONLY
     if role == 'lane' and agent == 'antigravity' and signin != 'google':
-        return LANE_GOOGLE_ONLY
+        return LANE_GOOGLE_ONLY  # 'auto' too: it could mean the Gemini key
+    if signin == 'auto':
+        return None
     if role in TIERS and is_paid(agent, signin):
         return REVIEWER_FREE_ONLY
     return None
@@ -526,6 +526,8 @@ def _check(role, choice):
         raise RoleError(400, 'That agent cannot do this job.')
     if not isinstance(choice['paid'], bool):
         raise RoleError(400, 'Paid must be on or off.')
+    if role == 'lane' and not isinstance(choice['fast'], bool):
+        raise RoleError(400, 'Fast must be on or off.')
     if signin != 'auto' and signin not in SIGNINS.get(agent, ()):
         raise RoleError(400, 'That sign-in does not belong to this agent.')
     if role == 'background' and (signin != 'auto' or choice['paid']):
