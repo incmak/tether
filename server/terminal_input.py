@@ -4797,9 +4797,11 @@ CODEX_STATUS_START = re.compile(r'^(?:' + codex_efforts.MODEL_NAME + r'|[A-Za-z]
                                 r'(?:\s+(?:default|' + codex_efforts.PATTERN + r'))?'
                                 r'(?:\s+(?:fast|ultrafast))?\s+·(?:\s|$)', re.I)
 CODEX_FOOTER_INDENT = re.compile(r'^  \S')
+# One space can be all that separates the hint from the warnings: in 40 columns "← for agents ⚠ 1 warning · f2 to view"
+# fills the row (rust-v0.177.3 passive_hints.rs, Row::width; fixtures codex_*_one_space/; B1679).
 CODEX_HINT = r'(?:\?\s+for\s+shortcuts|←\s+for\s+agents)'
 CODEX_HINT_ROW = re.compile(rf'^{CODEX_HINT}(?:\s+·\s+{CODEX_HINT})*'
-                            r'(?:\s{2,}⚠\s+\d+\s+(?:warnings?\s+·\s+f2\s+to\s+view|·\s+f2))?$')
+                            r'(?:\s+⚠\s+\d+\s+(?:warnings?\s+·\s+f2\s+to\s+view|·\s+f2))?$')
 
 
 def codex_input_box(lines, start, end, *, slash_menu=False, width=None):
