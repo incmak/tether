@@ -98,6 +98,8 @@ class PaneGuardTests(unittest.TestCase):
                 handle = self.register()
                 epoch = self.store.epoch(ENTRY['id'])
                 if reason == 'spinner':
+                    # B1678: a spinner closes a card only after its own dialog was on screen.
+                    self.store.attention(ENTRY, dialog=True, screen_at=self.now)
                     self.now += 2
                     self.assertIsNotNone(self.store.attention(ENTRY, spinner=True, screen_at=self.now))
                     self.now += 1
