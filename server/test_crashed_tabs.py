@@ -18,7 +18,7 @@ SHELL = {1: (0, 'tmux'), 200: (1, 'zsh')}
 
 
 def row(pane='%20', pid=200, dead=0, command='zsh', sleep='', name='B9 fix', **record):
-    record = {'owner_pane': '%7', 'sent_at': 1, **record}
+    record = {'owner_pane': '%7', 'owner_thread': 'chat', 'sent_at': 1, **record}
     return f'{pane}\t{pid}\t{dead}\t{command}\t{sleep}\t{json.dumps(record)}\t{name}'
 
 
@@ -27,9 +27,9 @@ def tmux(*lines, code=0):
 
 
 class Owned(unittest.TestCase):
-    def owned(self, *lines, processes=SHELL):
+    def owned(self, *lines, processes=SHELL, thread='chat'):
         self.table = mock.Mock(return_value=processes)
-        return crashed_tabs.owned('%7', tmux(*lines), self.table, lambda: NOW)
+        return crashed_tabs.owned('%7', thread, tmux(*lines), self.table, lambda: NOW)
 
     def test_names_helpers_and_handoff_tabs_at_an_idle_shell(self):
         for extra in ({}, {'kind': 'helper'}, {'kind': 'own'}, {'kind': 'helper', 'moved_by': 'user'}):
@@ -50,6 +50,14 @@ class Owned(unittest.TestCase):
                 self.table.assert_not_called()
         self.assertEqual(self.owned(row(sent_at=NOW - 10, helper_thread='t')), [{'pane': '%20', 'name': 'B9 fix'}])
 
+    def test_only_the_conversation_that_opened_the_tab_sees_it(self):
+        # After /clear, close refuses the new conversation, so it must not be told to close the tab.
+        for thread in ('other', None, ''):
+            with self.subTest(thread=thread):
+                self.assertEqual(self.owned(row(), thread=thread), [])
+                self.assertEqual(self.owned(row(owner_thread=''), thread=None), [])
+        self.assertEqual(self.owned(row(owner_thread=None), thread='other'), [{'pane': '%20', 'name': 'B9 fix'}])
+
     def test_a_shell_with_a_child_is_not_idle(self):
         # An ACP host, the launcher that waits for an update, or a command that the user runs.
         for processes in ({**SHELL, 201: (200, 'python3')}, {1: (0, 'tmux')}):
@@ -62,7 +70,7 @@ class Owned(unittest.TestCase):
 class Line(unittest.TestCase):
     def line(self, *lines, processes=SHELL, **options):
         with mock.patch.object(procinfo, 'table', return_value=processes):
-            return crashed_tabs.line('%7', tmux(*lines, **options))
+            return crashed_tabs.line('%7', 'chat', tmux(*lines, **options))
 
     def test_the_line_is_short_and_counts_the_rest(self):
         self.assertIn('you opened: %20 "B9 fix". It crashed', self.line(row())[0])
@@ -73,10 +81,11 @@ class Line(unittest.TestCase):
 
     def test_a_failed_read_never_stops_a_prompt(self):
         self.assertEqual(self.line(row(), code=1), [])
-        self.assertEqual(crashed_tabs.line('%7', mock.Mock(side_effect=subprocess.TimeoutExpired('tmux', 2))), [])
-        self.assertEqual(crashed_tabs.line('', mock.Mock(side_effect=AssertionError)), [])
+        slow = mock.Mock(side_effect=subprocess.TimeoutExpired('tmux', 2))
+        self.assertEqual(crashed_tabs.line('%7', 'chat', slow), [])
+        self.assertEqual(crashed_tabs.line('', 'chat', mock.Mock(side_effect=AssertionError)), [])
         with mock.patch.object(procinfo, 'table', side_effect=subprocess.TimeoutExpired('ps', 5)):
-            self.assertEqual(crashed_tabs.line('%7', tmux(row())), [])
+            self.assertEqual(crashed_tabs.line('%7', 'chat', tmux(row())), [])
 
 
 class RealPane(unittest.TestCase):
@@ -87,13 +96,14 @@ class RealPane(unittest.TestCase):
         helper = private.tmux('new-window', '-d', '-P', '-F', '#{pane_id}', '-t', 'work', 'sh').stdout.strip()
         private.tmux('set-option', '-p', '-t', helper, '@chat_name', 'B9 fix')
         private.tmux('set-option', '-p', '-t', helper, '@tether_helper',
-                     json.dumps({'owner_pane': owner, 'sent_at': 1, 'kind': 'own'}))
+                     json.dumps({'owner_pane': owner, 'owner_thread': 'chat', 'sent_at': 1, 'kind': 'own'}))
 
-        def until(shown):
+        def until(shown, **data):
+            data = {'cwd': '/work', 'prompt': 'hi', 'session_id': 'chat', **data}
             env = {'TMUX': '/fixture', 'TMUX_PANE': owner}
             for agent in ('claude', 'codex', 'antigravity'):
                 for _ in range(100):
-                    text = autonomy.hook_text({'cwd': '/work', 'prompt': 'hi'}, env, private.tmux, agent)
+                    text = autonomy.hook_text(data, env, private.tmux, agent)
                     if (f'{helper} "B9 fix"' in text) == shown:
                         break
                     time.sleep(0.1)
@@ -101,6 +111,8 @@ class RealPane(unittest.TestCase):
                     self.fail(text)
 
         until(True)
+        until(False, session_id='after-clear')
+        until(False, agent_id='codex-subagent')
         private.tmux('send-keys', '-t', helper, f'{shutil.which("sleep")} 60', 'Enter')
         until(False)
         private.tmux('send-keys', '-t', helper, 'C-c')

@@ -560,7 +560,8 @@ def hook_text(data, env=os.environ, tmux=None, agent='claude', *, defer=None):
     head = prompt_context.once(data, 'autonomy', standing, defer=defer)
     # The lessons are chosen for this prompt. A conversation gets each lesson once, like the standing rules.
     matched = lesson_lines(data, pid, prompt, names, helper, full=head == standing, defer=defer)
-    return '\n'.join([head, *extra, *review_line(pane), *crashed_tabs.line(pane, tmux), *matched])
+    crashed = crashed_tabs.line(pane, prompt_context.conversation(data), tmux)
+    return '\n'.join([head, *extra, *review_line(pane), *crashed, *matched])
 
 
 def hook_output(data, env=os.environ, tmux=None, agent='claude'):

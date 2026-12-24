@@ -461,7 +461,8 @@ def _test_tabs(caller, entries, run):
 
 def _crashed_tabs(caller, run):
     return crashed_tabs.owned(
-        caller['id'], lambda *args: run([paths.TMUX, *args], capture_output=True, text=True, timeout=5),
+        caller['id'], helper_tabs.verified_thread(caller),
+        lambda *args: run([paths.TMUX, *args], capture_output=True, text=True, timeout=5),
         table=lambda **options: procinfo.table(run=run, **options))
 
 

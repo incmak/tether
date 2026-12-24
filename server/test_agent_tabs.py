@@ -1255,12 +1255,14 @@ class AgentTabsTests(unittest.TestCase):
 
     @patch.object(agent_tabs.helper_tabs, 'read_panes', return_value={})
     def test_list_names_tabs_this_tab_opened_whose_agent_exited(self, _read_panes):
-        record = json.dumps(dict(owner_pane='%12', sent_at=1, kind='own'))
+        record = json.dumps(dict(owner_pane='%12', owner_thread=THREAD, sent_at=1, kind='own'))
         rows = {'list-panes': f'%20\t200\t0\tzsh\t\t{record}\tB9 fix\n', '-eo': '1 0 tmux\n200 1 zsh\n'}
         self.run.side_effect = lambda argv, **_kwargs: subprocess.CompletedProcess(argv, 0, rows[argv[1]], '')
         crashed = [{'pane': '%20', 'name': 'B9 fix'}]
         self.assertEqual(self.request({'action': 'list'})[1]['crashed'], crashed)
         self.assertEqual(self.request({'action': 'list', 'session': '%13'})[1]['crashed'], [])
+        self.entries[0]['thread'] = '99999999-9999-4999-8999-999999999999'  # the opener changed conversations
+        self.assertEqual(self.request({'action': 'list'})[1]['crashed'], [])
 
     @patch.object(agent_tabs.helper_tabs, 'read_panes', return_value={})
     def test_list_shows_hold_to_both_participants(self, _read_panes):
