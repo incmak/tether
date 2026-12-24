@@ -4821,6 +4821,9 @@ def _antigravity_composer(rows):
     footer = ''
     if index >= 0 and not re.fullmatch(r'─{3,}', rows[index]):
         footer = rows[index]
+        if len(footer) - len(footer.lstrip()) < 2 and index and len(footer) == len(rows[index - 1]) \
+                and _antigravity_known_status(footer.strip()):
+            footer = '  ' + footer.strip()  # With a draft, agy 1.6.3 lets the status fill the whole width (B1561).
         if not AGY_FOOTER.fullmatch(footer):
             return None
         index -= 1
@@ -5732,6 +5735,13 @@ def hint_prompt_text(styled, marker):
     return _antigravity_placeholder_text(
         styled, marker, start=start, end=end, width=len(lines[start - 1].rstrip())
     ) or ''
+
+
+def antigravity_hint_mode(styled):
+    """The mode that agy's exact grey hint in the empty input box names, or ''. Default has no hint."""
+    hint = hint_prompt_text(styled, '>')
+    return next((mode for mode, start in (('auto', 'Auto mode: '), ('accept-edits', 'Accept-edits mode: '),
+                                          ('plan', 'Plan mode: ')) if hint.startswith(start)), '')
 
 
 def dim_prompt_text(styled):

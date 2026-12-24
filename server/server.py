@@ -40,6 +40,7 @@ import coordinator
 import injected_prompts
 import pane_icons
 import parser_store
+import procinfo
 import antigravity
 import agy_acp
 import agy_sandbox_watch
@@ -1983,6 +1984,24 @@ def choose(identifier=None, *, allow_stale=True, refresh=False, entries=None):
 
 AGY_ESCAPE_OLD_PAGE = 'This page is out of date, so Tether did not send Escape. Reload the page, then try again.'
 SEND_CONVERSATION_CHANGED = 'This session changed conversations. Reload its tab before sending.'
+
+
+AGY_STARTING = 20  # seconds in which a new agy process can still change its modes by itself
+
+
+def _read_agy_mode(config):
+    import terminal_input
+    styled = capture(config, styled=True)
+    terminal_input.refuse_agy_question_screen(config, terminal_input.ANSI_SGR.sub('', styled))
+    return footer.antigravity_mode_screen(styled)
+
+
+def _wait_new_agy_modes(config):
+    try:
+        if time.time() - procinfo.start_ms(config['process_start']) / 1000 < AGY_STARTING:
+            footer.wait_antigravity_modes(lambda: _read_agy_mode(config))
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+        pass  # The switch reads the same screen again and gives the reason.
 
 
 def _check_tab_write(entry, thread, *, bind=True):
@@ -6523,6 +6542,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == '/mobile/api/mode':
                 if config['agent'] not in ('claude', 'antigravity'):
                     raise ValueError('Modes are for Claude and Antigravity sessions.')
+                if (config['agent'] == 'antigravity' and config.get('agent_channel') != agy_acp.CHANNEL
+                        and body.get('mode') in footer.AGY_MODES):
+                    _wait_new_agy_modes(config)  # Before SEND_LOCK: other tabs can send meanwhile.
                 with SEND_LOCK, screen_write(config, body):
                     pane_transition.check(config['id'])
                     if config.get('agent_channel') == agy_acp.CHANNEL:
@@ -6538,11 +6560,7 @@ class Handler(BaseHTTPRequestHandler):
                         # busy_ok=True lets Shift+Tab cycle modes mid-turn while still refusing approvals and panels.
                         import terminal_input
                         terminal_input.prompt_draft(config, subprocess.run, busy_ok=True)
-                        def read_agy_mode():
-                            styled = capture(config, styled=True)
-                            terminal_input.refuse_agy_question_screen(config, terminal_input.ANSI_SGR.sub('', styled))
-                            return footer.antigravity_mode_screen(styled)
-                        result = footer.set_antigravity_mode(read_agy_mode, press_btab, body.get('mode'))
+                        result = footer.set_antigravity_mode(lambda: _read_agy_mode(config), press_btab, body.get('mode'))
                     else:
                         def read_mode():
                             return footer.mode_screen(capture(config, styled=True))

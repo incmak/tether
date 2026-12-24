@@ -136,12 +136,15 @@ class ModeWhileWorkingTests(unittest.TestCase):
         status, body, keys = _post_mode(self.agy_entry, 'accept-edits', idle_frames)
         self.assertEqual((status, body, keys), (200, {'mode': 'accept-edits'}, ['BTab', 'BTab', 'BTab']))
 
-        # Zero-key refusals: narrow working queued (status dropped), approvals, trust, panel, slash menu,
+        # B1561: a narrow pane drops the status, and the hint in the empty box still names the mode.
+        queued_50 = (AGY_WORK / 'working_queued_50.ansi').read_text(encoding='utf-8')
+        self.assertEqual(_post_mode(self.agy_entry, 'plan', [queued_50]), (200, {'mode': 'plan'}, []))
+
+        # Zero-key refusals: no status and no hint, approvals, trust, panel, slash menu,
         # and disagreeing working/footer screens.
         work_auto = (AGY_WORK / 'working_auto_120.txt').read_text(encoding='utf-8')
         work_queued = (AGY_WORK / 'working_queued_auto_120.txt').read_text(encoding='utf-8')
         refused = (
-            ('working_queued_50', (AGY_WORK / 'working_queued_50.ansi').read_text(encoding='utf-8'), 'Cannot read'),
             ('bare_esc_to_cancel', work_auto.replace('auto · Gemini 4 Neon · low', ''), 'Cannot read'),
             ('spinner_with_idle_hint', work_auto.replace('esc to cancel', '? for shortcuts'), 'Cannot read'),
             ('spinner_with_bare_draft_footer', work_auto.replace('esc to cancel', ' ' * 13), 'Cannot read'),
@@ -188,14 +191,15 @@ class ModeWhileWorkingTests(unittest.TestCase):
             )
             self.assertEqual((status, keys), (409, ['BTab']))
 
-        # Mid-cycle narrow screen dropping mode status after BTab #1: strict abort with NO second key.
+        # B1561: a verified composer that hides its mode does not stop the ring, so a refusal ends on the first mode.
         mid_narrow = [
             (AGY_WORK / 'working_default_120.ansi').read_text(encoding='utf-8'),
-            (AGY_WORK / 'working_queued_50.ansi').read_text(encoding='utf-8'),
+            work_auto.replace('auto · Gemini 4 Neon · low', ''),
+            (AGY_WORK / 'working_default_120.ansi').read_text(encoding='utf-8'),
         ]
         status, body, keys = _post_mode(self.agy_entry, 'auto', mid_narrow)
-        self.assertEqual(keys, ['BTab'])
-        self.assertEqual(status, 503)
+        self.assertEqual((status, keys), (503, ['BTab', 'BTab']))
+        self.assertIn('The mode is still default.', body['error'])
 
     def test_antigravity_footer_endpoint_reads_working_mode(self):
         responses = []
