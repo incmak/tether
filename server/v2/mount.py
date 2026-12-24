@@ -26,7 +26,8 @@ SHAPE = hashlib.sha256((Path(__file__).parent / 'types.py').read_bytes()).hexdig
 API = '/mobile/api/v2/'
 AGENTS: tuple[Agent, ...] = ('claude', 'codex', 'antigravity')
 LEFT = (BrokenPipeError, ConnectionResetError, TimeoutError)     # the page closed the connection
-STREAM, BEAT, WARM = 600.0, 15.0, 300.0
+STREAM, BEAT, WARM, QUIET = 600.0, 15.0, 300.0, 10.0
+GZIP_SITES = (None, 'same-origin', 'none')                     # as in v1: another site must not measure packed sizes
 
 
 class Bad(Exception):
@@ -52,16 +53,18 @@ class Running:
         return time.monotonic() - self.seen < WARM or choice.chosen() == 'v2'
 
     def loop(self, name: str, every: float, step: Callable[[], None]) -> None:
-        said = ''
+        said, last = '', -QUIET
         while not self.stopping.wait(every):
-            if not self.wanted():
+            now = time.monotonic()
+            if not self.wanted() or (now - self.seen > 3 and now - last < QUIET):    # slow while no page is open
                 continue
-            self.began.setdefault(name, time.monotonic())
+            last = now
+            self.began.setdefault(name, now)
             try:
                 step()
                 self.passes[name] = time.monotonic()
                 said = ''
-            except FAULTS as problem:
+            except Exception as problem:                         # any other error would end this loop for good
                 if said != (said := repr(problem)):
                     log.exception('v2 loop %s failed', name)
 
@@ -115,7 +118,7 @@ def get(web: Handler, path: str) -> bool:
         web.close_connection = True
     except (Bad, Miss) as why:
         _fail(web, why.status, why.code, str(why))
-    except FAULTS:
+    except Exception:
         log.exception('v2 GET %s failed', path)
         if path == '/chat/':
             return False
@@ -209,10 +212,12 @@ def _frame(row: Row) -> dict[str, Json]:
 def _events(web: Handler, run: Running, asked: dict[str, str], chat: str) -> None:
     known = asked.get('epoch') == run.store.epoch
     seq, chat_seq = (_number(asked, 'seq'), _number(asked, 'chat_seq')) if known else (0, 0)
-    pack = zlib.compressobj(6, zlib.DEFLATED, 31) if 'gzip' in web.headers.get('Accept-Encoding', '') else None
+    small = 'gzip' in web.headers.get('Accept-Encoding', '') and web.headers.get('Sec-Fetch-Site') in GZIP_SITES
+    pack = zlib.compressobj(6, zlib.DEFLATED, 31) if small else None
     web.send_response(200)
     for name, value in (('Content-Type', 'text/event-stream; charset=utf-8'), ('Cache-Control', 'no-store'),
-                        ('X-Accel-Buffering', 'no'), ('X-Content-Type-Options', 'nosniff'), ('Connection', 'close'),
+                        ('X-Accel-Buffering', 'no'), ('Vary', 'Accept-Encoding, Sec-Fetch-Site'),
+                        ('X-Content-Type-Options', 'nosniff'), ('Connection', 'close'),
                         *([('Content-Encoding', 'gzip')] if pack else [])):
         web.send_header(name, value)
     web.end_headers()
@@ -276,7 +281,7 @@ def post(web: Handler) -> None:
     except Bad as why:
         web.close_connection = True
         _fail(web, why.status, why.code, str(why))
-    except FAULTS:
+    except Exception:
         log.exception('v2 POST %s failed', path)
         _fail(web, 503, 'v2-fault', 'Tether v2 could not do this. The server log has the reason.')
 

@@ -641,7 +641,7 @@ class HttpRouteTests(WriteAuthFixture):
 
         miss = MockHandler(write_auth.RECEIPT_PATH + '?op=op-missing1', method='GET')
         write_auth.get(miss)
-        self.assertEqual(miss.last_response, (200, {'found': False, 'receipt': None}))
+        self.assertEqual(miss.last_response, (200, {'found': False, 'receipt': None, 'running': False}))
 
         for bad_path in (
             write_auth.RECEIPT_PATH,

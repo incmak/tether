@@ -19,6 +19,7 @@ max-statements = 30
 
 [tool.ruff.lint.per-file-ignores]
 "codec.py" = ["TID251"]
+"mount.py" = ["BLE001"]  # a loop, a GET and a POST are the outer edge: an unknown error is logged there
 
 [tool.mypy]
 python_version = "3.11"

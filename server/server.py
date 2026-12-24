@@ -1025,6 +1025,13 @@ TASK_AUTOMATED = {}
 TASK_VIEW_AT = {}
 
 
+def watch_chat(pane, step):
+    """A chat view opened (1) or closed (-1): no push for its tab, and its auto-close timer starts again."""
+    with WATCHING_LOCK:
+        WATCHING[pane] = max(0, WATCHING.get(pane, 0) + step)
+        TASK_VIEW_AT[pane] = time.monotonic()
+
+
 def live_task_tree(entries=None, status=None):
     return task_tree_api.Tree(fresh_sessions() if entries is None else entries, subprocess.run, status or fresh_status,
                               attention.STORE.ask, review_links.escalated, fresh_entries=fresh_sessions)
@@ -4608,9 +4615,7 @@ class Handler(BaseHTTPRequestHandler):
         def send(data):
             self.wfile.write(packer.compress(data) + packer.flush(zlib.Z_SYNC_FLUSH) if packer else data)
         watched = config.get('id')
-        with WATCHING_LOCK:
-            WATCHING[watched] = WATCHING.get(watched, 0) + 1
-            TASK_VIEW_AT[watched] = time.monotonic()
+        watch_chat(watched, 1)
         started = discovered = full = wrote = time.monotonic()
         signature = last_body = last_payload = screen = None
         sampled = 0.0
@@ -4666,9 +4671,7 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             return
         finally:
-            with WATCHING_LOCK:
-                WATCHING[watched] = max(0, WATCHING.get(watched, 1) - 1)
-                TASK_VIEW_AT[watched] = time.monotonic()
+            watch_chat(watched, -1)
 
     def deny(self):
         """Answer and return True when the request is not signed in."""
@@ -6939,7 +6942,7 @@ class Handler(BaseHTTPRequestHandler):
                 except write_auth.ConfirmError as exc:
                     self.respond(exc.status, {'error': str(exc), 'reason': exc.reason})
                 except write_auth.StaleTarget as exc:
-                    self.respond(exc.status, {'error': str(exc), 'stale': True})
+                    self.respond(exc.status, {'error': str(exc), 'stale': True, 'reason': exc.reason})
                 finally:
                     if op_claimed and not op_settled:
                         write_auth.abort_op(op_id)
@@ -7020,7 +7023,7 @@ class Handler(BaseHTTPRequestHandler):
                 except write_auth.ConfirmError as exc:
                     self.respond(exc.status, {'error': str(exc), 'reason': exc.reason})
                 except write_auth.StaleTarget as exc:
-                    self.respond(exc.status, {'error': str(exc), 'stale': True})
+                    self.respond(exc.status, {'error': str(exc), 'stale': True, 'reason': exc.reason})
                 finally:
                     if op_claimed and not op_settled:
                         write_auth.abort_op(op_id)
@@ -7503,7 +7506,7 @@ if __name__ == '__main__':
                 left_text=lambda config, state: _settled_input_draft(config, state, subprocess.run),
                 screen_write=screen_write, check_tab_write=_check_tab_write,
                 submit=lambda text, config: submit_locked(text, config, user=True, exact=True),
-                send_lock=SEND_LOCK, watching=WATCHING, watching_lock=WATCHING_LOCK))
+                send_lock=SEND_LOCK, watch=watch_chat))
         except Exception:  # noqa: BLE001 - v2 must never stop v1
             logging.getLogger(__name__).exception('Tether v2 did not start')
             v2_mount = None

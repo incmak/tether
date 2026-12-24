@@ -4217,6 +4217,12 @@ class ModelPickerTests(unittest.TestCase):
                 })
                 self.assertEqual(keys, ['s', 'Enter'])
 
+    def test_claude_switch_question_under_a_thin_rule(self):
+        # Live on 2.1.358: this dialog moved to a thin rule, so a switch in a chat with history was never confirmed.
+        import model_picker
+        frame = Path(__file__).with_name('fixtures') / 'claude_2.1.358_model_switch/switch-120.ansi'
+        self.assertEqual(model_picker.claude_switch_model(frame.read_text()), 'Opus 5.6')
+
     def test_claude_built_in_list_refuses_another_version_or_a_cut_name(self):
         import model_picker
         entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.352'}

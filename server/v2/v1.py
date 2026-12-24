@@ -1,7 +1,9 @@
 """Every use of v1. Other v2 files get typed values from here and import nothing from v1."""
 import os
+import sqlite3
 import subprocess
-from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from email.message import Message
@@ -33,7 +35,8 @@ import write_auth
 from v2.codec import Obj
 from v2.types import Agent, Json
 
-FAULTS = (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, IndexError, subprocess.SubprocessError)
+FAULTS = (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, IndexError, subprocess.SubprocessError,
+          sqlite3.Error, ask_bridge.LookupFailed, history.ConsumeError)
 UNSURE = (terminal_input.UnconfirmedDelivery, model_picker.ModelSetUnsettled)       # a key was pressed, no proof came
 REFUSALS = (ask_bridge.Conflict, write_auth.StaleTarget, write_auth.ConfirmError)   # plain Exceptions: not in FAULTS
 CONFIG = Path(paths.CONFIG)         # ui-choice.json lives here
@@ -54,8 +57,7 @@ class Ports:                        # server.py builds one record of its own fun
     check_tab_write: Callable[[object, object], None]
     submit: Callable[[str, object], object]         # submit_locked(text, config, user=True, exact=True)
     send_lock: AbstractContextManager[object]
-    watching: MutableMapping[str, int]
-    watching_lock: AbstractContextManager[object]
+    watch: Callable[[str, int], None]               # watch(pane, 1) when a chat opens, -1 when it closes
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,15 +188,14 @@ class V1:
     @contextmanager
     def watching(self, pane: str) -> Iterator[None]:
         """While a stream shows this tab, v1 sends no push for it."""
-        self._watch(pane, 1)
+        if not pane:
+            yield
+            return
+        self._ports.watch(pane, 1)
         try:
             yield
         finally:
-            self._watch(pane, -1)
-
-    def _watch(self, pane: str, step: int) -> None:
-        with self._ports.watching_lock:
-            self._ports.watching[pane] = max(0, self._ports.watching.get(pane, 0) + step)
+            self._ports.watch(pane, -1)
 
     def claude_busy(self, tab: Entry, registry: Obj) -> bool:
         return bool(claude_hooks.claude_busy(tab.raw, registry.raw))
@@ -282,7 +283,15 @@ class V1:
         self._ports.submit(text, raw)
 
     def picker(self, raw: object) -> Obj:
-        return Obj(model_picker.options(raw))
+        """{models: [{id, label, current}]}. For Claude only the rows on the screen: a walk through all rows takes 1.5 s."""
+        if Obj(raw).text('agent') != 'claude':
+            return Obj(model_picker.options(raw))
+        model_picker.open_picker(raw, subprocess.run, time.sleep)
+        try:
+            cursor, _ = model_picker.claude_start(raw, subprocess.run, time.sleep)
+            return Obj({'models': list(cursor.rows.values())})
+        finally:
+            model_picker.close(raw, subprocess.run, time.sleep)
 
     def pick_model(self, raw: object, model: str, effort: str, label: str, active: bool) -> Obj:
         return Obj(model_picker.apply(raw, model, effort or None, label=label, active=active))

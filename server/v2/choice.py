@@ -25,9 +25,10 @@ button[disabled]{opacity:.6}:focus-visible{outline:2px solid #c96442;outline-off
 
 
 def chosen() -> Ui:
-    """A missing or broken file means v1."""
+    """A missing or broken file, or one from a later version, means v1."""
     try:
-        return 'v2' if parse(FILE.read_bytes()).text('ui') == 'v2' else 'v1'
+        saved = parse(FILE.read_bytes())
+        return 'v2' if (saved.number('schema'), saved.text('ui')) == (1, 'v2') else 'v1'
     except FileNotFoundError:
         return 'v1'
     except (OSError, ValueError) as why:

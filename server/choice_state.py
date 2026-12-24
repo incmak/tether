@@ -30,7 +30,7 @@ CHAT = re.compile(r'^\s*(?:[●⏺✻✶✳✢✽]\s|⎿|[>❯›]\s*$)')
 CLAUDE_CONFIRM_FOOTER = '  Enter to confirm · Esc to cancel'
 # Claude 2.1.357 draws this dialog under a thin ─ rule, not the ▔ rule of its other confirm dialogs (B1613). The folder
 # trust screen has a ─ rule too and is an approval, so a ─ rule counts only above a title listed here.
-CLAUDE_THIN_RULE_TITLES = ('  Session paused', '  Teach auto mode about your environment?')
+CLAUDE_THIN_RULE_TITLES = ('  Session paused', '  Teach auto mode about your environment?', '  Switch model?')  # 2.1.358
 CLAUDE_NAMED_RULE = detection_rules.pattern('claude', 'INPUT_NAMED_RULE')  # the input box's top rule with a session name
 CLAUDE_CONFIRM_ROW = re.compile(r'(  ❯ |    )([1-9][0-9]*)\. (\S.*)')
 
