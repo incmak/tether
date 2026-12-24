@@ -2628,7 +2628,8 @@ class FridayRulesTests(unittest.TestCase):
                 self.assertEqual(friday.spoken_failure(reason), 'That did not go through.' + suffix)
 
     def test_spoken_failure_keeps_delivery_uncertainty(self):
-        for reason in (friday.DeliveryUncertain.ENTER_MESSAGE, friday.DeliveryUncertain.HANDOFF_MESSAGE):
+        for reason in (friday.DeliveryUncertain.ENTER_MESSAGE, friday.DeliveryUncertain.HANDOFF_MESSAGE,
+                       friday.DeliveryUncertain.HOST_MESSAGE):
             with self.subTest(reason=reason):
                 self.assertEqual(friday.spoken_failure(reason), reason)
         reason = 'Tether did not press Enter.'
