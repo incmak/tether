@@ -158,7 +158,7 @@ async function touchCases(page, width) {
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: point(60) })
   for (const y of [75, 95, 120, 140]) await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: point(y) })
   await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
-  assert.match(await sent(page), /^(\x1b\[<64;\d+;\d+M){3,}$/)
+  assert.match(await sent(page), /^(\x1b\[<96;\d+;\d+M){3,}$/)
 
   // Select text: the row stays in place, so the terminal keeps its size, but it cannot type.
   await page.getByRole('button', { name: 'Select text' }).tap()
