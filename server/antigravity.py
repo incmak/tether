@@ -1030,10 +1030,10 @@ _GEMINI_PERIODS = {
     'five-hour': ('5h', '5h limit', 'five_hour', 1),
     'five_hour': ('5h', '5h limit', 'five_hour', 1),
 }
-GEMINI_USAGE_TIMEOUT = 15  # seconds for `agy usage --json`
+GEMINI_USAGE_TIMEOUT = 30  # seconds for `agy usage --json`; a busy computer needs over 12
 _GEMINI_STRIP_ENV = ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GEMINI_BASE_URL',
                      'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT')
-_gemini_usage_cache = {}  # {'at', 'report', 'error'}
+_gemini_usage_cache = {}  # {'at', 'report', 'error', 'failures'}
 _gemini_usage_lock = threading.Lock()
 
 
@@ -1178,11 +1178,12 @@ def gemini_usage_report():
 
 
 def check_gemini_usage(max_age, now=None, ask=ask_gemini_usage, available=None):
-    """Fallback live Gemini quota via `agy usage --json`, at most once per max_age seconds."""
+    """Fallback live Gemini quota via `agy usage --json`, at most once per max_age seconds; a failed check runs again sooner."""
     with _gemini_usage_lock:
         started_at = time.time() if now is None else now
         checked_at = _gemini_usage_cache.get('at')
-        if checked_at is not None and started_at - checked_at < max_age:
+        failures = _gemini_usage_cache.get('failures', 0)
+        if checked_at is not None and started_at - checked_at < plan_usage.recheck_after(failures, max_age):
             return dict(_gemini_usage_cache)
         report = gemini_usage_report()
         if report is not None and report.get('reported_at') is not None and started_at - report['reported_at'] < max_age:
@@ -1206,6 +1207,9 @@ def check_gemini_usage(max_age, now=None, ask=ask_gemini_usage, available=None):
                 # Never surface raw CLI output or account identifiers.
                 entry['error'] = 'The live Gemini usage check failed.' if '@' in str(exc) else (str(exc) or exc.__class__.__name__)[:200]
         entry['at'] = time.time() if now is None else now
+        entry['failures'] = failures + 1 if entry['error'] else 0
+        if entry['error']:
+            plan_usage.log_failure('gemini', entry['error'], entry['failures'], entry['at'] - started_at)
         _gemini_usage_cache.update(entry)
         return dict(_gemini_usage_cache)
 

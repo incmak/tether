@@ -14,7 +14,7 @@ import {
   Mic, Minimize2, MoreVertical, OctagonX, Radio, RotateCw, Square, Trash2,
   Volume2, VolumeX, X,
 } from 'lucide-react'
-import { ApiError, errorText, noResponse } from './api'
+import { ApiError, errorText, NO_ANSWER, noResponse } from './api'
 import type { Api, Approval, Choice, GroupInfo, Pane } from './api'
 import { askAction } from './attention'
 import { parseBacklog } from './backlogItems'
@@ -406,7 +406,8 @@ function usePoll<T>(api: Api, path: string | null, every: number) {
         data => { if (live) setValue({ data, at: Date.now(), error: '', offline: false, path }) },
         (error: unknown) => {
           if (live && !control.signal.aborted) {
-            setValue(old => ({ ...old, error: errorText(error), offline: noResponse(error), path }))
+            const text = errorText(error)
+            setValue(old => ({ ...old, error: text, offline: text === NO_ANSWER, path }))
           }
         },
       ).finally(() => { if (live) timer = setTimeout(run, every) })

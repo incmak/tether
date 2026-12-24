@@ -314,7 +314,7 @@ export function FactoryRulesPanel({ api, projects, onToast }: FactoryRulesPanelP
           setUnavailableNote(unavailableMessage(err))
           setLoadError('')
         } else if (noResponse(err)) {
-          setUnavailableNote('Tether cannot reach the server. Permission prompt rules are unavailable while offline.')
+          setUnavailableNote(`${errorText(err)} Permission prompt rules are not available now.`)
           setLoadError('')
         } else {
           setLoadError(errorText(err))

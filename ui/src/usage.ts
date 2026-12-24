@@ -131,6 +131,14 @@ export function ageText(age: number | null) {
 
 export const checkedLabel = (age: number | null) => age === null ? 'Check time unknown' : `Checked ${ageText(age)}`
 
+/** Why an agent's figures can be old: their age and the reason the last check failed. '' while they are current. */
+export function usageProblem(data: UsageData | undefined | null, agent: UsageAgent, now: number) {
+  const report = data?.[agent], reason = data?.live_errors?.[agent]
+  const age = report ? reportAge(report, now) : null
+  if (!reason && (!report || (age !== null && age <= STALE_AFTER))) return ''
+  return [report && `${checkedLabel(age)}.`, reason].filter(Boolean).join(' ')
+}
+
 function resetLabel(reset: number | null, now: number) {
   if (reset === null || !validDateMs(reset * 1000)) return 'reset time not reported'
   const at = reset * 1000
@@ -153,7 +161,7 @@ export function planUsageMeters(data: UsageData | undefined, now: number, hidden
     const tone = stale ? 'stale' : usageTone(top, id)
     const windows = visible.map(window =>
       `${windowName(window)} ${percentUsed(window.percent, id)}% used, ${percentLeft(window.percent, id)}% left, ${resetLabel(window.resets_at, now)}.`)
-    return [{ id, name, used, tone, label: `${name} plan usage: ${windows.join(' ')} ${checkedLabel(age)}.` }]
+    return [{ id, name, used, tone, label: `${name} plan usage: ${windows.join(' ')} ${usageProblem(data, id, now) || `${checkedLabel(age)}.`}` }]
   })
 }
 
@@ -169,6 +177,9 @@ export function highestPlanUsage(data: UsageData | undefined | null, hidden: rea
   })
   return headlines.length ? Math.max(...headlines) : null
 }
+
+/** The server waits at most 15 s for the agents; the rest is for a slow connection. */
+export const LIVE_CHECK_WAIT = 60_000
 
 export function usePlanUsage(api: Api) {
   const fetcher = useCallback(async (signal: AbortSignal) => {

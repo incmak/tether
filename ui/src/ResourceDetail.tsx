@@ -73,7 +73,7 @@ function ProcessRow({ process, guest, state, reasons, onStop }: { process: Proce
 
 export function ResourceDetail({ api, id, name, actionsOn, onChanged }: { api: Api; id: string; name: string; actionsOn: boolean; onChanged: () => void }) {
   const fetcher = useCallback((signal: AbortSignal) => api<Detail>(`host-stats/group?id=${encodeURIComponent(id)}`, undefined, signal), [api, id])
-  const { data, error, refresh } = usePolling(fetcher, 5000)
+  const { data, error, asOf, refresh } = usePolling(fetcher, 5000)
   const [sort, setSort] = useState<'memory' | 'cpu'>('memory')
   const [ask, setAsk] = useState<Ask | null>(null)
   const [busy, setBusy] = useState(false)
@@ -98,7 +98,7 @@ export function ResourceDetail({ api, id, name, actionsOn, onChanged }: { api: A
   const pressure = data.pressure?.some60
   const anyAction = data.actions.limit || data.actions.reclaim
   return <div className="resource-detail-body">
-    {error && <p className="error" role="alert">Could not refresh: {error} The list below may be out of date.</p>}
+    {error && <p className="setting-note" role="status">Could not refresh: {error} The list below is {age(asOf / 1000)} old.</p>}
     <dl className="resource-facts">
       <div><dt>Memory</dt><dd>{bytes(data.mem_bytes)} of {data.mem_limit == null ? 'no limit' : bytes(data.mem_limit)}{limitPct != null && ` (${limitPct}%)`}</dd></div>
       <div><dt>File cache</dt><dd>{bytes(data.cache_bytes)}</dd></div>

@@ -3,11 +3,27 @@ from datetime import datetime
 import json
 import math
 import os
+import re
+import sys
 import tempfile
 import time
 
 import paths
 import saved_accounts
+
+RETRY_AFTER = 60  # seconds before a failed check runs again; doubled for each further failure
+
+
+def recheck_after(failures, max_age):
+    """Seconds to wait after the last check. A failed check is not an answer, so it never counts as fresh for max_age."""
+    return min(max_age, RETRY_AFTER * 2 ** (failures - 1)) if failures else max_age
+
+
+def log_failure(agent, reason, failures, seconds):
+    """One journal line per failed check. The reason can quote an agent, so it loses line breaks and email addresses."""
+    reason = re.sub(r'\S+@\S+', '[email]', ' '.join(str(reason).split()))[:300]
+    print(f'plan usage check failed: agent={agent} failures={failures} seconds={seconds:.1f} reason={reason}',
+          file=sys.stderr, flush=True)
 
 
 def save(agent, report):

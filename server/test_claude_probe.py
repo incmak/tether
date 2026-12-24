@@ -18,7 +18,7 @@ from own_time import own_time
 INIT = {'commands': [{'name': 'compact', 'description': 'Free up context', 'argumentHint': '[focus]'},
                      {'name': 'simplify', 'description': 'Review the changed code (bundled)'}, {'name': ''}],
         'claude_code_version': '9.9.9', 'account': {'email': 'a@b.c', 'subscriptionType': 'Max', 'token': 'never'}}
-USAGE_FIXTURE = Path(__file__).with_name('fixtures') / 'claude_2.1.339_usage' / 'usage_reply.json'
+USAGE_FIXTURE = Path(__file__).with_name('fixtures') / 'claude_2.1.339_usage' / 'get_usage_reply.json'
 
 
 class ProbeTests(unittest.TestCase):
@@ -47,9 +47,13 @@ class UsageTests(unittest.TestCase):
         self.enterContext(mock.patch.object(claude_probe, '_usage', {'at': 0, 'report': None, 'error': None}))
         self.clock = mock.Mock(return_value=1796750000)
         self.enterContext(own_time(claude_probe, time=self.clock))
-        self.messages = json.loads(USAGE_FIXTURE.read_text())['messages']
-        self.messages.insert(0, {'type': 'system', 'subtype': 'init', 'claude_code_version': '2.1.339'})
+        self.usage = json.loads(USAGE_FIXTURE.read_text())
+        self.messages = [self.answer('initialize', {'claude_code_version': '2.1.339'}), self.answer('get_usage', self.usage)]
         self.popen = self.enterContext(mock.patch.object(claude_probe.subprocess, 'Popen'))
+
+    @staticmethod
+    def answer(subtype, response):
+        return {'type': 'control_response', 'response': {'subtype': 'success', 'request_id': subtype, 'response': response}}
 
     def reply(self):
         process = mock.Mock(stdin=mock.Mock(wraps=io.StringIO()),
@@ -60,29 +64,29 @@ class UsageTests(unittest.TestCase):
         process.wait.assert_called_once()
         return result, process
 
-    def test_usage_reads_fixture_and_sends_only_initialize_and_usage(self):
+    def test_usage_reads_fixture_and_sends_only_initialize_and_get_usage(self):
         entry, process = self.reply()
         self.popen.assert_called_once()
         self.assertEqual(self.popen.call_args.args, (claude_probe.COMMAND,))
         self.assertEqual([json.loads(call.args[0]) for call in process.stdin.write.call_args_list], [
             {'type': 'control_request', 'request_id': 'initialize', 'request': {'subtype': 'initialize'}},
-            {'type': 'user', 'message': {'role': 'user', 'content': '/usage'}, 'parent_tool_use_id': None, 'session_id': ''},
+            {'type': 'control_request', 'request_id': 'get_usage', 'request': {'subtype': 'get_usage', 'skip_behaviors': True}},
         ])
         report = entry['report']
         self.assertEqual(report, plan_usage.latest('claude'))
         self.assertEqual((report['reported_at'], report['source'], report['plan'], report['session_limit']),
-                         (self.clock.return_value, 'live', None, False))
+                         (1796710037.410931, 'live', None, False))  # as_of, not the time of the reply
         self.assertEqual(report['windows'], [
-            {'label': '7d', 'name': 'Current week (all models)', 'percent': 25, 'resets_at': 1797253200.499074,
+            {'label': '7d', 'name': 'Current week (all models)', 'percent': 25, 'resets_at': 1797253200.377979,
              'period': 'weekly', 'headline': True, 'severity': 'normal', 'scope': None},
-            {'label': '7d Fable', 'name': 'Current week (Fable)', 'percent': 2, 'resets_at': 1797253200.499361,
+            {'label': '7d Fable', 'name': 'Current week (Fable)', 'percent': 2, 'resets_at': 1797253200.378155,
              'period': 'weekly_scoped', 'headline': False, 'severity': 'normal', 'scope': 'model'},
         ])
         self.assertEqual(claude_probe.check_usage(60), entry)
         self.popen.assert_called_once()
 
     def test_zero_percent_session_and_highest_percent_fallback(self):
-        limits = self.messages[1]['usage_report']['rate_limits']['limits']
+        limits = self.usage['rate_limits']['limits']
         limits[0]['is_active'] = False
         limits.append({'kind': 'session', 'group': 'session', 'percent': 0,
                        'resets_at': '2026-12-08T14:00:00Z', 'severity': 'normal', 'is_active': False})
@@ -98,15 +102,13 @@ class UsageTests(unittest.TestCase):
             'resets_at': None, 'severity': None, 'headline': True, 'scope': 'surface'})
         self.assertEqual(sum(window['headline'] for window in report['windows']), 1)
 
-    def test_first_report_and_active_row_win(self):
-        limits = self.messages[1]['usage_report']['rate_limits']['limits']
-        limits[1]['percent'] = 90
-        self.messages.insert(2, {'type': 'assistant', 'usage_report': {'rate_limits': {'limits': []}}})
+    def test_active_row_wins_over_a_higher_percent(self):
+        self.usage['rate_limits']['limits'][1]['percent'] = 90
         report = self.reply()[0]['report']
         self.assertEqual([window['headline'] for window in report['windows']], [True, False])
 
     def test_empty_list_is_a_new_reply_without_a_session_limit(self):
-        self.messages[1]['usage_report']['rate_limits']['limits'] = []
+        self.usage['rate_limits']['limits'] = []
         report = self.reply()[0]['report']
         self.assertEqual(report['windows'], [])
         self.assertIs(report['session_limit'], False)
@@ -114,7 +116,7 @@ class UsageTests(unittest.TestCase):
 
     def test_null_limits_keep_the_last_reply(self):
         first, _ = self.reply()
-        self.messages[1]['usage_report']['rate_limits']['limits'] = None
+        self.usage['rate_limits']['limits'] = None
         self.clock.return_value += 60
         entry, _ = self.reply()
         self.assertEqual(entry['error'], 'Claude Code could not read plan usage just now. Showing the last reply.')
@@ -122,41 +124,29 @@ class UsageTests(unittest.TestCase):
         self.assertEqual(plan_usage.latest('claude'), first['report'])
 
     def test_null_rate_limits_without_a_saved_reply(self):
-        self.messages[1]['usage_report']['rate_limits'] = None
+        self.usage['rate_limits'] = None
         entry, _ = self.reply()
         self.assertEqual(entry['error'], 'Claude Code could not read plan usage just now. No reply yet.')
         self.assertIsNone(plan_usage.latest('claude'))
 
-    def test_missing_report_names_the_cli_version(self):
-        self.messages[1].pop('usage_report')
+    def test_account_without_plan_limits_names_the_cli_version(self):
+        self.usage.update(rate_limits_available=False, rate_limits=None)
         entry, _ = self.reply()
         self.assertEqual(entry['error'],
                          'Claude Code 2.1.339 sent no plan usage. Plan limits apply to claude.ai subscriptions only.')
         self.assertIsNone(entry['report'])
 
-    def test_model_reply_stops_the_check_at_its_first_message(self):
-        # A future version that sends /usage to the model: the first assistant message has no usage_report.
-        self.messages[1:] = [
-            {'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'tool_use', 'name': 'Bash'}]}},
-            {'type': 'user', 'message': {'role': 'user', 'content': [{'type': 'tool_result'}]}},
-            {'type': 'assistant', 'usage_report': {'rate_limits': {'limits': []}}},
-            {'type': 'result', 'subtype': 'success', 'num_turns': 2},
-        ]
-        lines = []
-        stdout = io.StringIO('noise\n' + ''.join(json.dumps(row) + '\n' for row in self.messages))
-        self.popen.return_value = mock.Mock(stdin=io.StringIO(), stdout=mock.Mock(
-            readline=lambda: lines.append(stdout.readline()) or lines[-1], close=stdout.close))
-        entry = claude_probe.check_usage(60)
-        self.assertEqual(entry['error'],
-                         'Claude Code 2.1.339 sent no plan usage. Plan limits apply to claude.ai subscriptions only.')
+    def test_unsupported_request_names_the_cli_version(self):
+        self.messages[1] = {'type': 'control_response', 'response': {
+            'subtype': 'error', 'request_id': 'get_usage', 'error': 'Unsupported control request subtype: get_usage'}}
+        entry, _ = self.reply()
+        self.assertEqual(entry['error'], 'Claude Code 2.1.339 does not support the usage check. Update Claude Code.')
         self.assertIsNone(plan_usage.latest('claude'))
-        self.assertEqual(len(lines), 3)  # noise, init, the model's first message; then the process is killed
-        self.popen.return_value.kill.assert_called_once()
 
-    def test_eof_before_result_is_an_error(self):
+    def test_eof_before_the_answer_is_an_error(self):
         del self.messages[1:]
         entry, _ = self.reply()
-        self.assertEqual(entry['error'], 'Claude stopped before it answered /usage.')
+        self.assertEqual(entry['error'], 'Claude Code 2.1.339 failed the usage check: Claude stopped before it answered get_usage.')
         self.assertIsNone(plan_usage.latest('claude'))
 
 

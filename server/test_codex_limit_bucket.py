@@ -198,9 +198,9 @@ class CodexLimitBucket(Isolated):
         self.write('a', token_count(self.OLD, 9.0))
         self.write('b', token_count(self.OTHER, 40.0, 'codex_bengalfox'))
         self.live(8.0, epoch(self.OLD) - 3600)  # last good live reply, before the failure
-        live_usage._cache.update(at=1900000000 - 60, report=None, error='Codex app-server did not answer.')
+        live_usage._cache.update(at=1900000000 - 30, report=None, error='Codex app-server did not answer.')
         summary = server.usage_summary(now=1900000000, live_age=600, wait=False)
-        self.check.assert_not_called()  # a failure is cached: no new ask until live_age passes
+        self.check.assert_not_called()  # a failure is cached: no new ask in the first minute
         self.assertEqual(summary['live_errors'], {'codex': 'Codex app-server did not answer.'})
         self.assertEqual(summary['codex']['reported_at'], epoch(self.OLD))
         self.assertEqual(summary['codex']['windows'][0]['percent'], 9.0)
@@ -379,7 +379,8 @@ class CodexActivityRefresh(Isolated):
     def test_failing_check_keeps_backoff_and_true_time(self):
         records = [(T0 + second, 40.0, 'codex_bengalfox') for second in range(30, 3600, 30)]
         polls, asks = self.simulate(3600, records, fail=True)
-        self.assertEqual(asks, list(range(T0, T0 + 3601, 600)))  # activity never shortens the 600 s backoff
+        # Retries after 60, 120, 240 and 480 s, then every 600 s; activity never shortens that.
+        self.assertEqual([at - T0 for at in asks], [0, 60, 180, 420, 900, 1500, 2100, 2700, 3300])
         for now, percent, reported_at, error in polls:
             self.assertEqual((percent, reported_at), (9.0, T0 - 3600))  # the old figure keeps its own time
             if now > T0:  # the first poll starts the first ask

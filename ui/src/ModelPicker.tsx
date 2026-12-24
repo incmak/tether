@@ -8,10 +8,13 @@ import type { Anchor } from './hooks'
 import { TabAdvisor } from './ClaudeAdvisor'
 import { GlobalCodexLevel } from './CodexLevel'
 import { SkeletonRows, Spinner } from './Skeleton'
-import { cachedFor, effortIn, find, markCurrent, modelCacheKey, splitLabel, store } from './modelOptions'
+import { cachedFor, effortIn, expired, find, markCurrent, modelCacheKey, splitLabel, store } from './modelOptions'
+import { ageText } from './usage'
 import './ModelPicker.css'
 
 const title = (level: string) => level[0].toUpperCase() + level.slice(1)
+// A read or a switch waits until the server ends its other terminal work, so it can take longer than 10 s.
+const TERMINAL_WAIT = 30_000
 // Codex puts these two behind its own warning: they use the plan's limits faster.
 const costly = new Set(['max', 'ultra'])
 
@@ -28,9 +31,11 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
   onClose: () => void; onApplied: (message: string, shown: boolean, wrap: boolean) => void; onContinue?: () => void
 }) {
   const cacheScope = modelCacheKey(pane, thread)
-  const [data, setData] = useState<ModelOptions | null>(() => cachedFor(cacheScope, currentLabel, currentEffort))
+  const [saved] = useState(() => cachedFor(cacheScope, currentLabel, currentEffort))
+  const [data, setData] = useState<ModelOptions | null>(saved?.options ?? null)
+  const readAt = useRef(saved?.at ?? 0)
   const [optionsEpoch, setOptionsEpoch] = useState(holdEpoch)
-  const [loading, setLoading] = useState(!data)
+  const [loading, setLoading] = useState(!saved || expired(saved.at) || pane.agent_channel === 'acp')
   const [busy, setBusy] = useState<Busy | null>(null)
   const [note, setNote] = useState<{ text: string; error?: boolean } | null>(null)
   const [view, setView] = useState<'model' | 'codex'>('model')
@@ -50,12 +55,19 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
     setData(list => list && markCurrent(list, currentLabel, currentEffort))
   }
 
+  const hasList = useRef(!!data)
+  useEffect(() => { hasList.current = !!data }, [data])
   const reread = useRef<string | undefined>(undefined)
   const load = useCallback(() => {
     const started = { label: footer.current.currentLabel, effort: footer.current.currentEffort }
-    api<ModelOptions>('model-options', { session: pane.id, thread, holdEpoch }).then(result => {
+    reread.current = started.label
+    api<ModelOptions>('model-options', { session: pane.id, thread, holdEpoch }, undefined, undefined, TERMINAL_WAIT).then(result => {
+      if (!result.models.length) throw new Error('The agent sent an empty model list.')
+      store(cacheScope, result, Date.now())  // also after the menu closed, for the next time
+      return result
+    }).then(result => {
       if (!live.current) return
-      store(cacheScope, result)
+      readAt.current = Date.now()
       reread.current = footer.current.currentLabel  // this read already looked for the live model
       setOptionsEpoch(holdEpoch)
       const moved = footer.current.currentLabel !== started.label || footer.current.currentEffort !== started.effort
@@ -65,10 +77,16 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
         ? result
         : markCurrent(result, footer.current.currentLabel, footer.current.currentEffort)
       setData(next); setLoading(false)
-    }, failure => { if (live.current) { setNote({ text: errorText(failure), error: true }); setLoading(false) } })
+    }, failure => {
+      if (!live.current) return
+      const text = errorText(failure), age = readAt.current ? `is from ${ageText((Date.now() - readAt.current) / 1000)}` : 'can be out of date'
+      // The list on screen still works: the server checks the row before it switches.
+      setNote(old => old ?? (hasList.current ? { text: `Could not read the list again. ${text} This list ${age}.` } : { text, error: true }))
+      setLoading(false)
+    })
   }, [api, pane.id, pane.agent_channel, cacheScope, thread, holdEpoch])
   const refresh = () => { setLoading(true); setNote(null); load() }
-  useEffect(() => { if (!data || pane.agent_channel === 'acp') load() }, [])  // eslint-disable-line react-hooks/exhaustive-deps -- first open only
+  useEffect(() => { if (loading) load() }, [])  // eslint-disable-line react-hooks/exhaustive-deps -- first open only
   // The live model left the list (changed in the terminal): read the list once more for that model.
   useEffect(() => {
     if (!data || loading || busy || !currentLabel || find(data, currentLabel) || reread.current === currentLabel) return
@@ -78,7 +96,7 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
 
   const current = data?.models.find(item => item.current)
   const showEffort = !!data && data.efforts.length > 0 && current?.effort !== false
-  const locked = !!busy || loading
+  const locked = !!busy  // not during a read: the server does one after the other
 
   async function apply(next: Busy) {
     if (!data || locked) return
@@ -90,15 +108,17 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
     setBusy(next); setNote(null)
     try {
       // active: an effort pick keeps the current model. The server refuses when that row is no longer current.
-      const result = await api<{ message?: string; note?: string }>('model', { session: pane.id, thread, holdEpoch: optionsEpoch, model, label, active: next.kind === 'effort', effort: next.kind === 'effort' ? next.value : null })
+      const result = await api<{ message?: string; note?: string }>('model', { session: pane.id, thread, holdEpoch: optionsEpoch, model, label, active: next.kind === 'effort', effort: next.kind === 'effort' ? next.value : null }, undefined, undefined, TERMINAL_WAIT)
       const message = result.message || 'Model changed.'
       const feedback = result.note ? `${message} · ${result.note}` : message
       // Open: the note shows the result. Closed during the switch: the caller shows a toast.
       onApplied(feedback, live.current, !!result.note)
       if (!live.current) return
       const effort = effortIn(message, data.efforts) ?? (next.kind === 'effort' ? next.value : data.current_effort)
-      const updated = { ...data, current_effort: effort, models: data.models.map(item => ({ ...item, current: item.id === model })) }
-      setData(updated); store(cacheScope, updated)
+      // A read behind the menu can have brought a newer list during the switch.
+      const list = cachedFor(cacheScope)?.options ?? data
+      const updated = markCurrent(list, label, effort ?? undefined)
+      setData(updated); store(cacheScope, updated, readAt.current)
       setNote({ text: feedback })
     } catch (failure) {
       if (live.current) setNote({ text: errorText(failure), error: true })
@@ -132,10 +152,10 @@ export function ModelPicker({ api, pane, thread, holdEpoch, at, currentLabel, cu
     </div>
     <div className="model-pop-codex"><GlobalCodexLevel api={api} /></div>
   </Shell>
-  return <Shell {...frame} at={at} busy={locked}>
+  return <Shell {...frame} at={at} busy={locked || (loading && !data)}>
     <div className="model-pop-head">
       <h2 id="model-pop-title">Model</h2>
-      <button type="button" className="icon-button model-pop-refresh" aria-label="Refresh model list" title="Read the list again from the terminal" disabled={locked} onClick={refresh}>
+      <button type="button" className="icon-button model-pop-refresh" aria-label="Refresh model list" title="Read the list again from the terminal" disabled={locked || loading} onClick={refresh}>
         <RotateCw size={15} className={loading ? 'spinning' : undefined} />
       </button>
       {!at && <button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X /></button>}

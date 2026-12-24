@@ -13,6 +13,8 @@ import json
 import math
 import os
 import re
+import shutil
+import sys
 import threading
 import time
 from pathlib import Path
@@ -59,6 +61,40 @@ def _read(*, bounded=False):
             raise
         return {}
     return data if isinstance(data, dict) else {}
+
+
+class StoreUnreadable(RuntimeError):
+    """The saved preferences exist but cannot be read, so a save would erase them."""
+
+
+def _read_for_save():
+    """The whole store before a save. A missing store is {}. A store that cannot be read refuses the save."""
+    try:
+        data = json.loads(FILE.read_text())
+        if not isinstance(data, dict) or not isinstance(data.get('prefs', {}), dict):
+            raise ValueError('Invalid preferences store.')
+        return data
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise StoreUnreadable(f'Tether could not read {FILE.name}, so it saved nothing. Try again.') from exc
+    except ValueError as exc:
+        copy = _keep_broken()
+        raise StoreUnreadable(f'{FILE.name} is damaged, so Tether saved nothing. Repair the file, or move it away to '
+                              f'start with default settings. Copy: {copy or "could not be made"}.') from exc
+
+
+def _keep_broken():
+    """Copy the damaged store once, so a repair can go wrong safely. Returns the name of the copy, or None."""
+    try:
+        copy = FILE.with_name(f'{FILE.stem}.broken-{FILE.stat().st_mtime_ns}{FILE.suffix}')
+        if not copy.exists():
+            shutil.copy2(FILE, copy)
+            print(f'{FILE.name} is damaged. Tether kept a copy as {copy.name} and saves no settings until it is '
+                  'repaired.', file=sys.stderr, flush=True)
+        return copy.name
+    except OSError:
+        return None
 
 
 def _stored(data):
@@ -197,7 +233,7 @@ def save(changes, stamps=None, browser=None):
     if not isinstance(changes, dict) or not changes:
         raise ValueError('Invalid preferences.')
     with _lock:
-        data = _read()
+        data = _read_for_save()
         stored = _stored(data)
         prefs = stored['prefs']
         saved_stamps = _stored_stamps(data)
@@ -252,7 +288,10 @@ def save(changes, stamps=None, browser=None):
         stored['version'] += 1
         FILE.parent.mkdir(parents=True, exist_ok=True)
         temporary = FILE.with_suffix('.tmp')
-        temporary.write_text(json.dumps({**stored, 'stamps': saved_stamps}))
+        # Keep what this version does not know: another version of Tether can share the store.
+        raw_stamps = data.get('stamps') if isinstance(data.get('stamps'), dict) else {}
+        temporary.write_text(json.dumps({**data, **stored, 'prefs': {**data.get('prefs', {}), **prefs},
+                                         'stamps': {**raw_stamps, **saved_stamps}}))
         os.replace(temporary, FILE)
         return {**stored, 'skipped': skipped} if stamps is not None or browser is not None else stored
 

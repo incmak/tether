@@ -1,7 +1,6 @@
 """Live Codex plan limits, read through Codex's own app-server (the protocol its IDE extensions use).
 
-Tether reads no login token: Codex loads and renews its own sign-in. The live Claude check uses
-Claude Code's own /usage command in claude_probe.py."""
+Tether reads no login token: Codex loads and renews its own sign-in. The live Claude check is in claude_probe.py."""
 import json
 import os
 import re
@@ -14,7 +13,7 @@ import plan_usage
 import saved_accounts
 
 TIMEOUT = 15  # seconds for the whole app-server exchange
-_cache = {}  # {'at', 'report', 'error'}
+_cache = {}  # {'at', 'report', 'error', 'failures'}: the last attempt, and failed checks in a row
 _lock = threading.Lock()
 
 
@@ -59,27 +58,33 @@ def snapshot(windows, reported_at, source):
 def ask_app_server(command=('codex', '-s', 'read-only', '-a', 'never', 'app-server'), timeout=TIMEOUT):
     """One JSON-RPC exchange: initialize, then account/rateLimits/read. Returns the result object."""
     process = subprocess.Popen(list(command), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               text=True, cwd=os.path.expanduser('~'))
+                               cwd=os.path.expanduser('~'))
     deadline = time.monotonic() + timeout
+    unread = b''
     try:
         def send(message):
-            process.stdin.write(json.dumps(message) + '\n')
+            process.stdin.write(json.dumps(message).encode() + b'\n')
             process.stdin.flush()
 
         def reply(wanted):
-            while time.monotonic() < deadline:
-                ready, _, _ = select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))
-                if not ready:
-                    break
-                line = process.stdout.readline()
-                if not line:
+            # Read the pipe itself: select cannot see lines that a buffered reader already holds, and readline()
+            # waits past the deadline for the rest of a line.
+            nonlocal unread
+            while True:
+                while b'\n' in unread:
+                    line, unread = unread.split(b'\n', 1)
+                    message = json.loads(line)
+                    if isinstance(message, dict) and message.get('id') == wanted:
+                        if 'error' in message:
+                            raise ValueError((message['error'] or {}).get('message') or 'Codex returned an error.')
+                        return message.get('result') or {}
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([process.stdout], [], [], left)[0]:
+                    raise TimeoutError('Codex did not answer in time.')
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if not chunk:
                     raise OSError('Codex app-server stopped.')
-                message = json.loads(line)
-                if message.get('id') == wanted:
-                    if 'error' in message:
-                        raise ValueError((message['error'] or {}).get('message') or 'Codex returned an error.')
-                    return message.get('result') or {}
-            raise TimeoutError('Codex did not answer in time.')
+                unread += chunk
 
         send({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'clientInfo': {'name': 'tether', 'version': '1'}}})
         reply(1)
@@ -101,7 +106,10 @@ def check(max_age, now=None, ask=ask_app_server):
         switched = saved_accounts.switched_at('codex')
         started_at = time.time() if now is None else now
         checked_at = _cache.get('at')
-        if checked_at is not None and checked_at >= switched and started_at - checked_at < max_age:
+        if checked_at is not None and checked_at < switched:
+            checked_at = None
+        failures = _cache.get('failures', 0) if checked_at is not None else 0
+        if checked_at is not None and started_at - checked_at < plan_usage.recheck_after(failures, max_age):
             return dict(_cache)
         report = plan_usage.latest('codex')
         if report is not None and started_at - report['reported_at'] < max_age:
@@ -121,6 +129,9 @@ def check(max_age, now=None, ask=ask_app_server):
         except (OSError, ValueError, TypeError) as exc:
             entry['error'] = 'The live Codex check failed: ' + (str(exc) or exc.__class__.__name__)[:200]
         entry['at'] = time.time() if now is None else now
+        entry['failures'] = failures + 1 if entry['error'] else 0
+        if entry['error']:
+            plan_usage.log_failure('codex', entry['error'], entry['failures'], entry['at'] - started_at)
         if switched == saved_accounts.switched_at('codex'):
             _cache.update(entry)
         return dict(_cache)

@@ -20,10 +20,10 @@ const op = { id: '12345678-1234-4321-9876-0123456789ab', created: 1796120000.123
 const post = (client, signal) => client.request('reminders/add', { text: 'Check the build' }, signal, undefined, 10, undefined, op)
 
 test('No HTTP response covers fetch rejection and both timeout error names', async () => {
-  for (const error of [new TypeError('fetch failed'), new DOMException('Timed out', 'TimeoutError'), new DOMException('Aborted', 'AbortError')]) {
+  for (const [error, text] of [[new TypeError('fetch failed'), 'Tether cannot reach the server.'],
+    [new DOMException('Timed out', 'TimeoutError'), 'The server is slow to answer.'], [new DOMException('Aborted', 'AbortError'), 'The server is slow to answer.']]) {
     const client = api(async () => { throw error })
-    await assert.rejects(post(client), failure => client.noResponse(failure)
-      && client.errorText(failure) === 'Tether cannot reach the server.')
+    await assert.rejects(post(client), failure => client.noResponse(failure) && client.errorText(failure) === text)
   }
 })
 
@@ -133,7 +133,7 @@ test('Cut or late 2xx and 5xx bodies keep the write outcome unknown', async () =
     for (const phase of bodyPhases) {
       const { client } = timedReply(status, phase)
       await assert.rejects(post(client), failure => client.noResponse(failure)
-        && client.errorText(failure) === 'Tether cannot reach the server.')
+        && client.errorText(failure) === (phase === 'cut body' ? 'Tether cannot reach the server.' : 'The server is slow to answer.'))
     }
   }
 })

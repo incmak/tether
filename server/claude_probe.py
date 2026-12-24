@@ -1,10 +1,10 @@
 """Ask Claude Code itself what it offers through `claude -p` in SDK mode.
 
-Claude Code 2.1.339 answers both locally, with no model turn (fixtures in fixtures/claude_2.1.339_usage). If a later
-version sends /usage to the model, the check stops at its first assistant message. Hooks are off, MCP servers are off
-and the session is not saved.
+Both are control requests, so no message ever reaches the model (fixtures in fixtures/claude_2.1.339_usage). Hooks are
+off, MCP servers are off and the session is not saved.
 - initialize -> the exact slash commands and skills for a folder, and the signed-in account.
-- /usage -> the structured plan limits from Claude Code's own command.
+- get_usage -> the structured plan limits. skip_behaviors leaves out a report that first reads a week of transcripts
+  and can take over a minute.
 """
 from contextlib import contextmanager
 from itertools import islice
@@ -23,9 +23,10 @@ COMMAND = ['claude', '-p', '--input-format', 'stream-json', '--output-format', '
            '--settings', '{"disableAllHooks":true}', '--no-session-persistence',
            '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}']
 INIT_TTL = 600  # seconds a folder's command list stays fresh
+USAGE_TIMEOUT = 30  # seconds; nearly all of a check is Claude Code starting
 _lock = threading.Lock()
 _init = {}  # folder -> {'at': time, 'result': dict | None, 'signature': dict, 'thread': Thread | None}
-_usage = {'at': 0, 'report': None, 'error': None}
+_usage = {'at': 0, 'report': None, 'error': None}  # the last attempt; 'failures' counts failed checks in a row
 _usage_lock = threading.Lock()
 
 
@@ -86,19 +87,19 @@ def _control_response(message, subtype):
     return None
 
 
+def _exchange(process, request):
+    subtype = request['subtype']
+    _control_request(process, request)
+    for message in _messages(process, subtype):
+        response = _control_response(message, subtype)
+        if response is not None:
+            return response
+
+
 def ask(cwd, requests, timeout, command=COMMAND):
     """Send control requests in order; return {subtype: response}. Raises RuntimeError on failure or timeout."""
-    replies = {}
     with _probe(cwd, timeout, command) as process:
-        for request in requests:
-            subtype = request['subtype']
-            _control_request(process, request)
-            for message in _messages(process, subtype):
-                response = _control_response(message, subtype)
-                if response is not None:
-                    replies[subtype] = response
-                    break
-    return replies
+        return {request['subtype']: _exchange(process, request) for request in requests}
 
 
 def summarize_init(reply):
@@ -213,30 +214,25 @@ def _usage_window(row):
 
 
 def _read_usage():
-    version = 'unknown'
-    usage = None
-    received_at = None
-    with _probe(None, 40, COMMAND) as process:
-        _control_request(process, {'subtype': 'initialize'})
-        _send(process, {'type': 'user', 'message': {'role': 'user', 'content': '/usage'},
-                        'parent_tool_use_id': None, 'session_id': ''})
-        for message in _messages(process, '/usage'):
-            kind = message.get('type')
-            if kind == 'system' and message.get('subtype') == 'init':
-                version = message.get('claude_code_version') or version
-            elif kind == 'assistant':
-                # The /usage answer is the first assistant message, and it carries usage_report (SDKUsageReport).
-                # Any other assistant message means this version sent /usage to the model: stop here, so a check
-                # never runs further model turns, and report that no plan usage came.
-                if 'usage_report' in message:
-                    usage, received_at = message['usage_report'], time.time()
-                return usage, received_at, version
-            elif kind == 'control_response':
-                _control_response(message, 'initialize')
-            elif kind == 'result':
-                if message.get('is_error') or message.get('subtype', 'success') != 'success':
-                    raise RuntimeError('Claude did not answer: /usage failed.')
-                return usage, received_at, version
+    """(reply, when Claude Code fetched the figures, version). The time is None when the account has no plan limits."""
+    version = '(unknown version)'
+    started = time.monotonic()
+    with _probe(None, USAGE_TIMEOUT, COMMAND) as process:
+        try:
+            version = _exchange(process, {'subtype': 'initialize'}).get('claude_code_version') or version
+            reply = _exchange(process, {'subtype': 'get_usage', 'skip_behaviors': True})
+        except (RuntimeError, OSError) as exc:
+            if time.monotonic() - started >= USAGE_TIMEOUT:
+                raise RuntimeError(f'Claude Code {version} did not answer the usage check in {USAGE_TIMEOUT} seconds.') from exc
+            if 'Unsupported control request' in str(exc):
+                raise RuntimeError(f'Claude Code {version} does not support the usage check. Update Claude Code.') from exc
+            raise RuntimeError(f'Claude Code {version} failed the usage check: {exc}') from exc
+    if reply.get('rate_limits_available') is False:
+        return reply, None, version
+    # Claude Code can answer from a copy up to about a minute old. as_of is when that copy was fetched.
+    breakdown = (reply.get('rate_limits') or {}).get('seven_day_breakdown') or {}
+    received_at = time.time()
+    return reply, min(plan_usage.epoch(breakdown.get('as_of')) or received_at, received_at), version
 
 
 def check_usage(max_age):
@@ -244,33 +240,37 @@ def check_usage(max_age):
     with _usage_lock:
         switched = saved_accounts.switched_at('claude')
         now = time.time()
-        if _usage['at'] and _usage['at'] >= switched and now - _usage['at'] < max_age:
+        checked_at = _usage['at'] if _usage['at'] >= switched else 0
+        failures = _usage.get('failures', 0) if checked_at else 0
+        if checked_at and now - checked_at < plan_usage.recheck_after(failures, max_age):
             return dict(_usage)
         report = plan_usage.latest('claude')
         if report is not None and now - report['reported_at'] < max_age:
             return {'at': report['reported_at'], 'report': report, 'error': None}
         error = None
         try:
-            reply, received_at, version = _read_usage()
-            if received_at is None:
+            reply, fetched_at, version = _read_usage()
+            if fetched_at is None:
+                # An answer, not a failure: it stays valid for max_age.
                 error = f'Claude Code {version} sent no plan usage. Plan limits apply to claude.ai subscriptions only.'
             else:
-                limits = ((reply or {}).get('rate_limits') or {}).get('limits')
-                if isinstance(limits, list):
-                    windows = plan_usage.headline([_usage_window(row) for row in limits])
-                    if switched == saved_accounts.switched_at('claude'):
-                        new_report = {'windows': windows, 'reported_at': received_at, 'source': 'live', 'plan': None,
-                                      'session_limit': any(window['period'] == 'session' for window in windows)}
-                        plan_usage.save('claude', new_report)
-                        report = new_report
-                else:
+                limits = (reply.get('rate_limits') or {}).get('limits')
+                if not isinstance(limits, list):
                     ending = 'Showing the last reply.' if report is not None else 'No reply yet.'
-                    error = 'Claude Code could not read plan usage just now. ' + ending
+                    raise RuntimeError('Claude Code could not read plan usage just now. ' + ending)
+                windows = plan_usage.headline([_usage_window(row) for row in limits])
+                if switched == saved_accounts.switched_at('claude'):
+                    new_report = {'windows': windows, 'reported_at': fetched_at, 'source': 'live', 'plan': None,
+                                  'session_limit': any(window['period'] == 'session' for window in windows)}
+                    plan_usage.save('claude', new_report)
+                    report = new_report
+            failures = 0
         except (RuntimeError, OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-            error = str(exc)
-        checked_at = time.time()
+            error = str(exc) if isinstance(exc, RuntimeError) else f'The Claude usage check failed: {exc!r}'
+            failures += 1
+            plan_usage.log_failure('claude', error, failures, time.time() - now)
         if switched == saved_accounts.switched_at('claude'):
-            _usage.update(at=checked_at, report=report, error=error)
+            _usage.update(at=time.time(), report=report, error=error, failures=failures)
         return dict(_usage)
 
 

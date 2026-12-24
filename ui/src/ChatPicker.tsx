@@ -73,11 +73,15 @@ export function useChatHistory(api: Api, { agent, q, dir, state = 'all', off }: 
   const fetcher = useCallback((signal: AbortSignal) => off
     ? Promise.resolve<HistoryData>({ chats: [], total: 0, next: null, counts: { all: 0, claude: 0, codex: 0 }, dirs: [] })
     : api<HistoryData>(`history?${query}`, undefined, signal), [api, query, off])
-  const { data, error, loading, refresh } = usePolling(fetcher, 30000)
+  const { data: found, error, loading, refresh } = usePolling(fetcher, 30000)
+  // The last answer stays while a new search runs, so the list does not blink at each pause in typing.
+  const [last, setLast] = useState(found)
+  if (found && found !== last) setLast(found)
+  const data = found ?? last
   const [more, setMore] = useState<{ query: string; chats: PastChat[]; next: number | null }>({ query, chats: [], next: null })
   const [loadingMore, setLoadingMore] = useState(false)
   const extra = more.query === query ? more : { query, chats: [], next: null }
-  const next = extra.chats.length ? extra.next : data?.next ?? null
+  const next = extra.chats.length ? extra.next : found?.next ?? null
   const seen = new Set<string>()
   const chats = [...(data?.chats ?? []), ...extra.chats].filter(chat => { const key = chat.agent + chat.id; if (seen.has(key) || gone.has(key)) return false; seen.add(key); return true })
   const loadMore = async () => {

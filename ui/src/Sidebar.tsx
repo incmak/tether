@@ -36,7 +36,7 @@ import type { Prefs } from './prefs'
 import { DRAG_CHAT, DRAG_PANE, DRAG_SESSION } from './workspace'
 import { resumeChat, resumeInNewSession, useChatHistory, useRemovedChat } from './ChatPicker'
 import type { ResumeTarget } from './ChatPicker'
-import { STALE_AFTER, ageText, checkedLabel, contextWarning, percentLeft, percentUsed, reportAge, shortWindow, sidebarUsageRows, usageTone, usePlanUsage, useSharedUsage, visibleSidebarUsageRows, windowName, type UsageAgent } from './usage'
+import { LIVE_CHECK_WAIT, STALE_AFTER, ageText, checkedLabel, contextWarning, percentLeft, percentUsed, reportAge, shortWindow, sidebarUsageRows, usageProblem, usageTone, usePlanUsage, useSharedUsage, visibleSidebarUsageRows, windowName, type UsageAgent } from './usage'
 import { useHost } from './host'
 import { HostMenu } from './HostMenu'
 import { UpdateBanner } from './UpdateBanner'
@@ -1118,13 +1118,17 @@ function Meter({ agent, name, window }: { agent: UsageAgent; name: string; windo
 }
 
 function UsageMeters({ data, hidden, onOpen }: { data: UsageData; hidden: readonly string[]; onOpen: () => void }) {
+  const now = useNow()
   const reported = sidebarUsageRows(data)
   if (reported.length) {
     const visible = visibleSidebarUsageRows(data, hidden)
     if (!visible.length) return null
-    return <button type="button" className="usage-button" aria-label="Plan usage. Show details" onClick={onOpen}>
+    const problems = new Map(visible.map(row => [row.agentName, usageProblem(data, row.agent, now)] as const).filter(([, problem]) => problem))
+    const notes = [...problems].map(([name, problem]) => `${name}: ${problem}`)
+    return <button type="button" className="usage-button" aria-label={['Plan usage. Show details', ...notes].join('. ')} onClick={onOpen}>
       <ul className="usage">
         {visible.map(row => <Meter key={row.id} agent={row.agent} name={row.agentName} window={row.window} />)}
+        {notes.map(note => <li key={note} className="meter-problem">{note}</li>)}
       </ul>
     </button>
   }
@@ -1142,22 +1146,25 @@ function SharedUsage({ hidden, onOpen }: { hidden: readonly string[]; onOpen: ()
 }
 
 function Usage({ api, hidden }: { api: Api; hidden: readonly string[] }) {
-  const { data, refresh } = usePlanUsage(api)
+  const { data, error, refresh } = usePlanUsage(api)
   const [details, setDetails] = useState(false)
   if (!data) return null
   return <>
     <UsageMeters data={data} hidden={hidden} onOpen={() => { void refresh(); setDetails(true) }} />
-    {details && <UsageSheet data={data} api={api} onDone={refresh} onClose={() => setDetails(false)} />}
+    {details && <UsageSheet data={data} api={api} onDone={refresh} onClose={() => setDetails(false)} error={error} />}
   </>
 }
 
 // The Plan usage sheet on its own, for /usage, /cost, /stats and /status in a Claude chat. It starts a live check at once.
 export function PlanUsage({ api, onClose }: { api: Api; onClose: () => void }) {
   const [data, setData] = useState<UsageData | null>(null)
-  const load = useCallback((live: boolean) => api<UsageData>(live ? 'usage?live=1' : 'usage').then(setData, () => {}), [api])
-  useEffect(() => { void load(false).then(() => load(true)) }, [load])
-  if (!data) return null
-  return <UsageSheet data={data} api={api} onDone={() => load(false)} onClose={onClose} />
+  const [error, setError] = useState('')
+  const [pending, setPending] = useState(true)
+  const load = useCallback((live: boolean) => (live ? api<UsageData>('usage?live=1', undefined, undefined, undefined, LIVE_CHECK_WAIT) : api<UsageData>('usage'))
+    .then(next => { setData(next); setError('') }, failure => setError(errorText(failure))), [api])
+  useEffect(() => { void load(false).then(() => load(true)).then(() => setPending(false)) }, [load])
+  if (!data && !error) return null
+  return <UsageSheet data={data ?? { claude: null, codex: null }} api={api} onDone={() => load(false)} onClose={onClose} error={error} pending={pending} />
 }
 
 const when = (seconds: number) => fmtDateTime(seconds * 1000, { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })
@@ -1174,14 +1181,22 @@ function MergeConfirm({ source, target, marks, onMerge, onCancel }: { source: Se
   </dialog>
 }
 
+const stale = (age: number | null) => age === null || age > STALE_AFTER
+const OldFigures = () => <p className="hint">These figures may be out of date. Refresh to check again.</p>
 export function UsageSheet({ data, api, onDone, onClose, error, pending }: { data: UsageData; api: Api; onDone: () => Promise<void> | void; onClose: () => void; error?: string; pending?: boolean }) {
   useTetherZone()
   const modal = useModal(true, onClose)
   const [loading, setLoading] = useState(false)
   const [refreshTick, setRefreshTick] = useState(0)
+  const [failed, setFailed] = useState('')
   // Refresh asks the server for a live check of both agents (at most 30 s old), then redraws the meters from it.
-  // Claude's check sends /usage to Claude Code in SDK mode (no prompt, no cost, about 10 s); Codex's reads its app-server.
-  const reload = () => { setLoading(true); setRefreshTick(n => n + 1); void api('usage?live=1').catch(() => {}).then(() => onDone()).finally(() => setLoading(false)) }
+  // Claude's check asks Claude Code for its figures (no prompt, no cost); Codex's reads its app-server.
+  const reload = () => {
+    setLoading(true); setRefreshTick(n => n + 1)
+    void api('usage?live=1', undefined, undefined, undefined, LIVE_CHECK_WAIT)
+      .then(() => setFailed(''), failure => setFailed(`The check did not finish. ${errorText(failure)}`))
+      .then(() => onDone()).finally(() => setLoading(false))
+  }
   const now = Date.now() / 1000
   const section = (name: string, report: UsageReport | null, missing: string, agent: 'claude' | 'codex', noSession: string) => {
     const age = report ? reportAge(report, now) : null
@@ -1191,7 +1206,7 @@ export function UsageSheet({ data, api, onDone, onClose, error, pending }: { dat
     return <section className="usage-detail">
       <h3>{name}{report?.reported_at != null && <small>{source}</small>}</h3>
       {data.live_errors?.[agent] && <p className="hint">{data.live_errors[agent]}</p>}
-      {report && (age === null || age > STALE_AFTER) && <p className="hint">These figures may be out of date. Refresh to check again.</p>}
+      {report && stale(age) && <OldFigures />}
       {/* A sign-in or account switch changes whose limits these are: check live at once. */}
       <AccountLogin agent={agent} api={api} account={data.accounts?.[agent]} onDone={reload} />
       {agent === 'codex' && <CodexProviderSwitch api={api} />}
@@ -1209,13 +1224,15 @@ export function UsageSheet({ data, api, onDone, onClose, error, pending }: { dat
   return <dialog {...modal} className="sheet" aria-labelledby="usage-title">
     <div className="sheet-heading"><h2 id="usage-title">Plan usage</h2><button type="button" className="icon-button usage-refresh" aria-label="Refresh" aria-busy={loading} disabled={loading} onClick={reload}><RefreshCw className={loading ? 'spin' : undefined} /></button><button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X /></button></div>
     <p className="sheet-sub sheet-note">Limits are for your whole account, not one session.</p>
-    {error && <p className="hint" role="alert">{error}</p>}
+    {(failed || error) && <p className="hint" role="alert">{failed || error}</p>}
     {pending && <p className="hint" role="status">Loading usage…</p>}
     {section('Claude', data.claude, 'No reply from Claude yet. Tether asks Claude Code for its /usage figures every 10 minutes.', 'claude', 'No session limit on this account right now.')}
     {section('Codex', data.codex, 'No reply from Codex yet. Tether asks Codex for its /status figures every 10 minutes.', 'codex', 'No 5-hour limit on this account right now.')}
     <p className="hint">These are the figures <code>/usage</code> shows in Claude and <code>/status</code> shows in Codex.</p>
     <section className="usage-detail">
       <h3>Antigravity{data.gemini?.reported_at != null && <small>Last Gemini report {ageText(reportAge(data.gemini, now)) ?? 'time unknown'}</small>}</h3>
+      {data.live_errors?.gemini && <p className="hint">{data.live_errors.gemini}</p>}
+      {data.gemini && stale(reportAge(data.gemini, now)) && <OldFigures />}
       <AntigravityProviderSwitch api={api} refresh={refreshTick} />
       {data.gemini?.windows.length ? data.gemini.windows.map(window => {
         const percent = percentUsed(window.percent)

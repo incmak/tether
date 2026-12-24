@@ -2376,7 +2376,7 @@ def account_rates(rates):
 
 # A Codex turn under a model's own limit writes no account-wide figure (account_rates skips it), but it used the
 # account. Such a turn, newer than the last live check and the figure shown, makes the live check due after this many
-# seconds instead of the passive live_age. A failed check keeps the full live_age backoff.
+# seconds instead of the passive live_age. A failed check follows its own backoff (plan_usage.recheck_after).
 CODEX_ACTIVITY_AGE = 120
 
 
@@ -2452,16 +2452,23 @@ def _saved_codex_usage():
     return None
 
 
+USAGE_WAIT = 15  # seconds for all plan usage checks together; a slower one ends in its thread and saves its own reply
+
+
 def _check_plan_usage(live_age, codex_age=None):
-    claude, gemini = {}, {}
-    claude_worker = threading.Thread(target=lambda: claude.update(claude_probe.check_usage(live_age)), daemon=True)
-    gemini_worker = threading.Thread(target=lambda: gemini.update(antigravity.check_gemini_usage(live_age)), daemon=True)
-    claude_worker.start()
-    gemini_worker.start()
-    codex = live_usage.check(codex_age or live_age)
-    claude_worker.join(45)
-    gemini_worker.join(20)
-    return {agent: result['error'] for agent, result in (('claude', claude), ('codex', codex), ('gemini', gemini)) if result.get('error')}
+    checks = {'claude': lambda: claude_probe.check_usage(live_age),
+              'codex': lambda: live_usage.check(codex_age or live_age),
+              'gemini': lambda: antigravity.check_gemini_usage(live_age)}
+    results = {}
+    workers = [threading.Thread(target=lambda agent=agent, check=check: results.update({agent: check()}), daemon=True)
+               for agent, check in checks.items()]
+    for worker in workers:
+        worker.start()
+    deadline = time.monotonic() + USAGE_WAIT
+    for worker in workers:
+        worker.join(max(0, deadline - time.monotonic()))
+    slow = {'error': 'The check is still running. The figures update when it ends.'}
+    return {agent: error for agent in checks if (error := results.get(agent, slow).get('error'))}
 
 
 def _refresh_plan_usage(live_age, codex_age=None):
@@ -2524,7 +2531,8 @@ def usage_summary(now=None, live_age=None, wait=True):
                     errors[agent] = error
             else:
                 checked = 0
-            fresh = ((checked and now - checked < live_age)
+            # A failed check is due again after RETRY_AFTER; the check itself applies the longer backoff.
+            fresh = ((checked and now - checked < (min(live_age, plan_usage.RETRY_AFTER) if error else live_age))
                      or (report is not None and report.get('reported_at') is not None and now - report['reported_at'] < live_age))
             if agent == 'codex' and fresh and not error and live_age > CODEX_ACTIVITY_AGE:
                 asked = max(checked or 0, report['reported_at'] if report is not None else 0)
@@ -4332,23 +4340,23 @@ def _command_ask_action(live_entry, action):
     expected_thread = live_entry.get('thread')
     ask = live_entry.get('ask')
     ask_id = ask.get('id') if isinstance(ask, dict) else live_entry.get('ask_id')
-    with SEND_LOCK:
-        try:
-            config = choose(pane, allow_stale=False)
-        except ValueError as exc:
-            raise write_auth.StaleTarget('That tab has ended. Reload the list.') from exc
-        try:
-            _check_tab_write(config, expected_thread)
-        except pane_transition.Conflict as exc:
-            raise write_auth.StaleTarget(str(exc)) from exc
-        if (expected_thread or None) != (config.get('thread') or None):
-            raise write_auth.StaleTarget('This tab changed conversations. Reload it and try again.')
-        try:
-            result = attention.STORE.act(pane, expected_thread, action, ask_id=ask_id)
-        except attention.AttentionError as exc:
-            raise RuntimeError(str(exc)) from exc
-        if result is False:
-            raise write_auth.StaleTarget('This ask changed. Reload and try again.')
+    # No SEND_LOCK: this types nothing. The attention store checks the thread and the ask under its own lock.
+    try:
+        config = choose(pane, allow_stale=False)
+    except ValueError as exc:
+        raise write_auth.StaleTarget('That tab has ended. Reload the list.') from exc
+    try:
+        _check_tab_write(config, expected_thread)
+    except pane_transition.Conflict as exc:
+        raise write_auth.StaleTarget(str(exc)) from exc
+    if (expected_thread or None) != (config.get('thread') or None):
+        raise write_auth.StaleTarget('This tab changed conversations. Reload it and try again.')
+    try:
+        result = attention.STORE.act(pane, expected_thread, action, ask_id=ask_id)
+    except attention.AttentionError as exc:
+        raise RuntimeError(str(exc)) from exc
+    if result is False:
+        raise write_auth.StaleTarget('This ask changed. Reload and try again.')
     return {'ask': result if action != 'handled' and result else None, 'waiting': len(attention.STORE.waiting())}
 
 
@@ -4442,6 +4450,24 @@ def small_file(path, kind):
         return None
 
 
+def connection_closed(connection):
+    """True after a write or read on this socket failed because the other side closed it: it has no peer now."""
+    try:
+        connection.getpeername()
+    except OSError:
+        return True
+    return False
+
+
+class TetherHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 128  # the default of 5 refuses connections when many pages reload at once
+
+    def handle_error(self, request, client_address):
+        # A browser that left is normal. A lost connection to anything else keeps its traceback.
+        if not (isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)) and connection_closed(request)):
+            super().handle_error(request, client_address)
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 60  # a client that stalls mid-request must not hold a thread forever
 
@@ -4466,7 +4492,15 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
         return False
 
+    def browser_left(self):
+        """True when the error in hand is this browser's closed connection, not a lost tmux, agent or proxy pipe."""
+        return (isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError))
+                and connection_closed(self.connection))
+
     def respond(self, status, body, content_type='application/json', cache='no-store', headers=None):
+        if status >= 500 and self.browser_left():
+            self.close_connection = True
+            return
         data = body if isinstance(body, bytes) else body.encode() if isinstance(body, str) else json.dumps(body).encode()
         if (self.command in ('POST', 'DELETE') and status < 300 and self.path.split('?', 1)[0] in TMUX_WRITES
                 and not getattr(self, 'keep_sessions', False)):
@@ -4495,8 +4529,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         for name, value in headers.items():
             self.send_header(name, value)
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True  # the browser left: the work is done and no error answer can reach it
 
     def send_file(self, path, kind):
         """A media file with Range support, so a phone video can seek without loading the whole file."""
@@ -4870,6 +4907,9 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(404, {'error': 'Not found'})
             return
         if not target.is_file():
+            if root / 'assets' in (target, *target.parents):  # an old page asks for a file of an older build
+                self.respond(404, {'error': 'Not found'})
+                return
             target = root / 'index.html'  # single-page app: unknown paths load the app
         if not target.is_file():
             self.respond(404, {'error': 'The chat UI is not built yet.'})
@@ -5859,8 +5899,10 @@ class Handler(BaseHTTPRequestHandler):
                     ask_bridge.serve(self, body, _reuse_choose)
                 return
             if attention.handles(self.path):
-                with pane_write(bind=True):
-                    attention.serve(self, body, partial(choose, allow_stale=False))
+                # No SEND_LOCK: this types nothing, and a slow pane list would hold up every send. The attention
+                # store checks the thread and the ask under its own lock.
+                entries = _check_pane_write(body, bind=True)
+                attention.serve(self, body, partial(choose, allow_stale=False, entries=entries))
                 return
             if self.path == op_log.DISCARD_PATH:
                 op_log.discard(self, body)
@@ -6102,21 +6144,21 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('Select a pane.')
                 if action not in ('save', 'write'):
                     raise ValueError('Choose write or save.')
-                with pane_write():  # a fresh look at the pane, not the one-second cache: the chat may have just changed
-                    forget_sessions()
-                    entry = next((item for item in current_sessions() if item['id'] == pane), None)
-                    if entry is None:
-                        raise ValueError('That tab has closed.')
-                    _check_tab_write(entry, thread)
-                    if not thread or thread != entry.get('thread') or entry.get('pending_conversation'):
-                        raise ValueError('The conversation changed. Reload and try again.')
-                    if entry.get('agent') not in ('claude', 'codex'):
-                        raise ValueError('Tab briefs work for Claude and Codex tabs.')
-                    if action == 'save':
-                        record = tab_brief.BRIEFER.save(thread, body.get('description'))
-                    else:
-                        messages = brief_messages(entry)
-                if action == 'write':  # the model runs outside the lock; apply_brief_name checks the chat again
+                # A fresh look at the pane, not the one-second cache: the chat may have just changed. No SEND_LOCK:
+                # this writes only the brief store. apply_brief_name takes the lock and checks the chat again.
+                forget_sessions()
+                entry = next((item for item in current_sessions() if item['id'] == pane), None)
+                if entry is None:
+                    raise ValueError('That tab has closed.')
+                _check_tab_write(entry, thread)
+                if not thread or thread != entry.get('thread') or entry.get('pending_conversation'):
+                    raise ValueError('The conversation changed. Reload and try again.')
+                if entry.get('agent') not in ('claude', 'codex'):
+                    raise ValueError('Tab briefs work for Claude and Codex tabs.')
+                if action == 'save':
+                    record = tab_brief.BRIEFER.save(thread, body.get('description'))
+                else:
+                    messages = brief_messages(entry)
                     record = tab_brief.BRIEFER.write(entry, messages, apply_brief_name, brief_enabled, manual=True)
                 forget_sessions()
                 self.respond(200, {'brief': tab_brief.public(record)})
@@ -6231,7 +6273,8 @@ class Handler(BaseHTTPRequestHandler):
                 identifier = body.get('session')
                 if not isinstance(identifier, str) or not re.fullmatch(r'%[0-9]+', identifier):
                     raise ValueError('Select a chat to continue.')
-                with pane_write():
+                # The preview only reads. Only the real handoff opens a pane.
+                with nullcontext() if self.path.endswith('preview') else pane_write():
                     entries = current_sessions()
                     entry = next((item for item in entries if item['id'] == identifier), None)
                     if entry is None:
@@ -6978,6 +7021,9 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeError) as exc:
             self.respond(400, {'error': str(exc) if self.path in (*quick_tab.PATHS, coordinator.PATH, ask_bridge.ANSWER_PATH, '/mobile/api/start', '/mobile/api/approval', '/mobile/api/history/hide', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/broadcast', '/mobile/api/merge', '/mobile/api/model', '/mobile/api/shell', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/mode', '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') else 'Invalid message.'})
         except (OSError, RuntimeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+            if self.browser_left():
+                self.close_connection = True
+                return
             # The journal keeps why a send was refused; the access log shows only "503".
             cause = f' (cause: {_send_error(exc.__cause__)})' if exc.__cause__ else ''
             print(f'{self.path} refused: {_send_error(exc)}{cause}', file=sys.stderr, flush=True)
@@ -7303,7 +7349,7 @@ def start_browser_live_origin(host, panel_browser):
         return None
     port = panel_browser.container.live_port
     try:
-        http = ThreadingHTTPServer((host, port), partial(BrowserLiveOriginHandler, panel_browser=panel_browser))
+        http = TetherHTTPServer((host, port), partial(BrowserLiveOriginHandler, panel_browser=panel_browser))
     except OSError as exc:
         logging.getLogger(__name__).warning('Browser live view listener on port %d did not start: %s', port, type(exc).__name__)
         return None
@@ -7324,7 +7370,7 @@ def start_office_origin(host):
     if config is None:
         return None
     try:
-        http = ThreadingHTTPServer((host, config['editor_port']), OfficeOriginHandler)
+        http = TetherHTTPServer((host, config['editor_port']), OfficeOriginHandler)
     except OSError as exc:
         logging.getLogger(__name__).warning('Office editor listener did not start: %s', type(exc).__name__)
         return None
@@ -7388,7 +7434,7 @@ if __name__ == '__main__':
     agy_acp.configure(host=host, port=port, server_script=str(Path(__file__).resolve()))
     auth.check_startup(host)
     ask_bridge.pending.attach(paths.ASK_RESERVATIONS)  # before the first request: a live hook keeps its pane reserved
-    http = ThreadingHTTPServer((host, port), Handler)
+    http = TetherHTTPServer((host, port), Handler)
     login_flow.runner.sweep()
     browser_cdp.start(notify, agent_finder=lambda pane: next(
         (entry['agent'] for entry in sessions() if entry['id'] == pane), 'agent'), identity_finder=pane_identity,

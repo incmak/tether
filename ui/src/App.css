@@ -301,6 +301,7 @@ label.broadcast-row { cursor: pointer; }
 .meter-bar.high > span { background: var(--error); }
 .meter-value { text-align: right; color: var(--text); }
 .meter-reset, .meter-none { opacity: .85; }
+.meter-problem { grid-column: 1 / -1; line-height: 1.4; text-align: left; overflow-wrap: anywhere; }
 .choice { border: 0; margin: 0 0 18px; padding: 0; }
 .choice legend { font-size: 13px; font-weight: 600; margin-bottom: 8px; padding: 0; }
 .scheme-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 6px; }

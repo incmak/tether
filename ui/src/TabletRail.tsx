@@ -5,7 +5,8 @@ import { useModal } from './hooks'
 import { useBacklogNews } from './backlogNews'
 import { PhoneNavigation, type PhoneNavigationProps } from './PhoneTabs'
 import { RunningList, UsageSheet, runningPanes, runningSummary, type Session } from './Sidebar'
-import { highestPlanUsage, sidebarUsageRows, usePlanUsage, visibleSidebarUsageRows } from './usage'
+import { highestPlanUsage, planUsageMeters, sidebarUsageRows, usageProblem, usePlanUsage, visibleSidebarUsageRows } from './usage'
+import { useNow } from './attention'
 import type { WorkLinks } from './WorkTrigger'
 import './TabletRail.css'
 import { shownWorking } from './paneState'
@@ -62,6 +63,9 @@ export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp,
   const runningTone = running.length > working ? 'attention' : working ? 'working' : ''
   // The highest of the visible agents' headline figures, matching the desktop rail.
   const highest = highestPlanUsage(usage.data, usageHidden)
+  const now = useNow()
+  const top = planUsageMeters(usage.data, now, usageHidden).find(meter => meter.used === highest)
+  const problem = top && usageProblem(usage.data, top.id, now)
   const allUsageHidden = sidebarUsageRows(usage.data).length > 0 && visibleSidebarUsageRows(usage.data, usageHidden).length === 0
 
   return <>
@@ -87,8 +91,8 @@ export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp,
       <span className="tablet-rail-spacer" aria-hidden="true" />
       {hasAgents && <RailItem label="Running" name={`Running now: ${runningSummary(running)}`}
         figure={<><span className={`running-mark ${runningTone}`} />{working}</>} onClick={() => setShowRunning(true)} />}
-      {!allUsageHidden && <RailItem label="Used" name={highest === null ? 'Plan usage' : `Plan usage, highest ${highest}% used`}
-        figure={highest === null ? '–' : <span className={highest >= 80 ? 'tablet-rail-attention' : undefined}>{highest}%</span>} onClick={onOpenUsage} />}
+      {!allUsageHidden && <RailItem label="Used" name={highest === null ? 'Plan usage' : `Plan usage, highest ${highest}% used${problem ? `. ${top?.name}: ${problem}` : ''}`}
+        figure={highest === null ? '–' : <span className={top?.tone === 'stale' ? 'tablet-rail-stale' : highest >= 80 ? 'tablet-rail-attention' : undefined}>{highest}%</span>} onClick={onOpenUsage} />}
       <RailItem label="Settings" figure={<Settings size={20} />} onClick={onSettings} />
     </nav>
     {hasAgents && showRunning && <RunningSheet running={running} selected={selected} onOpen={onOpenPane} onClose={() => setShowRunning(false)} />}

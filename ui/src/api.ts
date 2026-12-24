@@ -592,7 +592,7 @@ export interface AntigravityProvider {
   account_warning?: string | null
 }
 export interface UsageAccount { email: string | null; plan: string | null }
-export interface UsageData { claude: UsageReport | null; codex: UsageReport | null; gemini?: UsageReport | null; accounts?: { claude: UsageAccount | null; codex: UsageAccount | null }; live_errors?: { claude?: string; codex?: string } }
+export interface UsageData { claude: UsageReport | null; codex: UsageReport | null; gemini?: UsageReport | null; accounts?: { claude: UsageAccount | null; codex: UsageAccount | null }; live_errors?: { claude?: string; codex?: string; gemini?: string } }
 export interface AutoResumeData { failed: number; tabs: { thread: string; agent: string; name: string; folder: string; error: string; state: string }[] }
 /** A group in a tmux session (session option @groups). `project` is its context bundle id, empty until made. */
 export interface GroupInfo { id: string; name: string; project: string; color?: StackColor }
@@ -835,12 +835,17 @@ export function noResponse(error: unknown) {
     || (typeof navigator !== 'undefined' && navigator.onLine === false)
 }
 
-/** What errorText says when no answer came: no connection, or an answer that took too long. */
+/** What errorText says when there is no connection. */
 export const NO_ANSWER = 'Tether cannot reach the server.'
+/** What errorText says when the request ran out of time. The server can still be at work on it. */
+export const SLOW_ANSWER = 'The server is slow to answer.'
 
 /** A failure in words a person can act on. Deliberate cancellations and HTTP errors keep their own text. */
 export function errorText(error: unknown) {
-  if (noResponse(error)) return NO_ANSWER
+  if (noResponse(error)) {
+    const offline = typeof navigator !== 'undefined' && navigator.onLine === false
+    return !offline && error instanceof Error && error.name !== 'NetworkError' ? SLOW_ANSWER : NO_ANSWER
+  }
   const codeError = [TypeError, ReferenceError, RangeError, SyntaxError, EvalError, URIError].some(kind => error instanceof kind)
   if (!codeError && error instanceof Error && error.message) return error.message
   console.error('Tether app error:', error)

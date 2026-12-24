@@ -3,13 +3,14 @@ import { NoteBone } from './SettingBones'
 import { rememberCount, rememberedCount } from './skeletonCounts'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Api } from './api'
-import { errorText } from './api'
+import { errorText, SLOW_ANSWER } from './api'
 import { usePolling } from './hooks'
 import { LiveTerminal } from './Terminal'
 import { ChevronRight, TriangleAlert } from 'lucide-react'
 import type { Actions, Duplicate, Pressure } from './ResourceDetail'
 import { ResourceDetail } from './ResourceDetail'
-import { bytes } from './resourceFormat'
+import { age, bytes } from './resourceFormat'
+import { useNow } from './attention'
 
 // 80 columns at the smallest terminal font (9 px) need about this many pixels.
 const COMPACT_BELOW = 480
@@ -37,6 +38,8 @@ function warnings(groups: Group[]) {
 }
 interface Stats {
   host: { cpu_pct: number | null; cpus: number; mem_bytes: number | null; mem_total: number | null; disk_bytes: number | null; disk_total: number | null; load: number[]; uptime: number | null }
+  // From the v2 server, which samples in the background. collecting: no sample yet; failed: the newest sample failed.
+  state?: 'collecting' | 'ready' | 'failed'; age_seconds?: number | null
   groups: Group[]; btop: boolean; glances?: boolean; actions?: boolean; processes?: { pid: number; name: string; cpu_pct: number }[]
 }
 const percent = (value: number | null) => value == null ? '—' : `${value.toFixed(1)}%`
@@ -45,9 +48,15 @@ function Memory({ used, total, hostTotal }: { used: number | null; total: number
   const ceiling = total ?? hostTotal
   return <><span>{bytes(used)} / {total == null ? 'unlimited' : bytes(total)}</span>{used != null && ceiling != null && ceiling > 0 && <div className="resource-meter" role="meter" aria-label={total == null ? "Memory used relative to host" : "Memory used"} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100, used / ceiling * 100)}><span style={{ width: `${Math.min(100, used / ceiling * 100)}%` }} /></div>}</>
 }
+const now = () => Date.now()
 export function HostResources({ api, terminal }: { api: Api; terminal: boolean }) {
-  const fetcher = useCallback((signal: AbortSignal) => api<Stats>('host-stats', undefined, signal), [api])
-  const { data, error, refresh } = usePolling(fetcher, 5000)
+  const fetcher = useCallback((signal: AbortSignal) => api<Stats>('host-stats', undefined, signal, undefined, 30000), [api])
+  const { data: answer, error, asOf, refresh } = usePolling(fetcher, 5000)
+  const data = answer?.state === 'collecting' ? undefined : answer
+  useNow()  // moves the age below while nothing else changes
+  const sampled = age((asOf && error ? asOf : now()) / 1000 - (data?.age_seconds ?? 0))
+  const old = (data?.age_seconds ?? 0) > 60
+  const trouble = error || (data?.state === 'failed' ? 'The server could not measure again.' : '')
   const [openId, setOpenId] = useState<string | null>(null)
   const reveal = (id: string) => { setOpenId(id); requestAnimationFrame(() => document.getElementById(`resource-row-${id}`)?.focus()) }
   const groups = rememberedCount('resources.groups', 4, 12)
@@ -82,7 +91,8 @@ export function HostResources({ api, terminal }: { api: Api; terminal: boolean }
   }
   return <section ref={section} className="settings-group host-resources" aria-labelledby="settings-resources">
     <div className="resource-heading"><h3 id="settings-resources">Resources</h3>{data?.btop && terminal && <button type="button" className="secondary" disabled={busy} onClick={() => showTerminal ? setShowTerminal(false) : void open()}>{showTerminal ? 'Back to resources' : busy ? 'Opening…' : 'Open btop'}</button>}</div>
-    {error && <p className="error" role="alert">{error}</p>}{shellError && <p className="error" role="alert">{shellError}</p>}
+    {data ? (trouble || old) && <p className="setting-note" role="status">{trouble} These figures are {sampled} old.</p>
+      : error && <p className={error === SLOW_ANSWER ? 'setting-note' : 'error'} role={error === SLOW_ANSWER ? 'status' : 'alert'}>{error} Tether keeps trying.</p>}{shellError && <p className="error" role="alert">{shellError}</p>}
     {showTerminal && shell ? <div className="resources-terminal"><LiveTerminal paneId={shell} onChat={() => setShowTerminal(false)} shell fixed /></div> : data ? <>
       <dl className="resource-summary"><div><dt>CPU</dt><dd>{data.host.cpu_pct == null ? '—' : `${Math.round(data.host.cpu_pct)}% of ${data.host.cpus} cores`}</dd></div><div><dt>Memory</dt><dd>{bytes(data.host.mem_bytes)}<small> / {bytes(data.host.mem_total)}</small></dd></div><div><dt>Disk</dt><dd>{bytes(data.host.disk_bytes)}<small> / {bytes(data.host.disk_total)}</small></dd></div></dl>
       <p className="setting-note">Load {data.host.load.map(n => n.toFixed(2)).join(' · ') || '—'} · Uptime {data.host.uptime == null ? '—' : `${Math.floor(data.host.uptime / 3600)}h`}</p>
@@ -109,7 +119,7 @@ export function HostResources({ api, terminal }: { api: Api; terminal: boolean }
       </table>
       {!data.groups.length && <p className="setting-note">No cgroup v2 groups found.</p>}
       {data.glances && <div className="glances-extras"><h3>Glances detected</h3>{data.processes?.length ? <ul>{data.processes.map(process => <li key={process.pid}><span>{process.name}</span><span>{percent(process.cpu_pct)}</span></li>)}</ul> : <p className="setting-note">No process samples available.</p>}</div>}
-    </> : !error && <Skeleton label="Loading resources…"><div aria-hidden="true"><dl className="resource-summary">{['CPU', 'Memory', 'Disk'].map(name => <div key={name}><dt>{name}</dt><dd><Bone w="70%" /><small><Bone w="45%" /></small></dd></div>)}</dl><NoteBone lines={1} phone={0} />
+    </> : (!error || error === SLOW_ANSWER) && <Skeleton label="Loading resources…"><div aria-hidden="true"><dl className="resource-summary">{['CPU', 'Memory', 'Disk'].map(name => <div key={name}><dt>{name}</dt><dd><Bone w="70%" /><small><Bone w="45%" /></small></dd></div>)}</dl><NoteBone lines={1} phone={0} />
       <table className="resource-table"><thead><tr><th>Group</th><th>CPU</th><th>Memory</th></tr></thead><tbody>{Array.from({ length: groups }, (_, index) => <tr key={index}>
         <th><span className="resource-kind"><Bone w="3em" /></span><span className="resource-name"><Bone w={index % 2 ? '60%' : '80%'} /></span></th><td><Bone w="70%" /></td><td><Bone w="60%" /></td></tr>)}</tbody></table></div></Skeleton>}
   </section>

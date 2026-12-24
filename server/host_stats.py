@@ -1,4 +1,4 @@
-"""On-demand host, cgroup v2 and process samples."""
+"""Host, cgroup v2 and process samples, taken in the background while someone looks at them."""
 from collections import defaultdict
 from dataclasses import dataclass
 import json
@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import threading
 import time
+import traceback
 from urllib.request import ProxyHandler, HTTPRedirectHandler, build_opener
 
 import host_actions
@@ -20,6 +21,7 @@ GLANCES_URL = 'http://127.0.0.1:61208'
 GROUP_PATH = '/mobile/api/host-stats/group'
 GIB = 1024**3
 CACHE_SECONDS = 5
+IDLE_SECONDS = 120  # stop sampling this long after the last request
 DETAIL_FIELDS = ('id', 'category', 'mem_bytes', 'mem_current', 'mem_limit', 'cache_bytes', 'reclaimable',
                  'oom_kills', 'mem_max_events', 'pressure', 'duplicates', 'actions')
 
@@ -37,6 +39,11 @@ exit 0"""
 class UnknownGroup(ValueError):
     def __init__(self):
         super().__init__('Unknown resource group.')
+
+
+class NoSample(UnknownGroup):
+    def __init__(self):
+        ValueError.__init__(self, 'Host resources are still being collected. Try again in a few seconds.')
 
 
 @dataclass(frozen=True)
@@ -61,6 +68,7 @@ class Snapshot:
     groups: dict
     processes: dict
     boot_time: int | None
+    sampled_at: float  # epoch seconds when the sample ended
 
 
 def enabled():
@@ -223,7 +231,7 @@ class Sampler:
                     rows = {group_id: (group, dict(row, actions=host_actions.availability(group.category, row, actions)))
                             for group_id, (group, row) in sample.groups.items()}
                     self.cached = Snapshot(dict(sample.payload, actions=actions, groups=[row for _, row in rows.values()]),
-                                           rows, sample.processes, sample.boot_time)
+                                           rows, sample.processes, sample.boot_time, sample.sampled_at)
                 return self.cached
             host = self.host()
             rows = self._groups(actions)
@@ -241,8 +249,8 @@ class Sampler:
             payload = dict(host=host, groups=[row for _, row in rows], actions=actions,
                            btop=bool(shutil.which('btop')), **glances())
             self.cached = Snapshot(payload, {group.id: (group, row) for group, row in rows}, processes,
-                                   self.process_sampler.boot_time)
-            self.cached_at = now
+                                   self.process_sampler.boot_time, time.time())
+            self.cached_at = self.clock()  # the age starts when the work ends
             return self.cached
 
     def invalidate(self):
@@ -254,7 +262,9 @@ class Sampler:
 
     def target(self, group_id):
         sample = self.snapshot()
-        if sample is None or group_id not in sample.groups:
+        if sample is None:
+            raise NoSample()
+        if group_id not in sample.groups:
             raise UnknownGroup()
         group, row = sample.groups[group_id]
         return sample, group, row
@@ -433,7 +443,74 @@ def _guest_process_details(name, pids):
         return {}
 
 
-SAMPLER = Sampler()
+class BackgroundSampler(Sampler):
+    """Samples in one thread while requests arrive. A request gets the last sample at once: a sample takes seconds,
+    and longer than the browser waits on a busy host."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.last = None
+        self.failed = False
+        self.asked_at = 0
+        self.again = False
+        self.running = False
+        self.wake = threading.Condition()
+
+    def _ask(self, again=False):
+        with self.wake:
+            self.asked_at = self.clock()
+            if again:
+                self.again = True
+                self.wake.notify()
+            if not self.running:
+                threading.Thread(target=self._run, name='host-stats', daemon=True).start()
+                self.running = True
+
+    def _run(self):
+        while True:
+            started = self.clock()
+            try:
+                super().invalidate()
+                self.last = super().snapshot()
+                self.failed = False
+            except Exception:  # the thread must live on: the next sample can work
+                self.failed = True
+                traceback.print_exc()
+            with self.wake:
+                # Rest at least as long as the sample took, so a slow host is not sampled all the time.
+                self.wake.wait_for(lambda: self.again, max(CACHE_SECONDS, self.clock() - started))
+                self.again = False
+                if self.clock() - self.asked_at > IDLE_SECONDS:
+                    self.running = False
+                    return
+
+    def payload(self):
+        """The last sample with its state and age. state: collecting (no sample yet), ready, or failed (the newest
+        sample failed; the values are from the one before)."""
+        sample = self.snapshot()
+        if sample is not None:
+            return dict(sample.payload, state='failed' if self.failed else 'ready', sampled_at=sample.sampled_at,
+                        age_seconds=round(max(0, time.time() - sample.sampled_at), 1))
+        if not enabled():
+            return None
+        if self.failed:
+            raise OSError('The host resources could not be read.')
+        host = dict.fromkeys(('cpu_pct', 'mem_bytes', 'mem_total', 'disk_bytes', 'disk_total', 'uptime'))
+        return dict(host=dict(host, cpus=os.cpu_count() or 1, load=[]), groups=[], actions=False, btop=False,
+                    state='collecting', sampled_at=None, age_seconds=None)
+
+    def snapshot(self):
+        if not enabled():
+            return None
+        self._ask()
+        return self.last
+
+    def invalidate(self):
+        """After an action: keep the last sample, and take a new one now."""
+        self._ask(again=True)
+
+
+SAMPLER = BackgroundSampler()
 
 
 def payload():
