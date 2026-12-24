@@ -380,7 +380,7 @@ class ClaudeOtherScreenKeysTests(unittest.TestCase):
                                  'Commands auto mode recently blocked. Approving adds no rule.\n\n  ❯ 1. ✘ Pending command')
         offered = blocked.replace('Esc to close', 'r to retry · Esc to close')
         self.assertIn('r', terminal.screen_key_prompt(ENTRY, offered)[1]['screenKeys'])
-        ineligible = offered.replace('Pending command', 'Pending command\n  This command can’t be approved here')
+        ineligible = offered.replace('Pending command', 'Pending command\n\n  example\n  This row can’t be approved here: example')
         self.assertNotIn('r', terminal.screen_key_prompt(ENTRY, ineligible)[1]['screenKeys'])
 
     def test_picker_enter_hint_can_appear_after_other_tokens(self):

@@ -165,7 +165,13 @@ class VerifiedBodyTests(unittest.TestCase):
         for name, body, keys in (
                 ('list', self.INTRO + selected, [*tab, 'r']),
                 ('notice above', '  Marks cleared: terminal shrank.\n' + self.INTRO + selected[1:], [*tab, 'r']),
+                ('notice of 2.1.358 wraps', '  Marked as wrong. /feedback to add\n  details. Thanks.\n' + self.INTRO + selected,
+                 [*tab, 'r']),
                 ('intro wraps', self.INTRO.replace(' Approving', '\n  Approving') + selected, [*tab, 'r']),
+                ('intro wraps early', self.INTRO.replace(' recently', '\n  recently') + selected, [*tab, 'r']),
+                ('line about closing', self.INTRO + selected.replace('✘', '✔') + '     Esc will approve 1 blocked call\n  curl x\n',
+                 [*tab, 'r']),
+                ('more rows', self.INTRO + selected + '    2. ✘ ls\n    ↓ 3 more blocked commands\n', [*tab, 'r']),
                 # Two marked rows: nothing proves which one is selected, so r stays off, as before.
                 ('command text with a cursor', self.INTRO + row, tab)):
             with self.subTest(name=name):
@@ -183,6 +189,15 @@ class VerifiedBodyTests(unittest.TestCase):
         other = '  ❯ Yes, delete everything\n    No\n'
         self.assertEqual(self.keys(self.blocked(other)), [])
         self.assertEqual(self.keys(self.blocked(self.INTRO)), [], 'the intro alone, without a row')
+        self.assertEqual(self.keys(self.blocked(self.INTRO + '\n' + other)), [], 'rows that are not blocked commands')
+        self.assertEqual(self.keys(self.blocked(self.INTRO + '\n    1. ✘ curl x\n\n  ❯ curl y\n')), [],
+                         'the only cursor is in the text of the command')
+        self.assertEqual(self.keys(self.blocked('  Delete everything?\n' + self.INTRO + '\n  ❯ 1. ✘ curl x\n')), [])
+        # Each line has one reading: with two, this many rows would keep the match busy for hours.
+        self.assertEqual(self.keys(self.blocked(self.INTRO + '\n  ❯ 1. ✘ x\n' + '     2. ✘ y\n' * 60 + '  other\n')), [])
+        started = (self.CAPTURES / 'workspace-120.ansi').read_text().replace('❯', ' ').splitlines(keepends=True)
+        at = next(index for index, line in enumerate(started) if 'Started in:' in line)
+        self.assertEqual(self.keys(''.join([*started[:at + 1], '    ❯ Yes, delete everything\n', *started[at + 1:]])), [])
         for name in ('auto-mode-120', 'auto-mode-60', 'workspace-120', 'workspace-60', 'ask-120'):
             styled = (self.CAPTURES / f'{name}.ansi').read_text()
             lines = styled.splitlines(keepends=True)

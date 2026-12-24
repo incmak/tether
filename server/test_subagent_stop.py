@@ -640,6 +640,35 @@ class ProcessStopTests(unittest.TestCase):
         self.pane.redraw = lambda drawn: question if self.pane.keys else drawn
         self.assert_veto([('-l', '/tasks')], 'Could not verify /tasks')
 
+    def test_only_the_active_input_box_proves_tasks_was_typed(self):
+        folder = Path(__file__).parent / 'fixtures'
+        question = (folder / 'claude_2.1.330_agent_bar/background_session_dialog.txt').read_text()
+        panel = (folder / 'claude_2.1.358_tasks/list_history_selected.txt').read_text()
+        rule = '─' * 40 + '\n'
+        self.assertTrue(stop.tasks_typed(f'● Chat\n\n{rule}❯\xa0/tasks\n{rule}  ? for shortcuts\n'))
+        for name, screen in (
+                ('chat above a question', '---\n❯ /tasks\n\n' + question),
+                ('an old box above a question', f'{rule}❯ /tasks\n{rule}\n{question}'),
+                ('an old box above a panel', f'{rule}❯ /tasks\n{rule}\n{panel}'),
+                ('a second draft row', f'{rule}❯ /tasks\n  more text\n{rule}'),
+                ('no closing rule', f'{rule}❯ /tasks\n')):
+            with self.subTest(name=name):
+                self.assertFalse(stop.tasks_typed(screen))
+
+    def test_go_back_hint_in_chat_gets_no_left(self):
+        self.shell_in_detail('sleep 9999')
+        self.pane.redraw = lambda drawn: drawn.replace('← to go back · ', '').replace(
+            '● Earlier chat text', '  ← to go back')
+        self.assert_veto([('-l', '/tasks'), ('Enter',)])
+
+    def test_another_dialog_with_a_way_back_gets_no_escape(self):
+        other = framed('Plugin details\n\nexample\n\n← to go back · ↑/↓ to navigate · Esc to close')
+        self.assertTrue(stop.dialog_open(other))
+        with patch.object(stop, 'visible', return_value=other), patch.object(stop, 'press') as press, \
+                self.assertRaises(stop.ScreenVeto):
+            stop.close({}, None, lambda _: None)
+        press.assert_not_called()
+
     def test_exact_process_fallback_still_works_after_a_veto(self):
         self.shell_in_detail('sleep 9999')
         self.pane.redraw = lambda drawn: drawn.replace('● Earlier chat text', '  Command:  sleep 600')
@@ -821,6 +850,7 @@ class ProcessStopTests(unittest.TestCase):
         sessions.mkdir(exist_ok=True)
         (sessions / f'{self.entry["owner_pid"]}.json').write_text(json.dumps({'version': '9.9.9'}))
         with patch.object(stop, 'SESSIONS', sessions):
+            self.assertIn('2.1.', stop.with_version(self.entry, 'Could not verify /tasks in the input box.'))
             message = stop.with_version(self.entry, 'Could not identify that agent. Stop it in the terminal.')
             self.assertIn('Claude Code 9.9.9', message)
             self.assertEqual(stop.with_version(self.entry, 'That agent is not running.'), 'That agent is not running.')

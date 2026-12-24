@@ -74,7 +74,9 @@ def panel(screen):
     if (not any(body) or not all(action in PANEL_ACTIONS or KEY_ACTION.fullmatch(action) for action in actions)
             or not CLOSE_ACTIONS.intersection(actions)):
         return None
-    if DETAIL_ACTIONS.intersection(actions):
+    if ('Esc/Enter/Space to close' in actions or {'Enter/Space to close', 'Esc to close'} <= set(actions)):
+        if LIST_ACTIONS.intersection(actions):
+            return None
         view = 'detail'
     elif next(line.strip() for line in body if line) == 'Background':
         view = 'list'
@@ -111,12 +113,14 @@ def verified_list(screen, listed):
 
 
 def tasks_typed(screen):
-    """True when the input box itself holds /tasks. In any other screen Enter could answer a question, for example
-    "Background anyway" in "Background this session?" (2.1.330)."""
-    lines = [line for line in screen.splitlines() if line.strip()]
-    return any(re.fullmatch(r'❯\s/tasks\s*', line)
-               and (terminal_input.RULE_LINE.match(above) or terminal_input.CLAUDE_NAMED_RULE.match(above))
-               for above, line in zip(lines, lines[1:]))
+    """True when the active input box holds /tasks and nothing else. In any other screen Enter could answer a question,
+    for example "Background anyway" in "Background this session?" (2.1.330)."""
+    lines = screen.splitlines()
+    row = terminal_input.claude_prompt_row(lines)
+    bottom = terminal_input.claude_input_box_bottom(lines, row)
+    return (bottom is not None and re.fullmatch(r'❯\s/tasks\s*', lines[row]) is not None
+            and not any(line.strip() for line in lines[row + 1:bottom])
+            and not any(claude_hints.panel_rule(line) for line in lines[bottom + 1:]))
 
 
 def close(entry, run, sleep, *, is_open=dialog_open):
@@ -311,8 +315,9 @@ def open_task_detail(entry, target, run, sleep, clock=time.time, observe_list=No
         if not verified:
             raise ScreenVeto(f'Could not identify that {noun} in the tasks dialog. Stop it in the terminal.')
 
-    def is_detail(screen):
-        return (panel(screen) or {}).get('view') == 'detail'
+    def can_go_back(screen):
+        shown = panel(screen)
+        return shown is not None and shown['view'] == 'detail' and '← to go back' in shown['actions']
 
     def wait_for(ready, tries=14):
         for _ in range(tries):
@@ -346,7 +351,7 @@ def open_task_detail(entry, target, run, sleep, clock=time.time, observe_list=No
             return screen
         if not has_action(screen, '← to go back'):
             raise StopError(f'Could not identify that {noun}. Stop it in the terminal.')
-        veto(is_detail(screen))
+        veto(can_go_back(screen))
         press(entry, 'Left', run=run)
         screen = wait_for(in_list)
 
@@ -399,7 +404,7 @@ def open_task_detail(entry, target, run, sleep, clock=time.time, observe_list=No
                 fitting.append(index)
             if not has_action(detail, '← to go back'):
                 raise StopError('The tasks dialog changed. Check the terminal view.')
-            veto(is_detail(detail))
+            veto(can_go_back(detail))
             press(entry, 'Left', run=run)
             screen = wait_for(in_list)
         if len(fitting) != 1:
@@ -710,7 +715,7 @@ def with_version(entry, message):
     """Name the Claude Code version when its Stop controls could not be read."""
     version = claude_version(entry)
     if version is None or version == CHECKED_TASKS_UI or not re.search(
-            r'Could not (identify|read|see|reach)|dialog|agent bar|share this name|too narrow', message):
+            r'Could not (identify|verify|read|see|reach)|dialog|agent bar|share this name|too narrow', message):
         return message
     return f'{message} This tab runs Claude Code {version}; Tether checked Stop on {CHECKED_TASKS_UI}.'
 
