@@ -1,0 +1,40 @@
+ [38;5;174m▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code [0m[38;5;248mv2.1.358[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀  [38;5;248mHaiku 5.5 with medium effort · Claude Ultra[39m
+ [38;5;174m▝▝   ▝▝   [38;5;248m/workspace/probe-repo[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mWithout any tool, write about 900 words of plain prose on how tides work. No headings, no lists.[39m
+
+[38;5;231m[49m●[39m Tides are the rise and fall of the sea, and they come from the same force that keeps the Moon in orbit around the
+  Earth: gravity. The Moon's gravity pulls on every part of the Earth, but not equally. The side of the planet facing
+  the Moon is pulled a little harder than the Earth's center, and the far side is pulled a little less. Subtract the
+  center's pull from each side and you get the tidal force, a stretching effect that pulls the ocean toward the Moon on
+  the near side and, because the solid Earth moves away from the water on the far side, leaves a second bulge there too.
+  Earth is not a tidal body in the same way the water is. The solid crust is stiff, so it deforms only a few tens of
+  centimeters. The oceans are fluid, so they respond much more, and that response is what we see on the shore.
+
+  The Sun produces the same effect, but it is about 27 million times more massive than the Moon and about 390 times
+  farther away, so the tidal force it exerts is smaller. Its tidal force is roughly 46 percent of the Moon's. Because
+  the two bodies act together, they reinforce or cancel each other depending on where they stand relative to the Earth.
+  At new and full Moon the Sun, Earth, and Moon line up, and their bulges add. Those are the spring tides, which bring
+  the highest high waters and lowest low waters of the month. At first and third quarter the Sun and Moon sit at right
+  angles as seen from Earth, so their bulges partly cancel. Those are the neap tides, with a smaller range between high
+  and low water.
+
+  Earth's rotation is what makes the bulges sweep past a fixed spot on the coast. Earth turns once every 24 hours, but
+  the Moon moves along its orbit in the same direction, so a point on the shore returns to the same position under the
+  Moon about every 24 hours and 50 minutes. Two
+
+[3m[38;5;248m∷ Interrupted · What should Claude do instead?[0m
+
+[38;5;211m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+! [39mecho hi
+[38;5;211m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;248mHaiku 5.5 | ctx 9% (34k/1000k) | 7d 33% | b1290 | b1290-stop-text[39m
+  [38;5;211m! for shell mode[39m
+
+
+
+
+
+

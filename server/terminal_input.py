@@ -4047,7 +4047,9 @@ def _idle_status_rows(agent, screen, folders, repo, branch, width, *, codex_box=
 
 
 CLAUDE_SPINNER = detection_rules.pattern('claude', 'SPINNER')
-CLAUDE_STATUS_MARKS = tuple('✻✶✽✢·*')  # the first character of a spinner, turn-end or wait row
+# One-line notices Claude 2.1.358 shows under or right of the mode row. None takes a key.
+CLAUDE_FOOTER_NOTICE = re.compile(r"(?:^\s*|\s{3,})(?:tmux focus-events off · .*|[○◔◐◕●] (?:low|medium|high|xhigh|max) · /effort"
+                                  r'|ctrl\+g to edit in \S+|ctrl\+y to paste deleted text)$')
 
 
 def _claude_composer_bounds(lines, anchor):
@@ -4094,37 +4096,54 @@ def claude_screen_working(plain_screen, styled=None):
     return False
 
 
-def claude_replying(entry, styled, draft):
+def claude_stop_frame(styled):
+    """The styled frame without the notices under Claude's input box, so that the footer checks see only controls.
+    Only Stop uses it: the mode switch stays strict about every footer row (footer.mode_screen)."""
+    rows = styled.splitlines()
+    plain = [ANSI_SGR.sub('', row).rstrip() for row in rows]
+    rule = next((i for i in reversed(range(len(rows))) if plain[i].startswith('─')), len(rows))
+    for index in range(rule + 1, len(rows)):
+        row = CLAUDE_FOOTER_NOTICE.sub('', plain[index])
+        row = re.sub(r' · ⧉ [^·…]*(?= · |$)', '', row)  # the IDE context: an open file or selected lines
+        row = re.sub(r' ·…$', ' · …', row)  # cut right after the separator
+        if row != plain[index]:
+            rows[index] = row
+    return '\n'.join(rows)
+
+
+def claude_replying(entry, styled, run=subprocess.run):
     """Whether Claude writes reply text now, when no spinner row shows it (B1290). Only Stop asks, just before Escape.
-    Two sources must agree. The screen: the verified prompt footer, so the agent bar, the tasks pill or a notice that
-    takes Escape is refused. It must show "esc to interrupt"; Claude hides that hint behind a draft, and then no
-    "✻ Baked for…" or "✻ Waiting for…" row may close the reply. The session registry, read after the frame: this
-    conversation is busy, and not only waiting for a background agent. draft: the input box holds text."""
+    Two sources must agree. The screen: the verified prompt footer, so the agent bar, the tasks pill or a dialog that
+    takes Escape is refused. It must show "esc to interrupt". Claude hides that hint behind a draft; then the reply
+    itself must reach the box, with no "✻ Baked for…", "∷ Interrupted" or other row under it. The session registry,
+    read after the frame: this conversation is busy, and not only waiting for a background agent."""
     import footer  # footer imports this module
 
     lines = prompt_actions.plain(styled).splitlines()
     if claude_screen_working('\n'.join(lines), styled) is not False:
         return False
-    row = claude_prompt_row(lines, styled)
-    if row is None:
+    try:  # the draft in this same frame; it also refuses an approval, a picker and an open question
+        draft = _captured_draft(entry, run, styled, read_only=True, _size_retry=False)
+    except RuntimeError:
         return False
-    if CLAUDE_SHELL_ROW.match(lines[row]):
-        hinted = False  # claude_screen_working verified this box and its "! for shell mode" footer
-    else:
+    row = footer.input_anchor(lines)
+    hinted = False
+    if not CLAUDE_SHELL_ROW.match(lines[row]):  # claude_screen_working verified a shell box and its footer
         mode, *actions = (footer.mode_screen(styled).get('mode_row') or '').split(' · ')
         # mode_screen knows every part of the row; the last one can be cut at the pane edge ("esc to interru…").
-        hinted = any(action.startswith('esc') for action in actions)
-        # "enter to view tasks", also when cut to "e…" or "…": the tasks pill has the keys.
-        if not mode or not hinted and any(action.startswith(('e', '…')) for action in actions):
+        hinted = any(action.startswith('es') for action in actions)
+        # "enter to view tasks": the tasks pill has the keys. Without the hint, a cut part can hide that text.
+        if (not mode or any(action.startswith('en') for action in actions)
+                or not hinted and any(action.endswith('…') for action in actions)):
             return False
     if not hinted:
-        if not draft:
+        if not any(draft) and len(draft) < 2:  # blank rows are a draft too
             return False
-        for line in reversed(lines[:row - 1]):
-            if line.startswith(('● ', '❯ ')):
-                break
-            if line.startswith(CLAUDE_STATUS_MARKS):
-                return False
+        above = next((line for line in reversed(lines[:row - 1])
+                      if line.strip() and (not line.startswith('  ') or line.startswith('  ⎿'))), None)
+        # None: a long reply fills the screen, and its "●" row is above it.
+        if above is not None and not above.startswith('● '):
+            return False
     registry, unreadable = claude_registry_read(entry)
     return (not unreadable and bool(entry.get('thread')) and registry.get('sessionId') == entry['thread']
             and claude_hooks.claude_busy(entry, registry))
@@ -6350,8 +6369,9 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep, *, require_working=Fa
             frame = capture(entry, run, styled=True)
             # A ✦ card can stay on screen while Claude works; Escape still interrupts the turn there.
             kind, _ = screen_key_prompt(entry, frame, run)
+            frame = claude_stop_frame(frame)
             if kind or not (claude_screen_working(prompt_actions.plain(frame), frame)
-                            or claude_replying(entry, frame, bool(before))):
+                            or claude_replying(entry, frame, run)):
                 raise ScreenPromptChanged(entry)
         if duplicate:
             return {'restored': ''}

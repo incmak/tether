@@ -1,0 +1,40 @@
+ [38;5;174m▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code [0m[38;5;248mv2.1.358[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀  [38;5;248mHaiku 5.5 · Claude Ultra[39m
+ [38;5;174m▝▝   ▝▝   [38;5;248m/workspace/probe-repo[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mWithout any tool, write about 900 words of plain prose on how tides work. No headings, no lists.[39m
+
+[38;5;231m[49m●[39m Tides are the rise and fall of the sea caused mainly by the gravity of the Moon and, to a lesser degree, the Sun. The
+  key idea is that gravity does not pull on the whole Earth equally. The side of Earth facing the Moon is pulled
+  slightly harder than the planet's center, and the far side is pulled slightly less. That difference, called the tidal
+  force, stretches the planet along the Earth-Moon line. Because the Moon is so close, its tidal force is about twice
+  that of the Sun, even though the Sun is roughly 27 million times more massive. Tidal force falls off with the cube of
+  distance rather than the square, so a nearer body with a much weaker pull can still produce the stronger tidal effect.
+
+  Earth's oceans respond to this stretching by forming two bulges, one on the side facing the Moon and one on the
+  opposite side. People often assume the far-side bulge comes from the Moon pulling the water less than the planet, and
+  that is part of the story, but the fuller explanation involves motion. The Earth and Moon orbit a common center of
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[38;5;248m❯ [39m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [38;5;248mHaiku 5.5 | ctx 8% (33k/1000k) | 7d 32% | b1290 | b1290-stop-text[39m
+[38;5;248m  ⏸ manual mode on · esc to interrupt[39m
+                  [38;5;248mtmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and reattach for focus tracking[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

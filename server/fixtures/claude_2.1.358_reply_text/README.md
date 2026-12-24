@@ -7,8 +7,12 @@ While Claude writes reply text it shows no spinner row. The session registry rea
 - `text_*`: an empty input box. The mode row shows `esc to interrupt`, then `← for agents` for the first seconds
   (`text_agents_*`), or after the task count and cut at the pane edge (`text_task_48`).
 - `draft_*`, `shell_draft_*`: a typed draft hides the hint.
+- `*_notice_*`, `*_effort_*`: the first seconds of a session, with the tmux focus-events notice or the effort badge under
+  the mode row.
+- `pill_*`: Down moved the focus to the tasks pill. Claude still writes, but Escape only leaves the pill.
 
 No turn runs in these frames:
 - `ended_*`: after a turn, with a background shell (`ended_task_120`) or a draft that reads `esc to interrupt` (`ended_draft_*`).
+- `interrupted_*`: just after Stop, with the draft kept.
 - `quote_120`: Claude's reply repeats the mode row with the hint.
 - `prompt_*`: an open permission prompt.

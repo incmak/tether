@@ -840,6 +840,9 @@ class ModeTests(unittest.TestCase):
                 with self.subTest(file=file.relative_to(fixtures)):
                     if choice_state.claude_question_open(text):  # the box shows, but the dialog has the keys (B1407)
                         self.assertEqual(result.get('mode_problem'), footer.QUESTION_OPEN)
+                    elif result.get('mode_problem', '').startswith('Unknown row under the permission mode'):
+                        # The mode switch refuses a notice on its own row. Only Stop reads past the known ones (B1290).
+                        self.assertNotIn('mode_problem', footer.mode_screen(terminal_input.claude_stop_frame(text)))
                     else:
                         self.assertEqual('mode_problem' in result, not box)
         self.assertGreaterEqual(checked, 60)
