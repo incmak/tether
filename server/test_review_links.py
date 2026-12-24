@@ -139,6 +139,7 @@ class ReviewLinksTests(unittest.TestCase):
         injected_prompts._write(receipts / 'injected-since.json', {'since_ms': 4_102_444_800_000})
         self.enterContext(patch.object(review_links, '_last_sent', {}))
         self.enterContext(patch.object(review_links, '_last_defer_probe', {}))
+        self.enterContext(patch.object(review_links, '_last_quiet_probe', {}))
         self.enterContext(patch.object(review_links, '_feedback_in_flight', {}))
         # B368: the repository of each review folder. Fixture folders are not real checkouts.
         self.repos = {}
@@ -8895,6 +8896,10 @@ class ReviewLinksTests(unittest.TestCase):
         for bad in (True, {}, {**good, 'reviewer': 'x'}, {**good, 'reason': 'words from a screen'},
                     {**good, 'reason': []}, {**good, 'at': None}):
             self.assertNotIn('reviewer_lost', review_links._sanitize({**cap, 'reviewer_lost': bad}), bad)
+        quiet = {**good, 'reason': review_links.IDLE_REASON, 'quiet': True, 'done_base': self.HASH}
+        self.assertEqual(review_links._sanitize({**cap, 'reviewer_lost': quiet})['reviewer_lost'], quiet)
+        damaged = {**good, 'quiet': 1, 'findings_open': [], 'done_base': True}
+        self.assertEqual(review_links._sanitize({**cap, 'reviewer_lost': damaged})['reviewer_lost'], good)
 
     def test_pause_alerts_once_and_explicit_remove_does_not_alert(self):
         self.add(seen_working=True)

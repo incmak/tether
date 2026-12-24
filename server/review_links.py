@@ -67,6 +67,7 @@ UNOWNED = ''  # B268 saved records can predate reviewer identity.
 SAVED_CAP_TTL = 24 * 60 * 60
 # A Mak grant keeps a saved cap until the worker's next turn takes it. Drop it if that turn never comes.
 GRANT_PENDING_TTL = 7 * 24 * 3600
+IDLE_LOST_TTL = 7 * 24 * 3600
 CAP_BLOCKED = 'This worker reached the review round cap. Mak or the parent must decide before linking a reviewer.'
 CAP_ERROR = f'{CAP_BLOCKED} Mak can allow 2 more rounds from the paused review in Tether.'
 REVIEWER_SEND = ('That tab is a reviewer. Tether sends each review request and counts the round. '
@@ -123,6 +124,7 @@ UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 APPROVAL_FIELDS = ('approved_commit', 'approved_at', 'approved_folder', 'approved_repo', 'approved_request')
 _lock = threading.Lock()
 _last_sent = {}
+_last_quiet_probe = {}  # cap key -> (notice time, transcript version) that _step_quiet_lost already checked
 _last_defer_probe = {}
 _feedback_in_flight = {}
 # Fields that a saved resend intent can restore on the link.
@@ -230,6 +232,10 @@ def _sanitize(row):
             and isinstance(lost.get('reason'), str) and lost['reason'] in LOST_REASONS
             and _is_time(lost.get('at'))):
         row.pop('reviewer_lost', None)
+    else:
+        row['reviewer_lost'] = {field: value for field, value in lost.items()
+                                if (isinstance(value, str) if field == 'done_base' else value is True
+                                    or field not in ('quiet', 'findings_open'))}
     if _is_link(row) or _is_cap(row):
         row.setdefault('name', row['worker'])
     if _is_link(row):
@@ -508,6 +514,7 @@ def _read():
     return [row for row in rows if not _is_cap(row) or not _saved(row)
             or row['saved_at'] > cutoff or _at_cap(row)
             or (row.get('grant_pending') and row['saved_at'] > now - GRANT_PENDING_TTL)
+            or (row.get('reviewer_lost', {}).get('reason') == IDLE_REASON and row['saved_at'] > now - IDLE_LOST_TTL)
             or _cap_key(row) in _feedback_in_flight]
 
 
@@ -1368,19 +1375,33 @@ def restore_close(snapshots, reopened, live_threads):
     return complete
 
 
+def _request_open(link):
+    return any(link.get(field) for field in ('awaiting', 'deferred', 'resend_from', 'delivery_error', 'stalled'))
+
+
 def _review_open(link):
     """Whether the worker still expects something from this reviewer: no review yet, or one without a final answer."""
-    return 'last_review_request' not in link or any(
-        link.get(field) for field in ('awaiting', 'findings_open', 'deferred', 'resend_from', 'delivery_error', 'stalled'))
+    return 'last_review_request' not in link or bool(link.get('findings_open')) or _request_open(link)
 
 
 def _note_lost(cap, link, reason):
     """B1539: keep the loss on the worker's cap until _send_lost tells the worker."""
-    if cap is not None and _cap_key(cap)[1] is not None and _review_open(link):
-        cap['reviewer_lost'] = {'reviewer': link['reviewer'], 'reason': reason, 'at': time.time()}
+    if cap is None or _cap_key(cap)[1] is None or not _review_open(link):
+        return
+    lost = {'reviewer': link['reviewer'], 'reason': reason, 'at': time.time()}
+    if reason == IDLE_REASON and not _request_open(link):
+        # B1567: nobody waits for this reviewer now. _step_quiet_lost waits for work that needs a review.
+        earlier = cap.get('reviewer_lost')
+        if earlier and not earlier.get('quiet'):
+            return  # keep a notice that is already due
+        lost.update({field: link[field] for field in ('done_base', 'findings_open') if link.get(field)}, quiet=True)
+        if earlier and earlier.get('findings_open'):
+            lost['findings_open'] = True
+    cap['reviewer_lost'] = lost
 
 
-def close(pane):
+def close(pane, *, idle=False):
+    """idle: Tether closed the tab because nobody used it (helper_close), so an idle worker is not woken (B1567)."""
     closer = audit.capture_actor().get('pane')
     with _lock:
         rows = _read()
@@ -1388,7 +1409,7 @@ def close(pane):
         for link in rows:
             # A worker that closes its own reviewer knows it.
             if _is_link(link) and link['reviewer'] == pane and closer != link['worker']:
-                _note_lost(_cap_for(remaining, _cap_key(link)), link, CLOSED_REASON)
+                _note_lost(_cap_for(remaining, _cap_key(link)), link, IDLE_REASON if idle else CLOSED_REASON)
         if remaining != rows:
             _write(remaining, adopt=adopt)
 
@@ -2794,12 +2815,14 @@ UNDELIVERED_PROMPT = re.compile(
     rf'%[0-9]+: [^\r\n]* {re.escape(UNDELIVERED_TAIL)}')
 # Fixed texts only: never words from a screen or an error (B1539).
 CLOSED_REASON = 'reviewer tab was closed'
+IDLE_REASON = 'reviewer tab was idle'
 LOST_REASONS = {
     'reviewer never started': 'it started no conversation within 5 minutes. It can wait on a startup screen, such as '
                               'folder trust. Do not answer that screen.',
     'reviewer conversation changed': 'its conversation changed.',
     'reviewer tab is gone': 'the tab is gone.',
     CLOSED_REASON: 'the tab was closed.',
+    IDLE_REASON: 'Tether closed the tab because it was idle.',
 }
 GRANT_HEAD = '[Tether review] Mak allowed 2 more review rounds'
 GRANT_ACTION = 'Fix the open findings from the last review, then stop and wait.'
@@ -3067,12 +3090,67 @@ def _send_grant(cap, entries, status, send, clear):
             _release(key, delivery)
 
 
+def _quiet_lost_due(lost, worker, turn_source, turn_reply, last_reply, scope):
+    """Whether the worker's finished turn would have asked the closed reviewer for a review: the rules of _step for a
+    done turn (B1267). None when the turn cannot be read yet. A commit that Git cannot confirm counts as work."""
+    read = 'user' if turn_source is None else _call(turn_source, worker)
+    if read is None:
+        return None
+    source, _, finished_at, *prior = read if isinstance(read, tuple) else (read, None, None)
+    if source in injected_prompts.WAKE_KINDS:
+        # A wake alone is not new work. The turn before it can be, but its reply is not the latest one.
+        source, _, finished_at = prior[0][:3] if prior else (None, None, None)
+        if not _is_time(finished_at) or source in ('unknown', 'unknown-background', injected_prompts.UNKNOWN_RECEIPT):
+            return False
+        turn_reply = None
+    if _is_time(finished_at) and finished_at <= lost['at'] or _turn_ended_on_limit(worker):
+        return False
+    done = _done_report(worker, turn_reply, last_reply)
+    if done is None:
+        done = True if _is_time(finished_at) else None
+    if not done:
+        return done
+    target = _call(scope, worker)
+    return _done_scope(lost, target if isinstance(target, dict) and isinstance(target.get('commit'), str) else None)
+
+
+def _step_quiet_lost(cap, entries, status, turn_source, turn_reply, last_reply, scope):
+    """B1567: Tether closed an idle reviewer while its worker was idle. Hold the notice until a later turn of the worker
+    leaves work that needs a review. Then _send_lost sends it."""
+    lost = cap.get('reviewer_lost')
+    if not lost or not lost.get('quiet'):
+        return
+    key = _cap_key(cap)
+    worker = entries.get(key[0])
+    if worker is None or helper_tabs._thread(worker) != key[1]:
+        return
+    # The transcript shows a turn that was too short for this poll to see, or that ran during a restart.
+    version = _transcript_version(worker)
+    probe = lost['at'], version
+    if (version is None or version[3] <= lost['at'] * 1e9 or _last_quiet_probe.get(key) == probe
+            or status(worker)['state'] != 'Idle'):
+        return
+    due = _quiet_lost_due(lost, worker, turn_source, turn_reply, last_reply, scope)
+    if due is None:
+        return
+    _last_quiet_probe[key] = probe
+    if not due:
+        return
+    with _lock:
+        rows = _read()
+        current = _cap_for(rows, key)
+        if current is not None and current.get('reviewer_lost') == lost:
+            current['reviewer_lost'].pop('quiet')
+            cap['reviewer_lost'] = dict(current['reviewer_lost'])
+            _write(rows)
+
+
 def _send_lost(cap, entries, status, send, clear):
     """B1539: tell the worker that its reviewer cannot answer. Its turn counts as an ordinary Tether prompt, so a
     reviewer that the worker starts in it gets the request when it ends."""
     lost = cap.get('reviewer_lost')
     # The wait lets an Undo, a new link or the close of a whole stack settle first.
-    if not lost or 0 <= time.time() - lost['at'] < GRACE:
+    if not lost or lost.get('quiet') or 0 <= time.time() - lost['at'] < GRACE:
         return
     key = _cap_key(cap)
     worker = entries.get(key[0])
@@ -4561,6 +4639,7 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
             if _cap_key(cap) in unavailable:
                 continue
             try:
+                _step_quiet_lost(cap, by_pane, status, turn_source, turn_reply, last_reply, scope)
                 for send_pending in (_send_grant, _send_lost):
                     failed = send_pending(cap, by_pane, fresh if fresh is not None else status, send, clear)
                     if failed is not None:
