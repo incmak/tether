@@ -17,6 +17,7 @@ import auto_resume
 import backlog_release
 import choice_state
 import codex_command_center
+import crashed_tabs
 import delegate
 import helper_close
 import helper_tabs
@@ -33,7 +34,6 @@ import terminal_input
 import undo
 import undo_store
 
-SHELLS = ('zsh', 'bash', 'sh', 'dash', 'fish', 'ksh', 'tcsh')
 FIRST_RUN = ('claude-trust', 'agy-trust', 'codex-command-center')
 NO_AUTHORITY = 'That tab is not a helper of this tab, and this tab is not the coordinator of its session.'
 ENDED = 'That session has ended. Select another tab.'
@@ -139,13 +139,12 @@ def _agent_exited(target, run):
                       '#{pane_id}\t#{pane_pid}\t#{pane_current_command}'],
                      capture_output=True, text=True, timeout=5)
         pane, pid, command = result.stdout.rstrip('\n').split('\t')
-        if result.returncode or pane != target['id'] or command not in SHELLS or not pid.isdigit():
+        if result.returncode or pane != target['id'] or command not in crashed_tabs.SHELLS or not pid.isdigit():
             return False
         pid = int(pid)
         if pid != target.get('pane_pid'):
             return False
-        processes = procinfo.table(run=run, fresh=True, strict=True)
-        return pid in processes and not any(parent == pid for parent, _ in processes.values())
+        return crashed_tabs.idle_shell(pid, procinfo.table(run=run, fresh=True, strict=True))
     except (OSError, subprocess.SubprocessError, ValueError):
         return False
 
