@@ -406,9 +406,9 @@ AGY_CHECKED_MODES = '1.5.31'
 
 def antigravity_mode_screen(styled):
     """Read Antigravity CLI's active permission mode from a verified idle or working composer screen (agy 1.5.31)."""
-    from terminal_input import (AGY_BUSY_HINT, AGY_KNOWN_EFFORTS, AGY_QUEUE_FOOTER, AGY_TASKS_STATUS,
-                                _antigravity_composer, _antigravity_has_queue_row, _antigravity_working_above,
-                                antigravity_input_box, approval)
+    from terminal_input import (AGY_BUSY_HINT, AGY_KNOWN_EFFORTS, AGY_ORCHESTRATOR_STATUS, AGY_QUEUE_FOOTER,
+                                AGY_TASKS_STATUS, _antigravity_composer, _antigravity_has_queue_row,
+                                _antigravity_working_above, antigravity_input_box, approval)
 
     plain = ANSI_SGR.sub('', styled)
     if approval(plain, agent='antigravity'):
@@ -452,12 +452,13 @@ def antigravity_mode_screen(styled):
     tasks = AGY_TASKS_STATUS.fullmatch(status)
     base = tasks[1] if tasks else status
     parts = [part.strip() for part in base.split(' · ')]
-    if len(parts) == 3 and parts[1] and parts[2] in AGY_KNOWN_EFFORTS:
+    if base in AGY_ORCHESTRATOR_STATUS or len(parts) == 2 and parts[0] and parts[1] in AGY_KNOWN_EFFORTS:
+        return {'observed': True, 'mode': 'default'}
+    if (' · '.join(parts[1:]) in AGY_ORCHESTRATOR_STATUS
+            or len(parts) == 3 and parts[1] and parts[2] in AGY_KNOWN_EFFORTS):
         if parts[0] in ('auto', 'plan', 'accept-edits'):
             return {'observed': True, 'mode': parts[0]}
         return {'observed': True, 'mode': '', 'mode_problem': f'Unknown Antigravity mode {parts[0]!r}.'}
-    if len(parts) == 2 and parts[0] and parts[1] in AGY_KNOWN_EFFORTS:
-        return {'observed': True, 'mode': 'default'}
     return {'observed': False, 'mode': ''}
 
 
