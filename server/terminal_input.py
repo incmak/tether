@@ -4612,6 +4612,8 @@ class UnconfirmedDelivery(RuntimeError):
 class DeliveryUncertain(UnconfirmedDelivery):
     ENTER_MESSAGE = ('Tether pressed Enter but could not read the tab afterward, so delivery is unconfirmed. '
                      'Check the tab before you retry.')
+    STARTUP_MESSAGE = ('Codex is still starting. It holds your message and sends it when startup ends, '
+                       'so do not send it again. If no answer comes, check the tab.')
     HANDOFF_MESSAGE = ('Tether sent the message but could not save its handoff state. '
                        'Check the tab before you retry.')
     HOST_MESSAGE = ('Tether sent the message to Antigravity but lost the answer, so delivery is unconfirmed. '
@@ -5191,6 +5193,31 @@ _CODEX_STYLED_HINT = re.compile(r'\x1b\[(?:\d+;)*1(?:;\d+)*m(?:\?|←|tab|f2)\x1
 _CODEX_STYLED_PROMPT = re.compile(r'^\x1b\[1m(?:\x1b\[[0-9;]*m)*›\x1b\[0m ')
 _CODEX_HIDDEN_ROWS = re.compile(r'\x1b\[(?:\d+;)*2(?:;\d+)*m([↑↓])(?:\x1b\[[0-9;]*m)?\s*$')
 
+# Codex 0.177.3 and 0.180.0 take Enter while they start: they hold the message in the box, show this hint and send it
+# once when startup ends (rust-v0.177.3 startup_draft_input.rs, chatwidget/startup_submission.rs; B1364).
+_CODEX_STARTUP_ROW = re.compile(r'^  Waiting for startup  · esc cancel(?=$|\s{2})')
+_CODEX_STYLED_STARTUP = re.compile(r'\x1b\[1mWaiting for startup\x1b\[0m  · \x1b\[1mesc\x1b\[0m cancel')
+
+
+def _codex_startup_screen(styled):
+    """The same screen with the usual hint in place of Codex's startup hint, or None without that exact hint in the
+    last row. The caller still checks the frame and every other footer row the usual way."""
+    rows = styled.split('\n')
+    last = next((index for index in range(len(rows) - 1, -1, -1) if ANSI_SGR.sub('', rows[index]).strip()), None)
+    if last is None or not _CODEX_STARTUP_ROW.match(ANSI_SGR.sub('', rows[last]).rstrip()):
+        return None
+    rows[last], found = _CODEX_STYLED_STARTUP.subn('\x1b[1m?\x1b[0m for shortcuts', rows[last])
+    return '\n'.join(rows) if found == 1 else None
+
+
+class CodexStarting(RuntimeError):
+    """Codex holds a confirmed message until its startup ends. Only the wait after our own Enter reads past this."""
+
+    def __init__(self):
+        super().__init__('Codex is still starting and holds a message that it has not sent yet, so Tether typed nothing. '
+                         'Try again when Codex is ready.')
+
+
 # These versions use the same textarea and wrapping code, pinned crates, and Unicode 17 tables.
 # 0.177.3 (B1358): textarea/wrapping.rs and tui/src/wrapping.rs have the same blobs as 0.172.0, the same
 # Cargo.lock versions of ratatui, textwrap and the unicode crates, and Rust 1.99.1. Its textarea.rs edits do not touch
@@ -5275,7 +5302,8 @@ EXACT_DRAFT_PLACEHOLDER = re.compile(r'\[(?:Pasted text #\d+(?: [^\]\n]*)?|Paste
 
 
 def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=False, raw_codex=False,
-                 busy_ok=False, _size_retry=True, _known_box=False, _idle_facts=None, _blank_hint=False):
+                 busy_ok=False, _size_retry=True, _known_box=False, _idle_facts=None, _blank_hint=False,
+                 _startup=False):
     if isinstance(entry, dict) and entry.get('agent_channel') == 'acp':
         if read_only:
             return []
@@ -5296,6 +5324,13 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
             if isinstance(version, str) and version.removeprefix('v') in CODEX_EXACT_WRAP_VERSIONS:
                 width = pane_width - 3  # Two columns for the marker and one on the right.
                 exact_codex_wrap = width > 0
+        if not read_only and (starting := _codex_startup_screen(styled)) is not None:
+            if not _startup:
+                raise CodexStarting()
+            draft = _captured_draft(entry, run, starting, read_only=False, _size_retry=_size_retry, width=width,
+                                    exact_codex_wrap=exact_codex_wrap, pane_width=pane_width)
+            draft.starting = True
+            return draft
     elif agent == 'antigravity':
         styled = capture(entry, run, styled=True, join_wrapped=True)
     else:
@@ -7120,12 +7155,15 @@ def tracked_tether_delivery(entry, text, label, kind, *, tabs=None, sender=None,
 
 
 def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_restore=None, allow_scrolled=False,
-                   expected_rows=None, pictures=None, blank_hint=False):
+                   expected_rows=None, pictures=None, blank_hint=False, startup_by=None):
     """Wait for bracketed paste to appear, or check the draft after Enter. `pictures`: the labels that stand for
-    `submitted` in the box (_picture_labels). `blank_hint`: a draft may have a blank Codex hint row."""
+    `submitted` in the box (_picture_labels). `blank_hint`: a draft may have a blank Codex hint row.
+    `startup_by`: after Enter, wait until then while Codex holds the message for its startup (B1364)."""
     options = {'_size_retry': False, '_known_box': True, 'busy_ok': True} if expected_rows is not None else {}
     if blank_hint:
         options['_blank_hint'] = True
+    if startup_by is not None:
+        options['_startup'] = True
     deadline = time.monotonic() + budget
     while True:
         error = None
@@ -7160,6 +7198,13 @@ def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_rest
             if not _pending_draft(draft, submitted) and (
                     pictures is None or _picture_labels(entry['agent'], draft, submitted) != pictures):
                 raise DraftUnverified()
+        if getattr(draft, 'starting', False) and any(draft):
+            now = time.monotonic()
+            if now >= startup_by:
+                raise DeliveryUncertain(DeliveryUncertain.STARTUP_MESSAGE)
+            deadline = max(deadline, now + budget)  # The next screen gets the usual time to settle.
+            time.sleep(min(.05, startup_by - now))
+            continue
         remaining = deadline - time.monotonic()
         if remaining <= 0 or draft is not None and bool(any(draft)) == present:
             if error is not None:
@@ -7772,6 +7817,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 raise DraftUnverified() from exc
         budget = PICTURE_PASTE_BUDGET if only_pictures else PASTE_BUDGET
         blank_hint = agent == 'codex' and not codex_menu_text(message)
+        startup_by = send_by if agent == 'codex' else None
         if agent == 'codex' and only_pictures:
             budget = max(0, pictures_by - time.monotonic())  # codex_shows used part of it.
         first_draft = wait_for_draft(draft_entry, run, present=True, budget=budget,
@@ -7797,7 +7843,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         current = wait_for_draft(draft_entry, run, present=not attempt, budget=0,
                                                  submitted=message if attempt else None, expected_restore=expected_restore,
                                                  allow_scrolled=empty_verified and not attempt, pictures=pictures,
-                                                 blank_hint=blank_hint)
+                                                 blank_hint=blank_hint, startup_by=startup_by if attempt else None)
                     if attempt and not any(current):
                         return confirmed()
                     # 2026-12-04, Mak's choice: a hidden long paste can go through after an empty box
@@ -7856,7 +7902,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     return confirmed()
                 draft = wait_for_draft(draft_entry, run, present=False, budget=.3,
                                        submitted=message, expected_restore=expected_restore, pictures=pictures,
-                                       blank_hint=blank_hint)
+                                       blank_hint=blank_hint, startup_by=startup_by)
                 if not any(draft):
                     return confirmed()
                 if same_stash:
@@ -7867,7 +7913,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 verify(entry, run)
                 draft = wait_for_draft(draft_entry, run, present=False, budget=.2,
                                        submitted=message, expected_restore=expected_restore, pictures=pictures,
-                                       blank_hint=blank_hint)
+                                       blank_hint=blank_hint, startup_by=startup_by)
                 if not any(draft):
                     return confirmed()
             raise DeliveryUncertain()
