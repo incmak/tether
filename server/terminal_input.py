@@ -4693,7 +4693,7 @@ def codex_input_box(lines, start, end, *, slash_menu=False, width=None):
                         and not any(NUMBERED_ITEM.match(row) for row in rest[1:]))
 
 
-AGY_CHECKED_VERSION = '1.6.3'  # Stop, the composer and the model picker
+AGY_CHECKED_VERSION = '1.6.4'  # Stop, the composer and the model picker
 AGY_SCREEN_CHANGED = (f' An Antigravity update may have changed the screen. '
                       f'Tether recognizes Antigravity CLI {AGY_CHECKED_VERSION}.')
 AGY_UNVERIFIED_BOX = ('Cannot verify the Antigravity input box on screen. '

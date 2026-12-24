@@ -402,7 +402,7 @@ def set_mode(read, press, target, sleep=time.sleep, tries=6, version=None):
 
 
 AGY_MODES = ('auto', 'plan', 'default', 'accept-edits')
-AGY_CHECKED_MODES = '1.6.3'
+AGY_CHECKED_MODES = '1.6.4'
 
 
 def antigravity_mode_screen(styled):
