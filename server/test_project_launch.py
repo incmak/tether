@@ -1,4 +1,5 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import errno
 import json
 import os
 import shlex
@@ -1294,6 +1295,36 @@ args = ["@playwright/mcp"]
             execute.assert_called_with('/fake/codex', ['codex', 'resume'])
 
 
+class UpdateWaitTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.object(project_launch, 'UPDATE_POLL', 0))
+        self.enterContext(mock.patch.object(project_launch.sys, 'stderr'))
+
+    def exec_with(self, *effects, wait=60):
+        with mock.patch.object(project_launch.os, 'execv', side_effect=effects) as execute, \
+                mock.patch.object(project_launch.shutil, 'which', return_value='/new/claude'):
+            project_launch.exec_agent('claude', '/old/claude', ['hi'], time.monotonic() + wait)
+        return execute
+
+    def test_binary_goes_away_between_lookup_and_exec(self):
+        for error in (errno.ENOENT, errno.ETXTBSY):
+            with self.subTest(error=error):
+                execute = self.exec_with(OSError(error, 'x'), None)
+                self.assertEqual(execute.call_args.args, ('/new/claude', ['claude', 'hi']))
+
+    def test_other_errors_and_a_passed_deadline_raise(self):
+        with self.assertRaises(OSError):
+            self.exec_with(OSError(errno.ENOEXEC, 'x'), None)
+        with self.assertRaises(OSError):
+            self.exec_with(OSError(errno.ENOENT, 'x'), None, wait=-1)
+
+    def test_agent_that_stays_missing(self):
+        with mock.patch.object(project_launch.shutil, 'which', return_value=None), \
+                mock.patch.object(project_launch, 'UPDATE_WAIT', 0.05), \
+                self.assertRaisesRegex(SystemExit, 'claude is not on PATH'):
+            project_launch.launch('claude', [])
+
+
 @unittest.skipUnless(shutil.which('tmux'), 'needs tmux')
 class WrapperTests(unittest.TestCase):
     """The real launcher in an isolated tmux server, with fake claude and codex that write their argv to a file."""
@@ -1340,6 +1371,41 @@ class WrapperTests(unittest.TestCase):
                 return [json.loads(line) for line in target.read_text().splitlines()][-1]
             time.sleep(0.1)
         self.fail(f'no run for {command}: {self.tmux("capture-pane", "-p", "-t", "proj").stdout}')
+
+    def test_agent_missing_during_its_update(self):
+        launcher = f'{sys.executable} {HERE / "project_launch.py"}'
+        real, away = self.temp / 'bin/claude', self.temp / 'claude-away'
+        # The update ends: the launcher sees the binary again and starts it. No other claude may be on PATH.
+        real.rename(away)
+        path = f'{self.temp / "bin"}:/usr/bin:/bin'
+        self.assertIsNone(shutil.which('claude', path='/usr/bin:/bin'))
+        restore = f'(sleep 1; mv {away} {real}) & PATH={path} {launcher} claude "fix it"'
+        self.assertEqual(self.run_in_pane(restore)[-2:], ['fix it', '1'])
+        self.assertIn('Waiting up to', self.tmux('capture-pane', '-p', '-J', '-t', 'proj').stdout)
+
+    def test_running_agent_reads_the_process_tree(self):
+        import agents
+        import procinfo
+        pane = self.tmux('display-message', '-p', '-t', 'proj', '#{pane_id}').stdout.strip()
+
+        def until(check):
+            for _ in range(100):
+                if check(agents.running_agent(pane, self.private.run)):
+                    return
+                time.sleep(0.1)
+            self.fail(self.tmux('capture-pane', '-p', '-t', 'proj').stdout)
+
+        self.assertIsNone(agents.running_agent(pane, self.private.run))
+        for agent in ('claude', 'codex', 'agy'):
+            with self.subTest(agent=agent):
+                fake = self.temp / 'bin' / agent
+                fake.unlink(missing_ok=True)
+                shutil.copy(shutil.which('sleep'), fake)
+                self.tmux('send-keys', '-t', 'proj', f'{fake} 60', 'Enter')
+                until(lambda pid: pid and procinfo.table()[pid][1] == agent)
+                self.tmux('send-keys', '-t', 'proj', 'C-c')
+                until(lambda pid: pid is None)
+        self.assertIsNone(agents.running_agent('%999', self.private.run))
 
     def project(self):
         return self.tmux('show-options', '-t', 'proj', '-v', '@project').stdout.strip()

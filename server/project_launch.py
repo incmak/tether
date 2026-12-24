@@ -8,6 +8,7 @@ Claude Code's SessionStart hook.
 
 ~/.local/bin/tether-claude and tether-codex call this. Any failure runs the plain agent with the same args, and the
 hook prints nothing on a failure, so a broken project never stops an agent from starting."""
+import errno
 import fnmatch
 import json
 import logging
@@ -17,6 +18,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from uuid import UUID
 
@@ -1050,9 +1052,39 @@ def codex_browser_env_args(options=()):
     return overrides
 
 
+UPDATE_WAIT = 10  # seconds: an agent's self-update takes its binary away for a moment (B1077)
+UPDATE_POLL = 0.2
+
+
+def find_agent(agent, deadline):
+    """The agent's path. A missing binary gets until the deadline to come back."""
+    real = shutil.which(agent)
+    if not real and time.monotonic() < deadline:
+        print(f'tether-{agent}: {agent} is not on PATH. Waiting up to {UPDATE_WAIT} s in case it is updating.',
+              file=sys.stderr, flush=True)
+        while not real and time.monotonic() < deadline:
+            time.sleep(UPDATE_POLL)
+            real = shutil.which(agent)
+    return real
+
+
+def exec_agent(agent, real, args, deadline):
+    """Run the agent. The binary can also go away, or still be open for writing, after find_agent saw it."""
+    while True:
+        try:
+            os.execv(real, [agent, *args])
+            return  # only a mocked execv returns
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ETXTBSY) or time.monotonic() >= deadline:
+                raise
+            time.sleep(UPDATE_POLL)
+            real = find_agent(agent, deadline) or real
+
+
 def launch(agent, args):
     """Replace this process with the agent. The project args are added only when every step works."""
-    real = shutil.which(agent)
+    deadline = time.monotonic() + UPDATE_WAIT
+    real = find_agent(agent, deadline)
     if not real:
         sys.exit(f'tether-{agent}: {agent} is not on PATH.')
     final = args
@@ -1076,7 +1108,7 @@ def launch(agent, args):
     logged = [row for row in (log_shared() for log_shared in deferred_shared) if row]
     os.environ[GUARD] = '1'
     try:
-        os.execv(real, [agent, *final])
+        exec_agent(agent, real, final, deadline)
     except OSError:
         # The agent never started, so it never saw the shared text: take back its exposure (B1475).
         if logged:

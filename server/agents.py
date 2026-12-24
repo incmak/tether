@@ -825,6 +825,19 @@ def codex_recheck(entry, run):
     return fresh if fresh and (fresh['owner_pid'], fresh['process_start']) == (entry['owner_pid'], entry['process_start']) else None
 
 
+def running_agent(pane, run):
+    """The PID of the agent that runs in the pane, by the process tree alone, or None. A launcher that has not started
+    its agent yet does not count."""
+    shown = run([paths.TMUX, 'display-message', '-p', '-t', pane, '#{pane_dead}\t#{pane_pid}'],
+                capture_output=True, text=True, timeout=5)
+    dead, _, pid = shown.stdout.strip().partition('\t')
+    if shown.returncode or dead != '0' or not pid.isdigit():
+        return None
+    processes = procinfo.table(run, fresh=True)
+    tree = descendants(int(pid), processes)
+    return _pane_agent(int(pid), processes, tree, _pane_registries(claude_registries(processes), pane, tree))[0]
+
+
 def foreign_candidates_only(entry, run):
     """Whether every thread a pending, unresolved Codex pane may show belongs to a folder the pane does not name (its
     path, launch -C folder, footer). Only for a screen Codex draws before any session (the folder trust card, the

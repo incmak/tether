@@ -1435,7 +1435,7 @@ class ReviewR1RegressionTests(unittest.TestCase):
         server_budget = agy_acp.START_READY_TIMEOUT + agy_acp.START_PROMPT_TIMEOUT
         self.assertLess(server_budget, 30.0)
         cli_src = (Path(__file__).resolve().parent / 'agent_tab_cli.py').read_text(encoding='utf-8')
-        self.assertIn("body.get('channel') == 'acp'", cli_src)
+        self.assertIn("60 if body['action'] in ('send', 'start')", cli_src)
 
         # Simulate a late host that becomes ready AFTER wait_ready's deadline: must close pane and never send prompt.
         work = self.rdir / 'work'
