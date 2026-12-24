@@ -2823,17 +2823,28 @@ def sleeping_snapshot(entry):
                 session=entry['id'], sleeping=sleep_state.public(entry))
 
 
-def last_reply(entry):
-    """The most recent assistant prose for review prompts and stalled review recovery."""
+def last_reply_message(entry):
+    """The message with the most recent assistant prose, or an empty one."""
     try:
         for message in reversed(snapshot(entry)['messages']):
             text = message.get('text')
             if (message.get('role') == 'assistant' and not message.get('kind')
                     and message.get('phase') != 'commentary' and isinstance(text, str) and text.strip()):
-                return text
+                return message
     except Exception:
         pass
-    return ''
+    return {}
+
+
+def last_reply(entry):
+    """The most recent assistant prose for review prompts and stalled review recovery."""
+    return last_reply_message(entry).get('text', '')
+
+
+def reply_cut(entry, reply):
+    """Whether agy cut the middle out of this last reply and Tether could not restore it (B1650)."""
+    message = last_reply_message(entry)
+    return message.get('text') == reply and message.get('reply_cut') is True
 
 
 def last_turn(entry):
@@ -5001,7 +5012,12 @@ class Handler(BaseHTTPRequestHandler):
                 config = choose(query.get('session', [None])[0])
                 folder = tab_folder(config)
                 if path == '/mobile/api/catalog':
-                    self.respond(200, catalog.catalog(config['agent'], folder, config.get('transcript')))
+                    # New task asks what another agent has in this tab's folder. The transcript belongs to the tab's own agent.
+                    agent = query.get('agent', [config['agent']])[0]
+                    if agent not in (config['agent'], 'claude', 'codex', 'antigravity'):
+                        self.respond(400, {'error': 'Choose Claude, Codex or Antigravity.'})
+                        return
+                    self.respond(200, catalog.catalog(agent, folder, config.get('transcript') if agent == config['agent'] else None))
                 else:
                     self.respond(200, {'files': catalog.find_files(folder, query.get('q', [''])[0][:200])})
             elif path == '/mobile/api/footer':
@@ -5706,7 +5722,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.path == agent_tabs.PATH:
                 agent_tabs.serve(self, body, sessions=current_sessions, fresh=fresh_sessions, folder=agent_folder, snapshot=marked_snapshot,
-                                 last_reply=last_reply, run=subprocess.run, lock=pane_write(bind='thread' in body), send_lock=SEND_LOCK,
+                                 last_reply=last_reply, reply_cut=reply_cut, run=subprocess.run, lock=pane_write(bind='thread' in body), send_lock=SEND_LOCK,
                                  status=shared_status, send=partial(review_send, held=True, agent_message=True), timeline=timeline,
                                  task_tree=live_task_tree, fresh_status=fresh_status, watching=watching,
                                  screen_write=screen_write, web_draft=partial(_web_draft, bounded=True),
@@ -5752,7 +5768,7 @@ class Handler(BaseHTTPRequestHandler):
                 coordinator.serve(self, body, sessions=current_sessions, fresh=fresh_sessions, lock=pane_write(bind='thread' in body),
                                   run=subprocess.run, status=shared_status, fresh_status=fresh_status,
                                   send=partial(agent_send, resume_check=resume_check),
-                                  last_reply=last_reply, timeline=timeline, send_lock=SEND_LOCK, watching=watching,
+                                  last_reply=last_reply, reply_cut=reply_cut, timeline=timeline, send_lock=SEND_LOCK, watching=watching,
                                   screen_write=screen_write, web_draft=partial(_web_draft, bounded=True),
                                   user_prompt_at=task_user_prompt_at, last_turn=last_turn)
                 return

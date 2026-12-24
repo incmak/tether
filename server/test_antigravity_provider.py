@@ -828,8 +828,8 @@ sys.stdin.readline()
         prompt = 'abc\tZ\n' + 'a' * 2026 + '🪐' + 'unicode filler café\n' * 230 + 'End.'
         raw = f'<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nsynthetic context\n'.encode()
         self.assertEqual(raw[2047:2051], '🪐'.encode())
-        removed = len(raw) - 4096
-        content = (raw[:2048] + f'\n<truncated {removed} bytes>\n'.encode() + raw[-2048:]).decode('utf-8', 'replace')
+        # agy leaves out the character that the cut would split, and counts it.
+        content = (raw[:2047] + f'\n<truncated {len(raw) - 4095} bytes>\n'.encode() + raw[-2048:]).decode()
         row = {'step_index': 7, 'type': 'USER_INPUT', 'source': 'USER_EXPLICIT', 'created_at': timestamp,
                'truncated_fields': ['content'], 'content': content}
         self.native_conversation(entry['thread'], {'synthetic': row}, {'synthetic': prompt})
@@ -840,6 +840,16 @@ sys.stdin.readline()
                                                                key=antigravity.attempt_key(prompt), thread=entry['thread'])
         self.assertIsNotNone(stamp)
         self.assertEqual((latest, confirmed), (7, True))
+
+    def test_invalid_native_bytes_leave_a_cut_request_unmatched(self):
+        full = b'a' * 10 + b'\xff' + b'x' * 4200
+        raw = b'<USER_REQUEST>\n' + full + b'\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nsynthetic context\n'
+        content = (raw[:2048] + b'\n<truncated %d bytes>\n' % (len(raw) - 4096) + raw[-2048:]).decode('utf-8', 'replace')
+        content = content.replace('\ufffd', '?')  # one byte, so the marker keeps its place
+        row = {'step_index': 7, 'type': 'USER_INPUT', 'truncated_fields': ['content'], 'content': content}
+        read = Mock(return_value=full)
+        self.assertIsNone(antigravity.native_input_key(row, read))
+        read.assert_called_once()
 
     def test_confirmed_automated_send_is_submitted_even_when_state_was_working(self):
         entry = dict(self.agy_entry(), thread='12345678-1234-4123-8123-000000000001')

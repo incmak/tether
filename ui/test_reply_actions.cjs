@@ -143,7 +143,7 @@ const check = (name, ok, detail = '') => { console.log(`${ok ? 'ok' : 'FAIL'} ${
     // The + sheet: header, three cards, grouped rows; Close closes it.
     await page.locator('button.attach').click()
     const menu = page.locator('.attach-menu'); await menu.waitFor()
-    check('the sheet has the "Add to message" title', (await menu.locator('.attach-head h2').textContent()) === 'Add to message')
+    check('the sheet has the "Add to message" title', (await menu.locator('.attach-head strong').textContent()) === 'Add to message')
     check('the sheet cards are Camera, Photos, Files', JSON.stringify(await menu.locator('.attach-tiles button').allTextContents()) === JSON.stringify(['Camera', 'Photos', 'Files']))
     const rows = await menu.locator('.attach-group > button').evaluateAll(list => list.map(item => item.getBoundingClientRect().height))
     check('the sheet rows are in groups and at least 44 high', rows.length >= 4 && rows.every(h => h >= 44), JSON.stringify(rows))

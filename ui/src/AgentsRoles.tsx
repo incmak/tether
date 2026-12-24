@@ -584,7 +584,8 @@ function RoleSheet({
   }
 
   const sheetId = `role-sheet-${role.id}`
-  const laneLevels = codexLevel?.levels?.length
+  // The server's level texts name Codex. Another lane agent gets the neutral ones.
+  const laneLevels = draft.agent === 'codex' && codexLevel?.levels?.length
     ? codexLevel.levels
     : LANE_LEVEL_NAMES.map((name, level) => ({ level, name, summary: FALLBACK_LEVEL_SUMMARIES[level] ?? '' }))
 
@@ -774,11 +775,11 @@ function RoleSheet({
                         <span className="ar-mark" aria-hidden="true" />
                         <span className="ar-option-text">
                           <strong>
-                            {role.levels ? 'Auto: your agent chooses' : autoModel ? `Auto: ${autoModel.name}` : 'Auto'}
+                            {role.levels && draft.agent === 'codex' ? 'Auto: your agent chooses' : autoModel ? `Auto: ${autoModel.name}` : 'Auto'}
                             {!showLatestModel && <span className="ar-badge strong">Recommended</span>}
                           </strong>
                           <small>
-                            {role.autoModelNote ?? 'Uses the default model for this sign-in.'}
+                            {role.levels && draft.agent === 'antigravity' ? 'Antigravity’s default model.' : role.autoModelNote ?? 'Uses the default model for this sign-in.'}
                             {activeSignin.paid && role.review && autoModel && reviewCostFor(route.agent.id, autoModel.id)
                               ? ` About ${reviewCostFor(route.agent.id, autoModel.id)} a review.`
                               : ''}
@@ -877,6 +878,10 @@ function RoleSheet({
               Higher effort answers better and takes longer. Auto uses Tether’s default for this role.
             </p>
           </fieldset>
+        )}
+
+        {role.levels && draft.agent === 'antigravity' && (
+          <p className="setting-note">Antigravity works in its own helper tab, so you can watch it.</p>
         )}
 
         {role.levels && draft.agent === 'codex' && (

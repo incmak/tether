@@ -324,6 +324,10 @@ def update(state, data, now):
         return  # subagent completions must not end the parent's turn
     else:
         state['reported_at'] = now
+        # B1654: Codex names the turn in each hook of a turn; its rollout names it in the end record.
+        turn = short(data.get('turn_id'))
+        if turn or event == 'UserPromptSubmit':
+            state['turn_id'] = turn
         # B1368: proof that the main turn ended. Only a main-session Stop sets it; any other main event that can
         # start or continue a turn clears it. Claude's idle reminder does not clear it.
         if event == 'Stop':
@@ -494,13 +498,20 @@ def elapsed(started, now):
     return f'{seconds // 60}m {seconds % 60}s' if seconds >= 60 else f'{seconds}s'
 
 
-def _newer_codex_event(tail, reported):
+def _newer_codex_event(tail, reported, turn=''):
+    """True when a lifecycle record is newer than the hook report, or ends the reported turn.
+
+    Rollout writes can lag the hook for the same event, so a time comparison allows one second.
+    The end of `turn` needs no time: Codex does not reuse a turn id (B1654).
+    """
     from datetime import datetime
     for line in tail.splitlines():
         try:
             record = json.loads(line)
             if record.get('type') == 'event_msg' and record['payload']['type'] in (
                     'task_started', 'task_complete', 'turn_aborted'):
+                if turn and record['payload']['type'] != 'task_started' and record['payload'].get('turn_id') == turn:
+                    return True
                 stamp = datetime.fromisoformat(record['timestamp'].replace('Z', '+00:00')).timestamp()
                 if stamp > reported + 1:
                     return True
@@ -509,7 +520,7 @@ def _newer_codex_event(tail, reported):
     return False
 
 
-def codex_transcript_newer(path, reported, *, parse_screen=None):
+def codex_transcript_newer(path, reported, turn='', *, parse_screen=None):
     """Read at most 256 KiB; only rollout lifecycle records invalidate hooks."""
     with open(path, 'rb') as stream:
         stream.seek(0, 2)
@@ -518,7 +529,8 @@ def codex_transcript_newer(path, reported, *, parse_screen=None):
         tail = stream.read(262144)
     if start:
         tail = tail.partition(b'\n')[2]
-    return parse_screen(_newer_codex_event, tail, reported) if parse_screen else _newer_codex_event(tail, reported)
+    return (parse_screen(_newer_codex_event, tail, reported, turn) if parse_screen
+            else _newer_codex_event(tail, reported, turn))
 
 
 def codex_live(entry, now=None, *, parse_screen=None):
@@ -541,7 +553,9 @@ def codex_live(entry, now=None, *, parse_screen=None):
             return None
         if state.get('busy') and not tools and now - reported > TURN_MAX_AGE:
             return None
-        if entry.get('transcript') and codex_transcript_newer(entry['transcript'], reported, parse_screen=parse_screen):
+        # An idle report already includes the turn end, so only a running turn needs the id.
+        turn = state.get('turn_id', '') if state.get('busy') or state.get('waiting') else ''
+        if entry.get('transcript') and codex_transcript_newer(entry['transcript'], reported, turn, parse_screen=parse_screen):
             return None
         tool = max(tools.values(), key=lambda item: item['started']) if tools else None
         return {'busy': bool(state.get('busy')), 'waiting': bool(state.get('waiting')),
@@ -1037,7 +1051,7 @@ def agy_hook_output(data, *, launch_dir, env=os.environ, tmux=None, base=None, f
             pass
         codex_commits = []
         try:
-            text = codex_level.hook_text(hook_data, env=env, tmux=tmux, defer=codex_commits)
+            text = codex_level.hook_text(hook_data, env=env, tmux=tmux, agent='antigravity', defer=codex_commits)
             if text:
                 parts.append(text)
                 commits.extend(codex_commits)

@@ -165,6 +165,37 @@ class CodexHooksTests(unittest.TestCase):
         self.transcript.write_text(self.rollout('token_count', 103))
         self.assertIsNotNone(self.live())
 
+    def end_record(self, kind, stamp, turn):
+        return self.rollout(kind, stamp, payload={'type': kind, 'turn_id': turn})
+
+    def test_end_of_the_reported_turn_needs_no_time_margin(self):
+        # B1654: a turn that fails on the usage limit ends 0.6 s after the prompt hook, and no Stop hook follows.
+        for kind in ('task_complete', 'turn_aborted'):
+            for stamp in (100, 100.625, 102):
+                with self.subTest(kind=kind, stamp=stamp):
+                    self.feed('UserPromptSubmit', turn_id='turn-2')
+                    self.transcript.write_text(self.end_record(kind, stamp, 'turn-2'))
+                    self.assertIsNone(self.live())
+                    self.assertEqual(self.status('')['state'], 'Idle')
+
+    def test_end_of_another_turn_does_not_end_the_reported_turn(self):
+        self.feed('UserPromptSubmit', 90, turn_id='turn-1')
+        self.feed('UserPromptSubmit', turn_id='turn-2')
+        self.transcript.write_text(self.end_record('task_complete', 100.625, 'turn-1')
+                                   + self.end_record('task_started', 100.7, 'turn-2'))
+        self.assertTrue(self.live()['busy'])
+        # A prompt hook without a turn id must not keep the id of an older turn.
+        self.feed('UserPromptSubmit', 101)
+        self.transcript.write_text(self.end_record('task_complete', 100.625, 'turn-2'))
+        self.assertTrue(self.live()['busy'])
+
+    def test_tool_hook_names_the_turn_and_a_stop_hook_stays_trusted(self):
+        self.feed('PreToolUse', 101, tool_name='Bash', tool_use_id='tool-1', tool_input={}, turn_id='turn-3')
+        self.transcript.write_text(self.end_record('turn_aborted', 101.2, 'turn-3'))
+        self.assertIsNone(self.live())
+        self.feed('Stop', 101.3, turn_id='turn-3')
+        self.assertFalse(self.live()['busy'])
+
     def test_rollout_tail_is_bounded_and_ignores_malformed_lines(self):
         self.feed('UserPromptSubmit')
         self.transcript.write_text(self.rollout('task_complete') + 'x' * 262144 + '\ninvalid json\n')

@@ -547,7 +547,7 @@ def _working_tabs(caller, entries, status):
 
 def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, status, send, timeline, fresh=None,
            task_tree=None, send_lock=None, fresh_status=None,
-           web_draft=None, watching=None, screen_write=None, user_prompt_at=None, last_turn=None):
+           web_draft=None, watching=None, screen_write=None, user_prompt_at=None, last_turn=None, reply_cut=None):
     # lock guards this request once (server.py passes a bound pane_write). send_lock is the Lock behind it: work that
     # outlives the request, such as close --self, takes it later with acquire(). Without one, lock is that Lock.
     send_lock = lock if send_lock is None else send_lock
@@ -578,7 +578,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                                           worker_thread=helper_tabs._thread(worker) or '')
             else:
                 handler.keep_sessions = True
-                result = 200, helper_tabs.poll(body, caller, entries, run, status, last_reply, timeline)
+                result = 200, helper_tabs.poll(body, caller, entries, run, status, last_reply, timeline, reply_cut=reply_cut)
         except helper_tabs.Stale as exc:
             result = 409, {'error': str(exc)}
         handler.respond(*result)

@@ -243,7 +243,7 @@ export function supportedAgentIds(role: RoleId, rolesState: RolesApiState | null
     const set = new Set(allowed)
     return catalogIds.filter(id => set.has(id))
   }
-  if (role === 'lane') return catalogIds.filter(id => id === 'codex')
+  if (role === 'lane') return catalogIds.filter(id => id !== 'claude')
   if (role === 'background') return catalogIds.filter(id => id !== 'antigravity')
   return catalogIds
 }
