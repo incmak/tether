@@ -536,11 +536,20 @@ async function main() {
     await endCheck()
     await failure.click()
     assert.equal(await card.getByRole('button', { name: 'Retry', exact: true }).count(), 1)
-    // A Retry is a new send with its own id.
+    // A Retry is a new send with its own id and time. The server restarted between the first send and the Retry.
+    const early = await readPending()
+    early['%45'][0].sentAt -= 60000
+    await replacePending(early)
+    await open()
+    await failure.click()
+    chatExtra = report([], Date.now() - 30000)
     await card.getByRole('button', { name: 'Retry', exact: true }).click()
     await checking.waitFor()
     assert.equal(new Set(sentIds).size, 4)
     assert.equal((await readPending())['%45'][0].sendId, sentIds.at(-1))
+    await endCheck()
+    await failure.waitFor()
+    assert.equal(await checkedUnknown.count(), 0, 'The list goes back to the Retry and does not have it')
     await page.unroute('**/mobile/api/message', loseEntered)
     await page.route('**/mobile/api/message', unconfirmed)
     // A long turn does not keep the check open for ever.
