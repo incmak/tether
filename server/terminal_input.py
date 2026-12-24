@@ -7773,6 +7773,10 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         if not attempt:
                             sends.add(('unsent', entry['id'], message))
                         raise DraftUnverified(typed=True)
+                    if full_draft and expected_restore is not None and _pending_draft(current, expected_restore):
+                        # The stash draws the same screen, for example without a trailing space (B1389). After Enter
+                        # the screen cannot tell a restored stash from an unsent message.
+                        same_stash, expected_restore = True, None
                     # Keep the first anchor: an earlier Enter may already have sent the message.
                     if anchor is None and (long_draft or same_stash or agent == 'claude'):
                         try:

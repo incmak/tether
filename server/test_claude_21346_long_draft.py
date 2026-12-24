@@ -168,6 +168,25 @@ class Claude21346LongDraftTests(unittest.TestCase):
                         terminal.submit(self.entry, changed, pane.run)
                     self.assertEqual(pane.enters, 0)
 
+    def test_a_stash_that_draws_like_the_message_needs_a_transcript_record(self):
+        # B1389 review r1: after Enter the box shows either the unsent message or the restored stash.
+        ansi = (FIXTURES.parent / 'claude_2.1.358_trailing_space' / 'one_row_sp.ansi').read_text()
+        for message, stash in (('Reply ok now ', 'Reply ok now'), ('Reply ok now', 'Reply ok now '),
+                               ('Reply ok now\t', 'Reply ok now ')):
+            for received in (False, True):
+                with self.subTest(message=message, stash=stash, received=received):
+                    self.transcript.write_text('')
+                    record = (lambda: self.append_user_record('Reply ok now', wrapped=False)) if received else None
+                    pane, proof = FakeClaudePane(ansi, after_enter=ansi, on_enter=record), {}
+                    now = [100.0]
+                    with own_time(terminal, monotonic=lambda: now[0], sleep=lambda seconds: now.append(now.pop() + seconds)):
+                        if received:
+                            terminal.submit(self.entry, message, pane.run, proof=proof, expected_restore=stash)
+                        else:
+                            with self.assertRaises(terminal.DeliveryUncertain):
+                                terminal.submit(self.entry, message, pane.run, proof=proof, expected_restore=stash)
+                    self.assertEqual((pane.enters, proof), (1, {'delivered': True} if received else {}))
+
     def test_the_transcript_confirms_a_prompt_without_its_trailing_blanks(self):
         for recorded, confirmed in (('Reply ok now', True), ('Reply ok', False), ('Reply ok now x', False)):
             with self.subTest(recorded=recorded):
