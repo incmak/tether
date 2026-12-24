@@ -326,7 +326,7 @@ async function main() {
         const error = 'The server refused these answers.'
         const submit = () => width === 320 ? second.press('Enter') : send.click()
         const request = await refuse(page, hold, 'ask-answer', submit, { error }, 400)
-        assert.deepEqual(request.answers, { 'Which layout?': cjk, 'Which details?': 'Dates' })
+        assert.deepEqual(request.answers, { 'Which layout?': { other: cjk }, 'Which details?': { selected: [], other: 'Dates' } })
         const alert = dock.getByRole('alert')
         await alert.waitFor()
         assert.equal(await alert.textContent(), error)
