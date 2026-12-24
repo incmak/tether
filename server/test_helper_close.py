@@ -1090,6 +1090,51 @@ class IdleCloseNoticeTests(unittest.TestCase):
                 self.watch()
                 self.assertEqual(self.told(), [])
 
+    def test_turn_without_a_work_source_is_not_later_work(self):
+        self.link()
+        self.idle_close()
+        wake = next(iter(self.links.injected_prompts.WAKE_KINDS))
+        self.live['commit'] = self.NEXT
+        self.reply = 'Read.\n\nNeeds you: no'
+        for source in (self.links.injected_prompts.UNKNOWN_RECEIPT, *self.links.NON_WORK_REVIEW_SOURCES):
+            for wrapped in (False, True):
+                with self.subTest(source=source, wrapped=wrapped):
+                    turn = (source, self.clock, self.clock + 1)
+                    self.turn = (wake, self.clock + 1, self.clock + 2, turn) if wrapped else turn
+                    self.clock += 2
+                    self.write_transcript()
+                    self.watch()
+                    self.assertEqual(self.told(), [])
+        self.finish_turn()
+        self.assertEqual(len(self.told()), 1)
+
+    def test_running_turn_does_not_release_the_notice(self):
+        """The shared status can be older than the turn, and a turn can start during the check."""
+        for late in (False, True):
+            with self.subTest(late=late):
+                self.links._last_sent.clear()
+                self.send.reset_mock()
+                self.tmux.panes['%2'] = ('reviewer', record())
+                self.states['%1'] = 'Idle'
+                self.link(findings_open=True, last_review_request='0123abcd')
+                self.idle_close()
+                self.reply, self.turn = None, ('user', self.clock, self.clock + 1)
+                self.clock += 1
+                self.write_transcript()
+                self.states['%1'] = 'Idle' if late else 'Working'
+
+                def scope(entry):
+                    self.states['%1'] = 'Working'
+                    return dict(self.live)
+
+                self.clock += 2
+                self.links.observe(self.entries(), lambda entry: {'state': 'Idle'}, self.send, lambda entry: self.reply,
+                                   turn_source=lambda entry: self.turn, turn_reply=lambda entry: self.reply,
+                                   scope=scope, fresh=self.status)
+                self.states['%1'] = 'Idle'
+                self.finish_turn('Which one?\n\nNeeds you: yes')
+                self.assertEqual(self.told(), [])
+
     def test_notice_waits_for_a_readable_turn(self):
         self.link()
         self.idle_close()

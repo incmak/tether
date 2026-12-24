@@ -3100,9 +3100,11 @@ def _quiet_lost_due(lost, worker, turn_source, turn_reply, last_reply, scope):
     if source in injected_prompts.WAKE_KINDS:
         # A wake alone is not new work. The turn before it can be, but its reply is not the latest one.
         source, _, finished_at = prior[0][:3] if prior else (None, None, None)
-        if not _is_time(finished_at) or source in ('unknown', 'unknown-background', injected_prompts.UNKNOWN_RECEIPT):
+        if not _is_time(finished_at) or source in ('unknown', 'unknown-background'):
             return False
         turn_reply = None
+    if source == injected_prompts.UNKNOWN_RECEIPT or source in NON_WORK_REVIEW_SOURCES:
+        return False
     if _is_time(finished_at) and finished_at <= lost['at'] or _turn_ended_on_limit(worker):
         return False
     done = _done_report(worker, turn_reply, last_reply)
@@ -3133,6 +3135,8 @@ def _step_quiet_lost(cap, entries, status, turn_source, turn_reply, last_reply, 
     due = _quiet_lost_due(lost, worker, turn_source, turn_reply, last_reply, scope)
     if due is None:
         return
+    if due and (status(worker)['state'] != 'Idle' or _transcript_version(worker) != version):
+        return  # a turn started during the check: judge it when it ends
     _last_quiet_probe[key] = probe
     if not due:
         return
@@ -4639,9 +4643,10 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
             if _cap_key(cap) in unavailable:
                 continue
             try:
-                _step_quiet_lost(cap, by_pane, status, turn_source, turn_reply, last_reply, scope)
+                current_status = fresh if fresh is not None else status
+                _step_quiet_lost(cap, by_pane, current_status, turn_source, turn_reply, last_reply, scope)
                 for send_pending in (_send_grant, _send_lost):
-                    failed = send_pending(cap, by_pane, fresh if fresh is not None else status, send, clear)
+                    failed = send_pending(cap, by_pane, current_status, send, clear)
                     if failed is not None:
                         pane, error = failed
                         notify(pane, _delivery_alert(cap, pane, error))

@@ -564,7 +564,7 @@ def close_tab(pane, run, tab, title, *, close=None, server=None, idle=False):
 
     return _journal_close(pane, run, title, label, server or (tab or {}).get('server'),
                           dict(kind='tab.close', tab=tab) if tab else None,
-                          close or (lambda: helper_close.close_pane(pane, run)), recover, after)
+                          close or (lambda: helper_close.close_pane(pane, run, idle=idle)), recover, after)
 
 
 def record_tab_close(tab, run=subprocess.run):
