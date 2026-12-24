@@ -9,6 +9,8 @@ on the screen. The files keep that blank last row, so do not strip their end.
 - `lookalike`: a typed rule and a typed status row. Codex indents both inside its own rules.
 - `wrapped-status`: a status line of six items that wraps to a second row.
 - `menu`: a draft that ends in `@sam`. The open menu blanks the hint row too, and there Enter picks a menu row.
+- `hidden-menu`: the same in a pane of 8 rows. The menu is open, but Codex has no room to draw it.
+- `inline-search`: Ctrl+R in a tab started with `--no-alt-screen`. Blank rows follow the real hint row there.
 - `empty`, `wrapped-status-empty`: the empty box, which has its hint row. Sleep refuses the made-up model name, so
   these are not named `idle`.
 

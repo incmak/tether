@@ -493,7 +493,7 @@ class AskPasteCases:
                       own_time(terminal, sleep=mock.Mock(), monotonic=count(step=.05).__next__)):
             self.enterContext(patch)
 
-    def read_draft(self, *_):
+    def read_draft(self, *_, **_options):
         loaded = ''
         for call in reversed(self.run.call_args_list):
             command = call.args[0][1]
@@ -505,7 +505,7 @@ class AskPasteCases:
         return loaded.splitlines()
 
     def test_unconfirmed_delivery_fails_and_keeps_the_ask(self):
-        def read(*args):
+        def read(*args, **_options):
             if any(call.args[0][1] == 'send-keys' for call in self.run.call_args_list):
                 raise RuntimeError('The input box is unreadable.')
             return self.read_draft(*args)
@@ -521,7 +521,7 @@ class AskPasteCases:
                          ['Enter'])
 
     def test_unverified_paste_fails_and_keeps_the_ask(self):
-        def read(*args):
+        def read(*args, **_options):
             return ['A different draft.']
 
         with mock.patch.object(terminal, 'prompt_draft', side_effect=read), \
@@ -535,7 +535,7 @@ class AskPasteCases:
         self.assertNotIn('send-keys', [call.args[0][1] for call in self.run.call_args_list])
 
     def test_replacement_draft_after_enter_fails_and_keeps_the_ask(self):
-        def read(*args):
+        def read(*args, **_options):
             if any(call.args[0][-1] == 'Enter' for call in self.run.call_args_list):
                 return ['The person typed a different draft.']
             return self.read_draft(*args)
@@ -571,7 +571,7 @@ class AskPasteCases:
 
         self.run.side_effect = run
         with mock.patch.object(terminal, 'prompt_draft',
-                               side_effect=lambda *_: [f'[Pasted Content {len(pasted)} chars]']):
+                               side_effect=lambda *_, **_options: [f'[Pasted Content {len(pasted)} chars]']):
             result = self.submit('Detail ' * 200)
         self.assertEqual(result['result'], 'failed')
         self.assertIn('unconfirmed', result['reason'])

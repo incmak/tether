@@ -564,6 +564,22 @@ def capture_with_width(entry, run=subprocess.run):
     return split_pane_width(capture(entry, run, styled=True, draft_width=True))
 
 
+def _capture_with_cursor(entry, run):
+    """capture_with_width, plus the cursor's (column, row) from the same tmux command, or None unless the pane is in the
+    alternate screen and shows its cursor: only there do Codex's rows end at the last row of the pane, and Codex
+    shows the cursor only while its composer has the focus."""
+    display = [';', 'display-message', '-p', '-t', entry['id']]
+    command = [paths.TMUX, 'capture-pane', '-e', '-p', '-t', entry['id'],
+               *display, 'tether-cursor=#{alternate_on},#{cursor_flag},#{cursor_x},#{cursor_y}',
+               *display, 'tether-width=#{pane_width}']
+    text = run(command, check=True, capture_output=True, text=True, timeout=5).stdout
+    styled, width = split_pane_width(OSC.sub('', text))
+    if cursor := re.search(r'(?:^|(?<=\n))tether-cursor=(\d),(\d),(\d+),(\d+)\n\Z', styled):
+        proved = cursor[1] == cursor[2] == '1'
+        return styled[:cursor.start()], width, (int(cursor[3]), int(cursor[4])) if proved else None
+    return styled, width, None
+
+
 def split_pane_width(captured):
     """(screen, width) from a capture taken with draft_width=True; width is None when tmux did not answer it."""
     if geometry := re.search(r'(?:^|(?<=\n))tether-width=(\d+)\n?\Z', captured):
@@ -3941,7 +3957,6 @@ def _idle_status_rows(agent, screen, folders, repo, branch, width, *, codex_box=
     else:
         start, end = max(i for i, row in enumerate(lines) if row.startswith('›')), None
     composer_end = _codex_composer_end(lines, start, width)
-    blank_hint = codex_blank_hint(lines, start, composer_end, width)
     lines = codex_unframed(lines, start, width)
     above = [row for row in lines[:start] if row]
     for _ in range(2):  # The usage notice and the background row can each sit above the composer.
@@ -3968,9 +3983,9 @@ def _idle_status_rows(agent, screen, folders, repo, branch, width, *, codex_box=
         below.pop(0)
     # The final hint row was verified by the composer reader. Validate the preceding model and fields,
     # allowing Codex to break a path at '/' or '-' or wrap a field between words.
-    status_rows = below if blank_hint else below[:-1]
-    if not status_rows:
+    if len(below) <= 1:
         return True
+    status_rows = below[:-1]
     # Codex can clip its third native status row at a separator. Require the exact layout seen at the pane width.
     if (len(status_rows) == 3 and status_rows[-1].endswith(' ·…')
             and _terminal_columns(status_rows[-1]) + 5 == width):
@@ -4145,8 +4160,6 @@ def codex_composer_row(lines, width=None):
     if codex_frame_state(lines, start, width) is None:
         return None  # a rule that is not the exact frame, or one that does not span the pane
     end = _codex_composer_end(lines, start, width)
-    if codex_blank_hint(lines, start, end, width):
-        return start if codex_input_box(lines, start, end, width=width) else None
     lines = _codex_hint_mapped(codex_unframed(lines, start, width), end)
     return start if codex_input_box(lines, start, end) else None
 
@@ -4725,28 +4738,13 @@ CODEX_HINT_ROW = re.compile(rf'^{CODEX_HINT}(?:\s+·\s+{CODEX_HINT})*'
                             r'(?:\s{2,}⚠\s+\d+\s+(?:warnings?\s+·\s+f2\s+to\s+view|·\s+f2))?$')
 
 
-def codex_blank_hint(lines, start, end, width=None):
-    """True when Codex left its hint row blank (B1669): the exact frame closes at end, footer rows follow it without a
-    gap, and only the last row of the screen is blank. Codex 0.177.3 and 0.180.0 draw this for a draft in an idle tab
-    with no warnings (chat_composer.rs: a passive mode draws no left hint). Typed rows cannot look like it: Codex
-    indents them, so they never close the frame. Any other hint ("ctrl+c again to quit") fills that last row.
-    An open "/", "@" or "$" menu blanks the hint too, and there Enter picks the menu's row. Codex draws the menu
-    against the top rule, so the row above that rule must be blank."""
-    frame = codex_frame(lines, start, width)
-    return (frame is not None and frame[1] == end and len(lines) > end + 2 and not lines[-1].strip()
-            and not (frame[0] and lines[frame[0] - 1].strip())
-            and all(row.strip() for row in lines[end + 1:-1]))
-
-
 def codex_input_box(lines, start, end, *, slash_menu=False, width=None):
     """True when the Codex input ends at a blank line and only Codex's own footer follows: an optional status block
-    that starts with the model row or the Ultra banner, and the hint row last. The slash menu can hide the hint, and
-    the hint row can be blank below a framed draft (codex_blank_hint).
+    that starts with the model row or the Ultra banner, and the hint row last. The slash menu can hide the hint.
     Codex 0.177.3 can draw the blank padding rows above and below the input as rules (codex_frame_state); width is
     the measured pane width those rules must span."""
     if codex_frame_state(lines, start, width) is None:
         return False
-    blank_hint = codex_blank_hint(lines, start, end, width)
     lines = codex_unframed(lines, start, width)
     if end >= len(lines):
         return slash_menu
@@ -4762,7 +4760,7 @@ def codex_input_box(lines, start, end, *, slash_menu=False, width=None):
         return False
     if rest and CODEX_HINT_ROW.fullmatch(rest[-1]):
         rest.pop()
-    elif not slash_menu and not (blank_hint and rest):
+    elif not slash_menu:
         return False
     return not rest or (CODEX_STATUS_START.match(rest[0]) is not None
                         and not any(NUMBERED_ITEM.match(row) for row in rest[1:]))
@@ -5204,13 +5202,38 @@ _CODEX_HIDDEN_ROWS = re.compile(r'\x1b\[(?:\d+;)*2(?:;\d+)*m([↑↓])(?:\x1b\[[
 CODEX_EXACT_WRAP_VERSIONS = frozenset({'0.170.0', '0.172.0', '0.177.3', '0.180.0'})
 
 
-def _codex_draft_end(lines, styled, start, *, read_only=False, width=None):
+def codex_menu_text(message):
+    """True when Codex can open a menu for this pasted message, where Enter picks a menu row instead of sending
+    (rust-v0.177.3 and rust-v0.180.0 chat_composer.rs sync_popup_state). The cursor is at the end after a paste, so
+    only the last word ("@file", "$skill") or a leading "/" can open one."""
+    words = message.split()
+    return bool(words) and (words[0].startswith('/') or words[-1].startswith(('@', '$')))
+
+
+def _codex_blank_hint(lines, styled, start, frame, cursor):
+    """True when the status block alone proves the box (B1669): Codex 0.177.3 and 0.180.0 leave the hint row blank for
+    a draft in an idle tab with no warnings. cursor: from _capture_with_cursor, so the last row of the screen is
+    the hint row, and a hint ("ctrl+c again to quit", "reverse-i-search:") would fill it. Codex indents typed
+    rows, so they cannot close the frame. An open menu blanks the hint too, and a short pane can hide the menu, so
+    the cursor must be in or after the draft's last word, and the caller must check that word (codex_menu_text)."""
+    top, end = frame
+    below = lines[end + 1:-1]
+    before = re.sub(r'\S+$', '', lines[end - 1].rstrip())  # The last row, up to its last word.
+    marker = _CODEX_STYLED_PROMPT.match(styled[start])  # A disabled composer has a dim marker, an empty one dim text.
+    return (cursor is not None and cursor[1] == end - 1 and cursor[0] > _terminal_columns(before) and marker is not None
+            and not styled[start].startswith('\x1b[2m', marker.end()) and ''.join(lines[start:end])[1:].strip() != ''
+            and not lines[-1].strip() and not (top and lines[top - 1].strip())
+            and 0 < len(below) <= 5 and all(CODEX_FOOTER_INDENT.match(row) for row in below)
+            and CODEX_STATUS_START.match(below[0].strip()) is not None)
+
+
+def _codex_draft_end(lines, styled, start, *, read_only=False, width=None, cursor=None):
     # The blank just above the contiguous footer is outside the composer. Earlier blank rows are content.
     frame = codex_frame_state(lines, start, width)
     if frame is None:
         return None
-    if frame and width is not None and codex_blank_hint(lines, start, frame[1], width):
-        return frame[1] if codex_input_box(lines, start, frame[1], width=width) else None
+    if frame and _codex_blank_hint(lines, styled, start, frame, cursor):
+        return frame[1]
     lines = codex_unframed(lines, start, width)
     last = next((index for index in range(len(lines) - 1, start, -1) if lines[index].strip()), start)
     end = frame[1] if frame else next((index for index in range(last - 1, start, -1) if not lines[index].strip()), start)
@@ -5252,7 +5275,7 @@ EXACT_DRAFT_PLACEHOLDER = re.compile(r'\[(?:Pasted text #\d+(?: [^\]\n]*)?|Paste
 
 
 def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=False, raw_codex=False,
-                 busy_ok=False, _size_retry=True, _known_box=False, _idle_facts=None):
+                 busy_ok=False, _size_retry=True, _known_box=False, _idle_facts=None, _blank_hint=False):
     if isinstance(entry, dict) and entry.get('agent_channel') == 'acp':
         if read_only:
             return []
@@ -5262,10 +5285,13 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
     width = None
     exact_codex_wrap = False
     version = entry.get('agent_version')
-    pane_width = None
+    pane_width = cursor = None
     if agent == 'codex':
         # The pane width binds the frame's rules (codex_frame_state) and, on CODEX_EXACT_WRAP_VERSIONS, the wrap.
-        styled, pane_width = capture_with_width(entry, run)
+        if _blank_hint:
+            styled, pane_width, cursor = _capture_with_cursor(entry, run)
+        else:
+            styled, pane_width = capture_with_width(entry, run)
         if pane_width is not None and not read_only:
             if isinstance(version, str) and version.removeprefix('v') in CODEX_EXACT_WRAP_VERSIONS:
                 width = pane_width - 3  # Two columns for the marker and one on the right.
@@ -5276,7 +5302,7 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
         styled = capture(entry, run, styled=True)
     return _captured_draft(entry, run, styled, read_only=read_only, verified_box=verified_box, raw_codex=raw_codex,
                            busy_ok=busy_ok, _size_retry=_size_retry, width=width, exact_codex_wrap=exact_codex_wrap,
-                           known_box=_known_box, idle_facts=_idle_facts, pane_width=pane_width)
+                           known_box=_known_box, idle_facts=_idle_facts, pane_width=pane_width, cursor=cursor)
 
 
 def _input_draft_complete(agent, rows):
@@ -5337,7 +5363,7 @@ def _refuse_claude_question(entry, styled):
 
 def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_codex=False,
                     busy_ok=False, _size_retry=True, exact=False, width=None, exact_codex_wrap=False,
-                    known_box=False, idle_facts=None, pane_width=None):
+                    known_box=False, idle_facts=None, pane_width=None, cursor=None):
     agent = entry['agent']
     screen = ANSI_SGR.sub('', styled)
     if known_box and any(separator in screen for separator in EXTRA_LINE_BREAKS):
@@ -5421,7 +5447,7 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
             raise _unverified_restart_prompt(entry)
     elif agent == 'codex':
         styled_rows = styled.split('\n')
-        bounds = _codex_draft_end(lines, styled_rows, start, read_only=read_only, width=pane_width)
+        bounds = _codex_draft_end(lines, styled_rows, start, read_only=read_only, width=pane_width, cursor=cursor)
         rule = (frame[1] if frame and bounds is None and not read_only and idle_facts is None
                 and claude_input_box(lines, start) else None)
         # Some narrow Codex screens have the verified frame (codex_frame_state) and nothing below its closing rule.
@@ -7094,10 +7120,12 @@ def tracked_tether_delivery(entry, text, label, kind, *, tabs=None, sender=None,
 
 
 def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_restore=None, allow_scrolled=False,
-                   expected_rows=None, pictures=None):
+                   expected_rows=None, pictures=None, blank_hint=False):
     """Wait for bracketed paste to appear, or check the draft after Enter. `pictures`: the labels that stand for
-    `submitted` in the box (_picture_labels)."""
+    `submitted` in the box (_picture_labels). `blank_hint`: a draft may have a blank Codex hint row."""
     options = {'_size_retry': False, '_known_box': True, 'busy_ok': True} if expected_rows is not None else {}
+    if blank_hint:
+        options['_blank_hint'] = True
     deadline = time.monotonic() + budget
     while True:
         error = None
@@ -7743,10 +7771,11 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             except RuntimeError as exc:
                 raise DraftUnverified() from exc
         budget = PICTURE_PASTE_BUDGET if only_pictures else PASTE_BUDGET
+        blank_hint = agent == 'codex' and not codex_menu_text(message)
         if agent == 'codex' and only_pictures:
             budget = max(0, pictures_by - time.monotonic())  # codex_shows used part of it.
         first_draft = wait_for_draft(draft_entry, run, present=True, budget=budget,
-                                     allow_scrolled=empty_verified)
+                                     allow_scrolled=empty_verified, blank_hint=blank_hint)
         current = first_draft
         settle = ENTER_SETTLE.get(agent, .2)
         if settle:
@@ -7767,7 +7796,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     if attempt or settle or hold is not None or first_pictures:
                         current = wait_for_draft(draft_entry, run, present=not attempt, budget=0,
                                                  submitted=message if attempt else None, expected_restore=expected_restore,
-                                                 allow_scrolled=empty_verified and not attempt, pictures=pictures)
+                                                 allow_scrolled=empty_verified and not attempt, pictures=pictures,
+                                                 blank_hint=blank_hint)
                     if attempt and not any(current):
                         return confirmed()
                     # 2026-12-04, Mak's choice: a hidden long paste can go through after an empty box
@@ -7825,7 +7855,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     confirm()
                     return confirmed()
                 draft = wait_for_draft(draft_entry, run, present=False, budget=.3,
-                                       submitted=message, expected_restore=expected_restore, pictures=pictures)
+                                       submitted=message, expected_restore=expected_restore, pictures=pictures,
+                                       blank_hint=blank_hint)
                 if not any(draft):
                     return confirmed()
                 if same_stash:
@@ -7835,7 +7866,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     break
                 verify(entry, run)
                 draft = wait_for_draft(draft_entry, run, present=False, budget=.2,
-                                       submitted=message, expected_restore=expected_restore, pictures=pictures)
+                                       submitted=message, expected_restore=expected_restore, pictures=pictures,
+                                       blank_hint=blank_hint)
                 if not any(draft):
                     return confirmed()
             raise DeliveryUncertain()
