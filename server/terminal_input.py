@@ -5248,6 +5248,19 @@ def input_draft(entry, run=subprocess.run, *, strict=False):
             'keys': agent != 'antigravity'}
 
 
+def _refuse_claude_question(entry, styled):
+    """Refuse while a numbered Claude dialog has the focus. The input box can still show next to it, empty or with a
+    draft, but Claude drops a paste there and Enter answers the dialog (B1407)."""
+    if not choice_state.claude_question_open(styled):
+        return
+    if choice_state.claude_confirm_menu(styled):
+        raise _PickerOpen('Claude is asking you to pick an option. Answer it above, then send again.')
+    version = _agent_version(entry)
+    raise _PickerOpen('Claude shows a question that Tether cannot read, so Tether typed nothing. Open the terminal '
+                      f'to answer it, then send again. {f"Claude {version}" if version else "A Claude update"} '
+                      'may have changed its screen.')
+
+
 def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_codex=False,
                     busy_ok=False, _size_retry=True, exact=False, width=None, exact_codex_wrap=False,
                     known_box=False, idle_facts=None, pane_width=None):
@@ -5274,6 +5287,8 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
         if agent == 'claude' and model_picker.picker_open(agent, screen):
             raise _PickerOpen('Claude is asking you to pick an option. Answer it above, then send again.',
                               title='Select model')
+        if agent == 'claude':
+            _refuse_claude_question(entry, styled)
         if not _size_retry:
             raise PaneTooSmall(SIZE_HELP)
         reason = small_pane_reason(entry, run)
@@ -5305,15 +5320,8 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
         name = {'claude': 'Claude', 'codex': 'Codex'}[agent]
         raise _PickerOpen(f'{name} is asking you to pick an option. Answer it above, then send again.',
                           title=_draft_picker_title(agent, screen, styled, lines))
-    if agent == 'claude' and choice_state.claude_question_open(styled):
-        # The input box can still show below or above the question, empty or with a draft. Claude drops a paste there,
-        # and Enter answers the question (B1407).
-        if choice_state.claude_confirm_menu(styled):
-            raise _PickerOpen('Claude is asking you to pick an option. Answer it above, then send again.')
-        version = _agent_version(entry)
-        raise _PickerOpen('Claude shows a question that Tether cannot read, so Tether typed nothing. Open the terminal '
-                          f'to answer it, then send again. {f"Claude {version}" if version else "A Claude update"} '
-                          'may have changed its screen.')
+    if agent == 'claude':
+        _refuse_claude_question(entry, styled)
     if read_only and agent == 'claude' and not claude_box:
         raise _unverified_restart_prompt(entry)
     if (verified_box or known_box) and agent == 'claude' and not claude_box:
@@ -6305,6 +6313,7 @@ def unqueue(entry, run=subprocess.run, sleep=time.sleep, *, _size_retry=True):
             window_size.apply(run)
             sleep(.1)
             return unqueue(entry, run, sleep, _size_retry=False)
+    _refuse_claude_question(entry, styled)
     if not prompts or QUEUE_HINT not in prompts[-1]:
         raise RuntimeError('Nothing is queued. Claude may already have taken the message.')
     if ANSI_SGR.search(styled) and placeholder_text(styled, '❯') != prompts[-1][1:].strip():
@@ -7016,8 +7025,8 @@ def wait_for_draft(entry, run, *, present, budget, submitted=None, expected_rest
                     return []  # The verified slash command opened its picker after Enter.
                 raise
             if 'approval' in str(exc):
-                if present:
-                    raise DraftUnverified() from exc
+                if present:  # Enter would answer the approval, so do not ask for it
+                    raise DraftUnverified(question=entry['agent'] == 'claude') from exc
                 raise
             error = exc
             draft = None  # Wait through a redraw: the input box may be missing for a frame.

@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import choice_state
 import footer
 import terminal_input
 import server
@@ -837,7 +838,10 @@ class ModeTests(unittest.TestCase):
                 # The mode switch trusts the shared input box check: a box it refuses (such as 2.1.325's usage limit
                 # countdown with 'Esc to cancel' under the box) is refused here too.
                 with self.subTest(file=file.relative_to(fixtures)):
-                    self.assertEqual('mode_problem' in result, not box)
+                    if choice_state.claude_question_open(text):  # the box shows, but the dialog has the keys (B1407)
+                        self.assertEqual(result.get('mode_problem'), footer.QUESTION_OPEN)
+                    else:
+                        self.assertEqual('mode_problem' in result, not box)
         self.assertGreaterEqual(checked, 60)
 
     def test_mode_screen_rows_around_the_mode_row(self):

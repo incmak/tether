@@ -445,6 +445,8 @@ def _claude_composer_start(rows):
     closing = [i for i, row in enumerate(below) if re.fullmatch('─{3,}', row)]
     if len(closing) != 1 or any(row and not row.startswith('  ') for i, row in enumerate(below) if i != closing[0]):
         return None
+    if terminal_columns(rows[marker - 1]) != terminal_columns(below[closing[0]]):
+        return None
     return marker - 1, below[closing[0]]
 
 
@@ -452,15 +454,17 @@ def claude_question_open(frame):
     """A numbered Claude dialog next to the input box may have the focus, whether or not Tether can read it. The box
     then looks empty, but Claude drops a paste and Enter answers the dialog (B1407). Use this only to refuse."""
     rows = [row.rstrip() for row in SGR.sub('', OSC.sub('', frame)).splitlines()]
-    cursor = next((i for i in reversed(range(len(rows))) if re.match(r'  ❯ [1-9][0-9]*\. ', rows[i])), None)
-    if cursor is None:
-        return False
-    top = next((i for i in reversed(range(cursor)) if rows[i] and not rows[i].startswith('  ')), None)
-    if top is None or not re.fullmatch('[─▔]{3,}', rows[top]):  # chat text that quotes a dialog has no rule in column 0
-        return False
-    rule = next((i for i in range(cursor + 1, len(rows))
-                 if re.fullmatch('─{3,}', rows[i]) or CLAUDE_NAMED_RULE.match(rows[i])), None)
-    return rule is None or any(row.startswith(('❯', '!')) for row in rows[rule + 1:rule + 2])
+    # Check every cursor row: a draft in the box can quote one below the live dialog.
+    for cursor in (i for i, row in enumerate(rows) if re.match(r'  ❯ [1-9][0-9]*\. ', row)):
+        # The dialog is a column-0 rule and indented rows only, so chat text that quotes a dialog does not count.
+        top = next((i for i in reversed(range(cursor)) if rows[i] and not rows[i].startswith('  ')), None)
+        if top is None or not re.fullmatch('[─▔]{3,}', rows[top]):
+            continue
+        end = next((i for i in range(cursor + 1, len(rows)) if rows[i] and not rows[i].startswith('  ')), None)
+        if end is None or ((re.fullmatch('─{3,}', rows[end]) or CLAUDE_NAMED_RULE.match(rows[end]))
+                           and any(row.startswith(('❯', '!')) for row in rows[end + 1:end + 2])):
+            return True
+    return False
 
 
 def claude_confirm_menu(frame):
@@ -483,7 +487,7 @@ def claude_confirm_menu(frame):
     if top is None:
         return None
     block = [row for row in rows[top + 1:] if row]
-    if composer and rows[top] != composer[1]:  # one pane draws all its rules at one width
+    if composer and rows[top] != composer[1]:  # above the box, only a ─ rule as wide as the box's own
         return None
     if rows[top][0] == '─' and (not block or block[0] not in CLAUDE_THIN_RULE_TITLES):
         return None
