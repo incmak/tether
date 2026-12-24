@@ -4207,7 +4207,7 @@ CODEX_PLAN_MODE = re.compile(rf'(?<=\S) · {_PLAN_LABEL}(?=\s{{2,}}⚠|$)'  # jo
                              r'|^ {3,}Plan mode \([^)]*to cycle\)$'  # alone on the right
                              rf'|^ {{2,}}{_PLAN_LABEL}{_PLAN_WARNING}$')
 # Alone and bare on the right, the label is all that an open popup or a disabled composer leaves on the hint row.
-# It proves nothing, so codex_input_box reads the row as blank.
+# It proves nothing: codex_input_box skips the row only where an open slash menu can hide the hint.
 CODEX_PLAN_BARE = re.compile(r'^ {3,}Plan mode$')
 
 
@@ -4940,7 +4940,7 @@ def codex_input_box(lines, start, end, *, slash_menu=False, width=None):
     rows = [line.rstrip() for line in lines[end + 1:] if line.strip()]
     if lines[start].startswith('»') and rows and rows[0].strip() == 'U L T R A':
         rows = rows[1:]
-    if rows and CODEX_PLAN_BARE.match(rows[-1]):
+    if slash_menu and rows and CODEX_PLAN_BARE.match(rows[-1]):
         rows = rows[:-1]
     if not all(CODEX_FOOTER_INDENT.match(row) for row in rows):
         return False

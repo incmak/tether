@@ -128,6 +128,12 @@ class CodexPlanModeTest(unittest.TestCase):
                         model_picker.open_picker(dict(CODEX, agent_version=version), run)
                     self.assertEqual((run.keys, run.pasted), ([], False))
 
+    def test_a_bare_label_under_a_hint_is_refused(self):
+        rows = ['─' * 40, '› Ask Codex to do anything', '─' * 40, '  probe-1 medium · /tmp/wsample00', '  ← for agents',
+                ' ' * 31 + 'Plan mode']
+        self.assertIsNone(terminal_input.codex_composer_row(rows, 40))
+        self.assertFalse(terminal_input.codex_input_box(rows, 1, 2, width=40))
+
     def test_typed_text_that_spells_the_label_is_not_a_footer(self):
         for version in VERSIONS:
             with self.subTest(version=version):
@@ -151,7 +157,10 @@ class CodexPlanModeTest(unittest.TestCase):
                     footer = plain(load(version, 'busydraft', width))[-1]
                     self.assertTrue(terminal_input.codex_screen_working('› words\n\n' + footer))
                     rows = ['  Worked for 5s • 12:00', '', '› words', '', '  GPT-6.2-Sol medium · ~/x · Context 0% used', footer]
-                    self.assertFalse(terminal_input._idle_status_rows('codex', '\n'.join(rows), set(), 'x', 'main', 120))
+                    idle = lambda last: terminal_input._idle_status_rows(
+                        'codex', '\n'.join([*rows[:-1], last]), {'~/x'}, 'x', 'main', 120)
+                    self.assertTrue(idle('  ? for shortcuts'))  # without this baseline the next line proves nothing
+                    self.assertFalse(idle(footer))
 
 
 if __name__ == '__main__':

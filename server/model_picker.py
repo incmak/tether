@@ -775,10 +775,10 @@ def open_picker(entry, run=subprocess.run, sleep=time.sleep):
         styled, lines, start, width = codex_verified_capture(entry, run)
         if start is None or not codex_measured(lines, width):
             raise PickerError('Could not verify the Codex input box. Check the terminal view.')
-        if any(CODEX_PLAN_MODE.search(line.rstrip()) for line in lines[start + 1:]):  # The picker is not checked there.
-            raise PickerError('Codex is in Plan mode. Leave Plan mode, then change the model.')
         if draft_present(_captured_draft(entry, run, styled, read_only=False, verified_box=True, pane_width=width)):
             raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
+        if any(CODEX_PLAN_MODE.search(line.rstrip()) for line in lines[start + 1:]):  # The picker is not checked there.
+            raise PickerError('Codex is in Plan mode. Leave Plan mode, then change the model.')
 
     def command_ready(text, width=None):
         lines = text.splitlines()
