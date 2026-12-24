@@ -4590,13 +4590,17 @@ class DraftUnverified(RuntimeError):
                 'Answer it or close it first. Then check the draft in the tab: send it there, or send the message again '
                 'if the draft is empty.')
 
+    # Enter would send the path without the picture, so this text must not say to press it (B1684).
+    PLAIN_PICTURE = ('Codex kept a picture as a plain file path and did not attach it, so Tether did not press Enter. '
+                     'Clear the draft in the tab and send again.')
+
     def __init__(self, *, too_long=False, typed=False, stale_pointer=False, question=False, unchecked=None,
-                 pasted=True):
+                 pasted=True, plain_picture=False):
         """unchecked: the Codex version when CODEX_EXACT_WRAP_VERSIONS lacks it ('' when Tether cannot read it).
         pasted=False: Tether refused before the paste, so the box is still empty."""
         self.unchecked = unchecked
         self.pasted = pasted
-        self.plain = pasted and not (too_long or typed or stale_pointer or question)
+        self.plain = pasted and not (too_long or typed or stale_pointer or question or plain_picture)
         name = f'Codex {unchecked}' if unchecked else 'this Codex version'
         if not pasted:
             super().__init__(f'Tether did not paste this message, because it has not checked how {name} draws a message '
@@ -4605,6 +4609,7 @@ class DraftUnverified(RuntimeError):
         note = '' if unchecked is None else f' Tether has not checked how {name} draws a long message.'
         super().__init__((self.STALE_POINTER if stale_pointer else
                          self.QUESTION if question else
+                         self.PLAIN_PICTURE if plain_picture else
                          'This message is too long for Tether to verify in the tab. Send a shorter message.'
                          if too_long else
                          'Someone typed in this terminal while Tether pasted the message, so it did not press Enter. '
@@ -5224,12 +5229,23 @@ def _codex_startup_screen(styled):
     return '\n'.join(rows) if found == 1 else None
 
 
-class CodexStarting(RuntimeError):
-    """Codex holds a confirmed message until its startup ends. Only the wait after our own Enter reads past this."""
+def _codex_startup_box(status, hint):
+    """True when this footer of an empty box is the one of Codex's startup box. That box takes text but no pictures: a
+    pasted path stays text, also after the startup (ChatComposerConfig::plain_text in startup_draft.rs, the same in
+    0.170.0 to 0.180.0; B1684). Its hint is only "? for shortcuts" and it has no status. The chat's own box always adds
+    "for agents" (enable_agents_navigation in chatwidget/constructor.rs)."""
+    return hint.strip() == '? for shortcuts' and not any(row.strip() for row in status)
 
-    def __init__(self):
-        super().__init__('Codex is still starting and holds a message that it has not sent yet, so Tether typed nothing. '
-                         'Try again when Codex is ready.')
+
+class CodexStarting(RuntimeError):
+    """Codex holds a confirmed message until its startup ends. Only the wait after our own Enter reads past this.
+    picture: the Codex version whose startup box would keep an uploaded picture as a plain path (B1684)."""
+
+    def __init__(self, picture=None):
+        super().__init__(('Codex is still starting and holds a message that it has not sent yet, so Tether typed nothing. '
+                          if picture is None else
+                          f'Codex {picture} is still starting and cannot attach a picture yet, so Tether typed nothing. ')
+                         + 'Try again when Codex is ready.')
 
 
 # These versions use the same textarea and wrapping code, pinned crates, and Unicode 17 tables.
@@ -5738,6 +5754,7 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
     if agent == 'codex' and frame and complete:
         last = next(index for index in range(len(lines) - 1, -1, -1) if lines[index].strip())
         rows.codex_status = lines[end + 1:last]
+        rows.codex_startup = _codex_startup_box(rows.codex_status, lines[last])
     return rows
 
 
@@ -6286,6 +6303,12 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep, *, require_working=Fa
     return {'restored': ''}
 
 
+def _refuse_draft(draft):
+    if draft_present(draft):
+        raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
+    return draft
+
+
 def empty_prompt(entry, run=subprocess.run, *, read_only=False, busy_ok=False):
     if isinstance(entry, dict) and entry.get('agent_channel') == 'acp':
         if read_only:
@@ -6301,9 +6324,7 @@ def empty_prompt(entry, run=subprocess.run, *, read_only=False, busy_ok=False):
         if read_only or 'input box' not in str(exc) or not close_info_panel(entry, run):
             raise
         draft = prompt_draft(entry, run, **({'busy_ok': True} if busy_ok else {}))
-    if draft_present(draft):
-        raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
-    return draft
+    return _refuse_draft(draft)
 
 
 def draft_present(draft):
@@ -7762,6 +7783,7 @@ ENTER_SETTLE = {'codex': 0}
 PASTE_BUDGET = 4
 # Claude shows "Pasting…" and an empty box while it reads pictures: 2.8 s for a 5.7 MB PNG (2.1.357, B1629).
 PICTURE_PASTE_BUDGET = 6
+CODEX_LIVE_WAIT = 4  # A picture waits this long, before the paste, for Codex's startup to end (B1684).
 # The transcript check after Enter gets what is left of this, counted from the start of the send, so that the answer
 # reaches the chat before its 10 s request timeout (ui/src/api.ts).
 SEND_BUDGET = 8.5
@@ -8075,13 +8097,33 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
 
     recorded = message  # The text that the transcript must show.
     typed_since = int(time.time())  # whole seconds, like #{client_activity}: a key in this second counts as typed
+    # A checked Codex draws a label for each of these pictures. A path in the box means that it attached none (B1684).
+    codex_pictures = agent == 'codex' and unchecked is None and re.search(image, typed) is not None
     # The box shows labels for these messages. A Codex "/command" with a picture is left for the user to review.
     with_pictures = agent in ENTER_POLL and _uploaded_pictures(message) > 0 or (
-        agent == 'codex' and unchecked is None and codex_menu_text(message) != 'command'
-        and re.search(image, typed) is not None)
+        codex_pictures and codex_menu_text(message) != 'command')
     pictures = None  # the labels in the box, once two reads show the same ones
     hidden_candidate = with_pictures or agent == 'claude' and _paste_too_long(agent, version, message, parts)
     pictures_by = time.monotonic() + PICTURE_PASTE_BUDGET if with_pictures else 0
+
+    def live_codex_box(empty):
+        """Wait, before anything is typed, until Codex shows the box that can attach pictures (B1684)."""
+        live_by = time.monotonic() + CODEX_LIVE_WAIT
+        while getattr(empty, 'codex_startup', False):
+            if time.monotonic() >= live_by:
+                raise CodexStarting(picture=version)
+            time.sleep(.05)
+            verify(entry, run)
+            try:
+                empty = prompt_draft(draft_entry, run)
+            except RuntimeError:  # Codex may be redrawing the screen.
+                if time.monotonic() >= live_by:
+                    raise
+        return _refuse_draft(empty)
+
+    def refuse_plain_picture(draft):
+        if codex_pictures and re.search(_uploaded_image(), ''.join(draft)):
+            raise DraftUnverified(plain_picture=True)
 
     def codex_shows(count):
         """Wait for Codex to draw the first `count` parts, one label for each picture. The hint row can be blank."""
@@ -8089,9 +8131,11 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         while True:
             last = not with_pictures or time.monotonic() >= pictures_by
             try:
-                if _codex_parts_shown(prompt_draft(draft_entry, run, verified_box=True, _blank_hint=menu),
-                                      parts[:count], image):
+                draft = prompt_draft(draft_entry, run, verified_box=True, _blank_hint=menu)
+                if _codex_parts_shown(draft, parts[:count], image):
                     return True
+                if last:
+                    refuse_plain_picture(draft)
             except RuntimeError:  # Codex may be redrawing the box.
                 if last:
                     raise
@@ -8109,6 +8153,10 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             verify(entry, run, leave_copy_mode=not index)
             if not index:
                 empty = empty_prompt(draft_entry, run, **({'busy_ok': True} if agy_prompt and not idle_only else {}))
+                if codex_pictures:
+                    empty = live_codex_box(empty)
+                    if with_pictures:
+                        pictures_by = min(time.monotonic() + PICTURE_PASTE_BUDGET, send_by)
                 if agent == 'codex':
                     draft_entry = dict(draft_entry, codex_idle_status=getattr(empty, 'codex_status', None))
                 if unchecked is not None and _codex_unchecked_refusal(empty, typed, parts):
@@ -8132,6 +8180,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 # Each later paste rests on its own measured capture: the verified frame and the parts so far (B1323).
                 try:
                     shown = codex_shows(index)
+                except DraftUnverified:
+                    raise
                 except RuntimeError as exc:
                     raise DraftUnverified() from exc
                 if not shown:
@@ -8168,6 +8218,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         if agent == 'codex' and with_pictures:
             try:
                 codex_shows(len(parts))  # The checks below refuse a draft that never got there.
+            except DraftUnverified:
+                raise
             except RuntimeError as exc:
                 raise DraftUnverified() from exc
         budget = PICTURE_PASTE_BUDGET if with_pictures else PASTE_BUDGET
@@ -8211,7 +8263,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         continue  # Codex already took an Enter.
                     # 2026-12-04, Mak's choice: a hidden long paste can go through after an empty box
                     # shows our paste shape. Use the transcript after Enter to confirm the full message.
-                    full_draft = getattr(current, 'complete', True) and _pending_draft(current, typed)
+                    full_draft = (not codex_pictures and getattr(current, 'complete', True)
+                                  and _pending_draft(current, typed))
                     if not full_draft and first_pictures and _picture_labels(agent, current, typed) == first_pictures:
                         pictures = first_pictures
                         full_draft = True
@@ -8230,6 +8283,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         if not attempt and getattr(current, 'complete', True) and any(current):
                             # A draft Tether could read shows other text: it refuses Enter (B1343 rule A).
                             sends.add(('unsent', entry['id'], message))
+                        refuse_plain_picture(current)
                         raise DraftUnverified()
                     if agent in ENTER_POLL and _typed_in_pane(
                             entry, run, typed_since, require_stamp=bool(pictures) or agent == 'claude' and long_draft):

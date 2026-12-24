@@ -47,9 +47,11 @@ class Pane:
     """Shows screens[n] after n pastes, and the empty box after an Enter that Codex takes.
     `late`: how many reads after each paste still show the screen before it. `swallow`: ignored Enter presses."""
 
-    def __init__(self, screens, width, *, late=0, swallow=0, stamp=None, clients='', on_enter=None, after_enter=None):
+    def __init__(self, screens, width, *, late=0, swallow=0, stamp=None, clients='', on_enter=None, after_enter=None,
+                 cursor=None):
         self.screens, self.width, self.late, self.swallow = screens, width, late, swallow
         self.stamp, self.clients, self.on_enter, self.after_enter = stamp, clients, on_enter, after_enter
+        self.cursor = cursor  # (column, row) from the capture, for a box that needs it
         self.pastes, self.enters, self.reads, self.pasted = 0, 0, 0, []
 
     def screen(self):
@@ -78,6 +80,8 @@ class Pane:
             out = self.screen()
             if '-e' not in command:
                 out = terminal.ANSI_SGR.sub('', out)
+            if self.cursor and any('tether-cursor=' in part for part in command):
+                out += 'tether-cursor=1,1,{},{}\n'.format(*self.cursor)
             if 'tether-width=#{pane_width}' in command:
                 out += f'tether-width={self.width}\n'
         elif command[1] == 'show-options':
@@ -190,6 +194,78 @@ class PictureDraftTests(unittest.TestCase):
     def test_a_key_during_the_paste_or_a_missing_stamp_gets_no_enter(self):
         self.refuse(Pane(self.screens(1, 120), 120, clients='99999999999\n'), paths(1))
         self.refuse(Pane(self.screens(1, 120), 120, stamp=''), paths(1))
+
+    def startup(self, version, name, width):
+        return (FIXTURES.parent / f'codex_{version}_startup' / f'{name}-{width}.ansi').read_text()
+
+    def test_the_startup_box_is_told_from_the_live_box(self):
+        for version, name, width in (('0.177.3', 'empty', 120), ('0.180.0', 'empty-filled', 60)):
+            self.entry['agent_version'] = version
+            draft = terminal.prompt_draft(self.entry, Pane([self.startup(version, name, width)], width).run)
+            self.assertEqual((any(draft), draft.codex_startup), (False, True))
+        self.entry['agent_version'] = '0.177.3'
+        for width in (120, 36):
+            draft = terminal.prompt_draft(self.entry, Pane([load(0, width)], width).run)
+            self.assertEqual((any(draft), draft.codex_startup), (False, False))
+
+    def test_pictures_wait_for_the_live_box_before_the_first_paste(self):
+        # Codex's startup box keeps a pasted path as text, also after the startup (B1684).
+        for count in (1, 2):
+            for ready in (.5, terminal.CODEX_LIVE_WAIT - .5):
+                with self.subTest(count=count, ready=ready):
+                    start, pane = self.now, Pane(self.screens(count, 120), 120, late=4)
+                    live, pasted_at, run = pane.screen, [], pane.run
+                    pane.screen = lambda: (self.startup('0.177.3', 'empty', 120) if self.now < start + ready
+                                           else live())
+
+                    def record_paste(command, **options):
+                        if command[1] == 'paste-buffer':
+                            pasted_at.append(self.now - start)
+                        return run(command, **options)
+
+                    terminal.submit(self.entry, paths(count), record_paste)
+                    self.assertGreaterEqual(pasted_at[0], ready)
+                    self.assertEqual((pane.pastes, pane.enters), (count, 1))
+
+    def test_a_startup_that_does_not_end_gets_no_paste(self):
+        for version, name, width in (('0.177.3', 'empty', 120), ('0.180.0', 'empty-filled', 60)):
+            for message in (paths(1), paths(2), f'look {paths(1)}', f'/review {paths(1)}'):
+                with self.subTest(version=version, message=message):
+                    self.entry['agent_version'] = version
+                    start, pane = self.now, Pane([self.startup(version, name, width)], width)
+                    with self.assertRaisesRegex(terminal.CodexStarting, f'Codex {version} is still starting and cannot '
+                                                'attach a picture yet, so Tether typed nothing'):
+                        terminal.submit(self.entry, message, pane.run)
+                    self.assertEqual((pane.pastes, pane.enters), (0, 0))
+                    self.assertLess(self.now - start, terminal.CODEX_LIVE_WAIT + 1)
+
+    def test_text_alone_does_not_wait_for_the_startup(self):
+        pane = Pane([self.startup('0.177.3', 'empty', 120)], 120)
+        start = self.now
+        self.refuse(pane, 'Reply OK')  # This pane never draws the text.
+        self.assertEqual(pane.pastes, 1)
+        self.assertLess(self.now - start, terminal.PASTE_BUDGET + 1)
+
+    def test_a_draft_typed_during_the_startup_gets_no_paste(self):
+        pane = Pane([self.startup('0.177.3', 'empty', 120)], 120)
+        pane.screen = lambda: load(1, 120) if self.now > 1 else self.startup('0.177.3', 'empty', 120)
+        with self.assertRaises(terminal.DraftError):
+            terminal.submit(self.entry, paths(1), pane.run)
+        self.assertEqual((pane.pastes, pane.enters), (0, 0))
+
+    def test_a_picture_that_stays_a_plain_path_gets_no_enter(self):
+        # Before B1684 one path passed as the message itself, and Tether pressed Enter without the picture.
+        self.enterContext(patch.object(terminal.uploads, 'ROOT', Path('/srv/sample/uploads/abcd')))
+        one = '/srv/sample/uploads/abcd/10000000-image.png'
+        for version in ('0.177.3', '0.180.0'):
+            for message in (one, f'{one} {one}'):
+                with self.subTest(version=version, message=message):
+                    self.entry['agent_version'] = version
+                    pane = Pane([load(0, 120), self.startup(version, 'plain-path', 120)], 120, cursor=(47, 36))
+                    with self.assertRaisesRegex(terminal.DraftUnverified, 'kept a picture as a plain file path') as caught:
+                        terminal.submit(self.entry, message, pane.run)
+                    self.assertNotIn('press Enter to send', str(caught.exception))
+                    self.assertEqual((pane.pastes, pane.enters), (1, 0))
 
 
 class PictureRecordTests(unittest.TestCase):
