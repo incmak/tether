@@ -4563,8 +4563,20 @@ class DraftUnverified(RuntimeError):
                 'Answer it or close it first. Then check the draft in the tab: send it there, or send the message again '
                 'if the draft is empty.')
 
-    def __init__(self, *, too_long=False, typed=False, stale_pointer=False, question=False):
-        super().__init__(self.STALE_POINTER if stale_pointer else
+    def __init__(self, *, too_long=False, typed=False, stale_pointer=False, question=False, unchecked=None,
+                 pasted=True):
+        """unchecked: the Codex version when CODEX_EXACT_WRAP_VERSIONS lacks it ('' when Tether cannot read it).
+        pasted=False: Tether refused before the paste, so the box is still empty."""
+        self.unchecked = unchecked
+        self.pasted = pasted
+        self.plain = pasted and not (too_long or typed or stale_pointer or question)
+        name = f'Codex {unchecked}' if unchecked else 'this Codex version'
+        if not pasted:
+            super().__init__(f'Tether did not paste this message, because it has not checked how {name} draws a message '
+                             'like this one. Send one that fits on one row, or type it in the terminal.')
+            return
+        note = '' if unchecked is None else f' Tether has not checked how {name} draws a long message.'
+        super().__init__((self.STALE_POINTER if stale_pointer else
                          self.QUESTION if question else
                          'This message is too long for Tether to verify in the tab. Send a shorter message.'
                          if too_long else
@@ -4572,7 +4584,7 @@ class DraftUnverified(RuntimeError):
                          'Review the draft in the tab and press Enter to send.'
                          if typed else
                          'Tether pasted the message but could not verify the full draft, so it did not press Enter. '
-                         'Review it in the tab and press Enter to send.')
+                         'Review it in the tab and press Enter to send.') + note)
 
 
 class UnconfirmedDelivery(RuntimeError):
@@ -5150,6 +5162,7 @@ class _DraftRows(list):
         self.blank_rows = False  # set for Codex by _captured_draft
         self.height = height
         self.width = width
+        self.pane_width = None  # set for Codex by prompt_draft
         self.scrolled = scrolled
         self.exact_codex_wrap = exact_codex_wrap
         self.claude_wrap = claude_wrap
@@ -5167,8 +5180,10 @@ _CODEX_HIDDEN_ROWS = re.compile(r'\x1b\[(?:\d+;)*2(?:;\d+)*m([↑↓])(?:\x1b\[[
 # Cargo.lock versions of ratatui, textwrap and the unicode crates, and Rust 1.99.1. Its textarea.rs edits do not touch
 # wrapping or row drawing, and width.rs only adds physical_row_count for history rows. The textarea is still
 # pane width - 3, less textarea_right_reserve for an ambient pet: then no row matches and the send refuses.
-# Each other version refuses a wrapped draft until its source is checked (B1181).
-CODEX_EXACT_WRAP_VERSIONS = frozenset({'0.170.0', '0.172.0', '0.177.3'})
+# 0.180.0 (B1181): the same wrap, crates and Rust, and its paste code keeps the same text. The wide mode for characters
+# of ambiguous width is for Windows only. Checked live too (fixtures codex_0.180.0_draft/).
+# On each other version submit() refuses a message that wraps, before the paste (_codex_unchecked_refusal, B1181).
+CODEX_EXACT_WRAP_VERSIONS = frozenset({'0.170.0', '0.172.0', '0.177.3', '0.180.0'})
 
 
 def _codex_draft_end(lines, styled, start, *, read_only=False, width=None):
@@ -5239,9 +5254,12 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
         styled = capture(entry, run, styled=True, join_wrapped=True)
     else:
         styled = capture(entry, run, styled=True)
-    return _captured_draft(entry, run, styled, read_only=read_only, verified_box=verified_box, raw_codex=raw_codex,
-                           busy_ok=busy_ok, _size_retry=_size_retry, width=width, exact_codex_wrap=exact_codex_wrap,
-                           known_box=_known_box, idle_facts=_idle_facts, pane_width=pane_width)
+    draft = _captured_draft(entry, run, styled, read_only=read_only, verified_box=verified_box, raw_codex=raw_codex,
+                            busy_ok=busy_ok, _size_retry=_size_retry, width=width, exact_codex_wrap=exact_codex_wrap,
+                            known_box=_known_box, idle_facts=_idle_facts, pane_width=pane_width)
+    if isinstance(draft, _DraftRows) and pane_width is not None:
+        draft.pane_width = pane_width
+    return draft
 
 
 def _input_draft_complete(agent, rows):
@@ -5474,7 +5492,7 @@ def _visual_draft_rows(styled, lines, start, end, *, complete, width, scrolled, 
     # A shell-mode box is never empty: its "!" is a typed draft, and a plain message sent into it would run in the shell.
     if (any(draft) and not shell and not scroll_margin and not _collapsed_draft(draft, agent)
             and placeholder_text(styled, lines[start][0], start=start, end=end) is not None):
-        return _DraftRows([], complete=complete, height=len(lines))
+        return _DraftRows([], complete=complete, height=len(lines), width=width)
     if not ANSI_SGR.search(styled) and ((agent == 'codex' and draft == ['Ask Codex to do anything'])
                                       or (agent == 'claude' and draft == ['Press up to edit queued messages'])):
         return _DraftRows([], complete=complete, height=len(lines), width=width)
@@ -6657,6 +6675,23 @@ def _codex_draft_matches(draft, message, *, scrolled=False):
     return [row.rstrip(' ') for row in draft] == [row.rstrip(' ') for row in expected]
 
 
+def _codex_unchecked_refusal(empty, message, parts):
+    """Whether a send to a Codex version outside CODEX_EXACT_WRAP_VERSIONS is expected to fail its draft check, so
+    Tether refuses before the paste and leaves the box empty (B1181). codex_wrap only predicts the rows here: a row it
+    gets wrong for this version costs a refusal, and the check after the paste still decides about Enter."""
+    if _uploaded_pictures(message):
+        return True  # _codex_picture_labels needs the version's wrap.
+    if len(parts) > 1 or len(message) > 1000:
+        return False  # Text with pictures is left for the user to review; a longer text collapses into one label.
+    pane_width = getattr(empty, 'pane_width', None)
+    try:
+        rows = codex_wrap.rows(message, pane_width - 3)
+    except Exception:  # No width, or text the model cannot draw: only the check after the paste can tell.
+        return False
+    return not _pending_draft(_DraftRows([row.rstrip(' ') for row in rows], complete=True, height=len(rows),
+                                         width=empty.width), message)
+
+
 def _codex_parts_shown(draft, parts, image):
     """True when the Codex draft shows exactly the parts pasted so far: an upload path as its [Image #N] placeholder,
     and text as typed or as one pasted-text placeholder. Spaces and wraps are not compared (B1323 review r3 #2)."""
@@ -7029,7 +7064,7 @@ def tracked_tether_delivery(entry, text, label, kind, *, tabs=None, sender=None,
                 else:
                     if pasted and isinstance(exc, DraftUnverified):
                         # The pointer may still sit in the draft, and it now names a missing file.
-                        raise DraftUnverified(stale_pointer=True) from exc
+                        raise DraftUnverified(stale_pointer=True, unchecked=exc.unchecked) from exc
         raise
 
 
@@ -7586,7 +7621,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         elif len(separated) > 1:
             parts = [part for part in separated if part]
     version = (_agent_version(entry) or '').removeprefix('v') if agent in ENTER_POLL else ''
-    draft_entry = dict(entry, agent_version=version) if agent == 'codex' and version in CODEX_EXACT_WRAP_VERSIONS else entry
+    unchecked = version if agent == 'codex' and version not in CODEX_EXACT_WRAP_VERSIONS else None
+    draft_entry = dict(entry, agent_version=version) if agent == 'codex' and unchecked is None else entry
     same_stash = expected_restore == message
     if same_stash:
         expected_restore = None
@@ -7634,6 +7670,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             verify(entry, run, leave_copy_mode=not index)
             if not index:
                 empty = empty_prompt(draft_entry, run, **({'busy_ok': True} if agy_prompt and not idle_only else {}))
+                if unchecked is not None and _codex_unchecked_refusal(empty, message, parts):
+                    raise DraftUnverified(unchecked=unchecked, pasted=False)
                 if hidden_candidate:
                     # Seed TYPED_STAMP without overwriting any existing stamp so a collapsed paste requires positive
                     # proof that the activity stamp exists and shows no intervening input before Enter.
@@ -7792,6 +7830,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
     except (DraftError, UnconfirmedDelivery):
         raise
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        if unchecked is not None and isinstance(exc, DraftUnverified) and exc.plain:
+            raise DraftUnverified(unchecked=unchecked) from exc
         # After agy's Enter there is no note: a prompt's failure is DeliveryUnknown (UnconfirmedDelivery), and a
         # command (entered) may have run. Other failures read the box and report what is there, with no key (B1038).
         if agent == 'antigravity' and pasted and not entered:

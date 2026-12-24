@@ -27,8 +27,8 @@ CODEX = {'id': '%1', 'agent': 'codex', 'agent_version': '0.177.3'}
 PROMPT = '\x1b[1m\x1b[39m›\x1b[0m '
 
 
-def load(name):
-    return (FIXTURES / f'{name}.ansi').read_text(encoding='utf-8').rstrip('\n') + '\n'
+def load(name, folder=FIXTURES):
+    return (folder / f'{name}.ansi').read_text(encoding='utf-8').rstrip('\n') + '\n'
 
 
 def stripped(rows):
@@ -39,9 +39,9 @@ def width_of(name):
     return int(name.rsplit('-', 1)[1])
 
 
-def frame(name):
+def frame(name, folder=FIXTURES):
     """The styled lines of a capture and the indexes of its two composer rules."""
-    lines = load(name).split('\n')
+    lines = load(name, folder).split('\n')
     plain = [terminal_input.ANSI_SGR.sub('', line) for line in lines]
     top, bottom = [index for index, row in enumerate(plain) if row.startswith('─')][-2:]
     return lines, top, bottom
@@ -54,8 +54,8 @@ def with_rows(name, rows):
     return '\n'.join(lines[:top + 1] + drawn + lines[bottom:])
 
 
-def empty(name):
-    lines, top, bottom = frame(name)
+def empty(name, folder=FIXTURES):
+    lines, top, bottom = frame(name, folder)
     return '\n'.join(lines[:top + 1] + [EMPTY_PROMPT] + lines[bottom:])
 
 
@@ -207,21 +207,13 @@ class CodexWrappedDraftTest(unittest.TestCase):
             terminal_input.submit(CODEX, MESSAGES['scrolled-60'], run)
         self.assertNotIn('Enter', run.keys)
 
-    def test_unchecked_version_still_refuses_a_wrapped_draft(self):
-        # A Codex version whose wrap code nobody checked has no wrap model (B1181): it refuses with no Enter.
-        name = 'canary-approve-yes-120'
-        run = Pane(empty(name), 120, load(name))
-        with self.assertRaises(terminal_input.DraftUnverified):
-            terminal_input.submit(dict(CODEX, agent_version='0.177.4'), MESSAGES[name], run)
-        self.assertNotIn('Enter', run.keys)
-
 
 STRIPPED = [chr(code) for code in range(0x110000) if unicodedata.category(chr(code)) == 'Cc' and chr(code) not in '\n\t']
 
 
 class ControlCharacterTest(unittest.TestCase):
     """Codex review r1 #1. Codex removes every control character but newline and tab from a paste (sanitize_user_text in
-    0.170.0, 0.172.0 and 0.177.3), and the wrap model draws none, so the rows cannot show that one is gone."""
+    0.170.0, 0.172.0, 0.177.3 and 0.180.0), and the wrap model draws none, so the rows cannot show that one is gone."""
 
     def setUp(self):
         self.enterContext(patch.object(terminal_input, 'verify'))

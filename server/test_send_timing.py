@@ -94,6 +94,9 @@ class HeaderTests(MessageHandler, unittest.TestCase):
         for error, code in ((terminal_input.DeliveryUncertain(), 'delivery-unconfirmed'),
                             (terminal_input.DeliveryUncertain(terminal_input.DeliveryUncertain.HANDOFF_MESSAGE), 'delivery-unconfirmed'),
                             (terminal_input.DraftUnverified(), 'draft-unverified'),
+                            (terminal_input.DraftUnverified(unchecked='0.181.0'), 'draft-unverified'),
+                            # B1181: refused before the paste, so there is no draft to review in the terminal.
+                            (terminal_input.DraftUnverified(unchecked='0.181.0', pasted=False), None),
                             (terminal_input.DraftError('There is an unsent draft.'), None), (RuntimeError('No pane.'), None)):
             with self.subTest(error=error), patch.object(server, 'send_text', side_effect=error), redirect_stderr(io.StringIO()):
                 status, _, body = self.post('message', message='test')

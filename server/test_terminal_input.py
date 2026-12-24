@@ -1125,7 +1125,7 @@ class SubmitTimingTests(unittest.TestCase):
         self.assertEqual(len(self.enters), 1)
         self.assertAlmostEqual(self.enters[0], .1)
 
-    def assert_refuses_unverified_input(self, screen, original_error, question=False):
+    def assert_refuses_unverified_input(self, screen, original_error, question=False, note=''):
         def run(command, **kwargs):
             if command[1] == 'capture-pane' and self.pasted != float('inf'):
                 return Mock(stdout=screen)
@@ -1139,10 +1139,14 @@ class SubmitTimingTests(unittest.TestCase):
         # With a picker open, Enter would choose its row: the text must not say to press Enter (B1407).
         self.assertEqual(str(caught.exception), terminal.DraftUnverified.QUESTION if question else
                          'Tether pasted the message but could not verify the full draft, so it did not press Enter. '
-                         'Review it in the tab and press Enter to send.')
+                         'Review it in the tab and press Enter to send.' + note)
         self.assertNotIsInstance(caught.exception, terminal.DraftError)
-        self.assertIsInstance(caught.exception.__cause__, RuntimeError)
-        self.assertEqual(str(caught.exception.__cause__), original_error)
+        cause = caught.exception.__cause__
+        if note:  # B1181: the error that names the Codex version wraps the plain one.
+            self.assertIs(type(cause), terminal.DraftUnverified)
+            cause = cause.__cause__
+        self.assertIsInstance(cause, RuntimeError)
+        self.assertEqual(str(cause), original_error)
         self.assertAlmostEqual(self.clock.now, terminal.PASTE_BUDGET)
 
     def test_claude_model_picker_after_paste_refuses_enter(self):
@@ -2086,7 +2090,8 @@ class SubmitTimingTests(unittest.TestCase):
     def test_codex_missing_input_box_after_paste_refuses_enter(self):
         self.entry = {'id': '%45', 'agent': 'codex'}
         self.assert_refuses_unverified_input('redrawing', 'Cannot find the Codex input box on screen. '
-                                             'Open the pane in Terminals to see what it shows.')
+                                             'Open the pane in Terminals to see what it shows.',
+                                             note=' Tether has not checked how this Codex version draws a long message.')
 
     def assert_delivery_unconfirmed(self, run):
         with self.assertRaisesRegex(RuntimeError, 'Tether pressed Enter but could not read the tab afterward, '

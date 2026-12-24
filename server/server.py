@@ -6975,7 +6975,7 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(503, {'error': str(exc) if isinstance(exc, RuntimeError) else with_unsent_note(
                                    'Could not confirm delivery. Check the terminal before retrying.', exc),
                                'draft': isinstance(exc, DraftError),
-                               **({'code': 'draft-unverified'} if isinstance(exc, DraftUnverified) else {}),
+                               **({'code': 'draft-unverified'} if isinstance(exc, DraftUnverified) and exc.pasted else {}),
                                # Enter was pressed: the chat checks its transcript and offers no Retry (B1619).
                                **({'code': 'delivery-unconfirmed'} if isinstance(exc, DeliveryUncertain) else {}),
                                **({'unsent': exc.unsent_note} if getattr(exc, 'unsent_note', '') else {})})

@@ -1,0 +1,40 @@
+[38;5;255m[48;5;238m  This is a long phone message with several paragraphs. It
+  has commas, a tab     here, and a trailing space at the
+  end of this line.
+
+  Second paragraph: the wrap model has to match Claude
+  exactly, including  double spaces and words that fall on
+  the edge of the composer row.
+
+  Third paragraph asks for nothing. Reply OK.
+
+  This is a long phone message with several paragraphs. It
+  has commas, a tab     here, and a trailing space at the
+  end of this line.
+
+  Second paragraph: the wrap model has to match Claude
+  exactly, including  double spaces and words that fall on
+  the edge of the composer row.
+
+  Third paragraph asks for nothing. Reply OK.
+
+  End of the long message, reply OK.
+
+[1;2m› [0m[38;5;255m[48;5;238mReply with OK.
+
+[1;2m[39m› [0m[38;5;255m[48;5;238mUse "double" and 'single' quotes, a [38;2;166;227;161mbacktick[38;5;255m, an[39m
+  [38;5;255mapostrophe's tail, a path like server/fixtures/codex/[39m
+  [38;5;255midle_60.ansi, and (brackets) here. Reply OK.[39m
+[38;5;255m
+[39m[49m
+[2m◦[0m [2mReconnecting... waiting for network[0m [2m(5s • [0;1mesc[0;2m to interrup…
+  └ Connection failed: error sending request[0m
+
+[38;5;244m────────────────────────────────────────────────────────────
+[1m[39m›[0m Reply OK. 日本語のテキストがここで折り返されるかどうかを
+  確認するための長い文章です。もう少し長くします。 Emoji 👩‍💻
+  and “curly quotes” … then some more plain words so that
+  it wraps again.
+[38;5;244m────────────────────────────────────────────────────────────
+[39m  [38;5;223mprobe-1 default[39m · [38;5;151m/tmp/wsample00[39m · [38;5;224mprime[39m
+  [1mtab[0m to queue message
