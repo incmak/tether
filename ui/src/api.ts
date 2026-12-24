@@ -202,7 +202,7 @@ export interface ChatMessage {
   advisor?: AdvisorCall
   count?: string
   time: string
-  images?: number  // Claude: images inside this user message. GET message-image serves them by image_key.
+  images?: number  // Claude and Codex 0.177.3: images inside this user message. GET message-image serves them by image_key.
   image_key?: string
   agy_input?: string  // Fingerprint of the native prompt before display formatting.
   worked_ms?: number  // The last reply of a turn: how long the turn took, from the agent's transcript.

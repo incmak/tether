@@ -69,6 +69,9 @@ def fingerprints():
                                                    # B1629's picture-only drafts: test_claude_21357_picture_draft
                                                    # checks them.
                                                    'claude_2.1.357_picture_draft',
+                                                   # B1631's picture-only drafts: test_codex_01773_picture_draft
+                                                   # checks them.
+                                                   'codex_0.177.3_picture_draft',
                                                    # B1323's Codex 0.177.3 ruled composer, approval and trust captures:
                                                    # test_codex_0177_frame checks them.
                                                    'codex_0.177.3_composer', 'codex_0.177.3_approval',

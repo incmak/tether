@@ -7,7 +7,7 @@ import { UPLOAD } from './uploadPaths'
 
 export function sentContent(text: string, session: string, images = 0, imageKey?: string): { shots: Shot[]; rest: string } {
   const shots: Shot[] = []
-  // Claude swaps a message that is only image paths for "[Image #N]" and keeps the pictures in its transcript.
+  // Claude and Codex 0.177.3 swap image paths for "[Image #N]" and keep the pictures in their transcript.
   if (images > 0 && imageKey) {
     for (let n = 0; n < images; n++) shots.push({ name: `Image ${n + 1}`, url: `/mobile/api/message-image?session=${encodeURIComponent(session)}&key=${encodeURIComponent(imageKey)}&n=${n}` })
     text = text.replace(/\[Image #\d+\]/g, '')

@@ -2222,6 +2222,7 @@ def codex_consume(state, index, entry, *, offset=None):
     role = payload.get('role')
     if role not in ('user', 'assistant'):
         return
+    pictures = len(codex_messages.copied_pictures(payload))
     for at, part in enumerate(codex_messages.parts(payload)):
         explicit_user = part.pop('_user', False)
         text = continuations.unwrap(part['text']) if explicit_user else display_text(part['text'])
@@ -2231,6 +2232,9 @@ def codex_consume(state, index, entry, *, offset=None):
                        time=entry.get('timestamp'), phase=payload.get('phase'))
         if offset is not None and role == 'user' and not part.get('kind'):
             message['_record_id'] = injected_prompts.codex_id(offset, entry.get('timestamp'))
+        if pictures and not part.get('kind'):
+            message.update(images=pictures, image_key=payload['id'])
+            pictures = 0
         messages.append(message)
 
 

@@ -1,0 +1,248 @@
+"""Codex 0.177.3: a message of only uploaded pictures (B1631). Real captures: fixtures/codex_0.177.3_picture_draft/."""
+import unittest_isolated  # noqa: F401
+import base64
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import codex_messages
+import injected_prompts
+import server
+import terminal_input as terminal
+import tool_details
+
+FIXTURES = Path(__file__).parent / 'fixtures' / 'codex_0.177.3_picture_draft'
+STAMP = '2099-01-01T12:00:00.000Z'
+KEY = 'msg_01a2a5c3-f871-7633-88fc-f1d564a6b0e3'
+
+
+def load(count, width):
+    return (FIXTURES / f'pictures_{count}_{width}.ansi').read_text()
+
+
+def paths(count):
+    return ' '.join(str(terminal.uploads.ROOT / f'{number:08x}-image.png') for number in range(count))
+
+
+def labels(count):
+    return ' '.join(f'[Image #{number}]' for number in range(1, count + 1))
+
+
+def record(count, text=None, *, path='/tmp/codex-clipboard-ab{}Cd.png', **payload):
+    content = []
+    for number in range(1, count + 1):
+        content += [{'type': 'input_text', 'text': f'<image name=[Image #{number}] path="{path.format(number)}">'},
+                    {'type': 'input_image', 'detail': 'high',
+                     'image_url': 'data:image/png;base64,' + base64.b64encode(b'picture %d' % number).decode()},
+                    {'type': 'input_text', 'text': '</image>'}]
+    content.append({'type': 'input_text', 'text': labels(count) if text is None else text})
+    return {'type': 'response_item', 'timestamp': STAMP,
+            'payload': {'type': 'message', 'id': KEY, 'role': 'user', 'content': content, **payload}}
+
+
+class Pane:
+    """Shows screens[n] after n pastes, and the empty box after an Enter that Codex takes.
+    `late`: how many reads after each paste still show the screen before it. `swallow`: ignored Enter presses."""
+
+    def __init__(self, screens, width, *, late=0, swallow=0, stamp=None, clients='', on_enter=None, after_enter=None):
+        self.screens, self.width, self.late, self.swallow = screens, width, late, swallow
+        self.stamp, self.clients, self.on_enter, self.after_enter = stamp, clients, on_enter, after_enter
+        self.pastes, self.enters, self.reads, self.pasted = 0, 0, 0, []
+
+    def screen(self):
+        if self.enters > self.swallow:
+            return self.after_enter or self.screens[0]
+        shown = self.pastes
+        if shown and self.reads < self.late:
+            shown -= 1
+        self.reads += 1
+        return self.screens[min(shown, len(self.screens) - 1)]
+
+    def run(self, command, **options):
+        out = ''
+        if command[1] == 'load-buffer':
+            self.pasted.append(options['input'].decode())
+        elif command[1] == 'paste-buffer':
+            self.pastes, self.reads = self.pastes + 1, 0
+        elif command[1] == 'send-keys':
+            assert command[-1] == 'Enter', command
+            self.enters += 1
+            if self.on_enter:
+                self.on_enter()
+        elif command[1] == 'display':
+            out = f'{self.width}\n'
+        elif command[1] == 'capture-pane':
+            out = self.screen()
+            if '-e' not in command:
+                out = terminal.ANSI_SGR.sub('', out)
+            if 'tether-width=#{pane_width}' in command:
+                out += f'tether-width={self.width}\n'
+        elif command[1] == 'show-options':
+            out = '1\n' if self.stamp is None else self.stamp
+        elif command[1] == 'list-clients':
+            out = self.clients
+        return subprocess.CompletedProcess(command, 0, out, '')
+
+
+class PictureDraftTests(unittest.TestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.transcript = directory / 'transcript.jsonl'
+        self.transcript.write_text('')
+        self.entry = {'id': '%2781', 'agent': 'codex', 'agent_version': '0.177.3', 'thread': 'thread-1',
+                      'transcript': self.transcript}
+        self.enterContext(patch.object(terminal, 'verify'))
+        self.enterContext(patch.object(terminal, 'small_pane_reason', return_value=None))
+        self.now = 0
+        self.enterContext(patch.object(terminal.time, 'sleep', side_effect=self.sleep))
+        self.enterContext(patch.object(terminal.time, 'monotonic', side_effect=lambda: self.now))
+
+    def sleep(self, seconds):
+        self.now += max(seconds, .001)
+
+    def screens(self, count, width):
+        return [load(number, width) for number in range(count + 1)]
+
+    def refuse(self, pane, message):
+        with self.assertRaises(terminal.DraftUnverified):
+            terminal.submit(self.entry, message, pane.run)
+        self.assertEqual(pane.enters, 0)
+
+    def test_real_captures_send_with_one_enter(self):
+        for count, width in ((1, 120), (2, 120), (1, 36), (3, 36), (6, 36)):
+            with self.subTest(count=count, width=width):
+                pane = Pane(self.screens(count, width), width)
+                terminal.submit(self.entry, paths(count), pane.run)
+                self.assertEqual(pane.enters, 1)
+                self.assertEqual(pane.pasted, paths(count).split(' '))  # no paste of the space between two paths
+
+    def test_it_waits_for_each_label_before_the_next_paste(self):
+        pane = Pane(self.screens(6, 36), 36, late=4)
+        terminal.submit(self.entry, paths(6), pane.run)
+        self.assertEqual((pane.pastes, pane.enters), (6, 1))
+
+    def test_a_label_that_never_shows_stops_the_pastes(self):
+        pane = Pane([load(0, 120), load(0, 120), load(1, 120)], 120)
+        self.refuse(pane, paths(2))
+        self.assertEqual(pane.pastes, 1)
+
+    def test_a_swallowed_enter_is_pressed_again(self):
+        pane = Pane(self.screens(2, 120), 120, swallow=1)
+        terminal.submit(self.entry, paths(2), pane.run)
+        self.assertEqual(pane.enters, 2)
+
+    def test_other_labels_after_enter_get_no_second_enter(self):
+        pane = Pane(self.screens(2, 120), 120, after_enter=load(1, 120))
+        with self.assertRaises(terminal.DeliveryUncertain):
+            terminal.submit(self.entry, paths(2), pane.run)
+        self.assertEqual(pane.enters, 1)
+
+    def test_a_different_number_or_order_of_labels_gets_no_enter(self):
+        one, two = load(1, 120), load(2, 120)
+        head, box, tail = two.rpartition('\x1b[38;5;6m[Image #1]\x1b[39m \x1b[38;5;6m[Image #2]\x1b[39m')
+        self.assertTrue(box)
+        swapped = box.replace('#1]', '#0]').replace('#2]', '#1]').replace('#0]', '#2]')
+        for case, last in (('one label', one), ('swapped', head + swapped + tail),
+                           ('not from 1', head + box.replace('#2]', '#3]').replace('#1]', '#2]') + tail),
+                           ('text after', f'{head}{box} x{tail}'), ('text before', f'{head}x {box}{tail}')):
+            with self.subTest(case):
+                self.refuse(Pane([load(0, 120), one, last], 120), paths(2))
+        self.refuse(Pane([load(0, 120), two], 120), paths(1))
+
+    def test_labels_that_change_before_enter_get_no_enter(self):
+        one, end = load(1, 120), '[Image #1]\x1b[39m'
+        head, label, tail = one.rpartition(end)
+        self.assertTrue(label)
+        for case, later in (('text', f'{head}{label} x{tail}'), ('number', head + label.replace('#1', '#2') + tail)):
+            with self.subTest(case):
+                pane = Pane([load(0, 120), one], 120)
+                # The wait for the label and the first exact read see the label; the read right before Enter does not.
+                pane.screen = lambda pane=pane, later=later: self.read(pane, [one, one, later])
+                self.refuse(pane, paths(1))
+                self.assertEqual(pane.reads, 3)
+
+    def read(self, pane, frames):
+        if not pane.pastes:
+            return load(0, 120)
+        pane.reads += 1
+        return frames[min(pane.reads, len(frames)) - 1]
+
+    def test_pictures_that_never_show_use_one_budget(self):
+        for count in (1, 2):
+            with self.subTest(count=count):
+                start = self.now
+                self.refuse(Pane([load(0, 120)] * count + [load(0, 120)], 120), paths(count))
+                self.assertLess(self.now - start, terminal.PICTURE_PASTE_BUDGET + 1)
+
+    def test_an_unknown_version_gets_no_enter(self):
+        self.entry['agent_version'] = '0.999.0'
+        self.refuse(Pane(self.screens(1, 120), 120), paths(1))
+
+    def test_other_files_and_text_with_a_picture_get_no_enter(self):
+        for message in ('/tmp/image.png', 'Read the image', f'look {paths(1)}', f'{paths(1)} look',
+                        str(terminal.uploads.ROOT / 'notes.txt')):
+            with self.subTest(message=message):
+                self.refuse(Pane(self.screens(1, 120), 120), message)
+
+    def test_a_key_during_the_paste_or_a_missing_stamp_gets_no_enter(self):
+        self.refuse(Pane(self.screens(1, 120), 120, clients='99999999999\n'), paths(1))
+        self.refuse(Pane(self.screens(1, 120), 120, stamp=''), paths(1))
+
+
+class PictureRecordTests(unittest.TestCase):
+    """Codex 0.177.3 names its own /tmp copy of each picture, not the uploaded file."""
+
+    def show(self, row):
+        state = {'messages': []}
+        server.codex_consume(state, 7, row, offset=99)
+        return state['messages']
+
+    def test_the_chat_shows_labels_and_pictures_and_no_temporary_path(self):
+        for count in (1, 2, 6):
+            with self.subTest(count=count):
+                messages = self.show(record(count))
+                self.assertEqual([(m['text'], m['images'], m['image_key']) for m in messages], [(labels(count), count, KEY)])
+
+    def test_typed_text_stays_beside_the_pictures(self):
+        message, = self.show(record(2, '[Image #1] fix [Image #2] this'))
+        self.assertEqual((message['text'], message['images']), ('[Image #1] fix [Image #2] this', 2))
+
+    def test_an_uploaded_path_still_shows_as_a_path(self):
+        message, = self.show(record(1, path='/srv/example/mobile-tmux/uploads/0000000{}-image.png'))
+        self.assertEqual(message['text'], '/srv/example/mobile-tmux/uploads/00000001-image.png')
+        self.assertNotIn('images', message)
+
+    def test_a_picture_that_the_record_cannot_serve_keeps_its_path(self):
+        broken = record(2)
+        broken['payload']['content'][4]['image_url'] = 'https://example.com/picture.png'
+        for row in (broken, record(1, id=None), record(1, id=''), record(1, '')):
+            message, = self.show(row)
+            self.assertIn('/tmp/codex-clipboard-ab1Cd.png', message['text'])
+            self.assertNotIn('images', message)
+
+    def test_only_a_user_message_has_pictures(self):
+        self.assertEqual(codex_messages.copied_pictures(record(1, role='assistant')['payload']), [])
+
+    def test_the_labels_prove_the_send_in_the_transcript(self):
+        row = record(2)
+        self.assertEqual(terminal._transcript_prompt('codex', row), labels(2))
+        self.assertEqual(list(injected_prompts.codex_parts(row)), [labels(2)])
+
+    def test_the_picture_route_serves_only_this_message(self):
+        with tempfile.TemporaryDirectory() as directory:
+            transcript = Path(directory) / 'transcript.jsonl'
+            other = record(1, id='msg_other')
+            compacted = {'type': 'compacted', 'payload': {'replacement_history': [record(1)['payload']]}}
+            transcript.write_text(''.join(json.dumps(row) + '\n' for row in (compacted, other, record(2))))
+            config = {'agent': 'codex', 'transcript': transcript}
+            self.assertEqual(tool_details.message_image(config, KEY, 1), ('image/png', b'picture 2'))
+            for key, index in ((KEY, 2), (KEY, -1), ('missing', 0)):
+                with self.subTest(key=key, index=index), self.assertRaises(ValueError):
+                    tool_details.message_image(config, key, index)
+
+
+if __name__ == '__main__':
+    unittest.main()

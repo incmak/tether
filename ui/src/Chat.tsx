@@ -289,7 +289,11 @@ function codexSendEvidence(data: ChatData | undefined, text: string) {
   for (const message of chatMessages(data)) {
     if (message.role !== 'user' || message.kind) continue
     const received = uploadImageParts(message.text)
-    if (JSON.stringify(received.paths.sort()) !== files) continue
+    // Codex 0.177.3 records its own copy of each picture, without the upload path. Compare the number of pictures (B1631).
+    if (message.images) {
+      if (message.images !== paths.length) continue
+      received.rest = received.rest.replace(/\[Image #\d+\]/g, '').trim()
+    } else if (JSON.stringify(received.paths.sort()) !== files) continue
     if (squash(received.rest) === words) complete++
     else if (!received.rest) imageOnly++
   }

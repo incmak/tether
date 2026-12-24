@@ -14,6 +14,7 @@ const pane = { id: '%45', tmux_session: '$1', label: 'Queue fixture', pane_name:
   agent: 'codex', dir: '/fixture', state: 'Idle', writable: true, thread, approval: null }
 const otherPane = { ...pane, id: '%46', thread: 'other-pane' }
 const record = (id, text, role = 'user') => ({ id, role, text, time: new Date().toISOString() })
+const copied = (id, text, images = 1) => ({ ...record(id, text), images, image_key: id })
 
 async function main() {
   const server = http.createServer((req, res) => { res.writeHead(404); res.end() })
@@ -139,6 +140,12 @@ async function main() {
       { name: 'no new transcript record', messages: [record('old', `${image}\n${prompt}`)], seen: 1 },
       { name: 'expired partial delivery preserves the unsent text', messages: [record('aged-image', image)], expired: true, recovers: true },
       { name: 'expired pending send without evidence expires', messages: [], expired: true, clears: true },
+      // Codex 0.177.3 records its own copy of the picture, so the record has labels and a count but no upload path (B1631).
+      { name: 'copied picture with the whole text', messages: [copied('copied', `[Image #1]  ${prompt}`)], clears: true },
+      { name: 'copied picture without the text', messages: [copied('copied-image', '[Image #1]')], recovers: true },
+      { name: 'another number of copied pictures', messages: [copied('copied-two', `[Image #1] [Image #2] ${prompt}`, 2)] },
+      { name: 'a send of only a picture', text: image, messages: [copied('copied-only', '[Image #1]')], clears: true },
+      { name: 'a send of only a picture with an older copy', text: image, messages: [copied('copied-old', '[Image #1]')], seen: 1 },
       { name: 'expired non-Codex pending send expires', messages: [record('claude-image', image)], agent: 'claude', expired: true, clears: true },
     ]
     for (const scenario of cases) {
@@ -146,7 +153,8 @@ async function main() {
       currentThread = scenario.thread ?? thread
       currentAgent = scenario.agent ?? 'codex'
       const at = Date.now() - (scenario.expired ? 31 * 60 * 1000 : 0)
-      await replacePending({ '%45': [{ ...queued, at, seen: scenario.seen ?? 0 }] })
+      const text = scenario.text ?? draft
+      await replacePending({ '%45': [{ ...queued, text, key: text.slice(0, 80), at, seen: scenario.seen ?? 0 }] })
       await open()
       if (scenario.clears) await page.waitForFunction(() => !JSON.parse(localStorage.getItem('tether.pending') || '{}')['%45'])
       else if (scenario.recovers) {

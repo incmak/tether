@@ -5,6 +5,7 @@ import difflib
 import json
 import re
 
+import codex_messages
 import file_thumbs
 
 MAX_LINES = 200
@@ -175,8 +176,8 @@ def needle(identifier):
 
 
 def message_image(config, key, index):
-    """Read a user image only from the selected Claude session's transcript."""
-    if config['agent'] != 'claude' or not config.get('transcript') or not isinstance(key, str) or not key:
+    """Read a user image only from the selected Claude or Codex session's transcript."""
+    if config['agent'] not in ('claude', 'codex') or not config.get('transcript') or not isinstance(key, str) or not key:
         raise ValueError('That image is no longer available.')
     wanted = needle(key)
     with open(config['transcript'], 'rb') as stream:
@@ -186,6 +187,11 @@ def message_image(config, key, index):
             try:
                 record = json.loads(line)
             except ValueError:
+                continue
+            if config['agent'] == 'codex':
+                payload = record.get('payload') if record.get('type') == 'response_item' else None
+                if isinstance(payload, dict) and payload.get('type') == 'message' and payload.get('id') == key:
+                    return decode_image({'content': codex_messages.copied_pictures(payload)}, index)
                 continue
             if record.get('isSidechain') or record.get('isMeta') or record.get('uuid') != key:
                 continue
