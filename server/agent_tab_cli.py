@@ -77,7 +77,7 @@ def arguments(argv):
     link = actions.add_parser('link', help='link an open worker and reviewer')
     link.add_argument('--worker', required=True)
     link.add_argument('--reviewer', required=True)
-    actions.add_parser('list', help='show this tab’s links')
+    actions.add_parser('list', help='show this tab’s links, test tabs, and the tabs it opened whose agent exited')
     send = actions.add_parser('send')
     send.add_argument('--pane', required=True)
     send.add_argument('text')

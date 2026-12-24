@@ -17,11 +17,13 @@ import auto_stacks
 import backlog_release
 import caller_pane
 import codex_provider
+import crashed_tabs
 import delegate
 import groups
 import helper_tabs
 import optimizations
 import paths
+import procinfo
 import review_links
 import roles
 import self_close
@@ -457,6 +459,13 @@ def _test_tabs(caller, entries, run):
     return tabs
 
 
+def _crashed_tabs(caller, run):
+    return crashed_tabs.owned(
+        caller['id'], helper_tabs.verified_thread(caller),
+        lambda *args: run([paths.TMUX, *args], capture_output=True, text=True, timeout=5),
+        table=lambda **options: procinfo.table(run=run, **options))
+
+
 def _from(caller, send):
     """send, with the sending tab's name for the receipt of a long message (B1395)."""
     return partial(send, sender=helper_tabs.visible_name(caller) or caller['id'])
@@ -798,7 +807,8 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                               for worker, reviewers in links.items() if pane in reviewers],
                 'reviewers': [row(reviewer, reviewer in held.get(pane, ())) for reviewer in links.get(pane, [])],
                 'tests': [{'pane': entry['id'], 'name': helper_tabs.visible_name(entry), 'agent': entry['agent']}
-                          for entry, _ in _test_tabs(caller, entries, run)]}
+                          for entry, _ in _test_tabs(caller, entries, run)],
+                'crashed': _crashed_tabs(caller, run)}
         else:
             raise ValueError('Unknown action.')
     if action == 'start':

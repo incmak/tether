@@ -536,7 +536,7 @@ class AgentTabsTests(unittest.TestCase):
             self.assertEqual(self.request({'action': 'wait', 'pane': '%13'}), (200, {
                 'status': 'finished', 'pane': '%13', 'reply': self.reply.return_value, 'truncated': False}))
         self.assertEqual(self.request({'action': 'list'}), (200, {'reviewing': [], 'reviewers': [], 'tests': [
-            {'pane': '%13', 'name': 'Antigravity test', 'agent': 'antigravity'}]}))
+            {'pane': '%13', 'name': 'Antigravity test', 'agent': 'antigravity'}], 'crashed': []}))
 
     def test_vertex_test_send_refuses_a_pane_relaunched_with_consumer_sign_in(self):
         self.mock_test_starts()
@@ -1246,12 +1246,23 @@ class AgentTabsTests(unittest.TestCase):
         self.assertEqual(self.request({'action': 'list'}), (200, {
             'reviewing': [{'pane': '%13', 'name': 'Reviewer', 'held': False}],
             'reviewers': [{'pane': '%13', 'name': 'Reviewer', 'held': False},
-                          {'pane': '%14', 'name': 'Second reviewer', 'held': False}], 'tests': []}))
+                          {'pane': '%14', 'name': 'Second reviewer', 'held': False}], 'tests': [], 'crashed': []}))
         self.assertEqual(self.request({'action': 'list', 'session': '%13'}), (200, {
             'reviewing': [{'pane': '%12', 'name': 'Source', 'held': False}],
-            'reviewers': [{'pane': '%12', 'name': 'Source', 'held': False}], 'tests': []}))
+            'reviewers': [{'pane': '%12', 'name': 'Source', 'held': False}], 'tests': [], 'crashed': []}))
         self.assertEqual(read_panes.call_count, 2)
-        self.run.assert_not_called()
+        self.assertEqual({call.args[0][1] for call in self.run.call_args_list}, {'list-panes'})
+
+    @patch.object(agent_tabs.helper_tabs, 'read_panes', return_value={})
+    def test_list_names_tabs_this_tab_opened_whose_agent_exited(self, _read_panes):
+        record = json.dumps(dict(owner_pane='%12', owner_thread=THREAD, sent_at=1, kind='own'))
+        rows = {'list-panes': f'%20\t200\t0\tzsh\t\t{record}\tB9 fix\n', '-eo': '1 0 tmux\n200 1 zsh\n'}
+        self.run.side_effect = lambda argv, **_kwargs: subprocess.CompletedProcess(argv, 0, rows[argv[1]], '')
+        crashed = [{'pane': '%20', 'name': 'B9 fix'}]
+        self.assertEqual(self.request({'action': 'list'})[1]['crashed'], crashed)
+        self.assertEqual(self.request({'action': 'list', 'session': '%13'})[1]['crashed'], [])
+        self.entries[0]['thread'] = '99999999-9999-4999-8999-999999999999'  # the opener changed conversations
+        self.assertEqual(self.request({'action': 'list'})[1]['crashed'], [])
 
     @patch.object(agent_tabs.helper_tabs, 'read_panes', return_value={})
     def test_list_shows_hold_to_both_participants(self, _read_panes):
@@ -1260,9 +1271,9 @@ class AgentTabsTests(unittest.TestCase):
         self.assertEqual(self.request(dict(action='hold', worker='%12', reviewer='%13')), (200, {'held': True}))
         self.assertEqual(self.request({'action': 'list'}), (200, {'reviewing': [], 'reviewers': [
             {'pane': '%13', 'name': 'Reviewer', 'held': True},
-            {'pane': '%14', 'name': 'Second reviewer', 'held': False}], 'tests': []}))
+            {'pane': '%14', 'name': 'Second reviewer', 'held': False}], 'tests': [], 'crashed': []}))
         self.assertEqual(self.request({'action': 'list', 'session': '%13'}), (200, {
-            'reviewing': [{'pane': '%12', 'name': 'Source', 'held': True}], 'reviewers': [], 'tests': []}))
+            'reviewing': [{'pane': '%12', 'name': 'Source', 'held': True}], 'reviewers': [], 'tests': [], 'crashed': []}))
 
     def test_list_shows_only_live_owned_test_tabs_for_all_marks(self):
         self.mock_test_starts()
@@ -1277,7 +1288,7 @@ class AgentTabsTests(unittest.TestCase):
             self.mark_test_tab(entry, owner_pane='%13' if pane == '%17' else caller['id'])
         self.assertEqual(self.request({'action': 'list'}), (200, {'reviewing': [], 'reviewers': [], 'tests': [
             {'pane': '%13', 'name': 'Reviewer', 'agent': 'claude'},
-            {'pane': '%14', 'name': 'Codex test', 'agent': 'codex'}]}))
+            {'pane': '%14', 'name': 'Codex test', 'agent': 'codex'}], 'crashed': []}))
         self.test_read.assert_called_once_with(self.run)
         self.test_status.assert_not_called()
 
