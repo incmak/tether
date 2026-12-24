@@ -169,7 +169,7 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(self.read(watch_id)['delivered'], 0)
         self.state = 'Idle'
         for error, retry in ((terminal_input.DraftError('draft'), 10), (terminal_input.DraftUnverified(), 30),
-                             (terminal_input.DeliveryUncertain(), 60), (injected_prompts.ReceiptNotSaved(), 60)):
+                             (injected_prompts.ReceiptNotSaved(), 60), (terminal_input.DeliveryUncertain(), 60)):
             self.submit.side_effect = error
             with self.assertLogs('watches', 'WARNING') as logged:
                 self.tick()
@@ -181,8 +181,13 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(self.submit.call_count, count)
             self.now += 1
         self.submit.side_effect = None
+        with self.assertLogs('watches', 'WARNING') as logged:
+            self.tick()
+        self.assertIn('stays unconfirmed', logged.output[0])
+        self.assertEqual(self.submit.call_count, count)  # it may have arrived, and this send has no receipt to check
+        child.lines = ['next']
         self.tick()
-        self.assertEqual(self.read(watch_id)['delivered'], 1)
+        self.assertEqual(self.read(watch_id)['delivered'], 2)
 
     def test_cached_status_skips_discovery_but_cannot_authorize_send(self):
         watch_id, child = self.run_watch()

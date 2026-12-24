@@ -178,6 +178,16 @@ def save_config(path, config):
         temporary.unlink(missing_ok=True)
 
 
+class GrantPaused(browser.BrowserError):
+    """The pane has a live signed-in grant, but Tether cannot confirm its chat now. Refuse: the Test browser would
+    run the agent's commands in the wrong browser."""
+
+    def __init__(self):
+        super().__init__('Signed-in browser access is paused: Tether cannot confirm that this tab still shows the chat '
+                         'that got the access. Nothing ran in another browser. Try again in 10 seconds. If the chat '
+                         'changed, the access ends and the browser tools return to the Test browser.')
+
+
 class WebSocketError(Exception):
     def __init__(self, code):
         self.code = code
@@ -1145,7 +1155,8 @@ class Proxy:
 
     def signed_route(self, handler):
         """Prove the caller pane via caller_pane.locate and resolve its live signed grant, if any.
-        Fails closed: returns (None, None, proven_pane_or_None) when pane or identity is unproven."""
+        Fails closed: returns (None, None, proven_pane_or_None) when the pane is unproven or has no routable grant,
+        and raises GrantPaused when its live grant cannot be confirmed now."""
         try:
             found = self.pane_locator(handler)
         except (caller_pane.Mismatch, caller_pane.Unknown):
@@ -1404,7 +1415,11 @@ class Handler(BaseHTTPRequestHandler):
         client = None
         proven_pane = None
         if via_mcp and getattr(proxy, 'signed_access', None) is not None:
-            signed_host, grant, proven_pane = proxy.signed_route(self)
+            try:
+                signed_host, grant, proven_pane = proxy.signed_route(self)
+            except GrantPaused as exc:
+                self.respond(503, {'ok': False, 'reason': str(exc)})
+                return
             if signed_host is not None and grant is not None:
                 attached = self._attach_signed_client(signed_host, grant)
                 if attached == 'full':
@@ -1424,7 +1439,13 @@ class Handler(BaseHTTPRequestHandler):
                 proxy.clients.add(client)  # reserve a slot before Chromium starts
             if via_mcp and proven_pane is not None and getattr(proxy, 'signed_access', None) is not None:
                 # Close the in-flight race: a grant may have started between signed_route() and clients.add().
-                signed_host, grant = proxy.signed_grant_for_pane(proven_pane)
+                try:
+                    signed_host, grant = proxy.signed_grant_for_pane(proven_pane)
+                except GrantPaused as exc:
+                    with proxy.lock:
+                        proxy.clients.discard(client)
+                    self.respond(503, {'ok': False, 'reason': str(exc)})
+                    return
                 if signed_host is not None and grant is not None:
                     attached = self._attach_signed_client(signed_host, grant)
                     if attached is not None:

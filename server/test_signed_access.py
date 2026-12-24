@@ -1273,7 +1273,7 @@ class AutomaticAccessTests(unittest.TestCase):
             self.assertTrue(signed.agents_allowed())
 
 
-def _ws_open(test, port, path):
+def _ws_request(test, port, path):
     sock = socket.create_connection(('127.0.0.1', port), timeout=3)
     test.addCleanup(sock.close)
     stream = sock.makefile('rb')
@@ -1282,7 +1282,11 @@ def _ws_open(test, port, path):
                   f'Host: 127.0.0.1:{port}\r\n'
                   'Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n'
                   'Sec-WebSocket-Key: YWJjZGVmZ2hpamtsbW5vcA==\r\n\r\n').encode())
-    status = stream.readline()
+    return sock, stream, stream.readline()
+
+
+def _ws_open(test, port, path):
+    sock, stream, status = _ws_request(test, port, path)
     test.assertIn(b'101', status, f'Expected 101, got {status!r}')
     while stream.readline() != b'\r\n':
         pass
@@ -1490,7 +1494,6 @@ class SignedMcpRoutingTests(unittest.TestCase):
     def test_stale_identity_rejected_at_mcp_upgrade(self):
         result = self._ask_signed_http(pane='%12', url='https://scrut.example')
         self.assertTrue(result['ok'])
-        granted_tab = result['tab']
 
         for case, new_identity in (
             ('cleared-chat', ('agy', 100, 'start-1', 'thread-B')),
@@ -1501,14 +1504,7 @@ class SignedMcpRoutingTests(unittest.TestCase):
         ):
             with self.subTest(case=case):
                 self.identity = new_identity
-                sock, stream = _ws_open(self, self.proxy.live_port, self._mcp_path())
-                wait_for(lambda: len(self.proxy.clients) >= 1)
-                self.assertEqual(len(self.server_access.clients), 0)
-                targets = _ws_call(sock, stream, 1, 'Target.getTargets')
-                self.assertNotIn(granted_tab, [info['targetId'] for info in targets['result']['targetInfos']])
-                stream.close()
-                sock.close()
-                wait_for(lambda: len(self.proxy.clients) == 0)
+                self._assert_paused()
 
     def test_tether_cdp_url_path_auth_stays_on_test_browser_and_not_disconnected(self):
         # A script connected via TETHER_CDP_URL (/cdp/<token>) stays in Test browser even when %12 gets a grant.
@@ -1597,6 +1593,13 @@ class SignedMcpRoutingTests(unittest.TestCase):
         self.routed.end(grant_id)
         assert_grant_close(self, stream, 'It was ended in Tether.')
 
+    def _assert_paused(self):
+        """The connection is refused with the reason, and reaches neither browser."""
+        _sock, stream, status = _ws_request(self, self.proxy.live_port, self._mcp_path())
+        self.assertIn(b'503', status)
+        self.assertIn(b'access is paused', stream.read())
+        self.assertEqual((len(self.server_access.clients), len(self.proxy.clients)), (0, 0))
+
     def _is_routed_to_signed(self):
         before = len(self.server_access.clients)
         before_proxy = len(self.proxy.clients)
@@ -1665,7 +1668,7 @@ class SignedMcpRoutingTests(unittest.TestCase):
         self.routed.end(grant.row['id'])
 
         # Strict grant at creation returns mcp:true; pending tick disconnects routed MCP, and returning to the
-        # SAME strict identity recovers by closing Test MCP so MCP moves back to the signed tab (r2 b1).
+        # SAME strict identity moves MCP back to the signed tab (r2 b1).
         self.auto = True
         self.identity = ('agy', 100, 'start-1', 'thread-A')
         result = self._ask_signed_http(pane='%12', url='https://scrut.example')
@@ -1680,16 +1683,11 @@ class SignedMcpRoutingTests(unittest.TestCase):
         opcode, close_data = _ws_read_frame(stream)
         self.assertEqual((opcode, struct.unpack('!H', close_data[:2])[0]), (8, 1000))
         wait_for(lambda: len(self.server_access.clients) == 0)
-        # Reconnect while still pending lands on Test browser.
-        sock_test, stream_test = _ws_open(self, self.proxy.live_port, self._mcp_path())
-        wait_for(lambda: any(c.transport for c in self.proxy.clients))
-        self.assertEqual(len(self.server_access.clients), 0)
-        # Same strict chat id returns -> watch closes Test MCP socket so MCP moves back to the signed tab.
+        # Reconnect while still pending is refused.
+        self._assert_paused()
+        # Same strict chat id returns -> MCP reaches the signed tab again.
         self.identity = ('agy', 100, 'start-1', 'thread-A')
         self.server_access._check(grant2)
-        opcode2, close_data2 = _ws_read_frame(stream_test)
-        self.assertEqual((opcode2, struct.unpack('!H', close_data2[:2])[0]), (8, 1000))
-        wait_for(lambda: len(self.proxy.clients) == 0)
         self.assertTrue(self._is_routed_to_signed())
 
     def test_watch_closes_routed_socket_on_first_non_strict_tick_with_zero_per_command_lookups(self):
@@ -1714,8 +1712,8 @@ class SignedMcpRoutingTests(unittest.TestCase):
         self.assertEqual((opcode, struct.unpack('!H', close_data[:2])[0]), (8, 1000))
         wait_for(lambda: len(self.server_access.clients) == 0)
         self.assertIn(grant.row['id'], self.server_access.grants)
-        # Reconnect after chat change lands on Test (never routed to thread-A's grant).
-        self.assertFalse(self._is_routed_to_signed())
+        # Reconnect after chat change is refused (never routed to thread-A's grant).
+        self._assert_paused()
         # Second miss ends the grant as conversation_changed.
         self.server_access._check(grant)
         wait_for(lambda: grant.row['id'] not in self.server_access.grants)
@@ -1736,11 +1734,11 @@ class SignedMcpRoutingTests(unittest.TestCase):
             self.assertEqual((opcode, struct.unpack('!H', close_data[:2])[0]), (8, 1000))
             # The command never reaches the browser. The closed socket's own detach can, before or after the patch ends.
             self.assertLessEqual({call.args[0]['method'] for call in forward.call_args_list}, {'Target.detachFromTarget'})
-            # The grant waits for the 3 s check, and a reconnect goes to Test although discovery still says thread-A.
+            # The grant waits for the 3 s check, and a reconnect is refused although discovery still says thread-A.
             self.assertIn(grant.row['id'], self.server_access.grants)
             self.assertEqual(grant.misses, 0)
             wait_for(lambda: not self.server_access.clients)
-            self.assertFalse(self._is_routed_to_signed())
+            self._assert_paused()
             self.server_access._check(grant)
             self.server_access._check(grant)
             self.assertEqual(self.server_access.history.state()[-1]['reason'], 'conversation_changed')
@@ -1755,7 +1753,7 @@ class SignedMcpRoutingTests(unittest.TestCase):
             opcode, close_data = _ws_read_frame(stream)
             self.assertEqual((opcode, struct.unpack('!H', close_data[:2])[0]), (8, 1000))
             wait_for(lambda: not self.server_access.clients and not grant.chat_watched)
-            self.assertFalse(self._is_routed_to_signed())
+            self._assert_paused()
             self.chat = 'thread-A'
             sock2, stream2 = _ws_open(self, self.proxy.live_port, self._mcp_path())
             wait_for(lambda: len(self.server_access.clients) == 1)
@@ -1793,7 +1791,7 @@ class SignedMcpRoutingTests(unittest.TestCase):
             self.assertEqual(_ws_read_frame(stream)[0], 8)
 
     def test_one_tick_without_an_id_returns_to_the_grant_once(self):
-        # Without a direct id (Codex): Test while the id is unknown, then the grant again, and no second close.
+        # Without a direct id (Codex): refused while the id is unknown, then the grant again, and no second close.
         result = self._ask_signed_http(pane='%12', url='https://scrut.example')
         grant = next(iter(self.server_access.grants.values()))
         self.assertFalse(grant.direct)
@@ -1802,11 +1800,9 @@ class SignedMcpRoutingTests(unittest.TestCase):
         self.identity = ('agy', 100, 'start-1', None)
         self.server_access._check(grant)
         wait_for(lambda: not self.server_access.clients)
-        _ws_open(self, self.proxy.live_port, self._mcp_path())
-        wait_for(lambda: len(self.proxy.clients) == 1)
+        self._assert_paused()
         self.identity = ('agy', 100, 'start-1', 'thread-A')
         self.server_access._check(grant)
-        wait_for(lambda: not self.proxy.clients)
         sock, stream = _ws_open(self, self.proxy.live_port, self._mcp_path())
         wait_for(lambda: len(self.server_access.clients) == 1)
         self.server_access._check(grant)

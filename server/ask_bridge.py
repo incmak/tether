@@ -860,8 +860,10 @@ class Pending:
         if not self.lock.acquire(blocking=False):
             raise RuntimeError('Tether could not check the pending prompt. Try again.')
         try:
-            now = self.clock()
-            return any(item['identity'] == identity(entry) and item['state'] == 'pending' and item['expires'] > now
+            now = self.monotonic()  # the clock of 'expires'
+            # 'restored': a prompt that was open when the backend restarted.
+            return any(item['identity'] == identity(entry) and item['state'] in ('pending', 'restored')
+                       and item['expires'] > now
                        for item in self.records.values())
         finally:
             self.lock.release()

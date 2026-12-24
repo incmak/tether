@@ -357,7 +357,7 @@ class AttentionTest(unittest.TestCase):
         self.world.observe(entry())
         self.assertEqual(locked, [False])
         ask = self.store.ask('%1', 't1')
-        self.assertEqual(observed, [(ask, ask, True)])
+        self.assertEqual(observed, [(ask, ask, False)])  # it counts as pinged only after the send
         self.assertNotIn('reply', observed[0][1])
         self.assertEqual(self.store.ask('%1', 't1')['next'], 'Choose?')
         self.assertTrue(json.loads(self.path.read_text())['asks']['%1']['urgent'])

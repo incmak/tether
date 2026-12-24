@@ -270,7 +270,8 @@ class Access:
 
     def grant_for_pane(self, pane):
         """Return the live grant for pane only when it was created with a strict chat identity
-        and the pane still runs that exact process triple and chat id. Never routes adopted or missing ids."""
+        and the pane still runs that exact process triple and chat id. Never routes adopted or missing ids.
+        Raises GrantPaused while such a grant is live but its chat is not confirmed."""
         if not isinstance(pane, str) or not re.fullmatch(r'%[0-9]+', pane):
             return None
         candidate = None
@@ -294,13 +295,13 @@ class Access:
         if candidate is None or expected_identity is None:
             return None
         now_identity = self._identity(pane)
-        if not strict_same_chat(expected_identity, now_identity) or not self.chat_holds(candidate):
-            return None
+        holds = strict_same_chat(expected_identity, now_identity) and self.chat_holds(candidate)
         with self.lock:
-            if (self.grants.get(candidate_id) is candidate and self.valid(candidate)
-                    and strict_same_chat(candidate.mcp_identity, now_identity)):
-                return candidate
-        return None
+            if self.grants.get(candidate_id) is not candidate or not self.valid(candidate):
+                return None  # it ended during the check
+        if not holds:
+            raise cdp.GrantPaused()
+        return candidate
 
     def has_grant(self, pane, identity, *, nonblocking=False):
         if not self.lock.acquire(blocking=not nonblocking):

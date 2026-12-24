@@ -63,7 +63,7 @@ class WatchTests(unittest.TestCase):
         close.assert_not_called()
 
     def test_a_pane_that_ended_first_is_left_alone(self):
-        result, close, _ = self.watch(['Working', 'Unavailable'])
+        result, close, _ = self.watch(['Working', 'Unavailable', 'Unavailable'])
         self.assertEqual(result, 'gone')
         close.assert_not_called()
 

@@ -3093,7 +3093,7 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
             <span className="ff-voice-bar-msg">
               {offlineRecording
                 ? `Recording offline draft · ${offlineSeconds}s`
-                : dictation.listening
+                : dictation.preparing ? 'Starting the mic…' : dictation.listening
                   ? `Listening (${dictation.source === 'server' ? 'server' : 'browser'}) · ${dictation.seconds}s`
                   : isConverting
                     ? 'Converting recording…'
