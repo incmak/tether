@@ -19,7 +19,8 @@ TASK_1529_FIXTURES = FIXTURES.with_name('antigravity_1.5.29_tasks')
 QUEUE_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_queue')
 VERTEX_FIXTURES = FIXTURES.with_name('antigravity_1.5.25_vertex')
 ONE_SPACE_FIXTURES = FIXTURES.with_name('antigravity_1.6.2_working')
-LATEST_FIXTURES = FIXTURES.with_name('antigravity_1.6.3_working')
+BANNER_FIXTURES = FIXTURES.with_name('antigravity_1.6.3_working')
+LATEST_FIXTURES = FIXTURES.with_name('antigravity_1.6.4_working')
 
 
 def capture(name, folder=FIXTURES):
@@ -35,7 +36,8 @@ class AntigravityScreenWorkingTests(unittest.TestCase):
         # agy 1.6.2 draws "⣯ Generating..." with one space, 1.6.1 drew two (B1591).
         busy = {'generating', 'thought', 'tool', 'queue', 'task', 'steps', 'tip'}
         for folder, idle in ((ONE_SPACE_FIXTURES, ('stopped', 'task_idle')),
-                             (LATEST_FIXTURES, ('stopped', 'task_idle', 'banner'))):
+                             (LATEST_FIXTURES, ('stopped', 'task_idle')),
+                             (BANNER_FIXTURES, ('stopped', 'task_idle', 'banner'))):
             names = [f'{state}_{width}' for state in (*busy, *idle) for width in (120, 50)]
             self.assertCountEqual([path.stem for path in folder.glob('*.ansi')], names)
             for name in names:
@@ -854,8 +856,8 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
         import model_picker
         import paths as server_paths
 
-        self.assertEqual(terminal.AGY_CHECKED_VERSION, '1.6.3')
-        self.assertIn('Antigravity CLI 1.6.3', terminal.AGY_SCREEN_CHANGED)
+        self.assertEqual(terminal.AGY_CHECKED_VERSION, '1.6.4')
+        self.assertIn('Antigravity CLI 1.6.4', terminal.AGY_SCREEN_CHANGED)
         self.assertEqual(terminal.agy_screen_changed({'agent': 'antigravity'}), terminal.AGY_SCREEN_CHANGED)
 
         with TemporaryDirectory() as folder:
@@ -863,11 +865,11 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
             with (patch.object(server_paths, 'CACHE', root),
                   patch.object(antigravity, 'CACHE', root / 'antigravity'),
                   patch.object(antigravity.procinfo, 'start_ms', return_value=0)):
-                antigravity_status.capture({'conversation_id': self.entry['thread'], 'version': '1.6.3',
+                antigravity_status.capture({'conversation_id': self.entry['thread'], 'version': '1.6.4',
                                             'agent_state': 'idle'})
-                self.assertEqual(terminal._agent_version(self.entry), '1.6.3')
+                self.assertEqual(terminal._agent_version(self.entry), '1.6.4')
                 same_detail = terminal.agy_screen_changed(self.entry)
-                self.assertEqual(same_detail, ' Tether does not recognize this Antigravity CLI 1.6.3 screen.')
+                self.assertEqual(same_detail, ' Tether does not recognize this Antigravity CLI 1.6.4 screen.')
                 self.assertTrue(terminal.agy_unverified_box(self.entry).endswith(same_detail))
 
                 antigravity_status.capture({'conversation_id': self.entry['thread'], 'version': '1.5.30',
@@ -876,7 +878,7 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
                 detail = terminal.agy_screen_changed(self.entry)
                 self.assertEqual(
                     detail,
-                    ' Antigravity CLI 1.5.30 may have changed the screen. Tether recognizes Antigravity CLI 1.6.3.',
+                    ' Antigravity CLI 1.5.30 may have changed the screen. Tether recognizes Antigravity CLI 1.6.4.',
                 )
                 self.assertTrue(terminal.agy_unverified_box(self.entry).endswith(detail))
                 self.assertTrue(str(terminal.AntigravityStopRefused(None, self.entry)).endswith(detail))

@@ -44,7 +44,7 @@ def select_no(frame, glyph):
 
 def agy_trust():
     # The close reads agy with wrapped rows joined (tmux -J), which keeps the spaces after "No, exit".
-    return read('antigravity_1.6.3_trust', 'trust_120_joined.ansi')
+    return read('antigravity_1.6.4_trust', 'trust_120_joined.ansi')
 
 
 def center(name='no_thread_120.ansi'):
@@ -66,6 +66,8 @@ class StuckScreenTests(unittest.TestCase):
             ('claude', 'claude-trust', 'claude_2.1.337_trust',
              ('trust_50.txt', 'trust_50.ansi', 'trust_80.txt', 'trust_80.ansi',
               'tether_tab_120.txt', 'tether_tab_120.ansi')),
+            ('antigravity', 'agy-trust', 'antigravity_1.6.4_trust',
+             tuple(f'trust_{width}{kind}' for width in (120, 50, 36) for kind in ('.txt', '.ansi', '_joined.ansi'))),
             ('antigravity', 'agy-trust', 'antigravity_1.6.3_trust',
              tuple(f'trust_{width}{kind}' for width in (120, 50, 36) for kind in ('.txt', '.ansi', '_joined.ansi'))),
             ('antigravity', 'agy-trust', 'antigravity_1.6.2_trust',
@@ -98,7 +100,7 @@ class StuckScreenTests(unittest.TestCase):
                            ' Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n')
         center_quote = '• ' + center().splitlines()[0] + '\n\n› Continue\n'
         plain_trust = prompt_actions.plain(trust())
-        agy = prompt_actions.plain(read('antigravity_1.6.3_trust', 'trust_120.ansi'))
+        agy = prompt_actions.plain(read('antigravity_1.6.4_trust', 'trust_120.ansi'))
         self.assertTrue(terminal_input.approval(normal_approval, claude=True)['actionable'])
         for agent, frame in [
                 ('claude', normal_approval),
@@ -381,7 +383,7 @@ class TidyTests(unittest.TestCase):
 
     def first_run(self, agent):
         self.target.update(agent=agent, thread=None, pending_conversation=True,
-                           agent_version={'claude': '2.1.337', 'antigravity': '1.6.3'}.get(agent, '0.172.0'))
+                           agent_version={'claude': '2.1.337', 'antigravity': '1.6.4'}.get(agent, '0.172.0'))
         self.record.update(helper_thread=None)
         self.status.return_value = {'state': 'Input needed' if agent == 'codex' else 'Approval'}
         self.capture.return_value = {'claude': trust, 'antigravity': agy_trust, 'codex': center}[agent]()
