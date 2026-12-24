@@ -1640,7 +1640,9 @@ cwd = "worker"
                 'claude_stream_spinner', 'claude_stream_no_spinner')
             # B695's live 2.1.337 idle captures end with '⏸ manual mode on', which Sleep does not know yet (B1010):
             # it must refuse them, never read them as Idle.
-            manual_mode = source == 'claude_2.1.337_screen_keys' and file.stem.startswith('idle')
+            # B1707's 2.1.358 idle captures are in manual mode too, with background tasks running.
+            manual_mode = (source in ('claude_2.1.337_screen_keys', 'claude_2.1.358_background_tasks')
+                           and file.stem.startswith('idle'))
             facts = None
             if source == 'claude_2.1.337_modes':
                 # B722's mode captures. Sleep refuses manual mode (B1010: Wake would resume in the settings default
