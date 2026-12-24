@@ -27,9 +27,11 @@ assert.deepEqual(shown([`${head} first`, `${head} second`], [`${head} second`]),
 assert.deepEqual(shown(['again', 'again'], ['again']), ['again'])
 assert.deepEqual(shown(['again', 'again'], ['again', 'again']), [])
 // Whitespace and "! ls" vs "!ls" count as the same text.
-assert.deepEqual(shown(['! ls  -la', 'other'], ['!ls -la']), ['other'])
+assert.deepEqual(foreignQueued([{ ...entry('! ls  -la'), kind: 'queued' }, entry('other')], [local('!ls -la')]), [entry('other')])
 // B1627: Claude queues "!ls" as "ls" and "!! ls" as "! ls" (captured on 2.1.358).
 assert.deepEqual(shown(['echo one', '! echo two'], ['!echo one', '!! echo two']), [])
+assert.deepEqual(matchQueued([entry('echo two'), entry('! echo two')], [local('!echo two'), local('!! echo two')]).matches, [entry('echo two'), entry('! echo two')])
+assert.deepEqual(shown(['! echo two'], ['!echo two']), ['! echo two'])
 assert.deepEqual(shown(['ls'], ['! ls']), [])
 // Each command takes one entry, and the exact text comes first.
 assert.deepEqual(shown(['ls', 'ls'], ['!ls']), ['ls'])

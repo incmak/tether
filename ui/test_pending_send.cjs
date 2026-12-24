@@ -354,6 +354,40 @@ async function main() {
       await page.getByRole('button', { name: '1 queued · 1 not sent', exact: true }).waitFor().catch(error => { throw new Error(`${waits} waits, ${lost} is lost`, { cause: error }) })
     }
 
+    // A send that left the queue takes no entry there, also when the page's list is older than the read (B1627).
+    const queuedNow = text => ({ id: 1, text, time: new Date().toISOString() })
+    for (const [name, saved, lost, extra, landed] of [
+      ['the waiting prompt entered the chat', 'git status', '!git status', {}, [record('left', 'git status')]],
+      ['the waiting command runs', '!git status', 'git status', { bang: { command: 'git status', output: '' } }, []],
+      ['the waiting prompt is from another thread', 'git status', '!git status', {}, [], '00000000-0000-4000-8000-000000000099'],
+    ].map(([name, saved, lost, extra, landed, other = thread]) => [name, { id: 1, text: saved, key: saved, seen: 0, thread: other, at: Date.now() }, lost, extra, landed])) {
+      const failed = { id: 2, text: lost, key: lost, seen: 0, thread, at: Date.now(), sentAt: Date.now() - 2000, checkUntil: Date.now() }
+      await start()
+      messages = landed
+      chatExtra = { state: 'Working', queued: [queuedNow('git status')], ...extra }
+      await replacePending({ '%45': [saved, failed] })
+      await open()
+      await page.waitForFunction(text => !(JSON.parse(localStorage.getItem('tether.pending') || '{}')['%45'] ?? []).some(item => item.text === text), lost)
+        .catch(error => { throw new Error(name, { cause: error }) })
+      assert.equal(await failure.count(), 0, name)
+    }
+
+    // Retry reads the chat again. The page still lists a prompt that this read shows in the chat: the queue entry is the lost command.
+    await start()
+    chatExtra = { state: 'Working', queued: [] }
+    await replacePending({ '%45': [{ id: 1, text: 'git status', key: 'git status', seen: 0, thread, at: Date.now() },
+      { id: 2, text: '!git status', key: '!git status', seen: 0, thread, at: Date.now(), sentAt: Date.now() - 2000, failed: 'Fixture lost' }] })
+    await open()
+    await page.getByRole('button', { name: '1 queued · 1 not sent', exact: true }).click()
+    const sendsBefore = lostSends
+    const freshRead = async route => route.request().url().includes('sends=1')
+      ? (messages = [record('left', 'git status')], chatExtra = { state: 'Working', queued: [queuedNow('git status')] }, route.fallback()) : route.fallback()
+    await page.route('**/mobile/api/chat?*', freshRead)
+    await page.locator('.failed-message').getByRole('button', { name: 'Retry', exact: true }).click()
+    await pendingGone()
+    await page.unroute('**/mobile/api/chat?*', freshRead)
+    assert.equal(lostSends, sendsBefore, 'Retry must not send a command that waits in the queue')
+
     // A Retry after a server error counts equal prompts again when it loses its reply: the copy that came in between
     // is not the retried one.
     await start()

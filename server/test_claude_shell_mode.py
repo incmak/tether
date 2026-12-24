@@ -348,7 +348,9 @@ class ClaudeShellTranscriptTests(unittest.TestCase):
             entry = {'id': '%1800', 'agent': 'claude', 'thread': 'shell-thread', 'transcript': str(path)}
             for message, content, queued in (('!echo hi', 'echo hi', True), ('! echo hi', 'echo hi', True),
                                              ('!! echo hi', '! echo hi', True), ('!echo hi', 'echo bye', False),
-                                             ('echo hi', '!echo hi', False), ('!! echo hi', 'echo hi', False)):
+                                             ('echo hi', '!echo hi', False), ('!! echo hi', 'echo hi', False),
+                                             ("!printf 'a\tb'", "printf 'a    b'", True), ("!printf 'a\tb'", "printf 'a\tb'", True),
+                                             ('!', ' ', False), ('! ', ' ', False)):
                 with self.subTest(message=message, content=content):
                     path.write_text('')
                     anchor = injected_prompts.anchor(entry)

@@ -7437,7 +7437,8 @@ def _confirm_transcript(entry, message, anchor, *, allow_queue=False, budget=5):
                                 text = _claude_queue_enqueue(record)
                                 queued = text is not None
                                 # Claude queues a "!" command without its first "!" (live 2.1.358, B1627).
-                                if queued and message.startswith('!') and text.strip() == message[1:].strip():
+                                if (queued and message.startswith('!') and text.strip()
+                                        and text.strip() in (message[1:].strip(), expected[1:].strip())):
                                     return 'queued'
                             else:
                                 text = _transcript_prompt(entry['agent'], record)

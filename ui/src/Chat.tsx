@@ -303,6 +303,17 @@ function codexSendEvidence(data: ChatData | undefined, text: string) {
 const isWaiting = (item: Pending) => !item.terminal && !item.failed && item.deliveryUnknown === undefined && item.checkUntil === undefined
 
 const changedThread = (item: Pending, data: ChatData) => item.thread != null && item.thread !== data.thread
+// /clear and a pane's first prompt begin a new transcript, so an old count cannot apply there.
+const seenIn = (item: Pending, data: ChatData) => item.thread !== undefined && item.thread !== (data.thread ?? null) ? 0 : item.seen
+// "! ls" and "!ls" are the same send. "!! ls" is not.
+const sameSend = (a: string, b: string) => a.replace(/^!\s*/, '!') === b.replace(/^!\s*/, '!')
+
+/** The bubble of the `!` command that runs now. It left the queue, and the transcript gets it at the end. */
+function runningShell(command: string | undefined, list: Pending[]) {
+  if (command === undefined) return
+  const key = squash(command).slice(0, 40)
+  return list.find(item => !item.failed && item.text.trim().startsWith('!') && squash(item.text.trim().slice(1)).slice(0, 40) === key)
+}
 
 // The server puts this note before the first prompt after a `!cd` (shell_log.py).
 const FOLDER_NOTE = /^\[Working directory changed to .+? Run commands and resolve relative paths there\.\] /
@@ -320,16 +331,30 @@ function arrivals(data: ChatData, item: Pick<Pending, 'text' | 'key'>, since: nu
     if (slashCommand(item.key)) return text.includes(key)
     return item.key.length < 80 ? text === key : text.startsWith(key)
   })
-  return recent.length + (data.queued ?? []).filter(entry =>
-    matchQueued([{ ...entry, text: entry.text.replace(FOLDER_NOTE, ''), prefix: entry.prefix?.replace(FOLDER_NOTE, '') }], [item]).matches[0]).length
+  return recent.length + (data.queued ?? []).filter(entry => matchQueued([entry], [item]).matches[0]).length
+}
+
+/** The sends that this chat read does not show in the transcript or as the running command. The list can be older than the read (B1627). */
+function notInChat(list: Pending[], data: ChatData) {
+  const running = runningShell(data.bang?.command, list)
+  return list.filter(item => !item.terminal && item !== running && !(isWaiting(item) && (item.sentAt !== undefined
+    ? arrivals({ ...data, queued: [] }, item, item.sentAt) > item.seen
+    : matches(data.messages, item.key, imagesOnly(item.text)) > seenIn(item, data))))
+}
+
+/** The agent's queue without the entries that these sends put there. */
+function queueWithout(data: ChatData, list: Pending[]) {
+  const entries = (data.queued ?? []).map(entry => ({ ...entry, text: entry.text.replace(FOLDER_NOTE, ''), prefix: entry.prefix?.replace(FOLDER_NOTE, '') }))
+  return foreignQueued(entries, list.filter(item => isWaiting(item) && !changedThread(item, data)))
 }
 
 /** What a lost reply is checked against: `sentAt`, the time to count copies from, and `seen`, the copies from then on that
  *  are not this send. An equal prompt that is still on its way can enter the chat with a time before this send, so the
  *  count starts before the oldest one. The check then counts the same copies again (afterTranscript). */
-function deliveryBaseline(data: ChatData | undefined, item: Pick<Pending, 'text' | 'key'>, sentAt: number, waiting: Pending[], others: Pending[]) {
-  const equal = others.filter(other => other.key === item.key)
-  const foreign = foreignQueued(data?.queued ?? [], waiting)
+function deliveryBaseline(data: ChatData | undefined, item: Pick<Pending, 'text' | 'key'>, sentAt: number, others: Pending[]) {
+  const open = data ? notInChat(others, data) : others.filter(other => !other.terminal)
+  const equal = open.filter(other => sameSend(other.key, item.key))
+  const foreign = data ? queueWithout(data, open) : []
   const clock = serverNow() - Date.now()
   const times = [...equal.map(other => other.sentAt ?? other.at + clock - COPY_MARGIN),
     ...foreign.filter(entry => matchQueued([entry], [item]).matches[0] && entry.time).map(entry => Date.parse(entry.time!) - COPY_MARGIN)]
@@ -349,12 +374,11 @@ function antigravityReceipts(item: Pending, data: ChatData) {
 function afterTranscript(item: Pending, data: ChatData, all: Pending[]): Pending | null {
   const images = codexSendEvidence(data, item.text)
   if ((images || item.recoveredImageText) && changedThread(item, data)) return item
-  // /clear and a pane's first prompt begin a new transcript, so its old count cannot apply there.
-  const seen = item.thread !== undefined && item.thread !== (data.thread ?? null) ? 0 : item.seen
+  const seen = seenIn(item, data)
   // After a lost reply, only this chat counts, from the time that deliveryBaseline chose (B1625).
   // Claude queues "!ls" and "ls" as the same text, so an entry of another waiting send does not count (B1627).
   if (item.sentAt !== undefined && !images) {
-    const queued = foreignQueued(data.queued ?? [], all.filter(other => other.key !== item.key && isWaiting(other)))
+    const queued = queueWithout(data, notInChat(all, data).filter(other => other !== item && !sameSend(other.key, item.key)))
     return !changedThread(item, data) && arrivals({ ...data, queued }, item, item.sentAt) > item.seen ? null : item
   }
   if ((images?.complete ?? matches(data.messages, item.key, imagesOnly(item.text))) > seen) return null
@@ -1081,8 +1105,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const [pending, setPendingState] = useState<Pending[]>(() => pendingByPane.get(pane.id) ?? [])
   // A running `!` command shows in the thread with its live output, so its queued bubble is hidden.
   const bang = activePane.agent === 'claude' ? data?.bang : undefined
-  const bangKey = bang ? squash(bang.command).slice(0, 40) : ''
-  const bangItem = bang ? pending.find(item => !item.failed && item.text.trim().startsWith('!') && squash(item.text.trim().slice(1)).slice(0, 40) === bangKey) : undefined
+  const bangItem = runningShell(bang?.command, pending)
   const notes = pending.filter(item => item.terminal)
   const newestNote = notes[notes.length - 1]
   const noteVerb = (items: Pending[]) => items.some(item => item.terminal?.unconfirmed) ? 'sent to' : 'ran in'
@@ -1512,7 +1535,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     const thread = retryOf?.thread ?? woke ?? data?.thread ?? null
     // Equal prompts that are on their way or already here must not count as this one. The server clock is known to about a second.
     const baseline = retryOf?.sentAt !== undefined ? { sentAt: retryOf.sentAt, seen: retryOf.seen }
-      : deliveryBaseline(fresh, { text, key }, serverNow() - 2000, localWaiting, queued.filter(item => item.id !== retryOf?.id))
+      : deliveryBaseline(fresh, { text, key }, serverNow() - 2000, pending.filter(item => item !== bangItem && item.id !== retryOf?.id))
     const accepted = await write('message', { session: pane.id, thread, message: text, ...(activePane.agent === 'shell' ? { mode: 'shell' } : {}) })
     const failure = lastFailure.current
     const deliveryUnknown = activePane.agent === 'antigravity' && failure instanceof ApiError ? failure.deliveryUnknown : undefined
