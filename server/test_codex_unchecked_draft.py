@@ -79,8 +79,8 @@ class UncheckedVersionTest(Quiet):
                     self.assertFalse(error.pasted)
                     self.assertIn(f'did not paste this message, because it has not checked how {label} draws', str(error))
 
-    def test_a_short_pane_that_shows_the_wrap_width_still_checks_the_tail(self):
-        # In a 22-row pane Codex keeps a margin column for its scroll marks, so Tether knows the width on every version.
+    def test_a_box_whose_rule_shows_the_wrap_width_still_checks_the_tail(self):
+        # This capture has no footer below the closing rule, so the rule gives Tether the width on every version.
         # The tail matches, Enter goes once, and only the transcript confirms it (none here).
         name = 'scrolled-60'
         for version in self.VERSIONS:
@@ -126,6 +126,27 @@ class UncheckedVersionTest(Quiet):
         error = self.refuse('0.181.0', f'{PICTURE} Reply with OK.', run)
         self.assertTrue(run.pasted)
         self.assertIn('Codex 0.181.0', str(error))
+
+    def test_a_resize_before_the_paste_predicts_with_the_new_width(self):
+        # Tether resizes a small pane whose input box is hidden, then reads it again (review r1 of B1181).
+        fits_120 = 'Reply with OK, and please add nothing else.'  # Two rows at 30 columns.
+        wraps_60 = 'Reply with the single word OK. This sentence only makes the message wrap here.'
+        cases = ((30, 120, 'two-rows-120', fits_120, True), (160, 60, 'three-rows-60', wraps_60, False))
+        for before, after, name, message, sent in cases:
+            run = Pane('A clipped panel\nNo input marker\n', before, with_rows(name, [message]))
+
+            def resize(_run, run=run, name=name, after=after):
+                run.screen, run.width = empty(name), after
+
+            with self.subTest(before=before, after=after), \
+                    patch.object(terminal_input, 'small_pane_reason', return_value='small'), \
+                    patch.object(terminal_input.window_size, 'apply', side_effect=resize) as apply:
+                if sent:
+                    terminal_input.submit(dict(CODEX, agent_version='0.181.0'), message, run)
+                else:
+                    self.assertFalse(self.refuse('0.181.0', message, run).pasted)
+                apply.assert_called_once()
+                self.assertEqual((run.pasted, run.keys.count('Enter')), (sent, int(sent)))
 
     def test_without_a_pane_width_the_check_after_the_paste_decides(self):
         message = OLD_MESSAGES['two-rows-120']

@@ -5162,7 +5162,7 @@ class _DraftRows(list):
         self.blank_rows = False  # set for Codex by _captured_draft
         self.height = height
         self.width = width
-        self.pane_width = None  # set for Codex by prompt_draft
+        self.pane_width = None  # set for Codex by _captured_draft, from the capture that shows these rows
         self.scrolled = scrolled
         self.exact_codex_wrap = exact_codex_wrap
         self.claude_wrap = claude_wrap
@@ -5254,12 +5254,9 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
         styled = capture(entry, run, styled=True, join_wrapped=True)
     else:
         styled = capture(entry, run, styled=True)
-    draft = _captured_draft(entry, run, styled, read_only=read_only, verified_box=verified_box, raw_codex=raw_codex,
-                            busy_ok=busy_ok, _size_retry=_size_retry, width=width, exact_codex_wrap=exact_codex_wrap,
-                            known_box=_known_box, idle_facts=_idle_facts, pane_width=pane_width)
-    if isinstance(draft, _DraftRows) and pane_width is not None:
-        draft.pane_width = pane_width
-    return draft
+    return _captured_draft(entry, run, styled, read_only=read_only, verified_box=verified_box, raw_codex=raw_codex,
+                           busy_ok=busy_ok, _size_retry=_size_retry, width=width, exact_codex_wrap=exact_codex_wrap,
+                           known_box=_known_box, idle_facts=_idle_facts, pane_width=pane_width)
 
 
 def _input_draft_complete(agent, rows):
@@ -5469,6 +5466,7 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
                               scrolled=scrolled, exact_codex_wrap=exact_codex_wrap,
                               scroll_margin=scroll_margin, agent=agent, shell=shell)
     rows.blank_rows = agent == 'codex' and codex_blank_only(lines, start, end)
+    rows.pane_width = pane_width
     return rows
 
 
@@ -7064,7 +7062,7 @@ def tracked_tether_delivery(entry, text, label, kind, *, tabs=None, sender=None,
                 else:
                     if pasted and isinstance(exc, DraftUnverified):
                         # The pointer may still sit in the draft, and it now names a missing file.
-                        raise DraftUnverified(stale_pointer=True, unchecked=exc.unchecked) from exc
+                        raise DraftUnverified(stale_pointer=True, unchecked=exc.unchecked) from (exc.__cause__ or exc)
         raise
 
 
@@ -7831,7 +7829,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         raise
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         if unchecked is not None and isinstance(exc, DraftUnverified) and exc.plain:
-            raise DraftUnverified(unchecked=unchecked) from exc
+            raise DraftUnverified(unchecked=unchecked) from exc.__cause__  # The send log shows one cause.
         # After agy's Enter there is no note: a prompt's failure is DeliveryUnknown (UnconfirmedDelivery), and a
         # command (entered) may have run. Other failures read the box and report what is there, with no key (B1038).
         if agent == 'antigravity' and pasted and not entered:

@@ -1142,9 +1142,6 @@ class SubmitTimingTests(unittest.TestCase):
                          'Review it in the tab and press Enter to send.' + note)
         self.assertNotIsInstance(caught.exception, terminal.DraftError)
         cause = caught.exception.__cause__
-        if note:  # B1181: the error that names the Codex version wraps the plain one.
-            self.assertIs(type(cause), terminal.DraftUnverified)
-            cause = cause.__cause__
         self.assertIsInstance(cause, RuntimeError)
         self.assertEqual(str(cause), original_error)
         self.assertAlmostEqual(self.clock.now, terminal.PASTE_BUDGET)
