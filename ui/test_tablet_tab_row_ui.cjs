@@ -246,7 +246,10 @@ test('the tablet menus stay exposed, and Recent and tab fit use the saved device
       const strip = page.locator('.recent-tabs-row')
       await show(strip)
       assert.equal(await recent.getAttribute('aria-expanded'), 'true')
-      assert.ok((await strip.locator('.recent-open').first().boundingBox()).height >= 44)
+      // The strip uses the tab size of the shared row: 34 px high in a 40 px row.
+      assert.equal((await strip.boundingBox()).height, 40)
+      const recentTab = await strip.locator('.workspace-tab-cell').first().boundingBox()
+      assert.ok(recentTab.width >= 44 && recentTab.height === 34, JSON.stringify(recentTab))
       await strip.getByRole('button', { name: /^Lead integration reviews/ }).tap()
       await show(page.locator('.chat-panel[data-pane="%1"]'))
       await shot(page, `recent-strip-${label}`)
@@ -295,7 +298,7 @@ test('the tablet shows recent chips at once in Tab row mode and opens them by to
   await show(toolbar)
   assert.equal(await page.locator('.recent-tabs-row').count(), 0)
   const chip = toolbar.locator('.recent-chip').filter({ hasText: 'Draft the weekly plan' })
-  const remove = chip.getByRole('button', { name: 'Remove Draft the weekly plan from recent tabs' })
+  const remove = chip.getByRole('button', { name: 'Close or remove Draft the weekly plan' })
   assert.equal((await chip.boundingBox()).height, 34)
   assert.deepEqual(await remove.evaluate(node => {
     const { opacity, pointerEvents } = getComputedStyle(node)
@@ -307,6 +310,7 @@ test('the tablet shows recent chips at once in Tab row mode and opens them by to
   const chat = page.locator('.tablet-shell .chat-panel[data-pane="%1"]')
   await show(chat)
   await remove.tap()
+  await page.getByRole('dialog').getByRole('button', { name: 'Remove from recent' }).tap()
   await chip.waitFor({ state: 'detached' })
   assert.equal(await chat.isVisible(), true)
   assert.equal(await tab(row, '%1').getAttribute('aria-selected'), 'true')

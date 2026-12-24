@@ -42,7 +42,7 @@ async function open(browser, width, height, stored = {}) {
   const context = await browser.newContext({ serviceWorkers: 'block', hasTouch: width < 900, viewport: { width, height } })
   const page = await context.newPage()
   page.setDefaultTimeout(10000)
-  const errors = [], net = { thumbs: [], raw: [], live: new Set(), most: 0, stopped: 0, hold: false, held: [], places: null, sessions: [], layouts: [], posts: [], listDelay: 0 }
+  const errors = [], net = { thumbs: [], raw: [], live: new Set(), stopped: 0, hold: false, held: [], places: null, sessions: [], layouts: [], posts: [], listDelay: 0 }
   const tree = structuredClone(FOLDERS), trash = new Map()
   net.tree = tree
   const parentOf = at => at.slice(0, at.lastIndexOf('/')), nameOf = at => at.slice(at.lastIndexOf('/') + 1)
@@ -99,7 +99,7 @@ async function open(browser, width, height, stored = {}) {
         net.thumbs.push(asked)
         // photo_001 stands for a kind the server cannot resize.
         if (asked.endsWith('photo_001.png')) return route.fulfill({ status: 415, json: { error: 'No thumbnail.' } })
-        net.live.add(request.url()); net.most = Math.max(net.most, net.live.size)
+        net.live.add(request.url())
         const answer = () => { if (net.live.delete(request.url())) return route.fulfill({ contentType: 'image/webp', body: PNG }).catch(() => {}) }
         if (net.hold) net.held.push(answer); else setTimeout(answer, 15)
         return
@@ -140,7 +140,12 @@ async function thumbnails(browser) {
   await page.waitForTimeout(300)
   const asked = net.thumbs.filter(behind).length
   assert(asked <= 4, `no new grid thumbnails start while the full view is open, saw ${asked}`)
-  net.most = 0
+  // Count in the page: a stopped request can be reported here only after the next one starts.
+  await page.evaluate(() => {
+    window.mostThumbs = 0
+    new MutationObserver(() => { window.mostThumbs = Math.max(window.mostThumbs, [...document.querySelectorAll('.fx-thumb img[src]')].filter(img => !img.complete).length) })
+      .observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['src'] })
+  })
   await page.keyboard.press('Escape')
   await page.locator('dialog[open]').waitFor({ state: 'detached' })
   await settle(() => page.locator('.fx-tile').nth(5).locator('img').evaluate(img => img.complete && img.naturalWidth > 0), 'they start again after it closes')
@@ -150,7 +155,8 @@ async function thumbnails(browser) {
   assert(!net.thumbs.includes('~/pics/photo_119.png'))
   await page.locator('.fx-tile').last().scrollIntoViewIfNeeded()
   await settle(() => net.thumbs.includes('~/pics/photo_119.png'), 'scrolling loads the rest')
-  assert(net.most > 0 && net.most <= 4, `at most 4 at once, saw ${net.most}`)
+  const most = await page.evaluate(() => window.mostThumbs)
+  assert(most > 0 && most <= 4, `at most 4 at once, saw ${most}`)
   await shot('grid')
   assert.deepEqual(errors, [])
   await context.close()

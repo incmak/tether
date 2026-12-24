@@ -175,9 +175,11 @@ async function main() {
     await check('recent toolbar End', async () => {
       await open(1280, '&recent')
       const chips = page.locator(`${toolbar} .recent-open`)
-      await chips.nth(panes.length - 1).waitFor()
+      // The strip lists every open tab, so its last chip comes after those of this stack.
+      await chips.nth(panes.length).waitFor()
+      const last = await chips.count() - 1
       assert.ok(await page.locator(toolbar).evaluate(strip => strip.scrollWidth > strip.clientWidth), 'recent toolbar must overflow')
-      await press(toolbar, chips.nth(panes.length - 2), chips.nth(panes.length - 1), 'End', 'right')
+      await press(toolbar, chips.nth(last - 1), chips.nth(last), 'End', 'right')
     })
 
     // The same keys on the phone header strip (a hardware keyboard on a phone or small tablet). No cell wraps a tab there.

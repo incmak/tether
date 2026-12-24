@@ -99,6 +99,7 @@ async function main() {
     await page.addInitScript(() => {
       if ('serviceWorker' in navigator) navigator.serviceWorker.register = () => Promise.reject(new Error('off'))
       localStorage.clear()
+      sessionStorage.clear()  // each window keeps its open chat here (B1216)
       indexedDB.deleteDatabase('tether-prefs')
       localStorage.setItem('tmux-chat.prefs.synced', '1')
       localStorage.setItem('tmux-chat.prefs.v1', JSON.stringify({ theme: 'light', voiceOff: true, voiceSound: false, selected: '%1' }))

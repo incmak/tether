@@ -934,7 +934,7 @@ test('Reminders in Chromium', async t => {
       const { page, sheet } = await open(t, browser, origin, { width, height: 800 }, {
         now, zone, browserZone, records: edit ? [item] : [],
       })
-      await sheet.getByText(`Times are in UTC-05:00 (${zone})`, { exact: false }).waitFor()
+      await sheet.getByTitle(`Times are in UTC-05:00 (${zone})`, { exact: true }).waitFor()
       for (const endpoint of ['resolve', action]) {
         await page.route(`**${API}reminders/${endpoint}`, route => route.abort('internetdisconnected'))
       }
@@ -1223,7 +1223,7 @@ test('Reminders in Chromium', async t => {
     const { sheet } = await open(t, browser, origin, phone, { records: [set], panes: [PANE], sessionsGate, go: '?go=reminders&reminder=R5' })
     const row = sheet.getByRole('listitem').filter({ hasText: set.text })
     await row.and(sheet.locator('.reminder-row.focused')).waitFor()
-    assert.equal(await row.locator('.reminder-links').count(), 0)
+    assert.equal(await row.locator('.reminder-links > *').count(), 0)
     release()
     await button(row, PANE.pane_name).waitFor()
     assert.equal(await button(row, 'Start a tab').count(), 0)
@@ -1259,7 +1259,7 @@ test('Reminders in Chromium', async t => {
       const { page, sheet, releasePrefsSave } = await open(t, browser, origin, { width, height: 800 }, {
         now, zone, holdPrefsSave: width === 320, wallTimes: { [when]: ['2026-03-08T14:00:00Z', -14400] },
       })
-      await sheet.getByText(/Times are in UTC-05:00 \(America\/New_York\)/).waitFor()
+      await sheet.getByTitle('Times are in UTC-05:00 (America/New_York)', { exact: true }).waitFor()
       releasePrefsSave()
       await sheet.getByRole('textbox', { name: 'Remind me to' }).fill('Check the rollout')
       await sheet.getByRole('textbox', { name: 'When (UTC-05:00)' }).fill('tomorrow 10:00')
@@ -1279,7 +1279,7 @@ test('Reminders in Chromium', async t => {
     const field = sheet.getByRole('textbox', { name: /^When/ })
     const save = button(sheet, 'Add reminder')
     const resolve = '**/mobile/api/reminders/resolve'
-    await sheet.getByText(/Times are in .*America\/Havana/).waitFor()
+    await sheet.getByTitle(/Times are in .*America\/Havana/).waitFor()
     await page.route(resolve, route => route.fulfill({ status: 503, json: { error: 'Time check unavailable' } }), { times: 1 })
     await sheet.getByRole('textbox', { name: 'Remind me to' }).fill('Havana fixture reminder')
     await field.fill('2026-11-01 01:30')

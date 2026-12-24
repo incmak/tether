@@ -16,6 +16,7 @@ const fixture = {
   reminders: emptyApiFixtures.reminders,
   undo: emptyApiFixtures.undo,
   sessions: { default_thread: null, sessions: panes, groups: { $1: [{ id: 'g1', name: 'Audio stack', project: '' }] } },
+  chat: { messages: [], state: 'Idle', busy: false, earlier: 0, writable: true, approval: null },
   footer: { observed: false, notices: [] },
   subagents: { main: { model: null, context: null, title: null }, agents: [], tasks: [] },
   catalog: { commands: [], plugins: [], mcp: [], note: '' }, 'codex-runs': { pane: '', running: 0, runs: [] },

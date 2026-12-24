@@ -46,7 +46,7 @@ const filesCommands = [
 const workspaceCommands = [
   ['Home', 'Alt H'], ['Split right', 'Ctrl \\'], ['Grid of four', 'Ctrl Shift \\'], ['Terminal view of the focused pane', 'Alt T'],
   ['Show the terminal panel', 'Ctrl .'], ['Show the changes panel', ''], ['Show the browser panel', ''], ['Show the files panel', ''],
-  ['Side chat: fork this chat beside it', 'Ctrl ;'], ['Show background tasks', ''],
+  ['Show file manager', ''], ['Side chat: fork this chat beside it', 'Ctrl ;'], ['Show background tasks', ''],
   ['New session', 'Alt N'], ['Hide the sidebar', 'Ctrl B'], ['Show recent tabs', ''], ['Back', 'Alt ←'], ['Keyboard shortcuts', 'Ctrl /'], ['Undo history', ''],
   ['Save this layout…', ''], ['Saved layouts', ''],
   ['Make a layout', 'Alt L'], ['Restore the default layout', 'Alt Shift L'], ['Plan usage', ''], ['Backlog', 'Alt B'],

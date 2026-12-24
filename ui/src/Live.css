@@ -106,12 +106,19 @@
 .live-problem { font-size: 14px; color: var(--error); }
 /* Errors need room, while the live status still announces an active or recovering call. */
 .live-center:has(.live-problem) .live-orb { --orb: min(24cqw, 14cqh, 96px); }
+.live[data-asking="true"] .live-center:has(.live-problem) .live-orb { --orb: 10cqh; }
 @container live (max-height: 560px) { .live-center:has(.live-problem) .live-orb { display: none; } }
 .live[data-asking="true"] .live-said:not([data-small="true"]), .live[data-asking="true"] .live-reply:not([data-long="true"]) { font-size: clamp(18px, 6cqw, 23px); }
 @keyframes live-in { from { opacity: 0; transform: translateY(.35em); } to { opacity: 1; transform: none; } }
 
 /* Approval: a solid card, so its words stay readable over the light. */
 .live-approval { position: relative; z-index: 4; display: flex; flex-direction: column; gap: 4px; justify-self: center; width: min(100%, 30em); max-height: 58cqh; padding: 14px; border-radius: 18px; border: 1px solid var(--line); background: var(--surface); }
+/* With a voice error, keep room for the header, the voice shape (10cqh), the status, the error and the controls. */
+.live[data-asking="true"]:has(.live-problem) .live-approval { max-height: min(58cqh, 92cqh - 324px); }
+@container live (max-height: 560px) {
+  .live[data-asking="true"]:has(.live-problem) .live-approval { max-height: calc(100cqh - 324px); }
+  .live[data-asking="true"]:has(.live-problem) .live-approval small:not([data-only]) { display: none; }
+}
 .live-approval h4 { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin: 0; font-size: 16px; font-weight: 600; white-space: nowrap; }
 .live-approval h4 span { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 13px; font-weight: 400; color: var(--muted); }
 .live-approval p { flex: 0 1 auto; min-height: 1.35em; margin: 0; overflow-y: auto; overscroll-behavior: contain; font-size: 15px; line-height: 1.35; overflow-wrap: anywhere; }
@@ -206,7 +213,11 @@
   .live-center:has(.live-problem) .live-status { font-size: 12px; line-height: 1.25; }
   .live-problem { font-size: 13px; line-height: 1.25; }
   .live[data-asking="true"] .live-center .live-orb { display: none; }
-  .live[data-asking="true"] .live-approval { max-height: calc(100cqh - 220px); }
+  .live[data-asking="true"] .live-approval { max-height: calc(100cqh - 228px); }
+  /* A voice error takes two more lines above the card. */
+  .live[data-asking="true"]:has(.live-problem) .live-approval { max-height: calc(100cqh - 268px); padding-block: 8px; }
+  .live[data-asking="true"]:has(.live-problem) .live-row { margin-top: 4px; }
+  .live-approval p { line-height: 1.3; }
   .live[data-asking="true"] .live-approval small { display: none; }
   .live-window .live-stage { gap: 6px; }
   .live-window .live-center .live-orb { --orb: 72px; }
@@ -221,6 +232,13 @@
   .live .live-round { width: 44px; height: 44px; }
   .live .live-controls { --live-ctl-h: 48px; gap: 8px; }
   .live .live-ctl { gap: 2px; font-size: 11px; }
+}
+/* Too short for the answers under the text (a phone on its side): the buttons, or the hint of a card without them, go beside it. */
+@container live (max-height: 380px) {
+  .live-approval { display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) auto; column-gap: 12px; }
+  .live-approval :is(.live-row, small) { grid-area: 1 / 2 / -1 / -1; align-self: center; }
+  .live[data-asking="true"] .live-approval .live-row { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 1fr; margin-top: 0; }
+  .live-row button { padding-inline: 12px; }
 }
 
 /* Resize: thin strips on each edge and corner, plus a visible, focusable grip at the bottom right. */

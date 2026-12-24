@@ -182,7 +182,8 @@ async function main() {
     await page.goto(`${origin}/mobile/chat/?session=%2521`)
     await page.locator('#attention').waitFor()
 
-    // Keep the selected option through a new instance of the same prompt, then send the new instance ID.
+    // A poll of the same request keeps the choice. A new request ID clears it, also with the same text, so a choice
+    // made for one request never answers the next one (B1363).
     const update = async value => {
       approval = value
       await page.evaluate(value => updateApproval(value), approval)
@@ -192,8 +193,12 @@ async function main() {
     const no = page.locator('#approval').getByRole('radio', { name: '2. No' })
     const submit = page.locator('#approval-submit')
     await no.check()
+    await update({ ...approval })
+    assert.equal(await no.isChecked(), true, 'the next poll of the same request keeps the choice')
     await update({ ...approval, id: 'instance-2' })
-    assert.equal(await no.isChecked(), true, 'same approval text keeps the chosen option')
+    assert.equal(await no.isChecked(), false, 'a new request with the same text clears the choice')
+    assert.equal(await submit.isDisabled(), true)
+    await no.check()
     const [approved] = await Promise.all([
       page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname === '/mobile/api/approval'),
       submit.click(),
@@ -204,7 +209,7 @@ async function main() {
     await update({ ...approval, id: 'instance-3', text_id: 'text-2', text: 'Bash command\n  git diff --stat\nDo you want to proceed?' })
     assert.equal(await no.isChecked(), false, 'different approval text clears the choice')
     assert.equal(await submit.isDisabled(), true)
-    console.log('Legacy approval card: same text keeps the selection and posts the new instance; different text clears the selection.')
+    console.log('Legacy approval card: the same request keeps the selection; a new request clears it and posts its own ID.')
 
     // B1360 r1 #4: agy draws the same MCP chooser for each call of a tool. Cards from the server code: a choice made on
     // the first call stays through the next poll of that call, and the next call starts with no choice.

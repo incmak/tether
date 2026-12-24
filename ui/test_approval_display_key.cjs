@@ -58,6 +58,7 @@ function approvalDock() {
         const state = harness()
         const { ChoiceDock } = load('src/Dock.tsx', {
           react: state.hooks, './VoiceField': { VoiceField }, './rovingRows': load('src/rovingRows.ts', { react: state.hooks }),
+          './answerPress': load('src/answerPress.ts', {}),
           './api': load('src/api.ts', {}),
         })
         mounted = props => state.render(ChoiceDock, props)
@@ -71,7 +72,7 @@ function approvalDock() {
   }
 }
 
-test('approval cards preserve local state by text and submit the latest instance', async t => {
+test('approval cards keep local state for one request and submit its ID', async t => {
   const pane = { id: '%fixture', label: 'Fixture chat', dir: '/work', agent: 'claude', state: 'Approval', thread: 'conversation', writable: true }
   const chatData = { ...pane, session: pane.id, messages: [], busy: false, earlier: 0, limit: 40 }
   // The plan chooser shape from server/test_plan_review.py.
@@ -139,9 +140,13 @@ test('approval cards preserve local state by text and submit the latest instance
     }
     const feedback = 'Keep the existing command flags.'
     dock.feedback(render()).props.onChange({ target: { value: feedback } })
+    data = { ...data, approval: { ...data.approval, selected: 1 } }
+    assert.equal(dock.feedback(render()).props.value, feedback, 'the next poll of the same request keeps its feedback')
+    // B1363: an answer belongs to one request. A new request ID starts a new card, also with the same text.
     data = { ...data, approval: { ...data.approval, id: 'instance-2' } }
+    assert.equal(dock.feedback(render()).props.value, '', 'a new request starts with empty feedback')
+    dock.feedback(render()).props.onChange({ target: { value: feedback } })
     const card = render()
-    assert.equal(dock.feedback(card).props.value, feedback, 'a new instance of the same plan keeps its feedback')
     button(card, 'No, keep planning').props.onClick()
     await flush()
     assert.deepEqual(writes, [{ path: 'approval', body: { session: pane.id, thread: pane.thread, approval: 'instance-2', choice: 3, feedback, holdEpoch: undefined } }])
@@ -173,15 +178,17 @@ test('approval cards preserve local state by text and submit the latest instance
       options: [{ id: 1, text: 'Yes', selected: true }, { id: 2, text: 'No' }],
     } }
     const card = () => dock.render(find(render(), node => node.type === dock.component))
-    const first = card()
-    const no = button(first, 'No')
-    const options = find(first, node => node.props?.className === 'choice-options')
-    options.props.onFocus({ target: { closest: () => ({ getAttribute: () => no.props['data-row'] }) }, currentTarget: { contains: () => true } })
+    const focusNo = () => {
+      const shown = card(), no = button(shown, 'No')
+      find(shown, node => node.props?.className === 'choice-options').props.onFocus(
+        { target: { closest: () => ({ getAttribute: () => no.props['data-row'] }) }, currentTarget: { contains: () => true } })
+    }
+    focusNo()
     assert.equal(button(card(), 'No').props.tabIndex, 0)
     data = { ...data, approval: { ...data.approval, id: 'instance-2' } }
-    const refreshed = button(card(), 'No')
-    assert.equal(refreshed.props.tabIndex, 0, 'a new instance of the same command keeps the tab stop')
-    refreshed.props.onClick()
+    assert.equal(button(card(), 'Yes').props.tabIndex, 0, 'a new request starts at its selected option (B1363)')
+    focusNo()
+    button(card(), 'No').props.onClick()
     await flush()
     assert.deepEqual(writes, [{ path: 'approval', body: { session: pane.id, thread: pane.thread, approval: 'instance-2', choice: 2, feedback: undefined, holdEpoch: undefined } }])
 

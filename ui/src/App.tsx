@@ -1419,15 +1419,17 @@ function App() {
     onOpen: openPane, onRemove: askRemoveRecent, source: paneSource,
   } : null
   const removeFromRecent = (id: string) => {
-    const list = recentTabs?.panes ?? []
-    const idx = list.findIndex(item => item.id === id)
-    const nextId = idx >= 0 ? (list[idx + 1]?.id ?? list[idx - 1]?.id) : undefined
+    // Read the chips on screen: Tab row mode has its own group, which leaves out tabs the row already shows.
+    const recentStrip = () => document.querySelector<HTMLElement>('#recent-tabs, .recent-inline:not([data-cramped="true"]) > .recent-tabs')
+    const list = [...recentStrip()?.querySelectorAll<HTMLElement>('.recent-open') ?? []].map(chip => chip.dataset.recentPane)
+    const idx = list.indexOf(id)
+    const nextId = idx >= 0 ? (list[idx + 1] ?? list[idx - 1]) : undefined
     update(current => ({
       recentTabs: removeRecent(current.recentTabs, id),
       recentDismissed: dismissRecent(current.recentDismissed, id, paneThreads),
     }))
     requestAnimationFrame(() => {
-      const stripEl = document.getElementById('recent-tabs')
+      const stripEl = recentStrip()
       const recentToggle = document.querySelector<HTMLButtonElement>('.recent-picker-toggle')
       if (stripEl) {
         const nextBtn = nextId ? stripEl.querySelector<HTMLButtonElement>(`.recent-open[data-recent-pane="${CSS.escape(nextId)}"]`) : null
