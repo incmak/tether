@@ -300,6 +300,8 @@ function codexSendEvidence(data: ChatData | undefined, text: string) {
   return { complete, imageOnly, rest }
 }
 
+const isWaiting = (item: Pending) => !item.terminal && !item.failed && item.deliveryUnknown === undefined && item.checkUntil === undefined
+
 const changedThread = (item: Pending, data: ChatData) => item.thread != null && item.thread !== data.thread
 
 // The server puts this note before the first prompt after a `!cd` (shell_log.py).
@@ -344,13 +346,17 @@ function antigravityReceipts(item: Pending, data: ChatData) {
     && /(?:Z|[+-]\d{2}:\d{2})$/.test(message.time) && Date.parse(message.time) >= since * 1000).map(message => message.id)
 }
 
-function afterTranscript(item: Pending, data: ChatData): Pending | null {
+function afterTranscript(item: Pending, data: ChatData, all: Pending[]): Pending | null {
   const images = codexSendEvidence(data, item.text)
   if ((images || item.recoveredImageText) && changedThread(item, data)) return item
   // /clear and a pane's first prompt begin a new transcript, so its old count cannot apply there.
   const seen = item.thread !== undefined && item.thread !== (data.thread ?? null) ? 0 : item.seen
   // After a lost reply, only this chat counts, from the time that deliveryBaseline chose (B1625).
-  if (item.sentAt !== undefined && !images) return !changedThread(item, data) && arrivals(data, item, item.sentAt) > item.seen ? null : item
+  // Claude queues "!ls" and "ls" as the same text, so an entry of another waiting send does not count (B1627).
+  if (item.sentAt !== undefined && !images) {
+    const queued = foreignQueued(data.queued ?? [], all.filter(other => other.key !== item.key && isWaiting(other)))
+    return !changedThread(item, data) && arrivals({ ...data, queued }, item, item.sentAt) > item.seen ? null : item
+  }
   if ((images?.complete ?? matches(data.messages, item.key, imagesOnly(item.text))) > seen) return null
   if (!images || images.imageOnly <= (item.imagesSeen ?? 0) || (data.state === 'Working' && keepPending(item))) return item
   // Older Codex versions could take an image from a combined paste and drop the prose.
@@ -360,8 +366,8 @@ function afterTranscript(item: Pending, data: ChatData): Pending | null {
 }
 
 /** B1625: what a chat read says about a send whose reply was lost. The same item means the check is not finished. */
-function afterDeliveryCheck(item: Pending, data: ChatData): Pending | null {
-  const next = afterTranscript(item, data)
+function afterDeliveryCheck(item: Pending, data: ChatData, all: Pending[]): Pending | null {
+  const next = afterTranscript(item, data, all)
   if (next !== item) return next && { ...next, checkUntil: undefined }
   const command = slashCommand(item.text)
   if (command && changedThread(item, data)) return null  // /clear and /resume open another chat: the command ran
@@ -1090,7 +1096,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const checking = queued.filter(item => item.checkUntil !== undefined).length
   const waiting = queued.length - notSent - uncertain - checking
   // Match the server preview to local bubbles. Show the remaining entries in screen order.
-  const localWaiting = queued.filter(item => !item.failed && item.deliveryUnknown === undefined && item.checkUntil === undefined)
+  const localWaiting = queued.filter(isWaiting)
   const { foreign: otherQueued, matches: localMatches } = matchQueued(data?.queued ?? [], localWaiting)
   const queueMatches = new Map(localWaiting.map((item, index) => [item.id, localMatches[index]]))
   const waitingAll = waiting + otherQueued.length
@@ -1134,15 +1140,15 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       left = pending.flatMap(item => {
         if (item.deliveryUnknown !== undefined) {
           // A check that ended without an answer (B1625) still clears when the message turns up.
-          if (!cached && item.deliveryUnknown === null && item.sentAt !== undefined) return afterTranscript(item, data) ? [item] : []
+          if (!cached && item.deliveryUnknown === null && item.sentAt !== undefined) return afterTranscript(item, data, pending) ? [item] : []
           const ids = receipts.get(item)
           // The same receipt can fit more than one send of identical text. Keep those sends unresolved.
           return ids?.length === 1 && candidates.get(ids[0]) === 1 ? [] : [item]
         }
         // A cached chat is older than this check. The effect below ends the check with its own read.
-        if (item.checkUntil !== undefined) return cached ? [item] : afterTranscript(item, data) ? [item] : []
+        if (item.checkUntil !== undefined) return cached ? [item] : afterTranscript(item, data, pending) ? [item] : []
         if (cached && !keepPending(item)) return keepPendingOnLoad(item) ? [item] : []
-        const next = afterTranscript(item, data)
+        const next = afterTranscript(item, data, pending)
         if (!next || !keepPending(next)) return []
         // A pane's first prompt starts a thread where there was none; that is a chat effect too.
         const threadChanged = changedThread(item, data) || (item.thread === null && data.thread != null)
@@ -1205,7 +1211,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       const fresh = await readChat()
       if (stopped) return
       if (fresh && fresh.session === pane.id) {
-        setPending(list => list.flatMap(item => item.checkUntil === undefined || item.checkUntil > started ? [item] : afterDeliveryCheck(item, fresh) ?? []))
+        setPending(list => list.flatMap(item => item.checkUntil === undefined || item.checkUntil > started ? [item] : afterDeliveryCheck(item, fresh, list) ?? []))
       }
       timer = window.setTimeout(check, DELIVERY_RECHECK)  // the effect stops this when no check is left
     }
@@ -1481,7 +1487,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       return null
     } finally { setWaking(false) }
   }
-  async function send(text: string, retryOf?: Pending) {
+  async function send(text: string, retryOf?: Pending, fresh = data) {
     setBridgeNotice(null)
     text = terminalText(text)
     let woke: string | null = null
@@ -1506,7 +1512,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     const thread = retryOf?.thread ?? woke ?? data?.thread ?? null
     // Equal prompts that are on their way or already here must not count as this one. The server clock is known to about a second.
     const baseline = retryOf?.sentAt !== undefined ? { sentAt: retryOf.sentAt, seen: retryOf.seen }
-      : deliveryBaseline(data, { text, key }, serverNow() - 2000, localWaiting, queued.filter(item => item.id !== retryOf?.id))
+      : deliveryBaseline(fresh, { text, key }, serverNow() - 2000, localWaiting, queued.filter(item => item.id !== retryOf?.id))
     const accepted = await write('message', { session: pane.id, thread, message: text, ...(activePane.agent === 'shell' ? { mode: 'shell' } : {}) })
     const failure = lastFailure.current
     const deliveryUnknown = activePane.agent === 'antigravity' && failure instanceof ApiError ? failure.deliveryUnknown : undefined
@@ -1546,11 +1552,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       if (fresh.session !== pane.id || changedThread(item, fresh)) {
         setToast('The thread changed. Use Edit to recover this message.'); void refresh(); return
       }
-      const next = afterTranscript(item, fresh)
+      const next = afterTranscript(item, fresh, pending)
       if (next !== item) {
         setPending(list => list.flatMap(other => other.id !== item.id ? [other] : next ? [next] : [])); void refresh(); return
       }
-      await send(item.text, item)
+      await send(item.text, item, fresh)  // count equal prompts in this read, not in the older copy on the page
     } finally { setRetrying(null) }
   }
   function editFailed(item: Pending) {

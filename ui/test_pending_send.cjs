@@ -334,6 +334,46 @@ async function main() {
     messages = [record('long', `${long} [Image #1]`)]
     await pendingGone()
 
+    // B1627: Claude queues a shell command without its "!". The command waits there past the check: it arrived.
+    await start()
+    await sendLost('!git status')
+    chatExtra = { state: 'Working', queued: [{ id: 1, text: 'git status', time: new Date().toISOString() }] }
+    await endCheck()
+    await pendingGone()
+    assert.equal(await failure.count(), 0, 'A queued shell command must not say "Not sent"')
+
+    // An equal text that another waiting send put in the queue is not the lost one, in both directions.
+    for (const [waits, lost] of [['git status', '!git status'], ['!git status', 'git status']]) {
+      await start()
+      await replacePending({ '%45': [{ id: 1, text: waits, key: waits, seen: 0, thread, at: Date.now() }] })
+      chatExtra = { state: 'Working', queued: [{ id: 1, text: 'git status', time: new Date().toISOString() }] }
+      await open()
+      await page.getByRole('button', { name: '1 queued', exact: true }).waitFor()
+      await sendLost(lost)
+      await endCheck()
+      await page.getByRole('button', { name: '1 queued · 1 not sent', exact: true }).waitFor().catch(error => { throw new Error(`${waits} waits, ${lost} is lost`, { cause: error }) })
+    }
+
+    // A Retry after a server error counts equal prompts again when it loses its reply: the copy that came in between
+    // is not the retried one.
+    await start()
+    const serverError = route => route.fulfill({ status: 500, json: { error: 'Fixture error' } })
+    await page.route('**/mobile/api/message', serverError)
+    await page.locator('.composer textarea').fill(prompted)
+    await page.getByRole('button', { name: 'Send message', exact: true }).click()
+    await failure.waitFor()
+    assert.equal((await readPending())['%45'][0].sentAt, undefined)
+    await page.unroute('**/mobile/api/message', serverError)
+    chatExtra = { state: 'Working', queued: [{ id: 1, text: prompted, time: new Date().toISOString() }] }
+    await failure.click().catch(() => {})
+    await page.locator('.failed-message').getByRole('button', { name: 'Retry', exact: true }).click()
+    await checking.waitFor()
+    assert.equal((await readPending())['%45'][0].seen, 1, 'The queued copy from another sender is not this Retry')
+    await endCheck()
+    await page.getByRole('button', { name: '1 queued · 1 not sent', exact: true }).waitFor()
+    chatExtra.queued.push({ id: 2, text: prompted, time: new Date().toISOString() })
+    await pendingGone()
+
     // The server still holds the send: the check goes on. It says so only to a read that asks.
     await start()
     await sendLost()
