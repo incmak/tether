@@ -2,6 +2,7 @@
 import unittest_isolated  # noqa: F401
 import json
 from pathlib import Path
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -95,6 +96,17 @@ class PromptDraftTest(unittest.TestCase):
             with self.subTest(rows=rows):
                 self.assertFalse(terminal.agy_draft_is(rows, width, text))
         self.assertTrue(terminal.agy_draft_is(['👍🏽  ab'], 50, '👍🏽ab'))
+
+    def test_many_hidden_characters_are_compared_fast(self):
+        # Review r2: a regex here took hours on copied text with zero-width characters.
+        started = time.process_time()
+        for hidden in ('\u200b', '\u00ad', '\ufe0f'):
+            want = (hidden + ' ') * 300 + 'x'
+            self.assertFalse(terminal._agy_row_is('   ' * 300 + 'xZ', want))
+            self.assertTrue(terminal._agy_row_is(' ' * 300 + 'x', want))
+            self.assertTrue(terminal._agy_row_is('   ' * 300 + 'x', want))
+        self.assertLess(time.process_time() - started, 5)
+        self.assertFalse(terminal.agy_draft_is(['abc'], 4, 'abc'))  # too narrow to check
 
     def test_only_agys_own_grey_count_row_hides_rows(self):
         # Review r1 #2: a typed '↑ N more lines' is part of the draft.

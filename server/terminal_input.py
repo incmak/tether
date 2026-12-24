@@ -6005,8 +6005,6 @@ def _agy_wrapped(line, usable):
     """The rows agy draws for one line of a draft, trailing spaces cut. B1226: about 3400 random pastes into agy 1.6.3 at
     36, 50 and 120 columns, with CJK and emoji, gave this rule. A word goes to the next row with the space after it when
     both do not fit, and only a word longer than a row breaks inside."""
-    if usable < 2:
-        return [line.rstrip()]  # no row of agy: a pane this narrow cannot be checked
     rows, filled = [''], 0
     word, cells = '', 0
 
@@ -6045,19 +6043,16 @@ def _agy_hidden(char):
 def _agy_row_is(row, want):
     """Compare one drawn row with the row of the text. agy and tmux count some emoji and marks differently, and the
     screen then has 2 or 4 more spaces right after that character. Nothing else can differ."""
-    if row == want:
-        return True
-    pattern = ''
+    ends = {0}  # every place in the row where the part of `want` read so far can end; a regex here can take hours
     for at, char in enumerate(want):
-        if _agy_hidden(char):
-            pattern += re.escape(char) + '?'
-        else:
-            pattern += re.escape(char)
+        ends = {end + 1 for end in ends if row.startswith(char, end)} | (ends if _agy_hidden(char) else set())
         if (_agy_hidden(char) or unicodedata.category(char) in ('Mn', 'Me', 'Mc')
                 or '\U0001f3fb' <= char <= '\U0001f3ff' or at and want[at - 1] == '\u200d') \
                 and not (at + 1 < len(want) and _agy_hidden(want[at + 1])):
-            pattern += '(?:  ){0,2}'
-    return re.fullmatch(pattern, row) is not None
+            ends |= {end + more for end in ends for more in (2, 4) if row.startswith(' ' * more, end)}
+        if not ends:
+            return False
+    return len(row) in ends
 
 
 def agy_draft_is(rows, width, text, *, capped=False):
@@ -6076,6 +6071,8 @@ def agy_draft_is(rows, width, text, *, capped=False):
             return int(fold[2]) == len(text)
     if width is None:
         return len(lines) == len(rows) == 1 and rows[0] == lines[0].rstrip()
+    if width < 5:
+        return False
     want = [row for line in lines for row in _agy_wrapped(line, width - 3)]
     if capped:
         hidden = int(re.search(r'\d+', rows[0])[0])
