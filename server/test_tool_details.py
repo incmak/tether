@@ -68,7 +68,7 @@ class MessageImageTests(unittest.TestCase):
             with self.subTest(index=index), self.assertRaisesRegex(ValueError, '^That image is no longer available\\.$'):
                 tools.message_image(self.config, 'message-1', index)
 
-    def test_message_images_require_claude(self):
+    def test_message_images_come_only_from_the_agents_own_records(self):
         for agent in ('codex', 'antigravity'):
             with self.subTest(agent=agent), self.assertRaisesRegex(ValueError, '^That image is no longer available\\.$'):
                 tools.message_image(dict(self.config, agent=agent), 'message-1', 0)
