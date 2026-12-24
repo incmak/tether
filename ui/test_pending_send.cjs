@@ -468,6 +468,71 @@ async function main() {
     await page.unroute('**/mobile/api/message', loseReply)
     console.log('A lost reply shows "Checking delivery…", and "Not sent" only after a finished check')
 
+    // B1619: Tether pressed Enter, but Claude's prompt hooks held the record back longer than the server waits.
+    let unconfirmedSends = 0
+    const unconfirmed = async route => {
+      unconfirmedSends++
+      return route.fulfill({ status: 503, json: { code: 'delivery-unconfirmed', draft: false, error: 'Delivery is unconfirmed.' } })
+    }
+    const checkedUnknown = page.getByRole('button', { name: '1 delivery unknown', exact: true })
+    await page.route('**/mobile/api/message', unconfirmed)
+    // The hooks end and the record arrives.
+    await start([{ ...record('before', long), time: new Date(Date.now() - 60000).toISOString() }])
+    await sendLost(long)
+    assert.equal(await page.getByText('Delivery is unconfirmed.').count(), 0, 'A message that can still arrive shows no error')
+    messages = [...messages, record('hooked', long)]
+    await pendingGone()
+    // The hooks run past the check time: the check goes on while Claude works.
+    await start()
+    await sendLost(long)
+    chatExtra = { state: 'Working' }
+    await endCheck()
+    await page.waitForTimeout(1500)
+    assert.equal(await checking.count(), 1)
+    messages = [record('hooked-late', long)]
+    await pendingGone()
+    // A hook blocked it: Claude stops with no record. Enter was pressed, so this is not "Not sent" and has no Retry.
+    await start()
+    await sendLost(long)
+    await endCheck()
+    await checkedUnknown.click()
+    assert.match(await card.textContent(), /Delivery unknown\. Check the terminal\./)
+    assert.doesNotMatch(await card.textContent(), /Not sent/)
+    assert.equal(await card.getByRole('button', { name: 'Retry', exact: true }).count(), 0)
+    assert.equal(unconfirmedSends, 3, 'Tether never sends the message again by itself')
+    messages = [record('hooked-later', long)]
+    await pendingGone()
+    // A long turn does not keep the check open for ever.
+    await start()
+    await sendLost(long)
+    chatExtra = { state: 'Working' }
+    const stuck = await readPending()
+    stuck['%45'][0].checkUntil = Date.now() - 50000
+    await replacePending(stuck)
+    await open()
+    await checkedUnknown.waitFor()
+    // Another conversation in the pane works: its state says nothing about this message.
+    await start()
+    await sendLost(long)
+    currentThread = 'next-thread'
+    chatExtra = { state: 'Working' }
+    await endCheck()
+    await checkedUnknown.waitFor()
+    currentThread = thread
+    // Any other server refusal still says "Not sent" with Retry.
+    await page.unroute('**/mobile/api/message', unconfirmed)
+    const refusedSend = route => route.fulfill({ status: 503, json: { draft: false, error: 'Tether could not read the tab.' } })
+    await page.route('**/mobile/api/message', refusedSend)
+    await start()
+    await page.locator('.composer textarea').fill(long)
+    await page.getByRole('button', { name: 'Send message', exact: true }).click()
+    await failure.click()
+    assert.match(await card.textContent(), /Not sent: Tether could not read the tab\./)
+    assert.equal(await card.getByRole('button', { name: 'Retry', exact: true }).count(), 1)
+    await page.unroute('**/mobile/api/message', refusedSend)
+    chatExtra = {}
+    console.log('An unconfirmed Enter is checked while the hooks run, and never ends as "Not sent"')
+
     const agy = 'agy-fixture'
     const agyPrompt = 'Check the release logs. Report only errors.'
     const agyKey = createHash('sha256').update(agyPrompt).digest('hex')

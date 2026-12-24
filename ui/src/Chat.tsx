@@ -241,7 +241,7 @@ const MODES: Record<string, string> = { default: 'Manual', accept: 'Accept edits
 const AGY_MODES: Record<string, string> = { auto: 'Auto', 'accept-edits': 'Accept edits', plan: 'Plan', default: 'Default' }
 const modeKey = (mode?: string | null) => (['accept', 'plan', 'auto', 'bypass'].find(key => (mode ?? '').toLowerCase().includes(key)) ?? 'default')
 // What the terminal is waiting for, as a drawer above the message box: the question, then each real option.
-interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; reviewDraft?: boolean; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; sentAt?: number; checkUntil?: number; terminal?: { lastId: string | null; unconfirmed?: boolean } }
+interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; reviewDraft?: boolean; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; sentAt?: number; checkUntil?: number; unconfirmed?: boolean; terminal?: { lastId: string | null; unconfirmed?: boolean } }
 // Ordinary queue entries expire. Keep uncertain sends and recovered text until they are resolved.
 const PENDING_KEY = 'tether.pending'
 const PENDING_TTL = 1800000
@@ -251,6 +251,9 @@ const BTW_TIMEOUT = 10000
 // failure can say "Not sent", and only when the server has no send to this pane open (ChatData.sending).
 const DELIVERY_CHECK = 10000
 const DELIVERY_RECHECK = 3000
+// B1619: the server pressed Enter but saw no record in time (code 'delivery-unconfirmed'). Claude writes the record only
+// after its prompt hooks end, so the check goes on this much longer while the agent works. It never ends as "Not sent".
+const HOOK_WAIT = 50000
 const COPY_MARGIN = 30000  // Claude can record a queued prompt with a time up to 13 s before its queue time
 const keepPending = (item: Pending) => item.deliveryUnknown !== undefined || item.checkUntil !== undefined || (!item.terminal && item.recoveredImageText) || Date.now() - item.at < PENDING_TTL
 function keepPendingOnLoad(item: Pending) {
@@ -400,14 +403,15 @@ function afterDeliveryCheck(item: Pending, data: ChatData, all: Pending[]): Pend
   }
   if (Date.now() < item.checkUntil!) return item
   if (data.sending) return item
+  if (item.unconfirmed && !changedThread(item, data) && data.state === 'Working' && Date.now() < item.checkUntil! + HOOK_WAIT) return item
   // Codex can still hold the message in a queue that Tether could not read (an approval hides it), or in an entry that
   // shows its image differently. Without a turn there is no queue.
   if (data.agent === 'codex' && !['Idle', 'Stopped', 'Sleeping', 'Shell'].includes(data.state)
     && (data.queued === null || (data.queued?.length && uploadImageParts(item.text).paths.length))) return item
   const settled = { ...item, checkUntil: undefined, at: Date.now() }
   // A command can run without a chat record, another chat cannot show this message, and the chat data has no Antigravity
-  // queue. None of these proves "Not sent".
-  return command || changedThread(item, data) || data.agent === 'antigravity' ? { ...settled, deliveryUnknown: null } : { ...settled, failed: NO_ANSWER, offline: true }
+  // queue. After an Enter without a record, a hook can have blocked the message. None of these proves "Not sent".
+  return item.unconfirmed || command || changedThread(item, data) || data.agent === 'antigravity' ? { ...settled, deliveryUnknown: null } : { ...settled, failed: NO_ANSWER, offline: true }
 }
 
 // ttyd's page exposes its xterm.js terminal as window.term. Only the parts used here.
@@ -1543,7 +1547,9 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     // A failed Antigravity paste (unsent) keeps the message here with the error and Clear, like a terminal draft (B1038).
     const lost = deliveryUnknown === undefined && !accepted && !!failure && (!(failure instanceof ApiError) || (failure.status >= 500 && !failure.draft && !failure.unsent))
     // No answer (offline, timeout, a proxy without its server): the message can still arrive. Check the chat first (B1625).
-    const noReply = lost && (!(failure instanceof ApiError) || failure.status === 502 || failure.status === 504)
+    // The same goes for an Enter whose result the server did not see in time: a Retry could send it twice (B1619).
+    const unconfirmed = lost && failure instanceof ApiError && failure.code === 'delivery-unconfirmed'
+    const noReply = lost && (unconfirmed || !(failure instanceof ApiError) || failure.status === 502 || failure.status === 504)
     const keep = lost || deliveryUnknown !== undefined
     if (keep) setSendError('')
     if ((accepted || keep) && activePane.agent !== 'shell' && key) {
@@ -1553,7 +1559,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         thread, at, deliveryUnknown, reviewDraft: lost && !!images && failure instanceof ApiError && failure.code === 'draft-unverified',
         sentAt: noReply ? baseline.sentAt : retryOf?.sentAt,
         // eslint-disable-next-line react-hooks/purity -- as above
-        checkUntil: noReply ? Date.now() + DELIVERY_CHECK : undefined,
+        checkUntil: noReply ? Date.now() + DELIVERY_CHECK : undefined, unconfirmed,
         failed: lost && !noReply ? errorText(failure) : undefined, offline: false }
       setPending(list => {
         const queued = list.filter(other => !other.terminal)
