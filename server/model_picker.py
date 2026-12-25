@@ -239,6 +239,15 @@ MODEL_CURRENT = detection_rules.pattern('antigravity', 'MODEL_CURRENT')
 AGY_KEY_HINTS = ('Keyboard: ↑/↓ Navigate ←/→ Effort enter Select esc Go Back',
                  'Keyboard: ↑/↓ Navigate enter Select esc Go Back')
 AGY_LOCKED_HINT = 'Keyboard: ↑/↓ Navigate esc Go Back'
+# With the cursor on Orchestrator, a Planner row and an Executor row replace the effort slider (B1642). Left/Right would
+# change the planner there, so Tether reads no effort level and sends only Up, Down, Enter and Escape on that row.
+AGY_ORCHESTRATOR = 'Orchestrator'
+AGY_ORCHESTRATOR_HINT = 'Keyboard: ↑/↓ Navigate ←/→ Planner tab Next Field enter Select esc Go Back'
+AGY_ORCHESTRATOR_CURSOR = re.compile(r'> Orchestrator(?: +\(current\))?')
+AGY_ORCHESTRATOR_ROLES = (re.compile(r'[▸ ] Planner {2,}.*'), re.compile(r'[▸ ] Executor {2,}.*'))
+# The receipt names both roles: "Model set to Orchestrator: Gemini Neon (High) plans, Gemini Helium (High) executes".
+AGY_ORCHESTRATOR_RECEIPT = re.compile(r'orchestrator: [^:,()]+ \((?:low|medium|high|xhigh)\) plans, '
+                                      r'[^:,()]+ \((?:low|medium|high|xhigh)\) executes', re.I)
 AGY_LOCK_NOTE = re.compile(r'  \S.* · \S.*')
 AGY_PLAN_EXCLUSION = ' Not included with your current plan.'
 AGY_CURRENT_CONTEXT = re.compile(r'(?<= )\(current · [1-9][0-9]*(?:K(?P<end>\))?)?$')
@@ -276,10 +285,12 @@ def _antigravity_picker_status_valid(status, rows):
 
 def antigravity_picker_frame(text):
     """Identify the visible picker for Escape even when the cursor or rows cannot be read."""
+    from terminal_input import _antigravity_known_status
+
     lines = [line.rstrip() for line in text.splitlines() if line.strip()]
-    # The right-aligned mode/model status can follow the key hint.
+    # The right-aligned mode/model status can follow the key hint. A status as wide as the pane has no padding.
     status = None
-    if lines and lines[-1].startswith('   ') and ' · ' in lines[-1]:
+    if lines and (lines[-1].startswith('   ') and ' · ' in lines[-1] or _antigravity_known_status(lines[-1].strip())):
         status = lines.pop().strip()
     heading = next((index for index in reversed(range(len(lines))) if lines[index] == 'Switch Model'), None)
     if heading is None or heading + 1 == len(lines) or not lines[heading + 1].startswith('  Search:'):
@@ -290,17 +301,21 @@ def antigravity_picker_frame(text):
     shown_keys = ' '.join(' '.join(lines[hint:]).split())
     # For Escape, a changed key hint must be a single footer at the end of the panel.
     escape_hint = hint == len(lines) - 1 and shown_keys.endswith(' esc Go Back')
-    if not escape_hint and not any(keys.startswith(shown_keys) for keys in (*AGY_KEY_HINTS, AGY_LOCKED_HINT)):
+    if not escape_hint and not any(keys.startswith(shown_keys) for keys in (*AGY_KEY_HINTS, AGY_ORCHESTRATOR_HINT, AGY_LOCKED_HINT)):
         return None
     rows = lines[heading + 2:hint]
     if rows and rows[0].startswith('  ') and RULE_LINE.match(rows[0]):
         rows = rows[1:]  # The search field can have its own underline.
+    roles = (len(rows) > 2 and all(pattern.fullmatch(line) for pattern, line in zip(AGY_ORCHESTRATOR_ROLES, rows[-2:]))
+             and any(AGY_ORCHESTRATOR_CURSOR.fullmatch(line) for line in rows[:-2]))
+    if roles:
+        rows = rows[:-2]
     if not all(line.startswith(('  ', '> ')) for line in rows):
         return None
     # The unindented rule above the title spans the pane when the composer is visible.
     rule = lines[heading - 1] if heading else ''
     width = len(rule) if re.fullmatch(r'─{3,}', rule) else None
-    return rows, width, shown_keys, status
+    return rows, width, shown_keys, status, roles
 
 
 def antigravity_panel(text):
@@ -308,13 +323,13 @@ def antigravity_panel(text):
     frame = antigravity_picker_frame(text)
     if frame is None:
         return None
-    rows, width, shown_keys, status = frame
+    rows, width, shown_keys, status, roles = frame
     lock_note = None
     if rows and AGY_LOCK_NOTE.fullmatch(rows[-1]) and not AGY_CURRENT_CONTEXT.search(rows[-1]):
         if not AGY_LOCKED_HINT.startswith(shown_keys) or any(line.startswith('  Effort ') for line in rows[:-1]):
             return None
         lock_note = rows.pop().strip()
-    elif not any(keys.startswith(shown_keys) for keys in AGY_KEY_HINTS):
+    elif not any(keys.startswith(shown_keys) for keys in ((AGY_ORCHESTRATOR_HINT,) if roles else AGY_KEY_HINTS)):
         return None
     if sum(line.startswith('> ') for line in rows) != 1 or any(
             RULE_LINE.match(line) or (' · ' in line and not (line.count(' · ') == 1 and AGY_CURRENT_CONTEXT.search(line)))
@@ -1130,7 +1145,8 @@ def options(entry, run=subprocess.run, sleep=time.sleep):
         models = [{'id': row['id'], 'label': row['label'], 'current': row['current']} for row in rows]
         if entry['agent'] == 'antigravity':
             for model in models:
-                model['effort'] = not LEVEL_IN_NAME.search(model['label'])  # "GPT-OSS 120B (Medium)" has no effort slider
+                # "GPT-OSS 120B (Medium)" and Orchestrator have no effort slider.
+                model['effort'] = model['label'] != AGY_ORCHESTRATOR and not LEVEL_IN_NAME.search(model['label'])
         efforts, current_effort = [], None
         if entry['agent'] == 'codex':
             current = next((row for row in rows if row['current']), None)
@@ -1307,6 +1323,8 @@ def antigravity_apply(entry, model, effort, run, sleep, *, label=None, active=Fa
     level = landed['effort']
     if effort:
         if not level:
+            if row['label'] == AGY_ORCHESTRATOR:
+                raise PickerError('Orchestrator sets effort for its planner and executor. Change it in the terminal view.')
             raise PickerError('This model has no effort setting.')
         level = set_effort(entry, effort, level, run, sleep, model_row=row)
         landed = snapshot(entry, run)
@@ -1375,6 +1393,8 @@ def confirmation_matches(agent, message, expected, *, effort=None):
         # Only the expected name is folded: "gpt-6.2-codex max" is a model and an effort, not "GPT-6.2 Codex Max".
         if label.startswith(slug := expected.replace(' ', '-')):
             expected = slug
+    if agent == 'antigravity' and expected.lower() == AGY_ORCHESTRATOR.lower() and AGY_ORCHESTRATOR_RECEIPT.fullmatch(label):
+        return True
     if label == expected:
         # A Codex Advanced Reasoning choice needs an effort in the receipt.
         return agent != 'codex' or wanted not in codex_efforts.ADVANCED
