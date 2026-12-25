@@ -144,7 +144,10 @@ async function watchMessages(page) {
 }
 
 async function focused(page, target) {
-  await page.waitForFunction(selector => document.activeElement?.matches(selector), target)
+  await page.waitForFunction(selector => document.activeElement?.matches(selector), target).catch(async error => {
+    const got = await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 120))
+    throw new Error(`focus is not on ${target}, it is on ${got}`, { cause: error })
+  })
 }
 
 async function noticeFits(page, text) {
@@ -308,6 +311,8 @@ module.exports = {
     await focused(page, '.bridge-dock')
     await card.getByRole('radio', { name: /Blue/ }).waitFor()
     await page.waitForFunction(() => !document.querySelector('.ask-form-option input:checked'))
+    // The next request has replaced the answered one: the card keeps the keyboard.
+    await focused(page, '.bridge-dock')
     await posted(state, ctx, 1, { choice: 'answer', answers: { [questions[0].question]: 'Blue' } })
 
     await card.getByRole('button', { name: 'Chat about this' }).press('Enter')
@@ -353,6 +358,7 @@ module.exports = {
     await posted(state, ctx, 1, { choice: 'deny', message: 'Run the read-only check.' })
     assert.deepEqual(messages, [])
     await page.waitForFunction(() => document.querySelector('.bridge-feedback input')?.value === '')
+    await focused(page, '.bridge-dock')
   }),
   'bridge-permission-unsandboxed': surface({ ...main, detail: permission.detail }, async (page, card, state, ctx) => {
     const sandbox = card.getByText('Runs outside the sandbox.', { exact: true })

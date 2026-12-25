@@ -142,7 +142,7 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
     <fieldset className="side-pin-quick-controls" disabled={disabled}>
       {error ? <p role="alert">{error}</p> : !data ? <Loading />
         : plan ? <div className="side-pin-plan"><p>{agent} wants you to review a plan.</p><button type="button" className="primary" disabled={disabled} onClick={onOpen}>Open chat</button></div>
-        : (approval || attention) && <ChoiceDock key={bridge ? `bridge:${bridge.id}:${bridge.nonce}` : approval?.id ?? approval?.text_id ?? (typeof attention?.menu_verified === 'string' ? attention.menu_verified : undefined) ?? attention?.id ?? 'choice'} approval={approval} attention={attention} plan={plan} agent={agent} disabled={disabled}
+        : (approval || attention) && <ChoiceDock key={bridge ? 'bridge' : approval?.id ?? approval?.text_id ?? (typeof attention?.menu_verified === 'string' ? attention.menu_verified : undefined) ?? attention?.id ?? 'choice'} approval={approval} attention={attention} plan={plan} agent={agent} disabled={disabled}
             onChoose={choose} screenKeys={screenKeys} onKey={key => write('key', { key, screenPrompt: screenCard?.screenPrompt, ...(key === 'Escape' ? { escape: 'key' } : {}) }, true)}
             onPermissionsTab={tab => write('key', { key: 'Right', permissionsTab: tab, screenPrompt: attention?.screenPrompt }, false)}
             onAction={action => promptAction(attention!, action)} onDialog={action => dialogAction(attention!, action)} onOpenTerminal={() => { showTerminal(pane.id); onOpen() }} onAsk={askAnswer} onType={(text, loginUrl) => write('type', { text, enter: true, ...loginUrl ? { login_url: loginUrl } : {} }, true)} onFocusReply={() => input.current?.focus()} />}
