@@ -382,6 +382,11 @@ export interface Approval extends ScreenBinding {
 }
 /** Claude's native question as the screen shows it now. Present only when the whole question is visible. checked = answer mark, selected = cursor. */
 export interface AskCurrent { index: number; total: number; header: string; question: string; multi: boolean; options: { id: number; label: string; text: string; description: string; selected: boolean; checked?: boolean; kind: 'option' | 'free' | 'chat' }[]; tabs: { label: string; active: boolean; answered: boolean }[]; keys: string[] }
+/** The row of the menu on screen that takes a typed answer. On a multi-select question Tether can type only into
+ * Claude 2.1.346+'s "Type something else" row, which ticks it: Done then submits it with the other ticks. */
+export const ownAnswerOption = (attention: Attention | null | undefined) =>
+  attention?.reason === 'menu' && attention.menu_verified !== false
+    ? attention.options?.find(option => option.free && (!attention.ask_current?.multi || option.placeholder === 'Type something else')) : undefined
 export interface AskQuestion { question: string; header: string; multi: boolean; options: { label: string; description: string }[] }
 /** Original hook questions use Claude's multiSelect field, unlike transcript AskQuestion. */
 export interface AskBridgeQuestion { question: string; header?: string; multiSelect?: boolean; options: { label: string; description?: string; preview?: string }[] }

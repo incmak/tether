@@ -1261,6 +1261,79 @@ class Claude358OwnAnswerTests(unittest.TestCase):
         self.assertTrue(terminal.verified_numbered_menu(self.entries['single'], frame)['options'][-1]['text']
                         .startswith('Chat about this first'))
 
+    def keys(self, screens, ask, call, size='120 40'):
+        """Run `call(entry, run)` over captured screens: each key or paste moves to the next screen."""
+        sent, screen = [], [self.frame(screens[0])]
+
+        def run(argv, **kwargs):
+            if argv[1] == 'display-message':
+                return subprocess.CompletedProcess(argv, 0, size + '\n')
+            if argv[1] in ('send-keys', 'paste-buffer'):
+                sent.extend(argv[4:] if argv[1] == 'send-keys' else ['paste'])
+                if len(screens) > len(sent):
+                    screen[0] = self.frame(screens[len(sent)])
+            return subprocess.CompletedProcess(argv, 0, screen[0])
+        self.sent = sent
+        with patch.object(terminal, 'verify'):
+            call(self.entries[ask], run)
+        return sent
+
+    def type_multi(self, screens, answer):
+        revision = terminal.menu_digest(self.menu(screens[0], 'two'))
+        return self.keys(screens, 'two', lambda entry, run: terminal.menu_choose(
+            entry, 3, answer=answer, run=run, sleep=lambda _: None, revision=revision))
+
+    def test_a_multi_select_answer_is_typed_and_ticked_without_enter(self):
+        sent = self.type_multi(['multi_empty_120', 'multi_typed_120'], 'Also a teal one please')
+        self.assertEqual(sent, ['paste'])
+
+    def test_an_empty_answer_removes_the_multi_select_one(self):
+        typed = self.menu('multi_typed_120', 'two')['options'][-1]['text']
+        count = 1 + len(typed) + 2
+        sent = self.type_multi(['multi_typed_120'] * count + ['multi_empty_120'], '')
+        self.assertEqual((sent[0], set(sent[1:])), ('End', {'BSpace'}))
+        with self.assertRaisesRegex(ValueError, 'Type your answer'):
+            self.choose('empty_120', 'typed_120', '')  # a single-select answer is never empty
+        self.assertEqual(self.sent, [])
+
+    def done(self, screens, ask, size='120 40'):
+        menu = self.menu(screens[0], ask)
+        labels = [terminal.picker_row_key(item) for item in menu['options'] if item.get('checked')]
+        return self.keys(screens, ask, lambda entry, run: terminal.picker_choose(
+            entry, None, labels, then='Enter', run=run, sleep=lambda _: None,
+            revision=terminal.menu_digest(menu)), size)
+
+    def cursor_on_control(self, name):
+        """The captured screen with the cursor moved from the own row to Next or Submit below it."""
+        lines = [line.replace('❯', ' ') if '✔]' in line else line for line in self.frame(name).split('\n')]
+        row = next(i for i, line in enumerate(lines) if re.sub(r'\x1b\[[0-9;]*m', '', line).strip() in ('Next', 'Submit'))
+        word = re.sub(r'\x1b\[[0-9;]*m', '', lines[row]).strip()  # styled as in 2.1.346's cursor-on-Submit capture
+        lines[row] = f'  \x1b[38;5;153m❯\x1b[39m    \x1b[1m\x1b[38;5;153m{word}\x1b[0m'
+        return '\n'.join(lines)
+
+    def done_from_own_row(self, typed, ask, after):
+        screens = {'moved': self.cursor_on_control(typed), 'gone': '❯ \n'}
+        frame = self.frame
+        self.frame = lambda name: screens.get(name) or frame(name)
+        return self.done([typed, 'moved', after], ask, '47 24')
+
+    def test_done_moves_below_the_own_row_and_takes_next(self):
+        self.assertEqual(self.done_from_own_row('multi_typed_47', 'pets', 'multi_last_empty_47'), ['Down', 'Enter'])
+
+    def test_done_on_one_question_needs_no_review(self):
+        opened, self.sent = terminal._open_claude_ask, []
+        closed = lambda entry: None if 'Enter' in getattr(self, 'sent', ()) else opened(entry)  # Claude records it
+        with patch.object(terminal, '_open_claude_ask', closed):
+            self.assertEqual(self.done_from_own_row('multi_one_typed_47', 'one', 'gone'), ['Down', 'Enter'])
+        with self.assertRaises(terminal.MenuChanged):  # no record of an answer: do not report success
+            self.done_from_own_row('multi_one_typed_47', 'one', 'gone')
+
+    def test_the_new_review_screen_is_left_to_the_user(self):
+        for name in ('multi_review_120', 'multi_review_47'):
+            self.assertTrue(choice_state.ask_review_open(self.frame(name)), name)
+        for name in ('multi_typed_47', 'multi_wrapped_120', 'typed_47'):
+            self.assertFalse(choice_state.ask_review_open(self.frame(name)), name)
+
     def test_row_count_uses_the_real_wrap_width(self):
         self.assertEqual(terminal._answer_rows(self.ANSWER, 37), 4)  # one more than on screen, never fewer
         self.assertEqual(terminal._answer_rows(('a' * 19 + ' ') * 30, 37), 30)

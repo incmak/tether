@@ -9,5 +9,10 @@ Real captures from 25 Dec 2026 (`capture-pane -e`), cut to the card: from the to
 - `typed_cursor3_47`: the same answer with the cursor moved up to option 3.
 - `multi_empty_120`, `multi_typed_120`: multi-select question 1 of 2, before and after typing.
 - `two_q2_typed_120`: single-select question 2 of 2 with a typed answer.
+- `multi_wrapped_120`, `multi_typed_47`, `multi_one_typed_47` (26 Dec, B1742): a typed answer on a multi-select
+  question. It ticks its row. `multi_one_typed_47` is a call with one question, so the control reads "Submit".
+- `multi_last_empty_120`, `multi_last_typed_120`, `multi_last_empty_47`: multi-select question 2 of 2. The control
+  reads "Next": a review follows.
+- `multi_review_120`, `multi_review_47`: that review screen. Tether names it and leaves it to the user.
 
 Past the pane height the card scrolls ("↑ N more lines") and Tether cannot read it, so a long answer is refused first.

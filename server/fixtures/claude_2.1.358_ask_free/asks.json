@@ -55,5 +55,58 @@
     ]
    }
   ]
+ },
+ "pets": {
+  "questions": [
+   {
+    "question": "Which colours?",
+    "header": "Color",
+    "multiSelect": true,
+    "options": [
+     {
+      "label": "Red",
+      "description": "Warm."
+     },
+     {
+      "label": "Blue",
+      "description": "Cool."
+     }
+    ]
+   },
+   {
+    "question": "Which pets?",
+    "header": "Pet",
+    "multiSelect": true,
+    "options": [
+     {
+      "label": "Cat",
+      "description": "Meows."
+     },
+     {
+      "label": "Dog",
+      "description": "Barks."
+     }
+    ]
+   }
+  ]
+ },
+ "one": {
+  "questions": [
+   {
+    "question": "Which pets?",
+    "header": "Pet",
+    "multiSelect": true,
+    "options": [
+     {
+      "label": "Cat",
+      "description": "Meows."
+     },
+     {
+      "label": "Dog",
+      "description": "Barks."
+     }
+    ]
+   }
+  ]
  }
 }

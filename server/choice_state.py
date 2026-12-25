@@ -693,7 +693,9 @@ def _ask_346(rows, include_hints):
     if [hint for hint in hints if hint in ASK_346_ACTIONS] != [action]:
         return None
     index = active[0]
-    if control and control['kind'] != ('next' if index + 1 < len(tabs) and len(tabs) > 1 else 'submit'):
+    # One question draws "Submit". Several draw "Next", and 2.1.358 draws it on the last one too: a review follows.
+    wanted = ('submit',) if len(tabs) == 1 else ('next',) if index + 1 < len(tabs) else ('next', 'submit')
+    if control and control['kind'] not in wanted:
         return None
     numbered = options[:-1]
     visible_text = [question, *(tab['label'] for tab in tabs), *(o[f] for o in numbered for f in ('label', 'description'))]
@@ -845,6 +847,15 @@ def _plain_ask_options(rows, item_row):
         return None
     options[-2]['kind'], options[-1]['kind'] = 'free', 'chat'
     return options, control, multi
+
+
+def ask_review_open(frame):
+    """Is Claude 2.1.346+'s review screen open? Tether only names it: it does not read or submit its answers."""
+    rows = [text.strip() for text, _ in _rows(frame) if text.strip()]
+    rule = next((i for i in range(len(rows) - 1, -1, -1) if re.fullmatch(r'─{3,}', rows[i])), None)
+    return (rule is not None and len(rows) - rule >= 5 and rows[rule + 1].startswith('Ask  ')
+            and rows[rule + 1].endswith(' Submit') and rows[-3] in ('❯ 1. Submit answers', '1. Submit answers')
+            and rows[-2] in ('2. Cancel', '❯ 2. Cancel') and rows[-1].endswith('esc to cancel'))
 
 
 def ask_review(frame):

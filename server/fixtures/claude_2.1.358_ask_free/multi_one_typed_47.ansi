@@ -1,0 +1,17 @@
+[49m───────────────────────────────────────────────
+  [1mAsk [0m[38;5;248m· [39mPet
+
+  Which pets?
+    [38;5;248m1. [39m[ ] Cat
+           [38;5;248mMeows.[39m
+    [38;5;248m2. [39m[ ] Dog
+           [38;5;248mBarks.[39m
+  [38;5;153m❯ [38;5;248m3. [38;5;114m[✔] [39mab cdefghijklmnopqrs ab
+           cdefghijklmnopqrs ab
+           cdefghijklmnopqrs ab
+           cdefghijklmnopqrs ab
+           cdefghijklmnopqrs ab cdef
+       [1mSubmit[0m
+
+[1m  [0m[38;5;248menter to confirm · ctrl+g to edit in Vim ·[39m
+[38;5;248m  esc to cancel[39m

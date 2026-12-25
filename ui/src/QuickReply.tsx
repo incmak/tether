@@ -2,7 +2,7 @@ import { Loading } from './Skeleton'
 import { showTerminal } from './terminalView'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowUp } from 'lucide-react'
-import { ApiError, askAnswerError, bridgeNoticeMatches, bridgeOf, bridgeReplyNotice, chatMessages, errorText, postAskAnswer, screenKeysFor } from './api'
+import { ApiError, askAnswerError, bridgeNoticeMatches, bridgeOf, bridgeReplyNotice, chatMessages, errorText, postAskAnswer, screenKeysFor, ownAnswerOption } from './api'
 import type { Api, Approval, AskAnswer, AskBridge, Attention, BridgeNotice, ChatData, Choice, DialogAction, Pane, PromptAction } from './api'
 import { ChoiceDock } from './Dock'
 import { useLife, usePolling } from './hooks'
@@ -43,7 +43,7 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
   if (replyNotice && data && !notice) setReplyNotice(null)
   const plan = bridge ? undefined : data?.plan
   const menuRevision = attention?.menu_verified || undefined
-  const ownAnswer = !bridge && !approval && attention?.reason === 'menu' && attention.menu_verified !== false && !attention.ask_current?.multi ? attention.options?.find(option => option.free) : undefined
+  const ownAnswer = !bridge && !approval ? ownAnswerOption(attention) : undefined
   const reply = !!data && !plan && ((!approval && !attention) || !!ownAnswer || !!(bridge && notice))
   const disabled = busy || pane.writable === false || data?.writable === false
   useLayoutEffect(() => {
@@ -143,7 +143,7 @@ export function QuickReply({ api, pane, id, focus, onOpen, onSuccess }: Props) {
       {error ? <p role="alert">{error}</p> : !data ? <Loading />
         : plan ? <div className="side-pin-plan"><p>{agent} wants you to review a plan.</p><button type="button" className="primary" disabled={disabled} onClick={onOpen}>Open chat</button></div>
         : (approval || attention) && <ChoiceDock key={bridge ? 'bridge' : approval?.id ?? approval?.text_id ?? (typeof attention?.menu_verified === 'string' ? attention.menu_verified : undefined) ?? attention?.id ?? 'choice'} approval={approval} attention={attention} plan={plan} agent={agent} disabled={disabled}
-            onChoose={choose} screenKeys={screenKeys} onKey={key => write('key', { key, screenPrompt: screenCard?.screenPrompt, ...(key === 'Escape' ? { escape: 'key' } : {}) }, true)}
+            onChoose={choose} onClearAnswer={option => write('menu', { choice: option.id, answer: '', revision: menuRevision }, true)} screenKeys={screenKeys} onKey={key => write('key', { key, screenPrompt: screenCard?.screenPrompt, ...(key === 'Escape' ? { escape: 'key' } : {}) }, true)}
             onPermissionsTab={tab => write('key', { key: 'Right', permissionsTab: tab, screenPrompt: attention?.screenPrompt }, false)}
             onAction={action => promptAction(attention!, action)} onDialog={action => dialogAction(attention!, action)} onOpenTerminal={() => { showTerminal(pane.id); onOpen() }} onAsk={askAnswer} onType={(text, loginUrl) => write('type', { text, enter: true, ...loginUrl ? { login_url: loginUrl } : {} }, true)} onFocusReply={() => input.current?.focus()} />}
       {notice && <p role="status">{notice.text}</p>}

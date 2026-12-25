@@ -6931,7 +6931,7 @@ class Handler(BaseHTTPRequestHandler):
                 choice, label, answer = body.get('choice'), body.get('label'), body.get('answer')
                 revision = body.get('revision')
                 if (not isinstance(choice, int) or isinstance(choice, bool) or not (label is None or isinstance(label, str))
-                        or not (answer is None or isinstance(answer, str) and answer.strip())
+                        or not (answer is None or isinstance(answer, str) and (answer.strip() or not answer))
                         or not (revision is None or isinstance(revision, str) and re.fullmatch('[a-f0-9]{64}', revision))):
                     raise ValueError('Choose an option first.')
                 if answer is not None and any(ord(c) < 32 and c not in '\n\t' or ord(c) == 127 for c in answer):
@@ -6946,7 +6946,7 @@ class Handler(BaseHTTPRequestHandler):
                         if revision is None:
                             raise MenuChanged(menu_refusal(config))
                         menu_choose(config, choice, label=label, answer=answer, revision=revision)
-                        if answer is not None:
+                        if answer:
                             task_user_delivery(config)
                 except MenuChanged as exc:
                     self.respond(409, {'error': str(exc)})

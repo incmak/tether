@@ -2879,7 +2879,7 @@ def _answer_rows(answer, width):
     return rows
 
 
-def refuse_long_answer(entry, answer, run):
+def refuse_long_answer(entry, answer, run, *, box=False):
     """Claude 2.1.346+ scrolls a question taller than the pane, and Tether cannot read it then: the typed text would
     stay unsent in a card it can no longer answer. So refuse such an answer before any key."""
     size = run([paths.TMUX, 'display-message', '-p', '-t', entry['id'], '#{pane_width} #{pane_height}'], check=True,
@@ -2887,7 +2887,8 @@ def refuse_long_answer(entry, answer, run):
     width, height = int(size[0]), int(size[1])
     rows = capture(entry, run).rstrip().splitlines()
     rule = next((i for i in range(len(rows) - 1, -1, -1) if re.fullmatch(r'─{3,}', rows[i].rstrip())), 0)
-    needed = _answer_rows(answer, max(width - 10, 2))  # measured on 2.1.358: 37 text columns in a 47-column pane
+    # Measured on 2.1.358: 37 text columns in a 47-column pane; a multi-select row loses 4 more to its box.
+    needed = _answer_rows(answer, max(width - (14 if box else 10), 2))
     # The card already holds one row for the answer. The spare row is for the hints, which can take a second
     # row when the cursor moves to the own-answer row.
     if needed + 1 > height - (len(rows) - rule):
@@ -2901,6 +2902,9 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
     Claude's own-answer row, and then every later tap types more ("344"). So: read the cursor row, press Up or Down
     until it is on the chosen row (checking the screen after each press), then Enter. answer: text for the own-answer row;
     its old text is removed first. With a digest, verify the full prompt and preserve drafts.
+
+    On a Claude multi-select question, answer only types into the own-answer row, which ticks it: no Enter, so the
+    user's Done submits it with the other ticks. An empty answer removes the text and its tick.
 
     The Codex folder trust card (B1170): its second option goes as Esc, which Codex reads as that option on any row,
     so it can never confirm Trust. Trust refuses before any key: it stays in the terminal."""
@@ -2925,6 +2929,7 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
 
     codex = entry['agent'] == 'codex'
     total, model_card = [], False
+    boxed = False  # typing into the own-answer row of a multi-select question
 
     def press(*keys, index, typed=None, check=False):
         with ask_bridge.screen_reply(entry):
@@ -2934,7 +2939,7 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
             run([paths.TMUX, 'send-keys', '-t', entry['id'], *keys], check=True, capture_output=True, timeout=5)
 
     def look(typed=None, *, writing=False):
-        nonlocal model_card
+        nonlocal model_card, boxed
         untitled = None
         if writing:
             try:
@@ -2967,7 +2972,10 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
         if trust_card and trust != trust_card[0]:
             raise MenuChanged(menu_refusal(entry, helper=digest is not None))
         trust_card[:] = [trust] if trust else []
-        if not menu or menu.get('multi') or current_prompt is not None and not current_prompt():
+        boxed = bool(answer is not None and digest is None and menu and menu.get('multi') and any(
+            option['id'] == choice and option.get('placeholder') == choice_state.ASK_346_FREE
+            for option in menu['options']))
+        if not menu or menu.get('multi') and not boxed or current_prompt is not None and not current_prompt():
             raise MenuChanged(menu_refusal(entry, helper=digest is not None))
         content = menu_digest(menu)
         if expected is not None and expected != content:
@@ -2980,7 +2988,9 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
                     None if digest is None else option.get('placeholder', 'Type something.'))
                 if wanted is not None and current != ''.join(wanted.split()):
                     raise DraftError('The free-answer field has different text. Open the terminal to check its draft.')
-        return menu['options'], content
+        control = menu.get('control') if boxed else None
+        # Next or Submit is below the own-answer row and can hold the cursor.
+        return menu['options'] + ([{'id': None, 'text': '', 'selected': control['selected']}] if control else []), content
 
     expected = digest or revision
     trust_card = []
@@ -3005,10 +3015,12 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
     if answer is not None and not free:
         raise ValueError('This option takes no text.')
     placeholder = options[target].get('placeholder', 'Type something.')
+    if answer is not None and not answer.strip() and not boxed:
+        raise ValueError('Type your answer in the message box, then send it.')
     if answer is not None and placeholder == choice_state.ASK_346_FREE:
         if answer.strip() == 'Chat about this':
             raise ValueError('Tether reads that text as a different row, so it sent nothing. Type it in the terminal.')
-        refuse_long_answer(entry, ' '.join(answer.split()), run)
+        refuse_long_answer(entry, ' '.join(answer.split()), run, box=boxed)
     if label is not None and not free and options[target]['text'] != label:
         raise MenuChanged(menu_refusal(entry))
     for _ in range(len(options) * 2 + 2):
@@ -3045,8 +3057,10 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
                     break
             else:
                 raise RuntimeError('Could not clear the old answer. Open the terminal to answer it.')
-        buffer = 'tmux-mobile-' + uuid.uuid4().hex
         typed = ' '.join(answer.split())
+        if boxed and not typed:
+            return
+        buffer = 'tmux-mobile-' + uuid.uuid4().hex
         buffer_pending = True
         try:
             run([paths.TMUX, 'load-buffer', '-b', buffer, '-'], input=typed.encode(), check=True, capture_output=True, timeout=5)
@@ -3060,10 +3074,16 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
         for _ in range(30):  # up to 3 s for the redraw
             sleep(.1)
             try:
-                look(typed)
-                break
+                row = look(typed)[0][target]
+                if not boxed or row.get('checked'):
+                    break
             except (DraftError, MenuChanged):  # a half-drawn frame; press() checks again
                 pass
+        else:
+            if boxed:
+                raise MenuChanged(menu_refusal(entry, check=True))
+        if boxed:
+            return
     press('Enter', index=target, typed=typed if answer is not None else None, check=True)
 
 
@@ -3174,8 +3194,8 @@ def _wait_for_box(entry, run, sleep, revision, row, checked):
 
 def _finish_claude_multi(entry, menu, press, run, sleep):
     index, _, _, ask_id = menu['menu_identity']
-    advance = menu['control']['kind'] == 'next'
-    ticks = [item['text'] for item in menu['options'] if item['kind'] == 'option' and item.get('checked')]
+    advance = index + 1 < menu['menu_identity'][1]  # the last question's "Next" opens the review
+    ticks = [item['text'] for item in menu['options'] if item.get('checked')]
     press('Enter')
 
     def look():
@@ -3186,12 +3206,16 @@ def _finish_claude_multi(entry, menu, press, run, sleep):
             if following and following['menu_identity'][0] == index + 1 and following['menu_identity'][3] == ask_id:
                 return True
         elif _open_claude_ask(entry) == menu['ask']:
-            return choice_state.ask_review(frame)
+            return 'open' if choice_state.ask_review_open(frame) else choice_state.ask_review(frame)
+        elif menu['menu_identity'][1] == 1 and not choice_state.ask_current(frame):
+            return True  # 2.1.358 sends one question's answer straight from Submit, with no review
         return None
 
     result = _wait_for_picker_redraw(look, sleep)
-    if advance and result:
+    if result is True:
         return
+    if result == 'open':
+        raise MenuChanged(REVIEW_OPEN)
     if result:
         blocks = result['blocks']
         questions = [' '.join(item['question'].split()) for item in menu['ask']['questions']]
@@ -3212,7 +3236,9 @@ def _review_ticks_match(answer, ticks):
     # Compare the labels in any order because their order can follow the order of selection.
     parts = re.findall(r'("(?:\\.|[^"\\])*"|(?:(?!, )[^"\n])+)(?:, |$)', answer)
     labels = [json.dumps(label, ensure_ascii=False) if ', ' in label or '"' in label else label for label in ticks]
-    return ', '.join(parts) == answer and sorted(parts) == sorted(labels)
+    # A wrapped own answer reads back with a space where Claude broke a long word, so compare without spaces.
+    bare = lambda texts: sorted(''.join(text.split()) for text in texts)
+    return ', '.join(parts) == answer and bare(parts) == bare(labels)
 
 
 def picker_choose(entry, row, labels, then='Enter', run=subprocess.run, sleep=time.sleep, heading=None, *, revision=None,
@@ -3301,21 +3327,24 @@ def picker_choose(entry, row, labels, then='Enter', run=subprocess.run, sleep=ti
             if submit:
                 if not control:
                     raise MenuChanged(menu_refusal(entry))
-                boxes = [picker_row_key(item) for item in items if item['kind'] == 'option' and item.get('checked')]
+                boxes = [picker_row_key(item) for item in items if item.get('checked')]
                 if not boxes:
                     # Claude would go on, or show a review with "Some questions are unanswered".
                     raise MenuChanged(NO_TICKS)
                 if sorted(boxes) != sorted(labels):
                     # The ticks changed in the terminal after the user looked: the revision names the question only.
                     raise MenuChanged(menu_refusal(entry))
-                target = len(items) - 1  # the unnumbered control sits between the free and chat rows
             elif (menu['question'] != heading or [picker_row_key(item) for item in items] != labels
                   or items[row]['kind'] != 'option'
                   # The ticks changed in the terminal after the user looked: Space would invert the wrong state.
                   or then == 'Space' and bool(items[row].get('checked')) != ticked):
                 raise MenuChanged(menu_refusal(entry))
             if control:
-                items = [*items[:-1], control, items[-1]]
+                # The unnumbered control sits above "Chat about this", or last where Claude draws no such row.
+                below = len(items) - (items[-1]['kind'] == 'chat')
+                items = [*items[:below], control, *items[below:]]
+                if submit:
+                    target = below
         else:
             if answering and claude and (choice_state.ask_current(frame) or {}).get('multi'):
                 raise MenuChanged(menu_refusal(entry))

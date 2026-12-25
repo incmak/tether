@@ -7,7 +7,7 @@ import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react
 import { Search, Clock3, Check, Terminal, X, RefreshCw, Gauge, SquareTerminal, Layers, CalendarClock } from 'lucide-react'
 import { TextMessagePartProvider } from '@assistant-ui/react'
 import { useTaskStop } from './taskStop'
-import { ASK_NO_LONGER_WAITING, BRIDGE_UPDATE_TEXT, bridgeOf, cronTime, errorText, goalStatusLabel, screenKeysFor } from './api'
+import { ASK_NO_LONGER_WAITING, BRIDGE_UPDATE_TEXT, bridgeOf, cronTime, errorText, goalStatusLabel, screenKeysFor, ownAnswerOption } from './api'
 import { beginAnswerPress, clearAnswerPress, takeAnswerPress } from './answerPress'
 import type { Api, Approval, AskAnswer, AskBridge, Attention, ChatData, Choice, DialogAction, Footer, FooterCron, FooterTask, LiveState, Pane, PromptAction, ScheduledRun } from './api'
 import { useModal, usePolling } from './hooks'
@@ -62,6 +62,7 @@ interface ChoiceDockProps {
   approval: Approval | null; attention: Attention | null; plan?: ChatData['plan']; agent: string; disabled: boolean
   permissionsTab?: string | null; onOpenTerminal?: () => void; onFocusReply?: () => void; onAsk?: AnswerBridge
   onChoose: (kind: 'approval' | 'menu', option: Choice, approval: Approval | null, feedback?: string) => Promise<void>
+  onClearAnswer?: (option: Choice) => Promise<unknown>
   onKey: (key: string) => unknown
   screenKeys?: string[]
   onPermissionsTab?: (tab: string) => Promise<boolean>
@@ -172,7 +173,7 @@ function BridgeResponse({ ask, disabled, onAnswer }: {
 }
 
 export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoose, onKey, onAsk, screenKeys, onPermissionsTab,
-  onAction, onDialog, onType, onFocusReply, onPick, onOpenTerminal, permissionsTab }: ChoiceDockProps) {
+  onAction, onDialog, onType, onFocusReply, onPick, onOpenTerminal, permissionsTab, onClearAnswer }: ChoiceDockProps) {
   const [feedback, setFeedback] = useState('')
   const [feedbackVoiceBusy, setFeedbackVoiceBusy] = useState(false)
   const feedbackId = useId()
@@ -235,10 +236,14 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
   // "Chat about this" closes the question so the user can talk it through: put them in the message box after it.
   const chat = (option: Choice) => !approval && (option.kind ? option.kind === 'chat' : option.text === 'Chat about this')
   const optionRows = options.map((option, at) => ({ option, at, key: `row-${at}` }))
-    .filter(({ option }) => !numberedMulti || (!option.free && !chat(option)))
+    .filter(({ option }) => !numberedMulti || !chat(option) && (!option.free || option.id === ownAnswerOption(attention)?.id))
   const pick = async (option: Choice) => {
     if (feedbackVoiceBusy) return
-    if (option.free) { focusBox(); return }
+    if (option.free) {
+      if (!numberedMulti || !checkedById.get(option.id)) { focusBox(); return }
+      setPicked(option.id); try { await onClearAnswer?.(option) } finally { setPicked(null) }
+      return
+    }
     setPicked(option.id); try { await onChoose(kind, option, approval, option.id === keepPlanning?.id ? feedback.trim() || undefined : undefined) } finally { setPicked(null) }
     if (chat(option)) focusBox() }
   // A Claude slash-command dialog (/mcp, /config, /resume ...): its rows, tabs and keys as controls.
@@ -347,10 +352,12 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
         onKeyDown={event => { if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) beginAnswerPress(event.currentTarget, dockPressId) }}
         onClick={() => {
           if (!takeAnswerPress(dockPressId).ok) return
-          void (tickPick ? tick(at) : pick(option))
+          void (tickPick && !option.free ? tick(at) : pick(option))
         }}>
         <span className="choice-number">{picked === option.id ? '…' : option.id}</span>{checkedById.has(option.id) && <Box checked={checkedById.get(option.id)!} multi={multiBox} />}{option.free
-          ? <span><strong>Type your own answer</strong><small>{option.text === (option.placeholder ?? 'Type something.') ? 'Write it in the message box below, then send.' : `In the terminal now: “${option.text}”. Your answer from the message box replaces it.`}</small></span>
+          ? numberedMulti && checkedById.get(option.id)
+            ? <span><strong>{option.text}</strong><small>Your own answer. Choose it to remove it, or send another from the message box.</small></span>
+            : <span><strong>Type your own answer</strong><small>{option.text === (option.placeholder ?? 'Type something.') ? numberedMulti ? 'Write it in the message box below and send, then choose Done.' : 'Write it in the message box below, then send.' : `In the terminal now: “${option.text}”. Your answer from the message box replaces it.`}</small></span>
           : <span><strong>{checkedById.has(option.id) ? option.text.replace(/^\[[ ✔xX]\]\s+/, '') : option.text}</strong>{chat(option) ? <small>Close the question and talk it through in the message box.</small> : option.detail && <small>{option.detail}</small>}</span>}</button>
         {!option.free && !chat(option) && <OptionPreview text={option.preview} label={option.text} />}</Fragment>)}</div>}
       {!picker && choice && !modelWindow && options.length > 0 && (choice.more_above !== 0 || choice.more_below !== 0) && (onPick && !approval
