@@ -4048,10 +4048,27 @@ def _idle_status_rows(agent, screen, folders, repo, branch, width, *, codex_box=
 
 
 CLAUDE_SPINNER = detection_rules.pattern('claude', 'SPINNER')
+def _cut_of(text):
+    """A pattern for any start of text, also none of it: a narrow pane cuts a notice there and adds "…"."""
+    pattern = ''
+    for char in reversed(text):
+        pattern = f'(?:{re.escape(char)}{pattern})?'
+    return pattern
+
+
 # One-line notices Claude 2.1.358 shows under or right of the mode row. None takes a key.
-CLAUDE_FOOTER_NOTICE = re.compile(r"(?:^\s*|\s{3,})(?:tmux focus-events off ·(?: .*|…)|[○◔◐◕●] (?:low|medium|high|xhigh|max) · /effort"
-                                  r'|ctrl\+g to edit in \S+|ctrl\+y to paste deleted text'
-                                  r"|You've used \d+% of your(?: (?:[\w-]+ )+limit(?: ·(?: .*|…))?|[\w -]*…))$")
+_CLAUDE_NOTICE = (r'tmux focus-events off ·(?: .*|…)|[○◔◐◕●] (?:low|medium|high|xhigh|max) · /effort'
+                  r'|ctrl\+g to edit in \S+|ctrl\+y to paste deleted text'
+                  r"|You've used \d+% of your(?: (?:[\w-]+ )+limit(?: ·(?: .*|…))?|[\w -]*…)")
+# The same notices cut short, as seen only before a draft label.
+_CUT_NOTICE = '(?:' + '|'.join(
+    [_cut_of('tmux focus-events off'), _cut_of('ctrl+y to paste deleted text'), _cut_of('ctrl+g to edit in '), r'ctrl\+g to edit in \S*']
+    + ['[○◔◐◕●]' + _cut_of(f' {level} · /effort') for level in ('low', 'medium', 'high', 'xhigh', 'max')]) + ')…'
+# A stash adds "draft stashed", and briefly "draft restored"; both can show at once (B1731). The labels stand alone or
+# after a notice, with as little as one space in front.
+_DRAFT_NOTICE = r'draft (?:stashed|restored)(?: · draft (?:stashed|restored))*'
+CLAUDE_FOOTER_NOTICE = re.compile(rf'(?:^\s*|\s{{3,}})(?:{_CLAUDE_NOTICE})$'
+                                  rf'|(?:^\s*|\s+)(?:(?:(?:{_CLAUDE_NOTICE}|{_CUT_NOTICE}) )?· )?{_DRAFT_NOTICE}$')
 
 
 def _claude_composer_bounds(lines, anchor):
@@ -5408,6 +5425,7 @@ class _DraftRows(list):
         self.scrolled = scrolled
         self.exact_codex_wrap = exact_codex_wrap
         self.claude_wrap = claude_wrap
+        self.stash_waits = False  # set for Claude by prompt_draft, from the footer under these rows
         # The first row starts with the "!" that Claude draws as its shell-mode marker: it takes no cell after the marker.
         self.claude_shell = claude_shell
 
@@ -5583,7 +5601,9 @@ def _codex_fill_frame(lines, styled, start):
     padding rows of the exact box. (): no fill touches the composer. None: a fill is present but is not the exact box.
     One fill must cover the row above the prompt marker and every row down to the status row, and nothing outside
     them: not the row above the box, and no cell from the status row to the end of the screen. Typed text cannot set a
-    fill, so a typed status row cannot end the box. A message in the chat has the same fill and a blank row below it."""
+    fill, so a typed status row cannot end the box. A message in the chat has the same fill and a blank row below it.
+    A draft that fills the full height leaves no row for the status (B1685, _codex_composer_full): then the box ends on
+    the last row of the screen. Only _codex_blank_hint accepts it for a write."""
     rows = _row_fills(styled)[:len(lines)]
     if not any(end or under - {None} for under, end in rows[max(start - 1, 0):]):
         return ()
@@ -5595,8 +5615,11 @@ def _codex_fill_frame(lines, styled, start):
         return rows[index] == ({colour} if lines[index] else set(), colour)
 
     status = next((index for index in range(start, len(lines)) if not filled(index, fill)), None)
+    if status is None and _codex_composer_full(lines, start):
+        status = len(lines)
     if (not filled(start - 1, fill) or start > 1 and rows[start - 2][1] == fill
-            or status is None or status < start + 2 or lines[status - 1].strip() or not lines[status].strip()
+            or status is None or status < start + 2 or lines[status - 1].strip()
+            or status < len(lines) and not lines[status].strip()
             or not all(filled(index, None) for index in range(status, len(lines)))):
         return None
     return start - 1, status - 1
@@ -5608,18 +5631,54 @@ def _codex_draft_frame(lines, styled, start, width):
     return _codex_fill_frame(lines, styled, start) if frame == () else frame
 
 
+def _codex_composer_full(lines, start):
+    """True when the box and its footer have the most rows that Codex allows (composer_height_limit in side_pane.rs of
+    0.177.3 and 0.180.0). Only then does an idle tab leave out footer rows. A starting tab has no footer at any height."""
+    height = len(lines)
+    return height - (start - 1) == min(max(height * 2 // 3, 8), height)
+
+
 def _codex_status_block(lines, start, end, idle_status):
     """The status rows below a framed draft when no hint is on the screen, else None. The footer's last row is blank, or
     with a picture attached Codex leaves that row out (B1675, footer rows in composer_layout.rs of 0.177.3 and 0.180.0).
     A hint such as "Paste pending.", which blocks Enter, would then be the last row, and Codex wraps the status at any
     word, so its text proves nothing. The rows must be idle_status: the ones above the hint in the empty box that this
-    send started from."""
+    send started from. A tall draft leaves one footer row or none (B1685, _codex_composer_full). A hint takes one row
+    before the status gets any (FooterLayout::allocate), so when that row is the status there is no hint. The caller
+    checks that it is. No row at all is an empty list, and only the filled box can show that. "Paste pending." has no
+    row there either, so a picture is refused. A short pane can give the status two rows down to the last one, although
+    the empty box cut it to one (B1728, _codex_status_wrapped)."""
     below = lines[end + 1:]
-    if below and not below[-1].strip():
-        return below[:-1]
-    if below == idle_status and re.search(r'\[Image\s+#\d+\]', ' '.join(row.strip() for row in lines[start:end])):
+    picture = re.search(r'\[Image\s+#\d+\]', ' '.join(row.strip() for row in lines[start:end]))
+    if _codex_composer_full(lines, start) and (
+            len(below) == 1 and below[0].strip() or not below and not lines[end].strip() and not picture):
         return below
-    return None
+    if below and not below[-1].strip():
+        return below[:-1] or None
+    return below if below == idle_status and picture or _codex_status_wrapped(below, idle_status) else None
+
+
+def _codex_status_wrapped(below, idle_status):
+    """True when these two or more rows down to the last row of the screen are all status. A hint leaves the status one
+    row less (FooterLayout::allocate), so it cannot stand below the rows of the empty box, or below text that this box
+    cut off. Three cases pass: the rows are the empty box's status rows; they are its first rows, and the last one is
+    cut with "…" (a status of three or more rows that now has two); or that box cut its one row with "…" and these two
+    rows go on past the cut with the same text. There Codex wraps at a word or inside a long one, so blanks are not
+    compared. When the first of the two holds all the text before the cut, nothing proves the second: refused."""
+    if len(below) < 2 or not idle_status or not below[-1].strip():
+        return False
+    if below == idle_status:
+        return True
+    if len(below) < len(idle_status):
+        last = below[-1].rstrip()
+        return (below[:-1] == idle_status[:len(below) - 1] and last.endswith('…') and bool(last[:-1].strip())
+                and idle_status[len(below) - 1].startswith(last[:-1]))
+    if len(below) != 2 or len(idle_status) != 1:
+        return False
+    cut = ''.join(idle_status[0].split())
+    rows = [''.join(row.split()) for row in below]
+    return (cut.endswith('…') and len(cut) - 1 > len(rows[0])
+            and ''.join(rows).startswith(cut[:-1]))
 
 
 def _codex_context_alone(rows, width):
@@ -5655,6 +5714,7 @@ def _codex_blank_hint(lines, styled, start, frame, cursor, width, menu=True, idl
             and not styled[start].startswith('\x1b[2m', marker.end()) and ''.join(lines[start:end])[1:].strip() != ''
             and (not (top and lines[top - 1].strip()) or _codex_menu_ready(lines, styled, start, end, menu, cursor))
             and (_codex_context_alone(lines[end + 1:], width)
+                 or below == []
                  or below is not None and 0 < len(below) <= 5 and all(CODEX_FOOTER_INDENT.match(row) for row in below)
                  and CODEX_STATUS_START.match(below[0].strip()) is not None))
 
@@ -5666,6 +5726,8 @@ def _codex_draft_end(lines, styled, start, *, read_only=False, width=None, curso
         return None
     if frame and _codex_blank_hint(lines, styled, start, frame, cursor, width, menu, idle_status):
         return frame[1]
+    if frame and frame[1] == len(lines) - 1 and not lines[frame[1]].strip():
+        return None  # A filled box with no footer (B1685): the checks below, also for a "/command", need a footer.
     lines = codex_unframed(lines, start, width)
     last = next((index for index in range(len(lines) - 1, start, -1) if lines[index].strip()), start)
     end = frame[1] if frame else next((index for index in range(last - 1, start, -1) if not lines[index].strip()), start)
@@ -5969,6 +6031,8 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
                               scroll_margin=scroll_margin, agent=agent, shell=shell)
     rows.blank_rows = agent == 'codex' and codex_blank_only(lines, start, end)
     rows.pane_width = pane_width
+    if agent == 'claude':
+        rows.stash_waits = _claude_stash_waits(lines[end + 1:])  # This capture's footer, also after a resize.
     if agent == 'codex' and frame and complete:
         last = next(index for index in range(len(lines) - 1, -1, -1) if lines[index].strip())
         rows.codex_status = lines[end + 1:last]
@@ -8075,8 +8139,16 @@ CODEX_LIVE_RESERVE = 2  # This much of SEND_BUDGET stays for the paste and its c
 # The transcript check after Enter gets what is left of this, counted from the start of the send, so that the answer
 # reaches the chat before its 10 s request timeout (ui/src/api.ts).
 SEND_BUDGET = 8.5
-# How long Claude may show a sent message before Tether presses Enter again while a stashed draft waits (B1049).
+# How long Tether watches Claude's box after Enter while a stashed draft waits, before it asks the transcript (B1049).
 STASH_ENTER_WAIT = 3
+
+
+def _claude_stash_waits(footer_rows):
+    """True when Claude's footer says that a stashed draft waits (2.1.358, B1690). Claude brings it back after the next
+    submit, also a stash that the user made or that a restarted Tether left behind."""
+    return any(OSC.sub('', row).rstrip().endswith('draft stashed') for row in footer_rows)
+
+
 # Agents whose input box is polled around Enter (live-tested in B826). Antigravity slash commands keep the fixed
 # waits and read once before and after each Enter (antigravity_command_submit).
 ENTER_POLL = ('claude', 'codex')
@@ -8514,6 +8586,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
     # Codex puts an unknown command back in the box, so a second Enter would run it again (B1674).
     codex_command = agent == 'codex' and codex_menu_text(message) == 'command'
     cells = queued_before = None
+    stash_waits = expected_restore is not None
     try:
         for index, part in enumerate(parts):
             buffer_pending = True
@@ -8523,6 +8596,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 empty = empty_prompt(draft_entry, run, **({'busy_ok': True} if agy_prompt and not idle_only else {}))
                 if unchecked is not None and _codex_unchecked_refusal(empty, typed, parts):
                     raise DraftUnverified(unchecked=unchecked, pasted=False)
+                # From the empty box, before the paste: a slash command's menu covers Claude's footer.
+                stash_waits = stash_waits or getattr(empty, 'stash_waits', False)
                 if codex_pictures:
                     empty = live_codex_box(empty)
                     if with_pictures:
@@ -8598,8 +8673,16 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         startup_by = send_by if agent == 'codex' else None
         if agent == 'codex' and with_pictures:
             budget = max(0, pictures_by - time.monotonic())  # codex_shows used part of it.
+        redraw_by = time.monotonic() + budget if agent == 'codex' and not with_pictures else None
         first_draft = wait_for_draft(draft_entry, run, present=True, budget=budget,
                                      allow_scrolled=empty_verified, blank_hint=blank_hint)
+        # Codex can draw the rows of a tall draft first and the ↑ that marks the hidden ones later (B1685, over 0.5 s live
+        # on 0.180.0). Until then the draft reads as other text, so it gets the rest of the budget.
+        while (redraw_by is not None and not _pending_draft(first_draft, typed)
+               and not _long_draft(agent, first_draft, typed) and (left := redraw_by - time.monotonic()) > 0):
+            time.sleep(min(.05, left))
+            first_draft = wait_for_draft(draft_entry, run, present=True, budget=max(0, redraw_by - time.monotonic()),
+                                         allow_scrolled=empty_verified, blank_hint=blank_hint)
         current = first_draft
         settle = ENTER_SETTLE.get(agent, .2)
         if settle:
@@ -8697,9 +8780,9 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     confirm()
                     return confirmed()
                 patience = 2 if codex_command else .3
-                if expected_restore is not None:
-                    # A slow Claude can still show the message it accepted, and a second Enter would then submit the stash
-                    # that it restores (B1049). This ends as soon as the box changes, in 0.3 to 0.6 s on Claude 2.1.358.
+                if stash_waits:
+                    # A slow Claude can still show the message it accepted, so give the box longer to change (B1049).
+                    # This ends as soon as it does, in 0.3 to 0.6 s on Claude 2.1.358.
                     patience = max(.3, min(STASH_ENTER_WAIT, send_by - time.monotonic()))
                 draft = wait_for_draft(draft_entry, run, present=False, budget=patience,
                                        submitted=typed, expected_restore=expected_restore, pictures=pictures,
@@ -8709,6 +8792,10 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 if same_stash:
                     confirm()
                     return confirmed()
+                if stash_waits:
+                    # The box cannot tell a swallowed Enter from a slow Claude, and a second Enter would submit the
+                    # draft that Claude restores (B1690). Only the transcript settles it.
+                    return confirmed(confirm(allow_queue=True))
                 if attempt == 3 or codex_command:
                     break
                 verify(entry, run)

@@ -29,6 +29,36 @@ from own_time import own_time
 from test_tmux_isolation import private_tmux
 
 
+class ClaudeStashLabelTests(unittest.TestCase):
+    def test_only_the_captures_with_a_hidden_stash_report_one(self):
+        # B1690: real 2.1.358 captures. Claude keeps the label under the box for as long as the stash waits.
+        fixtures = Path(__file__).parent / 'fixtures'
+        waiting = set()
+        for path in fixtures.rglob('*.ansi'):
+            if 'claude' in str(path.relative_to(fixtures)):
+                rows = terminal.ANSI_SGR.sub('', path.read_text(errors='replace')).split('\n')
+                rules = [index for index, row in enumerate(rows) if row.startswith('──')]
+                if rules and terminal._claude_stash_waits(rows[rules[-1] + 1:]):
+                    waiting.add(path.relative_to(fixtures).as_posix())
+        folder = fixtures / 'claude_2.1.358_stash'  # every capture there holds a stash (B1690, B1731)
+        self.assertEqual(waiting, {path.relative_to(fixtures).as_posix() for path in folder.glob('*.ansi')})
+
+    def test_the_empty_box_carries_the_label_to_the_send(self):
+        entry = {'id': '%1', 'agent': 'claude'}
+        for name in ('hidden-stash-120.ansi', 'stashed-40.ansi'):
+            screen = (Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash' / name).read_text()
+            with self.subTest(name=name), patch.object(terminal, 'capture', return_value=screen):
+                draft = terminal.prompt_draft(entry)
+                self.assertEqual((any(draft), draft.stash_waits), (False, True))
+
+    def test_the_label_survives_a_pane_that_tether_resizes_first(self):
+        screen = (Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash' / 'hidden-stash-120.ansi').read_text()
+        with patch.object(terminal, 'capture', side_effect=['too small\n', screen]), \
+                patch.object(terminal, 'small_pane_reason', return_value='The pane is too small.'), \
+                patch.object(terminal.window_size, 'apply'), patch.object(terminal.time, 'sleep'):
+            self.assertTrue(terminal.prompt_draft({'id': '%1', 'agent': 'claude'}).stash_waits)
+
+
 class ReviewDraftTests(unittest.TestCase):
     entry = {'id': '%1', 'agent': 'claude'}
     message = '[Tether review] Please review this work.\n\nLast reply: fixed.'

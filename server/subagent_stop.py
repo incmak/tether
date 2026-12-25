@@ -9,6 +9,7 @@ import time
 
 from model_picker import press, visible
 import claude_hints
+import footer
 import paths
 import subagents
 import task_process
@@ -41,11 +42,13 @@ def list_navigation(screen):
 
 def detail_open(screen):
     return (has_action(screen, 'Esc/Enter/Space to close')
-            or (has_action(screen, 'Enter/Space to close') and has_action(screen, 'Esc to close')))
+            or (has_action(screen, 'Enter/Space to close') and has_action(screen, 'Esc to close'))
+            # 2.1.358 adds "ctrl+x ctrl+k to stop all agents" to a lower-case footer (B1730).
+            or (panel(screen) or {}).get('view') == 'detail')
 
 
 def dialog_open(screen):
-    return (has_action(screen, 'x to stop') or detail_open(screen)
+    return (has_action(screen, 'x to stop') or detail_open(screen) or panel(screen) is not None
             or list_navigation(screen) and has_action(screen, 'Esc to close'))
 
 
@@ -53,6 +56,8 @@ LIST_ACTIONS = {'↑/↓ to navigate', '↑/↓ to select'}
 DETAIL_ACTIONS = {'← to go back', 'Enter/Space to close', 'Esc/Enter/Space to close'}
 CLOSE_ACTIONS = {'Esc to close', 'Esc/Enter/Space to close'}
 # The Enter hint of a list row is "view", "show" (the "Earlier in this session" row) or absent.
+# The whole list footer of 2.1.358 at 60 columns with several running agents: it has no arrow hint (B1730).
+NARROW_LIST_FOOTER = ('x to stop', 'f to foreground', 'Enter to view', 'ctrl+x ctrl+k to stop all agents', 'Esc to close')
 PANEL_ACTIONS = LIST_ACTIONS | DETAIL_ACTIONS | CLOSE_ACTIONS | {'Enter to view', 'Enter to show'}
 # "x to stop", "f to foreground", "ctrl+x ctrl+k to stop all agents". Other rows can add an action of this form.
 KEY_ACTION = re.compile(r'(?:[a-z]|ctrl\+[a-z](?: ctrl\+[a-z])?) to [a-z ]{2,30}')
@@ -82,7 +87,7 @@ def panel(screen):
         view = 'list'
     else:
         return None
-    return {'view': view, 'body': body, 'actions': set(actions)}
+    return {'view': view, 'body': body, 'actions': set(actions), 'footer': tuple(actions)}
 
 
 def verified_detail(screen, target, now):
@@ -105,11 +110,15 @@ def verified_detail(screen, target, now):
     return fits('\n'.join(body), target, now)
 
 
+def lists_rows(shown):
+    return bool(LIST_ACTIONS & shown['actions']) or shown['footer'] == NARROW_LIST_FOOTER
+
+
 def verified_list(screen, listed):
     """True when the panel itself is the task list, offers its keys and holds exactly the rows that were read."""
     shown = panel(screen)
     return (shown is not None and shown['view'] == 'list' and {'Enter to view', 'x to stop'} <= shown['actions']
-            and bool(LIST_ACTIONS & shown['actions']) and rows('\n'.join(shown['body'])) == listed)
+            and lists_rows(shown) and rows('\n'.join(shown['body'])) == listed)
 
 
 def tasks_typed(screen):
@@ -123,6 +132,13 @@ def tasks_typed(screen):
             and not any(claude_hints.panel_rule(line) for line in lines[bottom + 1:]))
 
 
+def shown_state(screen):
+    """What a key changes: the panel's view, or the agent bar's focus."""
+    bar = agent_bar(screen) or {}
+    return ((panel(screen) or {}).get('view'), bar.get('focus'), bar.get('action'), bar.get('selected'),
+            bar.get('collapsible'))
+
+
 def close(entry, run, sleep, *, is_open=dialog_open):
     """Esc is safe only while the tasks panel, or a focused agent bar row, is verified on the screen."""
     for _ in range(3):
@@ -132,7 +148,14 @@ def close(entry, run, sleep, *, is_open=dialog_open):
         if panel(screen) is None and (agent_bar(screen) or {}).get('focus') != 'row':
             raise ScreenVeto('Could not identify the tasks dialog. Check the terminal view.')
         press(entry, 'Escape', run=run)
-        sleep(0.35)
+        for _ in range(8):
+            sleep(0.35)
+            after = visible(entry, run)
+            if not is_open(after) or shown_state(after) != shown_state(screen):
+                break
+        else:
+            # No key follows one that does not show: a second Escape could interrupt Claude or open Rewind (B1730).
+            raise ScreenVeto('The tasks dialog did not close. Check the terminal view.')
     if is_open(visible(entry, run)):
         raise StopError('The tasks dialog did not close. Check the terminal view.')
 
@@ -251,7 +274,8 @@ def detail_facts(screen, target):
     if 'Prompt' in detail_lines:
         body = []
         for line in detail_lines[detail_lines.index('Prompt') + 1:]:
-            if 'to close' in line or line in ('Progress', 'Result', 'Response'):
+            # A narrow pane wraps the key hints, so "to close" can be on their second row.
+            if 'to close' in line or line.startswith('← to go back') or line in ('Progress', 'Result', 'Response'):
                 break
             body.append(line)
     # Progress lines also start with "›", so exactly one header must name the agent.
@@ -300,6 +324,12 @@ def is_target(target, row):
     return not row.get('unverified_task') and matches_row(target, row)
 
 
+def cursor_row(listed):
+    """Which row the cursor is on. Rows that appear or change elsewhere in the list do not move it."""
+    return [(row['section'], row['label'], sum(other['label'] == row['label'] for other in listed[:at]))
+            for at, row in enumerate(listed) if row['selected']]
+
+
 def open_task_detail(entry, target, run, sleep, clock=time.time, observe_list=None):
     """Open /tasks and return the target's verified detail. Leave the dialog open.
 
@@ -319,17 +349,24 @@ def open_task_detail(entry, target, run, sleep, clock=time.time, observe_list=No
         shown = panel(screen)
         return shown is not None and shown['view'] == 'detail' and '← to go back' in shown['actions']
 
-    def wait_for(ready, tries=14):
+    def wait_for(ready, left=None, tries=14):
+        """left: the view the last key should leave. While it is still shown, no other key may follow (B1730)."""
         for _ in range(tries):
             sleep(0.3)
             screen = visible(entry, run)
             if ready(screen):
                 return screen
-        raise StopError('The tasks dialog changed. Check the terminal view.')
+        unshown = left is not None and (panel(screen) or {}).get('view') == left
+        raise (ScreenVeto if unshown else StopError)('The tasks dialog changed. Check the terminal view.')
 
     def in_list(screen):
-        return (not detail_open(screen) and list_navigation(screen)
-                and has_action(screen, 'Enter to view') and has_action(screen, 'x to stop'))
+        # The panel reader also takes the 2.1.358 lower-case footer with "ctrl+x ctrl+k to stop all agents" (B1730).
+        if (not detail_open(screen) and list_navigation(screen)
+                and has_action(screen, 'Enter to view') and has_action(screen, 'x to stop')):
+            return True
+        shown = panel(screen)
+        return (shown is not None and shown['view'] == 'list' and {'Enter to view', 'x to stop'} <= shown['actions']
+                and lists_rows(shown))
 
     press(entry, '-l', '/tasks', run=run)
     for _ in range(12):  # A busy machine can draw the typed text late.
@@ -356,7 +393,7 @@ def open_task_detail(entry, target, run, sleep, clock=time.time, observe_list=No
             raise StopError(f'Could not identify that {noun}. Stop it in the terminal.')
         veto(can_go_back(screen))
         press(entry, 'Left', run=run)
-        screen = wait_for(in_list)
+        screen = wait_for(in_list, 'detail')
 
     def read_list(screen):
         if not in_list(screen):
@@ -383,15 +420,22 @@ def open_task_detail(entry, target, run, sleep, clock=time.time, observe_list=No
                 break
             veto(verified_list(screen, listed))
             press(entry, 'Down' if index > selected[0] else 'Up', run=run)
-            sleep(0.18)
-            screen = visible(entry, run)
+            # Claude can redraw late: a second key before this one shows would pass the target (B1730).
+            before = cursor_row(listed)
+            for _ in range(16):
+                sleep(0.18)
+                screen = visible(entry, run)
+                if cursor_row(rows(screen)) != before:
+                    break
+            else:
+                raise ScreenVeto(f'Could not reach that {noun}. Stop it in the terminal.')
         raise StopError(f'Could not reach that {noun}. Stop it in the terminal.')
 
     def view(index, screen):
         """Open the row's detail view; Enter is pressed only on a verified candidate row."""
         select(index, screen)
         press(entry, 'Enter', run=run)
-        return wait_for(detail_open)
+        return wait_for(detail_open, 'list')
 
     listed = read_list(screen)
     candidates = [index for index, row in enumerate(listed) if is_target(target, row)]
@@ -409,7 +453,7 @@ def open_task_detail(entry, target, run, sleep, clock=time.time, observe_list=No
                 raise StopError('The tasks dialog changed. Check the terminal view.')
             veto(can_go_back(detail))
             press(entry, 'Left', run=run)
-            screen = wait_for(in_list)
+            screen = wait_for(in_list, 'detail')
         if len(fitting) != 1:
             raise StopError(f'{len(candidates)} {noun}s share this name and could not be told apart. Stop it in the terminal.'
                             if fitting else f'Could not identify that {noun}. Stop it in the terminal.')
@@ -432,7 +476,13 @@ def stop_selected(entry, target, run, sleep, clock=time.time, pressed=None, obse
     if pressed is not None:
         pressed['x'] = True
     press(entry, 'x', run=run)
-    sleep(0.18)
+    # An Escape before x shows would hit the screen that x leads to, and then Claude's turn (B1730).
+    for _ in range(16):
+        sleep(0.18)
+        screen = visible(entry, run)
+        if not (detail_open(screen) and has_action(screen, 'x to stop')):
+            return True
+    return False
     visible(entry, run)
 
 
@@ -490,17 +540,27 @@ def agent_bar_parts(screen):
     if (not prompt or not re.match(r'^❯(?:\s|$)', prompt[0])
             or prompt[0][1:].strip().startswith('Message @')):
         return None
-    below = [line for line in lines[bottom + 1:] if line]
-    if not below:
+    # Custom status line rows can come above the footer, and Claude's notices around it (B1730). The footer is the
+    # row directly above "main".
+    below = [terminal_input.CLAUDE_FOOTER_NOTICE.sub('', line).rstrip() for line in lines[bottom + 1:]]
+    below = [line for line in below if line]
+    main = next((i for i in reversed(range(len(below))) if (row := BAR_ROW.fullmatch(below[i])) and row[3] == 'main'), None)
+    if not main:
         return None
-    footer, *row_lines = below
-    return prompt, footer, row_lines
+    return prompt, below[main - 1], below[main:]
 
 
 def bar_rows(row_lines):
-    """Verify the whole row block and locate its selection without reading the footer."""
+    """Verify the whole row block and locate its selection without reading the footer.
+
+    Claude 2.1.358 lists 5 agents and scrolls the rest (B1730): "↓ N more" under the rows counts the agents below,
+    and "↑ N more" right of "main" counts those above."""
     parsed = []
     selected, main = [], []
+    above, below = 0, 0
+    if row_lines and footer.MORE_AGENTS.fullmatch(row_lines[-1]):
+        below = int(row_lines[-1].split()[1])
+        row_lines = row_lines[:-1]
     for index, line in enumerate(row_lines):
         row = BAR_ROW.fullmatch(line)
         if row is None:
@@ -509,16 +569,17 @@ def bar_rows(row_lines):
         if cursor:
             selected.append(index)
         if kind == 'main':
-            if dot != '●' or text or compact:
+            if dot != '●' or compact or text and not re.fullmatch(r'↑ [1-9]\d* more', text):
                 return None
             main.append(index)
+            above = int(text.split()[1]) if text else 0
         elif dot == '●' or not (text or compact or re.fullmatch(r'[1-9]\d* idle agents?', kind)):
             return None
-        value, waiting = waiting_row(text or '')
+        value, waiting = waiting_row('' if kind == 'main' else text or '')
         parsed.append({'kind': kind, 'value': value, 'waiting': waiting})
     if len(main) != 1 or len(selected) > 1:
         return None
-    return parsed, selected[0] if selected else None, main[0]
+    return parsed, selected[0] if selected else None, main[0], above, below
 
 
 def agent_bar(screen):
@@ -530,7 +591,7 @@ def agent_bar(screen):
     rows = bar_rows(row_lines)
     if rows is None:
         return None
-    parsed, selected, main = rows
+    parsed, selected, main, above, below = rows
     actions = {_norm(part) for part in footer.split('·')}
     row_actions = actions - {STOP_ALL_ACTION, COLLAPSE_ACTION}
     action = None
@@ -559,9 +620,21 @@ def agent_bar(screen):
             focus = 'prompt'
         else:
             return None
-    return {'focus': focus, 'action': action, 'rows': parsed, 'selected': selected,
+    return {'focus': focus, 'action': action, 'rows': parsed, 'selected': selected, 'above': above, 'below': below, 'prompt': prompt,
+            'collapsible': COLLAPSE_ACTION in actions,
             'selected_text': row_lines[selected] if selected is not None else None,
             'draft': bool(prompt[0][1:].strip() or any(line.strip() for line in prompt[1:]))}
+
+
+def only_suggested(entry, run, prompt):
+    """True when the input box holds only Claude's dimmed suggested reply, which is not a draft (B1730)."""
+    styled = terminal_input.capture(entry, run, styled=True)
+    lines = terminal_input.ANSI_SGR.sub('', styled).split('\n')
+    rules = [i for i, line in enumerate(lines) if re.fullmatch(r'─+', line.rstrip())]
+    if len(rules) < 2 or [line.rstrip() for line in lines[rules[-2] + 1:rules[-1]]] != [line.rstrip() for line in prompt]:
+        return False  # This capture does not show the input box that was read.
+    dimmed = terminal_input.placeholder_text(styled, '❯', start=rules[-2] + 1, end=rules[-1])
+    return bool(dimmed and dimmed.strip())
 
 
 def rendered_description(meta_description):
@@ -578,6 +651,7 @@ def rendered_description(meta_description):
 
 
 def bar_target(bar, kind, rendered, waiting):
+    """The target's row, or None when it is not shown and more agents are below the list."""
     boundary = rendered + ' ·'
     values = [(index, row['value'], row['waiting']) for index, row in enumerate(bar['rows'])
               if row['kind'] == kind and row['value'] is not None]
@@ -588,6 +662,8 @@ def bar_target(bar, kind, rendered, waiting):
     if not candidates and any((counts is None or value.endswith('…'))
                               and len(value.removesuffix('…')) < len(boundary) for _, value, counts in values):
         raise StopError(BAR_NARROW_ERROR)
+    if not candidates and bar['below']:
+        return None
     if not candidates or bar['rows'][candidates[0]]['waiting'] != waiting:
         raise StopError(BAR_ID_ERROR)
     return candidates[0]
@@ -595,6 +671,10 @@ def bar_target(bar, kind, rendered, waiting):
 
 def tasks_panel_open(screen):
     """Distinguish the /tasks panel's actions from the agent bar's own x to stop."""
+    shown = panel(screen)
+    # The strict reader takes the 2.1.358 footers, and no agent bar (B1730).
+    if shown is not None and (shown['view'] == 'list' or {'x to stop', '← to go back'} & shown['actions']):
+        return True
     sections = re.split(r'(?m)^[▔─]{20,}[ \t]*$', screen)
     if len(sections) < 2 or not sections[-1].strip():
         return False
@@ -622,9 +702,27 @@ def stop_from_agent_bar(entry, agent, target, run, sleep, pressed, observe_bar=N
     def identify(bar):
         if bar is None:
             raise StopError(BAR_READ_ERROR)
-        if bar['draft']:
+        if bar['draft'] and not only_suggested(entry, run, bar['prompt']):
             raise StopError('There is an unsent draft in the agent input. Clear it, then try again.')
         return bar_target(bar, target['kind'], rendered, agent['waiting'])
+
+    def seen(done):
+        """Read until the last key shows. Claude can redraw after more than 0.18 s, and a key sent before that would
+        move a cursor that the screen does not show yet, so x could reach another agent (B1730)."""
+        for _ in range(16):
+            sleep(0.18)
+            screen = visible(entry, run)
+            bar = parse(screen)
+            if bar is not None and done(bar):
+                break
+        return bar
+
+    def cursor(bar):
+        # "↑ N more" moves only when the list scrolls; "↓ N more" also moves when another agent starts.
+        return bar['focus'], bar['selected'], bar['above']
+
+    def escaped(bar):
+        return None if bar is None else (bar['focus'], bar['action'], bar['selected'], bar['selected_text'], bar['collapsible'])
 
     rendered = rendered_description(agent['description'])
     if rendered is None:
@@ -634,19 +732,24 @@ def stop_from_agent_bar(entry, agent, target, run, sleep, pressed, observe_bar=N
     bar = parse(visible(entry, run))
     if bar is None:
         raise StopError(BAR_READ_ERROR)
-    sent_bar_key = False
+    sent_bar_key, last = False, None
     try:
-        for step in range(9):
+        # One Down for each row and each agent below the list, plus the footer pill and a spare.
+        steps = max(8, len(bar['rows']) + bar['below'] + 2)
+        for step in range(steps + 1):
             position = identify(bar)
             selected = bar['selected']
-            if selected == position:
+            if position is not None and selected == position:
                 break
-            if (selected is not None and selected > position) or step == 8:
+            if (position is not None and selected is not None and selected > position) or step == steps:
                 raise StopError('Could not reach that agent in the agent bar. Stop it in the terminal.')
+            last = cursor(bar)
             press(entry, 'Down', run=run)
             sent_bar_key = True
-            sleep(0.18)
-            bar = parse(visible(entry, run))
+            bar = seen(lambda new: cursor(new) != last)
+            if bar is not None and cursor(bar) == last:
+                sent_bar_key = False  # Not even Escape may follow it.
+                raise StopError('Could not reach that agent in the agent bar. Stop it in the terminal.')
 
         if bar['action'] != 'stop':
             raise StopError(BAR_ID_ERROR)
@@ -669,7 +772,7 @@ def stop_from_agent_bar(entry, agent, target, run, sleep, pressed, observe_bar=N
                 fitting.append(item)
         bar = parse(visible(entry, run))
         position = identify(bar)
-        if bar['selected'] != position or bar['action'] != 'stop' or bar['selected_text'] != selected_text:
+        if position is None or bar['selected'] != position or bar['action'] != 'stop' or bar['selected_text'] != selected_text:
             raise StopError(BAR_ID_ERROR)
         if len(fitting) > 1:
             raise StopError('Multiple agents share this name. Stop it in the terminal.')
@@ -680,8 +783,10 @@ def stop_from_agent_bar(entry, agent, target, run, sleep, pressed, observe_bar=N
             raise StopError(BAR_ID_ERROR)
         pressed['x'] = True
         press(entry, 'x', run=run)
-        sent_bar_key = True
-        sleep(0.18)
+        def stopped(new):
+            return new['action'] != 'stop' or new['selected_text'] != selected_text
+        after = seen(stopped)
+        sent_bar_key = after is None or stopped(after)  # No Escape after an x that does not show.
     finally:
         if sent_bar_key:
             row_escapes = 0
@@ -694,8 +799,12 @@ def stop_from_agent_bar(entry, agent, target, run, sleep, pressed, observe_bar=N
                     break
                 row_escapes += 1
                 # Collapse can preserve the row cursor. Verify it after each Escape.
+                before = escaped(bar)
                 press(entry, 'Escape', run=run)
-                sleep(0.35)
+                # A second Escape before the first shows would open Claude's Rewind dialog.
+                bar = seen(lambda new: escaped(new) != before)
+                if bar is None or escaped(bar) == before:
+                    break
             if bar is None or bar['focus'] != 'prompt':
                 raise StopError(BAR_CLOSE_ERROR)
 
@@ -837,7 +946,8 @@ def stop(entry, agent_id, run=subprocess.run, sleep=time.sleep, clock=time.time,
                 else:
                     if any(terminal_input.prompt_draft(entry, run)):
                         raise StopError(f'There is an unsent draft in the {noun} input. Clear it, then try again.')
-                    stop_selected(entry, target, run, sleep, clock, pressed, observe_list=observe_list)
+                    # When x does not show, leave the dialog open; confirm() still says whether it stopped.
+                    cleanup = stop_selected(entry, target, run, sleep, clock, pressed, observe_list=observe_list)
             except ScreenVeto:
                 cleanup = False
                 raise

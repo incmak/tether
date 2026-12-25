@@ -35,6 +35,8 @@ CARD_KEYS = {
 }
 AGENT = re.compile(r'^\s*([●◯○])\s+(\S+)(?:\s{2,}(.*?))?(?:\s{2,}(\d[\dhms ]*\S.*))?\s*$')
 AGENT_LOOSE = re.compile(r'^\s*([●◯○])\s+(\S+)\s(.*)$')
+# Claude 2.1.358 lists 5 agents under "main"; this row under them counts the rest (B1727).
+MORE_AGENTS = re.compile(r'  ↓ [1-9]\d* more')
 CODEX_CONTEXT = re.compile(r'\bContext\s+(\d+(?:\.\d+)?)%\s+(left|used)\b|(\d+(?:\.\d+)?)%\s+context\s+(left|used)\b', re.I)
 CODEX_MODEL = re.compile(r'^\s*(' + codex_efforts.MODEL_NAME + r'|[\w.-]+)(?:\s+(default|' + codex_efforts.PATTERN + r'))?'
                          r'(?:\s+(fast|ultrafast))?\s+·', re.I)
@@ -209,6 +211,7 @@ def parse(styled, *, visible_keys=False):
         # In shell mode the hint takes the place of the mode row: it is not a notice, and the mode stays unread.
         # As on the mode row, a known notice right of the hint is dropped.
         if (not stripped or re.search(r'paste again to expand', stripped, re.I)
+                or result['agents'] and MORE_AGENTS.fullmatch(line.rstrip())
                 or shell and CLAUDE_FOOTER_NOTICE.sub('', line).strip() == CLAUDE_SHELL_HINT):
             continue
         agent = AGENT.match(line)
@@ -326,8 +329,8 @@ AGENT_VIEW = "A background agent's own chat is open. Go back to the main chat, t
 def mode_screen(styled):
     """parse() for the mode switch, which presses Shift+Tab. The input box must pass the shared Claude input box check.
     Under its closing rule every capture has the status rows
-    (any number, a custom status line can use several), then exactly one mode row, then only agent rows and the notices
-    in CLAUDE_FOOTER_NOTICE, which take no key (B1701). The mode row
+    (any number, a custom status line can use several), then exactly one mode row, then only agent rows, one MORE_AGENTS count row
+    at their end, and the notices in CLAUDE_FOOTER_NOTICE, which take no key (B1701). The mode row
     must match MODE_ROW as shown, with known parts; only a row that reaches the pane edge (the bottom rule's width) may
     end in a part cut with '…'. A verified row is stored in 'mode_row'; any other shape sets 'mode_problem'.
     set_mode acts only on a verified row with one of SWITCH_LABELS."""
@@ -361,7 +364,10 @@ def mode_screen(styled):
         # A border among the status rows: a taller input box or another dialog, not a footer in any capture.
         result['mode_problem'] = 'Tether cannot verify the Claude input box.'
         return result
-    if modes and not all(agent[modes[0] + 1:]):
+    under = agent[modes[0] + 1:] if modes else []
+    if len(under) > 1 and under[-2] and MORE_AGENTS.fullmatch(rows[-1]):
+        under = under[:-1]
+    if not all(under):
         extra = next(line.strip() for index, line in enumerate(rows) if index > modes[0] and not agent[index])
         result['mode_problem'] = f'Unknown row under the permission mode: {extra!r}.'
         return result
