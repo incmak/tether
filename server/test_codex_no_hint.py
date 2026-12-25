@@ -82,8 +82,10 @@ TALL = {
 }
 
 # A pane so short, or a draft so tall, that the status takes both footer rows down to the last one (B1728). In
-# `short-status` the empty box cut its one status row. In `tall-status` it showed both.
-TWO_ROW_STATUS = {'short-status-60': numbered('row', 1), 'tall-status-60': numbered('row', 21)}
+# `short-status` the empty box cut its one status row. In `tall-status` it showed both, and in
+# `capped-status` three.
+TWO_ROW_STATUS = {'short-status-60': numbered('row', 1), 'tall-status-60': numbered('row', 21),
+                  'capped-status-60': numbered('row', 21)}
 
 # The empty box before each 60-column draft with a picture: its status rows must be the same.
 IDLE_60 = {name: 'picture-empty-60' for name in [*PICTURES, 'picture-wrap-60'] if name.endswith('-60')}
@@ -233,6 +235,10 @@ class CodexNoHintTest(unittest.TestCase):
                 for label, status in (('cut', cut), ('whole first row', rows[-2])):
                     with self.subTest(version=version, name=name, hint=hint, status=label):
                         self.refuse(version, name, '\n'.join([*rows[:-2], status, hint, '']), TWO_ROW_STATUS[name])
+            if name == 'short-status-60':  # A pane that grew after the empty box has room for a hint under two rows.
+                for hint in ('  Paste pending.', '  ctrl+c again to quit', '  tab to queue message'):
+                    with self.subTest(version=version, name=name, hint=hint, status='both rows'):
+                        self.refuse(version, name, '\n'.join([*rows, hint, '']), TWO_ROW_STATUS[name])
             with self.subTest(version=version, name=name, status='changed'):
                 self.refuse(version, name, screen.replace('probe-1 default', 'probe-2 default'), TWO_ROW_STATUS[name])
 
@@ -247,6 +253,13 @@ class CodexNoHintTest(unittest.TestCase):
                 ('the empty box showed it all', ['  a · b · c · d', '  Paste pending.'], whole, False),
                 ('the two rows of the empty box', ['  a · b ·', '  c · d'], ['  a · b ·', '  c · d'], True),
                 ('one of its two rows changed', ['  a · b ·', '  Paste pending.'], ['  a · b ·', '  c · d'], False),
+                ('a hint row under the two', ['  a · b ·', '  c · d', '  Paste pending.'], cut, False),
+                ('two of three rows', ['  a · b ·', '  c…'], ['  a · b ·', '  c · d ·', '  e'], True),
+                ('three of four rows', ['  a ·', '  b ·', '  c…'], ['  a ·', '  b ·', '  c · d ·', '  e'], True),
+                ('two of three, second not cut', ['  a · b ·', '  c'], ['  a · b ·', '  c · d ·', '  e'], False),
+                ('two of three, another cut', ['  a · b ·', '  x…'], ['  a · b ·', '  c · d ·', '  e'], False),
+                ('two of three, only the mark', ['  a · b ·', '  …'], ['  a · b ·', '  c · d ·', '  e'], False),
+                ('two of three, first changed', ['  a · x ·', '  c…'], ['  a · b ·', '  c · d ·', '  e'], False),
                 ('blank last row', ['  a · b ·', ''], cut, False), ('one row', ['  a · b · c · d'], cut, False),
                 ('no empty box', ['  a · b ·', '  c · d'], None, False)):
             with self.subTest(label):
@@ -574,6 +587,10 @@ class CodexNoHintTest(unittest.TestCase):
             for hint in ('  ctrl+c again to quit', '  · Paste pending. Review the draft before sending.'):
                 with self.subTest(version=version, name=name, hint=hint):
                     self.refuse_picture(version, name, '\n'.join([*rows[:-1], rows[-1] + ' ·', hint, '']))
+            if name == 'short-status-60':  # A pane that grew after the empty box has room for a hint under two rows.
+                for hint in ('  Paste pending.', '  ctrl+c again to quit', '  tab to queue message'):
+                    with self.subTest(version=version, name=name, hint=hint, status='both rows'):
+                        self.refuse(version, name, '\n'.join([*rows, hint, '']), TWO_ROW_STATUS[name])
             with self.subTest(version=version, name=name, status='changed'):
                 self.refuse_picture(version, name, screen.replace('probe-1 default', 'probe-2 default'))
 

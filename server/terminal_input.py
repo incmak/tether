@@ -5643,12 +5643,20 @@ def _codex_status_block(lines, start, end, idle_status):
 def _codex_status_wrapped(below, idle_status):
     """True when these two or more rows down to the last row of the screen are all status. A hint leaves the status one
     row less (FooterLayout::allocate), so it cannot stand below the rows of the empty box, or below text that this box
-    cut off. Either the rows are the empty box's status rows, or that box cut its one row with "…" and these rows go on
-    past the cut with the same text. Codex wraps at a word or inside a long one, so blanks are not compared."""
+    cut off. Three cases pass: the rows are the empty box's status rows; they are its first rows, and the last one is
+    cut with "…" (a status of three or more rows that now has two); or that box cut its one row with "…" and these two
+    rows go on past the cut with the same text. There Codex wraps at a word or inside a long one, so blanks are not
+    compared. When the first of the two holds all the text before the cut, nothing proves the second: refused."""
     if len(below) < 2 or not idle_status or not below[-1].strip():
         return False
-    if len(idle_status) > 1:
-        return below == idle_status
+    if below == idle_status:
+        return True
+    if len(below) < len(idle_status):
+        last = below[-1].rstrip()
+        return (below[:-1] == idle_status[:len(below) - 1] and last.endswith('…') and bool(last[:-1].strip())
+                and idle_status[len(below) - 1].startswith(last[:-1]))
+    if len(below) != 2 or len(idle_status) != 1:
+        return False
     cut = ''.join(idle_status[0].split())
     rows = [''.join(row.split()) for row in below]
     return (cut.endswith('…') and len(cut) - 1 > len(rows[0])
