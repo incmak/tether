@@ -630,7 +630,7 @@ class ProcessStopTests(unittest.TestCase):
     def test_list_that_changes_after_it_was_read_gets_no_enter(self):
         self.make_tasks(bind_shell=False)
         self.pane.at = 1
-        self.pane.redraw = lambda drawn: drawn.replace('▔' * 80, '─' * 80)
+        self.pane.redraw = lambda drawn: drawn.replace('▔' * 80, '═' * 80)
         self.assert_veto([('-l', '/tasks'), ('Enter',)])
 
     def test_question_that_opens_before_enter_gets_no_enter(self):
@@ -654,6 +654,11 @@ class ProcessStopTests(unittest.TestCase):
                 ('no closing rule', f'{rule}❯ /tasks\n')):
             with self.subTest(name=name):
                 self.assertFalse(stop.tasks_typed(screen))
+
+    def test_a_dialog_under_a_thin_rule_is_open(self):
+        # Claude 2.1.358 draws "─" over its dialogs since 2026-12-25. Before, the rule was "▔".
+        path = Path(__file__).parent / 'fixtures/claude_2.1.358_tasks/agent_detail_thin_rule.txt'
+        self.assertTrue(stop.dialog_open(path.read_text()))
 
     def test_go_back_hint_in_chat_gets_no_left(self):
         self.shell_in_detail('sleep 9999')

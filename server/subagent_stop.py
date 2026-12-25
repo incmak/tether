@@ -332,11 +332,14 @@ def open_task_detail(entry, target, run, sleep, clock=time.time, observe_list=No
                 and has_action(screen, 'Enter to view') and has_action(screen, 'x to stop'))
 
     press(entry, '-l', '/tasks', run=run)
-    sleep(0.7)
-    screen = visible(entry, run)
-    if terminal_input.approval(screen) or dialog_open(screen):
-        raise StopError('The terminal changed. Check the terminal view.')
-    if not tasks_typed(screen):
+    for _ in range(12):  # A busy machine can draw the typed text late.
+        sleep(0.25)
+        screen = visible(entry, run)
+        if terminal_input.approval(screen) or dialog_open(screen):
+            raise StopError('The terminal changed. Check the terminal view.')
+        if tasks_typed(screen):
+            break
+    else:
         raise ScreenVeto('Could not verify /tasks in the input box. Check the terminal view.')
     press(entry, 'Enter', run=run)
     try:
@@ -592,7 +595,7 @@ def bar_target(bar, kind, rendered, waiting):
 
 def tasks_panel_open(screen):
     """Distinguish the /tasks panel's actions from the agent bar's own x to stop."""
-    sections = re.split(r'(?m)^▔+[ \t]*$', screen)
+    sections = re.split(r'(?m)^[▔─]{20,}[ \t]*$', screen)
     if len(sections) < 2 or not sections[-1].strip():
         return False
     footer = sections[-1].rstrip().splitlines()[-1]

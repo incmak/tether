@@ -261,7 +261,7 @@ def _parse(path, previous=None):
             data['_offset'] += len(line)
             if record is None:
                 continue
-            if not seen:
+            if not seen and record.get('type') != 'attachment':  # copied messages of the main chat keep their old time
                 data['started'] = record.get('timestamp')
                 seen = True
             data['ended'] = record.get('timestamp')

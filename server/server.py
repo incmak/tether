@@ -55,6 +55,7 @@ from terminal_input import TrustCardOpen
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
+import task_process
 import subagent_stop
 import activity
 import broadcast
@@ -3708,6 +3709,8 @@ def _stop_background_task(body):
         task = body.get('task')
         result = live_state.stop_task(config, task, notify=partial(_task_stop_notice, config, body=body),
                                       check_identity=check_identity)
+        # Claude records the signal as a failed exit. The list reads this record and shows Stopped.
+        task_process.record(task_process.key(subagents._tasks_dir(config), task), confirmed=True)
         audit.record('task.stop', 'Stopped a background task', pane=pane, thread=thread, task=task,
                      notice=result['notice'])
         return result

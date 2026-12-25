@@ -1031,8 +1031,19 @@ def check_model(row, label, active):
         raise PickerError('The model list changed. Refresh the list, then try again.')
 
 
+class ModelNotShown(PickerError):
+    """The picker shows no single row with this name. No key that chooses was pressed."""
+
+
 def claude_apply(entry, model, effort, run, sleep, *, label=None, active=False):
+    """An empty `model` takes the one row on the screen whose name is `label`."""
     cursor, _ = claude_start(entry, run, sleep)
+    if not model:
+        named = [row['id'] for row in cursor.rows.values() if row['label'] == label]
+        if len(named) != 1:
+            shown = ', '.join(row['label'] for row in cursor.rows.values())
+            raise ModelNotShown(f'Claude shows no single "{label}". It shows: {shown}.')
+        model = named[0]
     cursor.go(model)
     row = cursor.rows[str(cursor.at)]
     view = cursor.look()

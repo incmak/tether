@@ -584,6 +584,9 @@ class ModeTests(unittest.TestCase):
             with self.subTest(width=width):
                 hint = footer.mode_screen((fixtures / f'claude_2.1.358_modes/auto_plan_hint_{width}.ansi').read_text())
                 self.assertTrue(hint.get('mode_row', '').endswith(cut), hint.get('mode_problem'))
+        # An effort change shows "◐ medium · /effort" at the right end of the row for some seconds.
+        noticed = footer.mode_screen((fixtures / 'claude_2.1.358_modes/auto_effort_notice_120.ansi').read_text())
+        self.assertEqual((noticed['mode'], noticed.get('mode_problem')), ('⏵⏵ auto mode on', None))
 
     def test_manual_mode_label_is_exact_after_parsing(self):
         for suffix in (' · esc to interrupt', ' · ← for agents'):

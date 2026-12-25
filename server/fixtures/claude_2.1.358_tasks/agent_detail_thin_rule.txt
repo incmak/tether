@@ -1,0 +1,28 @@
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Sonnet 5.6 with medium effort · Claude Ultra
+ ▝▝   ▝▝   ~/apps/tether-notes/2026-12-25-v2-private
+
+
+❯ Start one subagent with the Agent tool, subagent_type general-purpose, in the background, with the prompt: run the 
+  shell command sleep 90 and then say done. Do not wait for it. Reply with exactly: started
+
+● Agent(Sleep 90 then say done)
+  ⎿  Backgrounded agent (↓ to manage · ctrl+o to expand)
+
+● started
+
+✻ Waiting for 1 background agent to finish
+
+❯ /tasks
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Sleep 90 then say done
+  general-purpose · 7s · 25.6k tokens · 1 tool · Sonnet 5.6
+
+  Progress
+  › Bash(sleep 90)
+
+  Prompt
+  Run the shell command `sleep 90` and then say done.
+
+  ← to go back · x to stop · f to foreground · enter/space to close · esc to close

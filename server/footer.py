@@ -9,8 +9,8 @@ import time
 import codex_efforts
 from model_picker import codex_effort_id
 from choice_state import claude_question_open, terminal_columns
-from terminal_input import (ANSI_SGR, CLAUDE_SHELL_HINT, _codex_composer_end, claude_footer_focus, claude_input_box_bottom, claude_shell_row,
-                            codex_composer_row, codex_unframed, dim_prompt_text)
+from terminal_input import (ANSI_SGR, CLAUDE_FOOTER_NOTICE, CLAUDE_SHELL_HINT, _codex_composer_end, claude_footer_focus,
+                            claude_input_box_bottom, claude_shell_row, codex_composer_row, codex_unframed, dim_prompt_text)
 
 RULE = re.compile(r'^─+')
 EFFORT = re.compile(r'[○◔◐◕●]\s*(low|medium|high|xhigh|max)\b', re.I)
@@ -217,7 +217,7 @@ def parse(styled, *, visible_keys=False):
         elif loose and loose[2] != '❯':
             result['agents'].append({'name': loose[2], 'task': loose[3].strip(), 'detail': '', 'main': loose[1] == '●'})
         elif stripped.startswith(('⏵', '⏸')) or 'shift+tab' in stripped or re.search(r'\bmode on\b', stripped):
-            mode, *tasks = stripped.split(' · ')
+            mode, *tasks = CLAUDE_FOOTER_NOTICE.sub('', line).strip().split(' · ')
             tasks = [re.sub(r'\s*\(shift\+tab to cycle\)', '', task) for task in tasks]
             # The cycle hint only ends the label. A hint anywhere else leaves the label unknown, so mode_key refuses it.
             # "⧉ …" is the IDE context (open file or selected lines), not background work.
@@ -259,7 +259,7 @@ MODE_ROW = re.compile('(?P<label>' + '|'.join(map(re.escape, (*SWITCH_LABELS, *S
 # The parts seen after the mode row's label in server/fixtures. Counts use the words of subagent_stop.TASK_COUNT, and
 # "N background tasks", which 2.1.358 shows for tasks of different kinds, such as a shell and an agent (B1707).
 MODE_SUFFIX_ACTIONS = ('esc to interrupt', '← for agents', '↓ to manage', '↓ to resume subagent', 'enter to view tasks',
-                       '? for shortcuts', '/plan to plan first')
+                       '? for shortcuts', '/plan to plan first', '/tasks to see subagents')
 MODE_SUFFIX_COUNT = r'\d+ (?:shells?|monitors?|(?:local |background )?agents?|background tasks)'
 MODE_SUFFIX_COUNTS = re.compile(rf'{MODE_SUFFIX_COUNT}(?:, {MODE_SUFFIX_COUNT})*')
 
@@ -354,7 +354,7 @@ def mode_screen(styled):
         return result
     if not modes:
         return result
-    row = rows[modes[0]]
+    row = CLAUDE_FOOTER_NOTICE.sub('', rows[modes[0]])      # a notice at the right end, such as "◐ medium · /effort"
     match = MODE_ROW.fullmatch(row.strip())
     if not match:
         if result['mode'] in SWITCH_LABELS:
