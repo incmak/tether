@@ -11,6 +11,7 @@ MOBILE_TMUX_TAILSCALE_UIDS. macOS can verify only Tether's own UID. Tether gives
 or port forward that runs under a trusted UID and passes client headers to loopback. This includes ngrok,
 cloudflared or an ssh -L forward under such a UID. Set MOBILE_TMUX_TAILSCALE=0 in that setup.
 """
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -22,10 +23,13 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import OrderedDict
+from pathlib import Path
 
+import file_lock
 import paths
 import procinfo
 
@@ -40,7 +44,8 @@ _tailscale_status_lock = threading.Lock()
 LIMIT, WINDOW = 5, 300   # failed sign-ins allowed per client per window (seconds)
 TRUST_FORWARDED = os.environ.get('MOBILE_TMUX_TRUST_FORWARDED') == '1'  # off by default: a proxy that passes the client's own header through would let anyone dodge the limit
 _failures = {}
-_token = [None, '']
+_token = [None, '']  # [file identity, token]; never holds an empty token
+_token_lock = threading.Lock()  # not _lock: attempt() holds that one while it calls token()
 _lock = threading.Lock()
 HOOK_WINDOW = 30
 HOOK_CHALLENGE = re.compile(r'[a-zA-Z0-9_-]{32}')
@@ -79,23 +84,70 @@ def check_startup(host):
         raise SystemExit('MOBILE_TMUX_TAILSCALE_UIDS must contain comma-separated non-negative integers.') from None
 
 
-def token():
-    """The access token; created (owner-only file) the first time it is needed."""
+class TokenFileError(RuntimeError):
+    """The token file exists but gives no token. Tether never replaces it: a new token signs out every device."""
+
+
+def _read_token():
+    """The stored token. FileNotFoundError when there is no token file. Call with _token_lock held."""
     try:
-        stamp = TOKEN_FILE.stat().st_mtime_ns
+        info = TOKEN_FILE.stat()
+        stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
         if _token[0] != stamp:  # re-read only when the file changed
-            value = TOKEN_FILE.read_text().strip()
+            value = TOKEN_FILE.read_text(encoding='utf-8').strip()
+            if not value:
+                _token[:] = [None, '']
+                raise TokenFileError(f'{TOKEN_FILE}: the token file is empty. Remove it to get a new token.')
             _token[:] = [stamp, value]
-        if _token[1]:
-            return _token[1]
-    except OSError:
-        pass
-    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return _token[1]
+    except FileNotFoundError:
+        _token[:] = [None, '']
+        if TOKEN_FILE.is_symlink():  # the file is elsewhere, for example on a volume that is not mounted
+            raise TokenFileError(f'{TOKEN_FILE}: the link has no target. Tether does not replace it.') from None
+        raise
+    except (OSError, UnicodeError) as exc:
+        _token[:] = [None, '']
+        raise TokenFileError(f'{TOKEN_FILE}: Tether cannot read the token file and does not replace it.') from exc
+
+
+def _create_token():
     value = secrets.token_urlsafe(24)
-    descriptor = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, 'w') as stream:
-        stream.write(value + '\n')
-    return value
+    descriptor, temporary = tempfile.mkstemp(dir=TOKEN_FILE.parent, prefix='.token.', suffix='.tmp')  # owner-only
+    try:
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
+            stream.write(value + '\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, TOKEN_FILE)  # publishes the whole file, and never over another token
+        except FileExistsError:
+            return _read_token()
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK):
+                raise
+            try:  # no hard links on this file system
+                return _read_token()
+            except FileNotFoundError:
+                os.replace(temporary, TOKEN_FILE)
+        return value
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+def token():
+    """The access token; created (owner-only file) only when there is no token file."""
+    with _token_lock:  # also guards creation where file_lock cannot (no fcntl)
+        try:
+            return _read_token()
+        except FileNotFoundError:
+            pass
+        TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with file_lock.exclusive(TOKEN_FILE.with_name(TOKEN_FILE.name + '.lock'), legacy=False):
+            try:
+                return _read_token()
+            except FileNotFoundError:
+                pass
+            return _create_token()
 
 
 MAC_TAILSCALE_CLIS = ('/usr/local/bin/tailscale', '/Applications/Tailscale.app/Contents/MacOS/Tailscale')

@@ -230,7 +230,7 @@ class LaunchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             chrome = root / 'chrome'
-            chrome.write_text('#!/bin/sh\nprintf "%s\\n" "$$" >&2\n')
+            chrome.write_text('#!/bin/sh\nprintf "%s\\n" "$$" >&2\nread _ <&3 || :\n')  # stay alive until the pipe closes
             chrome.chmod(0o700)
             profile = root / 'profile'
             logs = root / 'logs' / 'stderr'
@@ -238,9 +238,13 @@ class LaunchTests(unittest.TestCase):
             with patch.dict(os.environ, {'TETHER_CHROME_STDERR': str(logs)}):
                 for _ in range(2):
                     pid, read_fd, write_fd = browser.launch(str(chrome), profile)
-                    os.close(read_fd)
-                    os.close(write_fd)
-                    self.assertEqual(os.waitpid(pid, 0), (pid, 0))
+                    try:
+                        self.assertEqual(os.getpgid(pid), pid)  # _reap() signals this group
+                    finally:
+                        os.close(read_fd)
+                        os.close(write_fd)
+                        ended = os.waitpid(pid, 0)
+                    self.assertEqual(ended, (pid, 0))
                     expected.append(f'{pid}\n')
             self.assertCountEqual([path.read_text() for path in logs.iterdir()], expected)
 
