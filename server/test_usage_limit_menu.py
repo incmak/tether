@@ -42,6 +42,19 @@ class UsageLimitMenuTests(unittest.TestCase):
         self.assertEqual(found, {f'{CAPTURES.name}/menu-{name}.ansi' for name in
                                  ('options-120', 'team-120', 'weekly-120', 'weekly-47', 'weekly-34')})
 
+    def test_each_menu_reads_as_input_needed(self):
+        """B1761: the menu is a question to the user, so no full frame of it reads as Idle."""
+        for name in ('options-120', 'team-120', 'weekly-120', 'weekly-47', 'weekly-34'):
+            frame = read('menu-' + name)
+
+            def run(args, **kwargs):
+                out = frame if args[1] == 'capture-pane' else '0|0|0|1|0|0||\n'
+                return subprocess.CompletedProcess(args, 0, out, '')
+
+            with self.subTest(name), patch.dict(terminal_input._attention_seen, clear=True):
+                status, _ = terminal_input.status_and_draft(dict(PANE, owner_pid=1, writable=True), run)
+                self.assertEqual((status['state'], status['attention']['reason']), ('Input needed', 'menu'))
+
     def test_one_escape_closes_each_menu(self):
         for menu, after in (('menu-options-120', 'auto-continue-120'), ('menu-team-120', 'after-escape-120'),
                             ('menu-weekly-120', 'after-escape-120'), ('menu-weekly-47', 'after-escape-47'),
