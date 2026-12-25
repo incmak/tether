@@ -43,6 +43,10 @@ const commitStamp: Plugin = {
   writeBundle(options) { if (options.dir && stamp) writeFileSync(resolve(options.dir, '.build-commit'), JSON.stringify(stamp) + '\n') },
 }
 
+// B1765: `pnpm store status` reads and hashes every installed package file, about 1 GB here. With a cold disk cache it
+// takes 9 s on an idle disk and more when other work reads the disk, so this limit only stops a hung pnpm.
+const PNPM_LIMIT_S = 120
+
 const packageEnv = ['PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', 'TMPDIR',
   'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME']
 
@@ -51,9 +55,10 @@ function dependencyStamp(root: string, warn: (message: string) => void) {
   for (const key of packageEnv) if (process.env[key] !== undefined) env[key] = process.env[key]
   function pnpm(args: string[]) {
     const result = spawnSync('pnpm', args, { cwd: root, env, encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'], timeout: 15_000, killSignal: 'SIGKILL' })
+      stdio: ['ignore', 'pipe', 'pipe'], timeout: PNPM_LIMIT_S * 1000, killSignal: 'SIGKILL' })
     if (result.status === 0) return result.stdout.trim()
-    const error = result.error?.message || result.stderr.trim() || result.stdout.trim() || `exit status ${result.status}`
+    const timedOut = (result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT'
+    const error = (timedOut ? `not finished after ${PNPM_LIMIT_S} s, stopped. Rebuild when the server is less busy` : result.error?.message) || result.stderr.trim() || result.stdout.trim() || `exit status ${result.status}`
     warn(`pnpm ${args.join(' ')} failed: ${error.split(/\r?\n/, 1)[0]}`)
     return null
   }

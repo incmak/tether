@@ -220,7 +220,8 @@ def install(build: Path, target: Path, repo: Path, force: bool, dry_run: bool, w
         warnings = check(stamp, target, repo)
         if not (build / DEPS_STAMP).is_file():
             raise Refused(f'The build has no {DEPS_STAMP}, so its dependency store is unverified. '
-                          'In ui/, run `pnpm install --force`, then `pnpm store status`, then rebuild.')
+                          'In ui/, run `pnpm install --force`, then `pnpm store status`, then rebuild. '
+                          'If the build output says `pnpm store status` did not finish in time, only rebuild.')
     except Refused as error:
         guard_error = error
         warnings = []
