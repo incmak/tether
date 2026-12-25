@@ -550,6 +550,13 @@ def notes(pid, *, repository=None):
     return sorted(found, key=lambda item: -item['mtime'])
 
 
+def has_notes(pid):
+    """Whether notes(pid) would list anything, without reading a note. Every sidebar poll asks (B1735)."""
+    folder = bundle(pid) / 'notes'
+    return folder.is_dir() and any(NOTE.fullmatch(entry.name) and entry.is_file() and not entry.is_symlink()
+                                   for entry in folder.iterdir())
+
+
 def _note_lock_path(pid):
     return bundle(pid).parent / '.note-locks' / pid
 
@@ -951,7 +958,7 @@ def has_context(pid, home=None):
     """True when the person gave agents in the session something: instructions, a pin, a note or an outcome.
     The Notes part that every project sends does not count."""
     _, instructions_text, pinned = _settings_snapshot(pid, home)
-    return bool(instructions_text.strip() or pinned or notes(pid) or outcomes.for_project(pid))
+    return bool(instructions_text.strip() or pinned or has_notes(pid) or outcomes.for_project(pid))
 
 
 def started_project(started):
@@ -990,7 +997,7 @@ def marks(run=subprocess.run, home=None):
         if session_id not in out:
             try:  # One project's unreadable folder must not hide the marks of every other session (B741).
                 data, instructions_text, pinned = _settings_snapshot(pid, home)
-                context = bool(instructions_text.strip() or pinned or notes(pid) or outcomes.for_project(pid))
+                context = bool(instructions_text.strip() or pinned or has_notes(pid) or outcomes.for_project(pid))
             except (OSError, ProjectError):
                 failed.add(session_id)
                 continue
