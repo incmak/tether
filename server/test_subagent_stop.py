@@ -26,6 +26,30 @@ TYPED = '──────────\n❯\xa0/tasks\n────────
 DETAIL_HINT = '← to go back · Esc/Enter/Space to close · x to stop · f to foreground'
 
 
+class Claude358TasksTests(unittest.TestCase):
+    """B1730: live 2.1.358 /tasks screens with several running agents."""
+    FOLDER = Path(__file__).parent / 'fixtures' / 'claude_2.1.358_more_agents'
+
+    def screen(self, name):
+        return terminal.ANSI_SGR.sub('', (self.FOLDER / f'{name}.ansi').read_text())
+
+    def test_lists_and_details_read_at_both_widths(self):
+        for name in ('tasks_list_120', 'tasks_list_60'):
+            with self.subTest(name=name):
+                screen = self.screen(name)
+                listed = stop.rows(screen)
+                self.assertEqual(len(listed), 7)
+                self.assertTrue(stop.verified_list(screen, listed))
+        for name, number in (('tasks_detail_120', 7), ('tasks_detail_60', 7)):
+            with self.subTest(name=name):
+                screen = self.screen(name)
+                self.assertTrue(stop.detail_open(screen))
+                target = {'task': False, 'labels': [f'Probe agent {number}'], 'kind': 'general-purpose',
+                          'body': 'Use Bash with command "sleep 900" in the foreground with timeout 600000, then reply done.'}
+                self.assertTrue(stop.verified_detail(screen, target, 0))
+                self.assertFalse(stop.verified_detail(screen, dict(target, labels=['Probe agent 2']), 0))
+
+
 class RowsTests(unittest.TestCase):
     def test_exact_screen_with_shells(self):
         screen = '''   Background
@@ -1306,6 +1330,8 @@ class AgentBarTests(unittest.TestCase):
                 self.reads.append(position)
                 if callable(screen):
                     screen = screen()
+                if '-e' not in args:
+                    screen = terminal.ANSI_SGR.sub('', screen)
                 return subprocess.CompletedProcess(args, 0, screen, '')
             self.assertEqual(args[1], 'send-keys')
             self.assertEqual(args[4:], [key])
@@ -1719,11 +1745,69 @@ class AgentBarTests(unittest.TestCase):
             self.drive(frames, fresh=lambda: self.agent.update(state='finished'))
         self.assertEqual(self.keys, ['Down', 'Down', 'Down', 'Escape'])
 
-    def test_navigation_stops_after_eight_down_keys(self):
+    def test_navigation_sends_no_key_while_the_last_one_does_not_show(self):
         prompt = self.screen('prompt_waiting_shell_monitor')
         with self.assertRaisesRegex(stop.StopError, 'Could not reach that agent'):
-            self.drive([(prompt, 'Down')] * 8 + [(prompt, None)])
-        self.assertEqual(self.keys, ['Down'] * 8)
+            self.drive([(prompt, 'Down'), (prompt, None)])
+        self.assertEqual(self.keys, ['Down'])
+
+    def test_a_late_redraw_gets_no_second_key(self):
+        """B1730: a second Down before the first showed moved the cursor past the agent that x then stopped."""
+        def late(before, after):
+            reads = []
+            return lambda: after if reads.append(1) or len(reads) > 3 else before
+
+        frames = self.wide_frames()
+        names = [screen for screen, _ in frames]
+        for index in range(1, 4):
+            frames[index] = (late(names[index - 1], names[index]), frames[index][1])
+        frames[4] = (late(names[3], names[4]), 'Escape')
+        frames[5] = (late(names[4], names[5]), None)
+        self.assertEqual(self.drive(frames), {'ok': True, 'state': 'stopped'})
+        self.assertEqual(self.keys, ['Down', 'Down', 'Down', 'x', 'Escape'])
+
+    def more_screen(self, name, styled=False):
+        folder = self.FOLDER.parent / 'claude_2.1.358_more_agents'
+        text = (folder / f'{name}.ansi').read_text()
+        return text if styled else terminal.ANSI_SGR.sub('', text)
+
+    def test_a_scrolled_list_under_a_status_line_reads(self):
+        """B1730: 5 agents show; "↓ N more" and "↑ N more" count the rest."""
+        cases = {'waiting_idle_120': ('prompt', None, 2), 'waiting_focus_first_120': ('row', 1, 2),
+                 'waiting_focus_middle_120': ('row', 5, 1), 'waiting_focus_last_120': ('row', 5, 0),
+                 'waiting_focus_last_60': ('row', 5, 0), 'focus_scrolled_60': ('row', 5, 0)}
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                bar = stop.agent_bar(self.more_screen(name))
+                self.assertEqual((bar['focus'], bar['selected'], bar['below']), expected)
+                self.assertEqual(len(bar['rows']), 6)
+        middle = self.more_screen('waiting_focus_middle_120')
+        self.assertIsNone(stop.agent_bar(middle.replace('↑ 1 more', 'unknown')))
+        self.assertIsNone(stop.agent_bar(middle.replace('↓ 1 more', '↓ 1 more\n  something else')))
+
+    def test_stop_reaches_an_agent_listed_or_below_the_list(self):
+        for number, names in ((1, ('idle_120', 'focus_first_120')),
+                              (7, ('idle_120', 'focus_first_120', 'focus_middle_120', 'focus_last_120'))):
+            with self.subTest(agent=number):
+                self.agent.update(description=f'Probe agent {number}', waiting={'shell': 1, 'monitor': 0})
+                *moves, last = [self.more_screen(f'waiting_{name}') for name in names]
+                frames = [*((screen, 'Down') for screen in moves), (last, 'x'), (last, 'Escape'),
+                          (self.more_screen('waiting_idle_120'), None)]
+                self.assertEqual(self.drive(frames), {'ok': True, 'state': 'stopped'})
+                self.assertEqual(self.keys, ['Down'] * len(moves) + ['x', 'Escape'])
+
+    def test_a_cut_name_below_the_list_refuses_before_any_key(self):
+        self.agent.update(description='Probe agent 7', waiting={'shell': 1, 'monitor': 0})
+        with self.assertRaisesRegex(stop.StopError, 'too narrow'):
+            self.drive([(self.more_screen('waiting_focus_last_60', styled=True), None)])
+        self.assertEqual(self.keys, [])
+
+    def test_a_dimmed_suggestion_is_not_a_draft_and_typed_text_is(self):
+        self.agent.update(description='Probe agent 7', waiting={'shell': 1, 'monitor': 0})
+        screen = self.more_screen('waiting_focus_last_60', styled=True)
+        with self.assertRaisesRegex(stop.StopError, 'unsent draft'):
+            self.drive([(screen.replace('\x1b[2mcheck', 'check'), None)])
+        self.assertEqual(self.keys, [])
 
     def test_cleanup_stops_after_three_escape_keys(self):
         frames = self.wide_frames()

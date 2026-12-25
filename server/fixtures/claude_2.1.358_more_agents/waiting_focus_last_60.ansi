@@ -1,0 +1,40 @@
+
+[38;5;231m● [39mstarted
+
+  Waiting on: 7 background probe agents (Probe agent 1–7),
+  each running [38;5;153msleep 900[39m. I'll report when their completion
+  notifications arrive.
+
+[38;5;248m✻ Waiting for [1m7 [0m[38;5;248mbackground agents to finish[39m
+
+[38;5;114m● [39mAgent "Probe agent 3" is waiting on its own background
+  work [38;5;248m· 8s[39m
+
+[38;5;114m● [39mAgent "Probe agent 2" is waiting on its own background
+  work [38;5;248m· 9s[39m
+
+[38;5;231m● [39mProbe agents 2 and 3 have reported in, but both are still
+  waiting on their own [38;5;153msleep 900 [39mbackground jobs, so these
+  results are interim. Agents 1 and 4–7 haven't reported
+  yet.
+
+  Waiting on: Probe agents 1–7 to finish their [38;5;153msleep 900[39m
+  jobs. I'll report when their completion notifications
+  arrive.
+
+[38;5;248m✻ Waiting for [1m5 [0m[38;5;248mbackground agents to finish[39m
+
+[38;5;244m────────────────────────────────────────────────────────────
+[39m❯ [2mcheck on the probe agents[0m
+[38;5;244m────────────────────────────────────────────────────────────
+[39m  [38;5;248mHaiku 5.5 | ctx 10% (39k/1000k) | 7d 1% | empty | main[39m
+  [38;5;248menter to view · x to stop[39m
+
+[38;5;248m  [1m[39m● main[0m                                          [38;5;248m↑ 2 more[39m
+  [38;5;248m◯ general-purpose  waiting on 1 shell · Probe agent 3 …[39m
+  [38;5;248m◯ general-purpose  waiting on 1 shell · Probe agent 4 …[39m
+  [38;5;248m◯ general-purpose  waiting on 1 shell · Probe agent 5 …[39m
+  [38;5;248m◯ general-purpose  waiting on 1 shell · Probe agent 6 …[39m
+[38;5;153m❯ ◯ general-purpose  waiting on 1 shell · Probe agent 7 …[39m
+
+
