@@ -286,6 +286,8 @@ pushes pass. Any lookup error refuses. Add `--uninstall` to remove the block.
 All agents run as one OS user, so `git push --no-verify` still bypasses the gate: it guards against mistakes and races.
 
 The leak check blocks pushes with secrets, private text, or an unexpected author or committer email.
+It also reads the lines that a merge resolution adds. It refuses a merge of three or more commits, which the secret
+scan cannot read. The check needs Git 2.36 or newer.
 Install it from the main checkout with `python3 server/leak_gate.py install-hook`.
 Set `tether.pushEmail` in local Git config to the one allowed email address.
 Add one `tether.leakPattern` value for each private regular expression.

@@ -4,6 +4,9 @@ from contextlib import redirect_stderr, redirect_stdout
 import fcntl
 import io
 import os
+import secrets
+import shutil
+import string
 from pathlib import Path
 import subprocess
 import tempfile
@@ -21,6 +24,7 @@ GIT_ENV = {
     'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1',
 }
 ZERO = '0' * 40
+SCAN = '--diff-merges=remerge --no-color --no-textconv'
 TAILNET = 'ts' + '.net'
 HOME_PREFIX = '/' + 'home/'
 GMAIL = '@gmail' + '.com'
@@ -265,7 +269,7 @@ fi
         tip = self.commit('Read URL attributes', f'value = par{TAILNET}loc\nother = resul{TAILNET}work\n'.encode())
         self.push()
         self.assertEqual(self.scan_log.read_text().splitlines(),
-                         ['detect', f'--log-opts={tip} --not --remotes=origin', '--no-banner', '--redact'])
+                         ['detect', f'--log-opts={SCAN} {tip} --not --remotes=origin', '--no-banner', '--redact'])
 
     def test_tailnet_host_refuses_and_reports_added_line(self):
         self.commit('Add a host', f'host = "host.tail1234.{TAILNET}"\n'.encode())
@@ -301,7 +305,7 @@ fi
         self.assertFalse(self.scan_log.exists())
         new = self.commit('New topic')
         self.push('main:refs/heads/topic')
-        self.assertIn(f'--log-opts={new} --not --remotes=origin', self.scan_log.read_text().splitlines())
+        self.assertIn(f'--log-opts={SCAN} {new} --not --remotes=origin', self.scan_log.read_text().splitlines())
 
     def test_existing_branch_scans_only_new_commits(self):
         old = self.commit('Existing marker')
@@ -309,7 +313,7 @@ fi
         self.git('config', '--add', 'tether.leakPattern', 'Existing marker')
         new = self.commit('New change')
         self.push()
-        self.assertIn(f'--log-opts={new} --not {old} --remotes=origin', self.scan_log.read_text().splitlines())
+        self.assertIn(f'--log-opts={SCAN} {new} --not {old} --remotes=origin', self.scan_log.read_text().splitlines())
 
     def merge_origin_main(self, *, existing_branch=False):
         self.commit('Common base')
@@ -331,13 +335,13 @@ fi
         topic, merge = self.merge_origin_main(existing_branch=True)
         self.push('topic')
         self.assertEqual(self.scan_log.read_text().splitlines(),
-                         ['detect', f'--log-opts={merge} --not {topic} --remotes=origin', '--no-banner', '--redact'])
+                         ['detect', f'--log-opts={SCAN} {merge} --not {topic} --remotes=origin', '--no-banner', '--redact'])
 
     def test_new_branch_merge_scans_only_new_commits(self):
         _, merge = self.merge_origin_main()
         self.push('topic')
         self.assertEqual(self.scan_log.read_text().splitlines(),
-                         ['detect', f'--log-opts={merge} --not --remotes=origin', '--no-banner', '--redact'])
+                         ['detect', f'--log-opts={SCAN} {merge} --not --remotes=origin', '--no-banner', '--redact'])
 
     def test_merge_with_new_disallowed_identity_refuses(self):
         self.merge_origin_main(existing_branch=True)
@@ -354,6 +358,61 @@ fi
         result = self.push('topic', blocked_by='private-looking text:')
         self.assertIn(f':+{line}', result.stderr)
         self.assertNotIn('Existing private', result.stderr)
+
+    def conflicting_merge(self, resolution, *, theirs=b'their line\n'):
+        """Push two branches that change the same file, then merge them with this resolution."""
+        self.commit('Common base')
+        self.git('branch', 'topic')
+        self.commit('Main change', theirs)
+        self.git('push', '--no-verify', 'origin', 'main')
+        self.git('switch', 'topic')
+        self.commit('Topic change', b'our line\n')
+        self.push('topic')
+        self.assertEqual(self.git('merge', 'main', check=False).returncode, 1)
+        return self.commit('Merge main', resolution)
+
+    def test_line_that_only_the_merge_adds_refuses_once(self):
+        line = HOME_PREFIX + 'sample/settings'
+        self.conflicting_merge(f'our line\n{line}\n'.encode())
+        result = self.push('topic', blocked_by='private-looking text:')
+        self.assertEqual(result.stderr.count(line), 1, result.stderr)
+        self.assertIn(f':+{line}', result.stderr)
+
+    def test_merge_that_keeps_a_parent_line_passes(self):
+        line = f'x.{TAILNET}\n'.encode()
+        self.conflicting_merge(line + b'our line\n', theirs=line)
+        self.push('topic')
+
+    def test_added_line_that_starts_with_plus_refuses(self):
+        self.commit('Add a diff excerpt', f'++ {HOME_PREFIX}sample\n'.encode())
+        self.push(blocked_by='private-looking text:')
+
+    def test_colored_git_output_still_refuses(self):
+        self.git('config', 'color.ui', 'always')
+        self.commit('Add a host', f'x.{TAILNET}\n'.encode())
+        self.push(blocked_by='private-looking text:')
+
+    def test_octopus_merge_refuses(self):
+        self.commit('Common base')
+        for branch in ('one', 'two'):
+            self.git('switch', '-qc', branch, 'main')
+            (self.repo / branch).write_text(branch)
+            self.git('add', branch)
+            self.git('commit', '-qm', branch)
+        self.git('switch', '-q', 'main')
+        (self.repo / 'main-file').write_text('main')
+        self.git('add', 'main-file')
+        self.git('commit', '-qm', 'Main change')
+        self.git('merge', '-qm', 'Merge both', 'one', 'two')
+        self.push(blocked_by='cannot read a merge of three or more commits')
+
+    @unittest.skipUnless(shutil.which('gitleaks'), 'needs gitleaks')
+    def test_real_gitleaks_reads_a_secret_that_only_the_merge_adds(self):
+        self.fake.unlink()
+        token = 'ghp_' + ''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(36))
+        self.conflicting_merge(f'token = "{token}"\n'.encode())
+        result = self.push('topic', blocked_by='gitleaks found a secret')
+        self.assertNotIn(token, result.stderr)
 
     def test_deleted_branch_does_not_scan(self):
         self.commit('Add ordinary text')
@@ -409,4 +468,4 @@ fi
             result = leak_gate.pre_push(self.repo, [f'local {"f" * 40} remote {ZERO}', f'local {tip} remote {ZERO}'])
         self.assertEqual(result, 1)
         self.assertIn('git rev-list failed', errors.getvalue())
-        self.assertIn(f'--log-opts={tip} --not --remotes=origin', self.scan_log.read_text().splitlines())
+        self.assertIn(f'--log-opts={SCAN} {tip} --not --remotes=origin', self.scan_log.read_text().splitlines())
