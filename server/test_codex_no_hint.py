@@ -848,6 +848,30 @@ class CodexNoHintTest(unittest.TestCase):
                     block = terminal_input._codex_status_block(rows, 1, len(rows) - 1, None)
                     self.assertEqual(block, [] if allowed else None)
 
+    def test_a_command_in_a_box_with_no_footer_passes_the_same_checks(self):
+        # The menu check for a "/command" must not accept a box that _codex_blank_hint refuses (review r1).
+        command = '/rename probe name'
+        for version, name, screen, width in each(FILLED_COMMANDS):
+            at = cursor(screen, width)
+            short = screen[:screen.index('\x1b[49m  ')]
+            for state in ((0, 0, 0, 0), (1, 1, *at)):
+                with self.subTest(version=version, name=name, state=state):
+                    self.refuse(version, name, short, command, state)
+        for version, _, screen, width in each(['fill-tall-60']):
+            tall = screen.replace('line 23', '/rename x')
+            self.assertNotEqual(tall, screen)
+            dim = tall.replace('\x1b[1m›', '\x1b[2m›')
+            picture = tall.replace('line 30', '[Image #1]')
+            self.assertTrue(dim != tall != picture)
+            for label, shown, at, ends in (('real', tall, (10, 38), 39), ('no cursor', tall, None, None),
+                                           ('cursor elsewhere', tall, (2, 36), None), ('disabled', dim, (10, 38), None),
+                                           ('picture', picture, (10, 38), None)):
+                with self.subTest(version=version, label=label):
+                    lines = plain(shown)
+                    start = next(index for index, row in enumerate(lines) if row.startswith('›'))
+                    self.assertEqual(terminal_input._codex_draft_end(
+                        lines, shown.splitlines(), start, width=width, cursor=at, menu='arguments'), ends)
+
     def test_a_late_arrow_is_waited_for(self):
         # Codex drew the rows first and the ↑ up to 1.8 s later. The rows alone read as another message.
         message = numbered('row', 6)

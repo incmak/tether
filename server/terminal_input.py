@@ -5584,8 +5584,8 @@ def _codex_fill_frame(lines, styled, start):
     One fill must cover the row above the prompt marker and every row down to the status row, and nothing outside
     them: not the row above the box, and no cell from the status row to the end of the screen. Typed text cannot set a
     fill, so a typed status row cannot end the box. A message in the chat has the same fill and a blank row below it.
-    A tall draft leaves no row for the status (B1685): then the box ends on the last row of the screen. A write still
-    needs the cursor there (_codex_blank_hint)."""
+    A draft that fills the full height leaves no row for the status (B1685, _codex_composer_full): then the box ends on
+    the last row of the screen. Only _codex_blank_hint accepts it for a write."""
     rows = _row_fills(styled)[:len(lines)]
     if not any(end or under - {None} for under, end in rows[max(start - 1, 0):]):
         return ()
@@ -5597,10 +5597,10 @@ def _codex_fill_frame(lines, styled, start):
         return rows[index] == ({colour} if lines[index] else set(), colour)
 
     status = next((index for index in range(start, len(lines)) if not filled(index, fill)), None)
-    if status is None:
+    if status is None and _codex_composer_full(lines, start):
         status = len(lines)
     if (not filled(start - 1, fill) or start > 1 and rows[start - 2][1] == fill
-            or status < start + 2 or lines[status - 1].strip()
+            or status is None or status < start + 2 or lines[status - 1].strip()
             or status < len(lines) and not lines[status].strip()
             or not all(filled(index, None) for index in range(status, len(lines)))):
         return None
@@ -5684,6 +5684,8 @@ def _codex_draft_end(lines, styled, start, *, read_only=False, width=None, curso
         return None
     if frame and _codex_blank_hint(lines, styled, start, frame, cursor, width, menu, idle_status):
         return frame[1]
+    if frame and frame[1] == len(lines) - 1 and not lines[frame[1]].strip():
+        return None  # A filled box with no footer (B1685): the checks below, also for a "/command", need a footer.
     lines = codex_unframed(lines, start, width)
     last = next((index for index in range(len(lines) - 1, start, -1) if lines[index].strip()), start)
     end = frame[1] if frame else next((index for index in range(last - 1, start, -1) if not lines[index].strip()), start)
