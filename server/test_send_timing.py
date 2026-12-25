@@ -323,6 +323,9 @@ class CachedMessageTests(MessageHandler, unittest.TestCase):
                       'owner_pid': 42, 'process_start': '123', 'registry': str(self.registry)}
         self.registry.write_text(json.dumps({'sessionId': self.entry['thread'], 'pid': 42}))
         self.enterContext(patch.object(server, 'SESSIONS_CACHE', [99.5, [self.entry]]))
+        self.enterContext(patch.object(server, 'SESSIONS_LATEST', [0, []]))
+        self.enterContext(patch.object(server, 'SESSIONS_SCANS', [0]))
+        self.enterContext(patch.object(server, 'discover', return_value=[]))  # no one-pane read of the host's tmux
         self.enterContext(patch.object(server, 'SESSIONS_GENERATION', [0]))
         self.enterContext(patch.object(server, 'SESSIONS_REFRESHING', False))
         self.enterContext(patch.object(server, 'SESSIONS_LOCK', threading.Condition()))

@@ -3673,6 +3673,7 @@ class SleepReadTests(unittest.TestCase):
             return [entry]
 
         with patch.object(server, 'SESSIONS_CACHE', [float('-inf'), []]), \
+                patch.object(server, 'SESSIONS_LATEST', [0, []]), \
                 patch.object(server, 'SESSIONS_GENERATION', [0]), \
                 patch.object(server, 'discover', side_effect=discover_entries) as discover, \
                 patch.object(server.window_size, 'apply'), patch.object(server, 'verify'), \
@@ -3702,6 +3703,7 @@ class SleepReadTests(unittest.TestCase):
             return [shell]
 
         with patch.object(server, 'SESSIONS_CACHE', [float('-inf'), []]), \
+                patch.object(server, 'SESSIONS_LATEST', [0, []]), \
                 patch.object(server, 'SESSIONS_GENERATION', [0]), \
                 patch.object(server, 'discover', side_effect=discover_entries) as discover, \
                 patch.object(server.window_size, 'apply'), patch.object(server, 'agent_folder', return_value=str(self.root)), \

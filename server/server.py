@@ -2045,13 +2045,20 @@ LISTED_FIELDS = ('label', 'pane_name', 'pane_named_at', 'agent_name', 'agent_nam
 
 
 def send_target(pane, thread):
-    """The pane a message goes to. Read only that pane, with a fresh process table, instead of waiting for a
-    scan of every tab: with 140 tabs open that scan took 5 to 12 seconds (B1735). Every other case takes the
-    full scan: a new, sleeping or shell pane, a changed conversation, and a Codex conversation that the pane
-    does not prove itself, because another pane can rule out a Codex guess."""
-    listed = next((row for row in SESSIONS_LATEST[1] if row['id'] == pane), None)
+    """The pane a message goes to. A list under one second old answers at once. An older one does not wait for a
+    scan of every tab, which took 5 to 12 seconds with 140 tabs open (B1735): only this pane is read, with a
+    fresh process table. Every other case takes the full scan: a new, sleeping or shell pane, a changed
+    conversation, and a Codex conversation that the pane does not prove itself, because another pane can rule
+    out a Codex guess."""
+    with SESSIONS_LOCK:
+        at, cached = SESSIONS_CACHE
+        fresh = bool(at) and time.monotonic() - at <= SESSIONS_TTL
+        rows = cached if fresh else SESSIONS_LATEST[1]
+    listed = next((row for row in rows if row['id'] == pane), None)
     if (listed is not None and PANEL_WRITE.get() is None and not listed.get('sleeping')
             and listed.get('agent') in ('claude', 'codex', 'antigravity')):
+        if fresh and listed.get('thread') == thread:
+            return listed
         try:
             found = next(iter(discover(settings(), subprocess.run, repair_zoom=False, pane_id=pane)), None)
         except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError, sqlite3.Error):
@@ -2060,7 +2067,9 @@ def send_target(pane, thread):
                 and all(found.get(key) == listed.get(key) for key in ('agent', 'pane_start'))
                 and (found['agent'] != 'codex' or listed.get('thread') == thread
                      and found.get('codex_binding') in ('open', 'title') and not found.get('codex_unresolved'))):
-            return dict(found, **{key: listed[key] for key in LISTED_FIELDS if key in listed})
+            # The names belong to a conversation: keep the read's own after /clear or /resume.
+            names = LISTED_FIELDS if listed.get('thread') == thread else ('label',)
+            return dict(found, **{key: listed[key] for key in names if key in listed})
     config = choose(pane, allow_stale=False)
     if config['agent'] in ('claude', 'codex') and thread != config.get('thread'):
         config = choose(pane, allow_stale=False, refresh=True)  # The list can predate a conversation change.

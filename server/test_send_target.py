@@ -11,11 +11,12 @@ FOUND = dict(LISTED, label='work', pane_name='old name', agent_name='', owner_pi
 
 
 class SendTargetTest(unittest.TestCase):
-    def target(self, listed=LISTED, found=FOUND, thread='chat'):
+    def target(self, listed=LISTED, found=FOUND, thread='chat', cache=(0.0, [])):
         """(the pane send_target returns, how many full lookups it made)"""
         read = mock.Mock(side_effect=[found] if isinstance(found, Exception) else None,
                          return_value=[found] if isinstance(found, dict) else [])
         with mock.patch.object(server, 'SESSIONS_LATEST', [1, [listed] if listed else []]), \
+                mock.patch.object(server, 'SESSIONS_CACHE', list(cache)), \
                 mock.patch.object(server, 'discover', read), mock.patch.object(server, 'settings', return_value={}), \
                 mock.patch.object(server, 'choose', return_value={'agent': 'claude', 'thread': thread}) as choose:
             return server.send_target('%7', thread), choose.call_count
@@ -24,6 +25,15 @@ class SendTargetTest(unittest.TestCase):
         config, full = self.target()
         self.assertEqual(full, 0)
         self.assertEqual(config, dict(FOUND, label='work:1.0', pane_name='', agent_name='Named'))
+
+    def test_a_list_under_one_second_old_answers_with_no_read(self):
+        with mock.patch.object(server.time, 'monotonic', return_value=100.0):
+            self.assertEqual(self.target(found=OSError('no read'), cache=(99.5, [LISTED])), (LISTED, 0))
+            self.assertEqual(self.target(cache=(98.0, [LISTED]))[0]['owner_pid'], 42)
+
+    def test_a_new_conversation_keeps_its_own_names(self):
+        config, full = self.target(found=dict(FOUND, thread='new'), thread='new')
+        self.assertEqual((full, config), (0, dict(FOUND, thread='new', label='work:1.0')))
 
     def test_anything_unproven_takes_the_full_scan(self):
         codex = dict(LISTED, agent='codex')
