@@ -6447,6 +6447,7 @@ def _leave_claude_footer(entry, run, sleep, *, pressed):
     """Escape out of the tasks pill or the agent bar, and return once a new frame shows the turn still running with
     the keys back in the input box. pressed: an Escape went out just now, so only wait for its redraw."""
     if not pressed:
+        verify(entry, run)  # the waits before this take seconds; the pane can run another conversation by now
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'], check=True, capture_output=True, timeout=5)
     for _ in range(20):  # a loaded server took 1.8 s to redraw
         sleep(.2)
