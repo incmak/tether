@@ -4049,9 +4049,14 @@ def _idle_status_rows(agent, screen, folders, repo, branch, width, *, codex_box=
 
 CLAUDE_SPINNER = detection_rules.pattern('claude', 'SPINNER')
 # One-line notices Claude 2.1.358 shows under or right of the mode row. None takes a key.
+# A stash adds "draft stashed", and briefly "draft restored", alone or after a notice. Both can show at once (B1731).
+_DRAFT_NOTICE = r'draft (?:stashed|restored)(?: · draft (?:stashed|restored))*'
 CLAUDE_FOOTER_NOTICE = re.compile(r"(?:^\s*|\s{3,})(?:tmux focus-events off ·(?: .*|…)|[○◔◐◕●] (?:low|medium|high|xhigh|max) · /effort"
                                   r'|ctrl\+g to edit in \S+|ctrl\+y to paste deleted text'
-                                  r"|You've used \d+% of your(?: (?:[\w-]+ )+limit(?: ·(?: .*|…))?|[\w -]*…))$")
+                                  r"|You've used \d+% of your(?: (?:[\w-]+ )+limit(?: ·(?: .*|…))?|[\w -]*…)"
+                                  # A narrow pane cuts the notice before the draft label, down to "t…" or "…".
+                                  rf'|(?:t(?:m(?:ux?(?: [a-z -]*)?)?)?)?…(?= · {_DRAFT_NOTICE}$))(?: · {_DRAFT_NOTICE})?$'
+                                  rf'|(?:^\s*|\s{{2,}})(?:· )?{_DRAFT_NOTICE}$')
 
 
 def _claude_composer_bounds(lines, anchor):

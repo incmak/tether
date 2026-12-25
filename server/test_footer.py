@@ -943,14 +943,24 @@ class ModeTests(unittest.TestCase):
                     footer.set_mode(lambda: footer.mode_screen(frame), press, 'plan', version='2.1.358')
                 press.assert_not_called()
 
+    def test_mode_screen_reads_the_row_beside_a_stashed_draft(self):
+        """B1731: each shape of the "draft stashed" label."""
+        folder = Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash'
+        files = sorted(folder.glob('*.ansi'))
+        self.assertGreaterEqual(len(files), 8)
+        for file in files:
+            with self.subTest(file=file.name):
+                result = footer.mode_screen(file.read_text())
+                self.assertNotIn('mode_problem', result)
+                self.assertIn(footer.mode_key(result['mode']), ('default', 'accept'))
+                self.assertFalse(any('draft ' in notice for notice in result['notices']))
+
     def test_mode_screen_accepts_every_captured_footer(self):
         fixtures = Path(__file__).parent / 'fixtures'
         checked = 0
         for file in sorted(fixtures.rglob('*')):
             if file.suffix not in ('.ansi', '.txt') or not file.parent.name.startswith('claude'):
                 continue
-            if file.parent.name == 'claude_2.1.358_stash':
-                continue  # B1731: the mode switch does not know the "draft stashed" label yet, and refuses.
             text = file.read_text(errors='replace')
             result = footer.mode_screen(text)
             if result['observed'] and result['mode']:

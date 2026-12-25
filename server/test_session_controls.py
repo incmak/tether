@@ -40,7 +40,8 @@ class ClaudeStashLabelTests(unittest.TestCase):
                 rules = [index for index, row in enumerate(rows) if row.startswith('──')]
                 if rules and terminal._claude_stash_waits(rows[rules[-1] + 1:]):
                     waiting.add(path.relative_to(fixtures).as_posix())
-        self.assertEqual(waiting, {'claude_2.1.358_stash/hidden-stash-120.ansi', 'claude_2.1.358_stash/stashed-40.ansi'})
+        folder = fixtures / 'claude_2.1.358_stash'  # every capture there holds a stash (B1690, B1731)
+        self.assertEqual(waiting, {path.relative_to(fixtures).as_posix() for path in folder.glob('*.ansi')})
 
     def test_the_empty_box_carries_the_label_to_the_send(self):
         entry = {'id': '%1', 'agent': 'claude'}
