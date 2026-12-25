@@ -1509,6 +1509,8 @@ SESSIONS_CACHE = [0.0, []]
 SESSIONS_LOCK = threading.Condition()
 SESSIONS_REFRESHING = False
 SESSIONS_GENERATION = [0]  # counts tmux writes (forget_sessions); a list built across one is not cached
+SESSIONS_SCANS = [0]  # counts the scans that started
+SESSIONS_LATEST = [0, []]  # the number and result of the last finished scan, cached or not
 SESSIONS_TTL = 1.0
 # One normal cache lifetime plus a 1.3–1.6 s discovery and room for a busy server.
 SESSIONS_MAX_AGE = 4.0
@@ -1544,10 +1546,16 @@ def sessions(*, allow_stale=True, refresh=False):
     """Share one discovery. Readers can use a recent list while it runs.
 
     refresh asks for a new scan without invalidating the list for other callers.
+    A scan that started after the call is fresh for this caller, however long it took and whatever was written
+    since. Without this rule every waiter ran its own scan when scans were slow (B1735).
     """
     global SESSIONS_REFRESHING
+    with SESSIONS_LOCK:
+        wanted = SESSIONS_SCANS[0] + 1
     while True:
         with SESSIONS_LOCK:
+            if SESSIONS_LATEST[0] >= wanted:
+                return SESSIONS_LATEST[1]
             at, entries = SESSIONS_CACHE
             age = time.monotonic() - at
             if not refresh and at:
@@ -1560,18 +1568,21 @@ def sessions(*, allow_stale=True, refresh=False):
                 continue
             generation = SESSIONS_GENERATION[0]
             SESSIONS_REFRESHING = True
+            SESSIONS_SCANS[0] += 1
+            scan = SESSIONS_SCANS[0]
 
         try:
             entries = fresh_sessions()
             with SESSIONS_LOCK:
-                if generation != SESSIONS_GENERATION[0]:
-                    continue
-            # Keep registry updates in discovery order without holding up cached reads.
-            window_size.apply(subprocess.run, entries=entries)
+                current = generation == SESSIONS_GENERATION[0]
+            if current:
+                # Keep registry updates in discovery order without holding up cached reads.
+                window_size.apply(subprocess.run, entries=entries)
             with SESSIONS_LOCK:
+                SESSIONS_LATEST[:] = [scan, entries]
                 if generation == SESSIONS_GENERATION[0]:
                     SESSIONS_CACHE[:] = [time.monotonic(), entries]
-                    return entries
+            return entries
         finally:
             with SESSIONS_LOCK:
                 SESSIONS_REFRESHING = False
@@ -7448,6 +7459,9 @@ def _load_startup_receipts():
 
 
 if __name__ == '__main__':
+    # Every file read gives up Python's lock, and a thread gets it back from a busy one only after this interval.
+    # At the default 5 ms, a request that opens 1,000 small files takes seconds (B1735).
+    sys.setswitchinterval(.0005)
     import fallback_recorder
     fallback_recorder.enable(os.environ.get('TETHER_FALLBACK_RECORDER') != '0')
     undo_store.enable()
