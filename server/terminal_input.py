@@ -8371,7 +8371,14 @@ def _claude_stash_waits(footer_rows):
 def _claude_stash_restored(footer_rows):
     """True when Claude's footer says that it brought a stashed draft back and none waits any more (2.1.358, B1732)."""
     rows = [OSC.sub('', row).rstrip() for row in footer_rows]
-    return any(row.endswith('draft restored') for row in rows) and not any('draft stashed' in row for row in rows)
+    return (any(re.search(r'(?:^|\s)draft restored$', row) for row in rows)
+            and not any('draft stashed' in row for row in rows))
+
+
+def _claude_restored_box(entry, run):
+    """True when a verified input box holds text and its footer says that the stash came back."""
+    draft = prompt_draft(entry, run, verified_box=True, _size_retry=False)  # A poll never resizes the pane.
+    return draft.complete and any(draft) and draft.stash_restored
 
 
 # Agents whose input box is polled around Enter (live-tested in B826). Antigravity slash commands keep the fixed
@@ -8745,7 +8752,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         """Claude brings a stashed draft back only after a submit, or after Ctrl+S in an empty box. Its transcript
         record waits for the prompt hooks and can miss the send budget, so this footer is the earlier proof (B1732)."""
         try:
-            if not prompt_draft(entry, run).stash_restored:
+            if not _claude_restored_box(entry, run):
                 return False
             verify(entry, run)
             return not _typed_in_pane(entry, run, typed_since)
@@ -8842,6 +8849,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     raise DraftUnverified(unchecked=unchecked, pasted=False)
                 # From the empty box, before the paste: a slash command's menu covers Claude's footer.
                 stash_waits = stash_waits or getattr(empty, 'stash_waits', False)
+                restored_before_enter = getattr(empty, 'stash_restored', False)
                 if codex_pictures:
                     empty = live_codex_box(empty)
                     if with_pictures:
@@ -9002,7 +9010,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         history = _codex_history_mark()
                     if not attempt:
                         entered_at = time.time_ns() // 1_000_000
-                        restored_before_enter = getattr(current, 'stash_restored', False)
+                        restored_before_enter = restored_before_enter or getattr(current, 'stash_restored', False)
                     enter_attempted = True  # send-keys can time out after tmux receives the key.
                     sends.add(('entered', entry['id'], message))
                     try:

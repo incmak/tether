@@ -39,10 +39,27 @@ class ClaudeStashLabelTests(unittest.TestCase):
                 draft = terminal.prompt_draft({'id': '%1', 'agent': 'claude'})
                 self.assertEqual((any(draft), draft.stash_waits, draft.stash_restored), (True, False, True))
         for file in sorted((Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash').glob('*.ansi')):
-            rows = file.read_text().splitlines()
+            rows = terminal.ANSI_SGR.sub('', file.read_text()).splitlines()
             rule = max(i for i, row in enumerate(rows) if '\u2500' * 8 in row)
             with self.subTest(file=file.name):  # A stash waits on every one of these.
                 self.assertFalse(terminal._claude_stash_restored(rows[rule + 1:]))
+
+    def test_only_a_verified_box_with_text_proves_a_restored_stash(self):
+        screen = (Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash_restored' / 'restored-120.ansi')
+        rows = terminal.ANSI_SGR.sub('', screen.read_text()).rstrip('\n').split('\n')
+        rules = [index for index, row in enumerate(rows) if row.startswith('──')]
+        box = rules[-2] + 1
+        for name, frame, proved in (
+                ('as captured', rows, True),
+                ('no rule above the box', rows[:rules[-2]] + rows[box:], False),
+                ('empty box', rows[:box] + ['❯'] + rows[box + 1:], False),
+                ('another word', rows[:-1] + ['  ⏸ manual mode on  undraft restored'], False)):
+            with self.subTest(name=name), patch.object(terminal, 'capture', return_value='\n'.join(frame) + '\n'):
+                try:
+                    found = terminal._claude_restored_box({'id': '%1', 'agent': 'claude'}, terminal.subprocess.run)
+                except RuntimeError:
+                    found = False
+                self.assertEqual(bool(found), proved)
 
     def test_only_the_captures_with_a_hidden_stash_report_one(self):
         # B1690: real 2.1.358 captures. Claude keeps the label under the box for as long as the stash waits.

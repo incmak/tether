@@ -1866,17 +1866,21 @@ class SubmitTimingTests(unittest.TestCase):
         waits = '  ⏸ manual mode on                      draft stashed'
         restored = '  ⏸ manual mode on                      draft restored'
         both = '  ⏸ manual mode on     draft stashed · draft restored'
-        for before, after, typed, delivered in (
-                (waits, restored, False, True), ('', restored, False, True), (waits, waits, False, False),
-                (waits, '  ⏸ manual mode on', False, False), (waits, both, False, False),
-                (restored, restored, False, False), (waits, restored, True, False)):
-            with self.subTest(before=before, after=after, typed=typed):
+        # covered: a slash command's menu hides the footer between the paste and Enter.
+        for before, after, typed, covered, delivered in (
+                (waits, restored, False, False, True), ('', restored, False, False, True),
+                (waits, waits, False, False, False), (waits, '  ⏸ manual mode on', False, False, False),
+                (waits, both, False, False, False), (restored, restored, False, False, False),
+                (restored, restored, False, True, False), (waits, restored, True, False, False)):
+            with self.subTest(before=before, after=after, typed=typed, covered=covered):
                 self.reset_pane('claude')
                 self.stash_label = before
                 self.swallow = 1  # The box keeps text in it, as after Claude restores the stash.
                 self.receipt_log('claude')
 
                 def run(command, **kwargs):
+                    if covered and command[1] == 'paste-buffer':
+                        self.stash_label = ''
                     if command[1] == 'send-keys':
                         self.stash_label = after
                         self.rendered_draft = 'my own half-written question'
