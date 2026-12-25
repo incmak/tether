@@ -5824,7 +5824,7 @@ def _codex_composer_full(lines, start):
     return height - (start - 1) == min(max(height * 2 // 3, 8), height)
 
 
-def _codex_status_block(lines, start, end, idle_status):
+def _codex_status_block(lines, start, end, idle_status, styled=None):
     """The status rows below a framed draft when no hint is on the screen, else None. The footer's last row is blank, or
     with a picture attached Codex leaves that row out (B1675, footer rows in composer_layout.rs of 0.177.3 and 0.180.0).
     A hint such as "Paste pending.", which blocks Enter, would then be the last row, and Codex wraps the status at any
@@ -5841,20 +5841,31 @@ def _codex_status_block(lines, start, end, idle_status):
         return below
     if below and not below[-1].strip():
         return below[:-1] or None
-    return below if below == idle_status and picture or _codex_status_wrapped(below, idle_status) else None
+    return (below if below == idle_status and picture
+            or _codex_status_wrapped(below, idle_status, styled and styled[end + 1:]) else None)
 
 
-def _codex_status_wrapped(below, idle_status):
+def _codex_status_wrapped(below, idle_status, styled=None):
     """True when these two or more rows down to the last row of the screen are all status. A hint leaves the status one
     row less (FooterLayout::allocate), so it cannot stand below the rows of the empty box, or below text that this box
-    cut off. Three cases pass: the rows are the empty box's status rows; they are its first rows, and the last one is
+    cut off. Four cases pass (the last one below); three need only the text: the rows are the empty box's status rows; they are its first rows, and the last one is
     cut with "…" (a status of three or more rows that now has two); or that box cut its one row with "…" and these two
     rows go on past the cut with the same text. There Codex wraps at a word or inside a long one, so blanks are not
-    compared. When the first of the two holds all the text before the cut, nothing proves the second: refused."""
+    compared. When the first of the two holds all the text before the cut, the text proves nothing about the second.
+    The fourth case needs styled, the same rows with their colours (B1762): one row more than the empty box, whose last
+    row shows all that the box cut there, without "…". A hint would have left that row cut. The new row must also go on
+    in the colour that ends it: blocking hints are dim, and a separator has the colour of other hints, so neither
+    proves it."""
     if len(below) < 2 or not idle_status or not below[-1].strip():
         return False
     if below == idle_status:
         return True
+    if styled and len(below) == len(idle_status) + 1:
+        above, shown = below[-2].rstrip(), idle_status[-1].rstrip()
+        if (below[:-2] == idle_status[:-1] and shown.endswith('…') and shown[:-1].strip()
+                and above.startswith(shown[:-1].rstrip()) and not above.endswith(('…', '·'))
+                and _codex_same_ink(styled[len(below) - 2], styled[len(below) - 1])):
+            return True
     if len(below) < len(idle_status):
         last = below[-1].rstrip()
         return (below[:-1] == idle_status[:len(below) - 1] and last.endswith('…') and bool(last[:-1].strip())
@@ -5865,6 +5876,12 @@ def _codex_status_wrapped(below, idle_status):
     rows = [''.join(row.split()) for row in below]
     return (cut.endswith('…') and len(cut) - 1 > len(rows[0])
             and ''.join(rows).startswith(cut[:-1]))
+
+
+def _codex_same_ink(above, below):
+    """True when the text of the styled row below starts in the colour sequence that ends the row above."""
+    colour = re.search(r'(\x1b\[(?:38;[0-9;]+|3[0-7]|9[0-7])m)[^\x1b]*(?:\x1b\[(?:0|39|49)m)*$', above.rstrip())
+    return colour is not None and re.match(r'(?:\x1b\[(?:0|39|49)m)*  ' + re.escape(colour[1]) + r'\S', below) is not None
 
 
 def _codex_context_alone(rows, width):
@@ -5884,7 +5901,7 @@ def _codex_blank_hint(lines, styled, start, frame, cursor, width, menu=True, idl
     draft's last word. menu (codex_send_menu): with 'after-space' that word can open a menu, so the cursor must be past
     it, or the draft must be a pasted-text label. A "/command" can have its own menu open (_codex_menu_ready)."""
     top, end = frame
-    below = _codex_status_block(lines, start, end, idle_status)
+    below = _codex_status_block(lines, start, end, idle_status, styled)
     before = lines[end - 1].rstrip()
     if menu != 'after-space' or _CODEX_PASTE_LABEL_END.search(before):
         before = re.sub(r'\S+$', '', before)  # The last row, up to its last word.
