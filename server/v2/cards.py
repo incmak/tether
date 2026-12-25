@@ -1,7 +1,6 @@
 """v1's status card as a Turn: Pick, Form or Look. Package P1."""
 import re
 from collections.abc import Callable
-from typing import Literal
 
 from v2.codec import Obj
 from v2.facts import Ask
@@ -57,7 +56,7 @@ def _bridge(tab: Entry, asked: Obj) -> Prompt:
         return Post('/mobile/api/ask-answer', {
             'session': tab.id, 'thread': tab.thread or None, 'id': id, 'nonce': asked.text('nonce'),
             'requestId': f'v2-{id}-{choice}'[:128], 'choice': choice})
-    actions = tuple(Action(row.text('label'), _tone(row.text('tone')), post(row.text('id'))) for row in asked.items('choices'))
+    actions = tuple(Action(row.text('label'), 'main' if row.text('tone') == 'primary' else 'plain', post(row.text('id'))) for row in asked.items('choices'))
     if asked.text('kind') == 'ask':
         questions = tuple(
             Question(row.text('header'), row.text('question'), row.flag('multiSelect'),
@@ -73,16 +72,6 @@ def _bridge(tab: Entry, asked: Obj) -> Prompt:
              'Only part of this request is visible.' if detail.flag('truncated') else '']
     return Pick(id, f'Run "{_brief(command)}"?' if command else f'Allow {detail.text("title")}?',
                 '\n'.join(part for part in parts if part) or detail.text('description'), actions)
-
-
-def _tone(tone: str) -> Literal['main', 'plain', 'danger']:
-    match tone:
-        case 'primary':
-            return 'main'
-        case 'danger':
-            return 'danger'
-        case _:
-            return 'plain'
 
 
 def _pick(id: str, title: str, text: str, options: tuple[Obj, ...], post: Callable[[int, str], Post]) -> Prompt:

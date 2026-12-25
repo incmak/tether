@@ -1114,8 +1114,6 @@ class Claude346AskTests(unittest.TestCase):
     def test_changed_rows_are_refused(self):
         base = self.frame('ask_single_120.txt')
         for reason, changed in (
-                ('no own-answer row', base.replace('4. Type something else', '4. Something else')),
-                ('typed answer', base.replace('Type something else', 'my own words')),
                 ('foreign hint', base.replace('enter to select', 'enter to sel')),
                 ('no esc hint', base.replace(' · esc to cancel', '')),
                 ('two cursors', base.replace('    2. Medium', '  ❯ 2. Medium')),
@@ -1157,20 +1155,6 @@ class Claude346AskTests(unittest.TestCase):
             terminal.menu_choose(entry, 2, label='Medium', run=run, sleep=lambda _: None, revision=revision)
         self.assertEqual(sent, ['Down', 'Enter'])
 
-    def test_typed_answer_is_refused_before_any_key(self):
-        entry = self.entry('single')
-        frame = self.frame('ask_single_cursor_free_120.ansi')
-        revision = terminal.menu_digest(terminal.verified_numbered_menu(entry, frame))
-        sent = []
-
-        def run(argv, **kwargs):
-            if argv[1] in ('send-keys', 'paste-buffer', 'load-buffer'):
-                sent.append(argv)
-            return subprocess.CompletedProcess(argv, 0, frame)
-        with patch.object(terminal, 'verify'), self.assertRaisesRegex(ValueError, 'in the terminal'):
-            terminal.menu_choose(entry, 4, answer='Tiny', run=run, sleep=lambda _: None, revision=revision)
-        self.assertEqual(sent, [])
-
     def test_codex_round_1_screens_are_refused(self):
         single = self.frame('ask_single_120.txt')
         narrow = self.frame('ask_single_47.txt')
@@ -1192,3 +1176,99 @@ class Claude346AskTests(unittest.TestCase):
         menu = choice_state.ask_current(frame.replace('Type something.', 'Type something else'))
         if menu is not None:
             self.assertNotEqual(menu.get('layout'), '2.1.346')
+
+
+class Claude358OwnAnswerTests(unittest.TestCase):
+    """B1733: a typed own answer on the redrawn question card (fixtures/claude_2.1.358_ask_free)."""
+    DIR = Path(__file__).parent / 'fixtures/claude_2.1.358_ask_free'
+    ANSWER = ('Please use medium, see https://example.com/a/very/long/path/that/does/not/fit/in/one/row/of/a/narrow/'
+              'pane ok')
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        asks = json.loads((self.DIR / 'asks.json').read_text())
+        self.entries = {}
+        for name, ask in asks.items():
+            transcript = Path(temp.name) / f'{name}.jsonl'
+            transcript.write_text(json.dumps({'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+                {'type': 'tool_use', 'id': f'tool-{name}', 'name': 'AskUserQuestion', 'input': ask}]}}) + '\n')
+            self.entries[name] = {'id': '%358', 'agent': 'claude', 'transcript': str(transcript)}
+
+    def frame(self, name):
+        return (self.DIR / f'{name}.ansi').read_text()
+
+    def menu(self, name, ask='single'):
+        return terminal.verified_numbered_menu(self.entries[ask], self.frame(name))
+
+    def test_the_typed_row_reads_and_keeps_the_card_revision(self):
+        revision = terminal.menu_digest(self.menu('empty_120'))
+        for name in ('typed_120', 'typed_47', 'typed_cursor3_47'):
+            with self.subTest(name=name):
+                menu = self.menu(name)
+                free = menu['options'][-1]
+                self.assertEqual((free['free'], free['detail']), (True, ''))
+                self.assertEqual(''.join(free['text'].split()), ''.join(self.ANSWER.split()))
+                self.assertEqual(terminal.menu_digest(menu), revision)
+        self.assertEqual(self.menu('multi_typed_120', 'two')['options'][-1]['text'], 'Also a teal one please')
+        self.assertEqual(self.menu('two_q2_typed_120', 'two')['options'][-1]['text'], 'Extra large')
+
+    def choose(self, before, after, answer, size='120 40'):
+        """menu_choose over captured screens: `before` until a key or paste lands, then `after`."""
+        revision = terminal.menu_digest(self.menu(before))
+        sent, screen = [], [self.frame(before)]
+
+        def run(argv, **kwargs):
+            if argv[1] == 'display-message':
+                return subprocess.CompletedProcess(argv, 0, size + '\n')
+            if argv[1] == 'send-keys':
+                sent.extend(argv[4:])
+                if 'BSpace' in argv:
+                    screen[0] = self.frame('empty_120')
+            elif argv[1] == 'paste-buffer':
+                sent.append('paste')
+                screen[0] = self.frame(after)
+            return subprocess.CompletedProcess(argv, 0, screen[0])
+        with patch.object(terminal, 'verify'):
+            try:
+                terminal.menu_choose(self.entries['single'], 4, answer=answer, run=run, sleep=lambda _: None,
+                                     revision=revision)
+            finally:
+                self.sent = sent
+        return sent
+
+    def test_pastes_and_submits_at_both_widths(self):
+        for after, size in (('typed_120', '120 40'), ('typed_47', '47 40')):
+            with self.subTest(after=after):
+                self.assertEqual(self.choose('empty_120', after, self.ANSWER, size), ['paste', 'Enter'])
+
+    def test_replaces_an_old_answer(self):
+        sent = self.choose('typed_120', 'typed_120', self.ANSWER)
+        self.assertEqual((sent[0], sent[1], sent[-2:]), ('End', 'BSpace', ['paste', 'Enter']))
+
+    def test_no_enter_when_the_row_shows_other_text(self):
+        with self.assertRaisesRegex(terminal.DraftError, 'different text'):
+            self.choose('empty_120', 'typed_120', self.ANSWER + ' and more')
+        self.assertEqual(self.sent, ['paste'])
+
+    def test_an_answer_that_looks_like_a_control_or_chat_row_still_reads(self):
+        for last in ('Submit', 'Next'):
+            frame = self.frame('typed_47').replace('fit/in/one/row/of/a/narrow/pane ok', last)
+            self.assertIn(last, frame)
+            menu = terminal.verified_numbered_menu(self.entries['single'], frame)
+            self.assertTrue(menu['options'][-1]['text'].endswith(' ' + last))
+        frame = self.frame('typed_120').replace('Please use medium', 'Chat about this first')
+        self.assertTrue(terminal.verified_numbered_menu(self.entries['single'], frame)['options'][-1]['text']
+                        .startswith('Chat about this first'))
+
+    def test_row_count_uses_the_real_wrap_width(self):
+        self.assertEqual(terminal._answer_rows(self.ANSWER, 37), 4)  # one more than on screen, never fewer
+        self.assertEqual(terminal._answer_rows(('a' * 19 + ' ') * 30, 37), 30)
+        self.assertEqual(terminal._answer_rows('語' * 500, 37), 28)
+
+    def test_an_answer_taller_than_the_pane_sends_nothing(self):
+        for answer, size in (('word ' * 700, '120 40'), ('語' * 700, '47 40'), (self.ANSWER, '47 14')):
+            with self.subTest(size=size):
+                with self.assertRaisesRegex(ValueError, 'too long'):
+                    self.choose('empty_120', 'typed_120', answer, size)
+                self.assertEqual(self.sent, [])

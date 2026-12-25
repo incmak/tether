@@ -45,7 +45,7 @@ Act: TypeAlias = Post | Unsupported
 @dataclass(frozen=True, slots=True)
 class Action:
     label: str
-    tone: Literal['main', 'plain', 'danger']
+    tone: Literal['main', 'plain']
     act: Act
 
 
@@ -171,7 +171,9 @@ class Need:                         # v1's open "Needs you" ask for this convers
     text: str                       # one line: what the user should do
     since: float
     urgent: bool
-    done: Post                      # v1's "handled"
+    opened: bool                    # the user has seen it since it was asked
+    later: bool                     # put aside: it waits in Later and does not count as "Needs you"
+    acts: tuple[Action, ...]        # Handled, Tomorrow, Later, or the way back from Later
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,9 +181,9 @@ class Tab:
     id: str                         # tmux pane, '%12'
     thread: str                     # '' = v1 has no conversation id
     agent: Agent
-    version: str
     account: str                    # Account.id or ''
     name: str
+    icon: str                       # a lucide icon name, svg-NAME of a drawn one, or '' = the agent's own
     project: str                    # tmux session name
     group: str                      # stack name or ''
     order: int                      # position in v1's list
@@ -270,6 +272,7 @@ class Window:
     name: str
     used: float                     # percent, as the agent gave it
     resets_at: float | None
+    model: str = ''                 # 'Fable' = it limits only the models of this family, '' = the whole account
 
 
 @dataclass(frozen=True, slots=True)

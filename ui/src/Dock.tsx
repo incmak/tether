@@ -350,7 +350,7 @@ export function ChoiceDock({ approval, attention, plan, agent, disabled, onChoos
           void (tickPick ? tick(at) : pick(option))
         }}>
         <span className="choice-number">{picked === option.id ? '…' : option.id}</span>{checkedById.has(option.id) && <Box checked={checkedById.get(option.id)!} multi={multiBox} />}{option.free
-          ? <span><strong>Type your own answer</strong><small>{option.text === 'Type something.' ? 'Write it in the message box below, then send.' : `In the terminal now: “${option.text}”. Your answer from the message box replaces it.`}</small></span>
+          ? <span><strong>Type your own answer</strong><small>{option.text === (option.placeholder ?? 'Type something.') ? 'Write it in the message box below, then send.' : `In the terminal now: “${option.text}”. Your answer from the message box replaces it.`}</small></span>
           : <span><strong>{checkedById.has(option.id) ? option.text.replace(/^\[[ ✔xX]\]\s+/, '') : option.text}</strong>{chat(option) ? <small>Close the question and talk it through in the message box.</small> : option.detail && <small>{option.detail}</small>}</span>}</button>
         {!option.free && !chat(option) && <OptionPreview text={option.preview} label={option.text} />}</Fragment>)}</div>}
       {!picker && choice && !modelWindow && options.length > 0 && (choice.more_above !== 0 || choice.more_below !== 0) && (onPick && !approval

@@ -1,7 +1,7 @@
 import { StrictMode, useEffect } from 'react'
 import { createRoot } from 'react-dom/client'
+import './base.css'                    // first: every other sheet builds on it
 import App from './App'
-import './base.css'
 import { start } from './wire'
 
 declare global { interface Window { tetherV2Ready?: true } }     // the script in index.html waits for it

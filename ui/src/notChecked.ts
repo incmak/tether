@@ -17,8 +17,9 @@ function prose(text: string): string[] {
   return text.split('\n').map(line => {
     const match = FENCE.exec(line)
     if (match) {
-      if (!fence) fence = match[1]
-      else if (match[1].startsWith(fence) && !match[2].trim()) fence = ''
+      const [, mark = '', rest = ''] = match
+      if (!fence) fence = mark
+      else if (mark.startsWith(fence) && !rest.trim()) fence = ''
       return ''
     }
     return fence ? '' : line.trim()
@@ -28,10 +29,10 @@ function prose(text: string): string[] {
 /** What the first "Not checked:" line says was skipped, or null. A bare label takes the list or line below it. */
 export function notCheckedText(reply: string | null | undefined): string | null {
   const lines = prose(String(reply ?? ''))
-  for (let at = 0; at < lines.length; at++) {
-    const match = LINE.exec(lines[at])
+  for (const [at, own] of lines.entries()) {
+    const match = LINE.exec(own)
     if (!match) continue
-    let text = match[1]
+    let text = match[1] ?? ''
     if (!text.trim()) {
       const rest = lines.slice(at + 1)
       while (rest.length && !rest[0]) rest.shift()
@@ -39,7 +40,7 @@ export function notCheckedText(reply: string | null | undefined): string | null 
       for (const line of rest) {
         const item = LIST_ITEM.exec(line)
         if (!item) break
-        items.push(item[1])
+        items.push(item[1] ?? '')
       }
       text = items.length ? items.join('; ') : rest[0] ?? ''
     }
@@ -58,9 +59,10 @@ export function separateNotChecked(text: string): string {
   lines.forEach((line, at) => {
     const match = FENCE.exec(line)
     if (match) {
-      if (!fence) fence = match[1]
-      else if (match[1].startsWith(fence) && !match[2].trim()) fence = ''
-    } else if (!fence && at > 0 && lines[at - 1].trim() && OWN_LINE.test(line)) {
+      const [, mark = '', rest = ''] = match
+      if (!fence) fence = mark
+      else if (mark.startsWith(fence) && !rest.trim()) fence = ''
+    } else if (!fence && at > 0 && lines[at - 1]?.trim() && OWN_LINE.test(line)) {
       out.push('')
     }
     out.push(line)
@@ -83,8 +85,9 @@ function takeLabel(paragraph: Node): boolean {
     if (!first.value) kids.shift()
     return true
   }
-  if ((first.type !== 'strong' && first.type !== 'emphasis') || first.children?.length !== 1 || first.children[0].type !== 'text') return false
+  if ((first.type !== 'strong' && first.type !== 'emphasis') || first.children?.length !== 1) return false
   const inner = first.children[0]
+  if (inner?.type !== 'text') return false
   const value = inner.value ?? ''
   const next = kids[1]
   if (START.test(value)) {
@@ -108,13 +111,13 @@ export function remarkNotChecked() {
     const kids = node.children
     if (!kids || node.type === 'code' || node.type === 'paragraph') return
     for (let at = 0; at < kids.length; at++) {
-      const child = kids[at]
+      const child = kids[at]!
       if (child.type !== 'paragraph' || !takeLabel(child)) { walk(child); continue }
       const bare = !child.children?.length
       const inside = bare ? [] : [child]
       let end = at + 1
-      if (bare && kids[end]?.type === 'paragraph') inside.push(kids[end++])
-      if (kids[end]?.type === 'list') inside.push(kids[end++])
+      if (bare && kids[end]?.type === 'paragraph') inside.push(kids[end++]!)
+      if (kids[end]?.type === 'list') inside.push(kids[end++]!)
       kids.splice(at, end - at, { type: 'notChecked', data: { hName: 'aside', hProperties: { className: ['not-checked'] } }, children: inside })
     }
   }
