@@ -892,6 +892,33 @@ class ModeTests(unittest.TestCase):
             with self.subTest(row=row):
                 self.assertRegex(footer.mode_screen(manual + '\n' + row)['mode_problem'], '^Unknown row under')
 
+    def test_agent_count_row_does_not_block_the_mode_switch(self):
+        """B1727: with more than 5 agents, Claude counts the rest in a row under them."""
+        folder = Path(__file__).parent / 'fixtures' / 'claude_2.1.358_more_agents'
+        for name, mode in (('idle_manual_120', 'default'), ('idle_accept_120', 'accept'), ('idle_plan_60', 'plan')):
+            text = (folder / f'{name}.ansi').read_text()
+            with self.subTest(capture=name):
+                press = Mock()
+                self.assertEqual(footer.set_mode(lambda: footer.mode_screen(text), press, mode), {'mode': mode})
+                press.assert_not_called()
+                parsed = footer.parse(text)
+                self.assertEqual(len(parsed['agents']), 6)
+                self.assertNotIn('↓ 2 more', [parsed['status'], *parsed['notices']])
+        for name in ('focus_main_120', 'focus_scrolled_120', 'focus_scrolled_60'):  # the agent list has the keys
+            text = (folder / f'{name}.ansi').read_text()
+            with self.subTest(capture=name):
+                press = Mock()
+                with self.assertRaisesRegex(RuntimeError, '^Cannot read the permission mode'):
+                    footer.set_mode(lambda: footer.mode_screen(text), press, 'accept')
+                press.assert_not_called()
+        manual = (MODE_SCREENS / 'idle_manual_60col.txt').read_text().rstrip('\n')
+        agents = '\n  ● main\n  ◯ general-purpose  Probe agent 1    15s · ↓ 30.8k tokens'
+        self.assertNotIn('mode_problem', footer.mode_screen(manual + agents + '\n  ↓ 2 more'))
+        for under in ('\n  ↓ 2 more', agents + '\n  ↓ 2 more\n  ↓ 2 more', '\n  ↓ 2 more' + agents,
+                      agents + '\n ↓ 2 more', agents + '\n  ↓ 0 more', agents + '\n  ↓ 2 more files'):
+            with self.subTest(under=under):
+                self.assertRegex(footer.mode_screen(manual + under)['mode_problem'], '^Unknown row under')
+
     def test_counts_cut_without_ellipsis(self):
         manual = (MODE_SCREENS / 'idle_manual_60col.txt').read_text()
         for part, room, accepted in (

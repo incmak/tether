@@ -1646,7 +1646,9 @@ cwd = "worker"
                             or source.endswith('_plan_mode') and source.startswith('codex'))
                            and file.stem.startswith('idle')
                            # B1701's 2.1.358 captures are all in manual mode or shell mode.
-                           or source == 'claude_2.1.358_mode_notices')
+                           or source == 'claude_2.1.358_mode_notices'
+                           # B1727's captures have background agents running, or the agent list has the keys.
+                           or source == 'claude_2.1.358_more_agents')
             facts = None
             if source == 'claude_2.1.337_modes':
                 # B722's mode captures. Sleep refuses manual mode (B1010: Wake would resume in the settings default
