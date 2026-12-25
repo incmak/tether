@@ -533,11 +533,28 @@ CODEX_PANEL_HINTS = (('enter select', 'esc back'), ('enter open', 'esc back'), (
 
 
 def codex_panel(frame):
-    """A Codex menu read whole: its heading, its rows, one cursor row and a footer Codex draws under menus. It takes
-    keys (B1334). It is not enough to offer one-tap answers: codex_numbered_menu and numbered_prompt do that."""
+    """A Codex menu read whole: its heading after a blank line, every row from 1, one cursor row and a footer on one
+    line. It takes keys (B1334). It is not enough to offer one-tap answers: codex_numbered_menu and numbered_prompt do
+    that. The model picker never passes: its keys need the verified card."""
     found = _read(frame, 'codex')
-    return bool(found and tuple(found['choice']['hints']) in CODEX_PANEL_HINTS
-                and any(item.get('selected') for item in found['choice']['items']))
+    if found is None or not found['numbered']:
+        return False
+    choice, rows = found['choice'], _rows(frame)
+    lines = [text for text, _ in rows]
+    if (choice['more_above'] or choice['more_below'] or tuple(choice['hints']) not in CODEX_PANEL_HINTS
+            or not any(item.get('selected') for item in choice['items'])
+            or next(text.strip() for text in reversed(lines) if text.strip()) != ' · '.join(choice['hints'])):
+        return False
+    header = found['header']
+    top = next((i for i in range(len(rows) - len(header), -1, -1) if rows[i:i + len(header)] == header), None)
+    while header and not header[0][0].strip():
+        header, top = header[1:], None if top is None else top + 1
+    if not header or top is None or not _heading(header[0]) or (top and not RULE.fullmatch(lines[top - 1])):
+        return False  # RULE matches a blank row too; anything else above means the heading is cut off
+    words = [text for text, _ in header if text.strip() and not RULE.fullmatch(text)]
+    title = ''.join(''.join(words).split())
+    return (all(re.match(r'^  \S', text) for text in words) and '…' not in title and '...' not in title
+            and not any(name in title for name in ('SelectModel', 'SelectReasoning', 'AdvancedReasoning')))
 
 
 def numbered_prompt(frame, agent):

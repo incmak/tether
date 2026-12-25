@@ -95,6 +95,24 @@ class CodexKeyBindingTests(unittest.TestCase):
                 with self.subTest(name=name, key=key), self.assertRaises(terminal.MenuChanged):
                     terminal.codex_key_check(ENTRY, key, None, pane, screen_prompt=self.bound(screen))
 
+    def test_a_cut_menu_takes_no_key(self):
+        menu, width = frame('codex_0.177.3_permissions', 'menu-120')
+        narrow = (FIXTURES / 'codex_0.172.0_narrow_menus' / 'model-9.ansi').read_text(), 9
+        footer = menu.rindex('  \x1b[1menter')
+        cut = {'rows below': (menu[:footer] + '  ↓ 2 more\n\n' + menu[footer:], width),
+               'short heading': (menu.replace('Model Permissions', 'Model Permis…'), width),
+               'wrapped footer': (menu.replace('\x1b[0;2m back', '\x1b[0;2m\n  back'), width),
+               'model picker': (menu.replace('Update Model Permissions', 'Select Reasoning Level'), width),
+               'narrow model picker': narrow}
+        for label, screen in cut.items():
+            pane = Pane(screen)
+            with self.subTest(label):
+                with self.assertRaises(terminal.MenuChanged):
+                    terminal.codex_key_check(ENTRY, 'Enter', None, pane, screen_prompt=self.bound(screen))
+                with self.assertRaises(terminal.MenuChanged):
+                    terminal.type_text(ENTRY, 's', run=pane, screen_prompt=self.bound(screen))
+                self.assertEqual(pane.keys, [])
+
     def test_a_menu_read_whole_takes_its_bound_key(self):
         for folder, name in (('codex_0.180.0_plan_mode', 'picker-scope-120'), ('codex_0.177.3_permissions', 'menu-120')):
             screen = frame(folder, name)
