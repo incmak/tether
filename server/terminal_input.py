@@ -5280,6 +5280,10 @@ def antigravity_stop_state(plain_screen):
         return None
     start, _, footer = box
     hint = _antigravity_footer_hint(footer)
+    # A footer with no left hint must be a status agy is known to draw: at 32 columns it cuts the queue hint and no
+    # spinner row is readable on a working turn (B1621 review).
+    if hint is None and footer and not _antigravity_known_status(footer.strip()):
+        return None
     # The queue hint shows exactly when a queued row sits on the composer's top rule (B738 captures).
     queued = _antigravity_has_queue_row(rows, start)
     if queued != (hint == AGY_QUEUE_FOOTER):
