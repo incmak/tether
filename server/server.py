@@ -4080,7 +4080,10 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
     if not shell and isinstance(data.get('messages'), list):
         data = dict(data, messages=shell_log.merge(config['id'], data['messages']))
     if data.get('busy') and state['state'] == 'Idle':
-        state['state'] = 'Working'
+        if config['agent'] == 'antigravity':
+            data = dict(data, busy=False)  # the status already read agy's report and dropped a stale one (B1621)
+        else:
+            state['state'] = 'Working'
     if config['agent'] == 'claude':
         transcript = config.get('transcript')
         queued = data.get('queued', ())
@@ -6346,7 +6349,7 @@ class Handler(BaseHTTPRequestHandler):
                             return
                     state = live_status(entry)['state']
                     data = continuations.decorate(entry, marked_snapshot(entry))
-                    if data.get('busy'):
+                    if data.get('busy') and entry['agent'] != 'antigravity':  # agy: live_status decides (B1621)
                         state = 'Working'
                     continuations.validate(entry, body, state)
                     goal = live_state.codex_goal(entry) if entry['agent'] == 'codex' else live_state.for_thread(entry.get('thread')).get('goal')

@@ -1,6 +1,7 @@
 import unittest_isolated  # noqa: F401
 import json
 import subprocess
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -55,6 +56,16 @@ class AntigravityScreenWorkingTests(unittest.TestCase):
         for at, quote in ((above, '  ⣯ Generating...'), (above - 1, '⣯ Generating...')):
             with self.subTest(quote=quote, row=at):
                 self.assertIs(terminal.antigravity_screen_working('\n'.join(rows[:at] + [quote] + rows[at + 1:])), False)
+
+    def test_old_working_report_loses_to_an_idle_screen(self):
+        entry = {'id': '%42', 'agent': 'antigravity', 'thread': 't', 'owner_pid': 123, 'process_start': '42',
+                 'writable': True}
+        for name, age, state in (('stopped_120', 3600, 'Idle'), ('task_idle_50', 3600, 'Idle'),
+                                 ('stopped_120', 1, 'Working'), ('tool_120', 3600, 'Working')):
+            report = {'agent_state': 'working', 'reported_at': time.time() - age}
+            run = Mock(return_value=Mock(stdout=capture(name, LATEST_FIXTURES)))
+            with self.subTest(frame=name, age=age), patch.object(terminal, 'current_report', return_value=report):
+                self.assertEqual(terminal.live_status(entry, run, read_only=True)['state'], state)
 
     def test_vertex_screen_status_before_during_and_after_a_turn(self):
         entry = {'id': '%42', 'agent': 'antigravity', 'thread': 'vertex-thread', 'agy_credential': 'vertex',

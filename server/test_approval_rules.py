@@ -337,17 +337,17 @@ class ReservedActionBlocklistTests(ApprovalRulesFixture):
 
     def test_git_checkout_linear_time_no_redos(self):
         adversarial = 'git' + ' -a' * 80 + ' x'
-        start = time.monotonic()
+        start = time.thread_time()
         reserved, reason = approval_rules.is_reserved_action(adversarial)
-        elapsed_ms = (time.monotonic() - start) * 1000.0
+        elapsed_ms = (time.thread_time() - start) * 1000.0
         self.assertFalse(reserved, reason)
         self.assertLess(elapsed_ms, 50.0, f'Expected <50ms, took {elapsed_ms:.2f}ms')
 
         # Also verify linear time on repeated valid global flags
         adversarial_valid_opts = 'git' + ' -C /tmp' * 80 + ' checkout main'
-        start = time.monotonic()
+        start = time.thread_time()
         reserved2, reason2 = approval_rules.is_reserved_action(adversarial_valid_opts)
-        elapsed_ms2 = (time.monotonic() - start) * 1000.0
+        elapsed_ms2 = (time.thread_time() - start) * 1000.0
         self.assertFalse(reserved2, reason2)
         self.assertLess(elapsed_ms2, 50.0, f'Expected <50ms, took {elapsed_ms2:.2f}ms')
 
