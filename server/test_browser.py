@@ -240,6 +240,7 @@ class LaunchTests(unittest.TestCase):
                     pid, read_fd, write_fd = browser.launch(str(chrome), profile)
                     os.close(read_fd)
                     os.close(write_fd)
+                    self.assertEqual(os.getpgid(pid), pid)  # _reap() signals this group
                     self.assertEqual(os.waitpid(pid, 0), (pid, 0))
                     expected.append(f'{pid}\n')
             self.assertCountEqual([path.read_text() for path in logs.iterdir()], expected)

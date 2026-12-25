@@ -379,7 +379,8 @@ def launch(chrome, profile, extra=()):
                (os.POSIX_SPAWN_DUP2, to_child_r, 3),
                (os.POSIX_SPAWN_DUP2, from_child_w, 4)]
     try:
-        pid = os.posix_spawn(chrome, args, {**os.environ, 'TZ': tether_zone.name()}, file_actions=actions, setsid=True)
+        pid = os.posix_spawn(chrome, args, {**os.environ, 'TZ': tether_zone.name()}, file_actions=actions,
+                             setpgroup=0)  # not setsid: uv's Python builds lack it, and _reap() needs only the group
     except OSError:
         os.close(from_child_r)
         os.close(to_child_w)
