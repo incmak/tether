@@ -99,7 +99,8 @@ pre.prompt-text { font-size: 16.5px; line-height: 27px; white-space: pre-wrap; }
   .low { width: calc(100% - 32px); max-width: 760px; margin: 0 auto 16px; padding-bottom: 8px; border-radius: 28px; }
   .tile .pair > :only-child { width: 184px; }
   .tile .answers.pair { grid-template-columns: 108px; grid-auto-columns: 184px; }
-  .chips .answers.pair { grid-template-columns: minmax(0, 1fr); }
-  .chips .pair > :only-child { width: min(184px, 100%); }
+  /* Beside three short choices there is room for one button: Back stands above Send. */
+  .chips .answers.pair { grid-template-columns: minmax(0, 184px); grid-auto-flow: row; }
+  .chips .pair > :only-child { width: auto; }
   .tile .options { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
 }

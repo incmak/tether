@@ -23,10 +23,10 @@
 .tile .sub svg { margin: 0 -4px; }
 /* The fade is below the last line of a short command. */
 .tile .prompt > .prompt-text { max-height: 101px; margin-bottom: -10px; padding-bottom: 20px; }
-/* Three choices with a few words each */
-.tile.chips .options { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.chips .opt { grid-template-columns: minmax(0, 1fr) 20px; align-content: start; gap: 0 2px; padding: 10px 6px 10px 10px; }
-.chips .opt b { grid-area: 1 / 1; font-size: 17px; line-height: 22px; }
+/* Three choices with a few words each. None is narrower than its label: what does not fit goes to the next line. */
+.tile.chips .options { display: flex; flex-wrap: wrap; }
+.chips .opt { flex: 1 1 28%; min-width: min-content; grid-template-columns: minmax(min-content, 1fr) 20px; align-content: start; gap: 0 2px; padding: 10px 6px 10px 10px; }
+.chips .opt b { grid-area: 1 / 1; font-size: 17px; line-height: 22px; overflow-wrap: normal; }
 .chips .opt span { grid-column: 1 / -1; margin-right: -4px; font-size: 13px; line-height: 17px; }
 .chips .opt .tick { grid-area: 1 / 2; width: 20px; height: 20px; border-radius: 6px; }
 .chips .opt [type="radio"] + .tick { border-radius: 10px; }
