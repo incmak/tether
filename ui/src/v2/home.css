@@ -32,6 +32,8 @@
 .chips .opt [type="radio"] + .tick { border-radius: 10px; }
 .chips .tick svg { width: 14px; height: 14px; margin: 3px; }
 
+/* Nothing in it: no empty box. */
+.rest:not(:has(li, p)) { display: none; }
 .rest { min-height: 100%; margin-top: 12px; padding: 8px 8px 112px; }
 .rest .big { padding-block: 12px; }
 .rest > .muted { padding: 16px; }

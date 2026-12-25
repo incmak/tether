@@ -115,9 +115,10 @@ def delivered(text: str) -> str:
     return str(injected_prompts.strip_delivery_id(text)).strip() if injected_prompts.has_delivery_id(text) else ''
 
 
-def _need(ask: Obj) -> Need:
+def need(ask: Obj, thread: str) -> Need:
+    """`thread` = the tab's own: v1 compares it, and an alert can have none."""
     later = ask.obj('later')
-    target: dict[str, Json] = {'session': ask.text('pane'), 'thread': ask.text('thread') or None, 'ask': ask.text('id')}
+    target: dict[str, Json] = {'session': ask.text('pane'), 'thread': thread or None, 'ask': ask.text('id')}
 
     def act(label: str, tone: Literal['main', 'plain'], name: str, more: Mapping[str, Json]) -> Action:
         return Action(label, tone, Post(f'/mobile/api/attention/{name}', {**target, **more}))
@@ -207,10 +208,10 @@ class V1:
         found, _ = groups.list_layouts(subprocess.run)
         return {Obj(row).text('id'): Obj(row).text('name') for rows in found.values() for row in rows}
 
-    def needs(self) -> Mapping[tuple[str, str], Need]:
+    def needs(self) -> Mapping[tuple[str, str], Obj]:
         """The open "Needs you" asks by pane and thread, also those in Later. An alert without a thread stands under ''."""
         asks = [*map(Obj, attention.STORE.waiting()), *map(Obj, attention.STORE.later_asks())]
-        return {(ask.text('pane'), ask.text('thread')): _need(ask) for ask in asks}
+        return {(ask.text('pane'), ask.text('thread')): ask for ask in asks}
 
     def capture(self, tab: Entry, styled: bool) -> str:
         return str(terminal_input.capture(tab.raw, subprocess.run, styled=styled))

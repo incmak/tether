@@ -67,7 +67,8 @@ button:active:not(:disabled) { transform: scale(.98); }
 .spin { animation: spin 1.1s linear infinite; }
 @keyframes spin { to { rotate: 1turn; } }
 .late { animation: late 300ms step-end; }
-@keyframes late { from { opacity: 0; } }
+@keyframes late { from { opacity: 0; visibility: hidden; } }
+.later { animation: late 2s step-end; }
 
 /* The frame: the connection line, then one screen; from 900 px a rail and a raised pane beside it. */
 .app { display: flex; flex-direction: column; height: 100dvh; padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left); }

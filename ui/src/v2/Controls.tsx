@@ -19,7 +19,7 @@ const word = (fact: Fact<string>, what: string): string => {
 export const listed = (account: Account | undefined): readonly Model[] => account?.models.kind === 'known' ? account.models.value : []
 /** The limit that is reached first. A limit of one model family counts only for a tab with such a model. */
 export const tightest = (account: Account | undefined, now: number, model: string): Window | undefined => account?.usage.kind !== 'known' ? undefined
-  : account.usage.value.filter(window => (window.resets_at === null || window.resets_at > now) && (window.model === '' || model.startsWith(window.model)))
+  : account.usage.value.filter(window => (window.resets_at === null || window.resets_at > now) && (window.model === '' || model.toLowerCase().includes(window.model.toLowerCase())))
     .toSorted((a, b) => b.used - a.used)[0]
 const modelName = (model: Tab['controls']['model'], account: Account | undefined): string => {
   const id = word(model, 'model')

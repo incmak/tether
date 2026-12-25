@@ -127,7 +127,7 @@ const Box = ({ tab, typingRef, onTap, children }: BoxProps) => {
   const agent = AGENT[tab.agent], { turn, stop } = tab, asleep = turn.kind === 'asleep', working = turn.kind === 'working'
   const [text, setText] = useState(() => draft.open(tab.id, tab.thread))
   const box = useRef(text)                             // the text now, also for an answer that comes later
-  const [said, setSaid] = useState('')
+  const [said, setSaid] = useState(''), [sent, setSent] = useState(0)
   const { files, drop, attach } = useFiles(tab, setSaid)
   const stopName = chatCall(tab, 'stop'), stopping = running(useCall(stopName)) !== ''
   const picker = useRef<HTMLInputElement>(null), area = useRef<HTMLTextAreaElement>(null)
@@ -150,6 +150,7 @@ const Box = ({ tab, typingRef, onTap, children }: BoxProps) => {
     write('')
     drop(files)
     setSaid('')
+    setSent(sent + 1)
     void sendMessage(tab, message)
   }
   const onReply = ({ body }: Reply) => {
@@ -164,6 +165,7 @@ const Box = ({ tab, typingRef, onTap, children }: BoxProps) => {
     if (reply !== null) onReply(reply)
   }
 
+  const moved = useEarly(`${stop.kind} ${sent}`)          // Stop, the model and the usage take each other's place: a tap meant for one does nothing on another
   useOpened(tab.id, tab.thread)
   useLayoutEffect(() => {
     if (!typingRef.current) return
@@ -206,9 +208,9 @@ const Box = ({ tab, typingRef, onTap, children }: BoxProps) => {
         onPaste={event => { if (event.clipboardData.files.length > 0) { event.preventDefault(); void attach(Array.from(event.clipboardData.files)) } }} />
       <div className="tools">
         <button className="bare icon" aria-label="Attach files" disabled={asleep} onClick={() => picker.current?.click()}><Plus /></button>
-        {stop.kind === 'post' && <button className="icon stop" aria-label={stopping ? 'Stopping' : 'Stop'} title="Stop" aria-keyshortcuts="Control+Shift+." disabled={stopping} onClick={() => void stopNow()}>
+        {stop.kind === 'post' && <button className="icon stop" aria-label={stopping ? 'Stopping' : 'Stop'} title="Stop" aria-keyshortcuts="Control+Shift+." disabled={stopping} onClickCapture={moved} onClick={() => void stopNow()}>
           <Square fill="currentColor" /></button>}
-        {children}
+        <div className="settings" onClickCapture={moved}>{children}</div>
         {turn.kind === 'asleep' ? <Wake tab={tab} wake={turn.wake} onSaid={setSaid} />
           : (canSend || stop.kind !== 'post') && <Submit label={working ? 'Queue' : 'Send'} off={!canSend} onSend={submit} />}
       </div>

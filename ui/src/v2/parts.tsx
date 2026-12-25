@@ -1,8 +1,8 @@
 // The parts that every region shares.
 import { Component, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { MouseEvent, ReactNode } from 'react'
-import { ArrowLeft, Check, LoaderCircle, MessageCircle, Moon, SquareTerminal, TriangleAlert, X } from 'lucide-react'
-import { calls, endCall, press, running } from './calls'
+import { ArrowLeft, Check, CircleHelp, LoaderCircle, MessageCircle, Moon, SquareTerminal, TriangleAlert, X } from 'lucide-react'
+import { calls, endCall, justPressed, press, running } from './calls'
 import type { Call, Pressed } from './calls'
 import { mayLeave, terminal, v1 } from './links'
 import { back } from './place'
@@ -19,10 +19,10 @@ export const useNow = (seconds: number): number =>
 
 /** For an answer that has just appeared, or a list that has just changed (`shown`): a tap that was meant for what stood here before does nothing. */
 export const useEarly = (shown = '', settle = 400) => {
-  const born = useRef(0)
-  useLayoutEffect(() => { born.current = Date.now() }, [shown])
+  const ready = useRef(0)
+  useLayoutEffect(() => { ready.current = Date.now() + (justPressed() ? Math.max(settle, 1000) : settle) }, [shown, settle])
   return (event: MouseEvent) => {
-    if (Date.now() - born.current > settle) return
+    if (Date.now() > ready.current) return
     event.preventDefault()
     event.stopPropagation()
   }
@@ -63,16 +63,18 @@ const place = (dialog: HTMLDialogElement, button: Element) => {
 }
 type PanelProps = { title: string; open: boolean; onClose: () => void; children: ReactNode }
 const Sheet = ({ title, onClose, children }: Omit<PanelProps, 'open'>) => {
-  const dialog = useRef<HTMLDialogElement>(null)
+  const dialog = useRef<HTMLDialogElement>(null), early = useEarly()
   useLayoutEffect(() => {
     const node = dialog.current
     if (node === null) return
-    if (pressed?.isConnected) place(node, pressed)
+    const button = pressed, beside = () => { if (button?.isConnected) place(node, button) }
+    beside()
     node.showModal()
-    return () => node.close()                                 // gives the focus back
+    addEventListener('resize', beside)
+    return () => { removeEventListener('resize', beside); node.close() }      // close gives the focus back
   }, [])
   const outside = (event: MouseEvent) => { if (event.target === dialog.current) onClose() }
-  return <dialog ref={dialog} aria-label={title} onCancel={onClose} onClick={outside}>
+  return <dialog ref={dialog} aria-label={title} onCancel={onClose} onClickCapture={early} onClick={outside}>
     <div className="sheet">
       <header><h2>{title}</h2><button className="bare icon" aria-label="Close" onClick={onClose}><X /></button></header>
       {children}
@@ -131,6 +133,7 @@ export const Mark = ({ tab, now }: { tab: Tab; now: number }) => {
   if (tone === 'error') return <TriangleAlert className="mark error" aria-hidden="true" />
   if (tab.turn.kind === 'working') return <LoaderCircle className="mark spin" aria-hidden="true" />
   if (tab.turn.kind === 'asleep') return <Moon className="mark" aria-hidden="true" />
+  if (tab.turn.kind === 'unknown') return <CircleHelp className="mark" aria-hidden="true" />
   if (tab.agent === 'shell') return <SquareTerminal className="mark" aria-hidden="true" />
   return <Check className="mark" aria-hidden="true" />
 }

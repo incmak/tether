@@ -6,7 +6,7 @@ import { v1 } from './links'
 import { Mark, Page, Row, useNow } from './parts'
 import { openTab } from './place'
 import type { Tab } from './types'
-import { needsYou, since, span } from './words'
+import { age, needsYou } from './words'
 
 const FOLDS = 'tether-v2-fold:'
 /** This device remembers a fold that Mak opened or closed, if the fold has a name. */
@@ -25,7 +25,7 @@ export default function AllTabs({ tabs: all, unseen, current }: { tabs: readonly
   useEffect(() => { box.current?.querySelector('[aria-current]')?.scrollIntoView({ block: 'center' }) }, [])
   const rows = (tabs: readonly Tab[]) => <ul>{tabs.map((tab, at) => <li key={tab.id}>
     {tab.group !== '' && tab.group !== tabs[at - 1]?.group && <h3 className="clip">{tab.group}</h3>}
-    <Row title={tab.name} mark={<Mark tab={tab} now={now} />} end={since(tab) === 0 || tab.agent === 'shell' ? '' : span(now - since(tab))}
+    <Row title={tab.name} mark={<Mark tab={tab} now={now} />} end={tab.agent === 'shell' ? '' : age(tab, now)}
       heavy={needsYou(tab)} unseen={unseen.has(tab.id)} current={tab.id === current} onClick={() => openTab(tab.id)} />
   </li>)}</ul>
   const bar = <div className="dock find">

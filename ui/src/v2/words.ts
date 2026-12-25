@@ -52,6 +52,8 @@ export const command = ({ turn }: Tab): string =>
   turn.kind !== 'waiting' || turn.prompt.kind === 'form' || turn.prompt.format === 'markdown' ? '' : turn.prompt.text.trim().split('\n', 1)[0] ?? ''
 /** When the state began that the list shows. 0 = nobody knows. */
 export const since = (tab: Tab): number => tab.turn.kind !== 'waiting' && needsYou(tab) ? tab.need?.since ?? 0 : tab.turn.kind === 'unknown' ? 0 : tab.turn.since
+/** How long that state lasts. '' = nobody knows. */
+export const age = (tab: Tab, now: number): string => since(tab) === 0 ? '' : span(now - since(tab))
 export const turnWords = (tab: Tab, now: number): Words => {
   const { turn, need } = tab
   if (turn.kind === 'waiting') return { line: turn.prompt.title, tone: 'attention' }

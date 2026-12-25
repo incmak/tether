@@ -1,5 +1,5 @@
 // The hub: the first tab that waits for Mak with its answers, then the others, then what the rest do.
-import { useLayoutEffect, useRef } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import type { MouseEvent } from 'react'
 import { flushSync } from 'react-dom'
 import { ChevronRight, Ellipsis, LoaderCircle, Plus, Search, TriangleAlert } from 'lucide-react'
@@ -10,7 +10,7 @@ import { v1 } from './links'
 import { Boundary, Row, useEarly, useNow } from './parts'
 import { openPanel, openTab } from './place'
 import type { Tab } from './types'
-import { ago, command, headline, since, span, turnWords } from './words'
+import { age, command, headline, turnWords } from './words'
 
 const isAsk = (tab: Tab) => tab.turn.kind === 'waiting'
 /** Three choices with a few words each stand side by side. */
@@ -24,17 +24,18 @@ const Who = ({ tab }: { tab: Tab }) => <><b className="clip">{tab.project}</b><s
 const Tile = ({ tab, lead, now }: { tab: Tab; lead: boolean; now: number }) => <article className={`tile ${lead ? 'lead' : ''} ${inOneRow(tab) ? 'chips' : ''}`}>
   <button className="bare open" onClick={() => openTab(tab.id)}>
     <strong>{turnWords(tab, now).line}</strong>
-    <span className="sub"><Who tab={tab} /><span className="num" title={ago(since(tab), now)}>{span(now - since(tab))}</span><ChevronRight aria-hidden="true" /></span>
+    <span className="sub"><Who tab={tab} /><span className="num">{age(tab, now)}</span><ChevronRight aria-hidden="true" /></span>
   </button>
   <Boundary region="Question" tab={tab.id}><Answer tab={tab} where="tile" /></Boundary>
 </article>
 
 const still = matchMedia('(prefers-reduced-motion: reduce)')
+type Early = (event: MouseEvent) => void
 type Answered = { button: Element; at: number; tall: number }
 /** After an answer the next tile comes up into the free place and takes the focus. For a moment no tap counts there. */
-const Tiles = ({ tiles, wide, now }: { tiles: readonly Tab[]; wide: boolean; now: number }) => {
+type TilesProps = { tiles: readonly Tab[]; shown: string; early: Early; wide: boolean; now: number }
+const Tiles = ({ tiles, shown, early, wide, now }: TilesProps) => {
   const box = useRef<HTMLDivElement>(null), last = useRef<Answered>(null)
-  const shown = tiles.map(({ id, turn, need }) => `${id} ${turn.kind === 'waiting' ? turn.prompt.id : need?.id ?? ''}`).join(), early = useEarly(shown)
   useLayoutEffect(() => {
     const node = box.current, answered = last.current
     if (node === null || answered === null || answered.button.isConnected) return
@@ -77,8 +78,9 @@ export default function Home({ tabs, waiting, unseen, wide, full }: Props) {
   const now = useNow(5), box = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => { box.current?.scrollTo(0, top) }, [])
   const tiles = waiting.filter((tab, at) => at === 0 || (wide && isAsk(tab))), left = waiting.filter(tab => !tiles.includes(tab)), todo = left.filter(tab => !isAsk(tab))
+  const shown = tiles.map(({ id, turn, need }) => `${id} ${turn.kind === 'waiting' ? turn.prompt.id : need?.id ?? ''}`).join(), [first] = useState(shown), early = useEarly(shown)
   const row = (tab: Tab, big: boolean) => <li key={tab.id}>
-    <Row title={turnWords(tab, now).line} big={big} code={command(tab)} end={span(now - since(tab))} onClick={() => openTab(tab.id)}><Who tab={tab} /></Row></li>
+    <Row title={turnWords(tab, now).line} big={big} code={command(tab)} end={age(tab, now)} onClick={() => openTab(tab.id)}><Who tab={tab} /></Row></li>
   return <main className="screen home" tabIndex={-1}>
     <div className="scroll" ref={box} onScroll={event => { top = event.currentTarget.scrollTop }}>
       <header className="top">
@@ -88,8 +90,9 @@ export default function Home({ tabs, waiting, unseen, wide, full }: Props) {
         {wide && <Menu />}
       </header>
       <div className="state"><State tabs={tabs} now={now} />{!wide && <Menu />}</div>
-      <Tiles tiles={tiles} wide={wide} now={now} />
-      <div className="plane rest">
+      <Tiles tiles={tiles} shown={shown} early={early} wide={wide} now={now} />
+      {/* After an answer the list moves up under the finger too. */}
+      <div className="plane rest" onClickCapture={shown === first ? undefined : early}>
         <ul>{left.filter(isAsk).map(tab => row(tab, true))}</ul>
         {todo.length > 0 && <Group title="To do">{todo.map(tab => row(tab, false))}</Group>}
         <Groups tabs={tabs} unseen={unseen} current="" />

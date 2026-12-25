@@ -27,12 +27,14 @@ const Buttons = ({ tab, actions, busy, onPress }: ButtonsProps) =>
     ? <a key={label} className="button" href={terminal(tab)} target="_blank" rel="noopener" title={act.why}>{label} in the terminal</a>
     : <button key={label} className={tone} disabled={busy !== ''} onClick={() => onPress(label, act, {})}>{busy === label ? 'Sending…' : label}</button>)
 
+/** The answers between allow and deny only allow more. In a menu each one is a choice of its own. */
+const inMenu = ({ act }: Action): boolean => act.kind === 'post' && act.path === '/mobile/api/menu'
 const short = ({ label, act }: Action): boolean => label.length <= 12 && act.kind === 'post'
 /** Short ones stand side by side with the main one at the right, below the longer ones. Else each has its own line. */
 const Choices = ({ actions: all, where, ...rest }: ButtonsProps & { where: Where }) => {
   const actions = where === 'panel' ? all : all.filter(({ act }) => act.kind === 'post')
   const [main, ...others] = actions, last = others.at(-1)
-  if (main === undefined || last === undefined || !short(main) || !short(last)) return <div className="answers"><Buttons actions={actions} {...rest} /></div>
+  if (main === undefined || last === undefined || inMenu(main) || !short(main) || !short(last)) return <div className="answers"><Buttons actions={actions} {...rest} /></div>
   const between = others.slice(0, -1)
   return <>
     {where === 'panel' && between.length > 0 && <div className="answers between"><Buttons actions={between} {...rest} /></div>}
@@ -115,8 +117,9 @@ const Content = ({ tab, prompt, where, busy, onPress }: ContentProps) => {
     case 'form': return <FormBody tab={tab.id} form={prompt} where={where} busy={busy} onPress={onPress} />
     case 'look': return <>
       <Text prompt={prompt} />
-      <p className="muted">Tether cannot answer this screen.</p>
-      <div className="answers pair"><a className="button" href={v1('chat', tab.id)}>Open in v1</a><a className="button main" href={terminal(tab.id)} target="_blank" rel="noopener">Open terminal</a></div>
+      {/* A permission shows on Claude's screen up to a second before its hook brings the answers. */}
+      <p className="muted later">Tether cannot answer this screen.</p>
+      <div className="answers pair later"><a className="button" href={v1('chat', tab.id)}>Open in v1</a><a className="button main" href={terminal(tab.id)} target="_blank" rel="noopener">Open terminal</a></div>
     </>
   }
 }
@@ -127,7 +130,8 @@ const Card = ({ tab, prompt, where }: { tab: Tab; prompt: Prompt; where: Where }
   const name = chatCall(tab, 'answer'), pressed = useCall(name), mine = pressed?.what.startsWith(`${prompt.id} `) === true
   const answer = (label: string, post: Post, add: Body) => {
     const shown = tabShows(tab.id, ({ turn }) => turn.kind !== 'waiting' || turn.prompt.id !== prompt.id)
-    void press(name, `${prompt.id} ${label}`, post, add, call => call.kind !== 'refused' && shown())
+    const over = tabShows(tab.id, ({ turn }) => turn.kind !== 'waiting')      // no card is left to say that it was refused
+    void press(name, `${prompt.id} ${label}`, post, add, call => call.kind === 'refused' ? over() : shown())
   }
   return <section className="prompt" aria-label={prompt.title} onClickCapture={early}>
     {where === 'tile' || prompt.kind === 'form' || prompt.title === '' ? null : <h2>{prompt.title}</h2>}

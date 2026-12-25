@@ -59,6 +59,7 @@ pre.prompt-text { font-size: 16.5px; line-height: 27px; white-space: pre-wrap; }
 .composer:not(:has(> :not([hidden]))) { display: none; }
 .message-box textarea { min-height: 41px; max-height: 32dvh; padding: 14px 16px 2px; resize: none; field-sizing: content; font-size: 17px; line-height: 25px; }
 .tools { display: flex; align-items: center; min-width: 0; padding: 0 4px 4px; }
+.settings { display: contents; }
 .tools .model { min-width: 0; margin-right: auto; gap: 6px; padding: 6px 4px; font-size: 16px; }
 .tools .model b { font-weight: 600; }
 .tools .model span { color: var(--dim); font-weight: 400; }
@@ -98,5 +99,7 @@ pre.prompt-text { font-size: 16.5px; line-height: 27px; white-space: pre-wrap; }
   .low { width: calc(100% - 32px); max-width: 760px; margin: 0 auto 16px; padding-bottom: 8px; border-radius: 28px; }
   .tile .pair > :only-child { width: 184px; }
   .tile .answers.pair { grid-template-columns: 108px; grid-auto-columns: 184px; }
+  .chips .answers.pair { grid-template-columns: minmax(0, 1fr); }
+  .chips .pair > :only-child { width: min(184px, 100%); }
   .tile .options { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
 }
