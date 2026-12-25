@@ -1,0 +1,45 @@
+[1m[33mExpanded Tool Permission Editor[0m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+[39m  [1mFull Command:[0m
+[37m    sleep 0.1[39m
+[37m    sleep 0.2[39m
+[37m    sleep 0.3[39m
+[37m    sleep 0.4[39m
+[37m    sleep 0.5[39m
+[37m    sleep 0.6[39m
+[37m    sleep 0.7[39m
+[37m    sleep 0.8[39m
+[37m    sleep 0.9[39m
+[37m    sleep 0.10[39m
+[37m    sleep 0.11[39m
+[37m    sleep 0.12[39m
+
+
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [1mRequested Permission (Editable):[0;3m[34m [↓ 4][0m
+  [94m>[39m [7ms[0mleep 0.1
+    sleep 0.2
+    sleep 0.3
+    sleep 0.4
+    sleep 0.5
+    sleep 0.6
+    sleep 0.7
+    sleep 0.8
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  [1m[94menter[0m[90m confirm · [1m[94mesc[0m[90m back · [1m[94mpgup/pgdown[0m[90m scroll Full Command
+esc to cancel[39m                                         [32maccept-edits[2m[39m · Gemini Neon · medium · [0m[33m⚑ 1 needs you[2m[39m · alt+[ agents

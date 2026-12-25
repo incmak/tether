@@ -4851,6 +4851,7 @@ class SharedCacheTests(unittest.TestCase):
     def setUp(self):
         self.addCleanup(lambda: (server.SESSIONS_CACHE.__setitem__(slice(None), [0.0, []]), server.STATUS_CACHE.clear()))
         server.SESSIONS_CACHE[:] = [0.0, []]
+        self.enterContext(patch.object(server, 'SESSIONS_LATEST', [0, []]))  # this test's list stays here
         server.STATUS_CACHE.clear()
 
     def test_sessions_are_discovered_once_a_second_for_everyone(self):

@@ -771,7 +771,8 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
                 self.assertEqual(status['state'], state)
                 if state == 'Approval':
                     self.assertTrue(status['approval']['actionable'])
-                    self.assertEqual(status['approval']['answers'], {'approve': 1, 'reject': 4})
+                    # No transcript confirms the command here, so only No is offered (B1382).
+                    self.assertEqual(status['approval']['answers'], {'approve': None, 'reject': 4})
                 elif attention_reason is None:
                     self.assertIsNone(status.get('attention'))
                     self.assertIsNone(status.get('approval'))

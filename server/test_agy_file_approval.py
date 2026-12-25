@@ -1,6 +1,7 @@
 """B1359: Antigravity CLI 1.5.30 file approvals (create, edit, access) on captured screens and mocked tmux."""
 import unittest_isolated  # noqa: F401
 
+import json
 import os
 import re
 from pathlib import Path
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import antigravity
 import approval_identity
 import paths
 import push
@@ -170,7 +172,7 @@ class FileChooserParseTests(unittest.TestCase):
         self.assertTrue(parsed['actionable'])
         self.assertTrue(parsed['_agy_command'])
         self.assertEqual(parsed['_agy_chooser'], 'Run this command?')
-        self.assertEqual(parsed['answers'], {'approve': 1, 'reject': 4})
+        self.assertEqual(parsed['answers'], {'approve': None, 'reject': 4})  # the screen alone never approves (B1382)
         self.assertTrue(parsed['text'].startswith('Requesting permission for:'))
 
 
@@ -291,9 +293,18 @@ class FileChooserMismatchTests(unittest.TestCase):
         self.assert_read_only(REVIEW_SCREEN.replace('f full diff · ctrl+r Review', 'ctrl+r Review · f full diff'))
 
 
+# The commands of the saved 4-row and 6-row chooser screens, longest first.
+RUN_COMMANDS = ('touch /srv/agyrun/abcdefg/done.txt && sleep 1', 'sleep 2 && echo done', 'sleep 2')
+
+
+def transcript_of(command):
+    call = {'name': 'run_command', 'args': {'CommandLine': json.dumps(command)}}
+    return {'anchor': 'one', 'record': {'type': 'PLANNER_RESPONSE', 'tool_calls': [call]}}
+
+
 class ChooserHarness(unittest.TestCase):
     """Live status and answers on a mocked tmux pane that shows the frames in turn (one per Down)."""
-    mock_verify = True  # False: the subclass gives verify a process tree to check (test_agy_short_command)
+    mock_verify = True  # False: the subclass gives verify a process tree and a transcript (test_agy_short_command)
 
     def setUp(self):
         self.cache = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -303,12 +314,16 @@ class ChooserHarness(unittest.TestCase):
         self.enterContext(patch.object(approval_identity, '_epoch', 0))
         if self.mock_verify:
             self.enterContext(patch.object(terminal, 'verify'))
+            real = antigravity.pending_snapshot
+            self.enterContext(patch.object(antigravity, 'pending_snapshot', side_effect=lambda entry:
+                                           transcript_of(self.command) if self.command else real(entry)))
         self.entry = {'id': '%679', 'pane_pid': 12, 'pane_start': '100', 'owner_pid': 13, 'writable': True,
                       'agent': 'antigravity', 'thread': 'thread-antigravity', 'agent_version': '1.5.30'}
         self.keys = []
         self.changes = {}
         self.late = 0  # captures after each Down that still show the frame before it: agy redraws late (live, B1360)
         self.stale = 0
+        self.command = None  # what the transcript says agy asks to run (B1382)
 
     def run_tmux(self, command, **_):
         if command[1] == 'capture-pane':
@@ -324,6 +339,8 @@ class ChooserHarness(unittest.TestCase):
 
     def show(self, name, text=None):
         text = text or screen(name)
+        squeezed = ''.join(terminal.prompt_actions.plain(text).split())
+        self.command = next((c for c in RUN_COMMANDS if ''.join(c.split()) in squeezed), None)
         self.frames = [text, after_down(text)]
         self.captures = 0
         self.keys.clear()

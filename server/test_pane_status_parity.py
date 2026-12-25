@@ -191,7 +191,10 @@ def fingerprints():
                                                    'antigravity_1.6.3_drafts',
                                                    # B1415's agy 1.5.30 composer wrap captures: test_agy_chooser_keys
                                                    # checks them.
-                                                   'antigravity_1.5.30_wrap'))
+                                                   'antigravity_1.5.30_wrap',
+                                                   # B1382's agy 1.6.4 command choosers: test_agy_command_request checks
+                                                   # them.
+                                                   'antigravity_1.6.4_command'))
     for path in fixtures:
         # B1175's composer capture postdates the baseline. test_wrapped_draft checks its cursor.
         if path.relative_to(FIXTURES).as_posix() == 'claude_2.1.337_input_draft/task-stop.ansi':

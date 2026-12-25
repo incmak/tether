@@ -313,6 +313,7 @@ class SessionsListingTests(unittest.TestCase):
         self.enterContext(patch.object(server, 'LISTING_CACHE', dict(at=0.0, generation=None, body=b'', tag='')))
         self.enterContext(patch.object(server, 'LISTING_BUILD', dict(future=None, generation=None)))
         self.enterContext(patch.object(server, 'SESSIONS_CACHE', [0.0, []]))
+        self.enterContext(patch.object(server, 'SESSIONS_LATEST', [0, []]))
         self.enterContext(patch.object(server, 'SESSIONS_GENERATION', [0]))
         self.builds = 0
         self.rows = [{'id': '%1', 'state': 'Idle'}]

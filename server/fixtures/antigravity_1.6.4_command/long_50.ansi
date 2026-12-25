@@ -1,0 +1,45 @@
+[1m[34m  whiskey xray yankee zulu alpha bravo charlie[0m
+[1m[34m  delta echo foxtrot golf hotel india juliett[0m
+[1m[34m  kilo lima mike november oscar papa quebec romeo[0m
+[1m[34m  sierra tango uniform victor whiskey xray yankee[0m
+[1m[34m  zulu alpha bravo charlie delta echo foxtrot[0m
+[1m[34m  golf hotel india juliett kilo lima mike[0m
+[1m[34m  november oscar papa quebec romeo sierra tango[0m
+[1m[34m  uniform victor whiskey xray yankee zulu alpha[0m
+[1m[34m  bravo charlie delta echo foxtrot golf hotel[0m
+[1m[34m  india juliett kilo lima mike november oscar[0m
+[1m[34m  papa quebec romeo sierra tango uniform victor[0m
+[1m[34m  whiskey xray yankee zulu" . Do nothing else.[0m
+
+[37m○[39m [37mThought for 7.7s[39m [37m(Execution requires a sing...)[39m
+[33m●[39m [1m[33mRan[0m [37m(sleep 1 && echo a...)[39m [37m(ctrl+o to expand)[39m
+
+[1m[33mCommand[0m
+[90m──────────────────────────────────────────────────
+
+[1m[37mRequesting permission for:[0m
+[37m   sleep 1 && echo alpha bravo charlie delta[39m
+[37mecho foxtrot golf hotel india juliett kilo[39m
+[37mlima mike november oscar papa quebec romeo[39m
+[37msierra tango uniform victor whiskey xray[39m
+[37myankee zulu alpha bravo charlie delta echo[39m
+[37mfoxtrot golf hotel india juliett kilo lima[39m
+[37mmike november oscar papa quebec romeo sierra[39m
+[37mtango uniform victor whiskey xray yankee[39m
+[37mzulu alpha bravo charlie delta echo foxtrot[39m
+[37mgolf hotel india juliett kilo lima mike[39m
+[37mnovember oscar papa quebec romeo sierra[39m
+[37mtango uniform victor whiskey xray yankee[39m
+[37mzulu alpha bravo charlie delta echo foxtrot[39m
+[37mgolf hotel india juliett kilo lima mike...[39m
+
+[1mRun this command?[0m
+[94m> 1. Yes, run command[39m
+  2. Yes, and always allow in this conversation
+for commands that start with 'sleep'
+  3. Yes, and always allow for commands that start
+with 'sleep' (Persist to settings.json)
+  4. No, cancel
+
+  [1m[94m↑/↓[0m[90m Navigate · [1m[94mtab[0m[90m Amend · [1m[94mctrl+g[0m[90m edit/expand co
+esc to cancel[39m         [33m⚑ 1 needs you[2m[39m · alt+[ agents
