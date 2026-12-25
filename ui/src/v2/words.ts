@@ -37,9 +37,12 @@ const idleWords = (tab: Tab, turn: Idle, now: number): Words => {
     }
   }
 }
+/** Mak must answer a question, or an agent ended with "Needs you: yes". */
+export const needsYou = (tab: Tab): boolean => tab.turn.kind === 'waiting' || (tab.need !== null && tab.turn.kind !== 'working')
 export const turnWords = (tab: Tab, now: number): Words => {
-  const { turn } = tab
+  const { turn, need } = tab
   if (turn.kind === 'waiting') return { word: 'Needs you', line: turn.prompt.title, tone: 'attention' }
+  if (need !== null && turn.kind !== 'working') return { word: 'Needs you', line: need.text, tone: 'attention' }
   if (turn.kind === 'asleep') return { word: 'Asleep', line: turn.since === 0 ? 'Asleep' : `Asleep since ${clock(turn.since)}`, tone: 'muted' }
   if (tab.agent === 'shell') return { word: 'Shell', line: tab.folder.split('/').at(-1) || tab.folder, tone: 'muted' }
   switch (turn.kind) {

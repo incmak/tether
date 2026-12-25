@@ -11,13 +11,14 @@ from v2 import agy, agy_items, claude, claude_items, codex, codex_items, runs
 from v2.codec import Obj
 from v2.facts import EMPTY, Facts, Items, Open
 from v2.store import CHAT_ITEMS, Store
-from v2.types import Agent, Detail, Idle, Item, Note, Tab
+from v2.types import Agent, Detail, Idle, Item, Note, Tab, Unknown
 from v2.v1 import FAULTS, V1, Cursor, Entry, records
 
 log = logging.getLogger(__name__)
 KB = 1024
 BACKGROUND, SHOWN = 256 * KB, 2048 * KB         # how far from the end of the file the reading starts
 OLDER, RESULTS = 1024 * KB, 256 * KB            # one page of older records, and how far after it their results are read
+END = 2 ** 53 - 1                               # behind every record; the page's largest exact number
 KEEP = 300.0                                    # seconds that a chat stays in memory after the last viewer
 FACTS: Mapping[Agent, Callable[[Facts, Obj], Facts]] = {
     'claude': claude.facts, 'codex': codex.facts, 'antigravity': agy.facts}
@@ -44,6 +45,7 @@ class Follow:
     open: Open = field(default_factory=dict)
     unread: set[str] = field(default_factory=set)
     used: float = 0.0
+    searched: bool = False          # for the last state of Ultracode, in front of the cursor's start
 
 
 def _split(chat: str) -> tuple[str, str, str]:
@@ -113,8 +115,13 @@ class Chats:
             tab = follow.tab if follow else self._tab(chat)
             with self._lock:
                 self._pull(chat, tab)
+        except FileNotFoundError as fault:      # the agent writes the file with the first message
+            problem = repr(fault)
         except (Miss, *FAULTS) as fault:
             problem = repr(fault)
+            self._store.put(f'item/{chat}#unreadable', Note(END, 'unreadable', 0.0, 'error', 'Tether cannot read this chat', str(fault)))
+        if not problem and self._said.get(chat):
+            self._store.put(f'item/{chat}#unreadable', Note(END, 'unreadable', 0.0, 'plain', 'Tether reads this chat again', ''))
         self._say(chat, problem)
 
     def _say(self, about: str, problem: str) -> None:
@@ -156,6 +163,9 @@ class Chats:
                     follow.facts = FACTS[tab.agent](follow.facts, record)
                 except FAULTS as problem:
                     self._say(f'{tab.agent} {tab.version} record {record.text("type")}', repr(problem))
+        if wanted and main and tab.agent == 'claude' and isinstance(follow.facts.ultracode, Unknown) and not follow.searched:
+            follow.searched = True
+            follow.facts = replace(follow.facts, ultracode=claude.ultracode_before(follow.cursor.path, follow.cursor.start))
         if wanted:
             changed = self._items(chat, tab, follow.open, follow.unread, fresh)
             for item in [*changed.values()][-CHAT_ITEMS:]:

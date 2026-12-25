@@ -20,13 +20,19 @@ const Fold = ({ open, onFlip, name = '', title, end = '', tone }: Line) =>
     <span className="fold-end small">{end}</span>
   </button>
 
+/** The composer puts the path of an attached file into the message (server/uploads.py). The name after the 8 random characters is enough here. */
+const UPLOAD = /(?<=^|\s)\S*\/uploads\/[0-9a-f]{8}-(\S+)\s?/g
+
 const Message = memo(({ chat, say }: { chat: string; say: Say }) => {
-  const text = say.images === 0 ? say.text : say.text.replace(/\[Image #\d+\]\s?/g, '').trim()
+  const files = say.who === 'you' ? Array.from(say.text.matchAll(UPLOAD), match => match[1] ?? '') : []
+  const words = files.length === 0 ? say.text : say.text.replace(UPLOAD, '').trim()
+  const text = say.images === 0 ? words : words.replace(/\[Image #\d+\]\s?/g, '').trim()
   return <article className={`say ${say.who}`} tabIndex={-1}>
     {say.who === 'other' && <p className="small muted">From “{say.name}”</p>}
     <Pictures route="message-image" chat={chat} id={say.id} count={say.images} />
+    {files.map((file, index) => <p key={index} className="small">Attached: {file}</p>)}
     {text !== '' && (say.who === 'agent' ? <Markdown text={text} /> : <p className="plain">{text}</p>)}
-    <footer className="small muted">{say.at > 0 && clock(say.at)}<CopyButton what="message" read={() => text} /></footer>
+    <footer className="small muted">{say.at > 0 && clock(say.at)}<CopyButton what="message" read={() => say.text} /></footer>
   </article>
 })
 

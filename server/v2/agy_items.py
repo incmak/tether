@@ -9,6 +9,7 @@ from v2 import codec
 from v2.codec import Obj
 from v2.facts import Items, Open
 from v2.types import Detail, Item, Note, Say, Think, Tool, WorkState
+from v2.v1 import delivered
 
 OUTPUT = 64 * 1024
 HEAD = re.compile(r'Created At: .*\n(?:Completed At: (\S+)\n?)?')     # agy's own first lines of each result
@@ -27,6 +28,9 @@ def items(open: Open, record: Obj, n: int) -> Items:
     match record.text('type'):
         case 'USER_INPUT':
             asked = content.partition('<USER_REQUEST>')[2].rpartition('</USER_REQUEST>')[0] or content
+            sent = delivered(asked)
+            if sent:
+                return (Say(n, str(step), at, 'other', 'Tether', sent, 0),)
             return (Say(n, str(step), at, 'you', '', asked.strip(), 0),)
         case 'PLANNER_RESPONSE':
             return _reply(open, record, n, step, at)

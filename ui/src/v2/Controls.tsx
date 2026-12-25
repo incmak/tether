@@ -1,24 +1,10 @@
 // The line that says what a chat runs on, and the menu that changes it.
 import { useState } from 'react'
-import { terminal, v1 } from './links'
-import { ActButton, Freshness, useNow } from './parts'
-import { send } from './post'
+import { chatCall, press, running, tabShows } from './calls'
+import { v1 } from './links'
+import { ActButton, CallLine, Freshness, useCall, useNow } from './parts'
 import type { Account, Change, Fact, Model, Run, SetUltracode, Tab, Window } from './types'
-import type { Reply } from './wire'
 import { AGENT } from './words'
-
-/** What Mak must know after a write. `unsure` = the agent may have done it, so the terminal is the place to look. */
-export type Notice = { text: string; tone: 'muted' | 'error' | 'attention'; unsure: boolean }
-export const failure = (reply: Reply, refused: string, unsure: string): Notice | null => {
-  if (reply.status >= 200 && reply.status < 300) return null
-  if (reply.status >= 400 && reply.status < 500) return { text: `${refused}: ${reply.why}`, tone: 'error', unsure: false }
-  return { text: `${unsure} ${reply.why}`, tone: 'attention', unsure: true }
-}
-export const NoticeLine = ({ notice, tab }: { notice: Notice | null; tab: string }) =>
-  <div className="notice" role="status">
-    {notice === null ? null : <p className={`small ${notice.tone}`}>{notice.text}</p>}
-    {notice?.unsure === true ? <a className="button" href={terminal(tab)} target="_blank" rel="noopener">Open terminal</a> : null}
-  </div>
 
 const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
 const word = (fact: Fact<string>, what: string): string => {
@@ -28,7 +14,7 @@ const word = (fact: Fact<string>, what: string): string => {
     case 'unsupported': return ''
   }
 }
-const listed = (account: Account | undefined): readonly Model[] => account?.models.kind === 'known' ? account.models.value : []
+export const listed = (account: Account | undefined): readonly Model[] => account?.models.kind === 'known' ? account.models.value : []
 const tightest = (account: Account | undefined, now: number): Window | undefined => account?.usage.kind !== 'known' ? undefined
   : account.usage.value.filter(window => window.resets_at === null || window.resets_at > now).toSorted((a, b) => b.used - a.used)[0]
 export const usageTone = (used: number): string => used >= 95 ? 'error' : used >= 80 ? 'attention' : 'muted'
@@ -43,23 +29,25 @@ const runWords = (runs: readonly Run[]): string => {
 
 const Unknown = () => <><span className="wide">unknown</span><span className="narrow">?</span></>
 
-type LineProps = { tab: Tab; accounts: ReadonlyMap<string, Account>; onOpen: (panel: 'model' | 'usage' | 'runs' | 'terminal') => void }
+type LineProps = { tab: Tab; accounts: ReadonlyMap<string, Account>; onOpen: (panel: 'model' | 'usage' | 'runs') => void }
 export const ControlLine = ({ tab, accounts, onOpen }: LineProps) => {
   const { controls, context, runs } = tab, account = accounts.get(tab.account), window = tightest(account, useNow(60))
   const model = word(controls.model, 'model')
-  const name = listed(account).find(row => row.id === model)?.name ?? model
+  const row = listed(account).find(item => item.id === model), name = row?.name ?? model
+  const { ultracode } = controls
+  const ultra = ultracode.kind === 'known' && ultracode.value ? 'Ultracode' : ultracode.kind === 'unknown' && row?.ultracode === true ? 'Ultracode ?' : ''
   const parts = [
     controls.model.kind === 'unknown' && controls.effort.kind === 'unknown' ? '' : word(controls.effort, 'effort'),
-    controls.ultracode.kind === 'known' && controls.ultracode.value ? 'Ultracode' : '', word(controls.mode, 'mode'),
+    ultra, word(controls.mode, 'mode'),
   ]
   return <nav className="controls small" aria-label="Chat settings">
     <button className="bare controls-model" aria-keyshortcuts="Alt+M" onClick={() => onOpen('model')}>
       <span className="clip">{name}</span>
       {parts.map((part, index) => part === '' ? null
-        : <span key={index} className={index === 0 ? '' : `part ${part === 'Ultracode' ? 'ultracode' : part === controls.modes[0]?.label ? 'wide' : ''}`}>{part === 'mode unknown' ? <>mode <Unknown /></> : part}</span>)}
+        : <span key={index} className={index === 0 ? '' : `part ${part === 'Ultracode' ? 'ultracode' : part === 'Ultracode ?' ? 'unsure' : part === controls.modes[0]?.label ? 'wide' : ''}`}>{part === 'mode unknown' ? <>mode <Unknown /></> : part}</span>)}
     </button>
     <button className="bare" onClick={() => onOpen('usage')}>
-      {context.kind === 'unsupported' ? null : <span className="muted">
+      {context.kind === 'unsupported' ? null : <span className="muted context">
         {context.kind === 'known' ? `${Math.round(context.value.used / context.value.window * 100)}%` : <Unknown />}{' '}
         <span className="wide">context</span><span className="narrow">ctx</span></span>}
       {window === undefined ? <span className="muted part wide">usage unknown</span>
@@ -85,16 +73,16 @@ const Ultracode = ({ fact, off, busy, onChange }: SwitchProps) => {
 }
 
 const Modes = ({ tab }: { tab: Tab }) => {
-  const [notice, setNotice] = useState<Notice | null>(null)
-  const { mode, modes } = tab.controls, current = mode.kind === 'known' ? mode.value : ''
+  const name = chatCall(tab, 'mode'), { mode, modes } = tab.controls, current = mode.kind === 'known' ? mode.value : ''
   const line = mode.kind === 'known' ? (modes.some(row => row.label === current) ? '' : `${current}. You can change this only in the terminal.`) : mode.why
   return <section>
     <h3>Mode</h3>
     {line === '' ? null : <p className="small muted">{line}</p>}
     <div className="buttons">{modes.map(action => action.label === current
       ? <button key={action.label} className="chosen" aria-pressed="true">{current}</button>
-      : <ActButton key={action.label} action={action} onReply={reply => setNotice(failure(reply, 'Not changed', 'Not confirmed.'))} />)}</div>
-    <NoticeLine notice={notice} tab={tab.id} />
+      : <ActButton key={action.label} name={name} action={action} busy="Changing…"
+        shown={tabShows(tab.id, ({ controls }) => controls.mode.kind === 'known' && controls.mode.value === action.label)} />)}</div>
+    <CallLine name={name} tab={tab.id} refused="Not changed" unsure="Not confirmed. Look at the terminal." />
   </section>
 }
 
@@ -153,26 +141,26 @@ const Picker = ({ tab, models, off, busy, onChange }: PickerProps) => {
   </>
 }
 
+const shows = (change: Change) => ({ controls: { model, effort, ultracode } }: Tab): boolean => {
+  switch (change.kind) {
+    case 'ultracode': return ultracode.kind === 'known' && ultracode.value === change.on
+    case 'model': return model.kind === 'known' && model.value === change.model
+      && (change.effort === '' || (effort.kind === 'known' && effort.value === change.effort))
+  }
+}
 export const ControlMenu = ({ tab, account }: { tab: Tab; account: Account | undefined }) => {
   const { controls } = tab, { change } = controls, off = change.kind === 'unsupported'
-  const [busy, setBusy] = useState<Change['kind'] | ''>('')
-  const [failed, setFailed] = useState<{ kind: Change['kind']; notice: Notice } | null>(null)
-  const apply = async (wanted: Change) => {
-    if (change.kind === 'unsupported') return
-    setBusy(wanted.kind)
-    setFailed(null)
-    const notice = failure(await send(change, { change: wanted }), 'Not changed', 'Not confirmed.')
-    if (notice !== null) setFailed({ kind: wanted.kind, notice })
-    setTimeout(() => setBusy(''), notice === null ? 1500 : 0)      // the stream brings the new value just after the answer
-  }
-  const start = (wanted: Change) => void apply(wanted)
+  const name = chatCall(tab, 'change'), pressed = useCall(name), busy = running(pressed)
+  const start = (wanted: Change) => { void press(name, wanted.kind, change, { change: wanted }, tabShows(tab.id, shows(wanted))) }
+  const line = (kind: Change['kind']) => pressed?.what === kind
+    ? <CallLine name={name} tab={tab.id} refused="Not changed" unsure="Not confirmed. Look at the terminal." /> : null
   return <div className="control-menu">
     {off ? <p className="small attention">{change.why}</p> : null}
     <Ultracode fact={controls.ultracode} off={off || busy !== ''} busy={busy === 'ultracode'} onChange={start} />
-    {failed?.kind === 'ultracode' ? <NoticeLine notice={failed.notice} tab={tab.id} /> : null}
+    {line('ultracode')}
     {controls.scope === 'saved' ? <a className="button" href={v1('chat', tab.id)}>Open in v1</a>
       : <Picker tab={tab} models={listed(account)} off={off || busy !== ''} busy={busy === 'model'} onChange={start} />}
-    {failed?.kind === 'model' ? <NoticeLine notice={failed.notice} tab={tab.id} /> : null}
+    {line('model')}
     <Modes tab={tab} />
     <footer>
       {account?.models.kind === 'known' ? <p className="small muted">List from {AGENT[tab.agent]} {tab.version}.</p> : null}

@@ -2,7 +2,6 @@
 import os
 import sqlite3
 import subprocess
-import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
@@ -15,6 +14,7 @@ import answer_gate
 import antigravity
 import antigravity_models
 import ask_bridge
+import attention
 import auth
 import claude_hooks
 import claude_probe
@@ -23,6 +23,7 @@ import codex_queue
 import footer
 import groups
 import history
+import injected_prompts
 import live_usage
 import model_picker
 import pane_transition
@@ -33,11 +34,13 @@ import terminal_input
 import write_auth
 
 from v2.codec import Obj
-from v2.types import Agent, Json
+from v2.types import Agent, Json, Need, Post
 
 FAULTS = (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, IndexError, subprocess.SubprocessError,
           sqlite3.Error, ask_bridge.LookupFailed, history.ConsumeError)
-UNSURE = (terminal_input.UnconfirmedDelivery, model_picker.ModelSetUnsettled)       # a key was pressed, no proof came
+# Keys were pressed and no proof came, or the text is still in the input box.
+NOT_SHOWN = model_picker.ModelNotShown      # no key that chooses was pressed
+UNSURE = (terminal_input.UnconfirmedDelivery, terminal_input.DraftUnverified, model_picker.ModelSetUnsettled)
 REFUSALS = (ask_bridge.Conflict, write_auth.StaleTarget, write_auth.ConfirmError)   # plain Exceptions: not in FAULTS
 CONFIG = Path(paths.CONFIG)         # ui-choice.json lives here
 UI = Path(__file__).resolve().parents[2] / 'ui/dist-v2'
@@ -106,6 +109,11 @@ def agent_refused(web: Handler, path: str) -> bool:
     return bool(answer_gate.early(path) and answer_gate.gate(web, path=path))
 
 
+def delivered(text: str) -> str:
+    """The words of a message that Tether typed: its last line is a delivery id. '' = Mak, or another program, wrote it."""
+    return str(injected_prompts.strip_delivery_id(text)).strip() if injected_prompts.has_delivery_id(text) else ''
+
+
 def entry(order: int, raw: object) -> Entry:
     row = Obj(sleep_state.read_entry(raw))      # a sleeping pane keeps its agent, thread and transcript under `sleeping`
     agent, label = AGENTS.get(row.text('agent'), ('shell', 'Shell'))
@@ -171,12 +179,23 @@ class V1:
     def card(self, tab: Entry) -> Obj:
         return Obj(self._ports.shared_status(tab.raw))
 
-    def epoch(self, tab: Entry) -> str:
-        return str(ask_bridge.pending.sample_epoch(tab.raw))
+    def target(self, tab: Entry) -> dict[str, Json]:
+        """The tab and chat that a write belongs to. Only a Claude tab has a hold epoch: v1 refuses one for another agent."""
+        hold: dict[str, Json] = {'holdEpoch': str(ask_bridge.pending.sample_epoch(tab.raw))} if tab.agent == 'claude' else {}
+        return {'session': tab.id, 'thread': tab.thread or None, **hold}
 
     def group_names(self) -> Mapping[str, str]:
         found, _ = groups.list_layouts(subprocess.run)
         return {Obj(row).text('id'): Obj(row).text('name') for rows in found.values() for row in rows}
+
+    def needs(self) -> Mapping[tuple[str, str], Need]:
+        """The open "Needs you" asks by pane and thread. An alert without a thread stands under ''."""
+        asks = [Obj(ask) for ask in attention.STORE.waiting()]
+        return {(ask.text('pane'), ask.text('thread')): Need(
+            ask.text('id'), ask.text('next'), ask.number('since') or 0.0, ask.flag('urgent'),
+            Post('/mobile/api/attention/handled', {
+                'session': ask.text('pane'), 'thread': ask.text('thread') or None, 'ask': ask.text('id')}))
+            for ask in asks}
 
     def capture(self, tab: Entry, styled: bool) -> str:
         return str(terminal_input.capture(tab.raw, subprocess.run, styled=styled))
@@ -282,16 +301,6 @@ class V1:
     def type_command(self, raw: object, text: str) -> None:
         self._ports.submit(text, raw)
 
-    def picker(self, raw: object) -> Obj:
-        """{models: [{id, label, current}]}. For Claude only the rows on the screen: a walk through all rows takes 1.5 s."""
-        if Obj(raw).text('agent') != 'claude':
-            return Obj(model_picker.options(raw))
-        model_picker.open_picker(raw, subprocess.run, time.sleep)
-        try:
-            cursor, _ = model_picker.claude_start(raw, subprocess.run, time.sleep)
-            return Obj({'models': list(cursor.rows.values())})
-        finally:
-            model_picker.close(raw, subprocess.run, time.sleep)
-
-    def pick_model(self, raw: object, model: str, effort: str, label: str, active: bool) -> Obj:
-        return Obj(model_picker.apply(raw, model, effort or None, label=label, active=active))
+    def pick_model(self, raw: object, name: str, effort: str) -> None:
+        """Claude's picker, opened once: the row called `name`, for this session only."""
+        model_picker.apply(raw, '', effort or None, label=name)

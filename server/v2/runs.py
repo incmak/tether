@@ -36,9 +36,8 @@ def _session(tab: Entry) -> Path:
 
 
 def _agent(v1: V1, tab: Entry, row: Obj) -> Run:
-    stop: Act = Post('/mobile/api/subagent-stop', {
-        'session': tab.id, 'thread': tab.thread or None, 'holdEpoch': v1.epoch(tab), 'id': row.text('id')})
-    return _run(tab, row, 'agent', stop if row.raw.get('can_stop') is not False else Unsupported('Stop it in the terminal.'))
+    stop: Act = Post('/mobile/api/subagent-stop', {**v1.target(tab), 'id': row.text('id')})
+    return _run(tab, row, 'agent', Unsupported('Stop it in the terminal.') if row.off('can_stop') else stop)
 
 
 def _task(tab: Entry, row: Obj) -> Run:

@@ -56,7 +56,11 @@ class Running:
         said, last = '', -QUIET
         while not self.stopping.wait(every):
             now = time.monotonic()
-            if not self.wanted() or (now - self.seen > 3 and now - last < QUIET):    # slow while no page is open
+            if not self.wanted():                                   # old times would call the next start a fault
+                self.began.pop(name, None)
+                self.passes.pop(name, None)
+                continue
+            if now - self.seen > 3 and now - last < QUIET:          # slow while no page is open
                 continue
             last = now
             self.began.setdefault(name, now)
@@ -95,9 +99,10 @@ def problem() -> str:
         return 'It did not start.'
     if not (UI / 'index.html').is_file():
         return 'Its page is not built.'
-    last = _live[0].passes.get('tabs', _live[0].began.get('tabs'))
-    if last is not None and _live[0].wanted() and time.monotonic() - last > 120:
-        return 'It has not read the tabs for 2 minutes.'
+    for loop in ('tabs', 'chats'):
+        last = _live[0].passes.get(loop, _live[0].began.get(loop))
+        if last is not None and _live[0].wanted() and time.monotonic() - last > 120:
+            return f'It has not read the {loop} for 2 minutes.'
     return ''
 
 
@@ -169,7 +174,7 @@ def _get(web: Handler, path: str) -> None:
         case 'health':
             now = time.monotonic()
             _answer(web, 200, {'shape': SHAPE, 'epoch': run.store.epoch, 'built': (UI / 'index.html').is_file(),
-                               'loops': {name: round(now - at, 1) for name, at in run.passes.items()}})
+                               'loops': {name: round(now - at, 1) for name, at in run.passes.copy().items()}})
         case _:
             raise Bad(404, 'not-found', 'Tether has no such page.')
 
@@ -286,7 +291,7 @@ def post(web: Handler) -> None:
         _fail(web, 503, 'v2-fault', 'Tether v2 could not do this. The server log has the reason.')
 
 
-def _body(web: Handler, keys: frozenset[str]) -> Obj:
+def _body(web: Handler, keys: frozenset[str], more: frozenset[str] = frozenset()) -> Obj:
     size = web.headers.get('Content-Length', '')
     if not size.isdecimal() or int(size) > 16384:
         raise Bad(413, 'too-large', 'That request is too large.')
@@ -294,7 +299,7 @@ def _body(web: Handler, keys: frozenset[str]) -> Obj:
         body = parse(web.rfile.read(int(size)))
     except ValueError as why:
         raise Bad(400, 'bad-request', 'The request is not JSON.') from why
-    if frozenset(body.keys()) != keys:
+    if not keys <= frozenset(body.keys()) <= keys | more:
         raise Bad(400, 'bad-request', 'The request has the wrong fields. Reload the page.')
     return body
 
@@ -303,7 +308,7 @@ def _check(web: Handler, run: Running) -> None:
     asked = _body(web, frozenset({'agent'})).text('agent')
     for agent in AGENTS:
         if agent == asked:
-            run.accounts.check(agent, 30.0)
+            run.accounts.check(agent, 10.0)
             _answer(web, 202, None)
             return
     raise Bad(400, 'bad-request', 'Tether does not know this agent.')
@@ -320,7 +325,7 @@ def _change(asked: Obj) -> Change:
 
 
 def _controls(web: Handler, run: Running) -> None:
-    body = _body(web, frozenset({'session', 'thread', 'holdEpoch', 'change'}))
+    body = _body(web, frozenset({'session', 'thread', 'change'}), frozenset({'holdEpoch'}))
     if not body.text('session'):
         raise Bad(400, 'bad-request', 'The request names no tab.')
     got = controls.change(run.v1, run.store, body.text('session'), body.text('thread'), body.text('holdEpoch'),

@@ -1,0 +1,58 @@
+// Where Mak is: a chat, one of its runs, an open panel. It lives in the browser history, so Back works everywhere.
+import { cell } from './calls'
+
+export type PanelName = 'model' | 'usage' | 'runs' | 'terminal' | 'pages' | 'tab'
+export type Place = { tab: string; run: string; panel: PanelName | '' }
+type Step = { place: Place; depth: number }      // depth = how many of our own entries lie below this one
+
+const LIST: Place = { tab: '', run: '', panel: '' }, LAST = 'tether-v2-tab'
+const media = matchMedia('(min-width: 600px)')
+export const wide = {
+  get: () => media.matches,
+  subscribe: (listener: () => void) => { media.addEventListener('change', listener); return () => { media.removeEventListener('change', listener) } },
+}
+const isStep = (value: unknown): value is Step => typeof value === 'object' && value !== null && 'place' in value && 'depth' in value
+
+const step = cell<Step>({ place: LIST, depth: 0 })
+export const place = { get: () => step.get().place, subscribe: step.subscribe }
+
+const enter = (next: Place, how: 'push' | 'replace') => {
+  const depth = step.get().depth + (how === 'push' ? 1 : 0), entry: Step = { place: next, depth }
+  const url = next.tab === '' ? location.pathname : `?session=${encodeURIComponent(next.tab)}`
+  if (how === 'push') history.pushState(entry, '', url)
+  else history.replaceState(entry, '', url)
+  if (next.tab !== '') localStorage.setItem(LAST, next.tab)
+  step.set(entry)
+}
+export const openTab = (tab: string) => { enter({ ...LIST, tab }, !wide.get() && place.get().tab === '' ? 'push' : 'replace') }
+/** A run opened from a panel or from another run takes its place, so Back leads to the main chat. */
+export const openRun = (tab: string, run: string) => {
+  const here = place.get()
+  enter({ tab, run, panel: '' }, here.panel === '' && here.run === '' ? 'push' : 'replace')
+}
+export const openPanel = (tab: string, panel: PanelName) => {
+  const here = place.get()
+  enter({ tab, run: here.run, panel }, here.panel === '' ? 'push' : 'replace')
+}
+
+let leaving = false      // history.back() works later: a second tap before that must not go back twice
+/** Closes what is on top: the panel, else the run, else the chat. */
+export const back = () => {
+  const { place: here, depth } = step.get()
+  if (leaving) return
+  if (depth > 0) { leaving = true; history.back() }
+  else enter(here.panel !== '' ? { ...here, panel: '' } : here.run !== '' ? { ...here, run: '' } : LIST, 'replace')
+}
+addEventListener('popstate', event => {
+  leaving = false
+  step.set(isStep(event.state) ? event.state : { place: LIST, depth: 0 })
+})
+
+const start = () => {
+  const old: unknown = history.state, asked = new URLSearchParams(location.search).get('session') ?? ''
+  if (isStep(old)) { step.set(old); return }                      // a reload stays where it was
+  if (wide.get()) { enter({ ...LIST, tab: asked || (localStorage.getItem(LAST) ?? '') }, 'replace'); return }
+  enter(LIST, 'replace')
+  if (asked !== '') enter({ ...LIST, tab: asked }, 'push')
+}
+start()

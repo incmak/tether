@@ -1,11 +1,12 @@
 // The parts that every region shares.
-import { Component, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { Component, useLayoutEffect, useRef, useSyncExternalStore } from 'react'
 import type { MouseEvent, ReactNode } from 'react'
 import { X } from 'lucide-react'
-import { v1 } from './links'
-import { send } from './post'
+import { calls, endCall, press, running } from './calls'
+import type { Call, Pressed } from './calls'
+import { terminal, v1 } from './links'
 import type { Action, Fact } from './types'
-import type { Body, Reply } from './wire'
+import type { Reply } from './wire'
 import { factWords } from './words'
 
 const ticks = new Set<() => void>()
@@ -49,17 +50,27 @@ const Sheet = ({ title, onClose, children }: Omit<PanelProps, 'open'>) => {
 /** A sheet from the bottom on a phone, a popover beside its button from 600 px. */
 export const Panel = ({ open, ...sheet }: PanelProps) => open ? <Sheet {...sheet} /> : null
 
-export const ActButton = ({ action, add = {}, onReply }: { action: Action; add?: Body; onReply: (reply: Reply) => void }) => {
-  const [sending, setSending] = useState(false)
-  const { act, label, tone } = action
+export const useCall = (key: string): Pressed | undefined => useSyncExternalStore(calls.subscribe, () => calls.get().get(key))
+
+type CallLineProps = { name: string; tab?: string; refused: string; unsure: string }
+/** What Mak must know after a press. After an unsure one the terminal is the place to look. */
+export const CallLine = ({ name, tab, refused, unsure }: CallLineProps) => {
+  const call = useCall(name)?.call
+  if (call?.kind !== 'refused' && call?.kind !== 'unconfirmed') return null
+  return <div className="notice" role="status">
+    <p className={`small ${call.kind === 'refused' ? 'error' : 'attention'}`}>{call.kind === 'refused' ? `${refused}: ${call.why}` : `${unsure} ${call.why}`}</p>
+    {call.kind === 'unconfirmed' && tab !== undefined && <a className="button" href={terminal(tab)} target="_blank" rel="noopener">Open terminal</a>}
+    <button className="bare icon" aria-label="Hide this message" onClick={() => endCall(name)}><X size={16} /></button>
+  </div>
+}
+
+type ActButtonProps = { name: string; action: Action; shown: (call: Call) => boolean; busy?: string; onReply?: (reply: Reply) => void }
+/** A button that the server prepared. `name` = its key in `calls`; buttons with one name never run at the same time. */
+export const ActButton = ({ name, action, shown, busy = 'Sending…', onReply }: ActButtonProps) => {
+  const now = running(useCall(name)), { act, label, tone } = action
   if (act.kind === 'unsupported') return <span className="act"><button className={tone} disabled>{label}</button><small className="muted small">{act.why}</small></span>
-  const press = async () => {
-    setSending(true)
-    const reply = await send(act, add)
-    setSending(false)
-    onReply(reply)
-  }
-  return <button className={tone} disabled={sending} onClick={() => void press()}>{sending ? 'Sending…' : label}</button>
+  const go = async () => { const reply = await press(name, label, act, {}, shown); if (reply !== null) onReply?.(reply) }
+  return <button className={tone} disabled={now !== ''} onClick={() => void go()}>{now === label ? busy : label}</button>
 }
 
 export const Freshness = ({ fact, what }: { fact: Fact<unknown>; what: string }) => {
@@ -67,12 +78,12 @@ export const Freshness = ({ fact, what }: { fact: Fact<unknown>; what: string })
   return <p className={`small ${old ? 'attention' : 'muted'}`}>{factWords(fact, what, now)}</p>
 }
 
-type RowProps = { title: string; line: string; end: string; tone: string; current?: boolean; onClick: () => void }
-export const Row = ({ title, line, end, tone, current = false, onClick }: RowProps) =>
-  <button className="row bare" aria-current={current || undefined} onClick={onClick}>
+type RowProps = { title: string; line: string; end: string; tone: string; current: boolean; unseen: boolean; onClick: () => void }
+export const Row = ({ title, line, end, tone, current, unseen, onClick }: RowProps) =>
+  <button className={`row bare ${unseen ? 'unseen' : ''}`} aria-current={current || undefined} onClick={onClick}>
     <span className={`mark ${tone}`} aria-hidden="true" />
     <span className="row-title clip">{title}</span>
-    <span className="row-end small muted">{end}</span>
+    <span className="row-end small muted">{unseen && <span className="new" role="img" aria-label="New reply" />}{end}</span>
     <span className={`row-line small clip ${tone === 'attention' || tone === 'error' ? tone : 'muted'}`}>{line}</span>
   </button>
 

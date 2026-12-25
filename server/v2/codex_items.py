@@ -11,6 +11,7 @@ from typing import Literal
 from v2.codec import Obj, parse, stamp
 from v2.facts import Items, Open
 from v2.types import Detail, Item, Note, Say, Think, Tool, WorkState
+from v2.v1 import delivered
 
 OUTPUT_BYTES = 65536
 CELL = re.compile(r'Script running with cell ID (\S+)')
@@ -67,10 +68,16 @@ def _message(body: Obj, n: int, at: float) -> tuple[Item, ...]:
     copied = '[Image #' in text and any('/codex-clipboard-' in path for path in paths)
     if not copied:
         text = '\n'.join((text, *(path for path in paths if path not in text)))
-    if not text.strip():
+    id, text, images = body.text('id') or str(n), text.strip(), len(paths) if copied else 0
+    if not text:
         return ()
-    return (Say(n, body.text('id') or str(n), at, 'you' if body.text('role') == 'user' else 'agent', '', text.strip(),
-                len(paths) if copied else 0),)
+    if body.text('role') != 'user':
+        return (Say(n, id, at, 'agent', '', text, images),)
+    if text.startswith('<task-notification>'):
+        return (Note(n, id, at, 'plain', 'A background task reported', text),)
+    if sent := delivered(text):
+        return (Say(n, id, at, 'other', 'Tether', sent, images),)
+    return (Say(n, id, at, 'you', '', text, images),)
 
 
 def _from_agent(body: Obj, n: int, at: float) -> Item:
@@ -208,7 +215,7 @@ def detail(id: str, call: Obj, result: Obj) -> Detail:
     if item.text('type') == 'FileChange':
         return _detail('\n'.join(item.obj('changes').keys()), _diff(item.obj('changes')), 'diff')
     if item.text('type') == 'McpToolCall':
-        return _detail(json.dumps(item.raw.get('arguments'), indent=1, ensure_ascii=False),
+        return _detail(json.dumps(item.obj('arguments').raw, indent=1, ensure_ascii=False),
                        '\n'.join(part.text('text') for part in item.obj('result').items('content')), 'text')
     if item.raw:
         found = '\n\n'.join(

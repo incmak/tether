@@ -62,10 +62,14 @@ const put = <V>(map: ReadonlyMap<string, V>, id: string, value: V | null): Reado
   else next.set(id, value)
   return next
 }
+/** The server puts "Tether cannot read this chat" behind every record. It takes the note back with a plain one. */
+const BEHIND = Number.MAX_SAFE_INTEGER
+export const newest = (items: readonly Item[]): number | null => items.findLast(item => item.n < BEHIND)?.n ?? null
+const takenBack = (item: Item): boolean => item.n === BEHIND && item.kind === 'note' && item.tone === 'plain'
 const merge = (old: readonly Item[], fresh: readonly Item[]): readonly Item[] => {
   const byId = new Map(old.map(item => [item.id, item]))
   for (const item of fresh) byId.set(item.id, item)
-  return [...byId.values()].sort((a, b) => a.n - b.n)
+  return [...byId.values()].filter(item => !takenBack(item)).sort((a, b) => a.n - b.n)
 }
 const withItems = (chats: World['chats'], chat: string, fresh: readonly Item[], seq: number, start?: number): World['chats'] => {
   const old = chats.get(chat)

@@ -83,6 +83,10 @@ pre.prompt-text { padding: var(--s2) var(--s3); border: 1px solid var(--line); b
   .controls, .prompt, .composer { padding-right: var(--s2); padding-left: var(--s2); }
   .controls { padding: 0 var(--s1); }
   .controls button { padding: 0 var(--s1); }
-  .prompt-actions:not(.side), .prompt-actions .act { display: grid; }
+  .prompt-actions:not(.side), .prompt-actions .act { display: grid; grid-auto-rows: max-content; }
   .side button { flex: 1 1 auto; }
+}
+@media (max-width: 399.98px) {
+  .controls .context, .controls .unsure { display: none; }
+  .controls .context + .part::before { content: none; }
 }

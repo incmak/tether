@@ -1,33 +1,48 @@
-// The messages on their way to an agent, and the texts not sent yet. Both survive a reload.
+// Every message that Mak sends. It survives a reload until the chat shows it.
+import { called, cell, PATIENCE } from './calls'
+import type { Call } from './calls'
 import { send } from './post'
-import type { Json, Tab } from './types'
-import { chatKey, request, world } from './wire'
-import type { Reply } from './wire'
+import type { Json, Say, Tab } from './types'
+import { chatKey, newest, request, world } from './wire'
+import type { Body, Reply } from './wire'
 
-export type OpState =
-  | { kind: 'sending' } | { kind: 'accepted' } | { kind: 'refused'; why: string } | { kind: 'unconfirmed'; why: string }
-/** `after`: the last record of the chat when the message left. Only a later record can be this message. */
-export type Op = { id: string; tab: string; thread: string; text: string; at: number; after: number; state: OpState }
-type OpEvent =
-  | { kind: 'reply'; status: number; why: string }
-  | { kind: 'receipt'; found: boolean; status: number; why: string }
-  | { kind: 'gone' }                                      // its text shows in the chat, or Mak dismissed it
+/** `after`: the last record of the chat when the message left. null = the chat was not loaded then. */
+export type Op = { id: string; tab: string; thread: string; text: string; at: number; after: number | null; state: Call }
+export type Receipt =
+  | { kind: 'found'; reply: Reply } | { kind: 'running' } | { kind: 'missing' } | { kind: 'expired' } | { kind: 'unreachable' }
+export type OpEvent = { kind: 'reply'; reply: Reply } | { kind: 'receipt'; receipt: Receipt } | { kind: 'gone' }
 
-const OP = 'tether-v2-op:', DRAFT = 'tether-v2-draft:'     // one key per message: two windows never overwrite each other
-const COMMAND = /^\/[\w:-]+(\s|$)/                         // /compact and its kind never show as a message
-const PATIENCE = 45_000
-
+export const NO_RECORD = 'Tether has no record of it.'
+const received = (state: Call, receipt: Receipt): Call => {
+  switch (receipt.kind) {
+    case 'found': return called(receipt.reply)
+    case 'running': return { kind: 'sending' }
+    case 'missing': return { kind: 'unconfirmed', why: NO_RECORD }
+    case 'expired': return { kind: 'unconfirmed', why: 'Too old to check. Look at the chat before you send it again.' }
+    case 'unreachable': return state.kind === 'sending' ? { kind: 'unconfirmed', why: 'No answer from Tether.' } : state
+  }
+}
 const nextOp = (op: Op, event: OpEvent): Op | null => {
   switch (event.kind) {
     case 'gone': return null
-    case 'reply':
-      if (event.status >= 200 && event.status < 300) return COMMAND.test(op.text) ? null : { ...op, state: { kind: 'accepted' } }
-      return { ...op, state: { kind: event.status >= 400 && event.status < 500 ? 'refused' : 'unconfirmed', why: event.why } }
-    case 'receipt':
-      if (event.found) return nextOp(op, { kind: 'reply', status: event.status, why: event.why })
-      return { ...op, state: { kind: 'unconfirmed', why: event.why === '' ? 'Tether has no record of it.' : event.why } }
+    case 'reply': return { ...op, state: called(event.reply) }
+    case 'receipt': return { ...op, state: received(op.state, event.receipt) }
   }
 }
+const fits = (op: Op, row: Say): boolean => row.who === 'you' && row.text.trim() === op.text.trim()
+  && (op.after === null ? row.at >= op.at - 5 : row.n > op.after)
+/** One chat row settles one message: an accepted one first, else the oldest. `waiting` = the Ops of this chat, oldest first. */
+const settled = (waiting: readonly Op[], rows: readonly Say[]): readonly Op[] => rows.reduce((left, row) => {
+  const hits = left.filter(op => fits(op, row))
+  const hit = hits.find(op => op.state.kind === 'accepted') ?? hits[0]
+  return left.filter(op => op !== hit).map(op => hits.includes(op) ? { ...op, after: Math.max(op.after ?? -1, row.n) } : op)
+}, waiting)
+
+const NO_CHAT = /^(pending-|$)/                           // from before the agent gave the chat its id
+const OP = 'tether-v2-op:', DRAFT = 'tether-v2-draft:'     // one key per message: two windows never overwrite each other
+const COMMAND = /^\/[\w:-]+(\s|$)/                         // /compact and its kind never show as a message
+/** v1 forgets a receipt after 600 s. An older message can no longer be checked. */
+export const checkable = (op: Op, now: number): boolean => now - op.at < 540
 
 const keep = (key: string, text: string) => {
   try { if (text === '') localStorage.removeItem(key); else localStorage.setItem(key, text) }
@@ -37,75 +52,78 @@ const isOp = (value: unknown): value is Op => typeof value === 'object' && value
 const saved = (): Op[] => Object.keys(localStorage).filter(key => key.startsWith(OP)).flatMap(key => {
   try { const op: unknown = JSON.parse(localStorage.getItem(key) ?? ''); return isOp(op) ? [op] : [] } catch { return [] }
 })
+/** An accepted message is in the agent's own record, so only the others must survive a reload. */
+const store = (op: Op) => { keep(OP + op.id, op.state.kind === 'accepted' ? '' : JSON.stringify(op)) }
 
-let list: readonly Op[] = saved().sort((a, b) => a.at - b.at)
-const listeners = new Set<() => void>()
-export const ops = {
-  get: () => list,
-  subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } },
-}
-const publish = (next: readonly Op[]) => { list = next; listeners.forEach(listener => listener()) }
+export const ops = cell<readonly Op[]>(saved().sort((a, b) => a.at - b.at))
 
 const settle = (op: Op, event: OpEvent): Op => {
-  const next = nextOp(op, event)
-  // An accepted message is in the agent's own record, so only the others must survive a reload.
-  keep(OP + op.id, next === null || next.state.kind === 'accepted' ? '' : JSON.stringify(next))
-  publish(list.flatMap(old => old.id !== op.id ? [old] : next === null ? [] : [next]))
-  return next ?? { ...op, state: { kind: 'accepted' } }
-}
-
-const post = async (tab: Tab, op: Op): Promise<Op> => {
-  keep(OP + op.id, JSON.stringify(op))
-  publish([...list.filter(old => old.id !== op.id), op])
-  const reply: Reply = tab.send.kind === 'post'
-    ? await send(tab.send, { message: op.text, op_id: op.id }, AbortSignal.timeout(PATIENCE))
-    : { status: 409, why: tab.send.why, body: {} }
-  return settle(op, { kind: 'reply', status: reply.status, why: reply.why })
-}
-const fresh = (tab: Tab, text: string): Op => {
-  const view = world.get().chats.get(chatKey(tab.id, tab.thread, ''))
-  const after = view === undefined ? Number.MAX_SAFE_INTEGER : view.items.at(-1)?.n ?? -1
-  return { id: crypto.randomUUID(), tab: tab.id, thread: tab.thread, text, at: Date.now() / 1000, after, state: { kind: 'sending' } }
-}
-export const sendMessage = (tab: Tab, text: string): Promise<Op> => post(tab, fresh(tab, text))
-
-const inside = (value: Json | undefined, key: string): Json | undefined =>
-  typeof value === 'object' && value !== null ? new Map(Object.entries(value)).get(key) : undefined
-const receipt = async (op: Op): Promise<OpEvent & { kind: 'receipt' }> => {
-  const reply = await request(`/mobile/api/command/receipt?${new URLSearchParams({ op: op.id })}`, {})
-  const result = inside(reply.body['receipt'], 'result')
-  const status = inside(result, '_http_status') ?? 200, why = inside(result, 'error')
-  return {
-    kind: 'receipt', found: reply.body['found'] === true, status: Number(status),
-    why: reply.why !== '' ? reply.why : typeof why === 'string' ? why : '',
-  }
-}
-export const checkOp = async (op: Op): Promise<void> => { settle(op, await receipt(op)) }
-
-/** Only from a tap. The same id is safe while no receipt exists; v1 repeats a stored failure for an old id. */
-export const sendAgain = async (tab: Tab, op: Op): Promise<Op> => {
-  const known = await receipt(op)
-  if (known.why !== '' && !known.found) return settle(op, known)      // the receipt itself is out of reach
-  if (known.found && known.status < 300) return settle(op, known)
-  const again = { ...fresh(tab, op.text), at: op.at }
-  if (!known.found) return post(tab, { ...again, id: op.id })
-  settle(op, { kind: 'gone' })
-  return post(tab, again)
+  const next = nextOp(op, event), left = !ops.get().some(row => row.id === op.id)      // the chat showed it before the answer came
+  const gone = left || next === null || (next.state.kind === 'accepted' && COMMAND.test(op.text))
+  if (gone) keep(OP + op.id, ''); else store(next)
+  ops.set(ops.get().flatMap(old => old.id !== op.id ? [old] : gone ? [] : [{ ...next, after: old.after }]))
+  return next ?? op
 }
 export const dismissOp = (op: Op) => { settle(op, { kind: 'gone' }) }
 
-const shows = (op: Op): boolean => {
-  const { tabs, chats } = world.get(), tab = tabs.get(op.tab)
-  if (tab === undefined) return false
-  const same = (text: string) => text.trim() === op.text.trim()
-  return (chats.get(chatKey(op.tab, op.thread === '' ? tab.thread : op.thread, ''))?.items
-    .some(item => item.kind === 'say' && item.who === 'you' && item.n > op.after && same(item.text)) ?? false)
-    || (tab.held.kind === 'known' && tab.held.value.some(held => held.where === 'queue' && same(held.text)))
+const inside = (value: Json | undefined): Body => typeof value === 'object' && value !== null ? Object.fromEntries(Object.entries(value)) : {}
+const receipt = async (op: Op): Promise<Receipt> => {
+  const { status, body } = await request(`/mobile/api/command/receipt?${new URLSearchParams({ op: op.id })}`, {})
+  if (status !== 200) return { kind: 'unreachable' }
+  const record = inside(body['receipt']), result = inside(record['result']), why = result['error']
+  if (body['running'] === true) return { kind: 'running' }
+  if (body['found'] !== true) return { kind: checkable(op, Date.now() / 1000) ? 'missing' : 'expired' }
+  return { kind: 'found', reply: { status: Number(result['_http_status'] ?? 200), why: typeof why === 'string' ? why : '', body: result } }
 }
-world.subscribe(() => list.filter(shows).forEach(dismissOp))
-for (const op of list) if (op.state.kind === 'sending') void checkOp(op)
+/** Takes the answer in. While v1 still types the message, its receipt is read every 2 seconds. */
+const follow = async (op: Op, event: OpEvent): Promise<Op> => {
+  const next = settle(op, event)
+  if (next.state.kind !== 'sending') return next
+  await new Promise(done => { setTimeout(done, 2000) })
+  return ops.get().some(row => row.id === op.id) ? follow(next, { kind: 'receipt', receipt: await receipt(next) }) : next
+}
+export const checkOp = async (op: Op): Promise<void> => { await follow(op, { kind: 'receipt', receipt: await receipt(op) }) }
 
+const post = async (tab: Tab, op: Op): Promise<Op> => {
+  store(op)
+  ops.set([...ops.get().filter(old => old.id !== op.id), op])
+  const reply: Reply = tab.send.kind === 'post'
+    ? await send(tab.send, { message: op.text, op_id: op.id }, AbortSignal.timeout(PATIENCE))
+    : { status: 409, why: tab.send.why, body: {} }
+  return follow(op, { kind: 'reply', reply })
+}
+const fresh = (tab: Tab, text: string): Op => ({
+  id: crypto.randomUUID(), tab: tab.id, thread: tab.thread, text, at: Date.now() / 1000, state: { kind: 'sending' },
+  after: newest(world.get().chats.get(chatKey(tab.id, tab.thread, ''))?.items ?? []),
+})
+export const sendMessage = (tab: Tab, text: string): Promise<Op> => post(tab, fresh(tab, text))
+
+/** Only from a tap. The same id is safe while v1 has no receipt; v1 repeats a stored failure for an old id. */
+export const sendAgain = async (tab: Tab, op: Op): Promise<Op> => {
+  const known = await receipt(op)
+  if (known.kind === 'missing') return post(tab, { ...op, state: { kind: 'sending' } })
+  if (known.kind !== 'found' || called(known.reply).kind === 'accepted') return follow(op, { kind: 'receipt', receipt: known })
+  dismissOp(op)
+  return post(tab, fresh(tab, op.text))
+}
+
+/** Messages that the chat shows now need no line of their own. */
+const sweepOps = () => {
+  const { tabs, chats } = world.get(), all = ops.get()
+  const chat = (op: Op) => chatKey(op.tab, NO_CHAT.test(op.thread) ? tabs.get(op.tab)?.thread ?? '' : op.thread, '')
+  const left = [...new Set(all.map(chat))].flatMap(key =>
+    settled(all.filter(op => chat(op) === key), (chats.get(key)?.items ?? []).filter(item => item.kind === 'say')))
+  if (left.length === all.length && left.every(op => all.includes(op))) return
+  for (const op of all) if (!left.some(row => row.id === op.id)) keep(OP + op.id, '')
+  left.filter(op => !all.includes(op)).forEach(store)
+  ops.set(left.toSorted((a, b) => a.at - b.at))
+}
+
+world.subscribe(sweepOps)
+for (const op of ops.get()) if (op.state.kind !== 'refused') void checkOp(op)
+
+const draftKey = (tab: string, thread: string) => `${DRAFT}${tab}/${NO_CHAT.test(thread) ? '' : thread}`
 export const draft = {
-  get: (tab: string, thread: string) => localStorage.getItem(`${DRAFT}${tab}/${thread}`) ?? '',
-  set: (tab: string, thread: string, text: string) => { keep(`${DRAFT}${tab}/${thread}`, text) },
+  get: (tab: string, thread: string) => localStorage.getItem(draftKey(tab, thread)) ?? '',
+  set: (tab: string, thread: string, text: string) => { keep(draftKey(tab, thread), text) },
 }

@@ -6,7 +6,7 @@ from v2.facts import Ask, Facts
 from v2.types import (
     Act, Action, Context, Controls, Fact, Held, Idle, Known, Model, Post, Turn, Unknown, Unsupported, Working,
 )
-from v2.v1 import V1, Entry
+from v2.v1 import V1, Entry, delivered
 
 NO_ULTRACODE = Unsupported('Codex has no Ultracode. Ultra is an effort level.')
 NO_MODE = Unsupported('Tether cannot change the mode of Codex.')
@@ -86,7 +86,7 @@ def _change(v1: V1, tab: Entry) -> Act:
         return Unsupported('Tether cannot change the model of an ACP tab.')
     if not tab.writable:
         return Unsupported('Tether cannot write to this tab.')
-    return Post('/mobile/api/v2/controls', {'session': tab.id, 'thread': tab.thread, 'holdEpoch': v1.epoch(tab)})
+    return Post('/mobile/api/v2/controls', v1.target(tab))
 
 
 def queue(v1: V1, tab: Entry, facts: Facts, screen: Fact[str]) -> Fact[tuple[Held, ...]]:
@@ -98,15 +98,14 @@ def queue(v1: V1, tab: Entry, facts: Facts, screen: Fact[str]) -> Fact[tuple[Hel
         return Unknown(f'Tether cannot read the queue of Codex {tab.version}.', screen.at)
     queued = [row for row in rows if row.text('kind') == 'queued']
     return Known(tuple(
-        Held('queue', row.text('text'), (_take_back(v1, tab, row, len(queued)),) if row in queued[-1:] else ())
+        Held('queue', delivered(row.text('text')) or row.text('text'), (_take_back(v1, tab, row, len(queued)),) if row in queued[-1:] else ())
         for row in rows), screen.at)
 
 
 def _take_back(v1: V1, tab: Entry, last: Obj, count: int) -> Action:
     """Codex gives back one message at a time, the newest first."""
     return Action('Take back', 'plain', PARTIAL if last.flag('partial') else Post('/mobile/api/unqueue', {
-        'session': tab.id, 'thread': tab.thread or None, 'holdEpoch': v1.epoch(tab),
-        'expect': last.text('text'), 'count': count}))
+        **v1.target(tab), 'expect': last.text('text'), 'count': count}))
 
 
 def models(rows: tuple[Obj, ...]) -> tuple[Model, ...]:

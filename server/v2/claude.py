@@ -7,17 +7,19 @@ from typing import Literal
 
 from v2 import codec
 from v2.codec import Obj
-from v2.facts import Ask, Facts, newest
+from v2.facts import EMPTY, Ask, Facts, newest
 from v2.types import (Act, Action, Context, Controls, Fact, Held, Idle, Known, Model, Post, Turn, Unknown, Unsupported,
                       Working)
-from v2.v1 import FAULTS, V1, Entry
+from v2.v1 import FAULTS, V1, Entry, delivered
 
 INTERRUPTED = ('[Request interrupted by user]', '[Request interrupted by user for tool use]')
 TASK = '<task-notification>'
-LOCAL = ('<system-reminder>', '<local-command', '<command-name>', '<bash-')     # user records that start no turn
+# User records that start no turn. After a task report the answer of Claude starts it.
+LOCAL = ('<system-reminder>', '<local-command', '<command-name>', '<bash-', TASK)
 MODES = {'default': 'Manual', 'accept': 'Accept edits', 'plan': 'Plan', 'auto': 'Auto'}
 ENDS: Mapping[str, Literal['limit', 'signed_out']] = {
     'rate_limit': 'limit', 'billing_error': 'limit', 'account_on_hold': 'limit', 'authentication_failed': 'signed_out'}
+SEARCH = 32 * 1024 * 1024            # bytes of a transcript that are searched for the last state of Ultracode
 ANSI = re.compile(r'\x1b\[[0-9;]*m')
 PASTED = re.compile(r'\n?</?pasted_content\b[^>]*>\n?')
 MODEL = re.compile(r'(?:Set model to|Kept model as) (.+?)(?: \(default\))?'
@@ -123,6 +125,20 @@ def _queued(queue: tuple[str, ...], record: Obj) -> tuple[str, ...]:
     return queue[:gone] + queue[gone + 1:]
 
 
+def ultracode_before(path: str, end: int) -> Fact[bool]:
+    """Its last record in front of the part of the transcript that v2 reads. After /clear there is none."""
+    floor = max(0, end - SEARCH)
+    with open(path, 'rb') as stream:
+        stream.seek(floor)
+        lines = (stream.read(end - floor) + stream.readline()).split(b'\n')
+    for text in reversed(lines[1:] if floor else lines):
+        if b'ultra_effort_' in text or b'Ultracode o' in text:
+            found = facts(EMPTY, codec.parse(text)).ultracode
+            if isinstance(found, Known):
+                return found
+    return Unknown('This chat has no record of it', 0.0)
+
+
 def _changed(before: Facts, record: Obj) -> Facts:
     """What a receipt proves. It gives the model's name, not its id: controls() finds the id."""
     text, at = receipt(record), _at(record)
@@ -178,12 +194,8 @@ def turn(v1: V1, tab: Entry, facts: Facts, now: float) -> Turn | Ask:
     return Working(at) if busy else Idle(at, 'none')
 
 
-def _target(v1: V1, tab: Entry) -> dict[str, str | None]:
-    return {'session': tab.id, 'thread': tab.thread or None, 'holdEpoch': v1.epoch(tab)}
-
-
 def controls(v1: V1, tab: Entry, facts: Facts, screen: Fact[str], models: tuple[Model, ...]) -> Controls:
-    target, model, effort, ultracode = _target(v1, tab), facts.model, facts.effort, facts.ultracode
+    target, model, effort, ultracode = v1.target(tab), facts.model, facts.effort, facts.ultracode
     settable = tab.writable and tab.channel == 'terminal' and not tab.slept
     if isinstance(model, Known):
         value = model.value
@@ -193,11 +205,7 @@ def controls(v1: V1, tab: Entry, facts: Facts, screen: Fact[str], models: tuple[
             ultracode = ultracode if row.ultracode else Unsupported(f'{row.name} has no Ultracode.')
     if tuple(int(part) for part in re.findall(r'\d+', tab.version)[:3]) < (2, 1, 284):
         ultracode = Unsupported('Ultracode needs Claude Code 2.1.284 or later.')
-    change: Act = Unsupported('Available when this reply ends.')
-    if not settable:
-        change = Unsupported('Tether cannot change this tab.')
-    elif isinstance(turn(v1, tab, facts, 0.0), Idle | Unknown):
-        change = Post('/mobile/api/v2/controls', target)
+    change: Act = Post('/mobile/api/v2/controls', target) if settable else Unsupported('Tether cannot change this tab.')
     return Controls(
         model=model, effort=effort, ultracode=ultracode, mode=_mode(v1, tab, screen),
         modes=tuple(Action(label, 'plain', Post('/mobile/api/mode', {**target, 'mode': id}))
@@ -217,9 +225,9 @@ def _mode(v1: V1, tab: Entry, screen: Fact[str]) -> Fact[str]:
 def queue(v1: V1, tab: Entry, facts: Facts, screen: Fact[str]) -> Fact[tuple[Held, ...]]:
     # An idle Claude sends its queue at once, so what is left then belongs to a session that was killed.
     waiting = () if isinstance(turn(v1, tab, facts, 0.0), Idle) else facts.queue
-    texts = [tidy(text) for text in waiting if text and not text.lstrip().startswith(TASK)]
+    texts = [delivered(text) or tidy(text) for text in waiting if text and not text.lstrip().startswith(TASK)]
     label = 'Take back' if len(texts) == 1 else 'Take back all'         # v1 takes the whole queue back at once
-    back = (Action(label, 'plain', Post('/mobile/api/unqueue', _target(v1, tab))),) if tab.writable else ()
+    back = (Action(label, 'plain', Post('/mobile/api/unqueue', v1.target(tab))),) if tab.writable else ()
     return Known(tuple(Held('queue', text, back if i == len(texts) else ()) for i, text in enumerate(texts, 1)),
                  facts.turn.since)
 

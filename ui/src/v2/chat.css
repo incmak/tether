@@ -12,18 +12,17 @@
 .run-head button { display: flex; flex: none; align-items: center; gap: var(--s1); padding-left: var(--s2); }
 
 /* Messages */
-.say { position: relative; margin: var(--s4) 0; font-size: var(--chat-text); outline-offset: 4px; }
+.say { position: relative; margin: var(--s4) 0 var(--s6); font-size: var(--chat-text); outline-offset: 4px; }
 .say:focus:not(:focus-visible) { outline: none; }
-.say.agent { font: var(--chat-text)/1.6 var(--serif); margin: var(--s4) 0 var(--s6); }
+.say.agent { font: var(--chat-text)/1.6 var(--serif); }
 .say.you, .say.other { width: fit-content; max-width: min(85%, 640px); padding: 10px 14px; border-radius: var(--sheet); background: var(--bubble); }
 .say.you { margin-left: auto; }
 .say.other { background: none; border: 1px solid var(--line); }
 .say footer { position: absolute; top: 100%; z-index: 1; display: flex; align-items: center; font-family: var(--sans); background: var(--bg); opacity: 0; pointer-events: none; }
-.say.agent footer { left: 0; }
+.say.agent footer { left: 0; margin-top: calc(-1 * var(--s1)); }
 .say.you footer { right: 0; }
 .say:focus-within footer { opacity: 1; pointer-events: auto; }
 @media (hover: hover) { .say:hover footer { opacity: 1; pointer-events: auto; } }
-.say.agent footer { margin-top: calc(-1 * var(--s1)); }
 .copy { display: inline-flex; align-items: center; justify-content: center; gap: var(--s1); min-width: var(--target); padding: 0 var(--s1); color: var(--muted); }
 
 /* Lines that open: tools, thoughts, notes */

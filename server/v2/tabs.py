@@ -1,6 +1,7 @@
 """One pass over all panes: builds each Tab. Package P1."""
 import logging
 import time
+from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Protocol, TypeVar
@@ -11,7 +12,7 @@ from v2.chats import Chats
 from v2.codec import Obj
 from v2.facts import EMPTY, Ask, Facts
 from v2.store import Store
-from v2.types import (Account, Act, Action, Agent, Asleep, Controls, Fact, Held, Idle, Json, Known, Model, Post, Run, Tab,
+from v2.types import (Account, Act, Action, Agent, Asleep, Controls, Fact, Held, Idle, Known, Model, Need, Post, Run, Tab,
                       Turn, Unknown, Unsupported, Waiting, Working)
 from v2.v1 import FAULTS, V1, Entry
 
@@ -45,7 +46,7 @@ class Pane:
     screen: Fact[str] = CLOSED
     left: tuple[Held, ...] = ()     # text in the input box
     runs: tuple[Run, ...] = ()
-    read: dict[str, float] = field(default_factory=dict)        # source -> when it was read last
+    read: defaultdict[str, float] = field(default_factory=lambda: defaultdict(float))    # source -> when it was read last
 
 
 def next_turn(before: Turn, seen: Turn, told: Turn) -> Turn:
@@ -65,6 +66,7 @@ class Tabs:
         self._panes: dict[str, Pane] = {}
         self._groups: Mapping[str, str] = {}
         self._groups_read = 0.0
+        self._needs: Mapping[tuple[str, str], Need] = {}
         self._said: dict[tuple[str, str], str] = {}     # the last problem in the log, by pane and source
 
     def step(self) -> None:
@@ -75,9 +77,10 @@ class Tabs:
         for gone in self._panes.keys() - {tab.id for tab in entries}:
             del self._panes[gone]
             self._store.put(f'tab/{gone}', None)
+        self._needs = self._try('', 'open questions', self._v1.needs, lambda _: self._needs)
         panes = [self._look(tab, now) for tab in entries]
         waiting = [pane for pane in panes if self._needs_card(pane, pane.tab.id in shown, now)]
-        waiting.sort(key=lambda pane: (pane.tab.id not in shown, pane.read.get('card', 0.0)))
+        waiting.sort(key=lambda pane: (pane.tab.id not in shown, pane.read['card']))
         for pane in panes:
             self._decide(pane, pane in waiting[:CARDS], now)
         self._read_runs(panes, shown, now)
@@ -98,7 +101,7 @@ class Tabs:
         return value
 
     def _due(self, pane: Pane, source: str, every: float, now: float) -> bool:
-        if now - pane.read.get(source, 0.0) < every:
+        if now - pane.read[source] < every:
             return False
         pane.read[source] = now
         return True
@@ -127,7 +130,7 @@ class Tabs:
         if pane.tab.agent == 'shell' or pane.tab.slept:
             return False
         return (pane.ended or isinstance(pane.seen, Ask) or isinstance(pane.turn, Waiting)
-                or watched and now - pane.read.get('card', 0.0) >= WATCHED)
+                or watched and now - pane.read['card'] >= WATCHED)
 
     def _decide(self, pane: Pane, card: bool, now: float) -> None:
         tab, before, seen = pane.tab, pane.turn, pane.seen
@@ -156,13 +159,10 @@ class Tabs:
         left = self._v1.left_text(tab, card)
         if not left.has('text'):
             return ()
-        body = {**self._target(tab), 'token': left.text('token')}
+        body = {**self._v1.target(tab), 'token': left.text('token')}
         return (Held('input', left.text('text'), () if tab.agent == 'antigravity' else (
             Action('Send it', 'main', Post('/mobile/api/input-draft', {**body, 'action': 'send'})),
             Action('Clear', 'plain', Post('/mobile/api/input-draft', {**body, 'action': 'clear'})))),)
-
-    def _target(self, tab: Entry) -> dict[str, Json]:
-        return {'session': tab.id, 'thread': tab.thread or None, 'holdEpoch': self._v1.epoch(tab)}
 
     def _publish(self, pane: Pane, watched: bool, now: float) -> None:
         tab, facts, key = pane.tab, pane.facts, f'tab/{pane.tab.id}'
@@ -179,7 +179,7 @@ class Tabs:
         self._store.put(key, Tab(
             id=tab.id, thread=tab.thread, agent=tab.agent, version=tab.version, account=tab.account, name=tab.name,
             project=tab.project, group=self._groups.get(tab.group, ''), order=tab.order, folder=pane.folder, turn=pane.turn,
-            controls=controls, context=NO_AGENT if tab.agent == 'shell' else facts.context, held=held, runs=pane.runs,
+            need=self._needs.get((tab.id, tab.thread)) or self._needs.get((tab.id, '')), controls=controls, context=NO_AGENT if tab.agent == 'shell' else facts.context, held=held, runs=pane.runs,
             send=self._send(tab, pane.turn), stop=self._stop(tab, pane.turn)))
 
     def _read_screen(self, pane: Pane, watched: bool, now: float) -> None:
@@ -193,10 +193,10 @@ class Tabs:
     def _read_runs(self, panes: list[Pane], shown: frozenset[str], now: float) -> None:
         """One tab in the background per pass: the first listing of a long transcript takes a second."""
         def due(pane: Pane) -> bool:
-            age = now - pane.read.get('runs', 0.0)
+            age = now - pane.read['runs']
             return age >= WATCHED if pane.tab.id in shown else age == now or (
                 age >= OTHERS and any(run.state == 'running' for run in pane.runs))
-        ready = sorted(filter(due, panes), key=lambda pane: pane.read.get('runs', 0.0))
+        ready = sorted(filter(due, panes), key=lambda pane: pane.read['runs'])
         quiet = [pane for pane in ready if pane.tab.id not in shown]
         for pane in [pane for pane in ready if pane.tab.id in shown] + quiet[:1]:
             pane.read['runs'] = now
@@ -212,8 +212,9 @@ class Tabs:
             tab.id, 'settings', lambda: READERS[tab.agent].controls(
                 self._v1, tab, pane.facts, pane.screen, models.value if isinstance(models, Known) else ()),
             lambda why: _no_controls(Unknown(why, 0.0)))
-        if isinstance(controls.change, Post) and not isinstance(pane.turn, Idle | Unknown):     # the card can know more
-            return replace(controls, change=Unsupported('Available when this reply ends.'))
+        if isinstance(controls.change, Post) and not isinstance(pane.turn, Idle):       # the only rule about the turn
+            return replace(controls, change=Unsupported(
+                pane.turn.why if isinstance(pane.turn, Unknown) else 'Available when this reply ends.'))
         return controls
 
     def _held(self, pane: Pane) -> Fact[tuple[Held, ...]]:
@@ -233,7 +234,7 @@ class Tabs:
             return Unsupported('This Antigravity tab uses the structured (ACP) channel. Write to it in v1.')
         if not tab.writable:
             return Unsupported('Tether cannot write to this tab.')
-        return Post('/mobile/api/message', self._target(tab))
+        return Post('/mobile/api/message', self._v1.target(tab))
 
     def _stop(self, tab: Entry, turn: Turn) -> Act:
         if tab.agent == 'shell':
@@ -243,7 +244,7 @@ class Tabs:
         if not tab.writable:
             return Unsupported('Tether cannot write to this tab.')
         # Codex proves the Esc by its own screen, the others by their state after it
-        return Post('/mobile/api/key', {**self._target(tab), 'key': 'Escape', **({} if tab.agent == 'codex' else {'stop': True})})
+        return Post('/mobile/api/key', {**self._v1.target(tab), 'key': 'Escape', **({} if tab.agent == 'codex' else {'stop': True})})
 
 
 def _no_controls(why: Unknown | Unsupported) -> Controls:

@@ -9,12 +9,11 @@ from pathlib import Path
 
 from v2 import claude, codex
 from v2.codec import Obj
-from v2.facts import EMPTY, Facts
+from v2.facts import EMPTY
 from v2.store import Store
 from v2.types import (
     Account,
     Change,
-    Controls,
     Known,
     Outcome,
     Refused,
@@ -25,7 +24,7 @@ from v2.types import (
     Unconfirmed,
     Unsupported,
 )
-from v2.v1 import FAULTS, REFUSALS, UNSURE, V1, Entry, records
+from v2.v1 import FAULTS, NOT_SHOWN, REFUSALS, UNSURE, V1, Entry, records
 
 WAIT = 5.0
 NO_RECEIPT = 'The agent did not confirm the change. Look at the terminal.'
@@ -54,11 +53,10 @@ def _model_name(store: Store, tab: Entry, change: SetModel) -> str:
     """The name in the picker and in the receipt. RuntimeError = this tab may not change to it, and why."""
     if tab.channel == 'acp' or tab.slept or not tab.writable or tab.agent not in ('claude', 'codex'):
         raise RuntimeError('Tether cannot change the model of this tab.')
-    match store.get(f'account/{tab.account}'):
-        case Account(models=Known(value=models)):
-            found = [model for model in models if model.id == change.model]
-        case _:
-            raise RuntimeError('Tether has no model list for this tab.')
+    account = store.get(f'account/{tab.account}')
+    if not isinstance(account, Account) or not isinstance(account.models, Known):
+        raise RuntimeError('Tether has no model list for this tab.')
+    found = [model for model in account.models.value if model.id == change.model]
     if len(found) != 1:
         raise RuntimeError(f'{change.model} is not in the model list.')
     model = found[0]
@@ -76,25 +74,21 @@ def _ultracode(store: Store, tab: Entry) -> str:
         raise RuntimeError('Ultracode needs Claude Code 2.1.284 or later.')
     if tab.slept or not tab.writable:
         raise RuntimeError('Tether cannot change this tab.')
-    match store.get(f'tab/{tab.id}'):
-        case Tab(controls=Controls(ultracode=Unsupported(why=why))):
-            raise RuntimeError(why)
-        case _:
-            return ''
+    shown = store.get(f'tab/{tab.id}')
+    if isinstance(shown, Tab) and isinstance(shown.controls.ultracode, Unsupported):
+        raise RuntimeError(shown.controls.ultracode.why)
+    return ''
 
 
 def _press(v1: V1, tab: Entry, raw: object, change: Change, name: str) -> tuple[int, str]:
     """The transcript size just before the keys, and what to say when no receipt follows."""
     match change:
-        case SetModel(model=model, effort=effort) if tab.agent == 'claude':
-            rows = v1.picker(raw).items('models')
-            found = [row for row in rows if row.text('label') == name]
-            if len(found) != 1:
-                shown = ', '.join(row.text('label') for row in rows)
-                raise RuntimeError(f'Claude shows no single "{name}". It shows: {shown}.')
+        case SetModel(effort=effort) if tab.agent == 'claude':
             mark = _size(tab.transcript)
             try:
-                v1.pick_model(raw, found[0].text('id'), effort, name, found[0].flag('current'))
+                v1.pick_model(raw, name, effort)
+            except NOT_SHOWN:
+                raise
             except FAULTS as error:                 # v1 raises the same error before and after the key that confirms
                 return mark, str(error)
             return mark, NO_RECEIPT
@@ -127,11 +121,10 @@ def _since(transcript: str, mark: int) -> list[Obj]:
 def _receipt(tab: Entry, change: Change, name: str, record: Obj) -> str:
     """The text that proves this change, or ''. A receipt that saved a default proves another change."""
     if tab.agent == 'codex' and isinstance(change, SetModel):
-        match codex.facts(EMPTY, record):
-            case Facts(model=Known(value=change.model), effort=Known(value=change.effort)):
-                return f'{name} · {change.effort}'
-            case _:
-                return ''
+        now = codex.facts(EMPTY, record)
+        proved = isinstance(now.model, Known) and isinstance(now.effort, Known) and (
+            now.model.value, now.effort.value) == (change.model, change.effort)
+        return f'{name} · {change.effort}' if proved else ''
     text = claude.receipt(record)
     match change:
         case SetModel(effort=effort):

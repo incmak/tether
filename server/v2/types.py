@@ -55,6 +55,7 @@ class Pick:                         # approval, plan, menu: one tap answers
     title: str
     text: str                       # the whole command or question
     actions: tuple[Action, ...]
+    format: Literal['code', 'markdown'] = 'code'
     kind: Literal['pick'] = 'pick'
 
 
@@ -87,6 +88,7 @@ class Look:                         # v2 cannot answer it: text and a terminal b
     id: str
     title: str
     text: str
+    format: Literal['code', 'markdown'] = 'code'
     kind: Literal['look'] = 'look'
 
 
@@ -164,6 +166,15 @@ class Context:
 
 
 @dataclass(frozen=True, slots=True)
+class Need:                         # v1's open "Needs you" ask for this conversation
+    id: str
+    text: str                       # one line: what the user should do
+    since: float
+    urgent: bool
+    done: Post                      # v1's "handled"
+
+
+@dataclass(frozen=True, slots=True)
 class Tab:
     id: str                         # tmux pane, '%12'
     thread: str                     # '' = v1 has no conversation id
@@ -176,6 +187,7 @@ class Tab:
     order: int                      # position in v1's list
     folder: str
     turn: Turn
+    need: Need | None               # independent of the turn: a finished reply can still need the user
     controls: Controls
     context: Fact[Context]
     held: Fact[tuple[Held, ...]]

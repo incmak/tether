@@ -75,7 +75,7 @@ def controls(v1: V1, tab: Entry, facts: Facts, screen: Fact[str], models: tuple[
     styled, at = (screen.value, screen.at) if isinstance(screen, Known) else (
         '', v1.agy_report(tab).number('reported_at') or 0.0)
     mode = MODES.get(v1.agy_mode(tab, styled), '')
-    target = {'session': tab.id, 'thread': tab.thread or None, 'holdEpoch': v1.epoch(tab)}
+    target = v1.target(tab)
     settable = tab.writable and tab.channel == 'terminal' and not tab.slept
     return Controls(
         model=facts.model, effort=Unsupported('Part of the model name'),

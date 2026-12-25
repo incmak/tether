@@ -27,18 +27,19 @@ def waiting(v1: V1, tab: Entry, card: Obj, ask: Ask) -> Turn:
 def _prompt(v1: V1, tab: Entry, card: Obj) -> Prompt | None:
     """The first match wins."""
     attention, approval = card.obj('attention'), card.obj('approval')
-    if attention.raw.get('requiresResponse') is False:              # an open panel that asks nothing
+    if attention.off('requiresResponse'):       # an open panel that asks nothing
         attention = Obj(None)
     if attention.has('askBridge'):
         return _bridge(tab, attention.obj('askBridge'))
-    target: dict[str, Json] = {'session': tab.id, 'thread': tab.thread or None,
-                               'holdEpoch': card.text('holdEpoch') or v1.epoch(tab)}
+    target = v1.target(tab)
+    if card.has('holdEpoch'):       # from before the screen was read
+        target['holdEpoch'] = card.text('holdEpoch')
     if approval.raw:
         return _approval(target, approval)
     if attention.raw:
         return _menu(target, attention)
     if card.has('plan'):
-        return Look('plan', 'Plan to review', card.text('plan'))
+        return Look('plan', 'Plan to review', card.text('plan'), 'markdown')
     if card.text('state') in ('Approval', 'Input needed'):
         return Look('', card.text('state'), '')
     return None
@@ -65,7 +66,7 @@ def _bridge(tab: Entry, asked: Obj) -> Prompt:
         return Form(id, questions[0].text if len(questions) == 1 else f'{len(questions)} questions', questions,
                     post('answer'), tuple(action for action in actions if action.act != post('answer')))
     if asked.text('kind') == 'plan':
-        return Pick(id, 'Plan to review', asked.text('plan'), actions)
+        return Pick(id, 'Plan to review', asked.text('plan'), actions, 'markdown')
     detail = asked.obj('detail')
     command = detail.text('command')
     parts = [command or detail.text('path'), detail.text('preview'), *(row.text('text') for row in detail.items('flags')),

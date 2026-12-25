@@ -10,6 +10,7 @@ from v2.claude import ANSI, INTERRUPTED, LOCAL, TASK, line, said, tidy
 from v2.codec import Obj
 from v2.facts import Items, Open
 from v2.types import Detail, Item, Note, Say, Think, Tool, WorkState
+from v2.v1 import delivered
 
 OUTPUT = 64 * 1024
 PRINTED = ('<local-command-std', '<bash-std')           # what a slash command or a `!` command printed
@@ -97,6 +98,8 @@ def _prompt(record: Obj, source: Obj, key: str, n: int) -> tuple[Item, ...]:
     images = sum(part.text('type') == 'image' for part in source.items(key))
     if not text and not images or text.startswith(LOCAL):
         return ()
+    if sent := delivered(text):
+        return (Say(n, id, at, 'other', 'Tether', sent, images),)
     return (Say(n, id, at, 'other', 'the main agent', text, images) if record.flag('isSidechain')
             else Say(n, id, at, 'you', '', text, images),)
 
@@ -175,6 +178,8 @@ def _system(record: Obj, n: int) -> Items:
 def _attachment(record: Obj, n: int) -> Items:
     attachment = record.obj('attachment')
     match attachment.text('type'):
+        case 'queued_command' if attachment.has('forwardedIntent'):     # a run gets copies of the main chat's messages
+            return ()
         case 'queued_command':
             return () if said(attachment, 'prompt').lstrip().startswith(TASK) else _prompt(record, attachment, 'prompt', n)
         case 'hook_blocking_error':

@@ -1,11 +1,11 @@
 // The question that an agent waits on, and the buttons that answer it.
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { MouseEvent } from 'react'
-import { failure, NoticeLine } from './Controls'
-import type { Notice } from './Controls'
+import { chatCall, endCall, press, running, tabShows } from './calls'
 import { terminal, v1 } from './links'
-import { send } from './post'
-import type { Action, Form, Post, Prompt, Question, Tab, Waiting } from './types'
+import Markdown from './Markdown'
+import { CallLine, useCall } from './parts'
+import type { Action, Form, Look, Pick, Post, Prompt, Question, Tab, Waiting } from './types'
 import type { Body } from './wire'
 import { AGENT } from './words'
 
@@ -68,47 +68,47 @@ const FormBody = ({ form, busy, onPress }: { form: Form; busy: string; onPress: 
   </>
 }
 
+const Text = ({ prompt: { text, format } }: { prompt: Pick | Look }) => text === '' ? null
+  : format === 'markdown' ? <div className="prompt-text" tabIndex={0}><Markdown text={text} /></div> : <pre className="prompt-text" tabIndex={0}>{text}</pre>
+
 const Content = ({ tab, prompt, busy, onPress }: { tab: Tab; prompt: Prompt; busy: string; onPress: Press }) => {
   switch (prompt.kind) {
     case 'pick': return <>
-      {prompt.text === '' ? null : <pre className="prompt-text" tabIndex={0}>{prompt.text}</pre>}
+      <Text prompt={prompt} />
       <div className="prompt-actions"><Buttons actions={prompt.actions} busy={busy} onPress={onPress} /></div>
     </>
     case 'form': return <FormBody form={prompt} busy={busy} onPress={onPress} />
     case 'look': return <>
-      {prompt.text === '' ? null : <pre className="prompt-text" tabIndex={0}>{prompt.text}</pre>}
+      <Text prompt={prompt} />
       <p className="small muted">Tether cannot answer this screen.</p>
       <div className="prompt-actions"><a className="button main" href={terminal(tab.id)} target="_blank" rel="noopener">Open terminal</a><a className="button" href={v1('chat', tab.id)}>Open in v1</a></div>
     </>
   }
 }
 
-type Failed = { id: string; notice: Notice }
-const Card = ({ tab, prompt, failed, onFailed }: { tab: Tab; prompt: Prompt; failed: Failed | null; onFailed: (failed: Failed | null) => void }) => {
+const Card = ({ tab, prompt }: { tab: Tab; prompt: Prompt }) => {
   const [born] = useState(() => Date.now())
-  const [busy, setBusy] = useState('')
-  const press = async (label: string, post: Post, add: Body) => {
-    setBusy(label)
-    onFailed(null)
-    const notice = failure(await send(post, add), 'Not sent', `Not sure that ${AGENT[tab.agent]} got your answer.`)
-    if (notice !== null) onFailed({ id: prompt.id, notice })
-    setTimeout(() => setBusy(''), notice === null ? 3000 : 0)      // an accepted answer removes the card first
+  // One name for all questions of a chat: a new card can then tell that the last answer met an old question.
+  const name = chatCall(tab, 'answer'), pressed = useCall(name), mine = pressed?.what.startsWith(`${prompt.id} `) === true
+  const answer = (label: string, post: Post, add: Body) => {
+    const shown = tabShows(tab.id, ({ turn }) => turn.kind !== 'waiting' || turn.prompt.id !== prompt.id)
+    void press(name, `${prompt.id} ${label}`, post, add, call => call.kind !== 'refused' && shown())
   }
   const early = (event: MouseEvent) => {
     if (Date.now() - born > SETTLE) return
     event.preventDefault()
     event.stopPropagation()
   }
-  const changed = failed !== null && failed.id !== prompt.id && !failed.notice.unsure
   return <section className="prompt" aria-label={prompt.title} onClickCapture={early}>
     {prompt.kind === 'form' && prompt.questions.some(question => question.text === prompt.title) ? null : <h2>{prompt.title}</h2>}
-    {changed ? <p className="small attention" role="status">The question changed. Read it again.</p> : null}
-    <Content tab={tab} prompt={prompt} busy={busy} onPress={(label, post, add) => void press(label, post, add)} />
-    <NoticeLine notice={failed?.id === prompt.id ? failed.notice : null} tab={tab.id} />
+    {!mine && pressed?.call.kind === 'refused' ? <p className="small attention" role="status">The question changed. Read it again.</p> : null}
+    <Content tab={tab} prompt={prompt} busy={mine ? running(pressed).slice(prompt.id.length + 1) : ''} onPress={answer} />
+    {mine ? <CallLine name={name} tab={tab.id} refused="Not sent" unsure={`Not sure that ${AGENT[tab.agent]} got your answer.`} /> : null}
   </section>
 }
 
 export default function PromptCard({ tab, waiting }: { tab: Tab; waiting: Waiting }) {
-  const [failed, setFailed] = useState<Failed | null>(null)
-  return <Card key={waiting.prompt.id} tab={tab} prompt={waiting.prompt} failed={failed} onFailed={setFailed} />
+  const name = chatCall(tab, 'answer')
+  useEffect(() => () => endCall(name), [name])      // the last question is gone: nothing is left to say about it
+  return <Card key={waiting.prompt.id} tab={tab} prompt={waiting.prompt} />
 }

@@ -28,6 +28,10 @@ class Obj:
     def flag(self, key: str) -> bool:
         return self.raw.get(key) is True
 
+    def off(self, key: str) -> bool:
+        """An explicit false. A missing field is not off."""
+        return self.raw.get(key) is False
+
     def obj(self, key: str) -> 'Obj':
         return Obj(self.raw.get(key))
 

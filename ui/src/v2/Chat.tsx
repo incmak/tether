@@ -3,7 +3,7 @@ import { useEffectEvent, useLayoutEffect, useRef, useState, useSyncExternalStore
 import { ArrowDown, ChevronLeft } from 'lucide-react'
 import Items from './Items'
 import type { Tab } from './types'
-import { chatKey, older, world } from './wire'
+import { chatKey, older, world, newest } from './wire'
 import type { ChatView } from './wire'
 import './chat.css'
 
@@ -67,7 +67,7 @@ const Timeline = ({ chat, view, empty, onRun }: { chat: string; view: ChatView; 
   const [left, setLeft] = useState<number | null>(null)                          // the last record when the reader left the end
   const [why, setWhy] = useState('')
   const [busy, setBusy] = useState(false)
-  const first = items.findIndex(item => item.n >= from), newest = items.at(-1)?.n ?? 0
+  const first = items.findIndex(item => item.n >= from), last = newest(items) ?? 0
 
   const more = async () => {
     if (first > 0) { setFrom(items[Math.max(0, first - STEP)]?.n ?? 0); return }
@@ -79,7 +79,7 @@ const Timeline = ({ chat, view, empty, onRun }: { chat: string; view: ChatView; 
     setWhy(answer)
   }
   const { box, list, look, hold, toEnd } = useSteady((node, end) => {
-    setLeft(before => end ? null : before ?? newest)
+    setLeft(before => end ? null : before ?? last)
     if (why === '' && node.scrollTop < 2 * node.clientHeight) void more()
   })
 
@@ -93,8 +93,8 @@ const Timeline = ({ chat, view, empty, onRun }: { chat: string; view: ChatView; 
         <Items chat={chat} items={from === 0 ? items : items.slice(Math.max(0, first))} onRun={onRun} />
       </div>
     </div>
-    {left !== null && <button className="to-end small" aria-label={newest > left ? 'New messages' : 'Go to the end'} onClick={toEnd}>
-      <ArrowDown size={16} aria-hidden="true" />{newest > left && 'New messages'}</button>}
+    {left !== null && <button className="to-end small" aria-label={last > left ? 'New messages' : 'Go to the end'} onClick={toEnd}>
+      <ArrowDown size={16} aria-hidden="true" />{last > left && 'New messages'}</button>}
   </>
 }
 
