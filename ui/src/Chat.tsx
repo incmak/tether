@@ -368,6 +368,17 @@ function afterTranscript(item: Pending, data: ChatData, all: Pending[]): Pending
  *  it out. `sentAt` cannot tell that: a Retry or an equal prompt moves it back. */
 const mayHaveEntered = (item: Pending, data: ChatData) => !!item.unconfirmed || inEntered(data, item.sendId, item.postedAt)
 
+/** B1743: this read proves that the message never entered, as after a restart, and nothing newer waits behind it. The page
+ *  then sends it once more by itself, with the same id. */
+function canResend(item: Pending, data: ChatData, all: Pending[]) {
+  const posted = item.postedAt
+  if (item.resent || !item.sendId || posted === undefined || serverNow() - posted >= RESEND_WINDOW) return false
+  if (!data.writable || data.sending || data.entered === undefined || mayHaveEntered(item, data) || changedThread(item, data)) return false
+  if (data.agent === 'antigravity' || slashCommand(item.text)) return false
+  return data.queued !== null && !data.queued?.length && !all.some(other => other.id !== item.id && (other.postedAt ?? 0) > posted)
+    && !data.messages.some(message => message.role === 'user' && Date.parse(message.time) > posted + 2000)
+}
+
 /** B1625: what a chat read says about a send whose reply was lost. The same item means the check is not finished. */
 function afterDeliveryCheck(item: Pending, data: ChatData, all: Pending[]): Pending | null {
   const next = afterTranscript(item, data, all)
@@ -389,11 +400,7 @@ function afterDeliveryCheck(item: Pending, data: ChatData, all: Pending[]): Pend
   // A command can run without a chat record, another chat cannot show this message, and the chat data has no Antigravity
   // queue. After an Enter without a record, a hook can have blocked the message. None of these proves "Not sent".
   if (entered || command || changedThread(item, data) || data.agent === 'antigravity') return { ...settled, deliveryUnknown: null }
-  // B1743: the server's list proves that this send never entered, as after a restart. Send it once more, soon after it
-  // was typed, and not behind a newer message of yours.
-  const resend = !item.resent && !!item.sendId && item.postedAt !== undefined && data.entered !== undefined
-    && serverNow() - item.postedAt < RESEND_WINDOW && !data.messages.some(message => message.role === 'user' && Date.parse(message.time) > item.postedAt! + 2000)
-  return { ...settled, failed: NO_ANSWER, offline: true, resend }
+  return { ...settled, failed: NO_ANSWER, offline: true, resend: canResend(item, data, all) }
 }
 
 // ttyd's page exposes its xterm.js terminal as window.term. Only the parts used here.
@@ -1100,12 +1107,9 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // still sending can sit there that long (a slow paste or confirmation), so it is not shown twice.
   const inputDraft = data?.inputDraft && !queued.some(item => !item.failed && item.deliveryUnknown === undefined
     && item.text.replace(/\s+/g, '') === data.inputDraft!.text.replace(/\s+/g, '')) ? data.inputDraft : undefined
-  const [retrying, setRetrying] = useState<number | null>(null)
-  // B1743: a message that the page sends again is not "Not sent".
-  const resending = (item: Pending) => !!item.resend || retrying === item.id && !!item.resent
-  const notSent = queued.filter(item => item.failed && !resending(item)).length
+  const notSent = queued.filter(item => item.failed && !item.resend).length
   const uncertain = queued.filter(item => item.deliveryUnknown !== undefined).length
-  const checking = queued.filter(item => item.checkUntil !== undefined || resending(item)).length
+  const checking = queued.filter(item => item.checkUntil !== undefined || item.resend).length
   const waiting = queued.length - notSent - uncertain - checking
   // Match the server preview to local bubbles. Show the remaining entries in screen order.
   const localWaiting = queued.filter(isWaiting)
@@ -1559,27 +1563,32 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     return accepted || (keep && activePane.agent !== 'shell')
   }
   // Retry a "Not sent" bubble. First reload the chat: if the message did arrive after all, the bubble just becomes a normal one.
-  async function retry(item: Pending) {
+  const [retrying, setRetrying] = useState<number | null>(null)
+  // `resend` (B1743): the page retries by itself. It sends only if this new read still allows it, and says nothing if not.
+  async function retry(item: Pending, resend = false) {
     if (retrying !== null) return
     setRetrying(item.id)
     try {
       const fresh = await readChat()
-      if (!fresh) { setToast('Could not check delivery. Reconnect and try again.'); return }
+      if (!fresh) { if (!resend) setToast('Could not check delivery. Reconnect and try again.'); return }
       if (fresh.session !== pane.id || changedThread(item, fresh)) {
-        setToast('The thread changed. Use Edit to recover this message.'); void refresh(); return
+        if (!resend) setToast('The thread changed. Use Edit to recover this message.')
+        void refresh(); return
       }
       const next = afterTranscript(item, fresh, pending)
       if (next !== item) {
         setPending(list => list.flatMap(other => other.id !== item.id ? [other] : next ? [next] : [])); void refresh(); return
       }
+      if (resend && !canResend(item, fresh, pendingByPane.get(pane.id) ?? [])) return
       await send(item.text, item, fresh)  // count equal prompts in this read, not in the older copy on the page
-    } finally { setRetrying(null) }
+    } finally {
+      setRetrying(null)
+      // Not sent by itself: the bubble gets its Retry, Edit and Delete buttons back.
+      if (resend) setPending(list => list.map(other => other.id === item.id && other.resend ? { ...other, resend: false } : other))
+    }
   }
-  const resendNext = retrying === null && writable ? pending.find(item => item.resend) : undefined
-  const resendNow = useEffectEvent((item: Pending) => {
-    setPending(list => list.map(other => other.id === item.id ? { ...other, resend: false, resent: true } : other))
-    if (item.postedAt !== undefined && serverNow() - item.postedAt < RESEND_WINDOW) void retry(item)
-  })
+  const resendNext = retrying === null ? pending.find(item => item.resend) : undefined
+  const resendNow = useEffectEvent((item: Pending) => void retry(item, true))
   useEffect(() => {
     if (!resendNext) return
     const timer = window.setTimeout(() => resendNow(resendNext))
@@ -2097,7 +2106,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       { id: 'heads', label: '✦ Heads up', active: !!headsUp, content: <>{headsUp && <HeadsUp card={headsUp} disabled={!writable || acting} onKey={key => headsUpKey(key, headsUp.screenPrompt, footer.holdEpoch)} onChat={note => { setDraft(note); requestAnimationFrame(() => { const box = panelRef.current?.querySelector<HTMLTextAreaElement>('.composer textarea'); box?.focus(); box?.setSelectionRange(box.value.length, box.value.length) }) }} />}</> },
       { id: 'agents', label: `${background.length} agents running`, active: background.length > 0, content: <>{background.length > 0 && <div className="agents-strip"><ul>{background.map((agent, index) => <li key={index}><strong>{agent.name}</strong><span>{agent.task}</span><small>{agent.detail}</small></li>)}</ul></div>}</> },
       { id: 'queue', label: queueLabel, active: queued.length + otherQueued.length > 0, content: <>{queued.map(item => {
-        if (resending(item)) return <div key={item.id} className="user-message pending-message"><SentContent {...sentContent(item.text, activePane.id)} /><small><Clock3 size={12} /><span role="status">Sending again…</span></small></div>
+        if (item.resend) return <div key={item.id} className="user-message pending-message"><SentContent {...sentContent(item.text, activePane.id)} /><small><Clock3 size={12} /><span role="status">Sending again…</span></small></div>
         if (item.failed || item.deliveryUnknown !== undefined) return <div key={item.id} className="user-message pending-message failed-message"><span>{item.text}</span><small role="alert">{item.deliveryUnknown !== undefined ? <span className="failed-reason">Delivery unknown. Check the terminal.</span> : item.offline ? <><WifiOff size={12} />Not sent</> : <span className="failed-reason">Not sent: {item.failed}</span>}
           {item.reviewDraft ? <button type="button" disabled={!data || changedThread(item, data)} className="failed-action" onClick={openTerminal}><SquareTerminal size={13} />Review in terminal</button>
             : item.deliveryUnknown === undefined && <button type="button" className="failed-action" disabled={retrying !== null || !writable} onClick={() => void retry(item)}><RotateCcw size={13} />{retrying === item.id ? 'Sending…' : 'Retry'}</button>}

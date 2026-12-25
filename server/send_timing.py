@@ -131,7 +131,9 @@ def save(path):
         data = {'saved': time.time(), 'since': _entered_since, 'entered': list(_entered)}
     path = Path(path)
     temporary = path.with_name(path.name + '.tmp')
-    temporary.write_text(json.dumps(data))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as file:
+        json.dump(data, file)
     os.replace(temporary, path)
 
 
@@ -139,8 +141,9 @@ def load(path):
     """Take over the list of the server before, once. Without it the list starts now."""
     global _entered_since
     try:
-        data = json.loads(Path(path).read_text())
+        text = Path(path).read_text()
         os.unlink(path)  # first: after a crash this list would miss this server's sends
+        data = json.loads(text)
         if not 0 <= time.time() - data['saved'] <= CARRY_MAX_AGE:
             return
         entries = [(str(pane), str(send_id), float(at)) for pane, send_id, at in data['entered']]
