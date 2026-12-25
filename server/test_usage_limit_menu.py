@@ -32,7 +32,7 @@ class Screen:
 
 class UsageLimitMenuTests(unittest.TestCase):
     def clear(self, run, entry=PANE):
-        with patch.object(terminal_input, 'screen_stamp', return_value=()):
+        with patch.object(terminal_input, 'screen_stamp', return_value=()), patch.object(terminal_input, 'verify'):
             return terminal_input.clear_usage_limit_menu(entry, run, sleep=lambda _: None)
 
     def test_only_the_menu_captures_match(self):
@@ -59,6 +59,15 @@ class UsageLimitMenuTests(unittest.TestCase):
                 self.assertFalse(self.clear(run, entry))
                 self.assertEqual(run.keys, [])
 
+    def test_no_key_when_the_pane_no_longer_verifies(self):
+        run = Screen('menu-weekly-120')
+        refusal = terminal_input.ConversationChanged('The agent restarted.')
+        with patch.object(terminal_input, 'screen_stamp', return_value=()), \
+                patch.object(terminal_input, 'verify', side_effect=refusal), \
+                self.assertRaises(terminal_input.ConversationChanged):
+            terminal_input.clear_usage_limit_menu(PANE, run, sleep=lambda _: None)
+        self.assertEqual(run.keys, [])
+
     def test_a_menu_that_stays_open_is_an_error(self):
         run = Screen('menu-weekly-120')
         with self.assertRaisesRegex(RuntimeError, 'did not close'):
@@ -79,6 +88,8 @@ class UsageLimitMenuTests(unittest.TestCase):
     def test_the_automatic_continue_notice_leaves_the_input_box_usable(self):
         for name in ('auto-continue-120', 'auto-continue-47', 'auto-continue-34'):
             with self.subTest(name):
+                width = max(map(len, terminal_input.prompt_actions.plain(read(name)).split('\n')))
+                self.assertEqual(width, int(name.rsplit('-', 1)[1]))
                 self.assertTrue(self.draft(name))
 
     def test_another_hint_under_the_box_is_still_a_menu(self):

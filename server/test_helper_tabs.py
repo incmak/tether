@@ -633,6 +633,13 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(self.send.call_count, 1)
         self.assertEqual(self.send.call_args.args[2], 'Idle')
 
+    def test_a_refused_send_presses_no_key_on_the_usage_limit_menu(self):
+        with patch.object(agent_tabs, 'clear_usage_limit_menu') as clear, \
+                patch.object(agent_tabs.review_links, 'check_agent_send', side_effect=ValueError(REVIEWER_SEND_ERROR)):
+            self.assertEqual(self.request('send'), (400, {'error': REVIEWER_SEND_ERROR}))
+        clear.assert_not_called()
+        self.send.assert_not_called()
+
     def test_load_rejects_missing_or_nonnumeric_sent_at(self):
         for sent_at in (None, True, False, '1000', [], {}):
             with self.subTest(sent_at=sent_at):

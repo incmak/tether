@@ -410,8 +410,15 @@ def send_message(body, caller, entries, run, status, send, last_reply, lock, bef
             raise RuntimeError('Messaging is unavailable for that helper.')
         # The usage-limit menu asks nothing of the helper's owner: close it, then deliver as to an idle tab (B159).
         # The screen decides, not the state: a menu that just opened can still read as Idle.
-        if not answered and clear_limit is not None and clear_limit(helper):
-            state = 'Idle'
+        try:
+            if not answered and clear_limit is not None and clear_limit(helper):
+                state = 'Idle'
+        except BaseException:  # a refused send also undoes the conversation bindings made by check()
+            try:
+                write_record(pane, record, original, run)
+            except Exception:
+                pass
+            raise
         if state in ('Approval', 'Input needed'):
             raise RuntimeError('That helper waits on a prompt. Use wait to read it, then ask the user to answer it.')
         if answered and (state != 'Idle' or digest(last_reply(helper)) == record.get('before')):

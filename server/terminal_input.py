@@ -2311,7 +2311,7 @@ def usage_limit_menu(screen):
             break
     else:
         return False
-    if not re.fullmatch(r'▔{10,}', lines[at - 1].strip()):
+    if not re.fullmatch(r'▔{10,}', lines[at - 1]):  # column 0, so chat that quotes the menu does not count
         return False
     options = []
     for line in lines[at + 1:]:
@@ -2321,7 +2321,7 @@ def usage_limit_menu(screen):
             options[-1] += ' ' + line.strip()
         else:
             return False
-    return 'Stop and wait for limit to reset' in options
+    return 'Stop and wait for limit to reset' in options and any(line.lstrip().startswith('❯') for line in lines[at + 1:])
 
 
 def clear_usage_limit_menu(entry, run=subprocess.run, sleep=time.sleep):
@@ -2346,6 +2346,7 @@ def clear_usage_limit_menu(entry, run=subprocess.run, sleep=time.sleep):
         binding = screen_key_prompt(entry, styled, run)[1]
         if 'Escape' not in binding.get('screenKeys', ()):
             return False
+        verify(entry, run)  # the listed pane may be seconds old: same agent, same conversation, not in copy mode
         verify_screen_key(entry, binding['screenPrompt'], 'Escape', run)
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'], check=True, capture_output=True, timeout=5)
         escape_sent(entry)

@@ -402,13 +402,23 @@ def _start_request(body, caller):
     return request
 
 
-def _before_helper_send(helper, run):
+def _check_helper_send(helper, run):
+    """Refuse a send that is not allowed. Read-only, so it can run before any key."""
     # An agent's task to a helper on a paid route (also a reused test tab) runs paid turns: the cost guard applies.
     try:
         spend_guard.check_entry(helper)
     except spend_guard.Paused as exc:
         raise ValueError(str(exc)) from None
     review_links.check_agent_send(helper, run)
+
+
+def _clear_helper_limit(helper, run):
+    _check_helper_send(helper, run)
+    return clear_usage_limit_menu(helper, run)
+
+
+def _before_helper_send(helper, run):
+    _check_helper_send(helper, run)
     review_links.mark_parent_send(helper['id'], worker_thread=helper_tabs._thread(helper) or '')
 
 
@@ -627,7 +637,7 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                 result = helper_tabs.send_message(
                     body, caller, entries, run, status, _from(caller, send), last_reply, lock,
                     before_send=lambda helper: _before_helper_send(helper, run),
-                    clear_limit=lambda helper: clear_usage_limit_menu(helper, run))
+                    clear_limit=lambda helper: _clear_helper_limit(helper, run))
                 # A prompt from another agent continues the worker's current review task (B189).
                 pane = result[1]['pane']
                 worker = next((entry for entry in entries if entry['id'] == pane), {})
