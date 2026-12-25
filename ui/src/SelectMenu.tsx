@@ -135,7 +135,7 @@ export function SelectMenu({ id, value, options, onChange, label, icon, classNam
   const keep = (event: UIEvent) => event.stopPropagation()
 
   return <>
-    <button ref={trigger} id={id} type="button" className={`sm-trigger ${className}`} disabled={disabled} data-ui={label || undefined} title={triggerTitle ?? selected?.search ?? selected?.detail}
+    <button ref={trigger} id={id} type="button" className={`sm-trigger ${className}`} disabled={disabled} data-ui-label={label || undefined} title={triggerTitle ?? selected?.search ?? selected?.detail}
       aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? listId : undefined} aria-label={label ? `${label}: ${triggerTitle ?? triggerLabel ?? selected?.search ?? selected?.label ?? ''}` : undefined}
       onClick={() => open ? close(false) : show()}
       onKeyDown={event => { if (!open && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) { event.preventDefault(); event.stopPropagation(); show() } }}>

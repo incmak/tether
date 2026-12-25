@@ -1,5 +1,5 @@
 // B120: the build gives a label that holds a name a fixed form (uiNames.ts), and the usage log reads that form
-// (src/uiName.ts). Run: cd ui && node test_ui_names.cjs
+// (src/uiUsage.ts). Run: cd ui && node test_ui_names.cjs
 const path = require('node:path')
 const esbuild = require('esbuild')
 
@@ -36,6 +36,8 @@ check('a title attribute', logged('`Remove ${item.name}`', { item: { name: 'Fix 
 check('a list from elsewhere', logged("item.waiting.join(', ')", { item: { waiting: ['Fix login'] } }), '…')
 check('an empty spread adds nothing', logged("['Backlog', ...notes].join(', ')", { notes: [] }), 'Backlog')
 check('empty entries in a spread add nothing', logged("['Backlog', ...notes].filter(Boolean).join(', ')", { notes: ['', false] }), 'Backlog')
+check('an entry of a fixed table stays', withUiNames('const a = SCREENS.map(({ label }) => <button aria-label={on ? `${label}, ${waiting} new` : label} />)', 'a.tsx').includes('data-ui-label={((on) ? ((label) + ", " + ((waiting) || (waiting) === 0 ? "…" : "") + " new") : (label))}'), true)
+check('a part of a fixed table stays', logged('key ? `${title} (${key})` : title', { kind: 'a' }, "const PANELS = { a: { title: 'Files' } }; const { title, key } = PANELS[kind];"), 'Files')
 check('a false part adds nothing', logged("['Files', extra && `${extra} new`].filter(Boolean).join(', ')", { extra: '' }), 'Files')
 check('an empty value stays empty', logged('item.name', { item: { name: '' } }), '')
 check('a name in an object', logged('item.label', { item: { label: 'Pin to acme project' } }), '…')

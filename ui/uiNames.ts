@@ -18,17 +18,30 @@ export function withUiNames(code: string, file: string) {
   /** "…" when the value has something to show, so an absent part stays absent. */
   const hidden = (node: ts.Node) => `(${text(node)} || ${text(node)} === 0 ? "…" : "")`
 
+  /** Is this a fixed table, or a part of one? */
+  function fromTable(node: ts.Expression) {
+    while (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) node = node.expression
+    return ts.isIdentifier(node) && FIXED_TABLES.test(node.text)
+  }
+
   /** The declaration that a name means here: a const, or a function's parameter. */
   function declared(name: ts.Identifier) {
     const binds = (binding: ts.BindingName): boolean => ts.isIdentifier(binding) ? binding.text === name.text
       : binding.elements.some(element => ts.isBindingElement(element) && binds(element.name))
     for (let scope: ts.Node = name; scope.parent; scope = scope.parent) {
-      if (ts.isFunctionLike(scope) && scope.parameters.some(parameter => binds(parameter.name))) return { parameter: true }
+      if (ts.isFunctionLike(scope) && scope.parameters.some(parameter => binds(parameter.name))) {
+        // SCREENS.map(({ label }) => ...): an entry of a fixed table.
+        const call = scope.parent
+        const entry = ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) && fromTable(call.expression.expression) && binds(scope.parameters[0].name)
+        return { parameter: true, fixed: entry }
+      }
       const statements = ts.isBlock(scope.parent) || ts.isSourceFile(scope.parent) ? scope.parent.statements : []
       for (const statement of statements) {
         if (!ts.isVariableStatement(statement)) continue
         for (const declaration of statement.declarationList.declarations) {
-          if (binds(declaration.name)) return { initializer: ts.isIdentifier(declaration.name) ? declaration.initializer : undefined }
+          // const { title } = PANELS[kind]
+          if (binds(declaration.name)) return ts.isIdentifier(declaration.name) ? { initializer: declaration.initializer }
+            : { fixed: !!declaration.initializer && fromTable(declaration.initializer) }
         }
       }
     }
@@ -68,7 +81,8 @@ export function withUiNames(code: string, file: string) {
     }
     if (ts.isIdentifier(node)) {
       if (node.text === 'undefined' || FIXED_TABLES.test(node.text)) return text(node)
-      const { initializer } = declared(node)
+      const { initializer, fixed: known } = declared(node)
+      if (known) return text(node)
       if (!initializer || seen.has(initializer)) return hidden(node)
       seen.add(initializer)
       const form = fixed(initializer, seen)
