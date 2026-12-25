@@ -2864,6 +2864,17 @@ def refuse_trust_screen(entry, run=subprocess.run):
         raise TrustCardOpen(TRUST_IN_TERMINAL if trusted else trust_unread(entry))
 
 
+def ask_answered(entry, ask):
+    """True when Claude's transcript shows that the question `ask` is no longer open. A failed read is False."""
+    import agents
+    try:
+        if not os.path.isfile(entry.get('transcript') or ''):
+            return False  # a missing file reads as "no open question"
+        return (agents.open_claude_ask(entry) or {}).get('id') != ask
+    except OSError:
+        return False
+
+
 def drop_buffer(buffer, run):
     """Delete a paste buffer that a send left behind. A failed cleanup never replaces the send result (B1038, B1225).
     paste-buffer -d already deletes a pasted buffer, so callers skip this after a good paste."""
@@ -2918,6 +2929,10 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
     until it is on the chosen row (checking the screen after each press), then Enter. answer: text for the own-answer row;
     its old text is removed first. With a digest, verify the full prompt and preserve drafts.
 
+    After Enter it returns only on proof that the answer arrived: Claude's transcript record, the next question, or
+    the input box, each read from the screen twice. Else DeliveryUncertain. True: Mak's reply to a Claude question is
+    in the transcript, which may restart a saved review. None: any other delivered choice. False: typed, not sent.
+
     On a Claude multi-select question, answer only types into the own-answer row, which ticks it: no Enter, so the
     user's Done submits it with the other ticks. An empty answer removes the text and its tick.
 
@@ -2943,7 +2958,7 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
             raise MenuChanged(menu_refusal(entry, helper=digest is not None))
 
     codex = entry['agent'] == 'codex'
-    total, model_card = [], False
+    total, model_card, shown = [], False, []
     boxed = False  # typing into the own-answer row of a multi-select question
 
     def press(*keys, index, typed=None, check=False):
@@ -2992,6 +3007,7 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
             for option in menu['options']))
         if not menu or menu.get('multi') and not boxed or current_prompt is not None and not current_prompt():
             raise MenuChanged(menu_refusal(entry, helper=digest is not None))
+        shown[:] = [menu]
         content = menu_digest(menu)
         if expected is not None and expected != content:
             raise MenuChanged(menu_refusal(entry, helper=digest is not None))
@@ -3101,7 +3117,47 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
                 raise MenuChanged(menu_refusal(entry, check=True))
         if boxed:
             return False  # typed and ticked, not submitted: Done does that
+    identity = shown[0].get('menu_identity') or []
+    ask = identity[-1] if not codex and len(identity) > 1 else None  # a question card, not a confirm dialog
+    reply = bool(ask) and options[target].get('kind') != 'chat' and (identity[0] != 'claude review' or choice == 1)
     press('Enter', index=target, typed=typed if answer is not None else None, check=True)
+    if dialog is not None:
+        return  # tab_tidy watches the tab itself
+
+    def after_enter():
+        """'next': another question or menu. 'closed': the input box. None: the same menu, or an unread frame."""
+        try:
+            width = None
+            if codex:
+                frame, width = capture_with_width(entry, run)
+            else:
+                frame = capture(entry, run, styled=True)
+            menu = verified_numbered_menu(entry, frame)
+            if menu:
+                return 'next' if menu_digest(menu) != expected else None
+            lines = ANSI_SGR.sub('', frame).splitlines()
+            if codex:
+                return 'closed' if codex_composer_row(lines, width) is not None else None
+            return 'closed' if claude_input_box(lines, claude_prompt_row(lines, frame)) else None
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return None
+
+    before, closed = None, False
+    for _ in range(30):  # up to 3 s for the record or the redraw
+        sleep(.1)
+        if ask and ask_answered(entry, ask):
+            return reply or None
+        seen = after_enter()
+        if seen and seen == before:
+            if not ask or seen == 'next':
+                return None
+            closed = True  # delivered; keep reading for the record, which alone restarts a saved review
+        before = seen
+    if not closed:
+        version = _agent_version(entry)
+        raise DeliveryUncertain('Tether pressed Enter but could not see the question close, so delivery is '
+                                'unconfirmed. Check the tab before you answer again.'
+                                + (f' Version {version} may have changed the screen.' if version else ''))
 
 
 PROMPT_MARKERS = {'claude': ('❯',), 'codex': ('›', '»'), 'antigravity': ('>',)}

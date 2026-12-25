@@ -1,0 +1,39 @@
+[48;5;236m  [38;5;231mI use for the report?', and options Text [39m
+  [38;5;231mand Image. After the answer, reply with one [39m
+  [38;5;231mshort line. Do nothing else and write no [39m
+  [38;5;231mfiles.[39m
+
+[38;5;248m[49m● [39mAnswered Claude's questions:
+  [38;5;248m⎿  · Which format should I use for the[39m
+     [38;5;248mreport? → Use a short table please[39m
+  [38;5;248m⎿  [1m54 [0m[38;5;248mskills available[39m
+
+[38;5;231m● [39m┌─────────────┬────────┐
+  │   Format    │ Picked │
+  ├─────────────┼────────┤
+  │ Short table │ Yes    │
+  └─────────────┴────────┘
+
+  Needs you: no
+
+[38;5;248m✻ Baked for 8s · done 3:42 AM[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mNow use AskUserQuestion with two [39m
+  [38;5;231msingle-choice questions: header Size, [39m
+  [38;5;231mquestion 'Which size?', options Small and [39m
+  [38;5;231mLarge; header Colour, question 'Which [39m
+  [38;5;231mcolour?', options Red and Blue. Then reply [39m
+  [38;5;231mwith one short line.[39m
+
+[49m───────────────────────────────────────────────
+  [1mAsk [0m Size ✔   Colour ✔  [1;7m Submit [0m
+
+  [1mSize:    [0mLarge
+  [1mColour:  [0mRed
+
+  [38;5;153m❯ [38;5;248m1. [38;5;153mSubmit answers[39m
+[38;5;153m    [38;5;248m2. [39mCancel
+
+  [38;5;248menter to select · esc to cancel[39m
+
+

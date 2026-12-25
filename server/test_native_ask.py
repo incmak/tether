@@ -18,6 +18,9 @@ import terminal_input as terminal
 FIXTURES = Path(__file__).parent / 'test_fixtures/native_ask'
 
 
+CLOSED = '─' * 80 + '\n❯ \n' + '─' * 80 + '\n'  # the input box: what follows an answered menu
+
+
 class ClaudeConfirmMenuTests(unittest.TestCase):
     ENTRY = {'id': '%1', 'agent': 'claude'}
     FOLDER = Path(__file__).with_name('fixtures') / 'claude_2.1.336_model_switch'
@@ -78,7 +81,8 @@ class ClaudeConfirmMenuTests(unittest.TestCase):
         def run(argv, **kwargs):
             if argv[1] == 'send-keys':
                 keys.append(argv[-1])
-            return subprocess.CompletedProcess(argv, 0, stdout=selected_second if keys else frame)
+            shown = CLOSED if 'Enter' in keys else selected_second if keys else frame
+            return subprocess.CompletedProcess(argv, 0, stdout=shown)
 
         with patch.object(terminal, 'verify'):
             terminal.menu_choose(self.ENTRY, 2, options[1], run=run, sleep=lambda _: None,
@@ -109,7 +113,8 @@ class ClaudeConfirmMenuTests(unittest.TestCase):
         def run(argv, **kwargs):
             if argv[1] == 'send-keys':
                 keys.append(argv[-1])
-            return subprocess.CompletedProcess(argv, 0, stdout=selected_second if keys else frame)
+            shown = CLOSED if 'Enter' in keys else selected_second if keys else frame
+            return subprocess.CompletedProcess(argv, 0, stdout=shown)
 
         with patch.object(terminal, 'verify'):
             terminal.menu_choose(self.ENTRY, 2, 'Go back', run=run, sleep=lambda _: None,
@@ -495,7 +500,7 @@ class FreeRowAskTests(unittest.TestCase):
             nonlocal screen, loaded
             if argv[1] == 'send-keys':
                 sent.extend(argv[4:])
-                screen = frames[sent.count('Down')]
+                screen = CLOSED if 'Enter' in sent else frames[sent.count('Down')]
             elif argv[1] == 'load-buffer':
                 loaded = kwargs['input']
             elif argv[1] == 'paste-buffer':
@@ -530,6 +535,8 @@ class FreeRowAskTests(unittest.TestCase):
 
         def capture(*args, **kwargs):
             nonlocal reads_after_clear
+            if 'Enter' in sent:
+                return CLOSED
             if 'End' not in sent or ('paste', loaded) in sent:
                 return draft
             reads_after_clear += 1
@@ -910,7 +917,8 @@ class PreviewAskTests(unittest.TestCase):
                 def run(argv, **kwargs):
                     if argv[1] == 'send-keys':
                         sent.extend(argv[4:])
-                    return subprocess.CompletedProcess(argv, 0, redraw if sent else frame)
+                    shown = CLOSED if 'Enter' in sent else redraw if sent else frame
+                    return subprocess.CompletedProcess(argv, 0, shown)
 
                 def choose():
                     terminal.menu_choose(entry, 2, label='Many open, like Chrome', run=run,
@@ -1056,7 +1064,7 @@ class PreviewAskTests(unittest.TestCase):
                 def run(argv, **kwargs):
                     if argv[1] == 'send-keys':
                         sent.extend(argv[4:])
-                    return subprocess.CompletedProcess(argv, 0, frames[min(sent.count('Down'), 3)])
+                    return subprocess.CompletedProcess(argv, 0, CLOSED if 'Enter' in sent else frames[min(sent.count('Down'), 3)])
 
                 terminal.menu_choose(entry, 4, label='Huge', run=run, sleep=lambda _: None, revision=revision)
                 self.assertEqual(sent, ['Down', 'Down', 'Down', 'Enter'])
@@ -1151,7 +1159,7 @@ class Claude346AskTests(unittest.TestCase):
         def run(argv, **kwargs):
             if argv[1] == 'send-keys':
                 sent.extend(argv[4:])
-            return subprocess.CompletedProcess(argv, 0, frames[min(sent.count('Down'), 1)])
+            return subprocess.CompletedProcess(argv, 0, CLOSED if 'Enter' in sent else frames[min(sent.count('Down'), 1)])
         with patch.object(terminal, 'verify'):
             terminal.menu_choose(entry, 2, label='Medium', run=run, sleep=lambda _: None, revision=revision)
         self.assertEqual(sent, ['Down', 'Enter'])
@@ -1226,6 +1234,8 @@ class Claude358OwnAnswerTests(unittest.TestCase):
                 sent.extend(argv[4:])
                 if 'BSpace' in argv:
                     screen[0] = self.frame('empty_120')
+                elif 'Enter' in argv:
+                    screen[0] = CLOSED
             elif argv[1] == 'paste-buffer':
                 sent.append('paste')
                 screen[0] = self.frame(after)
@@ -1273,6 +1283,8 @@ class Claude358OwnAnswerTests(unittest.TestCase):
                 sent.extend(argv[4:] if argv[1] == 'send-keys' else ['paste'])
                 if len(screens) > len(sent):
                     screen[0] = self.frame(screens[len(sent)])
+                elif sent[-1] == 'Enter':
+                    screen[0] = CLOSED
             return subprocess.CompletedProcess(argv, 0, screen[0])
         self.sent = sent
         with patch.object(terminal, 'verify'):

@@ -333,7 +333,10 @@ class TrustInTerminalTests(unittest.TestCase):
         current = next(option for option in menu['options'] if option.get('selected'))
         sent = []
         keys = Keys(screen)  # an effort list is a Codex model card (B1337): its capture carries the pane width
-        with patch.object(terminal, 'capture', side_effect=keys.capture), patch.object(terminal, 'verify'):
+        def capture(*args, **kwargs):
+            return '› \n\n  ? for shortcuts\n' if sent else keys.capture(*args, **kwargs)
+
+        with patch.object(terminal, 'capture', side_effect=capture), patch.object(terminal, 'verify'):
             terminal.menu_choose(ENTRY, current['id'], label=current['text'], revision=terminal.menu_digest(menu),
                                  sleep=lambda _: None, run=lambda command, **kwargs: sent.append(command[-1]))
         self.assertEqual(sent, ['Enter'])

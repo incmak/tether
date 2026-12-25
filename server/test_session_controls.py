@@ -1641,6 +1641,9 @@ class ShellLogTests(unittest.TestCase):
             self.shell_log.run('%3', '   ', '/tmp')
 
 
+CLOSED = '─' * 80 + '\n❯ \n' + '─' * 80 + '\n'  # the input box: what follows an answered menu
+
+
 class FakePicker:
     """Claude's AskUserQuestion picker as seen on 1 Nov 2026 (v2.1.316): arrows move, digits on the own-answer row type text."""
     ROWS = ['Push now (Recommended)', 'Wait', None, 'Chat about this']
@@ -1649,6 +1652,8 @@ class FakePicker:
         self.at, self.typed, self.keys = at, typed, []
 
     def screen(self):
+        if 'Enter' in self.keys:
+            return CLOSED
         rows = []
         for index, text in enumerate(self.ROWS):
             label = text if text is not None else (self.typed or 'Type something.')

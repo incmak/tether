@@ -66,7 +66,7 @@ def prompt_digest(entry, row, *, reply_turn):
     return None
 
 
-def answer(body, entry, run, status, send, *, reply_turn):
+def answer(body, entry, run, status, send, *, reply_turn, on_replied=None):
     """The caller verifies that this pane still holds the child conversation and holds the send lock."""
     digest = body.get('digest')
     if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
@@ -102,12 +102,15 @@ def answer(body, entry, run, status, send, *, reply_turn):
             if not options:
                 raise ValueError('Choose one of the displayed options.')
         try:
-            terminal_input.menu_choose(entry, choice, label=options[0]['text'], answer=text, run=run, digest=content,
-                                       current_prompt=lambda: digest == _menu_digest(entry, menu, content))
+            replied = terminal_input.menu_choose(entry, choice, label=options[0]['text'], answer=text, run=run,
+                                                 digest=content,
+                                                 current_prompt=lambda: digest == _menu_digest(entry, menu, content))
         except terminal_input.MenuChanged as exc:
             raise helper_tabs.Stale(str(exc)) from exc
         except terminal_input.ConversationChanged as exc:
             raise helper_tabs.Stale(str(exc)) from exc
+        if replied is True and on_replied:
+            on_replied()
     else:
         if current.get('state') == 'Input needed':
             raise helper_tabs.Stale(terminal_input.menu_refusal(entry, helper=True))

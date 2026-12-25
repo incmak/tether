@@ -1198,14 +1198,15 @@ def task_answer(body, tree, *, resume_check=None, headers=None):
         raise helper_tabs.Stale('That tab is no longer a helper. Open its chat to reply.')
 
     def send_answer(config, text, state):
-        # Only this plain reply can prove delivery. A menu answer goes through menu_choose, which has no proof (B1072).
         restart = ({'on_sent': partial(_restart_saved_review, config, headers)}
                    if headers is not None and _mak_reply(headers, text) else {})
         return send_text(config, text, state, held=True, user=True, resume_check=resume_check, **restart)
 
+    replied = (partial(_restart_saved_review, entry, headers)
+               if headers is not None and _mak_request(headers) else None)
     with screen_write(entry, body):
         result = task_tree_answer.answer(body, entry, tree.run, fresh_status, send_answer,
-                                         reply_turn=notification_reply_turn)
+                                         reply_turn=notification_reply_turn, on_replied=replied)
     if body.get('text') is not None:
         task_user_delivery(entry)
     else:
@@ -6946,9 +6947,13 @@ class Handler(BaseHTTPRequestHandler):
                         if revision is None:
                             raise MenuChanged(menu_refusal(config))
                         # False: a multi-select answer was typed or removed, and the question still waits for Done.
-                        submitted = menu_choose(config, choice, label=label, answer=answer, revision=revision) is not False
+                        result = menu_choose(config, choice, label=label, answer=answer, revision=revision)
+                        submitted = result is not False
                         if submitted and answer:
                             task_user_delivery(config)
+                        # True: the transcript records the reply. A header proves nothing without the socket proof.
+                        if result is True and _mak_request(self.headers) and answer_gate.from_mak(self):
+                            _restart_saved_review(config, self.headers)
                 except MenuChanged as exc:
                     self.respond(409, {'error': str(exc)})
                     return

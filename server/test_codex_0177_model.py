@@ -49,6 +49,9 @@ def window(width, at, *, top):
     return screen if at == 2 else screen.replace('› 2. ', '  2. ').replace(f'\n  {at}. ', f'\n› {at}. ')
 
 
+CODEX_CLOSED = '› \n\n  ? for shortcuts\n'  # the composer: what follows an answered menu
+
+
 def replay(case, *frames, width=120, widths=None):
     """frames[k] is the screen after k keys; a list gives successive reads, and its last frame repeats. A capture that
     asks for the pane width gets tether-width=W; widths={k: W or None} changes it after k keys (None: no answer)."""
@@ -477,7 +480,7 @@ class CodexModelWindowCardTest(unittest.TestCase):
                     if argv[1] == 'send-keys':
                         keys.append(argv[-1])
                         return subprocess.CompletedProcess(argv, 0, stdout='')
-                    screen = window(width, 2 + keys.count('Down'), top=False)
+                    screen = CODEX_CLOSED if 'Enter' in keys else window(width, 2 + keys.count('Down'), top=False)
                     return subprocess.CompletedProcess(argv, 0, stdout=screen + (f'tether-width={width}\n' if 'display-message' in argv else ''))
 
                 with patch.object(terminal_input, 'verify'):
@@ -568,7 +571,7 @@ class CodexReviewRound3Test(unittest.TestCase):
     # Finding 2: /menu, /pick and the card's Cancel rest on a measured capture of the whole card, bound to its revision.
     def test_menu_choose_rests_each_key_on_a_measured_card(self):
         for width in (120, 60):
-            frames = [window(width, min(2 + k, 9), top=False) for k in range(9)]
+            frames = [window(width, 2 + k, top=False) for k in range(8)] + [CODEX_CLOSED]
             _, revision = card_of(frames[0])
             with self.subTest(width=width, case='measured'):
                 run, keys = replay(self, *frames, width=width)
@@ -718,7 +721,7 @@ class CodexReviewRound4Test(unittest.TestCase):
                     run, _ = replay(self, screen)
                     terminal_input.codex_key_check(ENTRY, key, None, run)
             with self.subTest(heading=heading, write='menu Enter'):
-                run, keys = replay(self, screen, '› \n')
+                run, keys = replay(self, screen, CODEX_CLOSED)
                 terminal_input.menu_choose(ENTRY, 1, label='View analytics', revision=revision, run=run,
                                            sleep=lambda _: None)
                 self.assertEqual(keys, ['Enter'])

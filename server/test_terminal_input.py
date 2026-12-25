@@ -2216,6 +2216,21 @@ class SubmitTimingTests(unittest.TestCase):
                 self.assert_delivery_unconfirmed(run)
                 self.assertAlmostEqual(self.clock.now, .3)
 
+    def test_an_unread_box_after_enter_records_no_proof(self):
+        # B1072: a box that could not be read is not an empty box, so it cannot restart a saved review.
+        def run(command, **kwargs):
+            if command[1] == 'capture-pane' and self.enters:
+                return Mock(stdout='redrawing')
+            return self.run_tmux(command, **kwargs)
+
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.reset_pane(agent)
+                proof = {}
+                with self.assertRaises(terminal.DeliveryUncertain):
+                    terminal.submit(self.entry, self.message, run, proof=proof)
+                self.assertEqual(proof, {})
+
     def test_unverified_input_during_retry_window_leaves_delivery_unconfirmed(self):
         self.swallow = 1
 

@@ -69,6 +69,8 @@ def fingerprints():
                                                    # B1407's "Teach auto mode" captures: test_claude_teach_auto_mode
                                                    # checks them.
                                                    'claude_2.1.346_teach_auto_mode', 'claude_2.1.358_teach_auto_mode',
+                                                   # B1072's question card captures: test_task_tree_answer checks them.
+                                                   'claude_2.1.358_answer',
                                                    # B1701's notices under the mode row: test_footer checks them.
                                                    'claude_2.1.358_mode_notices',
                                                    # B1732's restored-draft footers: test_session_controls checks them.

@@ -1,0 +1,40 @@
+           [1mClaude Code [0m[38;5;248mv2.1.358[39m
+ [38;5;174m▐[48;5;16m▛███▛█[39m[49m   [38;5;248mSonnet 5.6 with medium effort[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀  [38;5;248mClaude[39m
+ [38;5;174m▝▝   ▝▝   [38;5;248m~/project[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mTest probe. Use the AskUserQuestion tool now[39m
+  [38;5;231mto ask one single-choice question with [39m
+  [38;5;231mheader Format, question 'Which format should[39m
+  [38;5;231mI use for the report?', and options Text [39m
+  [38;5;231mand Image. After the answer, reply with one [39m
+  [38;5;231mshort line. Do nothing else and write no [39m
+  [38;5;231mfiles.[39m
+
+[49m───────────────────────────────────────────────
+  [1mAsk [0m[38;5;248m· [39mFormat
+
+  Which format should I use for the report?
+  [38;5;153m❯ [38;5;248m1. [38;5;153mText
+[39m       [38;5;248mWrite the report as text.[39m
+    [38;5;248m2. [39mImage
+       [38;5;248mPresent the report as an image.[39m
+    [38;5;248m3. Type something else[39m
+
+  [38;5;248menter to select · esc to cancel[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
