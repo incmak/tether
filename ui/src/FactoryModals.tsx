@@ -12,7 +12,6 @@ import type { AutoEntry, AutoLog } from './attention'
 import { CommandHistory } from './CommandHistory'
 import type { CommandAutoEntry, CommandAutoResponse, CommandHistoryRoute, CommandRecordEntry } from './factoryApi'
 import type { FloorTask } from './factoryFloorModel'
-import { FactoryRulesPanel } from './FactoryRulesPanel'
 import { SOUND_SPEC, playFactoryCue, unlockFactoryAudio } from './factorySound'
 import type { AlertLogEntry, CueKind, SoundPrefs } from './factorySound'
 import { inboxItems } from './needs'
@@ -157,7 +156,6 @@ function ModalFrame({
   </div>
 }
 
-const EMPTY_PROJECTS: { id: string; name: string }[] = []
 const clipHistory = (value: string, max: number) => (value.length > max ? value.slice(0, max) : value)
 
 /* ==================== BOUND ANSWER CARD ==================== */
@@ -541,7 +539,6 @@ export function HistoryModal({ api, onClose }: { api: Api; onClose: () => void }
 export interface HandledModalProps {
   api: Api
   laterTasks: FloorTask[]
-  projects?: { id: string; name: string }[]
   onOpenPane: (pane: Pane) => void
   onRefresh: () => void
   onToast: (msg: string) => void
@@ -551,7 +548,6 @@ export interface HandledModalProps {
 export function HandledModal({
   api,
   laterTasks,
-  projects,
   onOpenPane,
   onRefresh,
   onToast,
@@ -733,8 +729,6 @@ export function HandledModal({
         })}
       </ul>
     </section>}
-
-    <FactoryRulesPanel api={api} projects={projects ?? EMPTY_PROJECTS} onToast={onToast} />
   </ModalFrame>
 }
 

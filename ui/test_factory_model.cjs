@@ -738,16 +738,11 @@ test('advisors never lead the phase even when their tools are newest', () => {
     assert.ok(!modalsSrc.includes('sendToTab'), 'AnswerModal uses bound api message instead of sendToTab')
     assert.ok(!modalsSrc.includes('{ capture: true }'), 'ModalFrame Escape listener runs in bubble phase')
 
-    const rulesMod = load('src/FactoryRulesPanel.tsx', {
-      './api': { ApiError: Error, errorText: err => String(err), noResponse: () => false },
-      './approval': { withApproval: () => Promise.resolve({}) },
-    })
     const modalsMod = load('src/FactoryModals.tsx', {
       './api': { errorText: err => String(err) },
       './attention': { askAction: () => Promise.resolve(), splitToday: () => ({ today: [], older: [] }) },
       './CommandHistory': { CommandHistory: () => null },
       './delivery': { sendMessage: () => Promise.resolve() },
-      './FactoryRulesPanel': rulesMod,
       './factorySound': { SOUND_SPEC: [], playFactoryCue: () => false, unlockFactoryAudio: noop },
       './needs': { inboxItems: () => [] },
       './useAnswers': { answerError: err => String(err), captureAnswer: () => ({}), sendAnswer: () => Promise.resolve() },
@@ -760,6 +755,7 @@ test('advisors never lead the phase even when their tools are newest', () => {
       api: emptyApi, laterTasks: [], onOpenPane: noop, onRefresh: noop, onToast: noop, onClose: noop,
     }))
     assert.ok(!handledHtml.includes('B335'), 'HandledModal omits internal B335 code')
+    assert.ok(!handledHtml.includes('Permission prompt rules'), 'HandledModal hides approval rules (B1709)')
   })
 }
 
