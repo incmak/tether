@@ -38,7 +38,16 @@ const settled = (waiting: readonly Op[], rows: readonly Say[]): readonly Op[] =>
   return left.filter(op => op !== hit).map(op => hits.includes(op) ? { ...op, after: Math.max(op.after ?? -1, row.n) } : op)
 }, waiting)
 
+/** The conversation that a message, a file or a draft belongs to. A tab gets another one with /clear or a resume. */
+export type Place = { tab: string; thread: string }
 const NO_CHAT = /^(pending-|$)/                           // from before the agent gave the chat its id
+export const inChat = (tab: Tab, { tab: id, thread }: Place): boolean =>
+  id === tab.id && (thread === tab.thread || (NO_CHAT.test(thread) && NO_CHAT.test(tab.thread)))
+/** What was made before the chat had its id moves to that id once, so it cannot move on to a later chat. */
+export const placed = <T extends Place>(row: T): T => {
+  const thread = world.get().tabs.get(row.tab)?.thread ?? ''
+  return NO_CHAT.test(row.thread) && !NO_CHAT.test(thread) ? { ...row, thread } : row
+}
 const OP = 'tether-v2-op:', DRAFT = 'tether-v2-draft:'     // one key per message: two windows never overwrite each other
 const COMMAND = /^\/[\w:-]+(\s|$)/                         // /compact and its kind never show as a message
 /** v1 forgets a receipt after 600 s. An older message can no longer be checked. */
@@ -58,10 +67,11 @@ const store = (op: Op) => { keep(OP + op.id, op.state.kind === 'accepted' ? '' :
 export const ops = cell<readonly Op[]>(saved().sort((a, b) => a.at - b.at))
 
 const settle = (op: Op, event: OpEvent): Op => {
-  const next = nextOp(op, event), left = !ops.get().some(row => row.id === op.id)      // the chat showed it before the answer came
-  const gone = left || next === null || (next.state.kind === 'accepted' && COMMAND.test(op.text))
+  const now = ops.get().find(row => row.id === op.id), next = nextOp(now ?? op, event)
+  const gone = now === undefined ||      // the chat showed it before the answer came
+    next === null || (next.state.kind === 'accepted' && COMMAND.test(op.text))
   if (gone) keep(OP + op.id, ''); else store(next)
-  ops.set(ops.get().flatMap(old => old.id !== op.id ? [old] : gone ? [] : [{ ...next, after: old.after }]))
+  ops.set(ops.get().flatMap(old => old.id !== op.id ? [old] : gone ? [] : [next]))
   return next ?? op
 }
 export const dismissOp = (op: Op) => { settle(op, { kind: 'gone' }) }
@@ -100,6 +110,7 @@ export const sendMessage = (tab: Tab, text: string): Promise<Op> => post(tab, fr
 
 /** Only from a tap. The same id is safe while v1 has no receipt; v1 repeats a stored failure for an old id. */
 export const sendAgain = async (tab: Tab, op: Op): Promise<Op> => {
+  if (!inChat(tab, op)) return op
   const known = await receipt(op)
   if (known.kind === 'missing') return post(tab, { ...op, state: { kind: 'sending' } })
   if (known.kind !== 'found' || called(known.reply).kind === 'accepted') return follow(op, { kind: 'receipt', receipt: known })
@@ -109,10 +120,10 @@ export const sendAgain = async (tab: Tab, op: Op): Promise<Op> => {
 
 /** Messages that the chat shows now need no line of their own. */
 const sweepOps = () => {
-  const { tabs, chats } = world.get(), all = ops.get()
-  const chat = (op: Op) => chatKey(op.tab, NO_CHAT.test(op.thread) ? tabs.get(op.tab)?.thread ?? '' : op.thread, '')
-  const left = [...new Set(all.map(chat))].flatMap(key =>
-    settled(all.filter(op => chat(op) === key), (chats.get(key)?.items ?? []).filter(item => item.kind === 'say')))
+  const { chats } = world.get(), all = ops.get(), now = all.map(placed)
+  const chat = (op: Op) => chatKey(op.tab, op.thread, '')
+  const left = [...new Set(now.map(chat))].flatMap(key =>
+    settled(now.filter(op => chat(op) === key), (chats.get(key)?.items ?? []).filter(item => item.kind === 'say')))
   if (left.length === all.length && left.every(op => all.includes(op))) return
   for (const op of all) if (!left.some(row => row.id === op.id)) keep(OP + op.id, '')
   left.filter(op => !all.includes(op)).forEach(store)
@@ -124,6 +135,12 @@ for (const op of ops.get()) if (op.state.kind !== 'refused') void checkOp(op)
 
 const draftKey = (tab: string, thread: string) => `${DRAFT}${tab}/${NO_CHAT.test(thread) ? '' : thread}`
 export const draft = {
+  /** Text from before the chat had its id moves to that id. */
+  open: (tab: string, thread: string): string => {
+    const early = draft.get(tab, '')
+    if (early !== '' && !NO_CHAT.test(thread)) { draft.set(tab, thread, draft.get(tab, thread) || early); draft.set(tab, '', '') }
+    return draft.get(tab, thread)
+  },
   get: (tab: string, thread: string) => localStorage.getItem(draftKey(tab, thread)) ?? '',
   set: (tab: string, thread: string, text: string) => { keep(draftKey(tab, thread), text) },
 }

@@ -2,38 +2,42 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { KeyboardEvent } from 'react'
 import { ArrowUp, Paperclip, Square, X } from 'lucide-react'
-import { chatCall, press, running, tabShows } from './calls'
+import { cell, chatCall, press, running, tabShows } from './calls'
 import './input.css'
-import { checkable, checkOp, dismissOp, draft, NO_RECORD, ops, sendAgain, sendMessage } from './ops'
-import type { Op } from './ops'
+import { checkable, checkOp, dismissOp, draft, inChat, NO_RECORD, ops, placed, sendAgain, sendMessage } from './ops'
+import type { Op, Place } from './ops'
 import { ActButton, CallLine, useCall, useNow } from './parts'
 import { send } from './post'
 import type { Act, Held, Json, Tab } from './types'
-import { request } from './wire'
+import { request, world } from './wire'
 import type { Reply } from './wire'
 import { AGENT } from './words'
 
-type Attached = { id: string; name: string; path: string }      // path '' = on its way
-const attached = new Map<string, readonly Attached[]>()         // per tab, so a look at another tab loses nothing
+type Attached = Place & { id: string; name: string; path: string }      // path '' = on its way
+const attached = cell<readonly Attached[]>([])                          // of all chats, so a look at another tab loses nothing
+world.subscribe(() => {
+  const all = attached.get(), now = all.map(placed)
+  if (now.some(file => !all.includes(file))) attached.set(now)
+})
 const words = (value: Json | undefined): string => typeof value === 'string' ? value : ''
 
 const useFiles = (tab: Tab, onProblem: (text: string) => void) => {
-  const [files, setFiles] = useState(() => (attached.get(tab.id) ?? []).filter(file => file.path !== ''))
-  const keep = (next: readonly Attached[]) => { attached.set(tab.id, next); setFiles([...next]) }
+  const files = useSyncExternalStore(attached.subscribe, attached.get).filter(file => inChat(tab, file))
+  const drop = (gone: readonly Attached[]) => { attached.set(attached.get().filter(file => !gone.includes(file))) }
   const attach = async (chosen: readonly File[]) => {
     for (const file of chosen) {
-      const row = { id: crypto.randomUUID(), name: file.name, path: '' }
-      keep([...(attached.get(tab.id) ?? []), row])
+      const id = crypto.randomUUID()
+      attached.set([...attached.get(), { id, tab: tab.id, thread: tab.thread, name: file.name, path: '' }])
       const reply = await request('/mobile/api/upload', { method: 'POST', body: file, headers: {
         'X-Codex-Mobile': '1', 'X-Session': tab.id, 'X-Thread': tab.thread, 'X-Filename': encodeURIComponent(file.name),
         'Content-Type': file.type || 'application/octet-stream',
       } })
       const path = words(reply.body['path'])
       if (path === '') onProblem(`Not attached: ${reply.why || 'Tether gave no path.'}`)
-      keep((attached.get(tab.id) ?? []).flatMap(old => old.id !== row.id ? [old] : path === '' ? [] : [{ ...row, path }]))
+      attached.set(attached.get().flatMap(old => old.id !== id ? [old] : path === '' ? [] : [{ ...old, path }]))
     }
   }
-  return { files, keep, attach }
+  return { files, drop, attach }
 }
 
 const Delivery = ({ tab, op, onEdit }: { tab: Tab; op: Op; onEdit: (text: string) => void }) => {
@@ -44,6 +48,7 @@ const Delivery = ({ tab, op, onEdit }: { tab: Tab; op: Op; onEdit: (text: string
   const again = <button disabled={busy} onClick={() => void run(sendAgain(tab, op))}>Send again</button>
   const edit = <button onClick={() => { onEdit(op.text); dismissOp(op) }}>Edit</button>
   const state = () => {
+    if (!inChat(tab, op)) return <><p className="small attention">{op.state.kind === 'refused' ? 'Not sent' : 'Not confirmed'} in an earlier chat.</p>{edit}</>
     switch (op.state.kind) {
       case 'sending': return <p className="small muted late">Sending…</p>
       case 'accepted': return <p className="small muted">Sent</p>
@@ -111,21 +116,22 @@ const Lines = ({ tab }: { tab: Tab }) => {
 
 const Box = ({ tab }: { tab: Tab }) => {
   const agent = AGENT[tab.agent], { turn, stop } = tab, asleep = turn.kind === 'asleep', working = turn.kind === 'working'
-  const [text, setText] = useState(() => draft.get(tab.id, tab.thread) || draft.get(tab.id, ''))
+  const [text, setText] = useState(() => draft.open(tab.id, tab.thread))
+  const box = useRef(text)                             // the text now, also for an answer that comes later
   const [said, setSaid] = useState('')
-  const { files, keep, attach } = useFiles(tab, setSaid)
+  const { files, drop, attach } = useFiles(tab, setSaid)
   const stopName = chatCall(tab, 'stop'), stopping = running(useCall(stopName)) !== ''
   const picker = useRef<HTMLInputElement>(null)
-  const mine = useSyncExternalStore(ops.subscribe, ops.get).filter(op => op.tab === tab.id)
+  const mine = useSyncExternalStore(ops.subscribe, ops.get).filter(op => op.tab === tab.id
+    && (inChat(tab, op) || op.state.kind === 'refused' || op.state.kind === 'unconfirmed'))
 
   const write = (next: string) => {
+    box.current = next
     setText(next)
-    draft.set(tab.id, '', '')                          // typed before the chat had its first record
     draft.set(tab.id, tab.thread, next)
   }
   const giveBack = (back: string) => {
-    const typed = draft.get(tab.id, tab.thread)
-    write(typed === '' ? back : `${back}\n\n${typed}`)
+    write(box.current === '' ? back : `${back}\n\n${box.current}`)
   }
 
   const canSend = tab.send.kind === 'post' && !asleep && (text.trim() !== '' || files.length > 0) && files.every(file => file.path !== '')
@@ -133,14 +139,14 @@ const Box = ({ tab }: { tab: Tab }) => {
     if (!canSend) return
     const message = [...files.map(file => file.path), text.trim()].filter(part => part !== '').join(' ')
     write('')
-    keep([])
+    drop(files)
     setSaid('')
     void sendMessage(tab, message)
   }
   const onReply = ({ body }: Reply) => {
     const restored = words(body['restored']), taken = words(body['text']), back = taken || restored
     if (back !== '') giveBack(back)
-    if (taken !== '') mine.filter(op => op.text.trim() === taken.trim()).forEach(dismissOp)
+    if (taken !== '') mine.filter(op => inChat(tab, op) && op.text.trim() === taken.trim()).forEach(dismissOp)
     setSaid(words(body['kept']) || (restored === '' ? '' : 'Stopped. Your message is back in the box.'))
   }
   const stopNow = async () => {
@@ -180,7 +186,7 @@ const Box = ({ tab }: { tab: Tab }) => {
     }}>
       {files.length === 0 ? null : <ul className="files small">{files.map(file => <li key={file.id}>
         <span className="clip">{file.path === '' ? `Attaching ${file.name}…` : file.name}</span>
-        <button className="bare icon" aria-label={`Remove ${file.name}`} onClick={() => keep(files.filter(row => row.id !== file.id))}><X size={16} /></button>
+        <button className="bare icon" aria-label={`Remove ${file.name}`} onClick={() => drop([file])}><X size={16} /></button>
       </li>)}</ul>}
       <textarea rows={1} aria-label={`Message ${agent}`} placeholder={`Message ${agent}`} value={text} onKeyDown={onKey}
         onChange={event => write(event.target.value)}

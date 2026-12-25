@@ -168,12 +168,13 @@ def live(v1: V1, tab: Entry, facts: Facts, now: float) -> Facts:
     used, percent = context.number('total_input_tokens'), context.number('used_percentage')
     if model:
         facts = replace(facts, model=newest(facts.model, Known(model, at)))
-    if used and percent:        # whole percents of the window that Claude fills, which can be smaller than the model's
-        facts = replace(facts, context=Known(Context(int(used), int(round(used * 100 / percent, -4))), at))
+    # Whole percents of the window that Claude fills, which can be smaller than the model's.
+    if used and percent and (window := int(round(used * 100 / percent, -4))):
+        facts = replace(facts, context=Known(Context(int(used), window), at))
     for effort, seen in ((status.obj('effort').text('level'), at), (hook.text('effort'), hook.number('effort_at') or 0.0)):
         if effort:
             facts = replace(facts, effort=newest(facts.effort, Known(effort, seen)))
-    return facts
+    return replace(facts, effort=newest(facts.effort, v1.picked.get(tab.thread, facts.effort)))
 
 
 def turn(v1: V1, tab: Entry, facts: Facts, now: float) -> Turn | Ask:

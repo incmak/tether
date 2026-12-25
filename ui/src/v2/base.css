@@ -100,5 +100,4 @@ button:disabled, button[aria-disabled="true"] { color: var(--muted); background:
 .done { color: var(--done); }
 .mono { font-family: var(--mono); }
 .clip { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }

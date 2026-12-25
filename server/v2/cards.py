@@ -86,16 +86,17 @@ def _tone(tone: str) -> Literal['main', 'plain', 'danger']:
 
 
 def _pick(id: str, title: str, text: str, options: tuple[Obj, ...], post: Callable[[int, str], Post]) -> Prompt:
-    """One button for each option that needs no typing."""
-    actions = tuple(Action(row.text('text'), 'plain' if i else 'main', post(int(row.number('id') or 0), row.text('text')))
-                    for i, row in enumerate(row for row in options if not row.flag('free')))
-    return Pick(id, title, text, actions) if actions else Look(id, title, text)
+    """One button for each option that needs no typing. An option without a number cannot be answered here."""
+    taps = [(row.text('text'), row.number('id')) for row in options if not row.flag('free')]
+    actions = tuple(Action(label, 'plain' if i else 'main', post(int(choice), label))
+                    for i, (label, choice) in enumerate(taps) if choice is not None)
+    return Pick(id, title, text, actions) if actions and len(actions) == len(taps) else Look(id, title, text)
 
 
 def _approval(target: dict[str, Json], card: Obj) -> Prompt:
     id, text, options = card.text('id'), card.text('text'), card.items('options')
     title = _brief(text) or 'Approval needed'
-    if not id or not card.flag('actionable'):
+    if not id or not card.flag('actionable') or card.has('acp') or card.flag('showWhole'):     # v1 answers these two on its own page
         return Look(id, title, text)
     warnings = [f'{row.text("text")}: {row.text("detail")}' for row in options if row.has('detail')]
     return _pick(id, title, '\n'.join([text, *warnings]), options, lambda choice, label: Post(

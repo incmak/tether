@@ -247,7 +247,7 @@ def _events(web: Handler, run: Running, asked: dict[str, str], chat: str) -> Non
 
 
 def _stream(run: Running, chat: str, seq: int, chat_seq: int, send: Callable[[list[dict[str, Json]]], None]) -> None:
-    began, beat, first = time.monotonic(), 0.0, seq == 0
+    began, beat, first = time.monotonic(), -BEAT, seq == 0
     while time.monotonic() - began < STREAM and not run.stopping.is_set():
         run.seen = now = time.monotonic()
         rows, upto = run.store.after(seq, chat, chat_seq)
@@ -266,10 +266,10 @@ def post(web: Handler) -> None:
     path = web.path
     if web.deny():
         return
-    if path == '/mobile/ui':
-        choice.choose(web)
-        return
     try:
+        if path == '/mobile/ui':
+            choice.choose(web)
+            return
         if not same_origin(web) or web.headers.get('X-Codex-Mobile') != '1':
             raise Bad(403, 'reload', 'Reload the page and try again.')
         if agent_refused(web, path):

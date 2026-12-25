@@ -24,7 +24,7 @@ from v2.types import (
     Unconfirmed,
     Unsupported,
 )
-from v2.v1 import FAULTS, NOT_SHOWN, REFUSALS, UNSURE, V1, Entry, records
+from v2.v1 import FAULTS, REFUSALS, UNSURE, UNTOUCHED, V1, Entry, records
 
 WAIT = 5.0
 NO_RECEIPT = 'The agent did not confirm the change. Look at the terminal.'
@@ -32,18 +32,19 @@ NO_RECEIPT = 'The agent did not confirm the change. Look at the terminal.'
 
 def change(v1: V1, store: Store, pane: str, thread: str, epoch: str, change: Change) -> Outcome:
     try:
-        tab = v1.entry(pane)
-        name = _model_name(store, tab, change) if isinstance(change, SetModel) else _ultracode(store, tab)
-        with v1.writing(pane, thread, {'holdEpoch': epoch}) as raw:
-            if not v1.idle(raw):
+        with v1.writing(pane, thread, {'holdEpoch': epoch}) as tab:
+            name = _model_name(store, tab, change) if isinstance(change, SetModel) else _ultracode(store, tab)
+            if not v1.idle(tab):
                 return Refused('You can change this when the turn ends.')
-            mark, problem = _press(v1, tab, raw, change, name)
+            mark, problem = _press(v1, tab, change, name)
     except (*REFUSALS, *FAULTS) as error:
         return Refused(str(error))
     until = time.monotonic() + WAIT
     while time.monotonic() < until:
         for record in _since(tab.transcript, mark):
-            if receipt := _receipt(tab, change, name, record):
+            if receipt := _receipt(tab, change, name, record, problem):
+                if isinstance(change, SetModel) and change.effort:
+                    v1.picked[thread] = Known(change.effort, time.time())
                 return Settled(receipt)
         time.sleep(0.2)
     return Unconfirmed(problem)
@@ -64,6 +65,8 @@ def _model_name(store: Store, tab: Entry, change: SetModel) -> str:
         raise RuntimeError(model.blocked)
     if change.effort not in (model.efforts or ('',)):
         raise RuntimeError(f'{model.name} does not offer "{change.effort}" effort.')
+    if tab.agent == 'codex' and not change.effort:         # without a level, /model would open Codex's own picker
+        raise RuntimeError(f'Tether does not know the effort levels of {model.name}.')
     return model.name
 
 
@@ -80,14 +83,14 @@ def _ultracode(store: Store, tab: Entry) -> str:
     return ''
 
 
-def _press(v1: V1, tab: Entry, raw: object, change: Change, name: str) -> tuple[int, str]:
+def _press(v1: V1, tab: Entry, change: Change, name: str) -> tuple[int, str]:
     """The transcript size just before the keys, and what to say when no receipt follows."""
     match change:
         case SetModel(effort=effort) if tab.agent == 'claude':
             mark = _size(tab.transcript)
             try:
-                v1.pick_model(raw, name, effort)
-            except NOT_SHOWN:
+                v1.pick_model(tab, name, effort)
+            except UNTOUCHED:
                 raise
             except FAULTS as error:                 # v1 raises the same error before and after the key that confirms
                 return mark, str(error)
@@ -98,7 +101,7 @@ def _press(v1: V1, tab: Entry, raw: object, change: Change, name: str) -> tuple[
             text = '/effort ultracode' if on else '/effort ultracode off'
     mark = _size(tab.transcript)
     try:
-        v1.type_command(raw, text)
+        v1.type_command(tab, text)
     except UNSURE as error:
         return mark, str(error)
     return mark, NO_RECEIPT
@@ -118,8 +121,9 @@ def _since(transcript: str, mark: int) -> list[Obj]:
         return []
 
 
-def _receipt(tab: Entry, change: Change, name: str, record: Obj) -> str:
-    """The text that proves this change, or ''. A receipt that saved a default proves another change."""
+def _receipt(tab: Entry, change: Change, name: str, record: Obj, problem: str) -> str:
+    """The text that proves this change, or ''. A receipt that saved a default proves another change. Claude names the
+    effort only sometimes: without it, the receipt counts only after v1 read the level in the picker without a fault."""
     if tab.agent == 'codex' and isinstance(change, SetModel):
         now = codex.facts(EMPTY, record)
         proved = isinstance(now.model, Known) and isinstance(now.effort, Known) and (
@@ -128,7 +132,10 @@ def _receipt(tab: Entry, change: Change, name: str, record: Obj) -> str:
     text = claude.receipt(record)
     match change:
         case SetModel(effort=effort):
-            wanted = rf'Set model to {re.escape(name)}(?: \(default\))? for this session only(?: with {effort} effort)?(?: · .*)?'
+            level = {'': '[a-z ]+', 'xhigh': '(?:xhigh|extra high)'}.get(effort, effort)
+            unsaid = '?' if not effort or problem == NO_RECEIPT else ''
+            wanted = (rf'Set model to {re.escape(name)}(?: \(default\))? for this session only'
+                      rf'(?: with {level} effort){unsaid}(?: · .*)?')
         case SetUltracode(on=on):
             wanted = 'Ultracode on .*' if on else r'Ultracode off\..*'
     return text if re.fullmatch(wanted, text) else ''

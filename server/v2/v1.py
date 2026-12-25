@@ -26,7 +26,6 @@ import history
 import injected_prompts
 import live_usage
 import model_picker
-import pane_transition
 import paths
 import sleep_state
 import subagents
@@ -34,12 +33,13 @@ import terminal_input
 import write_auth
 
 from v2.codec import Obj
-from v2.types import Agent, Json, Need, Post
+from v2.types import Agent, Json, Known, Need, Post
 
 FAULTS = (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, IndexError, subprocess.SubprocessError,
           sqlite3.Error, ask_bridge.LookupFailed, history.ConsumeError)
+# The picker gave up before any key that chooses.
+UNTOUCHED = (model_picker.ModelNotShown, terminal_input.DraftError, terminal_input.ConversationChanged)
 # Keys were pressed and no proof came, or the text is still in the input box.
-NOT_SHOWN = model_picker.ModelNotShown      # no key that chooses was pressed
 UNSURE = (terminal_input.UnconfirmedDelivery, terminal_input.DraftUnverified, model_picker.ModelSetUnsettled)
 REFUSALS = (ask_bridge.Conflict, write_auth.StaleTarget, write_auth.ConfirmError)   # plain Exceptions: not in FAULTS
 CONFIG = Path(paths.CONFIG)         # ui-choice.json lives here
@@ -165,12 +165,13 @@ def records(path: str, start: int, end: int) -> tuple[list[tuple[Obj, int]], int
 class V1:
     def __init__(self, ports: Ports) -> None:
         self._ports = ports
+        self.picked: dict[str, Known[str]] = {}     # by thread: the proven effort, which Claude's receipt can leave out
 
     def entries(self) -> tuple[Entry, ...]:
         return tuple(entry(order, raw) for order, raw in enumerate(self._ports.sessions()))
 
     def entry(self, pane: str) -> Entry:
-        """At most one second old. ValueError when the tab has ended. Never inside the send lock."""
+        """At most one second old. ValueError when the tab has ended."""
         return entry(0, self._ports.choose(pane))
 
     def folder(self, tab: Entry) -> str:
@@ -284,23 +285,28 @@ class V1:
         return str(subagents._path(tab.raw, run))
 
     @contextmanager
-    def writing(self, pane: str, thread: str, body: Mapping[str, Json]) -> Iterator[object]:
-        """v1's checks and v1's lock around keys. body carries holdEpoch."""
-        raw = self._ports.choose(pane)
-        if Obj(raw).text('thread') != thread:
-            raise RuntimeError('This tab has a new conversation.')
-        self._ports.check_tab_write(raw, thread)
-        with self._ports.send_lock, self._ports.screen_write(raw, body):
-            pane_transition.check(pane)
-            yield raw
+    def writing(self, pane: str, thread: str, body: Mapping[str, Json]) -> Iterator[Entry]:
+        """v1's checks and v1's lock around keys. body carries holdEpoch. The tab is read and checked inside the lock."""
+        with self._ports.send_lock:
+            tab = self.entry(pane)
+            if tab.thread != thread:
+                raise RuntimeError('This tab has a new conversation.')
+            self._ports.check_tab_write(tab.raw, thread)
+            with self._ports.screen_write(tab.raw, body):
+                yield tab
 
-    def idle(self, raw: object) -> bool:
-        card = Obj(self._ports.fresh_status(raw))
+    def idle(self, tab: Entry) -> bool:
+        card = Obj(self._ports.fresh_status(tab.raw))
         return card.text('state') == 'Idle' and not card.has('approval') and not card.has('attention')
 
-    def type_command(self, raw: object, text: str) -> None:
-        self._ports.submit(text, raw)
+    def type_command(self, tab: Entry, text: str) -> None:
+        try:
+            self._ports.submit(text, tab.raw)
+        except terminal_input.DraftUnverified as error:
+            if error.pasted:
+                raise
+            raise RuntimeError(str(error)) from error           # refused before the text reached the box
 
-    def pick_model(self, raw: object, name: str, effort: str) -> None:
+    def pick_model(self, tab: Entry, name: str, effort: str) -> None:
         """Claude's picker, opened once: the row called `name`, for this session only."""
-        model_picker.apply(raw, '', effort or None, label=name)
+        model_picker.apply(tab.raw, '', effort or None, label=name)

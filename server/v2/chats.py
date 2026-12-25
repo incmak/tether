@@ -102,6 +102,8 @@ class Chats:
             for chat in [chat for chat, left in self._left.items() if left < old]:
                 del self._left[chat]
                 self._store.forget_chat(chat)
+                if follow := self._follows.get(chat):
+                    follow.items = False        # the next viewer reads the items again
             for chat in [chat for chat, follow in self._follows.items() if follow.used < old]:
                 del self._follows[chat]
             chats = [*self._viewers, *self._left]
