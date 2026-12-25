@@ -462,6 +462,7 @@ class HoldConflict(RuntimeError):
 
 class ScreenReplyBlocked(HoldConflict):
     def __init__(self, *, applying=False):
+        self.applying = applying
         super().__init__('Claude is applying the answer. Try again in a moment.' if applying
                          else 'Answer on the Tether card or in the terminal.')
 
@@ -878,6 +879,19 @@ class Pending:
 # imports this module keeps an empty store in memory and never reads or writes the file.
 pending = Pending()
 _reserved_panes = ContextVar('ask_bridge_reserved_panes', default=frozenset())
+
+
+def wait_applied(entry, timeout=2.0, sleep=time.sleep, clock=time.monotonic):
+    """Hold a message while Claude applies a card answer (B1739). The send still makes its own check."""
+    deadline = clock() + timeout
+    while True:
+        try:
+            with screen_reply(entry):
+                return
+        except ScreenReplyBlocked as exc:
+            if not exc.applying or clock() >= deadline:
+                return
+        sleep(.1)
 
 
 @contextmanager

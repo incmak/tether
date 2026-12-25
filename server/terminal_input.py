@@ -6732,7 +6732,11 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep, *, require_working=Fa
     if before != []:
         return {'restored': ''}
     unverified = False
-    for attempt in range(10):
+    # A message that is sent before Claude restores the prompt lands behind it (B1739). Under load Claude can
+    # handle Escape late, and draws the prompt up to 0.8 s after its spinner is gone (measured on 2.1.358).
+    # So wait while the screen works, and give up after 8 idle reads in a row. The caller holds SEND_LOCK.
+    idle = 0
+    for _ in range(25):
         sleep(.2)
         try:
             draft = prompt_draft(entry, run, verified_box=True)
@@ -6753,7 +6757,8 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep, *, require_working=Fa
             except DraftChanged:
                 return {'restored': '', 'kept': _draft_kept_message(entry, KEPT_STOP)}
             return {'restored': text}
-        if attempt >= 4 and claude_screen_working(capture(entry, run)) is False:
+        idle = idle + 1 if claude_screen_working(capture(entry, run)) is False else 0
+        if idle >= 8:
             break
     if unverified:
         return {'restored': '', 'kept': _draft_kept_message(entry, KEPT_STOP)}

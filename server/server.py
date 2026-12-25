@@ -3619,6 +3619,8 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     held: the caller already holds SEND_LOCK.
     exact: deliver an approved text without the composer's normalization or added context.
     on_sent: called while SEND_LOCK is still held, only when the terminal proved the delivery."""
+    if user and not held:  # outside SEND_LOCK: other tabs keep sending meanwhile
+        ask_bridge.wait_applied(config)
     if not state:
         with send_timing.phase('status'):
             state = live_status(config)['state']
