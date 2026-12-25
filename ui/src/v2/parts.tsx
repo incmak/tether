@@ -4,8 +4,8 @@ import type { MouseEvent, ReactNode } from 'react'
 import { X } from 'lucide-react'
 import { calls, endCall, press, running } from './calls'
 import type { Call, Pressed } from './calls'
-import { terminal, v1 } from './links'
-import type { Action, Fact } from './types'
+import { mayLeave, terminal, v1 } from './links'
+import type { Action, Fact, Tab } from './types'
 import type { Reply } from './wire'
 import { factWords } from './words'
 
@@ -29,25 +29,25 @@ const place = (dialog: HTMLDialogElement, button: Element) => {
   dialog.style.setProperty('--room', `${(above ? top : innerHeight - bottom) - 14}px`)
   dialog.dataset['placed'] = above ? 'above' : 'below'
 }
-type PanelProps = { title: string; open: boolean; onClose: () => void; children: ReactNode }
-const Sheet = ({ title, onClose, children }: Omit<PanelProps, 'open'>) => {
+type PanelProps = { title: string; open: boolean; drawer?: boolean; onClose: () => void; children: ReactNode }
+const Sheet = ({ title, onClose, children, drawer = false }: Omit<PanelProps, 'open'>) => {
   const dialog = useRef<HTMLDialogElement>(null)
   useLayoutEffect(() => {
     const node = dialog.current
     if (node === null) return
-    if (pressed !== null) place(node, pressed)
+    if (pressed !== null && !drawer) place(node, pressed)
     node.showModal()
     return () => node.close()                                 // gives the focus back
-  }, [])
+  }, [drawer])
   const outside = (event: MouseEvent) => { if (event.target === dialog.current) onClose() }
-  return <dialog ref={dialog} className="panel" aria-label={title} onCancel={onClose} onClick={outside}>
-    <div className="panel-body">
+  return <dialog ref={dialog} className={drawer ? 'drawer' : 'panel'} aria-label={title} onCancel={onClose} onClick={outside}>
+    {drawer ? children : <div className="panel-body">
       <header><h2>{title}</h2><button className="bare icon" aria-label="Close" onClick={onClose}><X size={18} /></button></header>
       {children}
-    </div>
+    </div>}
   </dialog>
 }
-/** A sheet from the bottom on a phone, a popover beside its button from 600 px. */
+/** A sheet from the bottom on a phone, a popover beside its button from 600 px. A drawer comes from the left and has its own head. */
 export const Panel = ({ open, ...sheet }: PanelProps) => open ? <Sheet {...sheet} /> : null
 
 export const useCall = (key: string): Pressed | undefined => useSyncExternalStore(calls.subscribe, () => calls.get().get(key))
@@ -78,13 +78,18 @@ export const Freshness = ({ fact, what }: { fact: Fact<unknown>; what: string })
   return <p className={`small ${old ? 'attention' : 'muted'}`}>{factWords(fact, what, now)}</p>
 }
 
+export const UseV1 = ({ tab }: { tab: Tab | undefined }) =>
+  <form method="post" action="/mobile/ui" onSubmit={event => { if (!mayLeave(tab)) event.preventDefault() }}>
+    <button className="bare" name="ui" value="v1">Switch back to v1</button>
+  </form>
+
 type RowProps = { title: string; line: string; end: string; tone: string; current: boolean; unseen: boolean; onClick: () => void }
 export const Row = ({ title, line, end, tone, current, unseen, onClick }: RowProps) =>
   <button className={`row bare ${unseen ? 'unseen' : ''}`} aria-current={current || undefined} onClick={onClick}>
     <span className={`mark ${tone}`} aria-hidden="true" />
     <span className="row-title clip">{title}</span>
     <span className="row-end small muted">{unseen && <span className="new" role="img" aria-label="New reply" />}{end}</span>
-    <span className={`row-line small clip ${tone === 'attention' || tone === 'error' ? tone : 'muted'}`}>{line}</span>
+    {line !== '' && <span className={`row-line small clip ${tone === 'error' ? tone : 'muted'}`}>{line}</span>}
   </button>
 
 type BoundaryProps = { region: string; tab: string; children: ReactNode }

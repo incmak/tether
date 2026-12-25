@@ -1,7 +1,7 @@
 // The box that Mak types in, and what became of the messages that left it.
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { KeyboardEvent, RefObject } from 'react'
-import { ArrowUp, Paperclip, Square, X } from 'lucide-react'
+import { ArrowUp, Plus, Square, X } from 'lucide-react'
 import { cell, chatCall, press, running, tabShows } from './calls'
 import './input.css'
 import { checkable, checkOp, dismissOp, draft, inChat, NO_RECORD, ops, placed, sendAgain, sendMessage } from './ops'
@@ -109,10 +109,19 @@ const Lines = ({ tab }: { tab: Tab }) => {
   return <>
     <CallLine name={chatCall(tab, 'stop')} tab={tab.id} refused="Could not stop" unsure={`Not confirmed. ${agent} may still be working.`} />
     <CallLine name={chatCall(tab, 'wake')} tab={tab.id} refused="Not awake" unsure={`Not confirmed. ${agent} may still be asleep.`} />
-    {send.kind === 'unsupported' && turn.kind !== 'asleep' ? <p className="small attention">{send.why}</p> : null}
+    {send.kind === 'unsupported' && turn.kind !== 'asleep' && turn.kind !== 'waiting' ? <p className="small attention">{send.why}</p> : null}
     {stop.kind === 'unsupported' && turn.kind === 'working' ? <p className="small muted">{stop.why}</p> : null}
   </>
 }
+
+const Files = ({ files, onDrop }: { files: readonly Attached[]; onDrop: (file: Attached) => void }) => files.length === 0 ? null
+  : <ul className="files small">{files.map(file => <li key={file.id}>
+    <span className="clip">{file.path === '' ? `Attaching ${file.name}…` : file.name}</span>
+    <button className="bare icon" aria-label={`Remove ${file.name}`} onClick={() => onDrop(file)}><X size={16} /></button>
+  </li>)}</ul>
+
+const Submit = ({ label, off, onSend }: { label: string; off: boolean; onSend: () => void }) =>
+  <button className="main icon" aria-label={label} title={label} disabled={off} onClick={onSend}><ArrowUp size={20} /></button>
 
 const Box = ({ tab, typingRef }: { tab: Tab; typingRef: RefObject<boolean> }) => {
   const agent = AGENT[tab.agent], { turn, stop } = tab, asleep = turn.kind === 'asleep', working = turn.kind === 'working'
@@ -186,24 +195,20 @@ const Box = ({ tab, typingRef }: { tab: Tab; typingRef: RefObject<boolean> }) =>
     </ul>}
     {said === '' ? null : <p className="small muted" role="status">{said}</p>}
     <Lines tab={tab} />
-    <div className="box" onDragOver={event => event.preventDefault()} onDrop={event => {
+    {/* The question above has its own answers, and no message can leave now. A draft stays in sight. */}
+    <div className="box" hidden={turn.kind === 'waiting' && text === '' && files.length === 0} onDragOver={event => event.preventDefault()} onDrop={event => {
       if (event.dataTransfer.files.length > 0) { event.preventDefault(); void attach(Array.from(event.dataTransfer.files)) }
     }}>
-      {files.length === 0 ? null : <ul className="files small">{files.map(file => <li key={file.id}>
-        <span className="clip">{file.path === '' ? `Attaching ${file.name}…` : file.name}</span>
-        <button className="bare icon" aria-label={`Remove ${file.name}`} onClick={() => drop([file])}><X size={16} /></button>
-      </li>)}</ul>}
+      <Files files={files} onDrop={file => drop([file])} />
+      <input ref={picker} type="file" multiple hidden onChange={event => { void attach(Array.from(event.target.files ?? [])); event.target.value = '' }} />
+      <button className="bare icon" aria-label="Attach files" disabled={asleep} onClick={() => picker.current?.click()}><Plus size={22} /></button>
       <textarea ref={area} onFocus={() => { typingRef.current = true }} onBlur={() => { typingRef.current = false }} rows={1} aria-label={`Message ${agent}`} placeholder={`Message ${agent}`} value={text} onKeyDown={onKey}
         onChange={event => write(event.target.value)}
         onPaste={event => { if (event.clipboardData.files.length > 0) { event.preventDefault(); void attach(Array.from(event.clipboardData.files)) } }} />
-      <div className="box-actions">
-        <input ref={picker} type="file" multiple hidden onChange={event => { void attach(Array.from(event.target.files ?? [])); event.target.value = '' }} />
-        <button className="bare icon" aria-label="Attach files" disabled={asleep} onClick={() => picker.current?.click()}><Paperclip size={18} /></button>
-        {stop.kind === 'post' ? <button aria-keyshortcuts="Control+Shift+." disabled={stopping} onClick={() => void stopNow()}>
-          <Square size={14} aria-hidden="true" />{stopping ? 'Stopping…' : 'Stop'}</button> : null}
-        {turn.kind === 'asleep' ? <Wake tab={tab} wake={turn.wake} onSaid={setSaid} />
-          : <button className="main" disabled={!canSend} onClick={submit}><ArrowUp size={16} aria-hidden="true" />{working ? 'Queue' : 'Send'}</button>}
-      </div>
+      {stop.kind === 'post' && <button className="icon stop" aria-label={stopping ? 'Stopping' : 'Stop'} title="Stop" aria-keyshortcuts="Control+Shift+." disabled={stopping} onClick={() => void stopNow()}>
+        <Square size={14} fill="currentColor" /></button>}
+      {turn.kind === 'asleep' ? <Wake tab={tab} wake={turn.wake} onSaid={setSaid} />
+        : (canSend || stop.kind !== 'post') && <Submit label={working ? 'Queue' : 'Send'} off={!canSend} onSend={submit} />}
     </div>
   </section>
 }

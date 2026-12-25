@@ -177,7 +177,7 @@ class Tabs:
             controls = replace(controls, mode=_steady(old.controls.mode, controls.mode))
             held = _steady(old.held, held)
         self._store.put(key, Tab(
-            id=tab.id, thread=tab.thread, agent=tab.agent, version=tab.version, account=tab.account, name=tab.name,
+            id=tab.id, thread=tab.thread, agent=tab.agent, account=tab.account, name=tab.name, icon=tab.icon,
             project=tab.project, group=self._groups.get(tab.group, ''), order=tab.order, folder=pane.folder, turn=pane.turn,
             need=self._needs.get((tab.id, tab.thread)) or self._needs.get((tab.id, '')), controls=controls, context=NO_AGENT if tab.agent == 'shell' else facts.context, held=held, runs=pane.runs,
             send=self._send(tab, pane.turn), stop=self._stop(tab, pane.turn)))

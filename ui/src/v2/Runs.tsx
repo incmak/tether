@@ -29,7 +29,7 @@ const line = (run: Run, children: readonly Run[], models: readonly Model[], now:
   return [
     stateWords(run, now), failed === 0 ? '' : `${failed} failed`, children.length === 0 ? '' : `${count('done')} of ${children.length} done`,
     models.find(row => row.id === run.model)?.name ?? run.model, run.tokens === 0 ? '' : `${Math.ceil(run.tokens / 1000)}k tokens`,
-  ].filter(part => part !== '').join(' · ')
+  ].filter(part => part !== '').join(', ')
 }
 
 const Stop = ({ tab, run, stop }: { tab: Tab; run: Run; stop: Post }) => {

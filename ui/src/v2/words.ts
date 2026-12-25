@@ -1,9 +1,10 @@
 // The shared texts. Times are seconds, as the server sends them.
-import type { Agent, Fact, Idle, Tab } from './types'
+import type { Agent, Fact, Idle, Prompt, Tab } from './types'
 import type { Link } from './wire'
 
 export type Words = { word: string; line: string; tone: 'attention' | 'error' | 'done' | 'plain' | 'muted' }
 export const AGENT: Record<Agent, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', shell: 'Shell' }
+export const AGENTS = Object.keys(AGENT)      // the order of the plans
 
 /** '12s', '4m', '2h', '3d' */
 export const span = (seconds: number): string => {
@@ -38,11 +39,20 @@ const idleWords = (tab: Tab, turn: Idle, now: number): Words => {
   }
 }
 /** Mak must answer a question, or an agent ended with "Needs you: yes". */
-export const needsYou = (tab: Tab): boolean => tab.turn.kind === 'waiting' || (tab.need !== null && tab.turn.kind !== 'working')
+export const needsYou = (tab: Tab): boolean => tab.turn.kind === 'waiting' || (tab.need !== null && !tab.need.later && tab.turn.kind !== 'working')
+/** A question stops an agent, so questions come first. Then the oldest first. */
+const urgency = (tab: Tab): number => tab.turn.kind === 'waiting' ? tab.turn.since - 1e12 : tab.need?.since ?? 0
+export const queue = (tabs: Iterable<Tab>): Tab[] => [...tabs].filter(needsYou).sort((a, b) => urgency(a) - urgency(b))
+/** An effort in Mak's words. The value for the agent stays as it is. */
+export const effortWord = (effort: string): string => effort === 'xhigh' ? 'Extra high' : effort.charAt(0).toUpperCase() + effort.slice(1)
+/** "Run this command?" alone does not say which one, so the command follows. */
+const promptWords = (prompt: Prompt): string => prompt.kind === 'form' || prompt.format === 'markdown' ? prompt.title : `${prompt.title} ${prompt.text.trim().split('\n', 1)[0] ?? ''}`.trim()
+/** When the state began that the list shows. 0 = nobody knows. */
+export const since = (tab: Tab): number => tab.turn.kind !== 'waiting' && needsYou(tab) ? tab.need?.since ?? 0 : tab.turn.kind === 'unknown' ? 0 : tab.turn.since
 export const turnWords = (tab: Tab, now: number): Words => {
   const { turn, need } = tab
-  if (turn.kind === 'waiting') return { word: 'Needs you', line: turn.prompt.title, tone: 'attention' }
-  if (need !== null && turn.kind !== 'working') return { word: 'Needs you', line: need.text, tone: 'attention' }
+  if (turn.kind === 'waiting') return { word: 'Needs you', line: promptWords(turn.prompt), tone: 'attention' }
+  if (need !== null && needsYou(tab)) return { word: 'Needs you', line: need.text, tone: 'attention' }
   if (turn.kind === 'asleep') return { word: 'Asleep', line: turn.since === 0 ? 'Asleep' : `Asleep since ${clock(turn.since)}`, tone: 'muted' }
   if (tab.agent === 'shell') return { word: 'Shell', line: tab.folder.split('/').at(-1) || tab.folder, tone: 'muted' }
   switch (turn.kind) {

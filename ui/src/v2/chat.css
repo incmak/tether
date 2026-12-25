@@ -16,12 +16,15 @@
 .say:focus:not(:focus-visible) { outline: none; }
 .say.agent { font: var(--chat-text)/1.6 var(--serif); }
 .say.you, .say.other { width: fit-content; max-width: min(85%, 640px); padding: 10px 14px; border-radius: var(--sheet); background: var(--bubble); }
-.say.you { margin-left: auto; }
+.say.you { margin-left: auto; padding: 12px 18px; border-radius: 18px 18px 5px; font-size: 16px; }
 .say.other { background: none; border: 1px solid var(--line); }
 .say footer { position: absolute; top: 100%; z-index: 1; display: flex; align-items: center; font-family: var(--sans); background: var(--bg); opacity: 0; pointer-events: none; }
 .say.agent footer { left: 0; margin-top: calc(-1 * var(--s1)); }
 .say.you footer { right: 0; }
 .say:focus-within footer { opacity: 1; pointer-events: auto; }
+/* The newest answer always shows its copy button: on a phone nothing else says that a tap brings it. */
+.rows > .say.agent:nth-last-child(1 of .say) { margin-bottom: 44px; }
+.rows > .say.agent:nth-last-child(1 of .say) footer { opacity: 1; pointer-events: auto; }
 @media (hover: hover) { .say:hover footer { opacity: 1; pointer-events: auto; } }
 .copy { display: inline-flex; align-items: center; justify-content: center; gap: var(--s1); min-width: var(--target); padding: 0 var(--s1); color: var(--muted); }
 
@@ -38,7 +41,7 @@
 .group { margin-left: 7px; padding-left: var(--s4); border-left: 1px solid var(--line); }
 .to-run { margin-left: var(--s3); color: var(--accent-ink); }
 .note { padding: var(--s1) 0; }
-.spin { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin 900ms linear infinite; }
+.spin { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border: 2px solid var(--accent); border-right-color: transparent; border-radius: 50%; animation: spin 900ms linear infinite; }
 @keyframes spin { to { rotate: 1turn; } }
 @media (max-width: 599px) {
   .fold.loud > .fold-end { grid-area: 2 / 2; max-width: none; padding-bottom: 6px; }
@@ -75,6 +78,8 @@
 .markdown :not(pre) > code { padding: 2px 4px; border-radius: 4px; background: var(--bubble); }
 .markdown table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; font: 14px/1.45 var(--sans); overflow-wrap: normal; }
 .markdown :is(td, th) { min-width: 7em; max-width: 24em; padding: 6px 10px; border: 1px solid var(--line); text-align: left; vertical-align: top; }
+.not-checked { padding: var(--s3) 14px; border: 1px solid var(--error); border-radius: var(--radius); background: color-mix(in srgb, var(--error) 12%, transparent); }
+.markdown .not-checked h4 { margin: 0 0 var(--s1); color: var(--error); font-size: 14px; }
 .path { text-decoration: underline dotted; text-underline-offset: 3px; }
 .code { position: relative; }
 .code pre { overflow: auto; padding: var(--s3) var(--s4); border: 1px solid var(--line); border-radius: var(--radius); background: var(--sidebar); font: 13px/1.6 var(--mono); tab-size: 4; overflow-wrap: normal; }

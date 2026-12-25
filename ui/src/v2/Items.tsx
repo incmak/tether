@@ -55,7 +55,7 @@ const Running = ({ since }: { since: number }) => {
   return <><i className="spin" aria-hidden="true" />{since === 0 ? 'Running' : `Running ${span(now - since)}`}</>
 }
 const took = (from: number, to: number | null) => to !== null && from > 0 && to - from >= 1 ? span(to - from) : ''
-const joined = (...parts: readonly string[]) => parts.filter(part => part !== '').join(' · ')
+const joined = (...parts: readonly string[]) => parts.filter(part => part !== '').join(', ')
 
 const outcome = (tool: Tool): { end: ReactNode; tone: string } => {
   switch (tool.state) {

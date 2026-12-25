@@ -40,7 +40,7 @@ export default tseslint.config(
       complexity: ['error', 16],
       eqeqeq: 'error',
       'no-restricted-globals': ['error', { name: 'fetch', message: 'Use request() in wire.ts.' }, { name: 'EventSource', message: 'Only wire.ts opens the stream.' }],
-      'no-restricted-imports': ['error', { patterns: [{ group: ['../*'], message: 'v2 shares no code with v1.' }] }],
+      'no-restricted-imports': ['error', { patterns: [{ group: ['../*', '!../schemes', '!../keyboardState', '!../notChecked'], message: 'v2 shares only small files without state with v1.' }] }],
       'react-refresh/only-export-components': 'off',
     },
   },

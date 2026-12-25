@@ -14,6 +14,7 @@
       try {
         const p = JSON.parse(localStorage.getItem('tmux-chat.prefs.v1') || '{}'), html = document.documentElement.dataset
         if (p.theme === 'light' || p.theme === 'dark') html.theme = p.theme
+        if (typeof p.scheme === 'string') html.scheme = p.scheme
         if (p.textSize) html.textSize = p.textSize
       } catch {}
       // main.tsx sets tetherV2Ready after its first render. Not there after 8 s: offer v1. Two failed starts in a row: open v1.

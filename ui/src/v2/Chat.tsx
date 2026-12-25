@@ -1,6 +1,8 @@
 // The timeline of one chat: which rows are drawn, where they stand, and when older ones load.
 import { useEffectEvent, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import type { ReactNode } from 'react'
 import { ArrowDown, ChevronLeft } from 'lucide-react'
+import Asks from './Asks'
 import Items from './Items'
 import type { Tab } from './types'
 import { chatKey, older, world, newest } from './wire'
@@ -61,7 +63,8 @@ const useSteady = (onMove: (box: HTMLElement, end: boolean) => void) => {
   return { box, list, look, hold, toEnd }
 }
 
-const Timeline = ({ chat, view, empty, onRun }: { chat: string; view: ChatView; empty: string; onRun: (run: string) => void }) => {
+type TimelineProps = { chat: string; view: ChatView; empty: string; onRun: (run: string) => void; children: ReactNode }     // children = what stands under the last row
+const Timeline = ({ chat, view, empty, onRun, children }: TimelineProps) => {
   const { items, start } = view
   const [from, setFrom] = useState(() => items.at(-STEP)?.n ?? 0)                // the first record that is drawn
   const [left, setLeft] = useState<number | null>(null)                          // the last record when the reader left the end
@@ -91,6 +94,7 @@ const Timeline = ({ chat, view, empty, onRun }: { chat: string; view: ChatView; 
       <div className="rows" ref={list}>
         <div className="top small muted">{top}</div>
         <Items chat={chat} items={from === 0 ? items : items.slice(Math.max(0, first))} onRun={onRun} />
+        {children}
       </div>
     </div>
     {left !== null && <button className="to-end small" aria-label={last > left ? 'New messages' : 'Go to the end'} onClick={toEnd}>
@@ -105,6 +109,6 @@ export default function Chat({ tab, run, onRun }: { tab: Tab; run: string; onRun
     {run !== '' && <header className="run-head"><button className="bare" onClick={() => onRun('')}><ChevronLeft size={18} aria-hidden="true" />Back to main chat</button>
       <span className="clip small muted">{tab.runs.find(({ id }) => id === run)?.title}</span></header>}
     {view === undefined ? <p className="chat-empty muted late">Loading this chat…</p>
-      : <Timeline key={chat} chat={chat} view={view} empty={run === '' ? 'Send a message to start.' : 'No messages yet.'} onRun={onRun} />}
+      : <Timeline key={chat} chat={chat} view={view} empty={run === '' ? 'Send a message to start.' : 'No messages yet.'} onRun={onRun}>{run === '' && <Asks tab={tab} />}</Timeline>}
   </section>
 }

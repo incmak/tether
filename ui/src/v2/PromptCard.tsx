@@ -69,7 +69,7 @@ const FormBody = ({ form, busy, onPress }: { form: Form; busy: string; onPress: 
 }
 
 const Text = ({ prompt: { text, format } }: { prompt: Pick | Look }) => text === '' ? null
-  : format === 'markdown' ? <div className="prompt-text" tabIndex={0}><Markdown text={text} /></div> : <pre className="prompt-text" tabIndex={0}>{text}</pre>
+  : format === 'markdown' ? <div className="prompt-text" tabIndex={0}><Markdown text={text} /></div> : <pre className={text.length > 60 || text.includes('\n') ? 'prompt-text' : 'prompt-text short'} tabIndex={0}>{text}</pre>
 
 const Content = ({ tab, prompt, busy, onPress }: { tab: Tab; prompt: Prompt; busy: string; onPress: Press }) => {
   switch (prompt.kind) {
