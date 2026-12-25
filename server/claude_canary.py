@@ -1747,7 +1747,7 @@ def _run(profile, version, *, run, request, clock, wait, now, observed, only=Non
         work.mkdir(mode=0o700, parents=True)
         created = True
         if trial.request is None and only != 'screens':  # the screen check talks to no Tether server
-            trial.request = _connection(profile)
+            trial.request = _connection(profile, wait=wait)
         trial.exercise(only)
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError, RuntimeError) as exc:
         result['issues'].append(_reason(exc))

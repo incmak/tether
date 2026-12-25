@@ -6,6 +6,7 @@ running as the same user can still use ``tmux send-keys``.
 import os
 import re
 import subprocess
+import sys
 import time
 
 import auth
@@ -134,7 +135,9 @@ def gate(handler, claimed, *, verify=verify) -> bool:
                    if isinstance(claimed, str) and PANE.fullmatch(claimed) else NO_PANE_MESSAGE)
         handler.respond(403, {'error': message})
         return False
-    except Unknown:
+    except Unknown as exc:
+        path = str(getattr(handler, 'path', '')).split('?', 1)[0]
+        print(f'caller check failed for {path}: {exc}', file=sys.stderr)
         handler.respond(503, {'error': UNKNOWN_MESSAGE})
         return False
     return True
