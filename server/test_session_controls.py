@@ -45,6 +45,12 @@ class ClaudeStashLabelTests(unittest.TestCase):
             with self.subTest(file=file.name):  # A stash waits on every one of these.
                 self.assertFalse(terminal._claude_stash_gone(rows[rule + 1:]))
         self.assertFalse(terminal._claude_stash_gone(['', '  ']))  # No footer on screen proves nothing.
+        # A stash waits on these too, but a "/" or "@" menu covers the footer, or the label wraps under 20 columns.
+        files = sorted((Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash_refused').glob('*.ansi'))
+        self.assertEqual(len(files), 4)
+        for file in files:
+            with self.subTest(file=file.name), patch.object(terminal, 'capture', return_value=file.read_text()):
+                self.assertFalse(terminal.prompt_draft({'id': '%1', 'agent': 'claude'}).stash_gone)
 
     def test_only_the_captures_with_a_hidden_stash_report_one(self):
         # B1690: real 2.1.358 captures. Claude keeps the label under the box for as long as the stash waits.

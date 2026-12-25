@@ -72,6 +72,9 @@ def fingerprints():
                                                    # B1701's notices under the mode row: test_footer checks them.
                                                    'claude_2.1.358_mode_notices',
                                                    # B1732's restored-draft footers: test_session_controls checks them.
+                                                   # B1771's covered and wrapped footers: test_session_controls checks that no stash reads as gone
+                                                   # on them.
+                                                   'claude_2.1.358_stash_refused',
                                                    'claude_2.1.358_stash_restored',
                                                    # B1729's tall-command captures: test_codex_tall_command checks them.
                                                    'codex_0.177.3_tall_command', 'codex_0.180.0_tall_command',

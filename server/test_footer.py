@@ -991,6 +991,8 @@ class ModeTests(unittest.TestCase):
         for file in sorted(fixtures.rglob('*')):
             if file.suffix not in ('.ansi', '.txt') or not file.parent.name.startswith('claude'):
                 continue
+            if file.parent.name == 'claude_2.1.358_stash_refused':  # B1771: under 20 columns the footer wraps
+                continue
             text = file.read_text(errors='replace')
             result = footer.mode_screen(text)
             if result['observed'] and result['mode']:

@@ -1869,13 +1869,16 @@ class SubmitTimingTests(unittest.TestCase):
         restored = '  ⏸ manual mode on                      draft restored'
         both = '  ⏸ manual mode on     draft stashed · draft restored'
         theirs = 'my own half-written question'
-        # covered: a slash command's menu hides the footer between the paste and Enter.
-        for before, after, box, typed, covered, delivered in (
-                (waits, notice, theirs, False, False, True), (waits, restored, theirs, False, False, True),
-                (waits, waits, theirs, False, False, False), (waits, both, theirs, False, False, False),
-                (waits, '', theirs, False, False, False), (waits, notice, None, False, False, False),
-                ('', restored, theirs, False, False, False), (restored, restored, theirs, False, True, False),
-                (waits, notice, theirs, True, False, False)):
+        menu = '    /model    Set the AI model for Claude Code'  # A "/" or "@" menu replaces the footer.
+        wrapped = '  ⏸ manual mode\n   · draft\n     stashed'  # Under 20 columns.
+        # paste: the footer from the paste on, when it differs from the one over the empty box.
+        for before, after, box, typed, paste, delivered in (
+                (waits, notice, theirs, False, None, True), (waits, restored, theirs, False, None, True),
+                (waits, waits, theirs, False, None, False), (waits, both, theirs, False, None, False),
+                (waits, '', theirs, False, None, False), (waits, notice, None, False, None, False),
+                (waits, menu, theirs, False, None, False), (waits, wrapped, theirs, False, None, False),
+                ('', restored, theirs, False, None, False), (restored, restored, theirs, False, '', False),
+                ('', waits, theirs, False, waits, False), (waits, notice, theirs, True, None, False)):
             with self.subTest(before=before, after=after, box=box, typed=typed):
                 self.reset_pane('claude')
                 self.stash_label = before
@@ -1883,8 +1886,8 @@ class SubmitTimingTests(unittest.TestCase):
                 self.receipt_log('claude')
 
                 def run(command, **kwargs):
-                    if covered and command[1] == 'paste-buffer':
-                        self.stash_label = ''
+                    if paste is not None and command[1] == 'paste-buffer':
+                        self.stash_label = paste
                     if command[1] == 'send-keys':
                         self.stash_label = after
                         if box:
@@ -1898,7 +1901,7 @@ class SubmitTimingTests(unittest.TestCase):
                     else:
                         with self.assertRaises(terminal.DeliveryUncertain):
                             terminal.submit(self.entry, self.message, run)
-                if before == waits:
+                if waits in (before, paste):
                     self.assertEqual(len(self.enters), 1)
 
     def test_a_stash_send_reports_a_message_that_claude_queued(self):

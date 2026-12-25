@@ -1,0 +1,38 @@
+ [38;5;174m▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code [0m[38;5;248mv2.1.358[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀  [38;5;248mSonnet 5.6 with medium effort · Claude Ultra[39m
+ [38;5;174m▝▝   ▝▝   [38;5;248m~/apps/tether[39m
+
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────
+[39m❯ check @server/ter
+[38;5;244m────────────────────────────────────────────────────────────────────────────────
+[39m    [38;5;248m+ server/termius.js[39m
+    [38;5;248m+ server/termius.html[39m
+    [38;5;248m+ server/terminal_ime.js[39m
+    [38;5;248m+ server/terminal_replies.py[39m
+    [38;5;248m+ server/terminal_input.py[39m
+    [38;5;248m+ server/test_round8.py[39m
+    [38;5;248m+ server/test_roles.py[39m
+    [38;5;248m+ server/test_roles_launch.py[39m
+    [38;5;248m+ server/test_review_scope.py[39m
+    [38;5;248m+ server/test_review_links.py[39m
+    [38;5;248m+ server/test_review_gate.py[39m
+    [38;5;248m+ server/test_restart_tab.py[39m
+    [38;5;248m+ server/test_repo_panel.py[39m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

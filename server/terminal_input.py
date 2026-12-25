@@ -8415,11 +8415,12 @@ def _claude_stash_waits(footer_rows):
 
 
 def _claude_stash_gone(footer_rows):
-    """True when Claude's footer is on screen and names no waiting stash (2.1.358, B1771). The label stays beside every
-    notice, down to 24 columns (live), so after Enter a label that showed before it went away because Claude brought
-    the stash back. Claude's own "draft restored" notice can wait seconds behind another notice."""
+    """True when Claude's mode row is on screen and no stash is named under the box (2.1.358, B1771). The label stays
+    beside every notice, so a label that showed before Enter and is gone after it means Claude brought the stash back.
+    Claude's own "draft restored" notice can wait seconds behind another notice. A "/" or "@" menu replaces the footer,
+    so it has no mode row. Below 20 columns the label wraps ("· draft", "stashed"), so any "stash" counts (live)."""
     rows = [OSC.sub('', row).strip() for row in footer_rows]
-    return any(rows) and not any('draft stashed' in row for row in rows)
+    return any(row.startswith(('⏵', '⏸')) for row in rows) and not any('stash' in row for row in rows)
 
 
 # Agents whose input box is polled around Enter (live-tested in B826). Antigravity slash commands keep the fixed
@@ -8796,7 +8797,9 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         try:
             draft = prompt_draft(entry, run, verified_box=True, _size_retry=False)  # A poll never resizes the pane.
             if not (draft.complete and any(draft) and draft.stash_gone
-                    and draft != entered_box and not _pending_draft(draft, typed)):
+                    and not _pending_draft(draft, typed)
+                    # Rows without their wrapping: a resize moves a collapsed paste or picture label, not its text.
+                    and ''.join(draft).replace(' ', '') != ''.join(entered_box).replace(' ', '')):
                 return False
             verify(entry, run)
             return not _typed_in_pane(entry, run, typed_since)
@@ -9055,6 +9058,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     if not attempt:
                         entered_at = time.time_ns() // 1_000_000
                         label_waited = label_waited or getattr(current, 'stash_waits', False)
+                        stash_waits = stash_waits or label_waited  # A label first seen here allows one Enter too.
                         entered_box = list(current)
                     enter_attempted = True  # send-keys can time out after tmux receives the key.
                     sends.add(('entered', entry['id'], message))
