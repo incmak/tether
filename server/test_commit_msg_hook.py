@@ -156,6 +156,9 @@ sys.exit(main(sys.argv[2:]))
     def mode(self, mode):
         (self.config / 'commit-gate').write_text(mode + '\n')
 
+    def events(self):
+        return [json.loads(line)['event'] for line in self.log.read_text().splitlines()] if self.log.exists() else []
+
     def rows(self):
         """The verdict rows. The B1019 landing records are checked in test_review_scope."""
         rows = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
@@ -623,7 +626,7 @@ sys.exit(main(sys.argv[2:]))
         self.mode('off')
         self.install()
         self.commit('-m', 'no stamp')
-        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.events(), [])
 
     def test_project_override_by_pane_and_ancestor_pid(self):
         self.mode('observe')

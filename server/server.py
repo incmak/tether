@@ -719,6 +719,20 @@ def _review_gate_landed(row, *, deadline):
     return landed
 
 
+def _worktree_removed(row):
+    """True only when the row's folder and Git directory are both gone. A moved worktree keeps its Git directory, and a
+    path that cannot be read is not proof of removal."""
+    for path in (row['folder'], row['git_dir']['path']):
+        try:
+            os.lstat(path)
+            return False
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return False
+    return True
+
+
 def _review_target(entry):
     """Resolve a bound request, a post-verdict scope, or a new request's folder.
 
@@ -768,11 +782,12 @@ def _review_target(entry):
                         landed = None
                 else:
                     landed = _review_gate_landed(record, deadline=deadline)
-                    if landed is None and record.get('commit') and not os.path.lexists(candidate):
+                    if landed is None and record.get('commit') and _worktree_removed(record):
                         if merged := next((path for path in (folder, agent_folder(entry)) if path and
                                            commit_gate.contains(path, record['commit'], deadline=deadline)), None):
-                            key = entry.get('review_git_dir') if merged == folder else None
-                            return merged, commit_gate.git_dir_key(key)
+                            if merged == folder:
+                                return merged, commit_gate.git_dir_key(entry.get('review_git_dir'))
+                            return merged, _fallback_git_dir(merged, record)
                 if landed is False:
                     continue
                 if landed is not True:

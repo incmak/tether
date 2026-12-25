@@ -2776,14 +2776,17 @@ def install_hook(repo, uninstall=False, gate=None, python=None, *, deadline=10):
             call = f'/bin/sh {helper} "$1"'
             message = _place_hook(hooks / 'commit-msg', f'exec {call} {python} {gate} {deadline}', helper,
                                   f'{call} || [ $? -ne 1 ] || exit 1', uninstall)
-            notes = []
+            messages = [message]
             for name in LANDING_HOOKS:
-                call = f"/bin/sh {helper} '' {python} {gate} {deadline} post-commit"
+                run = f"exec /bin/sh {helper} '' {python} {gate} {deadline} post-commit"
+                manual = f"/bin/sh {helper} '' '' '' '' post-commit || true"
                 try:
-                    _place_hook(hooks / name, f'exec {call}', helper, call, uninstall)
-                except GateError as exc:  # The commit-msg hook still works. Binding falls back to the reflog.
-                    notes.append(str(exc))
-            return '\n'.join((message, *notes))
+                    messages.append(_place_hook(hooks / name, run, helper, manual, uninstall))
+                except GateError as exc:
+                    if uninstall:
+                        raise
+                    messages.append(str(exc))  # The commit-msg hook still works. Binding falls back to the reflog.
+            return '\n'.join(messages)
     except TimeoutError:
         raise GateError(400, f'Timed out waiting for {lock}.') from None
 

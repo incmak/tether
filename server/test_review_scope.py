@@ -488,6 +488,32 @@ class ReviewFolderTests(ReviewGateLayout, unittest.TestCase):
         for entry in (self.entry, follow_up):
             self.assertEqual(server._review_target(entry)[0], str(self.start))
 
+    def test_moved_or_unreadable_worktree_of_a_recorded_landing_holds(self):
+        self.hooked_git('commit', '-qm', 'Landed', '--allow-empty', cwd=self.work)
+        self.git('merge', '-q', 'work')
+        lstat = os.lstat
+
+        def unreadable(path, *args, **kwargs):
+            if os.fspath(path) == str(self.work):
+                raise PermissionError(path)
+            return lstat(path, *args, **kwargs)
+
+        with (patch.object(server.commit_gate, 'cached_git_dir_matches', return_value=False),
+              patch.object(server.os, 'lstat', unreadable)):
+            self.assertIsInstance(server._review_target(self.entry)[0], review_links.ScopeUnconfirmed)
+        self.git('worktree', 'move', str(self.work), str(self.work) + ' moved')
+        self.assertIsInstance(server._review_target(self.entry)[0], review_links.ScopeUnconfirmed)
+
+    def test_landing_hooks_report_refusals_and_uninstall_errors(self):
+        hooks = self.start / '.git' / 'hooks'
+        (hooks / 'post-merge').write_text('#!/bin/sh\n')
+        message = server.commit_gate.install_hook(str(self.start))
+        self.assertIn("'' '' '' '' post-commit || true", message)
+        self.assertIn('post-commit hook', message)
+        (hooks / f'post-commit.tether-old.{os.getpid()}').write_text('')
+        with self.assertRaises(server.commit_gate.GateError):
+            server.commit_gate.install_hook(str(self.start), uninstall=True)
+
     def test_commit_without_a_commit_msg_row_binds_nothing(self):
         self.hooked_git('commit', '-qm', 'No row', '--no-verify', '--allow-empty', cwd=self.work)
         self.assertEqual([json.loads(line)['event'] for line in self.log.read_text().splitlines()], ['commit'])
