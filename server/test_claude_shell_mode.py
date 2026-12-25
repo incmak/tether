@@ -240,6 +240,28 @@ class ClaudeShellScreenTests(unittest.TestCase):
                 keys = [call.args[0] for call in run.call_args_list if 'send-keys' in call.args[0]]
                 self.assertEqual(keys, [[terminal.paths.TMUX, 'send-keys', '-t', '%1800', 'Escape']])
 
+    def test_stop_waits_for_a_late_restore_while_claude_still_works(self):
+        # B1739: under load Claude handled Escape after more than 2 s and then restored the prompt.
+        self.stop_restores_after(16, working=True)
+
+    def test_stop_waits_for_a_restore_drawn_after_the_spinner_is_gone(self):
+        # B1739, live 2.1.358 at load 65: idle at 1.9 s, the prompt back in the box at 2.7 s.
+        self.stop_restores_after(7, working=False)
+
+    def stop_restores_after(self, reads, *, working):
+        entry = {'id': '%1800', 'agent': 'claude'}
+        drafts = [['']] * (reads + 1) + [['sleep 41']] * 2
+        with patch.object(terminal, 'prompt_draft', side_effect=drafts), patch.object(terminal, 'verify'), \
+                patch.object(terminal.ask_bridge, 'screen_reply', return_value=nullcontext()), \
+                patch.object(terminal, 'drop_double_escape', return_value=False), \
+                patch.object(terminal, '_claude_transcript_mark', return_value=None), \
+                patch.object(terminal, 'escape_sent'), patch.object(terminal, 'capture', return_value=''), \
+                patch.object(terminal, 'claude_screen_working', return_value=working), \
+                patch.object(terminal, 'claude_draft_text', return_value='sleep 41'), \
+                patch.object(terminal, 'clear_draft') as clear:
+            self.assertEqual(terminal.stop_turn(entry, run=Mock(), sleep=Mock()), {'restored': 'sleep 41'})
+        clear.assert_called_once()
+
     def test_tall_shell_draft_needs_no_attention(self):
         lines = plain('shell_long_120col').split('\n')
         row = max(i for i, line in enumerate(lines) if line.startswith('!'))

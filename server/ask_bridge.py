@@ -571,6 +571,11 @@ class Pending:
                 return
         raise HoldEpochChanged(missing=required and 'holdEpoch' not in body)
 
+    def main_holds(self, pane):
+        """States of the main agent's live holds on this pane. The caller holds the record lock."""
+        return [item['state'] for item in self.records.values()
+                if item['state'] != 'retired' and item['identity'][0] == pane and item['agent'] is None]
+
     def advance_hold(self, item):
         # Use the same main-agent rule as screen_reply. The caller holds the record lock.
         if item['agent'] is None:
@@ -880,6 +885,25 @@ pending = Pending()
 _reserved_panes = ContextVar('ask_bridge_reserved_panes', default=frozenset())
 
 
+def wait_applied(entry, ready, timeout=2.0, sleep=time.sleep, clock=time.monotonic):
+    """Hold a message while Claude applies a card answer (B1739). The send still makes its own check."""
+    if entry.get('agent') != 'claude':
+        return
+    store, deadline, applying = pending, clock() + timeout, False
+    while True:  # read the holds only: a reservation here would refuse another write to this pane
+        dead = store.dead_processes(entry)
+        with store.lock:
+            store.prune(dead)
+            holds = store.main_holds(entry['id'])
+        if 'pending' in holds or clock() >= deadline:
+            return
+        # The hold ends before Claude redraws, so after one the screen must show the input box too.
+        if not holds and (not applying or ready(entry)):
+            return
+        applying = applying or bool(holds)
+        sleep(.1)
+
+
 @contextmanager
 def screen_reply(entry, *, possible_claude=False):
     """Reserve this pane during a screen write without holding the record lock."""
@@ -895,8 +919,7 @@ def screen_reply(entry, *, possible_claude=False):
     dead = store.dead_processes(entry)
     with store.lock:
         store.prune(dead)
-        holds = [item['state'] for item in store.records.values()
-                 if item['state'] != 'retired' and item['identity'][0] == pane and item['agent'] is None]
+        holds = store.main_holds(pane)
         if pane in store.screen_actions or holds:
             # With no card left to answer, wait for the hook to finish and the screen to settle.
             raise ScreenReplyBlocked(applying=bool(holds) and 'pending' not in holds)
