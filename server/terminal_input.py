@@ -2787,11 +2787,12 @@ def codex_picker_shown(screen):
         (model_picker.CODEX_ADVANCED_HEADER, model_picker.CODEX_ADVANCED_WARNING)))
 
 
-def codex_card_read(entry, run, total, *, dialog=None, frames=None):
+def codex_card_read(entry, run, total, *, dialog=None, frames=None, shot=None):
     """(menu, card) from one capture that also measures the pane width. card: the Codex model picker is on screen.
     Its card verifies only when no line is wider than the pane, and for the model list only when the scroll marks
-    agree with the installed Codex's model count. total: a list that keeps that count, so a write reads it once."""
-    frame, width = capture_with_width(entry, run)
+    agree with the installed Codex's model count. total: a list that keeps that count, so a write reads it once.
+    shot: (frame, width) of a capture the caller already made, so all of its checks read one screen (B1334)."""
+    frame, width = shot or capture_with_width(entry, run)
     if frames is not None:
         frames.append(frame)  # the same capture, for callers that also check it for a trust card (B1170)
     menu = verified_numbered_menu(entry, frame, dialog=dialog)
@@ -2815,6 +2816,8 @@ def codex_card_read(entry, run, total, *, dialog=None, frames=None):
 
 CODEX_SCREEN_CHANGED = ('Codex shows another screen than the one you acted on, so Tether did not send the key. '
                         'Check the chat or use the terminal view.')
+CODEX_TYPED_NO_ENTER = ('Tether typed the text into Codex and did not press Enter. Check the screen, then press '
+                        'Enter in the terminal.')
 CODEX_NOT_WORKING = 'Tether cannot verify that Codex is working, so it did not send Escape. Open the terminal to check.'
 
 
@@ -2828,18 +2831,32 @@ def codex_screen_note(entry):
     return f' Codex {version} may have changed this screen.' if version else ''
 
 
-def codex_screen_check(entry, screen_prompt, run=subprocess.run):
-    """Before a raw key or typed text on Codex, read the screen again (B1334). With screen_prompt (the user acted on a
-    card) the pane must still show that card's screen. Without it (the user saw the chat) the composer must verify, so
-    a queued Enter cannot confirm a dialog that opened in the meantime."""
-    styled, _, start, _ = codex_verified_capture(entry, run)
+def codex_takes_keys(entry, frame):
+    """A screen off the composer takes a raw key or typed text only when Tether reads it as one that waits for them:
+    an approval or a whole menu (B1334). Popups, the command center, the trust card and the model picker do not, and
+    neither does a screen that Tether cannot read."""
+    plain = prompt_actions.plain(frame)
+    if trust_screen(entry, frame) or codex_picker_shown(plain):
+        return False
+    if menu := verified_numbered_menu(entry, frame):
+        return not codex_model_card(menu)
+    return bool(approval(plain, agent='codex') or choice_state.codex_panel(frame))
+
+
+def codex_screen_check(entry, screen_prompt, shot):
+    """Before a raw key or typed text on Codex (B1334). shot: (frame, width) of a fresh capture. With screen_prompt
+    (the user acted on a card) the pane must still show that card's screen, and it must take keys. Without it (the
+    user saw the chat) the composer must verify, so a queued Enter cannot confirm a dialog that opened meanwhile."""
+    styled, width = shot
     if trust_screen(entry, styled):
         raise TrustCardOpen(TRUST_IN_TERMINAL)
     if screen_prompt is None:
-        if start is None:
+        if codex_composer_start(styled, width) is None:
             raise MenuChanged(CODEX_SCREEN_CHANGED + codex_screen_note(entry))
     elif screen_prompt != codex_screen_binding(entry, prompt_actions.plain(styled)):
         raise MenuChanged(CODEX_SCREEN_CHANGED)
+    elif not codex_takes_keys(entry, styled):
+        raise MenuChanged(CODEX_SCREEN_CHANGED + codex_screen_note(entry))
 
 
 def stop_codex(entry, run=subprocess.run):
@@ -2857,7 +2874,8 @@ def codex_key_check(entry, key, revision, run=subprocess.run, *, screen_prompt=N
     """A key from the chat (/key) on a Codex tab. On the model picker the only key is Cancel (Escape), bound to the
     revision of the card the user saw, on a measured capture of the whole card. A revision on another screen names a
     card that is gone. Every other key but Ctrl+C, which never confirms a choice, needs codex_screen_check."""
-    menu, card = codex_card_read(entry, run, [])
+    shot = capture_with_width(entry, run)
+    menu, card = codex_card_read(entry, run, [], shot=shot)
     if card:
         if key != 'Escape':
             raise MenuChanged(CODEX_CARD_KEYS)
@@ -2866,7 +2884,7 @@ def codex_key_check(entry, key, revision, run=subprocess.run, *, screen_prompt=N
     elif revision is not None:
         raise MenuChanged(menu_refusal(entry))
     elif key != 'C-c':
-        codex_screen_check(entry, screen_prompt, run)
+        codex_screen_check(entry, screen_prompt, shot)
 
 
 TRUST_IN_TERMINAL = 'Codex asks to trust a folder. Choose Trust in the terminal: Tether does not answer it. Nothing was sent.'
@@ -4110,8 +4128,10 @@ def live_status(entry, run=subprocess.run, *, on_screen=None, read_only=False):
         # A trust card takes no raw key. A composer screen needs no binding, and its clock would break one.
         if (card and not card.get('trust') and not trust_screen(entry, styled_screen)
                 and not parse_screen(codex_composer_ready, screen)):
-            if binding := codex_screen_binding(entry, screen):
+            if codex_takes_keys(entry, styled_screen) and (binding := codex_screen_binding(entry, screen)):
                 card['screenPrompt'] = binding
+            else:  # no key button; a verified /model card keeps Cancel, which its menu revision binds
+                card['screenKeys'] = ['Escape'] if codex_model_card(card) and card.get('menu_verified') else []
     if not read_only:
         try:
             fallback_recorder.observe(entry, status, styled_screen)
@@ -4715,16 +4735,21 @@ def codex_composer_row(lines, width=None):
     return start if codex_input_box(lines, start, end) else None
 
 
+def codex_composer_start(styled, width):
+    """The composer row that codex_composer_row verified with the frame bound to the measured pane width, or None."""
+    lines = ANSI_SGR.sub('', styled).splitlines()
+    start = codex_composer_row(lines, width)
+    if start is not None and width is None and codex_frame_state(lines, start):
+        return None
+    return start
+
+
 def codex_verified_capture(entry, run=subprocess.run):
     """One fresh capture for a Codex key path (B1323): (styled, lines, start, width). start is the composer row that
     codex_composer_row verified with the frame bound to the pane width of this same capture, or None. A frame
     without a measured width is None too: no key may rest on rules whose width nobody checked."""
     styled, width = capture_with_width(entry, run)
-    lines = ANSI_SGR.sub('', styled).splitlines()
-    start = codex_composer_row(lines, width)
-    if start is not None and width is None and codex_frame_state(lines, start):
-        start = None
-    return styled, lines, start, width
+    return styled, ANSI_SGR.sub('', styled).splitlines(), codex_composer_start(styled, width), width
 
 
 def codex_composer_ready(plain_screen):
@@ -7235,16 +7260,20 @@ def type_text(entry, text, enter=False, run=subprocess.run, login_url=None, slee
                 antigravity_type_enter_text(text)
             require_antigravity_type_screen(entry, run, enter=enter)
         if entry['agent'] == 'codex':
-            refuse_trust_screen(entry, run)
-            if codex_card_read(entry, run, [])[1]:  # "s" and Enter on an effort list would choose it (B1337)
+            shot = capture_with_width(entry, run)
+            if trust_screen(entry, shot[0]):
+                refuse_trust_screen(entry, run)
+            if codex_card_read(entry, run, [], shot=shot)[1]:  # "s" and Enter on an effort list chooses it (B1337)
                 raise MenuChanged(CODEX_CARD_KEYS)
-            codex_screen_check(entry, screen_prompt, run)
+            codex_screen_check(entry, screen_prompt, shot)
         run([paths.TMUX, 'send-keys', '-t', entry['id'], '-l', '--', text], check=True, capture_output=True, timeout=5)
         if enter:
             if entry['agent'] == 'antigravity':
                 antigravity_typed(entry, text, run, sleep)  # B1415 r2 #2: the last capture before Enter
-            elif entry['agent'] == 'codex' and screen_prompt is None:
-                codex_screen_check(entry, None, run)  # a dialog that opened while Tether typed takes no Enter
+            elif entry['agent'] == 'codex':
+                # A key in the text can answer a menu at once, and Codex draws a draft in forms that no check here
+                # reads, so no Enter is safe to send after typed text (B1334).
+                raise MenuChanged(CODEX_TYPED_NO_ENTER)
             run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
         return
     verify(entry, run)

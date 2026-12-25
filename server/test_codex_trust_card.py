@@ -387,9 +387,9 @@ class TypedTextTests(unittest.TestCase):
         screen = (FIXTURES / 'codex_0.177.3_approval' / 'approval-120.ansi').read_text()
         bound = terminal.codex_screen_binding(ENTRY, terminal.prompt_actions.plain(screen))
         with patch.object(terminal, 'capture', return_value=screen), patch.object(terminal, 'verify'):
-            terminal.type_text(ENTRY, 'hi', enter=True, run=lambda command, **kwargs: sent.append(command[-1]),
+            terminal.type_text(ENTRY, 'hi', run=lambda command, **kwargs: sent.append(command[-1]),
                                screen_prompt=bound)
-        self.assertEqual(sent, ['hi', 'Enter'])
+        self.assertEqual(sent, ['hi'])
 
     def test_the_list_picker_never_presses_a_key_on_the_card(self):
         # Third input of the same kind: read_picker sees the card as a plain numbered list, and /mobile/api/pick

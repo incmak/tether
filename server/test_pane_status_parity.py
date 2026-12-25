@@ -205,7 +205,9 @@ def fingerprints():
                                                    # them.
                                                    'antigravity_1.6.4_command',
                                                    # B159's usage-limit menus: test_usage_limit_menu checks them.
-                                                   'claude_2.1.358_usage_limit'))
+                                                   'claude_2.1.358_usage_limit',
+                                                   # B1334's /permissions menu: test_codex_key_binding checks it.
+                                                   'codex_0.177.3_permissions'))
     for path in fixtures:
         # B1175's composer capture postdates the baseline. test_wrapped_draft checks its cursor.
         if path.relative_to(FIXTURES).as_posix() == 'claude_2.1.337_input_draft/task-stop.ansi':
@@ -276,6 +278,7 @@ def fingerprints():
                         for card in (status.get('approval'), status.get('attention')):
                             if card:
                                 card.pop('screenPrompt', None)
+                                card.pop('screenKeys', None)
                 observed['status'][agent] = statuses
         canonical = json.dumps(observed, sort_keys=True, separators=(',', ':'))
         yield str(path.relative_to(FIXTURES)), hashlib.sha256(canonical.encode()).hexdigest()

@@ -497,7 +497,7 @@ function updateAttention(value) {
   ].filter(Boolean).join(' ');
   const claude = agent === 'claude';
   const loginCode = claude && value.login?.code && value.login.url;
-  document.querySelector('#attention-type').style.display = info || (claude && !loginCode) || codexModelCard(value) ? 'none' : '';
+  document.querySelector('#attention-type').style.display = info || (claude && !loginCode) || codexModelCard(value) || noScreenKeys(value) ? 'none' : '';
   document.querySelector('#attention-keys').style.display = info ? 'none' : '';
   if (wasHidden || atBottom) text.scrollTop = text.scrollHeight;
   // A one-choice question the server verified (menu_verified holds its revision) reads as a chat card with tappable options.

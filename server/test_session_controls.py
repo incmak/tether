@@ -1859,11 +1859,12 @@ class AttentionTests(unittest.TestCase):
                     terminal.type_text(self.CLAUDE, 'my answer', enter=enter, run=run)
             codex = dict(self.CLAUDE, agent='codex')
             terminal.type_text(codex, 'my answer', run=run)
-            terminal.type_text(codex, 'my answer', enter=True, run=run)
+            with self.assertRaisesRegex(terminal.MenuChanged, 'did not press Enter'):  # B1334
+                terminal.type_text(codex, 'my answer', enter=True, run=run)
             for bad in ('', 'x' * 501, 'a\x1bb', None):
                 with self.assertRaises(ValueError):
                     terminal.type_text(self.CLAUDE, bad, run=run)
-        self.assertEqual(sent, [['%a', '-l', '--', 'my answer'], ['%a', '-l', '--', 'my answer'], ['%a', 'Enter']])
+        self.assertEqual(sent, [['%a', '-l', '--', 'my answer'], ['%a', '-l', '--', 'my answer']])
 
 
 class PanelAndProgramTests(unittest.TestCase):

@@ -529,6 +529,17 @@ def review_menu(review, questions, identity):
             'menu_identity': identity}
 
 
+CODEX_PANEL_HINTS = (('enter select', 'esc back'), ('enter open', 'esc back'), ('tab / ↑ ↓ move', 'enter select', 'esc close'))
+
+
+def codex_panel(frame):
+    """A Codex menu read whole: its heading, its rows, one cursor row and a footer Codex draws under menus. It takes
+    keys (B1334). It is not enough to offer one-tap answers: codex_numbered_menu and numbered_prompt do that."""
+    found = _read(frame, 'codex')
+    return bool(found and tuple(found['choice']['hints']) in CODEX_PANEL_HINTS
+                and any(item.get('selected') for item in found['choice']['items']))
+
+
 def numbered_prompt(frame, agent):
     """Read complete prompt content for alerts, independently of the authority to answer."""
     if agent == 'claude':

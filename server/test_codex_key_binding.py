@@ -11,7 +11,7 @@ ENTRY = {'id': '%1', 'agent': 'codex'}
 
 
 def frame(folder, name):
-    return (FIXTURES / folder / f'{name}.ansi').read_text(), int(name.rsplit('-', 1)[1])
+    return (FIXTURES / folder / f'{name}.ansi').read_text(), int(name.replace('_', '-').rsplit('-', 1)[1])
 
 
 class Pane:
@@ -73,16 +73,33 @@ class CodexKeyBindingTests(unittest.TestCase):
             terminal.stop_codex(ENTRY, pane)
         self.assertEqual(pane.keys, ['Escape'])
 
-    def test_typed_text_sends_no_enter_into_a_dialog(self):
+    def test_typed_text_is_never_followed_by_enter(self):
         pane = Pane(self.approval[0])
         with self.assertRaises(terminal.MenuChanged):
             terminal.type_text(ENTRY, 'y', enter=True, run=pane)
         self.assertEqual(pane.keys, [])
-        # The dialog opens between the text and Enter.
-        pane = Pane(self.idle[0], self.idle[0], self.idle[0], self.approval[0])
-        with self.assertRaises(terminal.MenuChanged):
-            terminal.type_text(ENTRY, 'hi', enter=True, run=pane)
-        self.assertEqual(pane.keys, ['hi'])
+        # On a card, "y" answers at once and Enter would hit whatever comes next.
+        for screen, prompt in ((self.approval[0], self.bound(self.approval[0])), (self.idle[0], None)):
+            pane = Pane(screen)
+            with self.subTest(prompt=prompt), self.assertRaisesRegex(terminal.MenuChanged, 'did not press Enter'):
+                terminal.type_text(ENTRY, 'y', enter=True, run=pane, screen_prompt=prompt)
+            self.assertEqual(pane.keys, ['y'])
+
+    def test_a_screen_tether_cannot_read_takes_no_key_even_when_bound(self):
+        for folder, name in (('codex_0.172.0_command_center', 'all_120'), ('codex_0.177.3_no_hint', 'menu-120'),
+                             ('codex_0.177.3_no_hint', 'tall-status-60'), ('codex_0.170.0_narrow_menus', 'update-18'),
+                             ('codex_0.177.3_composer', 'model-menu-120')):
+            screen = frame(folder, name)
+            for key in ('Enter', 'y'):
+                pane = Pane(screen)
+                with self.subTest(name=name, key=key), self.assertRaises(terminal.MenuChanged):
+                    terminal.codex_key_check(ENTRY, key, None, pane, screen_prompt=self.bound(screen))
+
+    def test_a_menu_read_whole_takes_its_bound_key(self):
+        for folder, name in (('codex_0.180.0_plan_mode', 'picker-scope-120'), ('codex_0.177.3_permissions', 'menu-120')):
+            screen = frame(folder, name)
+            with self.subTest(folder):
+                terminal.codex_key_check(ENTRY, 'Down', None, Pane(screen), screen_prompt=self.bound(screen))
 
     def test_typed_text_never_reaches_a_model_card(self):
         for width in (120, 60):
