@@ -368,7 +368,7 @@ export interface ChatData {
   sleeping?: Sleeping | null  // a sleeping tab: the history comes from the transcript and takes no input until Wake
 }
 // free: Claude's own-answer row ("Type something."). The answer goes in the message box, not a tap.
-export interface Choice { id: number; text: string; detail?: string; selected?: boolean; free?: boolean; preview?: string; kind?: 'option' | 'free' | 'chat' }
+export interface Choice { id: number; text: string; detail?: string; selected?: boolean; free?: boolean; placeholder?: string; preview?: string; kind?: 'option' | 'free' | 'chat' }
 export interface ScreenBinding { screenPrompt?: string; screenKeys?: string[] }
 export const screenKeysFor = (agent: Agent, card?: ScreenBinding | null) =>
   agent === 'claude' ? (card?.screenPrompt && card.screenKeys || []) : card?.screenKeys

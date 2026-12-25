@@ -12,9 +12,9 @@ from v2.chats import Chats
 from v2.codec import Obj
 from v2.facts import EMPTY, Ask, Facts
 from v2.store import Store
-from v2.types import (Account, Act, Action, Agent, Asleep, Controls, Fact, Held, Idle, Known, Model, Need, Post, Run, Tab,
+from v2.types import (Account, Act, Action, Agent, Asleep, Controls, Fact, Held, Idle, Known, Model, Post, Run, Tab,
                       Turn, Unknown, Unsupported, Waiting, Working)
-from v2.v1 import FAULTS, V1, Entry
+from v2.v1 import FAULTS, V1, Entry, need
 
 T = TypeVar('T')
 log = logging.getLogger(__name__)
@@ -66,7 +66,7 @@ class Tabs:
         self._panes: dict[str, Pane] = {}
         self._groups: Mapping[str, str] = {}
         self._groups_read = 0.0
-        self._needs: Mapping[tuple[str, str], Need] = {}
+        self._needs: Mapping[tuple[str, str], Obj] = {}
         self._said: dict[tuple[str, str], str] = {}     # the last problem in the log, by pane and source
 
     def step(self) -> None:
@@ -169,6 +169,7 @@ class Tabs:
         if watched or self._due(pane, 'folder', OTHERS, now):
             pane.folder = self._try(tab.id, 'folder', lambda: self._v1.folder(tab), lambda _: pane.folder or tab.cwd)
         old, controls = self._store.get(key), _no_controls(NO_AGENT)
+        ask = self._needs.get((tab.id, tab.thread)) or self._needs.get((tab.id, ''))
         held: Fact[tuple[Held, ...]] = Known((), 0.0)
         if tab.agent != 'shell':
             self._read_screen(pane, watched, now)
@@ -177,9 +178,9 @@ class Tabs:
             controls = replace(controls, mode=_steady(old.controls.mode, controls.mode))
             held = _steady(old.held, held)
         self._store.put(key, Tab(
-            id=tab.id, thread=tab.thread, agent=tab.agent, version=tab.version, account=tab.account, name=tab.name,
+            id=tab.id, thread=tab.thread, agent=tab.agent, account=tab.account, name=tab.name, icon=tab.icon,
             project=tab.project, group=self._groups.get(tab.group, ''), order=tab.order, folder=pane.folder, turn=pane.turn,
-            need=self._needs.get((tab.id, tab.thread)) or self._needs.get((tab.id, '')), controls=controls, context=NO_AGENT if tab.agent == 'shell' else facts.context, held=held, runs=pane.runs,
+            need=need(ask, tab.thread) if ask else None, controls=controls, context=NO_AGENT if tab.agent == 'shell' else facts.context, held=held, runs=pane.runs,
             send=self._send(tab, pane.turn), stop=self._stop(tab, pane.turn)))
 
     def _read_screen(self, pane: Pane, watched: bool, now: float) -> None:
@@ -234,7 +235,8 @@ class Tabs:
             return Unsupported('This Antigravity tab uses the structured (ACP) channel. Write to it in v1.')
         if not tab.writable:
             return Unsupported('Tether cannot write to this tab.')
-        return Post('/mobile/api/message', self._v1.target(tab))
+        # No hold epoch, as in v1's page: it binds answers and keys. With it, the first message after an answer was refused.
+        return Post('/mobile/api/message', {'session': tab.id, 'thread': tab.thread or None})
 
     def _stop(self, tab: Entry, turn: Turn) -> Act:
         if tab.agent == 'shell':

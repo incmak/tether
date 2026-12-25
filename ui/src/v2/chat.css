@@ -1,82 +1,102 @@
-/* The timeline. One scrolling box; code, tables and diffs scroll inside their own. */
-.chat { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; height: 100%; }
-.scroll { flex: 1; min-height: 0; overflow: hidden auto; overflow-anchor: none; overscroll-behavior: contain; outline-offset: -2px; }
-.rows { max-width: 792px; margin: 0 auto; padding: var(--s2) var(--s4) var(--s6); overflow-wrap: anywhere; }
-.rows .plain { white-space: pre-wrap; }
-.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--s2); min-height: var(--target); }
-.chat-empty { margin: auto; padding: var(--s6) var(--s4); text-align: center; }
-.late { animation: late 300ms step-end; }
-@keyframes late { from { opacity: 0; } }
-.to-end { position: absolute; right: max(var(--s3), calc(50% - 380px)); bottom: var(--s3); display: flex; align-items: center; justify-content: center; gap: var(--s2); min-width: var(--target); padding: 0 var(--s2); border-radius: 22px; box-shadow: 0 2px 8px rgb(0 0 0 / .16); }
-.run-head { display: flex; align-items: center; gap: var(--s2); padding-right: var(--s4); border-bottom: 1px solid var(--line); }
-.run-head button { display: flex; flex: none; align-items: center; gap: var(--s1); padding-left: var(--s2); }
+/* The chat: its head, and the timeline. Code, tables and diffs scroll inside their own boxes. */
+.head { display: flex; align-items: flex-start; flex: none; padding: 8px 8px 4px; touch-action: pan-y; user-select: none; -webkit-user-select: none; }
+.head .title { display: grid; flex: 1; justify-content: stretch; gap: 2px; min-width: 0; padding: 4px; text-align: left; }
+.head .title span { font-weight: 400; }
+.head h1 { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-size: 18px; line-height: 23px; overflow-wrap: anywhere; }
+.body { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; }
+/* In the light theme --s2 is for the white panel. On the ground nobody would see it. */
+.chat { --s2: light-dark(#cedacf, #2b3a32); position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.chat .scroll { overflow-anchor: none; mask-image: linear-gradient(transparent 8px, #000 24px); }
+.rows { max-width: 808px; margin: 0 auto; padding: 16px 24px 4px; overflow-wrap: anywhere; }
+.plain { white-space: pre-wrap; }
+.older { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; min-height: 48px; }
+.chat-empty { margin: auto; padding: 24px; text-align: center; }
+.to-end { position: absolute; right: max(16px, calc(50% - 380px)); bottom: 12px; border-radius: 24px; background: var(--s3); }
 
 /* Messages */
-.say { position: relative; margin: var(--s4) 0 var(--s6); font-size: var(--chat-text); outline-offset: 4px; }
+.say { position: relative; margin: 16px 0 20px; font-size: var(--chat-text); line-height: 1.57; outline-offset: 4px; }
 .say:focus:not(:focus-visible) { outline: none; }
-.say.agent { font: var(--chat-text)/1.6 var(--serif); }
-.say.you, .say.other { width: fit-content; max-width: min(85%, 640px); padding: 10px 14px; border-radius: var(--sheet); background: var(--bubble); }
+.say.you, .say.other { width: fit-content; max-width: 86%; padding: 12px 18px; border-radius: 22px 22px 6px; background: var(--s2); }
 .say.you { margin-left: auto; }
-.say.other { background: none; border: 1px solid var(--line); }
-.say footer { position: absolute; top: 100%; z-index: 1; display: flex; align-items: center; font-family: var(--sans); background: var(--bg); opacity: 0; pointer-events: none; }
-.say.agent footer { left: 0; margin-top: calc(-1 * var(--s1)); }
+.say.other { border-radius: 22px 22px 22px 6px; }
+.say footer { position: absolute; top: 100%; z-index: 1; display: flex; align-items: center; border-radius: 14px; background: var(--base, var(--ground)); opacity: 0; pointer-events: none; }
+.say.agent footer { left: 0; margin-top: -4px; }
 .say.you footer { right: 0; }
 .say:focus-within footer { opacity: 1; pointer-events: auto; }
+/* The newest answer always shows its copy button: on a phone nothing else says that a tap brings it. */
+.rows > .say.agent:nth-last-child(1 of .say) { margin-bottom: 48px; }
+.rows > .say.agent:nth-last-child(1 of .say) footer { opacity: 1; pointer-events: auto; }
 @media (hover: hover) { .say:hover footer { opacity: 1; pointer-events: auto; } }
-.copy { display: inline-flex; align-items: center; justify-content: center; gap: var(--s1); min-width: var(--target); padding: 0 var(--s1); color: var(--muted); }
+.copy { padding: 0 4px; color: var(--dim); }
+.copy svg { width: 18px; height: 18px; }
 
-/* Lines that open: tools, thoughts, notes */
-.fold { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; align-items: center; gap: var(--s2); width: 100%; margin: 0 calc(-1 * var(--s2)); padding: 0 var(--s2); text-align: left; font-size: 14px; }
-.fold { width: calc(100% + 2 * var(--s2)); }
-.fold > svg { color: var(--muted); transition: rotate 120ms; }
-.fold[aria-expanded="true"] > svg { rotate: 90deg; }
-.fold b { font-weight: 600; }
-.fold-end { max-width: 45vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
-.error > .fold-end { color: var(--error); }
-.attention > .fold-end { color: var(--attention-ink); }
-.fold.loud { color: var(--text); }
-.group { margin-left: 7px; padding-left: var(--s4); border-left: 1px solid var(--line); }
-.to-run { margin-left: var(--s3); color: var(--accent-ink); }
-.note { padding: var(--s1) 0; }
-.spin { display: inline-block; width: 10px; height: 10px; margin-right: 6px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin 900ms linear infinite; }
-@keyframes spin { to { rotate: 1turn; } }
-@media (max-width: 599px) {
-  .fold.loud > .fold-end { grid-area: 2 / 2; max-width: none; padding-bottom: 6px; }
-  .fold.loud { padding-top: 6px; }
-}
+/* Lines that open: tools, thoughts, notes. The arrow stands after the words. */
+button.fold { justify-content: flex-start; width: calc(100% + 16px); margin: 0 -8px; padding: 0 8px; text-align: left; font: 400 16px/22px var(--sans); }
+.fold > svg { width: 18px; height: 18px; color: var(--dim); transition: rotate 140ms; }
+.fold[aria-expanded="true"] > svg { rotate: 180deg; }
+.fold-text { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; min-width: 0; padding: 6px 0; }
+.fold-text .small { color: var(--dim); }
+.fold.error .fold-text .small { color: var(--bad); }
+.fold.wraps .clip { white-space: normal; }
+.fold:not(.error, .attention) { color: var(--dim); }
+.to-run { margin-left: -16px; color: var(--go); }
+.note { padding: 8px 0; }
+/* A line has air of its own, so it needs less between it and the text. */
+.say + div { margin-top: -8px; }
+div + .say { margin-top: 8px; }
+.now { display: flex; align-items: center; gap: 10px; min-height: 48px; line-height: 22px; }
 
 /* Tool detail */
-.detail { min-height: 64px; padding: var(--s1) 0 var(--s4) var(--s6); }
-.detail pre { max-height: 360px; overflow: auto; padding: var(--s3); border: 1px solid var(--line); border-radius: var(--radius); background: var(--sidebar); font: 13px/1.55 var(--mono); tab-size: 4; overflow-wrap: normal; }
+.detail { padding: 0 0 12px; }
+.call .detail { min-height: 64px; }
+.detail pre, .code pre { overflow: auto; padding: 14px 16px; border-radius: 18px; background: var(--s2); font-size: 14px; line-height: 22px; tab-size: 4; overflow-wrap: normal; }
+.detail pre { max-height: 360px; }
 .part header { display: flex; align-items: center; justify-content: space-between; }
 .part:first-child pre { white-space: pre-wrap; overflow-wrap: anywhere; }
-.diff { padding: var(--s2) 0 !important; }
-.diff span { display: block; width: max-content; min-width: 100%; padding: 0 var(--s3); }
-.added { background: color-mix(in srgb, var(--done) 16%, transparent); }
-.gone { background: color-mix(in srgb, var(--error) 14%, transparent); }
-.hunk { color: var(--pin); }
-.pictures { display: flex; flex-wrap: wrap; gap: var(--s2); padding: var(--s1) 0; }
-.pictures img { display: block; width: 104px; height: 104px; object-fit: cover; border: 1px solid var(--line); border-radius: var(--radius); background: var(--sidebar); }
+.detail .diff { padding: 10px 0; }
+.diff span { display: block; width: max-content; min-width: 100%; padding: 0 16px; }
+.added { background: light-dark(#c3e2c8, #24503a); }
+.gone { background: var(--bad-fill); }
+.hunk { color: var(--dim); }
+.pictures { display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 0; }
+.pictures img { display: block; width: 104px; height: 104px; object-fit: cover; border-radius: 18px; background: var(--s2); }
 
 /* Markdown */
-.markdown > * + * { margin-top: var(--s4); }
-.markdown :is(h1, h2, h3, h4) { font: 600 17px/1.35 var(--sans); }
-.markdown h1 { font-size: 20px; }
-.markdown > :is(h1, h2, h3, h4):not(:first-child) { margin-top: var(--s6); }
-.markdown > :is(h1, h2, h3, h4) + * { margin-top: var(--s2); }
+.markdown > * + * { margin-top: 16px; }
+.markdown :is(h1, h2) { font-size: 24px; line-height: 30px; letter-spacing: -.015em; }
+.markdown :is(h3, h4) { font-size: 18px; line-height: 24px; }
+.markdown > :is(h1, h2, h3, h4):not(:first-child) { margin-top: 28px; }
+.markdown > :is(h1, h2, h3, h4) + * { margin-top: 8px; }
 .markdown :is(ul, ol) { padding-left: 24px; }
 .markdown ul { list-style: disc; }
 .markdown ol { list-style: decimal; }
-.markdown li + li, .markdown li > * + * { margin-top: var(--s1); }
+.markdown li + li { margin-top: 12px; }
+.markdown :is(li > * + *, li > ul, li > ol, li li + li) { margin-top: 8px; }
+.markdown ul:has(> .titled) { padding-left: 0; list-style: none; }
+.markdown .titled > strong:first-child, .markdown .titled > p:first-child > strong:first-child { display: block; }
 .markdown .contains-task-list { list-style: none; padding-left: 0; }
-.markdown blockquote { margin-inline: 0; padding-left: var(--s4); border-left: 2px solid var(--line); color: var(--muted); }
-.markdown hr { border: 0; border-top: 1px solid var(--line); }
-.markdown code { font: .82em var(--mono); }
-.markdown :not(pre) > code { padding: 2px 4px; border-radius: 4px; background: var(--bubble); }
-.markdown table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; font: 14px/1.45 var(--sans); overflow-wrap: normal; }
-.markdown :is(td, th) { min-width: 7em; max-width: 24em; padding: 6px 10px; border: 1px solid var(--line); text-align: left; vertical-align: top; }
+.markdown blockquote { margin-inline: 0; padding: 12px 16px; border-radius: 18px; background: var(--plane); color: var(--dim); }
+.markdown hr { height: 8px; margin-block: 24px; border: 0; }
+.table { width: fit-content; min-width: min(460px, 100% + 32px); max-width: calc(100% + 32px); margin-inline: -16px; padding: 10px 0; overflow-x: auto; border-radius: 22px; background: var(--plane); overflow-wrap: normal; }
+.table table { width: 100%; border-spacing: 0; }
+.table :is(td, th) { min-width: 5em; max-width: 24em; padding: 8px 16px; text-align: left; vertical-align: top; line-height: 25px; }
+.table th { font-size: 15px; font-weight: 400; color: var(--dim); }
+.table td { font-variant-numeric: tabular-nums; }
+/* A column that the agent aligned to the right holds figures. The last one is the result. */
+.table [style*="right"] { text-align: right; }
+.table td[style*="right"] { font-size: 19px; color: var(--dim); white-space: nowrap; }
+.table td[style*="right"]:last-child { font-weight: 600; color: var(--ink); }
+.not-checked { display: grid; grid-template-columns: 24px minmax(0, 1fr); gap: 10px; }
+.not-checked > svg { color: var(--bad); }
+.not-checked p:first-of-type { display: inline; }
 .path { text-decoration: underline dotted; text-underline-offset: 3px; }
 .code { position: relative; }
-.code pre { overflow: auto; padding: var(--s3) var(--s4); border: 1px solid var(--line); border-radius: var(--radius); background: var(--sidebar); font: 13px/1.6 var(--mono); tab-size: 4; overflow-wrap: normal; }
 .code pre code { font: inherit; }
-.code .copy { position: absolute; top: 1px; right: 1px; background: var(--sidebar); opacity: .8; }
+.code .copy { position: absolute; top: 0; right: 0; background: var(--s2); }
+
+@media (min-width: 900px) {
+  .head { width: 100%; max-width: 808px; margin: 0 auto; padding: 16px 16px 8px 12px; }
+  .head .title { flex: 0 1 auto; margin-right: auto; padding: 4px 12px; }
+  .say { font-size: calc(var(--chat-text) + 1px); }
+  .head h1 { font-size: 22px; line-height: 28px; }
+}

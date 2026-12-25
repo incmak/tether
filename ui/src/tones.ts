@@ -8,7 +8,7 @@ const channel = (hex: string, at: number) => {
 }
 export const luminance = (hex: string) => 0.2126 * channel(hex, 1) + 0.7152 * channel(hex, 3) + 0.0722 * channel(hex, 5)
 export function contrast(one: string, two: string) {
-  const [a, b] = [luminance(one), luminance(two)].sort((x, y) => y - x)
+  const first = luminance(one), second = luminance(two), a = Math.max(first, second), b = Math.min(first, second)
   return (a + 0.05) / (b + 0.05)
 }
 /** `share` of one color over another, like color-mix(in srgb, one share%, two). Colors are #rrggbb. */

@@ -1,0 +1,106 @@
+/* The answer to a question (the panel in a chat, and the tile on Home), and the message box. */
+.low { position: relative; z-index: 3; display: flex; flex-direction: column; gap: 8px; flex: none; max-height: calc(100% - 88px); padding: 4px 8px calc(8px + var(--foot)); overflow: hidden auto; overscroll-behavior: contain; }
+/* The text and the options give way first, so the buttons that answer always stay in sight. */
+.low > *, .low > .prompt > * { flex: none; }
+.low > .prompt { display: contents; }
+.low > .prompt > :is(.prompt-text, fieldset) { flex: 0 1 auto; min-height: 47px; overflow: hidden auto; overscroll-behavior: contain; }
+.low > .prompt > fieldset { min-height: 160px; }
+.lip { display: flex; align-items: center; justify-content: space-between; min-height: 48px; padding-left: 16px; color: var(--dim); }
+.lip button { padding: 6px 8px 6px 16px; color: var(--ink); font-size: 16px; font-weight: 600; }
+.lip svg { width: 20px; height: 20px; }
+
+.prompt, .need, .prompt fieldset { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.low :is(h2, legend) { padding: 0 16px 8px; font-size: 28px; line-height: 33px; letter-spacing: -.02em; font-weight: 600; text-wrap: balance; overflow-wrap: anywhere; }
+.low legend { padding-bottom: 16px; }
+.low :is(.prompt, .need, .answers) > p, .low .notice { padding: 0 16px; }
+.prompt-text { max-height: 40dvh; overflow: auto; padding: 0 16px 20px; overflow-wrap: anywhere; mask-image: linear-gradient(#000 calc(100% - 20px), transparent); }
+.prompt-text span { display: inline-block; }
+.prompt-text .markdown :is(h1, h2, h3) { font-size: 18px; line-height: 24px; letter-spacing: 0; }
+pre.prompt-text { font-size: 16.5px; line-height: 27px; white-space: pre-wrap; }
+.tile .prompt-text { max-height: 81px; padding: 0 6px 4px; }
+.tile .prompt-step, .tile legend, .tile p { padding: 0 6px; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+
+.answers { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.answers.between { margin-bottom: 12px; }
+.answers button, .answers a { min-height: 52px; padding: 6px 12px; overflow-wrap: anywhere; }
+.answers.between button { --well: color-mix(in srgb, var(--s2) 50%, transparent); justify-content: flex-start; padding: 8px 16px; font-weight: 400; font-size: 16px; text-align: left; text-wrap: balance; }
+.answers.pair { grid-auto-columns: minmax(0, 1.7fr); grid-template-columns: minmax(0, 1fr); grid-auto-flow: column; }
+.answers.pair > :only-child { grid-column: 1 / -1; }
+.low .prompt .pair > * { min-height: 64px; font-size: 20px; }
+/* Below choices, what sends them is the one button with a surface. */
+.low .ends > :not(.main), .others > * { --well: transparent; }
+.answers.others { grid-auto-flow: column; }
+.answers.others > * { padding: 8px; font-size: 16px; }
+.answers.trio { display: flex; }
+.answers.trio > * { flex: 1 1 auto; min-width: 0; padding: 6px; font-size: 16px; }
+.act { display: grid; gap: 4px; }
+
+.opt { position: relative; display: grid; grid-template-columns: 24px minmax(0, 1fr); place-content: center stretch; align-items: center; gap: 0 14px; min-height: 60px; padding: 10px 16px; border-radius: 18px; background: var(--well); cursor: pointer; transition: background-color .14s, color .14s; }
+.opt input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+.opt b { grid-column: 2; font-size: 18px; line-height: 23px; font-weight: 600; overflow-wrap: anywhere; }
+.opt span { grid-column: 2; font-size: 15px; line-height: 20px; color: var(--dim); overflow-wrap: anywhere; }
+.opt .tick { grid-row: 1 / span 2; width: 24px; height: 24px; border-radius: 7px; box-shadow: inset 0 0 0 2px currentColor; }
+.opt [type="radio"] + .tick { border-radius: 12px; }
+.tick svg { display: block; width: 16px; height: 16px; margin: 4px; stroke-width: 3; opacity: 0; }
+.opt:has(:checked) { background: var(--pick); color: var(--pick-ink); }
+.opt:has(:checked) span { color: inherit; }
+.opt:has(:checked) svg { opacity: 1; }
+.opt:has(:focus-visible) { outline: 2px solid var(--go); outline-offset: 2px; }
+.lead .opt:has(:focus-visible) { outline-color: var(--go-ink); }
+.own input { min-height: 52px; padding: 0 16px; }
+.low .own { position: sticky; bottom: 0; box-shadow: 0 -8px 0 var(--plane); }
+.lead .own { background: var(--go-well); }
+
+.runs-line { justify-content: flex-start; padding: 6px 16px; font-weight: 400; color: var(--dim); font-size: 16px; }
+.runs-line > :last-child { width: 20px; height: 20px; margin-left: auto; }
+.composer { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.composer > p { padding: 0 16px; }
+.composer:not(:has(> :not([hidden]))) { display: none; }
+.message-box textarea { min-height: 41px; max-height: 32dvh; padding: 14px 16px 2px; resize: none; field-sizing: content; font-size: 17px; line-height: 25px; }
+.tools { display: flex; align-items: center; min-width: 0; padding: 0 4px 4px; }
+.settings { display: contents; }
+.tools .model { min-width: 0; margin-right: auto; gap: 6px; padding: 6px 4px; font-size: 16px; }
+.tools .model b { font-weight: 600; }
+.tools .model span { color: var(--dim); font-weight: 400; }
+.tools .model svg { width: 16px; height: 16px; color: var(--dim); }
+.tools .used { flex: none; padding: 6px 8px 6px 0; font-size: 15px; font-weight: 400; color: var(--dim); }
+.tools .used i { font-style: normal; }
+.tools .send, .tools .stop { border-radius: 18px; }
+.tools .stop { --well: var(--s3); }
+.tools .stop svg { width: 16px; height: 16px; }
+.files { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px 8px 0; }
+.files li { display: flex; align-items: center; max-width: 100%; padding-left: 14px; border-radius: 18px; background: var(--plane); }
+.waits { display: grid; gap: 8px; max-height: 34dvh; overflow: auto; }
+.waits li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 8px 8px 8px 16px; border-radius: 22px; background: color-mix(in srgb, var(--s2) 50%, transparent); }
+.waits p { flex: 1 1 140px; }
+.waits .message { display: -webkit-box; flex: 1 0 100%; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; white-space: pre-wrap; overflow-wrap: anywhere; }
+.waits .message + button { margin-left: auto; }
+.waits .notice { flex: 1 0 100%; padding: 0; }
+
+/* With the keyboard open there is room only for the text and what Mak types. */
+:root[data-keyboard] .low > :is(.lip, .need, .runs-line) { display: none; }
+:root[data-keyboard] .low .prompt .pair > * { min-height: 48px; }
+:root[data-keyboard] .low legend { padding-bottom: 8px; font-size: 18px; line-height: 23px; }
+@media (max-height: 400px) { :root[data-keyboard] .low { max-height: calc(100% - 68px); } }
+
+@media (max-width: 599px) { .tools .more, .tools:has(.stop) .used i, .tools:has(.wake) .used { display: none; } }
+@media (max-width: 350px) {
+  .tools .used i, .tools:has(.stop):has(.send) .used { display: none; }
+  .low :is(h2, legend) { font-size: 25px; line-height: 30px; }
+  .answers.trio > * { font-size: 15px; }
+  .low .prompt .pair > * { padding: 6px; font-size: 18px; }
+}
+@media (max-height: 680px) {
+  .opt { min-height: 52px; padding-block: 5px; }
+  .low :is(h2, legend) { padding-bottom: 8px; font-size: 22px; line-height: 27px; }
+}
+@media (min-width: 900px) {
+  .low { width: calc(100% - 32px); max-width: 760px; margin: 0 auto 16px; padding-bottom: 8px; border-radius: 28px; }
+  .tile .pair > :only-child { width: 184px; }
+  .tile .answers.pair { grid-template-columns: 108px; grid-auto-columns: 184px; }
+  /* Beside three short choices there is room for one button: Back stands above Send. */
+  .chips .answers.pair { grid-template-columns: minmax(0, 184px); grid-auto-flow: row; }
+  .chips .pair > :only-child { width: auto; }
+  .tile .options { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
+}

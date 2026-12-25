@@ -3,9 +3,8 @@ import type { Tab } from './types'
 import { draft } from './ops'
 
 const PAGES = {
-  new: 'New tab', search: 'Search', attention: 'Needs you', agents: 'Agents', backlog: 'Backlog', reminders: 'Reminders',
-  board: 'Work board', work: 'Home', factory: 'Factory', cleanup: 'Clean up', usage: 'Usage', 'spend-limits': 'Spend limits',
-  notifications: 'Notifications',
+  new: 'New tab', search: 'Search chats', files: 'Files', agents: 'Agents', backlog: 'Backlog', reminders: 'Reminders',
+  board: 'Work board', factory: 'Factory', cleanup: 'Clean up', settings: 'Settings',
 }
 export type V1Page = 'chat' | keyof typeof PAGES
 export const v1 = (page: V1Page, tab: string): string =>

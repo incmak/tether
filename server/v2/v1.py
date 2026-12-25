@@ -33,7 +33,7 @@ import terminal_input
 import write_auth
 
 from v2.codec import Obj
-from v2.types import Agent, Json, Known, Need, Post
+from v2.types import Action, Agent, Json, Known, Need, Post
 
 FAULTS = (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError, IndexError, subprocess.SubprocessError,
           sqlite3.Error, ask_bridge.LookupFailed, history.ConsumeError)
@@ -71,6 +71,7 @@ class Entry:                        # one pane from v1's list. raw goes back to 
     version: str
     account: str
     name: str
+    icon: str
     project: str
     group: str                      # stack id; V1.group_names() gives the name
     order: int
@@ -114,6 +115,24 @@ def delivered(text: str) -> str:
     return str(injected_prompts.strip_delivery_id(text)).strip() if injected_prompts.has_delivery_id(text) else ''
 
 
+def need(ask: Obj, thread: str) -> Need:
+    """`thread` = the tab's own: v1 compares it, and an alert can have none."""
+    later = ask.obj('later')
+    target: dict[str, Json] = {'session': ask.text('pane'), 'thread': thread or None, 'ask': ask.text('id')}
+
+    def act(label: str, tone: Literal['main', 'plain'], name: str, more: Mapping[str, Json]) -> Action:
+        return Action(label, tone, Post(f'/mobile/api/attention/{name}', {**target, **more}))
+    acts = (
+        act('Back to the queue', 'main', 'back', {'entry': later.text('entry')} if later.text('entry') else {}),
+        act('Handled', 'plain', 'handled', {}),
+    ) if later.raw else (
+        act('Handled', 'main', 'handled', {}),
+        act('Tomorrow', 'plain', 'snooze', {}),
+        act('Later', 'plain', 'later', {}),
+    )
+    return Need(ask.text('id'), ask.text('next'), ask.number('since') or 0.0, ask.flag('urgent'), ask.flag('opened'), bool(later.raw), acts)
+
+
 def entry(order: int, raw: object) -> Entry:
     row = Obj(sleep_state.read_entry(raw))      # a sleeping pane keeps its agent, thread and transcript under `sleeping`
     agent, label = AGENTS.get(row.text('agent'), ('shell', 'Shell'))
@@ -124,7 +143,7 @@ def entry(order: int, raw: object) -> Entry:
     return Entry(
         id=row.text('id'), agent=agent, thread=row.text('thread'),
         version='' if agent == 'shell' else str(terminal_input._agent_version(raw) or ''),
-        account='' if other else agent, name=row.text('pane_name') or row.text('agent_name') or label,
+        account='' if other else agent, name=row.text('pane_name') or row.text('agent_name') or label, icon=row.text('pane_icon'),
         project=row.text('tmux_session'), group=row.text('group'), order=order, cwd=row.text('cwd'),
         channel='acp' if row.text('agent_channel') == 'acp' else 'terminal',
         slept=row.number('slept_at') or 0.0, writable=row.flag('writable'), busy=row.flag('busy'),
@@ -189,14 +208,10 @@ class V1:
         found, _ = groups.list_layouts(subprocess.run)
         return {Obj(row).text('id'): Obj(row).text('name') for rows in found.values() for row in rows}
 
-    def needs(self) -> Mapping[tuple[str, str], Need]:
-        """The open "Needs you" asks by pane and thread. An alert without a thread stands under ''."""
-        asks = [Obj(ask) for ask in attention.STORE.waiting()]
-        return {(ask.text('pane'), ask.text('thread')): Need(
-            ask.text('id'), ask.text('next'), ask.number('since') or 0.0, ask.flag('urgent'),
-            Post('/mobile/api/attention/handled', {
-                'session': ask.text('pane'), 'thread': ask.text('thread') or None, 'ask': ask.text('id')}))
-            for ask in asks}
+    def needs(self) -> Mapping[tuple[str, str], Obj]:
+        """The open "Needs you" asks by pane and thread, also those in Later. An alert without a thread stands under ''."""
+        asks = [*map(Obj, attention.STORE.waiting()), *map(Obj, attention.STORE.later_asks())]
+        return {(ask.text('pane'), ask.text('thread')): ask for ask in asks}
 
     def capture(self, tab: Entry, styled: bool) -> str:
         return str(terminal_input.capture(tab.raw, subprocess.run, styled=styled))

@@ -1799,8 +1799,21 @@ def _card(lines, at, area, rank, now):
 
 def board_items(now=None):
     """The backlog's items as work board cards, in file order. Reads only: a read never writes the file."""
-    lines = read()['text'].split('\n')
+    global _board
+    text = read()['text']
     now = time.time() if now is None else now
+    key = text, now // 60  # an item done a week ago leaves the board with the next minute
+    saved, cards = _board
+    if saved != key:
+        cards = _board_cards(text.split('\n'), now)
+        _board = key, cards
+    return [dict(card) for card in cards]
+
+
+_board = None, ()  # the last board: ((text, minute), cards)
+
+
+def _board_cards(lines, now):
     area, cards = 'Inbox', []
     for at, line in enumerate(lines):
         heading = HEADING.fullmatch(line)
