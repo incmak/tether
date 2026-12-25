@@ -1,6 +1,6 @@
 // The box that Mak types in, and what became of the messages that left it.
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import type { KeyboardEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import type { KeyboardEvent, RefObject } from 'react'
 import { ArrowUp, Paperclip, Square, X } from 'lucide-react'
 import { cell, chatCall, press, running, tabShows } from './calls'
 import './input.css'
@@ -114,14 +114,14 @@ const Lines = ({ tab }: { tab: Tab }) => {
   </>
 }
 
-const Box = ({ tab }: { tab: Tab }) => {
+const Box = ({ tab, typingRef }: { tab: Tab; typingRef: RefObject<boolean> }) => {
   const agent = AGENT[tab.agent], { turn, stop } = tab, asleep = turn.kind === 'asleep', working = turn.kind === 'working'
   const [text, setText] = useState(() => draft.open(tab.id, tab.thread))
   const box = useRef(text)                             // the text now, also for an answer that comes later
   const [said, setSaid] = useState('')
   const { files, drop, attach } = useFiles(tab, setSaid)
   const stopName = chatCall(tab, 'stop'), stopping = running(useCall(stopName)) !== ''
-  const picker = useRef<HTMLInputElement>(null)
+  const picker = useRef<HTMLInputElement>(null), area = useRef<HTMLTextAreaElement>(null)
   const mine = useSyncExternalStore(ops.subscribe, ops.get).filter(op => op.tab === tab.id
     && (inChat(tab, op) || op.state.kind === 'refused' || op.state.kind === 'unconfirmed'))
 
@@ -156,6 +156,11 @@ const Box = ({ tab }: { tab: Tab }) => {
   }
 
   useOpened(tab.id, tab.thread)
+  useLayoutEffect(() => {
+    if (!typingRef.current) return
+    area.current?.focus()
+    area.current?.setSelectionRange(-1, -1)             // the end of the text
+  }, [typingRef])
   useEffect(() => {
     const key = (event: globalThis.KeyboardEvent) => {
       if (event.code !== 'Period' || !event.shiftKey || !(event.ctrlKey || event.metaKey)) return
@@ -188,7 +193,7 @@ const Box = ({ tab }: { tab: Tab }) => {
         <span className="clip">{file.path === '' ? `Attaching ${file.name}…` : file.name}</span>
         <button className="bare icon" aria-label={`Remove ${file.name}`} onClick={() => drop([file])}><X size={16} /></button>
       </li>)}</ul>}
-      <textarea rows={1} aria-label={`Message ${agent}`} placeholder={`Message ${agent}`} value={text} onKeyDown={onKey}
+      <textarea ref={area} onFocus={() => { typingRef.current = true }} onBlur={() => { typingRef.current = false }} rows={1} aria-label={`Message ${agent}`} placeholder={`Message ${agent}`} value={text} onKeyDown={onKey}
         onChange={event => write(event.target.value)}
         onPaste={event => { if (event.clipboardData.files.length > 0) { event.preventDefault(); void attach(Array.from(event.clipboardData.files)) } }} />
       <div className="box-actions">
@@ -204,5 +209,6 @@ const Box = ({ tab }: { tab: Tab }) => {
 }
 
 export default function Composer({ tab }: { tab: Tab }) {
-  return <Box key={tab.id} tab={tab} />
+  const typingRef = useRef(false)                         // a chat that gets its id, or a new chat, replaces the box while Mak types
+  return <Box key={tab.thread} tab={tab} typingRef={typingRef} />
 }

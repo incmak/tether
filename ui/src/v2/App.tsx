@@ -134,7 +134,7 @@ export default function App() {
         {tab.turn.kind === 'waiting' && <Boundary region="Question" tab={tab.id}><PromptCard tab={tab} waiting={tab.turn} /></Boundary>}
         {run === '' && <>
           <Boundary region="Controls" tab={tab.id}><ControlLine tab={tab} accounts={accounts} onOpen={open} /></Boundary>
-          <Boundary region="Message" tab={tab.id}><Composer key={tab.thread} tab={tab} /></Boundary>
+          <Boundary region="Message" tab={tab.id}><Composer tab={tab} /></Boundary>
         </>}
       </>}
       {sheet('model', tab.controls.scope === 'chat' ? 'Applies to this chat' : 'Model and effort', <ControlMenu tab={tab} account={accounts.get(tab.account)} />)}
