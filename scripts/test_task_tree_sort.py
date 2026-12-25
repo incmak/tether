@@ -58,6 +58,8 @@ class FakeTmux:
 
     def run(self, cmd, **kwargs):
         action = cmd[1]
+        if action == 'capture-pane':  # send reads the helper's screen first: an empty one has no usage-limit menu
+            return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
         if action == 'display-message':
             if cmd[3] == '-t':
                 pane = cmd[4]
