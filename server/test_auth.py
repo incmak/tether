@@ -1,4 +1,5 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import errno
 import http.client
 import json
 import os
@@ -51,6 +52,88 @@ class LoginContrastTests(unittest.TestCase):
                     low, high = sorted((luminance(foreground), luminance(background)))
                     ratio = (high + 0.05) / (low + 0.05)
                     self.assertGreaterEqual(ratio, 4.5, f'{foreground} on {background} is {ratio:.2f}:1')
+
+
+class TokenFileTests(unittest.TestCase):
+    """B1025: only a missing token file gets a new token; a new token signs out every device."""
+
+    def setUp(self):
+        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        self.path = self.folder / 'token'
+        self.enterContext(mock.patch.object(auth, 'TOKEN_FILE', self.path))
+        self.enterContext(mock.patch.object(auth, '_token', [None, '']))
+
+    def assert_refused_and_kept(self, content):
+        with self.assertRaises(auth.TokenFileError) as error:
+            auth.token()
+        self.assertIn(str(self.path), str(error.exception))
+        self.assertEqual(self.path.read_bytes(), content)
+
+    def test_an_unusable_file_is_refused_and_kept(self):
+        for content in (b'', b' \n', b'\xff\xfe'):
+            with self.subTest(content=content):
+                self.path.write_bytes(content)
+                self.assert_refused_and_kept(content)
+
+    def test_a_read_or_stat_error_keeps_the_token(self):
+        for method, code in (('read_text', errno.EIO), ('read_text', errno.EMFILE), ('stat', errno.EACCES)):
+            with self.subTest(method=method, code=code):
+                self.path.write_text('kept\n')
+                auth._token[:] = [None, '']
+                real = getattr(Path, method)
+
+                def fail(path, *args, **kwargs):
+                    if path == self.path:
+                        raise OSError(code, os.strerror(code))
+                    return real(path, *args, **kwargs)
+
+                with mock.patch.object(Path, method, fail), self.assertRaises(auth.TokenFileError):
+                    auth.token()
+                self.assertEqual(auth.token(), 'kept')
+
+    def test_a_token_written_after_an_empty_read_is_used_with_the_same_time(self):
+        self.path.write_text('')
+        stamp = self.path.stat().st_mtime_ns
+        self.assert_refused_and_kept(b'')
+        self.path.write_text('late\n')
+        os.utime(self.path, ns=(stamp, stamp))
+        self.assertEqual(auth.token(), 'late')
+
+    def test_first_calls_at_the_same_time_get_one_token(self):
+        start, values = threading.Barrier(8), []
+
+        def read():
+            start.wait()
+            values.append(auth.token())
+
+        threads = [threading.Thread(target=read) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(values, [self.path.read_text().strip()] * 8)
+        self.assertEqual(sorted(path.name for path in self.folder.iterdir()), ['token', 'token.lock'])
+
+    def test_a_token_another_process_publishes_first_wins(self):
+        def lose(source, target):
+            self.path.write_text('winner\n')
+            raise FileExistsError(errno.EEXIST, 'exists')
+
+        with mock.patch.object(auth.os, 'link', lose):
+            self.assertEqual(auth.token(), 'winner')
+        self.assertEqual(self.path.read_text(), 'winner\n')
+
+    def test_a_file_system_without_hard_links_still_gets_an_owner_only_token(self):
+        with mock.patch.object(auth.os, 'link', side_effect=OSError(errno.EPERM, 'no links')):
+            value = auth.token()
+        self.assertEqual(self.path.read_text(), value + '\n')
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+
+    def test_a_failed_write_leaves_no_file(self):
+        with mock.patch.object(auth.os, 'fsync', side_effect=OSError(errno.ENOSPC, 'full')), \
+                self.assertRaises(OSError):
+            auth.token()
+        self.assertEqual([path.name for path in self.folder.iterdir()], ['token.lock'])
 
 
 class AuthTests(unittest.TestCase):
