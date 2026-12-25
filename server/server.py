@@ -250,12 +250,6 @@ def live_ancestors(host):
         return "'none'"
     return ' '.join(['https://%s http://%s:%d https://%s:%d' % (name, name, MAIN_PORT, name, MAIN_PORT)] + prefs_sync.host_origins())
 SEND_LOCK = send_timing.SendLock()
-v2_mount = None  # Tether v2 (server/v2): these four hooks are all that v1 knows about it. TETHER_V2=0 turns it off.
-if os.environ.get('TETHER_V2') != '0':
-    try:
-        from v2 import mount as v2_mount
-    except Exception:  # noqa: BLE001 - v2 must never stop v1
-        logging.getLogger(__name__).exception('Tether v2 did not load')
 SEND_FINISH = 10  # seconds a stop waits for a send; Antigravity's check after Enter alone takes up to 4
 side_question.SEND_LOCK = SEND_LOCK  # the copy key waits for a message that Tether types
 WATCHING = {}
@@ -5106,7 +5100,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == mac_browser.PREFIX + 'connect':
             mac_browser.upgrade(self)
             return
-        if v2_mount and v2_mount.get(self, path):
+        if path in ('/chat/v2', '/mobile/ui') or path.startswith('/chat/v2/'):  # old addresses of the removed v2 page
+            query = urlsplit(self.path).query  # ?session= opens the same chat
+            self.send_response(302)
+            self.send_header('Location', '/chat/' + ('?' + query if query else ''))
+            self.send_header('Content-Length', '0')
+            self.end_headers()
             return
         if path in ('/chat', '/', '/mobile', '/mobile/'):  # old home-screen icons open /mobile/: send them to the new UI
             self.send_response(301)
@@ -5211,6 +5210,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, dict(used, servers=found, previews=dev_previews.PREVIEWS.state()))
             elif path == '/mobile/api/host':
                 self.respond(200, {'name': socket.gethostname().split('.')[0], 'resources': host_stats.enabled(), 'terminal': TTYD_PORT > 0, 'office': office_addon.enabled()})
+            elif path == '/mobile/api/v2/health':  # an open v2 page sees another shape and offers Reload, which lands on /chat/
+                self.respond(200, {'ok': True, 'value': {'shape': 'closed'}})
             elif path == '/mobile/api/office/copy':
                 if not office_addon.enabled():
                     self.respond(404, {'error': 'The Office editor add-on is not installed.', 'code': 'office-off'})
@@ -5711,8 +5712,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.close_connection = True
                     self.respond(403, {'error': 'Reload the page and try again.'})
             return
-        if v2_mount and v2_mount.handles(self.path):
-            v2_mount.post(self)
+        if self.path == '/mobile/ui':  # the version switch of an old open page: it changes nothing
+            self.close_connection = True  # the body is not read
+            self.send_response(303)
+            self.send_header('Location', '/chat/')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
             return
         if self.path != host_actions.PATH and self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (sleep_tabs.PATH, factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', ask_bridge.ANSWER_PATH, '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
                          '/mobile/api/input-draft', '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not roles.handles(self.path) and not agent_catalog.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not optimizations.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not saved_layouts.handles(self.path) and not friday_think.handles(self.path) and not watches.handles(self.path) and not outcomes_api.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not urgent_call_api.handles(self.path) and not command_history.handles(self.path) and not factory_goals.handles(self.path) and not approval_rules.handles(self.path) and not command_router.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH, write_auth.RECORD_PATH):
@@ -7635,24 +7640,10 @@ if __name__ == '__main__':
         watch_runner.stop()  # first: its thread can wait for the lock that finish_send keeps
         watched = time.monotonic() - started
         finish_send()
-        if v2_mount:
-            v2_mount.stop()
         print(f'Stop: watches {watched:.1f} s, all sends done at {time.monotonic() - started:.1f} s', flush=True)
 
     parser_store.install_sigterm_flush((coordinator.FEED.parser_store, REVIEW_PARSERS), cleanup=stop_sends)
     watch_runner.start()
-    if v2_mount:
-        try:
-            v2_mount.start(v2_mount.Ports(
-                sessions=sessions, choose=lambda pane: choose(pane, allow_stale=False), shared_status=shared_status,
-                fresh_status=fresh_status, tab_folder=tab_folder,
-                left_text=lambda config, state: _settled_input_draft(config, state, subprocess.run),
-                screen_write=screen_write, check_tab_write=_check_tab_write,
-                submit=lambda text, config: submit_locked(text, config, user=True, exact=True),
-                send_lock=SEND_LOCK, watch=watch_chat))
-        except Exception:  # noqa: BLE001 - v2 must never stop v1
-            logging.getLogger(__name__).exception('Tether v2 did not start')
-            v2_mount = None
     task_sources.start()
     threading.Thread(target=tmux_names.watch, daemon=True).start()  # tmux renames flow back into pane names
     threading.Thread(target=watch_auto_resume, daemon=True).start()
