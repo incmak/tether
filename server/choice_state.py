@@ -877,6 +877,50 @@ def ask_review(frame):
 CODEX_MAX_ROWS = 8  # MAX_POPUP_ROWS in codex-rs tui/src/bottom_pane/popup_consts.rs
 
 
+# Codex numbers rows 1 to 9. From row 10 it draws blanks in place of "10. ", so the name starts in column 6 (B1717).
+# A wrapped or disabled row looks the same, so such a line is a model row only when the catalog confirms it.
+CODEX_ROW_NUMBER = re.compile(r'[› ] (\d+)\. ')
+CODEX_UNNUMBERED = re.compile(r'([› ]) {5}(\S.*)')
+
+
+def codex_drawn_names(name):
+    """The names Codex may draw for a catalog display name: as it is, and as 0.180.0 formats a GPT name, for example
+    "GPT-6.1-Sol" as "GPT-6.1 Sol" (format_model_display_name in codex-rs tui/src/model_catalog.rs)."""
+    if name.lower() == 'gpt-reserve':
+        return {name, 'Luna Reserve'}
+    head, space, rest = name.partition(' ')
+    prefix, _, remainder = head.partition('-')
+    if prefix.lower() != 'gpt' or not remainder:
+        return {name}
+    first, *segments = remainder.split('-')
+    joiner = ' ' if first[:1].isdigit() else '-'
+    drawn = 'GPT-' + first + ''.join(
+        joiner + ('OAI' if part.lower() == 'oai' else part[:1].upper() + part[1:]) for part in segments)
+    return {name, drawn + space + rest}
+
+
+def codex_number_rows(lines, names):
+    """Write the numbers back into the model rows that Codex draws with blanks. names holds, for each model in Codex's
+    catalog order, the names Codex may draw for it. A row gets the number of the catalog position its name is at: the
+    one after the row above, or else its only position. Any other row stays as drawn, and then the list does not
+    verify. Numbering keeps each row's width."""
+    out, number = [], 0
+    for line in lines:
+        if match := CODEX_ROW_NUMBER.match(line):
+            number = int(match[1])
+        elif match := CODEX_UNNUMBERED.fullmatch(line.rstrip()):
+            name = re.split(r'\s{2,}', match[2])[0].removesuffix(' (current)')
+            found = [position for position, drawn in enumerate(names, 1) if name in drawn]
+            wanted = number + 1 if number else found[0] if len(found) == 1 else 0
+            number = wanted if wanted >= 10 and wanted in found else 0
+            if number:
+                line = f'{match[1]} {number}. {match[2]}'
+        elif line.strip() and not line.startswith('     '):
+            number = 0  # not a row or its wrapped description: another list starts
+        out.append(line)
+    return out
+
+
 def codex_window_ok(ids, selected, current, marks, *, scrolls):
     """One check of a Codex list as drawn, shared by the model picker and the numbered card (review r2 #3): numbers
     that count up by one, one cursor row and at most one current row. A list that scrolls shows at most 8 rows and ↑
@@ -949,6 +993,8 @@ def codex_numbered_menu(frame):
     wrapped = False
     detail_column = None
     for text in body:
+        if CODEX_UNNUMBERED.fullmatch(text.rstrip()):
+            return None  # a model row from 10 on, or a row Tether does not know: never a detail of the row above
         if match := re.fullmatch(r'\s*(› )?(\d+)\.\s+(\S.*)', text):
             label, detail = (re.split(r' {2,}', match[3], maxsplit=1) + [''])[:2]
             if re.match(r'^(?:\[[xX× ✔✓]\]|[☒☑☐])(?:\s|$)', label):
