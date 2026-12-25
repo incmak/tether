@@ -7,6 +7,8 @@
   It fails when a module does not load the tests that discovery found.
   CI runs the serial `discover` command. Run it too when you change test isolation or state that tests share: only one process shows leaks between modules.
   If you run a suite with `timeout`, add `-k 10s` so a leaked child cannot keep it alive after SIGTERM.
+- The server suite does not run the tests in `scripts/`. After a change in `scripts/`, or in a server module that a script there imports, also run
+  `python3 scripts/run_tests.py scripts --jobs 8` (under 1 minute).
 - Run agent load tests, full test suites, builds and benchmarks in a low-weight scope.
   Use `systemd-run --user --scope --quiet --collect -p CPUWeight=20 -- COMMAND`.
   On cgroup v2, `nice -n 19` only orders tasks inside the agent's own cgroup.
