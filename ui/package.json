@@ -7,7 +7,6 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "build:v2": "tsc -p src/v2 && vite build --config vite.v2.config.ts",
     "lint": "eslint .",
     "preview": "vite preview",
     "test:ui": "pnpm run build && node run_ui_tests.cjs"
