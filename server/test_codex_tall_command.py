@@ -1,0 +1,65 @@
+"""B1729: a tall /command scrolls the input box, and Codex writes no prompt for it to the transcript. Only the empty box
+after Enter can show that Codex took it. Screens: Codex 0.177.3 and 0.180.0, live at 60 columns by 40 rows."""
+import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+from pathlib import Path
+import unittest
+from unittest.mock import Mock, patch
+
+from own_time import own_time
+
+import terminal_input
+from test_codex_0177_draft import CODEX
+from test_codex_startup import CASES, empty, load
+
+FIXTURES = Path(__file__).parent / 'fixtures'
+MESSAGE = '/rename ' + '\n'.join(f'row {i}' for i in range(1, 34))
+
+
+class CodexTallCommandTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(terminal_input, 'verify'))
+        self.enterContext(patch.object(terminal_input, 'small_pane_reason', return_value=None))
+        self.now = 1000.0
+        self.enterContext(own_time(terminal_input, monotonic=lambda: self.now, sleep=self.sleep))
+
+    def sleep(self, seconds):
+        self.now += max(seconds, .01)
+
+    def send(self, version, *, lands):
+        screens = {name: (FIXTURES / f'codex_{version}_tall_command' / f'{name}_60x40.ansi').read_text('utf-8')
+                   for name in ('draft', 'sent')}
+        screens['idle'] = empty(load(*next(case for case in CASES if case[0] == version and case[2] == 60))) + 'tether-width=60\n'
+        self.keys, shown = [], ['idle']
+
+        def run(command, **kwargs):
+            if command[1] == 'paste-buffer':
+                shown[0] = 'draft'
+            elif command[1] == 'send-keys':
+                self.keys.append(command[-1])
+                if lands:
+                    shown[0] = 'sent'
+            return Mock(stdout=screens[shown[0]] if command[1] == 'capture-pane' else '', returncode=0)
+
+        entry = dict(CODEX, agent_version=version, thread='pending-1-2', transcript='/nonexistent/pending-1-2.jsonl',
+                     pending_conversation=True)
+        proof = {}
+        with patch('agents.codex_recheck', return_value=None):
+            terminal_input.submit(entry, MESSAGE, run, proof=proof)
+        return proof
+
+    def test_the_empty_box_confirms_a_tall_command(self):
+        for version in ('0.177.3', '0.180.0'):
+            with self.subTest(version=version):
+                self.assertEqual(self.send(version, lands=True), {'delivered': True})
+                self.assertEqual(self.keys, ['Enter'])
+
+    def test_a_draft_that_stays_in_the_box_is_unconfirmed(self):
+        for version in ('0.177.3', '0.180.0'):
+            with self.subTest(version=version):
+                with self.assertRaises(terminal_input.DeliveryUncertain):
+                    self.send(version, lands=False)
+                self.assertEqual(self.keys, ['Enter'])
+
+
+if __name__ == '__main__':
+    unittest.main()
