@@ -207,7 +207,9 @@ def parse(styled, *, visible_keys=False):
     for line in below[1:]:
         stripped = line.strip()
         # In shell mode the hint takes the place of the mode row: it is not a notice, and the mode stays unread.
-        if not stripped or re.search(r'paste again to expand', stripped, re.I) or shell and stripped == CLAUDE_SHELL_HINT:
+        # As on the mode row, a known notice right of the hint is dropped.
+        if (not stripped or re.search(r'paste again to expand', stripped, re.I)
+                or shell and CLAUDE_FOOTER_NOTICE.sub('', line).strip() == CLAUDE_SHELL_HINT):
             continue
         agent = AGENT.match(line)
         # A narrow pane puts one space after the name; the row is still an agent, not a notice.
@@ -305,8 +307,10 @@ def _cut_task_count(part, room):
     number, count = match['number'], match['count']
     if count.endswith(','):  # the whole next count is gone: at least " 1 shell"
         return bool(re.fullmatch(MODE_SUFFIX_COUNT, count[:-1])) and len(' 1 shell') > room - 2
-    # Only the words seen cut. "background tasks" are of different kinds, so there are at least 2.
-    words = {'0': (), '1': ('shell', 'monitor')}.get(number, ('shells', 'monitors', 'background tasks'))
+    # Only the words seen cut. "background tasks" are of different kinds: at least 2, and never after another count.
+    words = {'0': (), '1': ('shell', 'monitor')}.get(number, ('shells', 'monitors'))
+    if number not in ('0', '1') and count == part:
+        words += ('background tasks',)
     return any(label.startswith(count) and len(label) - len(count) > room - 2
                for label in (f'{number} {word}' for word in words))
 

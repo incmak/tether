@@ -155,6 +155,8 @@ class ClaudeShellDraftTests(unittest.TestCase):
                     draft = terminal.prompt_draft(self.entry)
                 self.assertTrue(draft.complete)
                 self.assertTrue(terminal._pending_draft(draft, '!echo hi'))
+                parsed = footer.parse(text)
+                self.assertNotIn('shell mode', ' '.join([parsed['status'], *parsed['notices']]))
 
     def test_shell_row_refuses_a_partial_layout(self):
         styled = screen('shell_draft_120col').split('\n')

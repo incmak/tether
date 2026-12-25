@@ -898,7 +898,7 @@ class ModeTests(unittest.TestCase):
                 ('1 shell, 1 monito', 2, True), ('1 shell, 1', 6, True), ('1 shell,', 4, True), ('1', 5, True),
                 ('1 shell, 1 monito', 3, False), ('1 shell, 1', 20, False), ('1 shell,', 10, False),  # the rest fits
                 ('1 shell, 1 mango', 0, False), ('1 shel, 1', 2, False), (', 1', 2, False), ('1 shell, 0', 2, False),
-                ('1 shell, 1 background', 0, False), ('1 background task', 0, False), ('1,', 0, False)):
+                ('1 shell, 1 background', 0, False), ('1 shell, 2', 11, False), ('1 shell, 2 back', 2, False), ('1 background task', 0, False), ('1,', 0, False)):
             row = '  ⏸ manual mode on · ' + part
             frame = manual.replace('  ⏸ manual mode on', row).replace('─' * 60, '─' * (footer.terminal_columns(row) + room))
             with self.subTest(part=part, room=room):

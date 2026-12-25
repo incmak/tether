@@ -329,6 +329,9 @@ class ReplyTextStopTests(unittest.TestCase):
         for name, row in (
                 ('text_120', '  ⏵⏵ auto mode on (shift+tab to cycle) · ⧉ 2 · esc to interrupt'),
                 ('text_120', '  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt' + ' ' * 38 + 'ctrl+g to edit in Vim'),
+                ('text_120', '  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ⧉ app.py' + ' ' * 10 + '◐ medium · /effort'),
+                ('text_120', '  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ⧉ app.py' + ' ' * 5
+                 + 'tmux focus-events off · add…'),
                 ('draft_120', '  ⏵⏵ auto mode on (shift+tab to cycle)' + ' ' * 50 + 'ctrl+y to paste deleted text'),
                 ('text_task_48', '  ⏸ manual mode on · 2 shells, 1 monitor · es…'),
                 ('text_task_48', '  ⏸ manual mode on · 1 shell · esc to interrupt ·…')):

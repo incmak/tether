@@ -4105,8 +4105,9 @@ def claude_stop_frame(styled):
     plain = [ANSI_SGR.sub('', row).rstrip() for row in rows]
     rule = next((i for i in reversed(range(len(rows))) if plain[i].startswith('─')), len(rows))
     for index in range(rule + 1, len(rows)):
-        row = re.sub(r' · ⧉ [^·…]*(?= · |$)', '', plain[index])  # an open file or selected lines
-        if row != plain[index]:
+        shown = CLAUDE_FOOTER_NOTICE.sub('', plain[index])  # first: a notice right of the context has its own " · "
+        row = re.sub(r' · ⧉ [^·…]*(?= · |$)', '', shown)  # an open file or selected lines
+        if row != shown:
             rows[index] = row
     return '\n'.join(rows)
 
