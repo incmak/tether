@@ -1366,15 +1366,20 @@ class Trial:
                 raise CanaryError('model did not return an applied receipt')
             # The picker refuses to open while Claude is working, so wait for an idle chat with no card first.
             self.poll(20, lambda: self.idle(read_after_switch()) or None, 'Claude did not return to idle after the model switch')
-            try:
-                current, _, next_epoch = options()
-            except (ApiError, ModelRefusal):
-                # A dialog that opened after the idle read can stop model-options: name the card, if there is one.
-                read_after_switch()
-                raise
-            if (current['id'], current['label']) != (model['id'], model['label']):
-                raise ModelRefusal(f'Model picker reports {self.redact(current["label"])} as current '
-                                   f'after switching to {self.redact(model["label"])}')
+            deadline = self.clock() + 10  # the current model comes from Claude's status line, which follows up to 6 s later
+            while True:
+                try:
+                    current, _, next_epoch = options()
+                except (ApiError, ModelRefusal):
+                    # A dialog that opened after the idle read can stop model-options: name the card, if there is one.
+                    read_after_switch()
+                    raise
+                if (current['id'], current['label']) == (model['id'], model['label']):
+                    break
+                if self.clock() >= deadline:
+                    raise ModelRefusal(f'Tether reports {self.redact(current["label"])} as current '
+                                       f'after switching to {self.redact(model["label"])}')
+                self.wait(.5)
             self.require_width(width)
             return next_epoch
 

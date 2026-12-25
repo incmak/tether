@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from itertools import islice
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import threading
@@ -108,8 +109,12 @@ def summarize_init(reply):
         name = (item.get('name') or '').strip()
         if name:
             commands.append({'name': name, 'description': (item.get('description') or '').strip(), 'hint': (item.get('argumentHint') or '').strip()})
+    # The "default" row repeats another row. "overflow" rows sit under "More models" in Claude's own picker.
+    models = [{'id': item['resolvedModel'], 'label': item['displayName'], 'efforts': item.get('supportedEffortLevels') or [],
+               'more': bool(item.get('overflow'))}
+              for item in reply.get('models') or [] if item.get('value') != 'default' and item.get('resolvedModel') and item.get('displayName')]
     account = reply.get('account') or {}
-    return {'commands': commands, 'version': reply.get('claude_code_version'),
+    return {'commands': commands, 'models': models, 'version': reply.get('claude_code_version'),
             'account': {'email': account.get('email'), 'plan': account.get('subscriptionType')}}
 
 
@@ -151,20 +156,37 @@ def _command_signature(cwd):
 
 
 def _refresh_init(cwd, signature):
+    switched = saved_accounts.switched_at('claude')
     try:
         result = summarize_init(ask(cwd, [{'subtype': 'initialize'}], 20)['initialize'])
     except RuntimeError:
         result = None
     with _lock:
-        old = _init[cwd]
-        if result is None and old['signature'] == signature:
+        if switched != saved_accounts.switched_at('claude'):
+            _init.pop(cwd, None)  # this answer is for the account before the switch
+            return
+        old = _init.get(cwd)
+        if result is None and old and old['signature'] in (signature, None):
             result = old['result']
         _init[cwd] = {'at': time.time(), 'result': result, 'signature': signature, 'thread': None}
 
 
-def commands(cwd, wait=6.0):
-    """Wait for the first list or a folder change. Refresh an expired list in the background."""
-    deadline = time.monotonic() + wait
+def older(version, other):
+    """Whether version is before other, both "2.1.358". False when one is not known."""
+    a, b = (re.fullmatch(r'(\d+)\.(\d+)\.(\d+)', text or '') for text in (version, other))
+    return bool(a and b) and tuple(map(int, a.groups())) < tuple(map(int, b.groups()))
+
+
+def commands(cwd, wait=6.0, *, refresh=False, version=None):
+    """Wait for the first list or a folder change. Refresh an expired list in the background.
+    refresh: ask Claude again now; None when that fails. version: the Claude of the tab, so a failed read or a list from an
+    older Claude is asked again too."""
+    deadline, kept = time.monotonic() + wait, None
+    with _lock:
+        entry = _init.get(cwd)
+        if entry and (refresh or version and not entry['result'] or older((entry['result'] or {}).get('version'), version)):
+            entry['signature'] = None
+            kept = entry['result'] if refresh else None
     while True:
         signature = _command_signature(cwd)
         with _lock:
@@ -181,9 +203,9 @@ def commands(cwd, wait=6.0):
                 return entry['result']
         thread.join(max(0, deadline - time.monotonic()))
         with _lock:
-            entry = _init[cwd]
-            if entry['signature'] == signature:
-                return entry['result']
+            entry = _init.get(cwd)
+            if entry and entry['signature'] == signature:
+                return None if entry['result'] is kept else entry['result']
         if time.monotonic() >= deadline:
             return None
 

@@ -833,7 +833,7 @@ class CanaryTest(unittest.TestCase):
         result, _ = self.run_canary(only='model', model_failure='wrong current')
         row = result['model']['model-120']
         self.assertEqual((result['result'], row['status']), ('refused', 'refused'))
-        self.assertEqual(row['reason'], 'Model picker reports Haiku as current after switching to Sonnet')
+        self.assertEqual(row['reason'], 'Tether reports Haiku as current after switching to Sonnet')
 
     def test_only_model_cli_primes_once_and_leaves_observer_state_alone(self):
         state = dict(running=None, checked={NEXT_VERSION: {'alert': {'versions': [NEXT_VERSION]}}},

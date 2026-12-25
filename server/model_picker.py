@@ -14,6 +14,7 @@ from collections import Counter
 from datetime import datetime
 
 import choice_state
+import claude_probe
 import codex_efforts
 import detection_rules
 import paths
@@ -723,19 +724,12 @@ def set_effort(entry, wanted, level, run, sleep, *, model_row):
 
 
 # The slider shows only the current level, never its ends. A press at an end changes nothing, and a slow redraw
-# looks the same for a while: skip the press at a level that is always an end, and elsewhere wait the full redraw
-# time before reading "no change" as the end.
-ENDS = {'claude': ('low', 'max')}
-
-
+# looks the same for a while: wait the full redraw time before reading "no change" as the end.
 def probe_levels(entry, previous, run, sleep, *, model_row):
     """The slider's levels in order, low to high: walk to the left end, then to the right end."""
     if rank(previous) is None:
         return []
-    first, last = ENDS.get(entry['agent'], (None, None))
     for _ in range(8):
-        if previous == first:
-            break
         level = slide(entry, 'Left', previous, run, sleep, model_row=model_row, slider_end=True)
         if level == previous:
             break
@@ -744,8 +738,6 @@ def probe_levels(entry, previous, run, sleep, *, model_row):
         previous = level
     levels = [previous]
     for _ in range(8):
-        if levels[-1] == last:
-            break
         level = slide(entry, 'Right', levels[-1], run, sleep, model_row=model_row, slider_end=True)
         if level == levels[-1]:
             break
@@ -972,7 +964,7 @@ class Cursor:
         if model_count is not None:
             self.model_count = model_count
         for identifier, row in view['rows'].items():
-            self.rows[identifier] = {'id': identifier, 'label': row['label'], 'current': row['current']}
+            self.rows[identifier] = {key: row[key] for key in ('id', 'label', 'current', 'detail')}
         return view
 
     def step(self, direction):
@@ -1013,29 +1005,11 @@ class Cursor:
 
 def claude_start(entry, run, sleep):
     view = claude_view(entry, run)
-    rows = {identifier: {'id': identifier, 'label': row['label'], 'current': row['current']} for identifier, row in view['rows'].items()}
+    rows = {identifier: {key: row[key] for key in ('id', 'label', 'current', 'detail')} for identifier, row in view['rows'].items()}
     current = view['marked']
     if current is None:
         raise claude_picker_error(entry, 'Could not see which model is selected. Widen the pane, then try again.')
     return Cursor(entry, run, sleep, rows, current, view['total'], view['model_count']), view
-
-
-def claude_options(entry, run, sleep):
-    cursor, view = claude_start(entry, run, sleep)
-    start = cursor.at
-    if cursor.total > 1:
-        for _ in range(cursor.total):  # one full lap shows every row, hidden ones included
-            cursor.step('Down')
-    if (cursor.at != start or cursor.model_count is None
-            or cursor.rows.keys() != {str(pos) for pos in range(1, cursor.model_count + 1)}):
-        raise claude_picker_error(entry, 'Could not verify a full lap of the Claude model list. Check the terminal view.')
-    models = sorted(cursor.rows.values(), key=lambda row: int(row['id']))
-    if start > cursor.model_count:
-        start = next((row['id'] for row in models if row['current']), models[0]['id'])
-    cursor.go(start)
-    row = cursor.rows[str(cursor.at)]
-    efforts = probe_levels(entry, cursor.look()['effort'], run, sleep, model_row=row)
-    return {'agent': 'claude', 'models': models, 'efforts': efforts, 'current_effort': view['effort']}
 
 
 def normalized_label(label):
@@ -1066,21 +1040,37 @@ class ModelNotShown(PickerError):
     """The picker shows no single row with this name. No key that chooses was pressed."""
 
 
+def claude_names(row, label, active):
+    """Whether this picker row is the model that Claude's own list calls `label`. "Default (recommended)" names its model
+    only in the second column: it counts for an effort change on the current row, never for a switch."""
+    names = {row['label'], claude_model_name(row)}
+    if active:
+        names.add(row['detail'].split(' · ')[0])
+    return normalized_label(label) in map(normalized_label, names)
+
+
 def claude_apply(entry, model, effort, run, sleep, *, label=None, active=False):
-    """An empty `model` takes the one row on the screen whose name is `label`."""
+    """Take the one row that names `label`. The list on the page does not come from this picker, so `model` is no position."""
     cursor, _ = claude_start(entry, run, sleep)
-    if not model:
-        named = [row['id'] for row in cursor.rows.values() if row['label'] == label]
-        if len(named) != 1:
-            shown = ', '.join(row['label'] for row in cursor.rows.values())
-            raise ModelNotShown(f'Claude shows no single "{label}". It shows: {shown}.')
-        model = named[0]
-    cursor.go(model)
+
+    def matches():
+        return [row['id'] for row in cursor.rows.values() if (row['current'] or not active) and claude_names(row, label, active)]
+
+    for _ in range(cursor.total - 1):  # at most one lap, to show the hidden rows
+        if matches() or active and any(row['current'] for row in cursor.rows.values()):
+            break
+        cursor.step('Down')
+    if len(matches()) != 1:
+        if active:
+            raise PickerError('The active model changed. Refresh the list, then try again.')
+        shown = ', '.join(row['label'] for row in cursor.rows.values())
+        raise ModelNotShown(f'Claude shows no single "{label}". It shows: {shown}.')
+    cursor.go(matches()[0])
     row = cursor.rows[str(cursor.at)]
     view = cursor.look()
     live = view['rows'][row['id']]
-    check_model(live, label, active)
-    if live['label'] != row['label']:
+    check_current_model(live, active)
+    if live['label'] != row['label'] or not claude_names(live, label, active):
         raise claude_picker_error(entry)
     level = view['effort']
     if effort:
@@ -1125,8 +1115,16 @@ def codex_model_list(entry, run, sleep, screen):
     return rows, screen
 
 
-def options(entry, run=subprocess.run, sleep=time.sleep):
-    """Open the picker, read the models and effort levels, close it again without choosing anything."""
+def reads_terminal(entry):
+    """Whether only the /model picker in the terminal can list the models. Reading it presses keys, so it needs an idle tab."""
+    if entry.get('agent_channel') == 'acp' or entry['agent'] == 'claude':
+        return False
+    return entry['agent'] != 'codex' or not installed_codex(entry)
+
+
+def listed_options(entry, model=None, effort=None, folder=None, refresh=False):
+    """The models and effort levels as the agent itself lists them, without the terminal.
+    model, effort: what the tab uses now, or None when not known. folder: where it works."""
     if entry.get('agent_channel') == 'acp':
         import agy_acp
         try:
@@ -1135,12 +1133,34 @@ def options(entry, run=subprocess.run, sleep=time.sleep):
             raise
         except agy_acp.HostError as exc:
             raise PickerError(str(exc)) from exc
+    if entry['agent'] == 'claude':
+        found = claude_probe.commands(folder, 20, refresh=refresh, version=entry.get('agent_version'))
+        models = [{'id': row['id'], 'label': row['label'], 'efforts': row['efforts']} for row in (found or {}).get('models') or []
+                  if not row['more'] or row['id'] == model]
+        if not models:
+            raise PickerError('Claude Code did not send its model list. Try again.')
+    else:
+        import codex_level
+        rows = codex_level.models()
+        if not rows:
+            raise PickerError('Tether could not read the Codex model list. Try again.')
+        # The id is the position in /model. Max and Ultra are left out because apply() refuses them (B1345).
+        models = [{'id': str(at), 'label': codex_drawn_name(entry, row['name']), 'slug': row['slug'],
+                   'efforts': [level for level in row['efforts'] if codex_efforts.known(level) and level not in codex_efforts.ADVANCED]}
+                  for at, row in enumerate(rows, 1)]
+    for row in models:
+        row['current'] = row.pop('slug', row['id']) == model
+        row['effort'] = bool(row['efforts'])
+    current = next((row for row in models if row['current']), None)
+    return {'agent': entry['agent'], 'models': models, 'efforts': current['efforts'] if current else [], 'current_effort': effort or None}
+
+
+def options(entry, run=subprocess.run, sleep=time.sleep):
+    """Open the picker, read the models and effort levels, close it again without choosing anything."""
     if entry['agent'] == 'codex':
         entry = with_codex_catalog(entry)
     open_picker(entry, run, sleep)
     try:
-        if entry['agent'] == 'claude':
-            return claude_options(entry, run, sleep)
         screen = snapshot(entry, run)
         if not screen or screen['kind'] != 'models' or not screen['rows']:
             raise PickerError('Could not read the model list. Use the terminal view.' + _agy_screen_detail(entry))
@@ -1241,7 +1261,7 @@ def codex_advanced_refusal(entry, effort=None, label=None, *, keep=False):
     comes from the installed Codex's catalog by the model's exact name; with no match the command keeps a placeholder."""
     import codex_level
     level = codex_effort_id(effort) if effort else None
-    slug = next((model['slug'] for model in codex_level.models() if label and model['name'] == label), None)
+    slug = next((model['slug'] for model in codex_level.models() if label in choice_state.codex_drawn_names(model['name'])), None)
     command = f'/model {slug or "<model>"} --reasoning={level or "<max or ultra>"}'
     what = codex_efforts.LABELS[level] if level else 'Max or Ultra'
     version = entry.get('agent_version')
@@ -1266,14 +1286,26 @@ def with_codex_catalog(entry):
     return {**entry, 'codex_model_total': total, 'codex_model_names': names}
 
 
-def codex_model_total(entry, names=None):
-    """How many models /model lists, from the installed Codex's own catalog, not from the screen (review r2 #3).
-    None when the catalog may not be the tab's: a profile tab reads another CODEX_HOME, and a tab of another Codex
-    version may list other models (B1350). names receives, from the same read, what Codex may draw for each model."""
-    import codex_level
+def installed_codex(entry):
+    """Whether the catalog of the installed Codex is also the tab's: a profile tab reads another CODEX_HOME, and a tab of
+    another Codex version may list other models (B1350)."""
     import codex_models
     version = entry.get('agent_version')
-    if entry.get('codex_profile') or not version or version != codex_models.installed_version():
+    return not entry.get('codex_profile') and bool(version) and version == codex_models.installed_version()
+
+
+def codex_drawn_name(entry, name):
+    """The name as this Codex draws it in /model, where codex_apply looks for it: from 0.180.0 "GPT-6.1-Sol" is "GPT-6.1 Sol"."""
+    if claude_probe.older(entry['agent_version'], '0.180.0'):
+        return name
+    return next(iter(choice_state.codex_drawn_names(name) - {name}), name)
+
+
+def codex_model_total(entry, names=None):
+    """How many models /model lists, from the installed Codex's own catalog, not from the screen (review r2 #3).
+    None when the catalog may not be the tab's. names receives, from the same read, what Codex may draw for each model."""
+    import codex_level
+    if not installed_codex(entry):
         return None
     models = codex_level.models()
     if not models:
@@ -1468,20 +1500,20 @@ def claude_transcript_mark(entry):
         return None
 
 
-def claude_receipt_output(record):
-    """The /model output of a receipt record, in one of the two shapes Claude 2.1.336 writes, or None:
-    a user record whose content is exactly one command output ("Set model to ..."), or a system local_command record
-    of the model command ("Kept model as ...")."""
+def claude_receipt_output(record, name='model'):
+    """The output of the /model (or another) command in a receipt record, in one of the two shapes Claude 2.1.336 writes, or
+    None: a user record whose content is exactly one command output ("Set model to ..."), or a system local_command record
+    of that command ("Kept model as ...")."""
     if record.get('type') == 'user' and 'subtype' not in record:
         message = record.get('message')
         content = message.get('content') if isinstance(message, dict) and message.get('role') == 'user' else None
     elif record.get('type') == 'system' and record.get('subtype') == 'local_command':
         command = record.get('commandRun')
-        content = record.get('content') if isinstance(command, dict) and command.get('command') == 'model' else None
+        content = record.get('content') if isinstance(command, dict) and command.get('command') == name else None
     else:
         return None
     match = CLAUDE_COMMAND_OUTPUT.fullmatch(content) if isinstance(content, str) else None
-    return ' '.join(match[1].replace('`', '').split()) if match else None
+    return ' '.join(re.sub(r'\x1b\[[0-9;]*m', '', match[1]).replace('`', '').split()) if match else None
 
 
 def claude_transcript_receipt(mark):
@@ -1600,7 +1632,7 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
 
 def apply(entry, model, effort=None, confirm=True, run=subprocess.run, sleep=time.sleep, *, label=None, active=False):
     """Choose a model (and effort) in the picker. With confirm=False the selection is moved and read, then cancelled."""
-    if (label is not None and not isinstance(label, str)) or not isinstance(active, bool):
+    if (label is not None and not isinstance(label, str)) or not isinstance(active, bool) or entry['agent'] == 'claude' and not label:
         raise ValueError('Choose a model first.')
     if entry.get('agent_channel') == 'acp':
         import agy_acp

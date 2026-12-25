@@ -33,6 +33,7 @@ from urllib.parse import urlencode
 import agents
 import claude_canary as shared
 from claude_canary import ApiError, CanaryError, Profile, TRANSPORT_ERROR
+import codex_efforts
 import codex_level
 import codex_models
 import codex_trust
@@ -504,13 +505,13 @@ class Trial(shared.Trial):
             raise CanaryError('model-options did not return model rows')
         current = [row for row in models if row.get('current') is True]
         efforts, effort = reply.get('efforts'), reply.get('current_effort')
-        if len(current) != 1 or not isinstance(efforts, list) or not effort or effort not in efforts:
+        if len(current) != 1 or not isinstance(efforts, list) or not effort or effort not in (*efforts, *codex_efforts.ADVANCED):  # B1345
             raise Refused('model-options did not report one current model and effort')
-        return current[0], models, effort, efforts
+        return current[0], models, effort
 
     def model(self, width):
         self.wait_ready('Codex was not idle before opening the model menu')
-        original, models, effort, efforts = self.options()
+        original, models, effort = self.options()
         other = next((row for row in models if row['label'] != original['label']), None)
         if not other:
             raise CanaryError('Only one model in the picker')
@@ -522,44 +523,43 @@ class Trial(shared.Trial):
             if reply.get('applied') is not True or not (reply.get('message') or '').endswith('for this session only'):
                 raise Refused('model did not confirm a session-only change')
             self.wait_ready('Codex did not return to idle after switching model or effort')
-            current, _, actual, _ = self.options()
-            if (current['label'], actual) != (target['label'], level):
-                raise Refused('model-options did not confirm the chosen model and effort')
+            deadline = self.clock() + 10  # the rollout can record the change a moment after the receipt
+            while True:
+                current, _, actual = self.options()
+                if (current['label'], actual) == (target['label'], level):
+                    return
+                if self.clock() >= deadline:
+                    raise Refused('model-options did not confirm the chosen model and effort')
+                self.wait(.5)
 
         switch(other, 'medium')
-        if 'max' in efforts:
-            # Max sits on the Advanced Reasoning step, which names no model: Tether refuses it before any key
-            # (review r2 #1, B1345). The refusal must leave the model and effort as they were.
-            self.wait_ready('Codex was not idle before asking for Max')
-            try:
-                self.screen_post('model', require_accepted=False, model=original['id'],
-                                 label=original['label'], effort='max', active=False)
-            except Refused as exc:
-                if 'B1345' not in str(exc):
-                    raise
-            else:
-                raise Refused('model applied Max, which Tether must refuse until B1345')
-            self.wait_ready('Codex was not idle after the Max refusal')
-            current, _, actual, _ = self.options()
-            if (current['label'], actual) != (other['label'], 'medium'):
-                raise Refused('The Max refusal changed the model or effort')
-            self.result['cases'][f'model-{width}']['advanced'] = 'refused: B1345'
+        # Max sits on the Advanced Reasoning step, which names no model: Tether refuses it before any key
+        # (review r2 #1, B1345). The refusal must leave the model and effort as they were.
+        self.wait_ready('Codex was not idle before asking for Max')
+        try:
+            self.screen_post('model', require_accepted=False, model=original['id'],
+                             label=original['label'], effort='max', active=False)
+        except Refused as exc:
+            if 'B1345' not in str(exc):
+                raise
         else:
-            self.result['cases'][f'model-{width}']['advanced'] = 'not tested: max is not listed for the original model'
+            raise Refused('model applied Max, which Tether must refuse until B1345')
+        self.wait_ready('Codex was not idle after the Max refusal')
+        current, _, actual = self.options()
+        if (current['label'], actual) != (other['label'], 'medium'):
+            raise Refused('The Max refusal changed the model or effort')
+        self.result['cases'][f'model-{width}']['advanced'] = 'refused: B1345'
         switch(original, effort)
 
     def menu(self):
         self.wait_ready('Codex was not idle before checking the numbered menu')
-        original, models, effort, _ = self.options()
+        original, models, effort = self.options()
 
         by_id = {row['id']: row['label'] for row in models}
-        # The count comes from the Codex catalog, not from /model-options: both read the screen, so a truncated
-        # list would match itself (review r2 #3).
+        # The count and /model-options both come from the Codex catalog; the card comes from the screen (review r2 #3).
         total = len(codex_level.models(codex_trust.home()))
         if not total:
             raise CanaryError('Could not read the Codex model catalog')
-        if len(models) != total:
-            raise Refused('model-options did not list every model in the Codex catalog')
 
         def verified_models(card):
             # Codex shows at most 8 rows: the card holds the visible window, each row under its real number (B1329).
@@ -619,7 +619,7 @@ class Trial(shared.Trial):
         if not self.idle(chat):
             raise Refused('Codex did not return to the composer after closing the numbered menu')
         self.empty()
-        current, _, actual, _ = self.options()
+        current, _, actual = self.options()
         if (current['id'], current['label'], actual) != (original['id'], original['label'], effort):
             raise Refused('The numbered menu changed the model or effort')
 

@@ -586,7 +586,7 @@ class ScreenWriteRefusalAndSocketDispatchTests(unittest.TestCase):
         self.assertEqual(self.host.received[-1]['turn'], 'turn-1')
 
         # Model, effort, mode
-        m_opts = model_picker.options(self.entry, run=tmux_run)
+        m_opts = model_picker.listed_options(self.entry)
         self.assertEqual([m['id'] for m in m_opts['models']], ['gemini-4-neon', 'gemini-4-carbon'])
         self.assertEqual(m_opts['current_effort'], 'high')
         applied = model_picker.apply(self.entry, 'gemini-4-carbon', run=tmux_run, label='Gemini 4 Carbon')
@@ -1615,7 +1615,7 @@ class ReviewR2RegressionTests(unittest.TestCase):
         self.assertIn('${pane.agent}:acp:${pane.id}:${thread', model_opts)
         picker = (root / 'ui' / 'src' / 'ModelPicker.tsx').read_text(encoding='utf-8')
         self.assertIn('modelCacheKey(pane, thread)', picker)
-        self.assertIn("pane.agent_channel === 'acp'", picker)
+        self.assertIn("pane.agent_channel !== 'acp'", model_opts)  # an ACP list never needs the terminal
 
     def test_r2_20_partial_model_effort_failure_raises_with_applied_and_failed_details(self):
         host = _FakeHostServer(self.rdir, pane='%42', instance='2' * 32)

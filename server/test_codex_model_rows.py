@@ -48,6 +48,21 @@ class CodexModelRowsPast9Test(unittest.TestCase):
                 self.assertEqual(ids_and_cursor(model_picker.codex_panel(numbered(text))), ('models', list(ids), [cursor]))
                 self.assertEqual(list(map(len, numbered(text).splitlines())), list(map(len, text.splitlines())))
 
+    def test_the_page_list_comes_from_the_catalog_with_the_row_positions(self):
+        levels = ['low', 'medium', 'high', 'max', 'ultra']
+        rows = [{'slug': 'gpt-6-sol', 'name': 'GPT-6-Sol', 'efforts': levels}, {'slug': 'gpt-6-luna', 'name': 'GPT-6-Luna', 'efforts': levels[:3]}]
+        for version, name in (('0.177.3', 'GPT-6-Sol'), ('0.180.0', 'GPT-6 Sol')):
+            entry = {'id': '%1', 'agent': 'codex', 'agent_version': version}
+            with self.subTest(version=version), mock.patch.object(codex_level, 'models', return_value=rows), \
+                    mock.patch.object(codex_models, 'installed_version', return_value=version):
+                self.assertFalse(model_picker.reads_terminal(entry))
+                self.assertTrue(model_picker.reads_terminal({**entry, 'codex_profile': 'work'}))
+                self.assertTrue(model_picker.reads_terminal({**entry, 'agent_version': '0.1.0'}))
+                found = model_picker.listed_options(entry, 'gpt-6-sol', 'ultra')
+                self.assertEqual([(row['id'], row['current'], row['efforts']) for row in found['models']],
+                                 [('1', True, levels[:3]), ('2', False, levels[:3])])  # apply refuses Max and Ultra (B1345)
+                self.assertEqual((found['models'][0]['label'], found['current_effort']), (name, 'ultra'))
+
     def test_without_the_catalog_the_list_is_refused_but_still_a_picker(self):
         for name in ('0.180.0_w120_12models_row11', '0.180.0_w40_12models_row11', '0.177.3_w120_20models_row17'):
             with self.subTest(name=name):

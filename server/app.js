@@ -1450,7 +1450,7 @@ async function openModelSheet() {
   try {
     const data = await modelRequest('/mobile/api/model-options', {session, thread: conversation, holdEpoch: epoch});
     if (!modelSheet.open) return;
-    const current = data.models.find(model => model.current) || data.models[0];
+    const current = data.models.find(model => model.current);
     // Row ids are list positions. The label lets the server refuse when the row now holds another model.
     modelBase = {session, thread: conversation, holdEpoch: epoch, model: current?.id, effort: data.current_effort || null,
       labels: new Map(data.models.map(model => [model.id, model.label]))};

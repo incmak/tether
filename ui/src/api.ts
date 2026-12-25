@@ -882,7 +882,9 @@ export const goalStatusLabel = (status: string) => ({ active: 'Active', paused: 
 export interface LiveGoal { condition: string; met: boolean; status?: string; token_budget?: number | null; tokens_used?: number; time_used_seconds?: number; reason?: string; set_at?: number | null; checked_at?: number | null }
 export interface LiveTask { id: string; kind: 'shell' | 'monitor'; title: string; command: string; started: number | null; output: string | null; state: 'running' | 'ended' }
 export interface LiveState { goal: LiveGoal | null; tasks: LiveTask[]; thread?: string | null; holdEpoch?: string }
-export interface ModelOptions { agent: string; models: { id: string; label: string; current: boolean; effort?: boolean }[]; efforts: string[]; current_effort: string | null }
+export interface ModelOptions { agent: string; models: { id: string; label: string; current: boolean; effort?: boolean; efforts?: string[] }[]; efforts: string[]; current_effort: string | null
+  // Claude only. state is null when Tether cannot tell, and reason says why.
+  ultracode?: { supported: boolean; state?: boolean | null; reason?: string } }
 
 /** One pane's outcome of a broadcast (server/broadcast.py). sent_busy: the agent was working and took the typed text;
  * Tether keeps no queue. handed_off: in the Claude master's target list. */

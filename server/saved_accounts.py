@@ -183,6 +183,7 @@ def record_switch(agent):
     if agent == 'claude':
         import claude_probe
         claude_probe._usage.update(at=0, report=None, error=None)
+        claude_probe._init.clear()  # the models and commands belong to the account
     else:
         import live_usage
         live_usage._cache.clear()
