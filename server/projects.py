@@ -553,7 +553,7 @@ def notes(pid, *, repository=None):
 def has_notes(pid):
     """Whether notes(pid) would list anything, without reading a note. Every sidebar poll asks (B1735)."""
     folder = bundle(pid) / 'notes'
-    return folder.is_dir() and any(NOTE.fullmatch(entry.name) and entry.is_file() and not entry.is_symlink()
+    return folder.is_dir() and any(NOTE.fullmatch(entry.name) and not entry.is_symlink() and entry.is_file()
                                    for entry in folder.iterdir())
 
 

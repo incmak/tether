@@ -512,12 +512,14 @@ def tcp_peer_uid(client, server, *, read=None):
         if not sys.platform.startswith('linux'):
             return None
         client_ip, server_ip = (unmapped_ip(ipaddress.ip_address(host)) for host in (client_host, server_host))
+        if read is None and ROOT != '/proc':
+            read = read_text
         if read is None:
             # Reading the whole table costs milliseconds of CPU on every request (B1735). It stays as the fallback
             # for a kernel that does not answer the direct question.
             try:
                 uid = _diag_peer_uid(client_ip, client_port, server_ip, server_port)
-            except OSError:
+            except (OSError, struct.error):
                 uid = None
             if uid is not None:
                 return uid
