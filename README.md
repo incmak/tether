@@ -273,7 +273,9 @@ Set `MOBILE_TMUX_DEV_PREVIEW_PORTS` to change the pool (`7700-7704`), or to `off
 Install the Git commit gate from the worktree with `python3 server/commit_gate.py install-hook`. It checks the final
 `Verified:` line for Claude, Codex and terminal commits, using the mode in Settings › Commit & merge. If you already have your
 own `commit-msg` hook, the installer gives you a line to add before the hook exits with status 0. Add
-`--uninstall` to remove the Tether hook. Both forms let the commit through if the gate takes more than 10 seconds.
+`--uninstall` to remove the Tether hooks. Both forms let the commit through if the gate takes more than 10 seconds.
+The installer also adds `post-commit` and `post-merge` hooks. They record each landed commit, so a review can
+still find it after `git gc` rewrites the reflog.
 For the line in your own hook, the helper uses `python3` unless you set `TETHER_PYTHON`.
 
 ## Review gate

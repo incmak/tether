@@ -157,7 +157,9 @@ sys.exit(main(sys.argv[2:]))
         (self.config / 'commit-gate').write_text(mode + '\n')
 
     def rows(self):
-        return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+        """The verdict rows. The B1019 landing records are checked in test_review_scope."""
+        rows = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+        return [row for row in rows if row['event'] != 'commit']
 
     def user_hook_line(self, **options):
         self.script(self.hook, 'exit 0')

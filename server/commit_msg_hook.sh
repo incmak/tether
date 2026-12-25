@@ -4,7 +4,7 @@ py=${2:-${TETHER_PYTHON:-python3}}
 gate=${3:-"$(dirname "$0")/commit_gate.py"}
 deadline=${4:-10}
 [ -f "$gate" ] && command -v "$py" >/dev/null 2>&1 || exit 0
-"$py" "$gate" commit-msg "$1" &
+"$py" "$gate" "${5:-commit-msg}" "$1" &
 child=$!
 (
     timer= cancelled=
