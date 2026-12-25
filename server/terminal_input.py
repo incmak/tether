@@ -8975,9 +8975,9 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         sends.discard(('entered', entry['id'], message))
                         sends.add(('unsent', entry['id'], message))
                         raise
-                # A Codex "/command" leaves no prompt in the transcript, so only the empty box can show that it was
-                # taken, at any height (B1729).
-                if long_draft and not codex_command:
+                # A Codex "/command" leaves no prompt in the transcript, so only the empty box can show that a scrolled
+                # one was taken (B1729). A collapsed paste hides all its text, so it still needs the transcript.
+                if long_draft and not (codex_command and getattr(current, 'scrolled', False)):
                     if agent == 'claude':
                         return confirmed(confirm(allow_queue=True))
                     confirm()

@@ -9,7 +9,7 @@ from own_time import own_time
 
 import terminal_input
 from test_codex_0177_draft import CODEX
-from test_codex_startup import CASES, empty, load
+from test_codex_startup import CASES, MESSAGE as SHORT, draft, empty, load
 
 FIXTURES = Path(__file__).parent / 'fixtures'
 MESSAGE = '/rename ' + '\n'.join(f'row {i}' for i in range(1, 34))
@@ -25,11 +25,12 @@ class CodexTallCommandTest(unittest.TestCase):
     def sleep(self, seconds):
         self.now += max(seconds, .01)
 
-    def send(self, version, *, lands):
+    def send(self, version, *, lands, message=MESSAGE, pasted=None, late_redraw=True):
         screens = {name: (FIXTURES / f'codex_{version}_tall_command' / f'{name}_60x40.ansi').read_text('utf-8')
                    for name in ('draft', 'sent')}
         screens['idle'] = empty(load(*next(case for case in CASES if case[0] == version and case[2] == 60))) + 'tether-width=60\n'
-        self.keys, shown = [], ['idle']
+        screens['draft'] = pasted or screens['draft']
+        self.keys, shown, late = [], ['idle'], []
 
         def run(command, **kwargs):
             if command[1] == 'paste-buffer':
@@ -37,14 +38,20 @@ class CodexTallCommandTest(unittest.TestCase):
             elif command[1] == 'send-keys':
                 self.keys.append(command[-1])
                 if lands:
-                    shown[0] = 'sent'
+                    if late_redraw:
+                        late.append('sent')  # Codex redraws a moment later: the next read still shows the draft.
+                    else:
+                        shown[0] = 'sent'
+            elif command[1] == 'capture-pane' and late:
+                stale, shown[0] = shown[0], late.pop()
+                return Mock(stdout=screens[stale], returncode=0)
             return Mock(stdout=screens[shown[0]] if command[1] == 'capture-pane' else '', returncode=0)
 
         entry = dict(CODEX, agent_version=version, thread='pending-1-2', transcript='/nonexistent/pending-1-2.jsonl',
                      pending_conversation=True)
         proof = {}
         with patch('agents.codex_recheck', return_value=None):
-            terminal_input.submit(entry, MESSAGE, run, proof=proof)
+            terminal_input.submit(entry, message, run, proof=proof)
         return proof
 
     def test_the_empty_box_confirms_a_tall_command(self):
@@ -58,6 +65,16 @@ class CodexTallCommandTest(unittest.TestCase):
             with self.subTest(version=version):
                 with self.assertRaises(terminal_input.DeliveryUncertain):
                     self.send(version, lands=False)
+                self.assertEqual(self.keys, ['Enter'])
+
+    def test_a_collapsed_command_still_needs_the_transcript(self):
+        message = '/rename ' + 'x' * 1005
+        for version in ('0.177.3', '0.180.0'):
+            with self.subTest(version=version):
+                case = next(case for case in CASES if case[0] == version and case[2] == 60)
+                label = draft(load(*case)).replace(SHORT, f'[Pasted Content {len(message)} chars]')
+                with self.assertRaises(terminal_input.DeliveryUncertain):
+                    self.send(version, lands=True, message=message, late_redraw=False, pasted=label + 'tether-width=60\n')
                 self.assertEqual(self.keys, ['Enter'])
 
 
