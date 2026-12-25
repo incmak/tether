@@ -4,6 +4,7 @@ opens no menu. B1672: a last word "@file" or "$skill" gets a space, and the curs
 gets one Enter, and only when the open menu selects that command or the command menu is closed. B1675: with a picture
 attached there is no hint row, so the last rows must be the status rows of the empty box. Text and pictures are pasted one part at a time.
 B1681: when Codex can read the terminal background it fills the box and draws no rules.
+B1685: a draft that fills the most rows Codex allows leaves one footer row or none.
 Real captures: fixtures/codex_*_no_hint/."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from pathlib import Path
@@ -68,6 +69,18 @@ FILLED_COMMANDS = {f'fill-command-args-{width}': '/rename probe name' for width 
 FILL = '\x1b[48;2;44;48;51m'
 
 
+def numbered(word, count):
+    return '\n'.join([*(f'{word} {number}' for number in range(1, count + 1)), 'Reply OK'])
+
+
+# Drafts as tall as Codex allows (B1685): (message, the empty box before it, the real cursor).
+TALL = {
+    'squeezed-60': (numbered('row', 4), 'squeezed-empty-60', (10, 5)),
+    'fill-squeezed-60': (numbered('row', 4), 'fill-squeezed-empty-60', (10, 5)),
+    'fill-full-60': (numbered('row', 5), 'fill-squeezed-empty-60', (10, 6)),
+    'fill-tall-60': (numbered('line', 45), 'fill-empty-60', (10, 38)),
+}
+
 # The empty box before each 60-column draft with a picture: its status rows must be the same.
 IDLE_60 = {name: 'picture-empty-60' for name in [*PICTURES, 'picture-wrap-60'] if name.endswith('-60')}
 IDLE_60.update({'picture-status-60': 'picture-status-empty-60', 'picture-warning-60': 'picture-status-empty-60',
@@ -84,6 +97,8 @@ def width_of(name):
 
 
 def idle(version, name):
+    if name in TALL:
+        return load(version, TALL[name][1])
     if name.startswith('fill-'):
         return load(version, f'fill-empty-{width_of(name)}')
     if name in IDLE_60:
@@ -770,10 +785,91 @@ class CodexNoHintTest(unittest.TestCase):
                 self.assertIn('probe-1 default · /tmp/wsample00', draft[-1])
                 self.refuse(version, name, screen, 'Reply OK.')
 
-    def test_a_filled_box_that_reaches_the_last_row_is_refused(self):
-        for version, name, screen, _ in each(['fill-one-row-60']):
-            with self.subTest(version=version):
-                self.refuse(version, name, screen[:screen.index('\x1b[49m  ')], FILLED[name])
+    def test_a_short_draft_on_the_last_row_is_refused(self):
+        # Codex draws the box with no footer while it starts.
+        for version, name, screen, width in each(['fill-one-row-60']):
+            at = cursor(screen, width)
+            for state in (None, (1, 1, *at)):
+                with self.subTest(version=version, state=state):
+                    self.refuse(version, name, screen[:screen.index('\x1b[49m  ')], FILLED[name], state)
+
+    def refuse_tall(self, version, name, screen, message=None, state=None):
+        self.refuse(version, name, screen, message or TALL[name][0], state or (1, 1, *TALL[name][2]))
+
+    def test_each_real_tall_draft_gets_one_enter(self):
+        for version, name, screen, width in each(TALL):
+            with self.subTest(version=version, name=name):
+                message, _, at = TALL[name]
+                run = Screen(idle(version, name), width, screen, (1, 1, *at))
+                with patch.object(terminal_input, '_confirm_transcript', return_value=None) as confirm:
+                    terminal_input.submit(dict(CODEX, agent_version=version), message, run)
+                self.assertEqual(confirm.called, name == 'fill-tall-60')
+                self.assertEqual(run.pastes, [message])
+                self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def test_a_tall_draft_that_does_not_match_is_refused(self):
+        for version, name, screen, _ in each(TALL):
+            column, row = TALL[name][2]
+            with self.subTest(version=version, name=name):
+                self.refuse_tall(version, name, screen, TALL[name][0].replace('Reply', 'reply'))
+                for state in ((1, 0, column, row), (0, 1, column, row), (1, 1, column, row - 1), (1, 1, 2, row)):
+                    self.refuse_tall(version, name, screen, state=state)
+
+    def test_a_tall_box_that_is_not_the_full_height_is_refused(self):
+        # With six more rows on the screen Codex allows a taller box, so something else hides the footer.
+        for version, name, screen, _ in each(TALL):
+            column, row = TALL[name][2]
+            with self.subTest(version=version, name=name):
+                self.refuse_tall(version, name, '\n' * 6 + screen, state=(1, 1, column, row + 6))
+
+    def test_a_tall_filled_box_that_is_not_exact_is_refused(self):
+        for version, name, screen, _ in each(['fill-full-60', 'fill-tall-60']):
+            rows = screen.rstrip('\n').split('\n')
+            for label, last in (('text', rows[-1] + '  ctrl+c again to quit'), ('no fill', '\x1b[49m'),
+                                ('another fill', '\x1b[48;2;1;2;3m')):
+                with self.subTest(version=version, name=name, last=label):
+                    self.refuse_tall(version, name, '\n'.join([*rows[:-1], last, '']))
+
+    def test_a_hint_in_the_only_footer_row_is_refused(self):
+        for version, name, screen, _ in each(['squeezed-60', 'fill-squeezed-60']):
+            rows = screen.rstrip('\n').split('\n')
+            self.assertIn('probe-1 default', rows[-1])
+            for hint in ('ctrl+c again to quit', 'Paste pending.', 'reverse-i-search: row'):
+                with self.subTest(version=version, name=name, hint=hint):
+                    status = rows[-1][:rows[-1].index('\x1b[38;')] + hint
+                    self.refuse_tall(version, name, '\n'.join([*rows[:-1], status, '']))
+
+    def test_a_picture_with_no_footer_is_refused(self):
+        for version, name, screen, width in each(['fill-full-60']):
+            for label, allowed in (('[Picture #1]', True), ('[Image #1]', False)):
+                with self.subTest(version=version, label=label):
+                    lines = screen.replace('row 5', label)
+                    rows = plain(lines)
+                    block = terminal_input._codex_status_block(rows, 1, len(rows) - 1, None)
+                    self.assertEqual(block, [] if allowed else None)
+
+    def test_a_late_arrow_is_waited_for(self):
+        # Codex drew the rows first and the ↑ up to 1.8 s later. The rows alone read as another message.
+        message = numbered('row', 6)
+        for version, _, late, width in each(['late-arrow-60']):
+            for wait in (0, 2, terminal_input.PASTE_BUDGET + 1):
+                with self.subTest(version=version, wait=wait):
+                    after, start = load(version, 'late-arrow-after-60'), self.now
+                    run = Screen(load(version, 'squeezed-empty-60'), width, late)
+
+                    def draw(command, run=run, after=after, shown=start + wait, **kwargs):
+                        if self.now >= shown:
+                            run.typed = after
+                            run.screen = after if run.pasted else run.screen
+                        return run(command, **kwargs)
+
+                    with patch.object(terminal_input, '_confirm_transcript', return_value=None):
+                        if wait < terminal_input.PASTE_BUDGET:
+                            terminal_input.submit(dict(CODEX, agent_version=version), message, draw)
+                        else:
+                            with self.assertRaises(terminal_input.DraftUnverified):
+                                terminal_input.submit(dict(CODEX, agent_version=version), message, draw)
+                    self.assertEqual(run.keys.count('Enter'), int(wait < terminal_input.PASTE_BUDGET), run.keys)
 
     def test_a_closed_command_menu_in_the_filled_box_is_refused(self):
         for version in VERSIONS:

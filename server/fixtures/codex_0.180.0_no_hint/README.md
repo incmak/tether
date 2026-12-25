@@ -28,6 +28,11 @@ on the screen. The files keep that blank last row, so do not strip their end.
   has a blank row in the draft, and `fill-lookalike` ends in a typed rule and status row. `fill-command-args` is
   `/rename probe name` before Enter, and `fill-command-args-after` the box after it. `fill-command-panel` is the panel of
   `/status`.
+- `fill-full`, `fill-tall`: a draft that leaves no room for the footer (B1685). `fill-full` fits a pane of 8 rows
+  exactly. `fill-tall` has 46 rows in a pane of 40, so a dim `↑` marks the hidden ones.
+- `fill-squeezed`, `squeezed`: one row shorter, in a pane of 8 rows. The status is the only footer row.
+  `fill-squeezed-empty` and `squeezed-empty` are the empty boxes before them.
+- `late-arrow`: a pasted draft of 7 rows in a pane of 8 rows, before Codex drew the `↑`. `late-arrow-after`: with it.
 - `command-permissions`: `/permissions` before Enter.
 - `command-panel`, `command-permissions-panel`: after Enter, a panel takes the place of the composer.
 - `command-unknown-after`: after Enter on `/foo bar`, Codex puts the text back.

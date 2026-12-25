@@ -5583,7 +5583,9 @@ def _codex_fill_frame(lines, styled, start):
     padding rows of the exact box. (): no fill touches the composer. None: a fill is present but is not the exact box.
     One fill must cover the row above the prompt marker and every row down to the status row, and nothing outside
     them: not the row above the box, and no cell from the status row to the end of the screen. Typed text cannot set a
-    fill, so a typed status row cannot end the box. A message in the chat has the same fill and a blank row below it."""
+    fill, so a typed status row cannot end the box. A message in the chat has the same fill and a blank row below it.
+    A tall draft leaves no row for the status (B1685): then the box ends on the last row of the screen. A write still
+    needs the cursor there (_codex_blank_hint)."""
     rows = _row_fills(styled)[:len(lines)]
     if not any(end or under - {None} for under, end in rows[max(start - 1, 0):]):
         return ()
@@ -5595,8 +5597,11 @@ def _codex_fill_frame(lines, styled, start):
         return rows[index] == ({colour} if lines[index] else set(), colour)
 
     status = next((index for index in range(start, len(lines)) if not filled(index, fill)), None)
+    if status is None:
+        status = len(lines)
     if (not filled(start - 1, fill) or start > 1 and rows[start - 2][1] == fill
-            or status is None or status < start + 2 or lines[status - 1].strip() or not lines[status].strip()
+            or status < start + 2 or lines[status - 1].strip()
+            or status < len(lines) and not lines[status].strip()
             or not all(filled(index, None) for index in range(status, len(lines)))):
         return None
     return start - 1, status - 1
@@ -5608,18 +5613,30 @@ def _codex_draft_frame(lines, styled, start, width):
     return _codex_fill_frame(lines, styled, start) if frame == () else frame
 
 
+def _codex_composer_full(lines, start):
+    """True when the box and its footer have the most rows that Codex allows (composer_height_limit in side_pane.rs of
+    0.177.3 and 0.180.0). Only then does an idle tab leave out footer rows. A starting tab has no footer at any height."""
+    height = len(lines)
+    return height - (start - 1) == min(max(height * 2 // 3, 8), height)
+
+
 def _codex_status_block(lines, start, end, idle_status):
     """The status rows below a framed draft when no hint is on the screen, else None. The footer's last row is blank, or
     with a picture attached Codex leaves that row out (B1675, footer rows in composer_layout.rs of 0.177.3 and 0.180.0).
     A hint such as "Paste pending.", which blocks Enter, would then be the last row, and Codex wraps the status at any
     word, so its text proves nothing. The rows must be idle_status: the ones above the hint in the empty box that this
-    send started from."""
+    send started from. A tall draft leaves one footer row or none (B1685, _codex_composer_full). A hint takes one row
+    before the status gets any (FooterLayout::allocate), so when that row is the status there is no hint. The caller
+    checks that it is. No row at all is an empty list, and only the filled box can show that. "Paste pending." has no
+    row there either, so a picture is refused."""
     below = lines[end + 1:]
-    if below and not below[-1].strip():
-        return below[:-1]
-    if below == idle_status and re.search(r'\[Image\s+#\d+\]', ' '.join(row.strip() for row in lines[start:end])):
+    picture = re.search(r'\[Image\s+#\d+\]', ' '.join(row.strip() for row in lines[start:end]))
+    if _codex_composer_full(lines, start) and (
+            len(below) == 1 and below[0].strip() or not below and not lines[end].strip() and not picture):
         return below
-    return None
+    if below and not below[-1].strip():
+        return below[:-1] or None
+    return below if below == idle_status and picture else None
 
 
 def _codex_context_alone(rows, width):
@@ -5655,6 +5672,7 @@ def _codex_blank_hint(lines, styled, start, frame, cursor, width, menu=True, idl
             and not styled[start].startswith('\x1b[2m', marker.end()) and ''.join(lines[start:end])[1:].strip() != ''
             and (not (top and lines[top - 1].strip()) or _codex_menu_ready(lines, styled, start, end, menu, cursor))
             and (_codex_context_alone(lines[end + 1:], width)
+                 or below == []
                  or below is not None and 0 < len(below) <= 5 and all(CODEX_FOOTER_INDENT.match(row) for row in below)
                  and CODEX_STATUS_START.match(below[0].strip()) is not None))
 
@@ -8598,8 +8616,16 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         startup_by = send_by if agent == 'codex' else None
         if agent == 'codex' and with_pictures:
             budget = max(0, pictures_by - time.monotonic())  # codex_shows used part of it.
+        redraw_by = time.monotonic() + budget if agent == 'codex' and not with_pictures else None
         first_draft = wait_for_draft(draft_entry, run, present=True, budget=budget,
                                      allow_scrolled=empty_verified, blank_hint=blank_hint)
+        # Codex can draw the rows of a tall draft first and the ↑ that marks the hidden ones later (B1685, over 0.5 s live
+        # on 0.180.0). Until then the draft reads as other text, so it gets the rest of the budget.
+        while (redraw_by is not None and not _pending_draft(first_draft, typed)
+               and not _long_draft(agent, first_draft, typed) and (left := redraw_by - time.monotonic()) > 0):
+            time.sleep(min(.05, left))
+            first_draft = wait_for_draft(draft_entry, run, present=True, budget=max(0, redraw_by - time.monotonic()),
+                                         allow_scrolled=empty_verified, blank_hint=blank_hint)
         current = first_draft
         settle = ENTER_SETTLE.get(agent, .2)
         if settle:
