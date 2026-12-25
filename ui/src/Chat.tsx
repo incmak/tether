@@ -42,7 +42,7 @@ import type { Session } from './Sidebar'
 import { shownState } from './paneState'
 import { MuteItem, Tools, Usage } from './Sheets'
 import { ModelPicker } from './ModelPicker'
-import { pillAnchor } from './modelOptions'
+import { pillAnchor, readsTerminal } from './modelOptions'
 import { AgentMap, AgentPill, useSubAgents } from './AgentMap'
 import { ImageViewer } from './ImageViewer'
 import { SentContent, sentContent } from './SentImages'
@@ -1731,6 +1731,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // Keep chat-usage fallback (Antigravity) separate from live footer model so stale usage never overrides ModelPicker.
   const liveModel = footer.model || (activePane.agent === 'codex' ? '' : footer.status?.split('|')[0].trim())
   const model = liveModel || (activePane.agent === 'antigravity' ? data?.usage?.model : undefined)
+  const modelMenu = writable && (state !== 'Working' || !readsTerminal(activePane))  // a terminal read would press keys in the turn
   const advisorAlert = activePane.agent === 'claude' && !!footer.advisor?.problems.length
   const tier = footer.tier === 'fast' || footer.tier === 'ultrafast' ? footer.tier : ''
   const tierLabel = tier ? `. ${tier === 'fast' ? 'Fast' : 'Ultrafast'} mode on` : ''
@@ -2191,7 +2192,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     ]} />
     {info && <SessionDetails key={`${activePane.id} ${data?.thread ?? activePane.thread ?? ''}`} api={api} pane={activePane} session={session} stack={groupName} footer={footer} mode={activePane.agent === 'antigravity' ? agyModeLabel : MODES[currentMode]} model={model ?? ''} context={context} state={shown} thread={data?.thread ?? activePane.thread} onClose={() => setInfo(false)}
       onFiles={folder => { setInfo(false); window.dispatchEvent(new CustomEvent('tether:open-files', { detail: { path: folder } })) }}
-      onModel={writable && state !== 'Working' ? () => { setInfo(false); setModelSheet(true) } : undefined}
+      onModel={modelMenu ? () => { setInfo(false); setModelSheet(true) } : undefined}
       onUsage={activePane.agent === 'claude' || activePane.agent === 'antigravity' ? () => { setInfo(false); setPlanSheet(true) } : activePane.agent === 'codex' ? () => { setInfo(false); setUsageSheet(true) } : undefined}
       onLive={show => { setInfo(false); setLiveSheet(show) }} onTools={activePane.agent !== 'shell' ? () => { setInfo(false); setTools(true) } : undefined}
       onBacklog={query => { setInfo(false); window.dispatchEvent(new CustomEvent('tether:open-backlog', { detail: { query } })) }} onRenamed={onUpdate} />}
@@ -2200,7 +2201,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     {planSheet && <PlanUsage api={api} onClose={() => setPlanSheet(false)} />}
     {continueSheet && <ContinueWith api={api} pane={activePane} thread={data?.thread ?? null} idle={state === 'Idle' || state === 'Stopped'} onClose={() => setContinueSheet(false)} onCreated={id => { setContinueSheet(false); onContinued(id) }} />}
     {modelSheet && <ModelPicker key={`${activePane.id} ${data?.thread ?? ''}`} api={api} pane={activePane} thread={data?.thread ?? null} holdEpoch={controlEpoch} at={modelSheet === true ? undefined : modelSheet}
-      currentLabel={activePane.agent === 'antigravity' ? undefined : liveModel} currentEffort={footer.effort} advisor={footer.advisor} onClose={() => setModelSheet(false)}
+      currentLabel={activePane.agent === 'antigravity' ? undefined : liveModel} currentEffort={footer.effort} advisor={footer.advisor} working={state === 'Working'} onClose={() => setModelSheet(false)}
       onApplied={(message, shown, wrap) => { if (!shown) setToast(wrap ? { fullText: message } : message); readFooter.current(); if (activePane.agent === 'antigravity') { void refresh(); onUpdate() } }}
       onContinue={activePane.agent === 'claude' || activePane.agent === 'codex' ? () => { setModelSheet(false); setContinueSheet(true) } : undefined} />}
     {waitingFor && waitList && <WaitingList waiting={waitingFor} at={waitList === true ? undefined : waitList} onOpen={onOpenPane} onClose={() => setWaitList(null)} />}
@@ -2208,7 +2209,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     {activePane.agent === 'antigravity' && data?.usage?.billing === 'Vertex AI · Friday Google Cloud project' && <p className="agy-billing">Vertex AI test tab · billed to the Friday Google Cloud project</p>}
     <Composer key={draftMount} keepInputFocus={keepComposerFocus} desktopCompact={desktopCompact} recoverable={recoverable} onRecover={previous => recoverDraft(draftKey, previous)}
       onTerminalEscape={allowsKey('Escape') ? () => void sendKey('Escape') : undefined} options={activePane.agent === 'shell' ? waitPill && <span className="composer-pills">{waitPill}</span> : <span className="composer-pills">
-      <button type="button" className="pill" aria-label={`Model and effort${advisorAlert ? `. Advisor ${footer.advisor?.name} is not attached` : ''}${tierLabel}`} disabled={!writable || state === 'Working'} aria-haspopup="dialog" aria-expanded={!!modelSheet} onClick={event => setModelSheet(modelSheet ? false : pillAnchor(event.currentTarget))}>
+      <button type="button" className="pill" aria-label={`Model and effort${advisorAlert ? `. Advisor ${footer.advisor?.name} is not attached` : ''}${tierLabel}`} disabled={!modelMenu} aria-haspopup="dialog" aria-expanded={!!modelSheet} onClick={event => setModelSheet(modelSheet ? false : pillAnchor(event.currentTarget))}>
         {advisorAlert && <TriangleAlert size={13} className="pill-warning" aria-hidden="true" />}
         <span className="pill-text">{model || 'Model'}</span>
         {footer.effort && <span className="pill-effort">· {footer.effort}</span>}

@@ -47,9 +47,9 @@ def trust_card(cwd, folder=None):
                 trust={'folder': folder, 'target': folder})
 
 
-def option(model, effort, efforts=None):
+def option(model, effort):
     labels = ('Luna', 'Sol')
-    return dict(agent='codex', current_effort=effort, efforts=efforts or ['low', 'medium', 'max'],
+    return dict(agent='codex', current_effort=effort, efforts=['low', 'medium'],
                 models=[dict(id=str(i), label=label, current=label == model) for i, label in enumerate(labels, 1)])
 
 
@@ -486,29 +486,22 @@ class CanaryTests(unittest.TestCase):
         self.assertEqual(self.requests.call_args.args[1]['choice'], 3)
         self.assertFalse((trial.cwd / 'canary-no-60.txt').exists())
 
-    def test_model_legs_and_skip_max(self):
+    def test_model_legs_and_the_max_refusal(self):
         trial = self.trial()
         trial.chat = Mock(return_value=IDLE)
         trial.result['cases']['model-120'] = {}
         receipt = dict(applied=True, message='Model changed for this session only')
         refusal = canary.ApiError(shared.API + 'model', 503, error='Tether cannot set Max reasoning yet (B1345).')
-        for efforts, targets in ((None, ['medium', 'max', 'low']), (['low', 'medium'], ['medium', 'low'])):
-            with self.subTest(efforts=efforts):
-                self.requests.reset_mock()
-                responses = [option('Luna', 'low', efforts), receipt, option('Sol', 'medium')]
-                if efforts is None:
-                    # Review r2 #1: Max is refused (B1345) and leaves the model and effort as they were.
-                    responses.extend([refusal, option('Sol', 'medium')])
-                responses.extend([receipt, option('Luna', 'low')])
-                self.requests.side_effect = responses
-                trial.model(120)
-                writes = [body for (route, body), _ in self.requests.call_args_list if route == shared.API + 'model']
-                self.assertEqual([body['effort'] for body in writes], targets)
-                self.assertTrue(all(body['active'] is False for body in writes))
-                trial.chat.assert_called()
-                self.assertEqual(trial.result['cases']['model-120']['advanced'],
-                                 'refused: B1345' if efforts is None else
-                                 'not tested: max is not listed for the original model')
+        # Max is refused (B1345) though the list never offers it, and leaves the model and effort as they were (review r2 #1).
+        # The list can still name the old model just after a switch.
+        self.requests.side_effect = [option('Luna', 'low'), receipt, option('Luna', 'low'), option('Sol', 'medium'),
+                                     refusal, option('Sol', 'medium'), receipt, option('Luna', 'low')]
+        trial.model(120)
+        writes = [body for (route, body), _ in self.requests.call_args_list if route == shared.API + 'model']
+        self.assertEqual([body['effort'] for body in writes], ['medium', 'max', 'low'])
+        self.assertTrue(all(body['active'] is False for body in writes))
+        trial.chat.assert_called()
+        self.assertEqual(trial.result['cases']['model-120']['advanced'], 'refused: B1345')
 
     def test_model_leg_fails_when_max_is_applied_or_moves_the_effort(self):
         trial = self.trial()
@@ -594,11 +587,11 @@ class CanaryTests(unittest.TestCase):
                               trace.mock_calls)
 
     def test_numbered_menu_counts_models_from_the_catalog(self):
-        # Review r2 #3: /model-options and the card read one screen, so a list cut to 8 rows matches itself.
+        # Review r2 #3: a card cut to 8 rows does not verify, because the catalog says there are 9.
         trial = self.trial()
-        listed = self.listed(self.NINE[:8])
-        for catalog, error in ((9, 'did not list every model'), (0, 'Could not read the Codex model catalog')):
+        for catalog, error in ((9, 'did not verify the expected models'), (0, 'Could not read the Codex model catalog')):
             with self.subTest(catalog=catalog):
+                listed = self.listed()
                 self.catalog = catalog
                 with self.assertRaisesRegex(canary.CanaryError, error):
                     self.run_menu(trial, self.model_card(self.NINE[:8]), listed)

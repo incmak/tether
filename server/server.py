@@ -172,6 +172,7 @@ import task_tree_api
 import task_tree_close
 import helper_tabs
 import groups_api
+import ultracode
 import undo
 import undo_api
 import upkeep_api
@@ -1116,6 +1117,55 @@ def screen_write(entry, body):
         if entry.get('agent') == 'claude':
             ask_bridge.pending.check_epoch(entry['id'], body)
         yield
+
+
+def _listed_models(config, *, refresh=False):
+    """The model menu without the terminal, so it takes no SEND_LOCK and opens while the agent works."""
+    model = effort = None
+    if config['agent'] == 'claude':
+        metrics = agents.claude_metrics(config.get('thread'))
+        model = (metrics.get('model') or {}).get('id')
+        try:
+            state = claude_hooks.read_state(config['thread'])
+        except (OSError, ValueError, KeyError, TypeError):
+            state = None
+        effort = claude_hooks.with_effort({}, metrics, state).get('effort')
+    elif config['agent'] == 'codex' and config.get('transcript') and not config.get('ambiguous'):
+        state = history.read(config['transcript'], codex_state, codex_consume, with_offset=True)
+        model, effort = state['model'], state.get('effort')
+    result = model_picker.listed_options(config, model, effort, tab_folder(config), refresh)
+    if config['agent'] == 'claude':
+        efforts = next((row['efforts'] for row in result['models'] if row['current']), None)
+        result['ultracode'] = {'supported': False} if ultracode.refusal(config, efforts) else ultracode.state(config, lambda: capture(config))
+    return result
+
+
+def _set_ultracode(config, body):
+    """Claude's receipt for /effort ultracode, or an error. Never type another /effort word: Claude saves a level as the
+    default for new sessions. Only the typing holds SEND_LOCK, so other tabs can send while Tether waits for the receipt."""
+    on = body['ultracode']
+    if config['agent'] != 'claude' or not isinstance(on, bool):
+        raise ValueError('Ultracode is on or off, for Claude only.')
+    if why := ultracode.refusal(config):
+        raise RuntimeError(why)
+    unproven = None
+    with SEND_LOCK, screen_write(config, body):
+        pane_transition.check(config['id'])
+        if live_status(config)['state'] != 'Idle':
+            raise RuntimeError('You can change this when the turn ends.')
+        marked = ultracode.mark(config)
+        try:
+            submit_locked('/effort ultracode' if on else '/effort ultracode off', config, exact=True)  # logs its failure
+        except UnconfirmedDelivery as exc:
+            unproven = exc
+        except DraftUnverified as exc:
+            if not exc.pasted:
+                raise
+            unproven = exc
+    message = ultracode.receipt(marked, on)
+    if message is None:
+        raise unproven or RuntimeError('Claude did not confirm the change. Check the terminal view.')
+    return message
 
 
 def _mak_request(headers):
@@ -6624,7 +6674,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self.respond(200, {'accepted': True})
                 return
-            if self.path == '/mobile/api/model':
+            if self.path == '/mobile/api/model' and 'ultracode' not in body:
                 # Row IDs are positions. Require a label before looking up the pane.
                 label = body.get('label')
                 if not isinstance(label, str) or not label.strip():
@@ -6759,6 +6809,16 @@ class Handler(BaseHTTPRequestHandler):
                     pane_transition.check(config['id'])
                     result = subagent_stop.stop(config, body.get('id'))
                 self.respond(200, result)
+                return
+            if self.path == '/mobile/api/model-options' and not model_picker.reads_terminal(config):
+                self.respond(200, _listed_models(config, refresh=body.get('refresh') is True))
+                return
+            if self.path == '/mobile/api/model' and 'ultracode' in body:
+                message = _set_ultracode(config, body)
+                if choose(config['id'], refresh=True).get('thread') != thread:
+                    self.respond(409, {'error': SEND_CONVERSATION_CHANGED})
+                    return
+                self.respond(200, {'applied': True, 'message': message, 'ultracode': body['ultracode']})
                 return
             if self.path in ('/mobile/api/model-options', '/mobile/api/model'):
                 with SEND_LOCK, screen_write(config, body):

@@ -3044,7 +3044,7 @@ class ModelPickerTests(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 0, stdout=after if keys else before)
 
                 with patch.object(model_picker, 'open_picker'):
-                    self.assertEqual(model_picker.apply(entry, '5', run=run, sleep=lambda _: None),
+                    self.assertEqual(model_picker.apply(entry, '5', label='Haiku 5.5', run=run, sleep=lambda _: None),
                                      {'applied': True, 'message': receipt})
                 self.assertEqual(model_picker.confirmation_lines(model_picker.recent(after)), [receipt])
                 self.assertEqual(keys, ['s'])
@@ -3168,7 +3168,7 @@ class ModelPickerTests(unittest.TestCase):
         fable = unmarked.replace('   3.', ' ❯ 3.')
         low = fable.replace('Medium effort', 'Low effort')
         receipt = 'Set model to Fable 5.2 for this session only with low effort'
-        for label, matches in (('Sonnet 5.5', False), ('Fable', False), ('  fABLE\t5.2  ', True)):
+        for label, matches in (('Fable', False), ('Fable 5.1', False), ('  fABLE\t5.2  ', True)):
             with self.subTest(label=label), patch.object(model_picker, 'open_picker'):
                 if matches:
                     run, keys = self.replay_picker(models, sonnet, fable, low, f'⎿ {receipt}\n❯\n')
@@ -3176,10 +3176,13 @@ class ModelPickerTests(unittest.TestCase):
                     self.assertEqual(result, {'applied': True, 'message': receipt})
                     self.assertEqual(keys, ['Up', 'Up', 'Left', 's'])
                 else:
-                    run, keys = self.replay_picker(models, sonnet, fable, '❯\n')
-                    with self.assertRaisesRegex(model_picker.PickerError, r'^The model list changed\. Refresh the list, then try again\.$'):
-                        model_picker.apply(entry, '3', 'low', label=label, run=run, sleep=lambda _: None)
-                    self.assertEqual(keys, ['Up', 'Up', 'Escape'])
+                    # One lap looks for the name, then the picker closes: no slider key and no choosing key.
+                    more = self.screen(self.CLAUDE_MORE)
+                    lap = [unmarked.replace(f'   {row}.', f' ❯ {row}.') for row in (1, 2, 3, 4)]
+                    run, keys = self.replay_picker(models, more, *lap, '❯\n')
+                    with self.assertRaisesRegex(model_picker.ModelNotShown, f'Claude shows no single "{label}"'):
+                        model_picker.apply(entry, '', 'low', label=label, run=run, sleep=lambda _: None)
+                    self.assertEqual(keys, ['Down'] * 5 + ['Escape'])
 
     def test_codex_apply_rejects_a_stale_label_before_enter(self):
         import model_picker
@@ -3211,13 +3214,12 @@ class ModelPickerTests(unittest.TestCase):
         import model_picker
         entry = {'id': '%1', 'agent': 'claude'}
         models = self.screen(self.CLAUDE_MODEL)
-        sonnet = models.replace('❯ 5.', '  5.').replace('   4.', ' ❯ 4.')
         message = 'Set model to Haiku 5.5 for this session only with low effort'
         with patch.object(model_picker, 'open_picker'):
-            run, keys = self.replay_picker(models, sonnet, '❯\n')
+            run, keys = self.replay_picker(models, '❯\n')
             with self.assertRaisesRegex(model_picker.PickerError, 'The active model changed'):
                 model_picker.apply(entry, '4', 'low', label='Sonnet 5.5', active=True, run=run, sleep=lambda _: None)
-            self.assertEqual(keys, ['Up', 'Escape'])
+            self.assertEqual(keys, ['Escape'])
 
             low = models.replace('Medium effort', 'Low effort')
             run, keys = self.replay_picker(models, low, f'⎿ {message}\n❯\n')
@@ -3919,199 +3921,62 @@ class ModelPickerTests(unittest.TestCase):
         self.assertEqual([row['id'] for row in result['rows'] if row['selected']], ['5'])
         self.assertEqual(keys, ['Up'])
 
-    def test_claude_traversal_refuses_a_cycle_or_an_oversized_list(self):
+    def test_claude_apply_follows_the_pane(self):
         import model_picker
-        entry = {'id': '%1', 'agent': 'claude'}
-        for reported, actual, presses in ((2, 2, 2), (13, 13, 13), (13, 2, 2), (31, 2, 0)):
-            with self.subTest(reported=reported, actual=actual):
-                keys, selected = [], 1
 
-                def run(argv, **kwargs):
-                    nonlocal selected
-                    if argv[1] == 'send-keys':
-                        keys.append(argv[-1])
-                        selected = selected % actual + 1
-                    last = max(2, selected)
-                    rows = ''.join(f'{"❯" if row == selected else " "} {row}. Model {row}\n' for row in (last - 1, last))
-                    heading = '… +35 models\nSelect model\n' if '-S' in argv or last == 2 else ''
-                    above = f'↑ {last - 2} more\n' if last > 2 else ''
-                    below = f'↓ {reported - last} more\n' if last < reported else ''
-                    text = heading + above + rows + below + self.CLAUDE_HINT
-                    return subprocess.CompletedProcess(argv, 0, stdout=text)
+        now, ready_at, phase = 0, 0, 'idle'
+        selected, effort = 1, 'medium'
+        keys = []
+        old = '⎿ Model set to First\n'
 
-                if reported == actual:
-                    result = model_picker.claude_options(entry, run, lambda _: None)
-                    self.assertEqual([row['id'] for row in result['models']], [str(i) for i in range(1, actual + 1)])
-                    self.assertEqual(selected, 1)
+        def sleep(seconds):
+            nonlocal now
+            now = round(now + seconds, 8)
+
+        def run(argv, **kwargs):
+            nonlocal phase, ready_at, selected, effort
+            if argv[1] == 'send-keys':
+                key = argv[-1]
+                keys.append(key)
+                self.assertGreaterEqual(now, ready_at)
+                if key == '/model':
+                    phase, ready_at = 'command', now + 0.05
+                elif key == 'Enter':
+                    self.assertEqual(phase, 'command')
+                    phase = 'picker'
+                elif key in ('Up', 'Down'):
+                    selected = 3 - selected
+                elif key == 'Left':
+                    effort = 'low'
+                elif key == 'Right':
+                    effort = 'medium'
+                elif key == 's':
+                    phase, ready_at = 'applied', round(now + 0.05, 8)
+                elif key == 'Escape':
+                    phase = 'idle'
                 else:
-                    with self.assertRaises(model_picker.PickerError):
-                        model_picker.claude_options(entry, run, lambda _: None)
-                self.assertEqual(keys, ['Down'] * presses)
+                    self.fail(f'Unexpected key {key}')
+            text = old + '❯\n'
+            if phase == 'command' and now >= ready_at:
+                text = old + '❯ /model\n'
+            elif phase == 'picker':
+                mark = '❯' if selected == 1 else ' '
+                text = old + f'Select model\n{mark} 1. First ✔\n'
+                mark = '❯' if selected == 2 else ' '
+                text += f'{mark} 2. Second\n'
+                text += f'{effort} effort ←/→ to adjust\n' + self.CLAUDE_HINT
+            elif phase == 'applied' and now >= ready_at:
+                text = old + '⎿ Model set to Second\n❯\n'
+            return subprocess.CompletedProcess(argv, 0, stdout=text)
 
-    def test_claude_options_walks_the_more_models_row_and_probes_from_the_start_model(self):
-        import model_picker
         entry = {'id': '%1', 'agent': 'claude'}
-        levels = ['low', 'medium', 'high', 'xhigh', 'max']
-        for model_count, start in ((5, 5), (2, 1), (2, 3)):
-            with self.subTest(model_count=model_count, start=start):
-                more = model_count + 1
-                probe_model = model_count if start == more else start
-                selected, effort, keys = start, 1, []
-
-                def run(argv, **kwargs):
-                    nonlocal selected, effort
-                    if argv[1] == 'send-keys':
-                        key = argv[-1]
-                        keys.append(key)
-                        if key == 'Down':
-                            selected = selected % more + 1
-                        elif key == 'Up':
-                            selected = (selected - 2) % more + 1
-                        elif key in ('Left', 'Right'):
-                            self.assertEqual(selected, probe_model)
-                            effort += 1 if key == 'Right' else -1
-                        elif key == 'Escape':
-                            selected = None
-                        else:
-                            self.fail(f'Unexpected key {key}')
-                    text = '❯\n'
-                    if selected is not None:
-                        rows = ''.join(f'  {"❯" if row == selected else " "} {row}.  Model {row}'
-                                       f'{" ✔" if row == model_count else ""}\n'
-                                       for row in range(1, more))
-                        mark = '❯' if selected == more else ' '
-                        text = f'Select model\n{rows}  {mark} ▸   More models\n'
-                        if selected == more:
-                            text += '\nEnter to expand · Esc to cancel\n'
-                        else:
-                            text += f'\n◐ {levels[effort]} effort ←/→ to adjust\n'
-                            text += '\ns to use this session only · Enter to save · Esc to cancel\n'
-                    return subprocess.CompletedProcess(argv, 0, stdout=text)
-
-                with patch.object(model_picker, 'open_picker'):
-                    result = model_picker.options(entry, run=run, sleep=lambda _: None)
-                self.assertEqual([row['id'] for row in result['models']], [str(row) for row in range(1, more)])
-                self.assertEqual(result['efforts'], levels)
-                self.assertEqual(result['current_effort'], None if start == more else 'medium')
-                back_to_model = ['Up'] if start == more else []
-                self.assertEqual(keys, ['Down'] * more + back_to_model + ['Left'] + ['Right'] * 4 + ['Escape'])
-
-    def test_claude_apply_refuses_the_more_models_position(self):
-        import model_picker
-        entry = {'id': '%1', 'agent': 'claude'}
-        frame = self.screen(self.CLAUDE_MODEL)
-        for target in ('6', 'more-models'):
-            with self.subTest(target=target):
-                keys = []
-
-                def run(argv, **kwargs):
-                    if argv[1] == 'send-keys':
-                        keys.append(argv[-1])
-                    return subprocess.CompletedProcess(argv, 0, stdout='❯\n' if keys else frame)
-
-                with patch.object(model_picker, 'open_picker'):
-                    with self.assertRaisesRegex(model_picker.PickerError, 'That choice is not in the list'):
-                        model_picker.apply(entry, target, run=run, sleep=lambda _: None)
-                self.assertEqual(keys, ['Escape'])
-
-    def test_claude_options_and_apply_follow_the_pane(self):
-        import model_picker
-
-        for action, model_count in (('options', 1), ('options', 2), ('apply', 2)):
-            with self.subTest(action=action, model_count=model_count):
-                now, ready_at, phase = 0, 0, 'idle'
-                selected, effort = 1, 'medium'
-                keys = []
-                old = '⎿ Model set to First\n'
-
-                def sleep(seconds):
-                    nonlocal now
-                    now = round(now + seconds, 8)
-
-                def run(argv, **kwargs):
-                    nonlocal phase, ready_at, selected, effort
-                    if argv[1] == 'send-keys':
-                        key = argv[-1]
-                        keys.append(key)
-                        self.assertGreaterEqual(now, ready_at)
-                        if key == '/model':
-                            phase, ready_at = 'command', now + 0.05
-                        elif key == 'Enter':
-                            self.assertEqual(phase, 'command')
-                            phase = 'picker'
-                        elif key in ('Up', 'Down'):
-                            if model_count > 1:
-                                selected = 3 - selected
-                        elif key == 'Left':
-                            effort = 'low'
-                        elif key == 'Right':
-                            effort = 'medium'
-                        elif key == 's':
-                            phase, ready_at = 'applied', round(now + 0.05, 8)
-                        elif key == 'Escape':
-                            phase = 'idle'
-                        else:
-                            self.fail(f'Unexpected key {key}')
-                    text = old + '❯\n'
-                    if phase == 'command' and now >= ready_at:
-                        text = old + '❯ /model\n'
-                    elif phase == 'picker':
-                        mark = '❯' if selected == 1 else ' '
-                        text = old + f'Select model\n{mark} 1. First ✔\n'
-                        if model_count > 1:
-                            mark = '❯' if selected == 2 else ' '
-                            text += f'{mark} 2. Second\n'
-                        text += f'{effort} effort ←/→ to adjust\n' + self.CLAUDE_HINT
-                    elif phase == 'applied' and now >= ready_at:
-                        text = old + '⎿ Model set to Second\n❯\n'
-                    return subprocess.CompletedProcess(argv, 0, stdout=text)
-
-                entry = {'id': '%1', 'agent': 'claude'}
-                with patch.object(terminal, 'verify'), patch.object(terminal, 'empty_prompt'), \
-                        patch.object(terminal, 'live_status', return_value={'state': 'Idle'}), \
-                        own_time(model_picker, monotonic=lambda: now):
-                    if action == 'options':
-                        result = model_picker.options(entry, run=run, sleep=sleep)
-                        self.assertEqual([row['label'] for row in result['models']], ['First', 'Second'][:model_count])
-                        self.assertEqual((result['current_effort'], result['efforts']), ('medium', ['low', 'medium']))
-                        steps = ['Down', 'Down'] if model_count > 1 else []
-                        self.assertEqual(keys, ['/model', 'Enter', *steps, 'Left', 'Right', 'Right', 'Escape'])
-                        self.assertAlmostEqual(now, 1.675 + 0.025 * len(steps))  # medium is not always an end: the full redraw wait
-                    else:
-                        result = model_picker.apply(entry, '2', 'low', run=run, sleep=sleep)
-                        self.assertEqual(result, {'applied': True, 'message': 'Model set to Second'})
-                        self.assertEqual(keys, ['/model', 'Enter', 'Down', 'Left', 's'])
-                        self.assertAlmostEqual(now, 0.2 + model_picker.POLL_INTERVAL)  # confirm the stable redraw
-
-    def test_effort_probe_survives_a_slow_slider_redraw(self):
-        import model_picker
-        levels = ['low', 'medium', 'high', 'xhigh', 'max']
-        entry = {'id': '%1', 'agent': 'claude'}
-        for status_changes in (False, True):
-            with self.subTest(status_changes=status_changes):
-                now, at, shown, shown_at, keys = 0, 1, 1, 0, []
-
-                def sleep(seconds):
-                    nonlocal now
-                    now = round(now + seconds, 8)
-
-                def run(argv, **kwargs):
-                    nonlocal at, shown, shown_at
-                    if argv[1] == 'send-keys':
-                        keys.append(argv[-1])
-                        at = max(0, at - 1) if argv[-1] == 'Left' else min(len(levels) - 1, at + 1)
-                        shown_at = now + 0.5
-                    if now >= shown_at:
-                        shown = at
-                    status = f'Status update {len(keys)}\n' if status_changes else ''
-                    text = f'{status}Select model\n❯ 1. First ✔\n◐ {levels[shown].capitalize()} effort ←/→ to adjust\n'
-                    return subprocess.CompletedProcess(argv, 0, stdout=text + self.CLAUDE_HINT)
-
-                with own_time(model_picker, monotonic=lambda: now):
-                    row = {'id': '1', 'label': 'First'}
-                    self.assertEqual(model_picker.probe_levels(entry, 'medium', run, sleep, model_row=row), levels)
-                # No press at an end that is always an end: low and max.
-                self.assertEqual(keys, ['Left', 'Right', 'Right', 'Right', 'Right'])
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'empty_prompt'), \
+                patch.object(terminal, 'live_status', return_value={'state': 'Idle'}), \
+                own_time(model_picker, monotonic=lambda: now):
+            result = model_picker.apply(entry, '2', 'low', label='Second', run=run, sleep=sleep)
+            self.assertEqual(result, {'applied': True, 'message': 'Model set to Second'})
+            self.assertEqual(keys, ['/model', 'Enter', 'Down', 'Left', 's'])
+            self.assertAlmostEqual(now, 0.2 + model_picker.POLL_INTERVAL)  # confirm the stable redraw
 
     def test_claude_effort_apply_checks_the_live_model_and_level_before_left(self):
         import model_picker
@@ -4136,31 +4001,8 @@ class ModelPickerTests(unittest.TestCase):
                     return subprocess.CompletedProcess(argv, 0, stdout=before if reads <= stable_reads else frame)
 
                 with self.assertRaises(model_picker.PickerError):
-                    model_picker.claude_apply(entry, '5', 'low', run, lambda _: None)
+                    model_picker.claude_apply(entry, '5', 'low', run, lambda _: None, label='Haiku 5.5')
                 self.assertEqual(keys, [])
-
-    def test_claude_effort_probe_rechecks_the_row_before_next_key(self):
-        import model_picker
-        entry = {'id': '%1', 'agent': 'claude'}
-        before = 'Select model\n❯ 1. First ✔\nMedium effort ←/→ to adjust\n' + self.CLAUDE_HINT
-        low = before.replace('Medium effort', 'Low effort')
-        wrong_model = low.replace('First ✔', 'Second ✔')
-        reads, keys = 0, []
-
-        def run(argv, **kwargs):
-            nonlocal reads
-            if argv[1] == 'send-keys':
-                keys.append(argv[-1])
-            elif keys:
-                reads += 1
-            frame = before
-            if keys:
-                frame = low if reads <= 2 else wrong_model
-            return subprocess.CompletedProcess(argv, 0, stdout=frame)
-
-        with self.assertRaises(model_picker.PickerError):
-            model_picker.claude_options(entry, run, lambda _: None)
-        self.assertEqual(keys, ['Left'])
 
     def test_claude_apply_rechecks_the_model_and_requested_effort_before_s(self):
         import model_picker
@@ -4187,7 +4029,7 @@ class ModelPickerTests(unittest.TestCase):
                 with patch.object(model_picker, 'open_picker'), \
                         patch.dict(model_picker.APPLY, claude=apply_then_change_selection):
                     with self.assertRaises(model_picker.PickerError):
-                        model_picker.apply(entry, '3', 'medium', run=run, sleep=lambda _: None)
+                        model_picker.apply(entry, '3', 'medium', label='Model 3', run=run, sleep=lambda _: None)
                 self.assertEqual(keys, ['Escape'])
 
     def test_claude_apply_checks_the_model_named_in_the_confirmation(self):
@@ -4209,10 +4051,10 @@ class ModelPickerTests(unittest.TestCase):
 
                 with patch.object(model_picker, 'open_picker'):
                     if matches:
-                        self.assertTrue(model_picker.apply(entry, '1', run=run, sleep=lambda _: None)['applied'])
+                        self.assertTrue(model_picker.apply(entry, '1', label='Sonnet 5.5', run=run, sleep=lambda _: None)['applied'])
                     else:
                         with self.assertRaises(model_picker.PickerError):
-                            model_picker.apply(entry, '1', run=run, sleep=lambda _: None)
+                            model_picker.apply(entry, '1', label='Sonnet 5.5', run=run, sleep=lambda _: None)
                 self.assertEqual(keys, ['s'])
 
     def switch_frames(self, width):
@@ -4231,7 +4073,7 @@ class ModelPickerTests(unittest.TestCase):
                 picker, dialog, receipt = self.switch_frames(width)
                 effort_frames = (picker.replace('Medium effort (default)', 'High effort'),) if effort else ()
                 run, keys = self.replay_picker(picker, *effort_frames, dialog, receipt)
-                self.assertEqual(model_picker.apply(entry, '3', effort, run=run, sleep=lambda _: None), {
+                self.assertEqual(model_picker.apply(entry, '3', effort, label='Fable 5.2', run=run, sleep=lambda _: None), {
                     'applied': True,
                     'message': 'Set model to Fable 5.2 for this session only',
                     'note': 'Claude re-reads the whole conversation on the next reply.',
@@ -4252,7 +4094,7 @@ class ModelPickerTests(unittest.TestCase):
                 dialog = live.replace('Sonnet 5.5', 'Fable 5.2')
                 self.assertIn('  enter to confirm · esc to cancel', dialog)
                 run, keys = self.replay_picker(picker, dialog, receipt)
-                self.assertEqual(model_picker.apply(entry, '3', run=run, sleep=lambda _: None), {
+                self.assertEqual(model_picker.apply(entry, '3', label='Fable 5.2', run=run, sleep=lambda _: None), {
                     'applied': True,
                     'message': 'Set model to Fable 5.2 for this session only',
                     'note': 'Claude re-reads the whole conversation on the next reply.',
@@ -4280,10 +4122,10 @@ class ModelPickerTests(unittest.TestCase):
         # that worked.
         import model_picker
         entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.352'}
-        for width in (120, 60):
-            with self.subTest(width=width), patch.object(model_picker, 'open_picker'):
+        for width, label in ((120, 'Sonnet'), (60, 'Sonnet'), (120, 'Sonnet 5.5'), (60, 'Sonnet 5.5')):  # the page sends the full name
+            with self.subTest(width=width, label=label), patch.object(model_picker, 'open_picker'):
                 run, keys = self.replay_picker(*self.built_in_list_frames(width))
-                self.assertEqual(model_picker.apply(entry, '4', run=run, sleep=lambda _: None, label='Sonnet'), {
+                self.assertEqual(model_picker.apply(entry, '4', run=run, sleep=lambda _: None, label=label), {
                     'applied': True,
                     'message': 'Set model to Sonnet 5.5 for this session only',
                     'note': 'Claude re-reads the whole conversation on the next reply.',
@@ -4312,13 +4154,13 @@ class ModelPickerTests(unittest.TestCase):
             with self.subTest(message=message), patch.object(model_picker, 'open_picker'):
                 run, keys = self.replay_slow_escape(shown, asked, stale_reads=0)
                 with self.assertRaises(model_picker.PickerError) as error:
-                    model_picker.apply(entry, '4', run=run, sleep=lambda _: None)
+                    model_picker.apply(entry, '4', label='Sonnet', run=run, sleep=lambda _: None)
                 self.assertEqual(str(error.exception), f'Claude asked to switch to {named}, {message}. Nothing changed.')
                 self.assertEqual(keys, cancelled)
         run, keys = self.replay_picker(picker, dialog, receipt.replace('Sonnet 5.5', 'Sonnet 4.5'))
         with patch.object(model_picker, 'open_picker'), self.assertRaisesRegex(
                 model_picker.PickerError, 'The terminal confirmed a different model'):
-            model_picker.apply(entry, '4', run=run, sleep=lambda _: None)
+            model_picker.apply(entry, '4', label='Sonnet', run=run, sleep=lambda _: None)
         self.assertEqual(keys, ['s', 'Enter'])
 
     def replay_slow_escape(self, picker, dialog, stale_reads):
@@ -4346,7 +4188,7 @@ class ModelPickerTests(unittest.TestCase):
         # reads. The picker must be closed after it shows, not left open.
         run, keys = self.replay_slow_escape(picker, dialog.replace('Fable 5.2', 'Opus 5.5'), stale_reads=3)
         with patch.object(model_picker, 'open_picker'), self.assertRaises(model_picker.PickerError) as error:
-            model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+            model_picker.apply(entry, '3', label='Fable 5.2', run=run, sleep=lambda _: None)
         self.assertEqual(str(error.exception), 'Claude asked to switch to Opus 5.5, not Fable 5.2. Nothing changed.')
         self.assertEqual(keys, ['s', 'Escape', 'Escape'])
 
@@ -4356,7 +4198,7 @@ class ModelPickerTests(unittest.TestCase):
         picker, dialog, _ = self.switch_frames(120)
         run, keys = self.replay_slow_escape(picker, dialog.replace('Fable 5.2', 'Opus 5.5'), stale_reads=10 ** 6)
         with patch.object(model_picker, 'open_picker'), self.assertRaisesRegex(model_picker.PickerError, 'the dialog may still be open'):
-            model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+            model_picker.apply(entry, '3', label='Fable 5.2', run=run, sleep=lambda _: None)
         self.assertEqual(keys, ['s', 'Escape'])
 
     def default_frames(self):
@@ -4371,10 +4213,22 @@ class ModelPickerTests(unittest.TestCase):
         picker, dialog, receipt = self.default_frames()
         run, keys = self.replay_picker(picker, dialog, receipt)
         with patch.object(model_picker, 'open_picker'):
-            result = model_picker.apply(entry, '1', run=run, sleep=lambda _: None)
+            result = model_picker.apply(entry, '1', label='Default (recommended)', run=run, sleep=lambda _: None)
         self.assertEqual(result, {'applied': True, 'note': 'Claude re-reads the whole conversation on the next reply.',
                                   'message': 'Set model to Opus 5.5 (default) for this session only'})
         self.assertEqual(keys, ['s', 'Enter'])
+
+    def test_claude_active_effort_accepts_the_default_row_that_names_the_model(self):
+        # The page knows the model as "Opus 5.5". In the picker the current row can be "Default (recommended)".
+        import model_picker
+        entry = {'id': '%1', 'agent': 'claude', 'agent_version': '2.1.336'}
+        picker = self.default_frames()[0].replace('Haiku 5.5 ✔ ', 'Haiku 5.5   ').replace('(recommended)  ', '(recommended) ✔  ')
+        receipt = 'Set model to Opus 5.5 (default) for this session only with medium effort'
+        run, keys = self.replay_picker(picker, picker.replace('High effort', 'Medium effort'), f'⎿ {receipt}\n❯\n')
+        with patch.object(model_picker, 'open_picker'):
+            result = model_picker.apply(entry, '', 'medium', label='Opus 5.5', active=True, run=run, sleep=lambda _: None)
+        self.assertEqual(result, {'applied': True, 'message': receipt})
+        self.assertEqual(keys, ['Left', 's'])
 
     def test_claude_cancels_the_default_row_when_the_dialog_names_a_plain_model(self):
         import model_picker
@@ -4384,7 +4238,7 @@ class ModelPickerTests(unittest.TestCase):
         run, keys = self.replay_slow_escape(picker, plain, stale_reads=0)
         with patch.object(model_picker, 'open_picker'), self.assertRaisesRegex(
                 model_picker.PickerError, r'^Claude asked to switch to Opus 5\.5, not Default \(recommended\)\. Nothing changed\.$'):
-            model_picker.apply(entry, '1', run=run, sleep=lambda _: None)
+            model_picker.apply(entry, '1', label='Default (recommended)', run=run, sleep=lambda _: None)
         self.assertEqual(keys, ['s', 'Escape', 'Escape'])
 
     def receipt_record(self, shape, text, age=0.0, *, command='model', content=None):
@@ -4452,7 +4306,7 @@ class ModelPickerTests(unittest.TestCase):
 
             with patch.object(model_picker, 'open_picker'):
                 try:
-                    return model_picker.apply(entry, '3', run=run, sleep=lambda _: None), keys
+                    return model_picker.apply(entry, '3', label='Fable 5.2', run=run, sleep=lambda _: None), keys
                 except model_picker.PickerError as error:
                     return error, keys
 
@@ -4536,7 +4390,7 @@ class ModelPickerTests(unittest.TestCase):
                 return subprocess.CompletedProcess(argv, 0, stdout=receipt if 'Enter' in keys else dialog if keys else picker)
 
             with patch.object(model_picker, 'open_picker'), self.controlled_clock():
-                result = model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+                result = model_picker.apply(entry, '3', label='Fable 5.2', run=run, sleep=lambda _: None)
         self.assertEqual(result, {'applied': True, 'note': 'Claude re-reads the whole conversation on the next reply.',
                                   'message': 'Set model to Fable 5.2 for this session only'})
         self.assertEqual(keys, ['s', 'Enter'])
@@ -4630,7 +4484,7 @@ class ModelPickerTests(unittest.TestCase):
             with self.subTest(dialog=edited.split('▔')[-1]), patch.object(model_picker, 'open_picker'):
                 run, keys = self.replay_picker(picker, edited)
                 with self.assertRaisesRegex(model_picker.PickerError, r'Could not confirm the model change.*2\.1\.336'):
-                    model_picker.apply(entry, '3', run=run, sleep=lambda _: None)
+                    model_picker.apply(entry, '3', label='Fable 5.2', run=run, sleep=lambda _: None)
                 self.assertEqual(keys, ['s'])
 
     def test_claude_apply_rejects_failure_and_unknown_receipts(self):
@@ -4642,7 +4496,7 @@ class ModelPickerTests(unittest.TestCase):
                 receipt = fill(message, 32, initial_indent='  ⎿  ', subsequent_indent='     ')
                 run, keys = self.replay_picker(self.screen(self.CLAUDE_MODEL), f'{receipt}\n❯\n')
                 with self.assertRaises(model_picker.PickerError) as error:
-                    model_picker.apply(entry, '5', run=run, sleep=lambda _: None)
+                    model_picker.apply(entry, '5', label='Haiku 5.5', run=run, sleep=lambda _: None)
                 self.assertEqual(str(error.exception), f'The terminal said: {message}')
                 self.assertEqual(keys, ['s'])
 
@@ -4656,9 +4510,9 @@ class ModelPickerTests(unittest.TestCase):
                 run, keys = self.replay_picker(self.screen(self.CLAUDE_MODEL), f'{receipt}\n❯\n')
                 if wanted and wanted != confirmed:
                     with self.assertRaisesRegex(model_picker.PickerError, 'different effort'):
-                        model_picker.apply(entry, '5', wanted, run=run, sleep=lambda _: None)
+                        model_picker.apply(entry, '5', wanted, label='Haiku 5.5', run=run, sleep=lambda _: None)
                 else:
-                    self.assertEqual(model_picker.apply(entry, '5', wanted, run=run, sleep=lambda _: None),
+                    self.assertEqual(model_picker.apply(entry, '5', wanted, label='Haiku 5.5', run=run, sleep=lambda _: None),
                                      {'applied': True, 'message': message})
                 self.assertEqual(keys, ['s'])
 
@@ -4763,7 +4617,7 @@ class ModelPickerTests(unittest.TestCase):
                         error = r'^Could not confirm the model change\. Check the terminal view\.'
                         suffix = r' .*Claude Code.*2\.1\.337\.$' if agent == 'claude' else '$'
                         with self.assertRaisesRegex(model_picker.PickerError, error + suffix):
-                            model_picker.apply(entry, model, run=run, sleep=lambda _: None)
+                            model_picker.apply(entry, model, label='Haiku 5.5' if agent == 'claude' else None, run=run, sleep=lambda _: None)
                     self.assertEqual(keys, ['Enter', 's'] if agent == 'codex' else [confirm_key])
 
     def test_model_open_never_submits_a_stale_command_from_history(self):

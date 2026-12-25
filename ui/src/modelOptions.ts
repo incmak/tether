@@ -1,14 +1,15 @@
 import type { ModelOptions, Pane } from './api'
 import type { Anchor } from './hooks'
 
-// The model list comes from the agent's own /model picker, which Tether opens, reads and closes in the terminal.
-// Keep the last list per agent (for ACP tabs, strictly per pane + session so ACP tabs never share current-model state).
+/** Only the plain Antigravity list needs its /model picker in the terminal, so an idle tab. The others list their models without it. */
+export const readsTerminal = (pane: Pick<Pane, 'agent' | 'agent_channel'>) => pane.agent === 'antigravity' && pane.agent_channel !== 'acp'
+// The last list shows at once while the menu reads a new one. Keep it per agent (for ACP tabs, strictly per pane + session so ACP tabs never share current-model state).
 export const modelCacheKey = (pane: Pick<Pane, 'id' | 'agent' | 'agent_channel'>, thread?: string | null) =>
   pane.agent_channel === 'acp' ? `${pane.agent}:acp:${pane.id}:${thread ?? ''}` : pane.agent
 const cacheKey = (agent: string) => `tether.models.${agent}`
 /** `at`: when the agent gave this list (ms), 0 when unknown. */
 export interface CachedModels { options: ModelOptions; at: number }
-// An update of the agent or another account can change the list, so an older one shows while a new one is read.
+// A terminal read presses keys, so that list is read again only after an hour.
 const FRESH_MS = 60 * 60_000
 export const expired = (at: number) => Math.abs(Date.now() - at) > FRESH_MS
 function cached(agent: string): CachedModels | null {
@@ -19,16 +20,19 @@ function cached(agent: string): CachedModels | null {
   } catch { return null }
 }
 export function store(agent: string, options: ModelOptions, at: number) {
-  try { localStorage.setItem(cacheKey(agent), JSON.stringify({ options, at } satisfies CachedModels)) } catch { /* private mode */ }
+  // Ultracode belongs to one session: a saved state would be wrong in another tab or after a restart.
+  try { localStorage.setItem(cacheKey(agent), JSON.stringify({ options: { ...options, ultracode: undefined }, at } satisfies CachedModels)) } catch { /* private mode */ }
 }
 // The footer names the live model. Match a row by its whole label, else by its name without the note
 // ("GPT-6-Sol (current)" → "GPT-6-Sol", or ACP "Gemini 4 Neon (High)" → "Gemini 4 Neon").
+// Codex names its live model by the slug: "gpt-6.1-terra" is "GPT-6.1 Terra".
 // Never by a part of the name: "Opus 5.5" is not "Opus 5.5 with 1M context".
 export function find(options: ModelOptions, label?: string) {
   const name = label?.trim().toLowerCase()
   if (!name) return undefined
   const direct = options.models.find(item => item.label.toLowerCase() === name)
     ?? options.models.find(item => splitLabel(item.label).name.toLowerCase() === name)
+    ?? options.models.find(item => item.label.toLowerCase().replace(/ /g, '-') === name)
   if (direct) return direct
   const base = splitLabel(name).name
   if (base === name) return undefined
