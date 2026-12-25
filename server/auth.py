@@ -44,7 +44,8 @@ _tailscale_status_lock = threading.Lock()
 LIMIT, WINDOW = 5, 300   # failed sign-ins allowed per client per window (seconds)
 TRUST_FORWARDED = os.environ.get('MOBILE_TMUX_TRUST_FORWARDED') == '1'  # off by default: a proxy that passes the client's own header through would let anyone dodge the limit
 _failures = {}
-_token = [None, '']
+_token = [None, '']  # [file identity, token]; never holds an empty token
+_token_lock = threading.Lock()  # not _lock: attempt() holds that one while it calls token()
 _lock = threading.Lock()
 HOOK_WINDOW = 30
 HOOK_CHALLENGE = re.compile(r'[a-zA-Z0-9_-]{32}')
@@ -88,25 +89,32 @@ class TokenFileError(RuntimeError):
 
 
 def _read_token():
-    """The stored token. FileNotFoundError when there is no token file."""
+    """The stored token. FileNotFoundError when there is no token file. Call with _token_lock held."""
     try:
-        stamp = TOKEN_FILE.stat().st_mtime_ns
-        if _token[0] != stamp or not _token[1]:  # re-read only when the file changed
-            _token[:] = [stamp, TOKEN_FILE.read_text().strip()]
+        info = TOKEN_FILE.stat()
+        stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        if _token[0] != stamp:  # re-read only when the file changed
+            value = TOKEN_FILE.read_text(encoding='utf-8').strip()
+            if not value:
+                _token[:] = [None, '']
+                raise TokenFileError(f'{TOKEN_FILE}: the token file is empty. Remove it to get a new token.')
+            _token[:] = [stamp, value]
+        return _token[1]
     except FileNotFoundError:
+        _token[:] = [None, '']
+        if TOKEN_FILE.is_symlink():  # the file is elsewhere, for example on a volume that is not mounted
+            raise TokenFileError(f'{TOKEN_FILE}: the link has no target. Tether does not replace it.') from None
         raise
     except (OSError, UnicodeError) as exc:
+        _token[:] = [None, '']
         raise TokenFileError(f'{TOKEN_FILE}: Tether cannot read the token file and does not replace it.') from exc
-    if not _token[1]:
-        raise TokenFileError(f'{TOKEN_FILE}: the token file is empty. Remove it to get a new token.')
-    return _token[1]
 
 
 def _create_token():
     value = secrets.token_urlsafe(24)
     descriptor, temporary = tempfile.mkstemp(dir=TOKEN_FILE.parent, prefix='.token.', suffix='.tmp')  # owner-only
     try:
-        with os.fdopen(descriptor, 'w') as stream:
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as stream:
             stream.write(value + '\n')
             stream.flush()
             os.fsync(stream.fileno())
@@ -128,17 +136,18 @@ def _create_token():
 
 def token():
     """The access token; created (owner-only file) only when there is no token file."""
-    try:
-        return _read_token()
-    except FileNotFoundError:
-        pass
-    TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with file_lock.exclusive(TOKEN_FILE.with_name(TOKEN_FILE.name + '.lock'), legacy=False):
+    with _token_lock:  # also guards creation where file_lock cannot (no fcntl)
         try:
             return _read_token()
         except FileNotFoundError:
             pass
-        return _create_token()
+        TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with file_lock.exclusive(TOKEN_FILE.with_name(TOKEN_FILE.name + '.lock'), legacy=False):
+            try:
+                return _read_token()
+            except FileNotFoundError:
+                pass
+            return _create_token()
 
 
 MAC_TAILSCALE_CLIS = ('/usr/local/bin/tailscale', '/Applications/Tailscale.app/Contents/MacOS/Tailscale')

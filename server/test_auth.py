@@ -91,28 +91,53 @@ class TokenFileTests(unittest.TestCase):
                     auth.token()
                 self.assertEqual(auth.token(), 'kept')
 
-    def test_a_token_written_after_an_empty_read_is_used_with_the_same_time(self):
-        self.path.write_text('')
+    def test_a_changed_file_is_read_again_when_its_time_is_the_same(self):
+        self.path.write_text('old-token\n')
+        self.assertEqual(auth.token(), 'old-token')
         stamp = self.path.stat().st_mtime_ns
-        self.assert_refused_and_kept(b'')
-        self.path.write_text('late\n')
+        self.path.write_text('')
         os.utime(self.path, ns=(stamp, stamp))
-        self.assertEqual(auth.token(), 'late')
+        self.assert_refused_and_kept(b'')
+        self.assertEqual(auth._token, [None, ''])
+        self.path.write_text('old-token\n')
+        os.utime(self.path, ns=(stamp, stamp))
+        self.assertEqual(auth.token(), 'old-token')
+        other = self.folder / 'other'
+        other.write_text('new-token\n')  # the same size and time: only the inode differs
+        os.utime(other, ns=(stamp, stamp))
+        os.replace(other, self.path)
+        self.assertEqual(auth.token(), 'new-token')
+
+    def test_a_link_without_a_target_is_refused_and_kept(self):
+        self.path.symlink_to(self.folder / 'away' / 'token')
+        for code in (None, errno.EPERM):
+            with self.subTest(code=code), \
+                    mock.patch.object(auth.os, 'link', side_effect=OSError(code, 'no links') if code else os.link), \
+                    self.assertRaises(auth.TokenFileError):
+                auth.token()
+            self.assertTrue(self.path.is_symlink())
 
     def test_first_calls_at_the_same_time_get_one_token(self):
-        start, values = threading.Barrier(8), []
+        for name, fcntl, link in (('lock file', auth.file_lock.fcntl, os.link),
+                                  ('no fcntl, no links', None, OSError(errno.EPERM, 'no links'))):
+            with self.subTest(name), mock.patch.object(auth.file_lock, 'fcntl', fcntl), \
+                    mock.patch.object(auth.os, 'link', side_effect=link), \
+                    mock.patch.object(auth, '_create_token', wraps=auth._create_token) as create:
+                self.path.unlink(missing_ok=True)
+                start, values = threading.Barrier(8), []
 
-        def read():
-            start.wait()
-            values.append(auth.token())
+                def read():
+                    start.wait()
+                    values.append(auth.token())
 
-        threads = [threading.Thread(target=read) for _ in range(8)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(10)
-        self.assertEqual(values, [self.path.read_text().strip()] * 8)
-        self.assertEqual(sorted(path.name for path in self.folder.iterdir()), ['token', 'token.lock'])
+                threads = [threading.Thread(target=read) for _ in range(8)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(10)
+                self.assertEqual(values, [self.path.read_text().strip()] * 8)
+                create.assert_called_once()
+                self.assertEqual(list(self.folder.glob('.token.*')), [])
 
     def test_a_token_another_process_publishes_first_wins(self):
         def lose(source, target):
@@ -124,8 +149,9 @@ class TokenFileTests(unittest.TestCase):
         self.assertEqual(self.path.read_text(), 'winner\n')
 
     def test_a_file_system_without_hard_links_still_gets_an_owner_only_token(self):
-        with mock.patch.object(auth.os, 'link', side_effect=OSError(errno.EPERM, 'no links')):
+        with mock.patch.object(auth.os, 'link', side_effect=OSError(errno.EPERM, 'no links')) as link:
             value = auth.token()
+        link.assert_called_once()
         self.assertEqual(self.path.read_text(), value + '\n')
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
 
