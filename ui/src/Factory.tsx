@@ -3265,7 +3265,6 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
       {activeModal?.kind === 'handled' && <HandledModal
         api={api}
         laterTasks={model?.laterTasks ?? []}
-        projects={model?.projects.map(p => ({ id: p.id, name: p.name }))}
         onOpenPane={pane => { onOpen(pane); closeFactory() }}
         onRefresh={triggerRefresh}
         onToast={msg => showToast(msg)}

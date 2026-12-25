@@ -1,4 +1,4 @@
-# origin/main 348987a7f0b616a5eac8678ea4c707df283b0b46 (B679: approval ids masked) (B811: Antigravity trust cards expose screenKeys) (B1329: Codex model lists verify as menus; numbered rows whose detail wraps keep row 1) (B1170: the Codex folder trust card verifies as a menu) (B1170 r3: the trust card carries its folder claims and offers Back only) (B1359 r1: an Antigravity pane answers only an Antigravity chooser; other cards are read-only with no key buttons)
+# origin/main 348987a7f0b616a5eac8678ea4c707df283b0b46 (B679: approval ids masked) (B811: Antigravity trust cards expose screenKeys) (B1329: Codex model lists verify as menus; numbered rows whose detail wraps keep row 1) (B1170: the Codex folder trust card verifies as a menu) (B1170 r3: the trust card carries its folder claims and offers Back only) (B1359 r1: an Antigravity pane answers only an Antigravity chooser; other cards are read-only with no key buttons) (B1701: a notice under the shell-mode hint keeps the shell input box)
 antigravity_1.5.30_capped/cap_both_w120.ansi 06ae487a49a8340fc2e2e53384d5baa102341959149d43560d15fcc79e518ff2
 antigravity_1.5.30_capped/cap_both_w50.ansi 941c83e8dc700c6656a7fd32bd552a1c8c8ff1aebc13eb40270a987bb4c5e71e
 antigravity_1.5.30_capped/cap_bottom_w120.ansi ac651a90e5fae2f78788f986534d80c2c9aaf0b44d85506d682a86b073482373
@@ -237,7 +237,7 @@ claude_2.1.358_reply_text/prompt_48.ansi 58ca2914d8973ed74dd089d3b1ccc99b95d9ab1
 claude_2.1.358_reply_text/quote_120.ansi 0637a0f134bd667cde802ab7e2774dc33b4ca6d14431170c71c019551c3471b5
 claude_2.1.358_reply_text/shell_draft_120.ansi ba9431e7dc15e3743e9aa25dfc0427901dc0b09e47e21d4997d0895da4b0e6e3
 claude_2.1.358_reply_text/shell_draft_48.ansi 8970c1f9712272f8d9414c7304959925639994bf17f72e79ba82adbf6bcb3402
-claude_2.1.358_reply_text/shell_draft_notice_120.ansi 4d367501ff9f8e7fdfc7b8e330c5343b57713c2a539d26feeb67b56f39ff70ca
+claude_2.1.358_reply_text/shell_draft_notice_120.ansi 9200ef04c0193ae556037def5073f2af423804ea8468f952d27e12e10af29fe6
 claude_2.1.358_reply_text/text_120.ansi 3fe28d33078070ad03cd61527423013d9e5168865c97613a1a2dd695ed6e132a
 claude_2.1.358_reply_text/text_agents_120.ansi 51db86b575a2a89b87d23bd7b7b8fa24814fb4f6414b2233588cfe7fb4b3b9d7
 claude_2.1.358_reply_text/text_agents_48.ansi 3bc5a558f71495dc2d5973de48329324b9dd3a8e6cf729bc27c4918ca8609468

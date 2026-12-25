@@ -12,7 +12,6 @@ import type { AutoEntry, AutoLog } from './attention'
 import { CommandHistory } from './CommandHistory'
 import type { CommandAutoEntry, CommandAutoResponse, CommandHistoryRoute, CommandRecordEntry } from './factoryApi'
 import type { FloorTask } from './factoryFloorModel'
-import { FactoryRulesPanel } from './FactoryRulesPanel'
 import { SOUND_SPEC, playFactoryCue, unlockFactoryAudio } from './factorySound'
 import type { AlertLogEntry, CueKind, SoundPrefs } from './factorySound'
 import { inboxItems } from './needs'
@@ -56,11 +55,13 @@ function ModalFrame({
   title,
   kicker,
   tone,
+  logName,
   wide = false,
   onClose,
   children,
 }: {
   title: string
+  logName?: string  // for the UI usage log, when the title is a name
   kicker?: React.ReactNode
   tone?: 'blocked' | 'asks'
   wide?: boolean
@@ -141,6 +142,7 @@ function ModalFrame({
       role="dialog"
       aria-modal="true"
       aria-label={title}
+      data-ui-label={logName}
       tabIndex={-1}
     >
       <div className="ff-sheet-head">
@@ -157,7 +159,6 @@ function ModalFrame({
   </div>
 }
 
-const EMPTY_PROJECTS: { id: string; name: string }[] = []
 const clipHistory = (value: string, max: number) => (value.length > max ? value.slice(0, max) : value)
 
 /* ==================== BOUND ANSWER CARD ==================== */
@@ -340,7 +341,7 @@ export function AnswerModal({
     <span>{ask.kind === 'blocked' ? 'Blocked on permission' : 'Asks you'} · {task.ref ?? task.id} · {task.projectName}</span>
   </span>
 
-  return <ModalFrame title={task.title} kicker={kicker} tone={ask.kind} onClose={onClose}>
+  return <ModalFrame title={task.title} logName="Task" kicker={kicker} tone={ask.kind} onClose={onClose}>
     <div className="ff-bound-pill">
       <span>Bound target:</span>
       <code>{pane ? `pane ${pane.id}${pane.thread ? ` · thread ${pane.thread.slice(0, 12)}` : ''}` : `work item ${task.id}`}</code>
@@ -541,7 +542,6 @@ export function HistoryModal({ api, onClose }: { api: Api; onClose: () => void }
 export interface HandledModalProps {
   api: Api
   laterTasks: FloorTask[]
-  projects?: { id: string; name: string }[]
   onOpenPane: (pane: Pane) => void
   onRefresh: () => void
   onToast: (msg: string) => void
@@ -551,7 +551,6 @@ export interface HandledModalProps {
 export function HandledModal({
   api,
   laterTasks,
-  projects,
   onOpenPane,
   onRefresh,
   onToast,
@@ -733,8 +732,6 @@ export function HandledModal({
         })}
       </ul>
     </section>}
-
-    <FactoryRulesPanel api={api} projects={projects ?? EMPTY_PROJECTS} onToast={onToast} />
   </ModalFrame>
 }
 

@@ -7,6 +7,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync,
 import { createRequire } from 'node:module'
 import { dirname, extname, resolve } from 'node:path'
 import { brotliCompressSync, constants } from 'node:zlib'
+import { uiNames } from './uiNames'
 
 export const liveGuard: Plugin = {
   name: 'live-guard',
@@ -244,7 +245,7 @@ const usageWords: Plugin = {
 
 export default defineConfig({
   base: '/chat/',
-  plugins: [liveGuard, commitStamp, depsVerified, react(), tailwindcss(), vadAssets, bodyStylesheet, panelManifest, shellManifest, brotliAssets, usageWords],
+  plugins: [liveGuard, commitStamp, depsVerified, uiNames(), react(), tailwindcss(), vadAssets, bodyStylesheet, panelManifest, shellManifest, brotliAssets, usageWords],
   build: {
     rollupOptions: { output: { manualChunks: (id, { getModuleInfo }) => vendorChunk(id, getModuleInfo, vendorSeen) } },
   },

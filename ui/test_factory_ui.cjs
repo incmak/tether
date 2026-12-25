@@ -184,7 +184,6 @@ const confirmBindingOf = (kind, p, text) => ({
   ...(p.approval?.id ? { approval_id: p.approval.id } : {}),
   ...(text ? { text } : {}),
 })
-const RESERVED_RULE_RE = /\b(?:rm\s+-[^\s]*[rf]|git\s+push\s+.*--force|git\s+reset\s+--hard|drop\s+table|npm\s+publish)\b/i
 
 async function main() {
   let browser, page, failed = 0
@@ -224,7 +223,6 @@ async function main() {
     sleepCalls: [],
     goals: initialGoals(),
     goalCalls: [],
-    approvalRules: { enabled: false, rules: [] },
     routedCommands: [],
     executedCommands: [],
     commandRecords: [],
@@ -343,34 +341,6 @@ async function main() {
           }
           const snap = cloneGoals()
           return route.fulfill({ json: { ...snap, state: snap, undo } })
-        }
-        if (endpoint === 'approval-rules') {
-          if (request.method() === 'GET') return route.fulfill({ json: { enabled: state.approvalRules.enabled, rules: [...state.approvalRules.rules] } })
-          const body = request.postDataJSON()
-          if (body.action === 'toggle_global') state.approvalRules.enabled = Boolean(body.enabled)
-          else if (body.action === 'add') {
-            const pat = String(body.pattern || '').trim()
-            if (!pat) return route.fulfill({ status: 400, json: { error: 'Enter an exact command or target pattern.' } })
-            if (RESERVED_RULE_RE.test(pat)) {
-              return route.fulfill({ status: 400, json: { error: 'Reserved action blocked (AGENTS.md): force-push or destructive git.' } })
-            }
-            state.approvalRules.rules.push({
-              id: `rule-${state.approvalRules.rules.length + 1}`,
-              project: body.project || '*',
-              tool: body.tool || 'Bash',
-              pattern: pat,
-              choice: body.choice || 'Yes',
-              enabled: true,
-              created_at: Math.floor(NOW / 1000),
-              hits: 0,
-            })
-          } else if (body.action === 'toggle') {
-            const found = state.approvalRules.rules.find(r => r.id === body.id)
-            if (found) found.enabled = Boolean(body.enabled)
-          } else if (body.action === 'delete') {
-            state.approvalRules.rules = state.approvalRules.rules.filter(r => r.id !== body.id)
-          }
-          return route.fulfill({ json: { enabled: state.approvalRules.enabled, rules: [...state.approvalRules.rules] } })
         }
         if (endpoint === 'command/route' && request.method() === 'POST') {
           const body = request.postDataJSON()
@@ -787,7 +757,7 @@ async function main() {
       state.approvals.length === 1 && state.approvals[0].choice === 1 && state.commandRecords.length >= 1,
       JSON.stringify({ approvals: state.approvals, records: state.commandRecords.length }))
 
-    // 5. Sound & Alerts Studio + Escape focus restore + Handled modal with interactive FactoryRulesPanel
+    // 5. Sound & Alerts Studio + Escape focus restore + Handled modal
     const soundBtn = view.getByRole('button', { name: /Sound alerts/ })
     await soundBtn.click()
     await view.locator('.ff-sheet', { hasText: 'Sound & alerts' }).waitFor()
@@ -806,7 +776,6 @@ async function main() {
     await Promise.all([
       waitApi('GET', 'attention/log'),
       waitApi('GET', 'command/auto'),
-      waitApi('GET', 'approval-rules'),
       handledBtn.click(),
     ])
     await view.locator('.ff-sheet', { hasText: 'Handled for you' }).waitFor()
@@ -822,65 +791,13 @@ async function main() {
       && autoText.includes('B188') && autoText.includes('finished_with_proof')
       && await autoSec.locator('.ff-auto-status.is-seen', { hasText: 'seen' }).isVisible(),
       autoText)
-    const rulesSwitch = view.getByRole('switch', { name: 'Permission prompt rules' })
-    await rulesSwitch.waitFor()
-    check('Handled modal mounts Approval Rules panel off by default',
-      (await rulesSwitch.getAttribute('aria-checked')) === 'false'
-      && await view.locator('.ff-sheet', { hasText: 'Permission prompt rules are off' }).isVisible())
-    if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'v2-handled-rules-1280.png') })
-
-    // 5b. FactoryRulesPanel interactive form validation, reserved-action refusal, safe add, and 1280px overflow
-    await view.locator('.ff-sheet').getByRole('button', { name: 'Add rule' }).click()
-    const rulesForm = view.locator('.ff-sheet form.ff-ans-form')
-    await rulesForm.waitFor()
-    const toolOpts = await rulesForm.getByLabel('Tool').locator('option').allInnerTexts()
-    check('FactoryRulesPanel tool selector includes all 9 agent tools',
-      ['Bash', 'exec_command', 'shell', 'run_command', 'Edit', 'Write', 'Read', 'WebFetch', 'MCP'].every(t => toolOpts.includes(t)),
-      JSON.stringify(toolOpts))
-    const patternInput = rulesForm.getByLabel('Exact pattern')
-    const choiceInput = rulesForm.getByLabel('Choice')
-    const submitRuleBtn = rulesForm.getByRole('button', { name: 'Add rule' })
-    await patternInput.fill('   ')
-    const blankPatternDisabled = await submitRuleBtn.isDisabled()
-    await patternInput.fill('git status')
-    await choiceInput.fill('')
-    const blankChoiceDisabled = await submitRuleBtn.isDisabled()
-    check('FactoryRulesPanel form disables submit when pattern or choice is blank',
-      blankPatternDisabled && blankChoiceDisabled,
-      JSON.stringify({ blankPatternDisabled, blankChoiceDisabled }))
-
-    await patternInput.fill('git push --force')
-    await choiceInput.fill('Yes')
-    await Promise.all([
-      waitApi('POST', 'approval-rules', 400),
-      submitRuleBtn.click(),
-    ])
-    const reservedAlert = rulesForm.getByRole('alert')
-    await reservedAlert.waitFor()
-    check('FactoryRulesPanel refuses AGENTS.md reserved action and shows alert without adding rule',
-      /Reserved action blocked \(AGENTS\.md\)/i.test(await reservedAlert.innerText())
-      && state.approvalRules.rules.length === 0,
-      await reservedAlert.innerText())
-
-    const rulesFormOverflow1280 = await sheetOverflow()
-    check('1280: HandledModal + FactoryRulesPanel Add rule form has zero horizontal overflow',
-      !rulesFormOverflow1280.doc && !rulesFormOverflow1280.sheet && !rulesFormOverflow1280.body,
-      JSON.stringify(rulesFormOverflow1280))
-
-    await patternInput.fill('pnpm exec tsc --noEmit')
-    await Promise.all([
-      waitApi('POST', 'approval-rules', 200),
-      submitRuleBtn.click(),
-    ])
-    await rulesForm.waitFor({ state: 'detached' })
-    const addedRuleSwitch = view.locator('.ff-sheet').getByRole('switch', { name: 'Bash rule pnpm exec tsc --noEmit' })
-    await addedRuleSwitch.waitFor()
-    const rulesListOverflow1280 = await sheetOverflow()
-    check('FactoryRulesPanel adds safe rule with static switch aria-label and zero 1280px overflow',
-      state.approvalRules.rules.length === 1
-      && (await addedRuleSwitch.getAttribute('aria-checked')) === 'true'
-      && !rulesListOverflow1280.doc && !rulesListOverflow1280.sheet && !rulesListOverflow1280.body,
-      JSON.stringify(rulesListOverflow1280))
+    check('Handled modal hides the Approval Rules panel (B1709)',
+      await view.locator('.ff-sheet', { hasText: 'Permission prompt rules' }).count() === 0)
+    if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'v2-handled-1280.png') })
+    const handledOverflow1280 = await sheetOverflow()
+    check('1280: HandledModal has zero horizontal overflow',
+      !handledOverflow1280.doc && !handledOverflow1280.sheet && !handledOverflow1280.body,
+      JSON.stringify(handledOverflow1280))
 
     await page.keyboard.press('Escape')
     await view.locator('.ff-scrim').waitFor({ state: 'detached' })
@@ -1456,7 +1373,7 @@ async function main() {
     check('urgent ask opens deck after Factory closes', true)
     state.panes = panes
 
-    // 12. Responsive checks (320px, 390px, 1024px, 1280px, 1920px): zero overflow, >=24px buttons, + 320px Handled/Rules overflow
+    // 12. Responsive checks (320px, 390px, 1024px, 1280px, 1920px): zero overflow, >=24px buttons, + 320px Handled overflow
     for (const [width, height] of [[320, 640], [390, 844], [1024, 768], [1280, 800], [1920, 1080]]) {
       await page.setViewportSize({ width, height })
       await page.goto(`${ORIGIN}/chat/?go=factory`)
@@ -1471,19 +1388,15 @@ async function main() {
         await Promise.all([
           waitApi('GET', 'attention/log'),
           waitApi('GET', 'command/auto'),
-          waitApi('GET', 'approval-rules'),
           view.locator('.ff-dock-links button', { hasText: 'Handled for you' }).click(),
         ])
-        await view.locator('.ff-sheet').getByRole('switch', { name: 'Bash rule pnpm exec tsc --noEmit' }).waitFor()
         await view.locator('.ff-sheet section[aria-label="Automation log"] .ff-auto-row').first().waitFor()
-        const rulesList320 = await sheetOverflow()
-        await view.locator('.ff-sheet').getByRole('button', { name: 'Add rule' }).click()
-        await view.locator('.ff-sheet form.ff-ans-form').waitFor()
-        const rulesForm320 = await sheetOverflow()
-        check('320: HandledModal + FactoryRulesPanel (rule list and Add rule form) have zero horizontal overflow',
-          !rulesList320.doc && !rulesList320.sheet && !rulesList320.body
-          && !rulesForm320.doc && !rulesForm320.sheet && !rulesForm320.body,
-          JSON.stringify({ rulesList320, rulesForm320 }))
+        const handled320 = await sheetOverflow()
+        check('320: HandledModal has zero horizontal overflow and no Approval Rules panel',
+          !handled320.doc && !handled320.sheet && !handled320.body
+          && await view.locator('.ff-sheet', { hasText: 'Permission prompt rules' }).count() === 0,
+          JSON.stringify(handled320))
+        if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'v2-handled-320.png') })
         await page.keyboard.press('Escape')
         await view.locator('.ff-scrim').waitFor({ state: 'detached' })
       }

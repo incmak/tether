@@ -558,18 +558,24 @@ def review_gate_records():
 
     records = {}
     seen = set()
+    landings = {}  # B1019: the commit of each post-commit record; a record follows its commit-msg row in the log
     for data in (current, rotated):
         if not data:
             continue
         # Drop a partial last line and break ties by newest log order.
         for line in reversed(data.rpartition(b'\n')[0].split(b'\n')):
-            if b'commit-msg' not in line and b'"landed"' not in line:
+            if b'commit-msg' not in line and b'"landed"' not in line and b'"post-commit"' not in line:
                 continue
             try:
                 row = json.loads(line)
             except (ValueError, RecursionError):
                 continue
             if not isinstance(row, dict):
+                continue
+            if row.get('event') == 'commit' and row.get('via') == 'post-commit':
+                oid, landing = row.get('commit'), commit_gate.landing_key(row)
+                if landing and isinstance(oid, str) and commit_gate.GIT_OID.fullmatch(oid):
+                    landings[landing] = oid
                 continue
             tool = row.get('event') == 'landed'
             source = 'claude' if tool else row.get('source')
@@ -589,6 +595,8 @@ def review_gate_records():
                 if (row.get('via') != 'commit-msg' or row.get('verdict') == 'block'
                         or head is not None and not isinstance(head, str)):
                     continue
+                landing = commit_gate.landing_key(row)
+                row['commit'] = landings.pop(landing, None) if landing else None
             cache_key = hashlib.sha256(line).digest()
             if cache_key in seen:
                 continue
@@ -692,6 +700,8 @@ def _review_gate_landed(row, *, deadline):
         return None
     folder = row['folder']
     key = row['cache_key']
+    if row.get('commit'):  # B1019: Git's post-commit hook recorded it
+        return True if commit_gate.cached_git_dir_matches(folder, commit_gate.git_dir_key(row.get('git_dir'))) else None
     with REVIEW_GATE_LANDED_LOCK:
         if REVIEW_GATE_LANDED is None:
             REVIEW_GATE_LANDED = _read_review_gate_landed()
@@ -709,10 +719,25 @@ def _review_gate_landed(row, *, deadline):
     return landed
 
 
+def _worktree_removed(row):
+    """True only when the row's folder and Git directory are both gone. A moved worktree keeps its Git directory, and a
+    path that cannot be read is not proof of removal."""
+    for path in (row['folder'], row['git_dir']['path']):
+        try:
+            os.lstat(path)
+            return False
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            return False
+    return True
+
+
 def _review_target(entry):
     """Resolve a bound request, a post-verdict scope, or a new request's folder.
 
-    A confirmed landing can select its folder. Skip a proven abort. When the newest eligible row is pending or
+    A confirmed landing can select its folder. When a recorded landing's worktree was removed, the request's folder or
+    the agent's folder takes its place only if its HEAD holds that commit (B1019). Skip a proven abort. When the newest eligible row is pending or
     uncertain, hold the request: neither that row nor an older worktree establishes where the work landed."""
     folder, after = entry.get('review_folder'), entry.get('review_after')
     follow_up = 'review_after' in entry
@@ -757,6 +782,12 @@ def _review_target(entry):
                         landed = None
                 else:
                     landed = _review_gate_landed(record, deadline=deadline)
+                    if landed is None and record.get('commit') and _worktree_removed(record):
+                        if merged := next((path for path in (folder, agent_folder(entry)) if path and
+                                           commit_gate.contains(path, record['commit'], deadline=deadline)), None):
+                            if merged == folder:
+                                return merged, commit_gate.git_dir_key(entry.get('review_git_dir'))
+                            return merged, _fallback_git_dir(merged, record)
                 if landed is False:
                     continue
                 if landed is not True:
@@ -4049,7 +4080,10 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
     if not shell and isinstance(data.get('messages'), list):
         data = dict(data, messages=shell_log.merge(config['id'], data['messages']))
     if data.get('busy') and state['state'] == 'Idle':
-        state['state'] = 'Working'
+        if config['agent'] == 'antigravity':
+            data = dict(data, busy=False)  # the status already read agy's report and dropped a stale one (B1621)
+        else:
+            state['state'] = 'Working'
     if config['agent'] == 'claude':
         transcript = config.get('transcript')
         queued = data.get('queued', ())
@@ -6315,7 +6349,7 @@ class Handler(BaseHTTPRequestHandler):
                             return
                     state = live_status(entry)['state']
                     data = continuations.decorate(entry, marked_snapshot(entry))
-                    if data.get('busy'):
+                    if data.get('busy') and entry['agent'] != 'antigravity':  # agy: live_status decides (B1621)
                         state = 'Working'
                     continuations.validate(entry, body, state)
                     goal = live_state.codex_goal(entry) if entry['agent'] == 'codex' else live_state.for_thread(entry.get('thread')).get('goal')

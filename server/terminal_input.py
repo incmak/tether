@@ -1867,17 +1867,18 @@ def _row_foreground(styled, row):
 def claude_shell_row(lines, row, styled=None):
     """True only for Claude's shell-mode input row, in one layout: the "!" row right under the top rule, continuation
     rows indented two spaces, the closing rule, then only status rows indented two spaces (no rule) and the shell-mode
-    hint as the last row. With the styled capture, the hint must also be in the shell colour, both rules in one
-    rule colour, and the "!" in a marker colour. A "! cmd" row in the chat has no rules around it; anything else is refused."""
+    hint as the last row, with only known notices right of it or under it. With the styled capture, the hint must also
+    be in the shell colour, both rules in one rule colour, and the "!" in a marker colour. A "! cmd" row in the chat
+    has no rules around it; anything else is refused."""
     if row is None or not 1 <= row < len(lines) or not CLAUDE_SHELL_ROW.match(lines[row]) or not lines[row - 1].strip():
         return False  # the top rule sits right above the "!" row; claude_input_box_bottom checks that it is a rule
     bottom = claude_input_box_bottom(lines, row, draft_layout=True)
     if bottom is None:
         return False
     below = lines[bottom + 1:]
-    while below and not below[-1].strip():
+    while below and not CLAUDE_FOOTER_NOTICE.sub('', below[-1].rstrip()):
         below.pop()
-    if not below or below[-1].rstrip() != '  ' + CLAUDE_SHELL_HINT:
+    if not below or CLAUDE_FOOTER_NOTICE.sub('', below[-1].rstrip()) != '  ' + CLAUDE_SHELL_HINT:
         return False
     if any(line.strip() and (not line.startswith('  ') or line.lstrip().startswith(tuple('─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║')))
            for line in below[:-1]):
@@ -4048,8 +4049,9 @@ def _idle_status_rows(agent, screen, folders, repo, branch, width, *, codex_box=
 
 CLAUDE_SPINNER = detection_rules.pattern('claude', 'SPINNER')
 # One-line notices Claude 2.1.358 shows under or right of the mode row. None takes a key.
-CLAUDE_FOOTER_NOTICE = re.compile(r"(?:^\s*|\s{3,})(?:tmux focus-events off · .*|[○◔◐◕●] (?:low|medium|high|xhigh|max) · /effort"
-                                  r'|ctrl\+g to edit in \S+|ctrl\+y to paste deleted text)$')
+CLAUDE_FOOTER_NOTICE = re.compile(r"(?:^\s*|\s{3,})(?:tmux focus-events off ·(?: .*|…)|[○◔◐◕●] (?:low|medium|high|xhigh|max) · /effort"
+                                  r'|ctrl\+g to edit in \S+|ctrl\+y to paste deleted text'
+                                  r"|You've used \d+% of your(?: (?:[\w-]+ )+limit(?: ·(?: .*|…))?|[\w -]*…))$")
 
 
 def _claude_composer_bounds(lines, anchor):
@@ -4097,16 +4099,15 @@ def claude_screen_working(plain_screen, styled=None):
 
 
 def claude_stop_frame(styled):
-    """The styled frame without the notices under Claude's input box, so that the footer checks see only controls.
-    Only Stop uses it: the mode switch stays strict about every footer row (footer.mode_screen)."""
+    """The styled frame without the IDE context in the mode row. Only Stop uses it: no capture shows this part, so the
+    mode switch refuses it (footer.mode_screen)."""
     rows = styled.splitlines()
     plain = [ANSI_SGR.sub('', row).rstrip() for row in rows]
     rule = next((i for i in reversed(range(len(rows))) if plain[i].startswith('─')), len(rows))
     for index in range(rule + 1, len(rows)):
-        row = CLAUDE_FOOTER_NOTICE.sub('', plain[index])
-        row = re.sub(r' · ⧉ [^·…]*(?= · |$)', '', row)  # the IDE context: an open file or selected lines
-        row = re.sub(r' ·…$', ' · …', row)  # cut right after the separator
-        if row != plain[index]:
+        shown = CLAUDE_FOOTER_NOTICE.sub('', plain[index])  # first: a notice right of the context has its own " · "
+        row = re.sub(r' · ⧉ [^·…]*(?= · |$)', '', shown)  # an open file or selected lines
+        if row != shown:
             rows[index] = row
     return '\n'.join(rows)
 
@@ -4211,8 +4212,29 @@ CODEX_PLAN_MODE = re.compile(rf'(?<=\S) · {_PLAN_LABEL}(?=\s{{2,}}⚠|$)'  # jo
 CODEX_PLAN_BARE = re.compile(r'^ {3,}Plan mode$')
 
 
+# With status_line = [] Codex 0.177.3 and 0.180.0 show the context on the right of the hint row, before any warnings
+# (right_footer_line_with_context in chat_composer.rs; fixtures codex_*_empty_status/; B1692). At 40 columns the warnings
+# lose their key.
+CODEX_CONTEXT_LEFT = re.compile(r'(?: ·)? +\d{1,3}% context left(?: · ⚠ (\d+)(?: warnings?)?(?: · f2(?: to view)?)?)?$')
+
+
+def codex_without_context(row):
+    """The hint row without the context that Codex shows there when its status line is empty: the row it draws with a
+    status line. Only a draft or an open popup leaves the context alone. That gives a blank row and proves nothing."""
+    found = CODEX_CONTEXT_LEFT.search(row)
+    if not found:
+        return row
+    left = row[:found.start()]
+    if left == '  tab to queue':  # The short queue hint at 40 columns.
+        left += ' message'
+    warnings = f'⚠ {found[1]} · f2' if found[1] else ''
+    return left + (' · ' if found[0].startswith(' ·') else '  ') * bool(warnings) + warnings
+
+
 def codex_without_plan(row):
-    "The hint row without its Plan mode label. A row with nothing left of the label becomes the usual hint."
+    """The hint row without its context (codex_without_context) and its Plan mode label. A row with nothing left of the
+    label becomes the usual hint."""
+    row = codex_without_context(row)
     found = CODEX_PLAN_MODE.search(row)
     if not found:
         return row
@@ -4312,7 +4334,7 @@ def _codex_composer_end(lines, start, width=None):
 def _codex_hint(row, *, warnings_only=False):
     """Map the footer's last row to the usual hint: a row of warnings only (Codex 0.177.3 drops the hint when warnings
     fill the row), and unless warnings_only, the queue hint and the Plan mode label."""
-    hint = row
+    hint = codex_without_context(row)
     if not warnings_only:
         hint = codex_without_plan(hint)
         hint = CODEX_QUEUE_HINT.sub('  ← for agents', hint)
@@ -4512,7 +4534,13 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
     elif entry['agent'] == 'antigravity':
         report = current_report(entry)
         screen_working, has_composer = parse_screen(_antigravity_screen_activity, screen)
-        working = report.get('agent_state') in BUSY_STATES or screen_working is True
+        busy = report.get('agent_state') in BUSY_STATES
+        # agy can end a turn and leave "working" as its last status report (B1621): 21 of 56 chats on agy 1.6.3 did.
+        # A working turn draws a spinner and "esc to cancel", so an old report loses to a screen that shows neither.
+        if (busy and time.time() - report.get('reported_at', time.time()) > AGY_REPORT_SETTLE
+                and parse_screen(antigravity_stop_state, screen) is False):
+            busy = False
+        working = busy or screen_working is True
         if screen_working is None and has_composer:
             idle_state = 'Unknown'
         if report.get('tool_confirmation_pending'):
@@ -4940,7 +4968,9 @@ def codex_input_box(lines, start, end, *, slash_menu=False, width=None):
     rows = [line.rstrip() for line in lines[end + 1:] if line.strip()]
     if lines[start].startswith('»') and rows and rows[0].strip() == 'U L T R A':
         rows = rows[1:]
-    if slash_menu and rows and CODEX_PLAN_BARE.match(rows[-1]):
+    if rows:
+        rows[-1] = codex_without_context(rows[-1])
+    if slash_menu and rows and (not rows[-1] or CODEX_PLAN_BARE.match(rows[-1])):
         rows = rows[:-1]
     if not all(CODEX_FOOTER_INDENT.match(row) for row in rows):
         return False
@@ -4979,6 +5009,8 @@ def agy_unverified_box(entry=None):
 
 AGY_WORKING = 'Antigravity is working. Send the command when it finishes.'
 AGY_BUSY_HINT = 'esc to cancel'
+# The screen can turn idle shortly before agy reports it, and busy shortly after (B1621: 0.5 s live on 1.6.4).
+AGY_REPORT_SETTLE = 15
 AGY_QUEUE_HINT = ' (alt+m to send immediately)'
 AGY_QUEUE_HINT_WIDTH = 40
 AGY_STATUS_ROW = detection_rules.pattern('antigravity', 'AGY_STATUS_ROW')
@@ -5272,6 +5304,10 @@ def antigravity_stop_state(plain_screen):
         return None
     start, _, footer = box
     hint = _antigravity_footer_hint(footer)
+    # A footer with no left hint must be a status agy is known to draw: at 32 columns it cuts the queue hint and no
+    # spinner row is readable on a working turn (B1621 review).
+    if hint is None and footer and not _antigravity_known_status(footer.strip()):
+        return None
     # The queue hint shows exactly when a queued row sits on the composer's top rule (B738 captures).
     queued = _antigravity_has_queue_row(rows, start)
     if queued != (hint == AGY_QUEUE_FOOTER):
@@ -5379,7 +5415,9 @@ class _DraftRows(list):
 _CODEX_WARNINGS_ONLY = re.compile(r'^\s+⚠ \d+ (?:warnings? · f2 to view|· f2)$')
 # When Codex knows the terminal's colors, tmux writes each text color and fill as its own code after bold, dim or reset.
 _SGR_COLOURS = r'(?:\x1b\[[34]8;(?:5;\d+|2;\d+;\d+;\d+)m)*'
-_CODEX_STYLED_HINT = re.compile(r'\x1b\[(?:\d+;)*1(?:;\d+)*m' + _SGR_COLOURS + r'(?:\?|←|tab|f2|shift\+tab)\x1b\[')
+_CODEX_STYLED_HINT = re.compile(r'\x1b\[(?:\d+;)*1(?:;\d+)*m' + _SGR_COLOURS + r'(?:\?|←|tab|f2|shift\+tab)\x1b\['
+                                # At 40 columns with an empty status line: only the colored warning count.
+                                r'|% context left(?:\x1b\[[0-9;]*m)* · ⚠ (?:\x1b\[[0-9;]*m)+\d')
 _CODEX_STYLED_PROMPT = re.compile(r'^\x1b\[1m(?:\x1b\[[0-9;]*m)*›\x1b\[0m' + _SGR_COLOURS + ' ')
 _CODEX_HIDDEN_ROWS = re.compile(r'\x1b\[(?:\d+;)*2(?:;\d+)*m([↑↓])(?:\x1b\[[0-9;]*m)?' + _SGR_COLOURS + r'\s*$')
 
@@ -5405,7 +5443,7 @@ def _codex_startup_box(footer):
     pictures: a pasted path stays text, also after the startup (ChatComposerConfig::plain_text in startup_draft.rs, the
     same in 0.170.0 to 0.180.0; B1684). Its hint is only "? for shortcuts" and it has no status. The chat's own box
     always adds "for agents" (enable_agents_navigation in chatwidget/constructor.rs). None: no footer, so no answer."""
-    footer = [row.strip() for row in footer if row.strip()]
+    footer = [codex_without_context(row).strip() for row in footer if row.strip()]
     return footer == ['? for shortcuts'] if footer else None
 
 
@@ -5584,11 +5622,19 @@ def _codex_status_block(lines, start, end, idle_status):
     return None
 
 
+def _codex_context_alone(rows, width):
+    """True when these rows below a draft are only the context at the right edge, where an empty status line and no hint
+    leave it (B1692). A hint such as "Paste pending." would stand on its left."""
+    return (len(rows) == 1 and width is not None and len(rows[0].rstrip()) == width - 2
+            and re.fullmatch(r' {3,}\d{1,3}% context left', rows[0].rstrip()) is not None)
+
+
 def _codex_blank_hint(lines, styled, start, frame, cursor, width, menu=True, idle_status=None):
     """True when the status block alone proves the box (B1669): Codex 0.177.3 and 0.180.0 leave the hint row blank for a
     draft in an idle tab with no warnings. frame: from _codex_draft_frame. cursor: from _capture_with_cursor, so the
     last row of the screen is the hint row, and a hint ("ctrl+c again to quit", "reverse-i-search:") would fill it. A
-    draft with a picture has no hint row (_codex_status_block). Codex indents typed rows, so they cannot close the
+    draft with a picture has no hint row (_codex_status_block). With an empty status line the context stands alone on the
+    hint row (_codex_context_alone). Codex indents typed rows, so they cannot close the
     frame. An open menu blanks the hint too, and a short pane can hide the menu, so the cursor must be in or after the
     draft's last word. menu (codex_send_menu): with 'after-space' that word can open a menu, so the cursor must be past
     it, or the draft must be a pasted-text label. A "/command" can have its own menu open (_codex_menu_ready)."""
@@ -5607,10 +5653,10 @@ def _codex_blank_hint(lines, styled, start, frame, cursor, width, menu=True, idl
     return (cursor is not None and cursor[1] == end - 1 and cursor[0] > codex_wrap._display_width(before)
             and marker is not None
             and not styled[start].startswith('\x1b[2m', marker.end()) and ''.join(lines[start:end])[1:].strip() != ''
-            and below is not None
             and (not (top and lines[top - 1].strip()) or _codex_menu_ready(lines, styled, start, end, menu, cursor))
-            and 0 < len(below) <= 5 and all(CODEX_FOOTER_INDENT.match(row) for row in below)
-            and CODEX_STATUS_START.match(below[0].strip()) is not None)
+            and (_codex_context_alone(lines[end + 1:], width)
+                 or below is not None and 0 < len(below) <= 5 and all(CODEX_FOOTER_INDENT.match(row) for row in below)
+                 and CODEX_STATUS_START.match(below[0].strip()) is not None))
 
 
 def _codex_draft_end(lines, styled, start, *, read_only=False, width=None, cursor=None, menu=False, idle_status=None):
@@ -6435,6 +6481,7 @@ def _leave_claude_footer(entry, run, sleep, *, pressed):
     """Escape out of the tasks pill or the agent bar, and return once a new frame shows the turn still running with
     the keys back in the input box. pressed: an Escape went out just now, so only wait for its redraw."""
     if not pressed:
+        verify(entry, run)  # the waits before this take seconds; the pane can run another conversation by now
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'], check=True, capture_output=True, timeout=5)
     for _ in range(20):  # a loaded server took 1.8 s to redraw
         sleep(.2)

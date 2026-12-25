@@ -345,7 +345,7 @@ class TaskTreeSortTests(unittest.TestCase):
         def deliver():
             agent_tabs.serve(handler, {'action': 'send', 'session': '%1', 'pane': '%2', 'message': 'Follow up'},
                              sessions=lambda: entries, folder=None, snapshot=None, last_reply=lambda _: 'Last reply',
-                             run=hook, lock=send_lock, status=lambda _: {'state': 'Idle'}, send=lambda *_: 'submitted',
+                             run=hook, lock=send_lock, status=lambda _: {'state': 'Idle'}, send=lambda *_, sender: 'submitted',
                              timeline=None)
             return handler.respond.call_args.args[0]
 

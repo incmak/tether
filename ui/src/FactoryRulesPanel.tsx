@@ -1,4 +1,5 @@
-// Permission prompt approval rules panel (Grill Q6) mounted inside HandledModal's .ff-sheet-body.
+// Permission prompt approval rules panel (Grill Q6). Hidden (B1709, Mak 2026-12-25): no screen mounts it,
+// because no rule can match a live prompt and Tether must not start to answer prompts by itself.
 // Contract (server/approval_rules.py):
 //   GET  approval-rules -> { enabled: boolean, rules: ApprovalRule[], reserved_note?: string }
 //   POST approval-rules ->

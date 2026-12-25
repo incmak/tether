@@ -52,7 +52,7 @@ export function PickList({ rows, labels, label, more_above, more_below, multi, d
           onClick={() => void pick(id, row, key)}>{busy === id ? 'Loading…' : `${arrow} ${text}`}</button>
       : more(count, arrow)}</li>
   }
-  return <ul className={live ? 'picker-list pick-list' : 'picker-list'} aria-label={label} onKeyDown={live ? rovingRows : undefined} onFocus={live ? roving.onFocus : undefined}>
+  return <ul className={live ? 'picker-list pick-list' : 'picker-list'} aria-label={label} data-ui-label="List" onKeyDown={live ? rovingRows : undefined} onFocus={live ? roving.onFocus : undefined}>
     {more_above !== 0 && moreRow(more_above, '↑')}
     {rows.map((row, at) => {
       const body = <>{row.checked !== undefined && <Box checked={row.checked} multi={!!multi} />}

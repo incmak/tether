@@ -329,6 +329,9 @@ class ReplyTextStopTests(unittest.TestCase):
         for name, row in (
                 ('text_120', '  ⏵⏵ auto mode on (shift+tab to cycle) · ⧉ 2 · esc to interrupt'),
                 ('text_120', '  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt' + ' ' * 38 + 'ctrl+g to edit in Vim'),
+                ('text_120', '  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ⧉ app.py' + ' ' * 10 + '◐ medium · /effort'),
+                ('text_120', '  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt · ⧉ app.py' + ' ' * 5
+                 + 'tmux focus-events off · add…'),
                 ('draft_120', '  ⏵⏵ auto mode on (shift+tab to cycle)' + ' ' * 50 + 'ctrl+y to paste deleted text'),
                 ('text_task_48', '  ⏸ manual mode on · 2 shells, 1 monitor · es…'),
                 ('text_task_48', '  ⏸ manual mode on · 1 shell · esc to interrupt ·…')):
@@ -581,16 +584,18 @@ class FooterFocusStopTests(unittest.TestCase):
             self.assertEqual(self.stop(self.frame('agent_view_120')), ([], None))
 
     def test_the_conversation_is_checked_before_each_key(self):
-        # verify runs at the start, before each key in the agent's chat, and before the Escape that stops the turn.
-        names, keys = self.VIEWS['box_120']
-        frames = [self.frame(name) for name in (*names, 'row_left_120', 'pill_interrupted_120')]
-        for passed, pressed in ((1, []), (2, ['Down']), (3, ['Down', 'Enter', 'Escape'])):
-            effects = [None] * passed + [terminal.ConversationChanged('changed')]
-            with self.subTest(passed=passed), patch.object(terminal, 'verify', side_effect=effects):
-                terminal._escape_seen.clear()
-                with self.assertRaises(terminal.ConversationChanged):
-                    self.stop(*frames)
-                self.assertEqual(self.keys, pressed)
+        # verify runs at the start and before each key: in the agent's chat, out of the bar or pill, and at the turn.
+        view, _ = self.VIEWS['box_120']
+        for names, keys in (((*view, 'row_left_120'), ['Down', 'Enter', 'Escape', 'Escape']),
+                            (('pill_120', 'pill_left_120'), ['Escape', 'Escape'])):
+            frames = [self.frame(name) for name in (*names, 'pill_interrupted_120')]
+            for passed in range(len(keys) + 1):  # the pane changes after this many checks
+                effects = [None] * passed + [terminal.ConversationChanged('changed')]
+                with self.subTest(start=names[0], passed=passed), patch.object(terminal, 'verify', side_effect=effects):
+                    terminal._escape_seen.clear()
+                    with self.assertRaises(terminal.ConversationChanged):
+                        self.stop(*frames)
+                    self.assertEqual(self.keys, keys[:max(passed - 1, 0)])
 
     def test_a_recent_escape_is_not_sent_again_before_the_redraw(self):
         frames = [self.frame(name) for name in ('pill_120', 'pill_left_120', 'pill_interrupted_120')]

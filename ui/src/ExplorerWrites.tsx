@@ -20,7 +20,7 @@ import { useListSearch } from './listSearch'
 export interface MenuItem { label: string; icon?: typeof Copy; checked?: boolean; run: () => void; key?: string; danger?: boolean; gap?: boolean }
 /** The ⋯ menu of a row, or the right-click menu. */
 export function ItemMenu({ at, title, items, onClose }: { at: Anchor; title: string; items: MenuItem[]; onClose: () => void }) {
-  return <PopMenu at={at} label={`${title} options`} onClose={onClose}>
+  return <PopMenu logName="Options" at={at} label={`${title} options`} onClose={onClose}>
     <div className="sheet-heading"><h2>{title}</h2></div>
     <div className="action-list" role="menu">
       {items.map(item => <div key={item.label} className="fx-menu-row">

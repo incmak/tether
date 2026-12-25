@@ -18,7 +18,7 @@ const MOVE_KEYS: Key[] = [
 export function TerminalKeys({ onKey, inert }: { onKey: (data: string) => void; inert: boolean }) {
   return <div className="terminal-keys" role="group" aria-label="Terminal keys" inert={inert}>
     {[CONTROL_KEYS, MOVE_KEYS].map(keys => <div key={keys[0].name} style={{ flex: `${keys.length} 1 ${keys.length * 50}px` }}>
-      {keys.map(key => <button key={key.name} type="button" aria-label={key.name} onClick={() => onKey(key.data)}>{key.label}</button>)}
+      {keys.map(key => <button key={key.name} type="button" aria-label={key.name} data-ui={key.name} onClick={() => onKey(key.data)}>{key.label}</button>)}
     </div>)}
   </div>
 }
