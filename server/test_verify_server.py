@@ -560,8 +560,10 @@ http.request(computedPath, body)
         ])
 
     def test_ui_api_routes_are_classified(self):
+        # verify_server draws the v1 UI. It refuses every /mobile/api/v2/ route, so src/v2 is not its concern.
         files = sorted(path for path in UI_SRC.rglob('*')
-                       if path.suffix in {'.ts', '.tsx', '.js', '.jsx', '.css', '.html'})
+                       if path.suffix in {'.ts', '.tsx', '.js', '.jsx', '.css', '.html'}
+                       and path.relative_to(UI_SRC).parts[0] != 'v2')
         self.assertTrue(files, f'No UI sources found in {UI_SRC}')
         seen = Counter()
         problems = []

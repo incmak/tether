@@ -966,6 +966,14 @@ class ProcessTasksTests(unittest.TestCase):
             task = self.listed_tasks()['monitor1']
         self.assertEqual((task['state'], task['summary']), ('stopped', 'Stopped from Tether.'))
 
+    def test_monitor_is_listed_before_claude_makes_the_tasks_folder(self):
+        self.write(self.main, self.task_start('monitor1', name='Monitor', command='tail -f log', description='Watch log'))
+        (self.tmp / 'cwd-slug' / self.new).mkdir(parents=True)
+        self.fds.return_value = []
+        subagents._tasks_cache.clear()
+        with patch.object(subagents.task_process, 'running', return_value=True):
+            self.assertEqual(self.listed_tasks()['monitor1']['state'], 'running')
+
     def test_waiting_agent_uses_the_full_monitor_command_for_liveness(self):
         command = 'printf %s ' + 'x' * 2000 + ' end'
         self.agent(meta={'finished': True}, records=[

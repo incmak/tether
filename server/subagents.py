@@ -421,14 +421,16 @@ def _tasks_source(config, *, since=_MISSING, strict=False, watch=None):
             if watch:
                 for project in root.iterdir():
                     watch(project / config['thread'])
-            candidates.extend((link, False) for link in root.glob(f'*/{config["thread"]}/tasks'))
+            # Claude makes tasks/ with the first shell. A chat that only ran monitors has just its session folder.
+            sessions = sorted(root.glob(f'*/{config["thread"]}'), key=lambda path: not (path / 'tasks').is_dir())
+            candidates.extend((session / 'tasks', False) for session in sessions)
         for candidate, from_fd in candidates:
             candidate = Path(candidate)
             resolved = candidate.resolve()
             if watch and candidate.name == 'tasks':
                 watch(candidate)
             if (candidate.name == 'tasks' and resolved.name == 'tasks' and _uuid(resolved.parent.name)
-                    and resolved.parent.parent.parent == root and resolved.is_dir()):
+                    and resolved.parent.parent.parent == root and resolved.parent.is_dir()):
                 found, by_fd = resolved, from_fd
                 break
     except FileNotFoundError:
