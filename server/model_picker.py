@@ -1227,16 +1227,15 @@ def codex_advanced_refusal(entry, effort=None, label=None, *, keep=False):
 def with_codex_catalog(entry):
     """The entry with what Codex's catalog says about the /model list, read once. The names number the rows from 10 on:
     each one is checked against the screen, so a tab whose catalog differs is refused, not misread."""
-    import codex_level
-    total = codex_model_total(entry)
-    names = [choice_state.codex_drawn_names(model['name']) for model in codex_level.models()]
+    names = []
+    total = codex_model_total(entry, names)
     return {**entry, 'codex_model_total': total, 'codex_model_names': names}
 
 
-def codex_model_total(entry):
+def codex_model_total(entry, names=None):
     """How many models /model lists, from the installed Codex's own catalog, not from the screen (review r2 #3).
     None when the catalog may not be the tab's: a profile tab reads another CODEX_HOME, and a tab of another Codex
-    version may list other models (B1350)."""
+    version may list other models (B1350). names receives, from the same read, what Codex may draw for each model."""
     import codex_level
     import codex_models
     version = entry.get('agent_version')
@@ -1245,6 +1244,8 @@ def codex_model_total(entry):
     models = codex_level.models()
     if not models:
         raise PickerError('Tether could not read the Codex model list. Try again.')
+    if names is not None:
+        names.extend(choice_state.codex_drawn_names(model['name']) for model in models)
     return len(models)
 
 

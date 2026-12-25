@@ -886,6 +886,8 @@ CODEX_UNNUMBERED = re.compile(r'([› ]) {5}(\S.*)')
 def codex_drawn_names(name):
     """The names Codex may draw for a catalog display name: as it is, and as 0.180.0 formats a GPT name, for example
     "GPT-6.1-Sol" as "GPT-6.1 Sol" (format_model_display_name in codex-rs tui/src/model_catalog.rs)."""
+    if name.lower() == 'gpt-reserve':
+        return {name, 'Luna Reserve'}
     head, space, rest = name.partition(' ')
     prefix, _, remainder = head.partition('-')
     if prefix.lower() != 'gpt' or not remainder:

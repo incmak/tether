@@ -2,8 +2,11 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import pathlib
 import unittest
+from unittest import mock
 
 import choice_state
+import codex_level
+import codex_models
 import model_picker
 import terminal_input
 
@@ -66,10 +69,24 @@ class CodexModelRowsPast9Test(unittest.TestCase):
                 self.assertIsNone(model_picker.codex_panel(numbered(text)))
                 self.assertIsNone(choice_state.codex_numbered_menu(text))
 
+    def test_a_tab_whose_catalog_may_differ_gets_no_names(self):
+        models = [{'name': name} for name in CATALOG]
+        with mock.patch.object(codex_level, 'models', return_value=models) as read, \
+                mock.patch.object(codex_models, 'installed_version', return_value='0.180.0'):
+            for other in ({'codex_profile': 'work'}, {'agent_version': '0.172.0'}, {'agent_version': None}):
+                with self.subTest(other=other):
+                    entry = model_picker.with_codex_catalog({'agent_version': '0.180.0', **other})
+                    self.assertEqual((entry['codex_model_total'], entry['codex_model_names']), (None, []))
+            read.assert_not_called()
+            entry = model_picker.with_codex_catalog({'agent_version': '0.180.0'})
+            self.assertEqual((entry['codex_model_total'], entry['codex_model_names']), (len(CATALOG), NAMES))
+            read.assert_called_once()
+
     def test_drawn_names_follow_codex_0180(self):
         self.assertEqual(choice_state.codex_drawn_names('GPT-6.1-Sol'), {'GPT-6.1-Sol', 'GPT-6.1 Sol'})
         self.assertEqual(choice_state.codex_drawn_names('gpt-oss-120b'), {'gpt-oss-120b', 'GPT-oss-120b'})
         self.assertEqual(choice_state.codex_drawn_names('Claude'), {'Claude'})
+        self.assertEqual(choice_state.codex_drawn_names('gpt-reserve'), {'gpt-reserve', 'Luna Reserve'})
 
 
 if __name__ == '__main__':
