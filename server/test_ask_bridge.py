@@ -664,7 +664,7 @@ class StoreTests(unittest.TestCase):
         self.register()
         naps = []
         with patch.object(bridge, 'pending', self.store):
-            bridge.wait_applied(ENTRY, sleep=naps.append)
+            bridge.wait_applied(ENTRY, Mock(), sleep=naps.append)
             self.assertEqual(naps, [])  # the card is open: the send is refused at once
             self.store.records[next(iter(self.store.records))]['state'] = 'closing'
 
@@ -673,8 +673,10 @@ class StoreTests(unittest.TestCase):
                 if len(naps) == 3:
                     self.settle_hooks(ENTRY)
 
-            bridge.wait_applied(ENTRY, sleep=nap)
-            self.assertEqual(len(naps), 3)
+            ready = Mock(side_effect=[False, True])  # one frame still shows the answered question
+            bridge.wait_applied(ENTRY, ready, sleep=nap)
+            self.assertEqual(len(naps), 4)
+            self.assertEqual(ready.call_count, 2)
             with bridge.screen_reply(ENTRY):
                 pass
 

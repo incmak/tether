@@ -5876,6 +5876,15 @@ class UnverifiedBox(RuntimeError):
 EXACT_DRAFT_PLACEHOLDER = re.compile(r'\[(?:Pasted text #\d+(?: [^\]\n]*)?|Pasted Content [^\]\n]+|Image #\d+)\]')
 
 
+def input_ready(entry, run=subprocess.run):
+    """Whether the screen shows an input box that a send can read (B1739)."""
+    try:
+        prompt_draft(entry, run)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=False, raw_codex=False,
                  busy_ok=False, _size_retry=True, _known_box=False, _idle_facts=None, _blank_hint=False,
                  _startup=False):
@@ -6746,6 +6755,7 @@ def stop_turn(entry, run=subprocess.run, sleep=time.sleep, *, require_working=Fa
         except RuntimeError as exc:
             # A later redraw must not hide an unverified draft seen earlier: only a verified read clears this.
             unverified = unverified or isinstance(exc, UnverifiedBox)
+            idle = 0  # a hidden box is a redraw, not an idle read
             continue  # Claude may temporarily hide its input while it redraws.
         unverified = False
         if any(draft):

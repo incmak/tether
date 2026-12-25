@@ -52,7 +52,7 @@ from antigravity import snapshot as antigravity_snapshot, transcript_message as 
 from terminal_input import NAME_HELP, valid_name, fork_chat, new_window_after, ConversationChanged, DeliveryUnknown, DraftError, card_key, menu_choose, picker_choose, unqueue, DraftKept, clear_draft as terminal_clear_draft, type_text, live_status, capture, capture_screen, submit as terminal_submit, respond_approval, OpenTabToAnswer, plan_menu, start_agent, create_session, shell_snapshot, shell_submit, verify
 from terminal_input import DeliveryUncertain, DraftUnverified, UnconfirmedDelivery, with_unsent_note
 from terminal_input import DraftChanged, InputDraftNotReady, input_draft, send_input_draft
-from terminal_input import TrustCardOpen
+from terminal_input import TrustCardOpen, input_ready
 from quota_notices import error_message, merge as merge_quota_notices
 import tool_details
 import subagents
@@ -3620,7 +3620,7 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     exact: deliver an approved text without the composer's normalization or added context.
     on_sent: called while SEND_LOCK is still held, only when the terminal proved the delivery."""
     if user and not held:  # outside SEND_LOCK: other tabs keep sending meanwhile
-        ask_bridge.wait_applied(config)
+        ask_bridge.wait_applied(config, input_ready)
     if not state:
         with send_timing.phase('status'):
             state = live_status(config)['state']
