@@ -196,7 +196,7 @@ function LayoutMenu({ at, workspace, desk, close }: { at: Anchor; workspace: Rai
   const { zoomed, showSession, onCount, onSplit, recent, saved } = workspace
   const { newRight, newBelow, tmux } = useWords()
   const button = (direction: 'right' | 'down', name: string, title: string, icon: ReactNode) =>
-    <button type="button" aria-label={name} title={title} onClick={() => { close(); onSplit(direction) }}>{icon}{name}</button>
+    <button type="button" aria-label={name} title={title} data-ui={name} onClick={() => { close(); onSplit(direction) }}>{icon}{name}</button>
   return <PopMenu at={at} label="Layout" onClose={close} className="desktop-rail-menu">
     <div className="sheet-heading"><h2>Layout</h2></div>
     <div className="action-list">

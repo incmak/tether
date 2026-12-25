@@ -35,8 +35,8 @@ function Badge({ count = 0 }: { count?: number }) {
   return count > 0 ? <span className="sidebar-backlog-new tablet-rail-badge" aria-hidden="true">{count > 99 ? '99+' : count}</span> : null
 }
 
-function RailItem({ label, name, figure, count, onClick }: { label: string; name?: string; figure: ReactNode; count?: number; onClick: () => void }) {
-  return <button type="button" aria-label={name} aria-haspopup="dialog" onClick={onClick}>
+function RailItem({ label, nameLabel, figure, count, onClick }: { label: string; nameLabel?: string; figure: ReactNode; count?: number; onClick: () => void }) {
+  return <button type="button" aria-label={nameLabel} aria-haspopup="dialog" onClick={onClick}>
     <span className="tablet-rail-figure" aria-hidden="true">{figure}<Badge count={count} /></span>
     <span>{label}</span>
   </button>
@@ -81,17 +81,17 @@ export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp,
       </div>
       <PhoneNavigation {...navigation} rail />
       <span className="tablet-rail-divider" aria-hidden="true" />
-      <RailItem label="Backlog" name={['Backlog', fresh.length && `${fresh.length} new`, open && `${open} open`].filter(Boolean).join(', ')}
+      <RailItem label="Backlog" nameLabel={['Backlog', fresh.length && `${fresh.length} new`, open && `${open} open`].filter(Boolean).join(', ')}
         figure={<ClipboardList size={20} />} count={fresh.length} onClick={onBacklog} />
-      <RailItem label="Reminders" name={reminders.due ? `Reminders, ${reminders.due} due` : undefined}
+      <RailItem label="Reminders" nameLabel={reminders.due ? `Reminders, ${reminders.due} due` : undefined}
         figure={<BellRing size={20} />} count={reminders.due} onClick={reminders.onOpen} />
-      {work && <RailItem label="Board" name={['Work board', work.asking && `${work.asking} need you`, work.open && `${work.open} open`].filter(Boolean).join(', ')}
+      {work && <RailItem label="Board" nameLabel={['Work board', work.asking && `${work.asking} need you`, work.open && `${work.open} open`].filter(Boolean).join(', ')}
         figure={<SquareKanban size={20} />} count={work.asking} onClick={work.onOpen} />}
-      {onFactory && <RailItem label="Factory" name="Factory view" figure={<Factory size={20} />} onClick={onFactory} />}
+      {onFactory && <RailItem label="Factory" nameLabel="Factory view" figure={<Factory size={20} />} onClick={onFactory} />}
       <span className="tablet-rail-spacer" aria-hidden="true" />
-      {hasAgents && <RailItem label="Running" name={`Running now: ${runningSummary(running)}`}
+      {hasAgents && <RailItem label="Running" nameLabel={`Running now: ${runningSummary(running)}`}
         figure={<><span className={`running-mark ${runningTone}`} />{working}</>} onClick={() => setShowRunning(true)} />}
-      {!allUsageHidden && <RailItem label="Used" name={highest === null ? 'Plan usage' : `Plan usage, highest ${highest}% used${problem ? `. ${top?.name}: ${problem}` : ''}`}
+      {!allUsageHidden && <RailItem label="Used" nameLabel={highest === null ? 'Plan usage' : `Plan usage, highest ${highest}% used${problem ? `. ${top?.name}: ${problem}` : ''}`}
         figure={highest === null ? '–' : <span className={top?.tone === 'stale' ? 'tablet-rail-stale' : highest >= 80 ? 'tablet-rail-attention' : undefined}>{highest}%</span>} onClick={onOpenUsage} />}
       <RailItem label="Settings" figure={<Settings size={20} />} onClick={onSettings} />
     </nav>

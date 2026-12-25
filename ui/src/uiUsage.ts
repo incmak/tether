@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import { fixedName } from './uiName'
 import { WORKSPACE_QUERY } from './workspace'
 
 // UI usage (server/ui_usage.py): which controls people click, which menus and dialogs they open, and how many clicks
@@ -33,7 +34,7 @@ function labelledBy(element: Element) {
 /** A menu or dialog's name: its label, or its first heading. */
 export function layerName(layer: Element) {
   const heading = layer.querySelector('h1, h2, h3, legend')
-  return clean(layer.getAttribute('aria-label') || labelledBy(layer) || heading?.textContent || layer.getAttribute('data-ui')) || (layer.matches('[role="menu"]') ? 'Menu' : 'Dialog')
+  return clean(fixedName(layer.getAttribute('aria-label')) || labelledBy(layer) || heading?.textContent || layer.getAttribute('data-ui')) || (layer.matches('[role="menu"]') ? 'Menu' : 'Dialog')
 }
 
 function regionOf(element: Element) {
@@ -41,7 +42,7 @@ function regionOf(element: Element) {
   if (layer) return layerName(layer)
   const region = element.closest(REGION)
   if (!region) return 'Page'
-  return clean(region.getAttribute('data-ui') || region.getAttribute('aria-label') || labelledBy(region)) || (region.tagName === 'HEADER' ? 'Header' : region.tagName === 'FOOTER' ? 'Footer' : 'Page')
+  return clean(region.getAttribute('data-ui') || fixedName(region.getAttribute('aria-label')) || labelledBy(region)) || (region.tagName === 'HEADER' ? 'Header' : region.tagName === 'FOOTER' ? 'Footer' : 'Page')
 }
 
 function kindOf(element: Element) {
@@ -78,8 +79,10 @@ export function withoutRowText(label: string, item: Element) {
 
 /** The control's name. In a list item, only a name the code sets (aria-label or title), never the row's text. */
 export function labelOf(element: Element) {
-  const fixed = element.getAttribute('data-ui') || element.getAttribute('aria-label') || labelledBy(element) || element.getAttribute('title')
   const item = element.closest(ITEM)
+  // A row removes the texts it shows. Elsewhere, the form from the build takes the names out (uiName.ts).
+  const own = (name: string) => item ? element.getAttribute(name) : fixedName(element.getAttribute(name))
+  const fixed = element.getAttribute('data-ui') || own('aria-label') || labelledBy(element) || own('title')
   if (item) return clean(withoutRowText(fixed ?? '', item.matches('.messages') ? element.closest('[data-msg-id]') ?? element : item)) || '(item)'
   if (fixed) return clean(fixed)
   if (element instanceof HTMLInputElement || element instanceof HTMLSelectElement) {
