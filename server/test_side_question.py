@@ -113,6 +113,15 @@ class CopyTests(unittest.TestCase):
         self.assertIn(['send-keys', '-t', '%7', 'c'], calls)
         self.assertEqual([call[2] for call in calls if call[0] == 'delete-buffer'], ['buffer0', 'buffer1'])
 
+    def test_a_failed_buffer_cleanup_keeps_the_copied_answer(self):
+        run, calls = self.tmux(['buffer0\t5'], {'buffer0': MARKDOWN})
+
+        def failing(command, **kwargs):
+            if command[1] == 'delete-buffer':
+                raise subprocess.TimeoutExpired('tmux delete-buffer', 5)
+            return run(command, **kwargs)
+        self.assertEqual(self.copy(failing), MARKDOWN.strip('\n'))
+
     def test_a_buffer_from_another_pane_is_left_alone(self):
         run, calls = self.tmux(['buffer0\t5'], {'buffer0': 'def unrelated(): return other_things'})
         self.assertIsNone(self.copy(run))

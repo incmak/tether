@@ -184,6 +184,9 @@ def fingerprints():
                                                    # B1560's agy 1.6.3 Orchestrator footers: test_agy_orchestrator checks
                                                    # them.
                                                    'antigravity_1.6.3_orchestrator',
+                                                   # B1642's agy 1.6.4 picker on Orchestrator: test_agy_orchestrator
+                                                   # checks them.
+                                                   'antigravity_1.6.4_orchestrator_picker',
                                                    # B1226's agy 1.6.3 drafts and queue rows: test_agy_prompt_draft checks them.
                                                    'antigravity_1.6.3_drafts',
                                                    # B1415's agy 1.5.30 composer wrap captures: test_agy_chooser_keys
