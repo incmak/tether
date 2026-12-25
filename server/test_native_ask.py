@@ -3,6 +3,7 @@ import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 import io
 import json
 import re
+from types import SimpleNamespace
 from pathlib import Path
 import subprocess
 import tempfile
@@ -1286,6 +1287,24 @@ class Claude358OwnAnswerTests(unittest.TestCase):
     def test_a_multi_select_answer_is_typed_and_ticked_without_enter(self):
         sent = self.type_multi(['multi_empty_120', 'multi_typed_120'], 'Also a teal one please')
         self.assertEqual(sent, ['paste'])
+
+    def test_a_multi_select_edit_reports_that_nothing_was_submitted(self):
+        results, choose = [], terminal.menu_choose
+        with patch.object(terminal, 'menu_choose', lambda *a, **k: results.append(choose(*a, **k))):
+            self.type_multi(['multi_empty_120', 'multi_typed_120'], 'Also a teal one please')
+        self.assertEqual(results, [False])
+
+    def test_a_replacement_may_use_the_rows_of_the_answer_it_replaces(self):
+        menu = self.menu('multi_one_typed_47', 'one')
+        row = menu['options'][-1]
+        old = row['text'] + (' ' + row['detail'] if row['detail'] else '')
+        frame = self.frame('multi_one_typed_47')
+        def run(args, **_):
+            return SimpleNamespace(stdout='47 24' if 'display-message' in args else frame)
+        with patch.object(terminal, 'capture', lambda *a: frame):
+            with self.assertRaisesRegex(ValueError, 'too long'):
+                terminal.refuse_long_answer({'id': '%1'}, 'x' * 300, run, box=True)
+            terminal.refuse_long_answer({'id': '%1'}, 'x' * 300, run, box=True, old=old)
 
     def test_an_empty_answer_removes_the_multi_select_one(self):
         typed = self.menu('multi_typed_120', 'two')['options'][-1]['text']

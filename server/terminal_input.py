@@ -2879,7 +2879,7 @@ def _answer_rows(answer, width):
     return rows
 
 
-def refuse_long_answer(entry, answer, run, *, box=False):
+def refuse_long_answer(entry, answer, run, *, box=False, old=''):
     """Claude 2.1.346+ scrolls a question taller than the pane, and Tether cannot read it then: the typed text would
     stay unsent in a card it can no longer answer. So refuse such an answer before any key."""
     size = run([paths.TMUX, 'display-message', '-p', '-t', entry['id'], '#{pane_width} #{pane_height}'], check=True,
@@ -2888,10 +2888,13 @@ def refuse_long_answer(entry, answer, run, *, box=False):
     rows = capture(entry, run).rstrip().splitlines()
     rule = next((i for i in range(len(rows) - 1, -1, -1) if re.fullmatch(r'─{3,}', rows[i].rstrip())), 0)
     # Measured on 2.1.358: 37 text columns in a 47-column pane; a multi-select row loses 4 more to its box.
-    needed = _answer_rows(answer, max(width - (14 if box else 10), 2))
+    columns = max(width - (14 if box else 10), 2)
+    needed = _answer_rows(answer, columns)
+    # The new answer replaces the one on screen, so the rows that one wraps over are free again.
+    freed = _answer_rows(old, columns) - 1 if old else 0
     # The card already holds one row for the answer. The spare row is for the hints, which can take a second
     # row when the cursor moves to the own-answer row.
-    if needed + 1 > height - (len(rows) - rule):
+    if needed + 1 > height - (len(rows) - rule) + freed:
         raise ValueError('This answer is too long for the terminal to show, so Tether sent nothing. '
                          'Shorten it, or type it in the terminal.')
 
@@ -3020,7 +3023,9 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
     if answer is not None and placeholder == choice_state.ASK_346_FREE:
         if answer.strip() == 'Chat about this':
             raise ValueError('Tether reads that text as a different row, so it sent nothing. Type it in the terminal.')
-        refuse_long_answer(entry, ' '.join(answer.split()), run, box=boxed)
+        if answer.strip():  # removing an answer only makes the card shorter
+            old = options[target]['text'] + (' ' + options[target]['detail'] if options[target]['detail'] else '')
+            refuse_long_answer(entry, ' '.join(answer.split()), run, box=boxed, old='' if old == placeholder else old)
     if label is not None and not free and options[target]['text'] != label:
         raise MenuChanged(menu_refusal(entry))
     for _ in range(len(options) * 2 + 2):
@@ -3048,18 +3053,18 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
         raise RuntimeError('Could not move to that option. Open the terminal to answer it.')
     if answer is not None:
         old = options[target]['text'] + (' ' + options[target]['detail'] if options[target]['detail'] else '')
-        if old != placeholder:
+        if old != placeholder or boxed and options[target].get('checked'):
             press('End', *['BSpace'] * (len(old) + 2), index=target)
             for _ in range(30):  # up to 3 s: Claude redraws a long draft's backspaces over several frames
                 sleep(.1)
                 row = look()[0][target]
-                if row['text'] == placeholder and not row['detail']:
+                if row['text'] == placeholder and not row['detail'] and not row.get('checked'):
                     break
             else:
                 raise RuntimeError('Could not clear the old answer. Open the terminal to answer it.')
         typed = ' '.join(answer.split())
         if boxed and not typed:
-            return
+            return False
         buffer = 'tmux-mobile-' + uuid.uuid4().hex
         buffer_pending = True
         try:
@@ -3083,7 +3088,7 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
             if boxed:
                 raise MenuChanged(menu_refusal(entry, check=True))
         if boxed:
-            return
+            return False  # typed and ticked, not submitted: Done does that
     press('Enter', index=target, typed=typed if answer is not None else None, check=True)
 
 

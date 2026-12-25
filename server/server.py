@@ -6945,13 +6945,15 @@ class Handler(BaseHTTPRequestHandler):
                             return
                         if revision is None:
                             raise MenuChanged(menu_refusal(config))
-                        menu_choose(config, choice, label=label, answer=answer, revision=revision)
-                        if answer:
+                        # False: a multi-select answer was typed or removed, and the question still waits for Done.
+                        submitted = menu_choose(config, choice, label=label, answer=answer, revision=revision) is not False
+                        if submitted and answer:
                             task_user_delivery(config)
                 except MenuChanged as exc:
                     self.respond(409, {'error': str(exc)})
                     return
-                attention.STORE.clear(config['id'], config.get('thread'))
+                if submitted:
+                    attention.STORE.clear(config['id'], config.get('thread'))
                 self.respond(200, {'accepted': True})
                 return
             if self.path == '/mobile/api/pick':
