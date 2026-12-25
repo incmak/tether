@@ -64,6 +64,8 @@ import canary_fix
 import claude_probe
 import claude_canary
 import codex_canary
+import codex_rollouts
+import quiet_frames
 import codex_models
 import claude_hooks
 import ask_bridge
@@ -1088,7 +1090,7 @@ def task_close_sweep(entries):
     try:
         tree = live_task_tree(entries, shared_status)
         with SEND_LOCK:
-            for activity in (TASK_SEND_AT, TASK_USER_AT):
+            for activity in (TASK_SEND_AT, TASK_USER_AT, TASK_PROMPT_AT):
                 for pane in activity.keys() - tree.options.keys():
                     activity.pop(pane, None)
             for key in list(TASK_AUTOMATED):
@@ -1432,15 +1434,16 @@ STATUS_LOCK = threading.Lock()
 STATUS_PANE_LOCKS = {}
 
 
-def read_screen_status(entry, *, on_screen=None):
+def read_screen_status(entry, *, on_screen=None, run=None):
     """Read one status. A Claude pane also gets the hold epoch from before the screen capture."""
+    options = {'run': run} if run else {}
     if entry.get('agent') == 'claude':
         if ask_bridge.enabled() or ask_bridge.pending.held(entry['id']):
             with ask_bridge.status_sample(entry) as (epoch, observe):
-                status = live_status(entry, on_screen=observe)
+                status = live_status(entry, on_screen=observe, **options)
             return dict(status, holdEpoch=epoch)
-        return live_status(entry)
-    return live_status(entry, on_screen=on_screen) if on_screen else live_status(entry)
+        return live_status(entry, **options)
+    return live_status(entry, on_screen=on_screen, **options) if on_screen else live_status(entry, **options)
 
 
 def cached_status(entry, *, fresh=False):
@@ -1459,8 +1462,12 @@ def cached_status(entry, *, fresh=False):
                 nonlocal codex_fresh
                 codex_fresh = fresh_codex_screen(screen)
 
+            on_screen = observe_banner if entry.get('agent') == 'codex' else None
+            quiet = quiet_frames.FRAMES.run(entry['id']) if status is not None and not fresh and not stale else None
             try:
-                sampled = read_screen_status(entry, on_screen=observe_banner if entry.get('agent') == 'codex' else None)
+                sampled = read_screen_status(entry, on_screen=on_screen, run=quiet)
+                if quiet and sampled.get('holdEpoch') != status.get('holdEpoch'):
+                    sampled = read_screen_status(entry, on_screen=on_screen)  # a new epoch needs a screen read after it
                 status = auto_resume.overlay(entry, sampled)
             except (OSError, ValueError, KeyError, subprocess.SubprocessError):  # a pane that just closed must not fail the whole tab list
                 status = {'state': 'Unavailable', 'approval': None}
@@ -1509,6 +1516,8 @@ SESSIONS_CACHE = [0.0, []]
 SESSIONS_LOCK = threading.Condition()
 SESSIONS_REFRESHING = False
 SESSIONS_GENERATION = [0]  # counts tmux writes (forget_sessions); a list built across one is not cached
+SESSIONS_SCANS = [0]  # counts the scans that started
+SESSIONS_LATEST = [0, []]  # the number and result of the last finished scan, cached or not
 SESSIONS_TTL = 1.0
 # One normal cache lifetime plus a 1.3–1.6 s discovery and room for a busy server.
 SESSIONS_MAX_AGE = 4.0
@@ -1544,10 +1553,16 @@ def sessions(*, allow_stale=True, refresh=False):
     """Share one discovery. Readers can use a recent list while it runs.
 
     refresh asks for a new scan without invalidating the list for other callers.
+    A scan that started after the call is fresh for this caller, however long it took and whatever was written
+    since. Without this rule every waiter ran its own scan when scans were slow (B1735).
     """
     global SESSIONS_REFRESHING
+    with SESSIONS_LOCK:
+        wanted = SESSIONS_SCANS[0] + 1
     while True:
         with SESSIONS_LOCK:
+            if SESSIONS_LATEST[0] >= wanted:
+                return SESSIONS_LATEST[1]
             at, entries = SESSIONS_CACHE
             age = time.monotonic() - at
             if not refresh and at:
@@ -1560,18 +1575,21 @@ def sessions(*, allow_stale=True, refresh=False):
                 continue
             generation = SESSIONS_GENERATION[0]
             SESSIONS_REFRESHING = True
+            SESSIONS_SCANS[0] += 1
+            scan = SESSIONS_SCANS[0]
 
         try:
             entries = fresh_sessions()
             with SESSIONS_LOCK:
-                if generation != SESSIONS_GENERATION[0]:
-                    continue
-            # Keep registry updates in discovery order without holding up cached reads.
-            window_size.apply(subprocess.run, entries=entries)
+                current = generation == SESSIONS_GENERATION[0]
+            if current:
+                # Keep registry updates in discovery order without holding up cached reads.
+                window_size.apply(subprocess.run, entries=entries)
             with SESSIONS_LOCK:
+                SESSIONS_LATEST[:] = [scan, entries]
                 if generation == SESSIONS_GENERATION[0]:
                     SESSIONS_CACHE[:] = [time.monotonic(), entries]
-                    return entries
+            return entries
         finally:
             with SESSIONS_LOCK:
                 SESSIONS_REFRESHING = False
@@ -1645,6 +1663,7 @@ def forget_sessions():
 
 def forget_tab_state(pane, *, wait=True):
     forget_sessions()
+    quiet_frames.FRAMES.forget()
     with STATUS_LOCK:
         pane_lock = STATUS_PANE_LOCKS.setdefault(pane, threading.Lock())
     if not pane_lock.acquire(blocking=wait):
@@ -2434,16 +2453,12 @@ def recent_rates(limit=6, tail=400_000):
 def _scan_rates(limit=6, tail=400_000):
     """(windows, reported_at, other_at): the newest account-wide report, and the time of the newest record from
     another limit (0 if none)."""
-    files = []
-    for path in (paths.CODEX / 'sessions').glob('**/rollout-*.jsonl'):
-        try:
-            files.append((path.stat().st_mtime, path))
-        except OSError:
-            continue
+    open_tabs = [entry['transcript'] for entry in SESSIONS_CACHE[1]
+                 if entry.get('agent') == 'codex' and entry.get('transcript')]
     newest, reported, other = [], None, 0
-    for _, path in sorted(files, reverse=True)[:limit]:
+    for path in codex_rollouts.newest(paths.CODEX / 'sessions', limit, also=open_tabs):
         try:
-            with path.open('rb') as stream:
+            with open(path, 'rb') as stream:
                 stream.seek(0, 2)
                 stream.seek(max(0, stream.tell() - tail))
                 lines = stream.read().decode('utf-8', 'ignore').splitlines()
@@ -2699,6 +2714,23 @@ def _transcript_tail_records(entry, tail_bytes, *, whole=False, with_offset=Fals
     return (records, start == 0) if whole else records
 
 
+TASK_PROMPT_AT = {}  # pane -> (the transcript state that was read, the time of its latest user prompt)
+TRANSCRIPT_QUIET = 60  # seconds; by then the receipts of its prompts are bound
+
+
+def _quiet_transcript(entry):
+    """The state of a transcript with no write in the last minute, else None. The same state holds the same prompts."""
+    if entry.get('ambiguous'):
+        return None
+    try:
+        found = os.stat(entry['transcript'])
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    if time.time() - found.st_mtime < TRANSCRIPT_QUIET:
+        return None
+    return entry['transcript'], found.st_dev, found.st_ino, found.st_size, found.st_mtime_ns
+
+
 def task_user_prompt_at(entry):
     """Distinguish a user prompt from a review or another Tether agent's delivery."""
     pane, thread = entry['id'], entry.get('thread')
@@ -2716,6 +2748,11 @@ def task_user_prompt_at(entry):
 
     user_thread, sent = TASK_USER_AT.get(pane, (None, 0))
     sent = sent if user_thread == thread else 0
+    key = _quiet_transcript(entry)
+    if key:
+        key = (*key, entry.get('agent'), thread, tuple(recent))
+        if (saved := TASK_PROMPT_AT.get(pane)) and saved[0] == key:
+            return max(saved[1], sent)
     try:
         _, at, _ = notification_priority.turn_source(
             entry.get('agent'), notification_records(entry, with_offset=True, require_read=True), identify=source,
@@ -2723,6 +2760,8 @@ def task_user_prompt_at(entry):
     except injected_prompts.ProvenanceUnknown as exc:
         exc.user_at = max(exc.user_at, sent)
         raise
+    if key:
+        TASK_PROMPT_AT[pane] = key, at or 0
     return max(at or 0, sent)
 
 
@@ -7448,6 +7487,9 @@ def _load_startup_receipts():
 
 
 if __name__ == '__main__':
+    # Every file read gives up Python's lock, and a thread gets it back from a busy one only after this interval.
+    # At the default 5 ms, a request that opens 1,000 small files takes seconds (B1735).
+    sys.setswitchinterval(.0005)
     import fallback_recorder
     fallback_recorder.enable(os.environ.get('TETHER_FALLBACK_RECORDER') != '0')
     undo_store.enable()

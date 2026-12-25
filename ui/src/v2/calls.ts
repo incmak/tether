@@ -56,9 +56,14 @@ export const tabShows = (id: string, test: (tab: Tab) => boolean) => (): boolean
   return tab === undefined || test(tab)
 }
 
+let pressedAt = 0
+/** Whether Mak has just pressed something here. What comes next takes its place, so a second tap would meet a thing that he has not read. */
+export const justPressed = () => Date.now() - pressedAt < 3000
+
 /** null = the same button is still at work, or it cannot be pressed. */
 export const press = async (key: string, what: string, act: Act, add: Body, shown: Shown): Promise<Reply | null> => {
   if (act.kind === 'unsupported' || running(calls.get().get(key)) !== '') return null
+  pressedAt = Date.now()
   watched.set(key, shown)
   put(key, { what, call: { kind: 'sending' } })
   const reply = await send(act, add, AbortSignal.timeout(PATIENCE)), said = called(reply)

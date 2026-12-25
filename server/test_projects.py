@@ -406,7 +406,9 @@ class ProjectTests(unittest.TestCase):
             projects.unpin(PID, '../project.json', 4)
 
     def test_notes_list_new_badge_and_soft_delete(self):
+        self.assertFalse(projects.has_notes(PID))
         projects.write_note(PID, 'MEMORY.md', '- [Build](build.md)\n')
+        self.assertTrue(projects.has_notes(PID))
         projects.write_note(PID, 'build.md', '---\nname: build\ndescription: How to build\n---\nRun make.\n')
         names = {item['name']: item for item in projects.notes(PID)}
         self.assertEqual(names['build.md']['title'], 'build')

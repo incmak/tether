@@ -67,7 +67,8 @@ class Accounts:
         if at is None:
             return refreshed(before.usage, None, error or 'No reading yet', now)
         rows = ((row, row.number('percent')) for row in report.items('windows'))
-        return Known(tuple(Window(row.text('label') or row.text('name'), used, row.number('resets_at'))
+        return Known(tuple(Window(row.text('label') or row.text('name'), used, row.number('resets_at'),
+                                  row.text('name').partition('(')[2].rstrip(')') if row.text('scope') == 'model' else '')
                            for row, used in rows if used is not None), at, error)
 
     def _models(self, before: Account, now: float) -> Fact[tuple[Model, ...]]:

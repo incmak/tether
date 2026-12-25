@@ -20,7 +20,7 @@ const shade = (line: string): string => {
   return line.startsWith('+') ? 'added' : line.startsWith('-') ? 'gone' : ''
 }
 const Diff = ({ text }: { text: string }) =>
-  <pre className="diff">{text.split('\n').map((line, n) => <span key={n} className={shade(line)}>{line}{'\n'}</span>)}</pre>
+  <pre className="diff">{text.trimEnd().split('\n').map((line, n) => <span key={n} className={shade(line)}>{line}{'\n'}</span>)}</pre>
 
 const Part = ({ name, text, diff }: { name: string; text: string; diff: boolean }) => <div className="part">
   <header className="small muted">{name}<CopyButton what={name.toLowerCase()} read={() => text} /></header>
@@ -29,8 +29,7 @@ const Part = ({ name, text, diff }: { name: string; text: string; diff: boolean 
 
 const Loaded = ({ chat, tool, got }: { chat: string; tool: Tool; got: Detail }) => <>
   {got.input !== '' && <Part name="Input" text={got.input} diff={false} />}
-  {got.cut && <p className="small muted">Showing the last 64 KB</p>}
-  {got.output !== '' && <Part name={got.format === 'diff' ? 'Changes' : 'Output'} text={got.output} diff={got.format === 'diff'} />}
+  {got.output !== '' && <Part name={`${got.format === 'diff' ? 'Changes' : 'Output'}${got.cut ? ', last 64 KB' : ''}`} text={got.output} diff={got.format === 'diff'} />}
   {got.output === '' && got.images === 0 && tool.state !== 'running' && <p className="small muted">No output</p>}
   <Pictures route="tool-image" chat={chat} id={tool.id} count={got.images} />
 </>

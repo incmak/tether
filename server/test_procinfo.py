@@ -1,7 +1,9 @@
 """Process readers against a small fake proc tree."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
+import ipaddress
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -202,6 +204,38 @@ class TcpPeerUidTests(unittest.TestCase):
         self.assertEqual(procinfo.tcp_peer_uid(self.client, self.server, read=read), 1001)
         read = Mock(side_effect=[FileNotFoundError(), self.tables(tcp6=self.row(self.mapped, self.mapped))['/proc/net/tcp6']])
         self.assertIsNone(procinfo.tcp_peer_uid(self.client, self.server, read=read))
+
+
+@unittest.skipUnless(sys.platform == 'linux', 'Linux socket diagnostics')
+class TcpPeerUidKernelTests(unittest.TestCase):
+    def pair(self, family, listen, target):
+        server = socket.socket(family)
+        self.addCleanup(server.close)
+        server.bind((listen, 0))
+        server.listen()
+        client = socket.create_connection((target, server.getsockname()[1]))
+        self.addCleanup(client.close)
+        accepted = server.accept()[0]
+        self.addCleanup(accepted.close)
+        return server, client, accepted
+
+    def test_the_kernel_answers_without_reading_the_tables(self):
+        for family, host in ((socket.AF_INET, '127.0.0.1'), (socket.AF_INET6, '::1')):
+            _, _, accepted = self.pair(family, host, host)
+            with self.subTest(host=host), patch.object(procinfo, 'read_text', side_effect=AssertionError):
+                self.assertEqual(procinfo.tcp_peer_uid(accepted.getpeername(), accepted.getsockname()), os.getuid())
+
+    def test_a_listener_or_a_missing_socket_is_no_proof(self):
+        server, _, _ = self.pair(socket.AF_INET, '127.0.0.1', '127.0.0.1')
+        here = ipaddress.ip_address('127.0.0.1')
+        # The kernel falls back to the listener on this port; it must not count as the client.
+        self.assertIsNone(procinfo._diag_peer_uid(here, server.getsockname()[1], here, 1))
+        self.assertIsNone(procinfo.tcp_peer_uid(('127.0.0.1', server.getsockname()[1]), ('127.0.0.1', 1)))
+
+    def test_a_kernel_that_cannot_answer_leaves_the_tables_in_charge(self):
+        _, _, accepted = self.pair(socket.AF_INET, '127.0.0.1', '127.0.0.1')
+        with patch.object(procinfo, '_diag_peer_uid', side_effect=OSError):
+            self.assertEqual(procinfo.tcp_peer_uid(accepted.getpeername(), accepted.getsockname()), os.getuid())
 
 
 class ProcessTableTests(unittest.TestCase):

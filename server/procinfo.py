@@ -469,7 +469,38 @@ def unmapped_ip(address):
     return getattr(address, 'ipv4_mapped', None) or address
 
 
-def tcp_peer_uid(client, server, *, read=read_text):
+def _diag_peer_uid(client_ip, client_port, server_ip, server_port):
+    """Ask the kernel for this one socket with NETLINK_SOCK_DIAG. None means no proof, not no socket."""
+    if client_ip.version != server_ip.version:
+        return None
+    family = socket.AF_INET if client_ip.version == 4 else socket.AF_INET6
+    # inet_diag_req_v2 for one socket (no dump flag): ports, addresses, any interface, no cookie.
+    request = (struct.pack('=BBBBI', family, socket.IPPROTO_TCP, 0, 0, 0xffffffff)
+               + struct.pack('!HH16s16s', client_port, server_port, client_ip.packed, server_ip.packed)
+               + struct.pack('=III', 0, 0xffffffff, 0xffffffff))
+    header = _NETLINK_HEADER.pack(_NETLINK_HEADER.size + len(request), _SOCK_DIAG_BY_FAMILY, 1, 1, 0)
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, _NETLINK_SOCK_DIAG) as diag:
+        diag.settimeout(1)
+        diag.sendto(header + request, (0, 0))
+        data, _, flags, address = diag.recvmsg(4096)
+    body = _NETLINK_HEADER.size
+    if flags & socket.MSG_TRUNC or address[0] != 0 or len(data) < body + 72:
+        return None
+    length, kind, _, sequence, _ = _NETLINK_HEADER.unpack_from(data)
+    if kind != _SOCK_DIAG_BY_FAMILY or sequence != 1 or not body + 72 <= length <= len(data):
+        return None
+    reply_family, state = data[body], data[body + 1]
+    size = {socket.AF_INET: 4, socket.AF_INET6: 16}.get(reply_family)
+    # The kernel can answer with a listener or a closing socket. Only an established socket on these ends counts.
+    if size is None or state != 1 or struct.unpack_from('!HH', data, body + 4) != (client_port, server_port):
+        return None
+    local, remote = (unmapped_ip(ipaddress.ip_address(data[start:start + size])) for start in (body + 8, body + 24))
+    if (local, remote) != (client_ip, server_ip):
+        return None
+    return struct.unpack_from('=I', data, body + 64)[0]
+
+
+def tcp_peer_uid(client, server, *, read=None):
     """Return the UID of the unique established client socket for these two TCP endpoints."""
     try:
         client_host, client_port = client[:2]
@@ -481,6 +512,18 @@ def tcp_peer_uid(client, server, *, read=read_text):
         if not sys.platform.startswith('linux'):
             return None
         client_ip, server_ip = (unmapped_ip(ipaddress.ip_address(host)) for host in (client_host, server_host))
+        if read is None and ROOT != '/proc':
+            read = read_text
+        if read is None:
+            # Reading the whole table costs milliseconds of CPU on every request (B1735). It stays as the fallback
+            # for a kernel that does not answer the direct question.
+            try:
+                uid = _diag_peer_uid(client_ip, client_port, server_ip, server_port)
+            except (OSError, struct.error):
+                uid = None
+            if uid is not None:
+                return uid
+            read = read_text
         client_suffix, server_suffix = f':{client_port:04X}', f':{server_port:04X}'
         found = None
         for table in ('tcp', 'tcp6'):
