@@ -4048,15 +4048,27 @@ def _idle_status_rows(agent, screen, folders, repo, branch, width, *, codex_box=
 
 
 CLAUDE_SPINNER = detection_rules.pattern('claude', 'SPINNER')
+def _cut_of(text):
+    """A pattern for any start of text, also none of it: a narrow pane cuts a notice there and adds "…"."""
+    pattern = ''
+    for char in reversed(text):
+        pattern = f'(?:{re.escape(char)}{pattern})?'
+    return pattern
+
+
 # One-line notices Claude 2.1.358 shows under or right of the mode row. None takes a key.
-# A stash adds "draft stashed", and briefly "draft restored", alone or after a notice. Both can show at once (B1731).
+_CLAUDE_NOTICE = (r'tmux focus-events off ·(?: .*|…)|[○◔◐◕●] (?:low|medium|high|xhigh|max) · /effort'
+                  r'|ctrl\+g to edit in \S+|ctrl\+y to paste deleted text'
+                  r"|You've used \d+% of your(?: (?:[\w-]+ )+limit(?: ·(?: .*|…))?|[\w -]*…)")
+# The same notices cut short, as seen only before a draft label.
+_CUT_NOTICE = '(?:' + '|'.join(
+    [_cut_of('tmux focus-events off'), _cut_of('ctrl+y to paste deleted text'), _cut_of('ctrl+g to edit in ') + r'\S*']
+    + ['[○◔◐◕●]' + _cut_of(f' {level} · /effort') for level in ('low', 'medium', 'high', 'xhigh', 'max')]) + ')…'
+# A stash adds "draft stashed", and briefly "draft restored"; both can show at once (B1731). The labels stand alone or
+# after a notice, with as little as one space in front.
 _DRAFT_NOTICE = r'draft (?:stashed|restored)(?: · draft (?:stashed|restored))*'
-CLAUDE_FOOTER_NOTICE = re.compile(r"(?:^\s*|\s{3,})(?:tmux focus-events off ·(?: .*|…)|[○◔◐◕●] (?:low|medium|high|xhigh|max) · /effort"
-                                  r'|ctrl\+g to edit in \S+|ctrl\+y to paste deleted text'
-                                  r"|You've used \d+% of your(?: (?:[\w-]+ )+limit(?: ·(?: .*|…))?|[\w -]*…)"
-                                  # A narrow pane cuts the notice before the draft label, down to "t…" or "…".
-                                  rf'|(?:t(?:m(?:ux?(?: [a-z -]*)?)?)?)?…(?= · {_DRAFT_NOTICE}$))(?: · {_DRAFT_NOTICE})?$'
-                                  rf'|(?:^\s*|\s{{2,}})(?:· )?{_DRAFT_NOTICE}$')
+CLAUDE_FOOTER_NOTICE = re.compile(rf'(?:^\s*|\s{{3,}})(?:{_CLAUDE_NOTICE})$'
+                                  rf'|(?:^\s*|\s+)(?:(?:(?:{_CLAUDE_NOTICE}|{_CUT_NOTICE}) )?· )?{_DRAFT_NOTICE}$')
 
 
 def _claude_composer_bounds(lines, anchor):

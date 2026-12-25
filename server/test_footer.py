@@ -955,6 +955,34 @@ class ModeTests(unittest.TestCase):
                 self.assertIn(footer.mode_key(result['mode']), ('default', 'accept'))
                 self.assertFalse(any('draft ' in notice for notice in result['notices']))
 
+    def test_mode_screen_reads_a_cut_or_close_notice_before_the_draft_label(self):
+        """B1731 r1: rows that the reviewer read on Claude 2.1.358, put into a real capture of each width."""
+        folder = Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash'
+        row = '  ⏸ manual mode on · ? for shortcuts · ← for agents'
+        wide = (folder / 'effort-row-120.ansi').read_text()
+        narrow = (folder / 'effort-own-row-50.ansi').read_text()
+        frames = []
+        for notice in ('◐ medium · /effort', '● high · /effort', '○ low · /effort'):
+            for gap in (' ', '  '):
+                lines = wide.rstrip('\n').split('\n')
+                shown = f'{row}{gap}{notice} · draft stashed'
+                lines[-1] = shown
+                frames.append((notice + gap + '|', '\n'.join(lines)))
+        for cut in ('◐ medium · /effo…', '◐ medium · /ef…', '◐ medium …', '◐ med…', '◐…', '○…', '● high · /effo…', 'tmu…',
+                    'ctrl+g to edit in Vi…', '…'):
+            lines = narrow.rstrip('\n').split('\n')
+            lines[-1] = f'    {cut} · draft stashed'
+            frames.append((cut, '\n'.join(lines)))
+        for name, frame in frames:
+            with self.subTest(name=name):
+                result = footer.mode_screen(frame)
+                self.assertNotIn('mode_problem', result)
+                self.assertEqual(footer.mode_key(result['mode']), 'default')
+                self.assertIn('mode_row', result)
+        for other in ('  tmux focus-events on… · draft stashed', '  tmux something else… · draft stashed'):
+            with self.subTest(other=other):
+                self.assertNotEqual(terminal_input.CLAUDE_FOOTER_NOTICE.sub('', other), '')
+
     def test_mode_screen_accepts_every_captured_footer(self):
         fixtures = Path(__file__).parent / 'fixtures'
         checked = 0
