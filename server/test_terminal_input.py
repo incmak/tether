@@ -1861,18 +1861,22 @@ class SubmitTimingTests(unittest.TestCase):
                             terminal.submit(self.entry, self.message, run, expected_restore=stash)
                     self.assertEqual(len(self.enters), 1)
 
-    def test_a_restored_stash_label_proves_the_submit_without_a_record(self):
+    def test_a_stash_that_came_back_proves_the_submit_without_a_record(self):
         # B1732: the record waits for the prompt hooks and can miss the send budget. The footer changes at once.
+        # B1771: Claude's "draft restored" notice can wait behind another notice, so only the gone label counts.
         waits = '  ⏸ manual mode on                      draft stashed'
+        notice = '  ⏸ manual mode on         ctrl+y to paste deleted text'
         restored = '  ⏸ manual mode on                      draft restored'
         both = '  ⏸ manual mode on     draft stashed · draft restored'
+        theirs = 'my own half-written question'
         # covered: a slash command's menu hides the footer between the paste and Enter.
-        for before, after, typed, covered, delivered in (
-                (waits, restored, False, False, True), ('', restored, False, False, True),
-                (waits, waits, False, False, False), (waits, '  ⏸ manual mode on', False, False, False),
-                (waits, both, False, False, False), (restored, restored, False, False, False),
-                (restored, restored, False, True, False), (waits, restored, True, False, False)):
-            with self.subTest(before=before, after=after, typed=typed, covered=covered):
+        for before, after, box, typed, covered, delivered in (
+                (waits, notice, theirs, False, False, True), (waits, restored, theirs, False, False, True),
+                (waits, waits, theirs, False, False, False), (waits, both, theirs, False, False, False),
+                (waits, '', theirs, False, False, False), (waits, notice, None, False, False, False),
+                ('', restored, theirs, False, False, False), (restored, restored, theirs, False, True, False),
+                (waits, notice, theirs, True, False, False)):
+            with self.subTest(before=before, after=after, box=box, typed=typed):
                 self.reset_pane('claude')
                 self.stash_label = before
                 self.swallow = 1  # The box keeps text in it, as after Claude restores the stash.
@@ -1883,7 +1887,8 @@ class SubmitTimingTests(unittest.TestCase):
                         self.stash_label = ''
                     if command[1] == 'send-keys':
                         self.stash_label = after
-                        self.rendered_draft = 'my own half-written question'
+                        if box:
+                            self.rendered_draft = box
                     return self.run_tmux(command, **kwargs)
 
                 with patch.object(terminal, '_typed_in_pane',

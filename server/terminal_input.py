@@ -5657,7 +5657,7 @@ class _DraftRows(list):
         self.scrolled = scrolled
         self.exact_codex_wrap = exact_codex_wrap
         self.claude_wrap = claude_wrap
-        self.stash_waits = self.stash_restored = False  # set for Claude by prompt_draft, from the footer under these rows
+        self.stash_waits = self.stash_gone = False  # set for Claude by prompt_draft, from the footer under these rows
         # The first row starts with the "!" that Claude draws as its shell-mode marker: it takes no cell after the marker.
         self.claude_shell = claude_shell
 
@@ -6291,7 +6291,7 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
     rows.pane_width = pane_width
     if agent == 'claude':
         rows.stash_waits = _claude_stash_waits(lines[end + 1:])  # This capture's footer, also after a resize.
-        rows.stash_restored = _claude_stash_restored(lines[end + 1:])
+        rows.stash_gone = _claude_stash_gone(lines[end + 1:])
     if agent == 'codex' and frame and complete:
         last = next(index for index in range(len(lines) - 1, -1, -1) if lines[index].strip())
         rows.codex_status = lines[end + 1:last]
@@ -8414,17 +8414,12 @@ def _claude_stash_waits(footer_rows):
     return any(OSC.sub('', row).rstrip().endswith('draft stashed') for row in footer_rows)
 
 
-def _claude_stash_restored(footer_rows):
-    """True when Claude's footer says that it brought a stashed draft back and none waits any more (2.1.358, B1732)."""
-    rows = [OSC.sub('', row).rstrip() for row in footer_rows]
-    return (any(re.search(r'(?:^|\s)draft restored$', row) for row in rows)
-            and not any('draft stashed' in row for row in rows))
-
-
-def _claude_restored_box(entry, run):
-    """True when a verified input box holds text and its footer says that the stash came back."""
-    draft = prompt_draft(entry, run, verified_box=True, _size_retry=False)  # A poll never resizes the pane.
-    return draft.complete and any(draft) and draft.stash_restored
+def _claude_stash_gone(footer_rows):
+    """True when Claude's footer is on screen and names no waiting stash (2.1.358, B1771). The label stays beside every
+    notice, down to 24 columns (live), so after Enter a label that showed before it went away because Claude brought
+    the stash back. Claude's own "draft restored" notice can wait seconds behind another notice."""
+    rows = [OSC.sub('', row).strip() for row in footer_rows]
+    return any(rows) and not any('draft stashed' in row for row in rows)
 
 
 # Agents whose input box is polled around Enter (live-tested in B826). Antigravity slash commands keep the fixed
@@ -8792,13 +8787,16 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
 
     new_codex = agent == 'codex' and bool(entry.get('pending_conversation'))
 
-    restored_before_enter = False
+    label_waited, entered_box = False, None
 
-    def stash_restored():
+    def stash_came_back():
         """Claude brings a stashed draft back only after a submit, or after Ctrl+S in an empty box. Its transcript
-        record waits for the prompt hooks and can miss the send budget, so this footer is the earlier proof (B1732)."""
+        record waits for the prompt hooks and can miss the send budget, so this is the earlier proof (B1732): the
+        stash label left the footer, and the box holds neither what Enter was pressed on nor the message."""
         try:
-            if not _claude_restored_box(entry, run):
+            draft = prompt_draft(entry, run, verified_box=True, _size_retry=False)  # A poll never resizes the pane.
+            if not (draft.complete and any(draft) and draft.stash_gone
+                    and draft != entered_box and not _pending_draft(draft, typed)):
                 return False
             verify(entry, run)
             return not _typed_in_pane(entry, run, typed_since)
@@ -8806,8 +8804,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             return False  # No box or no answer proves nothing; the transcript still can.
 
     def confirm(**options):
-        if agent == 'claude' and not restored_before_enter:  # A label from an earlier send proves nothing.
-            options['accepted'] = stash_restored
+        if label_waited:  # Without a stash before Enter, other text in the box proves nothing.
+            options['accepted'] = stash_came_back
         budget = max(.5, min(5, send_by - time.monotonic()))
         try:
             if new_codex:
@@ -8895,7 +8893,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     raise DraftUnverified(unchecked=unchecked, pasted=False)
                 # From the empty box, before the paste: a slash command's menu covers Claude's footer.
                 stash_waits = stash_waits or getattr(empty, 'stash_waits', False)
-                restored_before_enter = getattr(empty, 'stash_restored', False)
+                label_waited = getattr(empty, 'stash_waits', False)
                 if codex_pictures:
                     empty = live_codex_box(empty)
                     if with_pictures:
@@ -9056,7 +9054,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         history = _codex_history_mark()
                     if not attempt:
                         entered_at = time.time_ns() // 1_000_000
-                        restored_before_enter = restored_before_enter or getattr(current, 'stash_restored', False)
+                        label_waited = label_waited or getattr(current, 'stash_waits', False)
+                        entered_box = list(current)
                     enter_attempted = True  # send-keys can time out after tmux receives the key.
                     sends.add(('entered', entry['id'], message))
                     try:
