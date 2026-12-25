@@ -683,6 +683,17 @@ class HelperAnswerTests(unittest.TestCase):
         self.assertTrue(status['menu_verified'])
         self.assertEqual([option['text'] for option in status['options'][:2]], ['Text', 'Image'])
 
+    def test_a_helper_answer_reports_only_a_proven_reply(self):
+        self.transcript_records(self.tool_ask('tool-1'))
+        for result, calls in ((True, 1), (None, 0)):
+            row = menu_row(SCREEN, self.entry)
+            replied = Mock()
+            with self.subTest(result), patch.object(terminal_input, 'menu_choose', return_value=result):
+                answers.answer({'pane': HELPER['id'], 'thread': THREAD, 'digest': self.digest(row), 'choice': 1},
+                               self.entry, FakeTerminal(SCREEN), lambda _: row, self.send,
+                               reply_turn=self.reply_turn, on_replied=replied)
+                self.assertEqual(replied.call_count, calls)
+
     def test_idle_reply_goes_to_the_child(self):
         row = {'state': 'Idle', 'ask': self.store.ask(HELPER['id'], THREAD)}
         run = Mock()
@@ -987,12 +998,14 @@ class AnswerProofTests(unittest.TestCase):
     def choose(self, after, choice=1, label='Text', record=False):
         """Press Enter on SCREEN; then the reads show `after` in turn, and the last one repeats."""
         keys, reads = [], list(after)
+        self.transcript_records(self.tool_ask('tool-1'))
 
         def run(argv, **kwargs):
             if argv[1] == 'send-keys':
                 keys.append(argv[-1])
                 if record and argv[-1] == 'Enter':
-                    self.transcript_records(self.tool_ask('tool-1'), self.tool_result('tool-1'))
+                    self.transcript_records(*([self.tool_ask('tool-1'), self.tool_result('tool-1')]
+                                              if record is True else record))
                 return subprocess.CompletedProcess(argv, 0, '')
             if 'Enter' in keys:
                 return subprocess.CompletedProcess(argv, 0, reads[0] if len(reads) == 1 else reads.pop(0))
@@ -1019,6 +1032,33 @@ class AnswerProofTests(unittest.TestCase):
 
     def test_chat_about_this_is_not_a_reply(self):
         self.assertIsNone(self.choose([SCREEN], choice=4, label='Chat about this', record=True))
+
+    def refused_records(self):
+        result = self.tool_result('tool-1')
+        result['message']['content'][0]['is_error'] = True
+        return [self.tool_ask('tool-1'), result]
+
+    def test_a_cancelled_or_interrupted_result_is_not_an_answer(self):
+        for name, after in (('screen closed', [CLOSED]), ('screen unchanged', [SCREEN])):
+            with self.subTest(name), self.assertRaisesRegex(terminal_input.DeliveryUncertain, 'cancelled or interrupted'):
+                self.choose(after, record=self.refused_records())
+
+    def test_chat_about_this_is_delivered_by_its_refused_result(self):
+        self.assertIsNone(self.choose([SCREEN], choice=4, label='Chat about this', record=self.refused_records()))
+
+    def test_a_question_gone_from_the_transcript_is_not_an_answer(self):
+        for name, records in (('replaced transcript', [{'type': 'user', 'message': {'content': 'hello'}}]),
+                              ('superseded question', [self.tool_ask('tool-1'), self.tool_ask('tool-2', 'Which size?')])):
+            with self.subTest(name), self.assertRaisesRegex(terminal_input.DeliveryUncertain, 'question close'):
+                self.choose([SCREEN], record=records)
+
+    def test_an_unread_transcript_is_not_an_answer(self):
+        self.transcript_records(self.tool_ask('tool-1'), self.tool_result('tool-1'))
+        self.assertEqual(terminal_input.ask_result(self.entry, 'tool-1'), 'answered')
+        with patch('history.advance', return_value=None):  # the stat failed
+            self.assertIsNone(terminal_input.ask_result(self.entry, 'tool-1'))
+        with patch('history.advance', side_effect=OSError):
+            self.assertIsNone(terminal_input.ask_result(self.entry, 'tool-1'))
 
     def question_shown(self, frame):
         state = terminal_input.choice_state

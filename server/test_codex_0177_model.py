@@ -1,6 +1,7 @@
 """Codex 0.177.3 model and effort picker (B1337, B1329). Real captures: fixtures/codex_0.177.3_model/."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from pathlib import Path
+import re
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -569,6 +570,26 @@ class CodexReviewRound3Test(unittest.TestCase):
                     self.assertEqual(keys, [])
 
     # Finding 2: /menu, /pick and the card's Cancel rest on a measured capture of the whole card, bound to its revision.
+    def test_menu_choose_needs_a_whole_card_or_a_measured_composer_after_enter(self):
+        framed = plain(FIXTURES.parent / 'codex_0.180.0_plan_mode' / 'idle-120.ansi')
+        frames = [window(120, 2 + k, top=False) for k in range(8)]
+        _, revision = card_of(frames[0])
+        # A redraw of the same list that lost its row 8, and a framed composer on a capture with no pane width.
+        clipped = re.sub(r'\n  9\. [^\n]*', '', window(120, 8, top=False))
+        self.assertNotEqual(clipped, window(120, 8, top=False))
+        self.assertIsNotNone(terminal_input.verified_numbered_menu(ENTRY, clipped))  # reads as another menu
+        for name, after, widths in (('clipped list', clipped, None), ('unmeasured composer', framed, {8: None})):
+            # The installed Codex lists 9 models, so rows 2-8 with no ↓ mark are not the whole list.
+            with self.subTest(name), patch.object(model_picker, 'codex_model_total', return_value=9):
+                run, keys = replay(self, *frames, after, widths=widths)
+                with self.assertRaisesRegex(terminal_input.DeliveryUncertain, 'question close'):
+                    terminal_input.menu_choose(ENTRY, 9, label='GPT-5.6-Luna', revision=revision, run=run,
+                                               sleep=lambda _: None)
+                self.assertEqual(keys[-1], 'Enter')
+        run, keys = replay(self, *frames, framed)
+        self.assertIsNone(terminal_input.menu_choose(ENTRY, 9, label='GPT-5.6-Luna', revision=revision, run=run,
+                                                     sleep=lambda _: None))
+
     def test_menu_choose_rests_each_key_on_a_measured_card(self):
         for width in (120, 60):
             frames = [window(width, 2 + k, top=False) for k in range(8)] + [CODEX_CLOSED]

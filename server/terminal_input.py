@@ -2864,15 +2864,13 @@ def refuse_trust_screen(entry, run=subprocess.run):
         raise TrustCardOpen(TRUST_IN_TERMINAL if trusted else trust_unread(entry))
 
 
-def ask_answered(entry, ask):
-    """True when Claude's transcript shows that the question `ask` is no longer open. A failed read is False."""
+def ask_result(entry, ask):
+    """agents.claude_ask_result; a transcript that cannot be read is None, no proof."""
     import agents
     try:
-        if not os.path.isfile(entry.get('transcript') or ''):
-            return False  # a missing file reads as "no open question"
-        return (agents.open_claude_ask(entry) or {}).get('id') != ask
+        return agents.claude_ask_result(entry, ask)
     except OSError:
-        return False
+        return None
 
 
 def drop_buffer(buffer, run):
@@ -3122,22 +3120,22 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
     reply = bool(ask) and options[target].get('kind') != 'chat' and (identity[0] != 'claude review' or choice == 1)
     press('Enter', index=target, typed=typed if answer is not None else None, check=True)
     if dialog is not None:
-        return  # tab_tidy watches the tab itself
+        return  # a known dialog's safe option: no question to prove, and no saved review to restart
 
     def after_enter():
         """'next': another question or menu. 'closed': the input box. None: the same menu, or an unread frame."""
         try:
-            width = None
             if codex:
-                frame, width = capture_with_width(entry, run)
+                # A model card must verify whole here too: a half-drawn list would read as another menu.
+                menu, card = codex_card_read(entry, run, total)
             else:
                 frame = capture(entry, run, styled=True)
-            menu = verified_numbered_menu(entry, frame)
+                menu, card = verified_numbered_menu(entry, frame), False
             if menu:
                 return 'next' if menu_digest(menu) != expected else None
-            lines = ANSI_SGR.sub('', frame).splitlines()
             if codex:
-                return 'closed' if codex_composer_row(lines, width) is not None else None
+                return None if card or codex_verified_capture(entry, run)[2] is None else 'closed'
+            lines = ANSI_SGR.sub('', frame).splitlines()
             return 'closed' if claude_input_box(lines, claude_prompt_row(lines, frame)) else None
         except (OSError, RuntimeError, subprocess.SubprocessError):
             return None
@@ -3145,11 +3143,15 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
     before, closed = None, False
     for _ in range(30):  # up to 3 s for the record or the redraw
         sleep(.1)
-        if ask and ask_answered(entry, ask):
+        outcome = ask and ask_result(entry, ask)
+        if outcome == 'refused' and reply:
+            raise DeliveryUncertain('Claude recorded the question as cancelled or interrupted, so your answer may not '
+                                    'have arrived. Check the tab before you answer again.')
+        if outcome:
             return reply or None
         seen = after_enter()
         if seen and seen == before:
-            if not ask or seen == 'next':
+            if not reply or seen == 'next':
                 return None
             closed = True  # delivered; keep reading for the record, which alone restarts a saved review
         before = seen

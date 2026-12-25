@@ -1482,10 +1482,11 @@ def _update_claude_ask(state, part, role):
         state['ask'] = ask_questions(part)
     elif part.get('type') == 'tool_result' and part.get('tool_use_id') == (state.get('ask') or {}).get('id'):
         state['ask'] = None
+        # A cancelled or interrupted question also gets a result, marked as an error.
+        state['result'] = (part.get('tool_use_id'), 'refused' if part.get('is_error') else 'answered')
 
 
-def open_claude_ask(entry):
-    """Read the outstanding native question without loading the conversation's messages."""
+def _claude_ask_state(entry):
     def consume(state, _, record):
         if record.get('isSidechain') or record.get('isMeta') or record.get('type') not in ('assistant', 'user'):
             return
@@ -1496,7 +1497,19 @@ def open_claude_ask(entry):
                     _update_claude_ask(state, part, record['type'])
 
     return history.read(entry.get('transcript'), lambda: {'ask': None}, consume, trim=False,
-                        namespace='claude-ask')['ask']
+                        namespace='claude-ask')
+
+
+def open_claude_ask(entry):
+    """Read the outstanding native question without loading the conversation's messages."""
+    return _claude_ask_state(entry)['ask']
+
+
+def claude_ask_result(entry, ask):
+    """The transcript's result for the question `ask`: 'answered', 'refused' (cancelled, interrupted or an error),
+    or None without that record."""
+    identifier, outcome = _claude_ask_state(entry).get('result') or (None, None)
+    return outcome if identifier == ask else None
 
 
 def claude_metrics(thread):
