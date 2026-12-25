@@ -30,6 +30,20 @@ from test_tmux_isolation import private_tmux
 
 
 class ClaudeStashLabelTests(unittest.TestCase):
+    def test_a_restored_stash_label_is_read_from_real_screens(self):
+        """B1732: Claude 2.1.358 draws "draft restored" after a submit brought a stashed draft back."""
+        files = sorted((Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash_restored').glob('*.ansi'))
+        self.assertEqual(len(files), 3)
+        for file in files:
+            with self.subTest(file=file.name), patch.object(terminal, 'capture', return_value=file.read_text()):
+                draft = terminal.prompt_draft({'id': '%1', 'agent': 'claude'})
+                self.assertEqual((any(draft), draft.stash_waits, draft.stash_restored), (True, False, True))
+        for file in sorted((Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash').glob('*.ansi')):
+            rows = file.read_text().splitlines()
+            rule = max(i for i, row in enumerate(rows) if '\u2500' * 8 in row)
+            with self.subTest(file=file.name):  # A stash waits on every one of these.
+                self.assertFalse(terminal._claude_stash_restored(rows[rule + 1:]))
+
     def test_only_the_captures_with_a_hidden_stash_report_one(self):
         # B1690: real 2.1.358 captures. Claude keeps the label under the box for as long as the stash waits.
         fixtures = Path(__file__).parent / 'fixtures'

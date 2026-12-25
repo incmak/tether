@@ -1861,6 +1861,37 @@ class SubmitTimingTests(unittest.TestCase):
                             terminal.submit(self.entry, self.message, run, expected_restore=stash)
                     self.assertEqual(len(self.enters), 1)
 
+    def test_a_restored_stash_label_proves_the_submit_without_a_record(self):
+        # B1732: the record waits for the prompt hooks and can miss the send budget. The footer changes at once.
+        waits = '  ⏸ manual mode on                      draft stashed'
+        restored = '  ⏸ manual mode on                      draft restored'
+        both = '  ⏸ manual mode on     draft stashed · draft restored'
+        for before, after, typed, delivered in (
+                (waits, restored, False, True), ('', restored, False, True), (waits, waits, False, False),
+                (waits, '  ⏸ manual mode on', False, False), (waits, both, False, False),
+                (restored, restored, False, False), (waits, restored, True, False)):
+            with self.subTest(before=before, after=after, typed=typed):
+                self.reset_pane('claude')
+                self.stash_label = before
+                self.swallow = 1  # The box keeps text in it, as after Claude restores the stash.
+                self.receipt_log('claude')
+
+                def run(command, **kwargs):
+                    if command[1] == 'send-keys':
+                        self.stash_label = after
+                        self.rendered_draft = 'my own half-written question'
+                    return self.run_tmux(command, **kwargs)
+
+                with patch.object(terminal, '_typed_in_pane',
+                                  side_effect=lambda *a, **k: typed and bool(self.enters)):
+                    if delivered:
+                        self.assertIsNone(terminal.submit(self.entry, self.message, run))
+                    else:
+                        with self.assertRaises(terminal.DeliveryUncertain):
+                            terminal.submit(self.entry, self.message, run)
+                if before == waits:
+                    self.assertEqual(len(self.enters), 1)
+
     def test_a_stash_send_reports_a_message_that_claude_queued(self):
         self.reset_pane('claude')
         self.swallow = 1

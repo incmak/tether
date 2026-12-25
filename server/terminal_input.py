@@ -5611,7 +5611,7 @@ class _DraftRows(list):
         self.scrolled = scrolled
         self.exact_codex_wrap = exact_codex_wrap
         self.claude_wrap = claude_wrap
-        self.stash_waits = False  # set for Claude by prompt_draft, from the footer under these rows
+        self.stash_waits = self.stash_restored = False  # set for Claude by prompt_draft, from the footer under these rows
         # The first row starts with the "!" that Claude draws as its shell-mode marker: it takes no cell after the marker.
         self.claude_shell = claude_shell
 
@@ -6245,6 +6245,7 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
     rows.pane_width = pane_width
     if agent == 'claude':
         rows.stash_waits = _claude_stash_waits(lines[end + 1:])  # This capture's footer, also after a resize.
+        rows.stash_restored = _claude_stash_restored(lines[end + 1:])
     if agent == 'codex' and frame and complete:
         last = next(index for index in range(len(lines) - 1, -1, -1) if lines[index].strip())
         rows.codex_status = lines[end + 1:last]
@@ -8367,6 +8368,12 @@ def _claude_stash_waits(footer_rows):
     return any(OSC.sub('', row).rstrip().endswith('draft stashed') for row in footer_rows)
 
 
+def _claude_stash_restored(footer_rows):
+    """True when Claude's footer says that it brought a stashed draft back and none waits any more (2.1.358, B1732)."""
+    rows = [OSC.sub('', row).rstrip() for row in footer_rows]
+    return any(row.endswith('draft restored') for row in rows) and not any('draft stashed' in row for row in rows)
+
+
 # Agents whose input box is polled around Enter (live-tested in B826). Antigravity slash commands keep the fixed
 # waits and read once before and after each Enter (antigravity_command_submit).
 ENTER_POLL = ('claude', 'codex')
@@ -8559,9 +8566,11 @@ def _codex_holds(entry, message, run, queued_before):
     return None
 
 
-def _confirm_transcript(entry, message, anchor, *, allow_queue=False, budget=5, history=None):
+def _confirm_transcript(entry, message, anchor, *, allow_queue=False, budget=5, history=None,
+                        accepted=None):
     """Require a new user prompt in this pane's transcript within the post-Enter budget. history: a _codex_history_mark
-    from before Enter, when Codex's own prompt history can prove it too."""
+    from before Enter, when Codex's own prompt history can prove it too. accepted: reads the screen for proof that the
+    agent took the message. It returns None like an empty box does, because it cannot tell "queued"."""
     from history import records
     from injected_prompts import timestamp_ms
 
@@ -8635,6 +8644,8 @@ def _confirm_transcript(entry, message, anchor, *, allow_queue=False, budget=5, 
         except FileNotFoundError:
             if identity is not None:
                 raise DeliveryUncertain() from None
+        if accepted is not None and accepted():
+            return None
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise DeliveryUncertain()
@@ -8728,7 +8739,22 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
 
     new_codex = agent == 'codex' and bool(entry.get('pending_conversation'))
 
+    restored_before_enter = False
+
+    def stash_restored():
+        """Claude brings a stashed draft back only after a submit, or after Ctrl+S in an empty box. Its transcript
+        record waits for the prompt hooks and can miss the send budget, so this footer is the earlier proof (B1732)."""
+        try:
+            if not prompt_draft(entry, run).stash_restored:
+                return False
+            verify(entry, run)
+            return not _typed_in_pane(entry, run, typed_since)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            return False  # No box or no answer proves nothing; the transcript still can.
+
     def confirm(**options):
+        if agent == 'claude' and not restored_before_enter:  # A label from an earlier send proves nothing.
+            options['accepted'] = stash_restored
         budget = max(.5, min(5, send_by - time.monotonic()))
         try:
             if new_codex:
@@ -8976,6 +9002,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         history = _codex_history_mark()
                     if not attempt:
                         entered_at = time.time_ns() // 1_000_000
+                        restored_before_enter = getattr(current, 'stash_restored', False)
                     enter_attempted = True  # send-keys can time out after tmux receives the key.
                     sends.add(('entered', entry['id'], message))
                     try:
