@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+import antigravity
 import approval_identity
 import claude_hooks
 import coordinator
@@ -317,6 +318,10 @@ class ApprovalIdentityTests(unittest.TestCase):
         self.use_agent('antigravity')
         self.entry['agent_version'] = '1.5.25'
         self.screen = plain((FIXTURES / path).read_text())
+        # B1382: Approve needs the transcript to hold the command these captures show.
+        call = {'name': 'run_command', 'args': {'CommandLine': '"sleep 2"'}}
+        self.enterContext(patch.object(antigravity, 'pending_snapshot', return_value={
+            'anchor': 'one', 'record': {'type': 'PLANNER_RESPONSE', 'tool_calls': [call]}}))
 
     def test_antigravity_command_quick_approve_sends_only_enter(self):
         for path in ANTIGRAVITY_COMMANDS:
@@ -632,7 +637,8 @@ class ApprovalLabelTests(unittest.TestCase):
                 card = terminal.antigravity_approval((FIXTURES / path).read_text())
                 self.assertTrue(card['actionable'])
                 self.assertEqual(card['_numbers'], [1, 2, 3, 4])
-                self.assertEqual((card['_selected'], card['_once'], card['_reject']), (0, 0, 3))
+                # B1382: the screen alone never approves a command.
+                self.assertEqual((card['_selected'], card['_once'], card['_reject']), (0, None, 3))
                 for agent in (None, 'codex'):
                     self.assertIsNone(terminal.approval((FIXTURES / path).read_text(), agent=agent)['_once'])
 
