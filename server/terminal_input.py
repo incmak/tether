@@ -2813,10 +2813,50 @@ def codex_card_read(entry, run, total, *, dialog=None, frames=None):
     return menu, True
 
 
-def codex_key_check(entry, key, revision, run=subprocess.run):
+CODEX_SCREEN_CHANGED = ('Codex shows another screen than the one you acted on, so Tether did not send the key. '
+                        'Check the chat or use the terminal view.')
+CODEX_NOT_WORKING = 'Tether cannot verify that Codex is working, so it did not send Escape. Open the terminal to check.'
+
+
+def codex_screen_binding(entry, plain_screen):
+    """Name the screen behind a Codex card. A key from that card lands only while the pane still shows it."""
+    return screen_revision(entry, 'codex-screen', ''.join(plain_screen.split()))
+
+
+def codex_screen_note(entry):
+    version = _agent_version(entry)
+    return f' Codex {version} may have changed this screen.' if version else ''
+
+
+def codex_screen_check(entry, screen_prompt, run=subprocess.run):
+    """Before a raw key or typed text on Codex, read the screen again (B1334). With screen_prompt (the user acted on a
+    card) the pane must still show that card's screen. Without it (the user saw the chat) the composer must verify, so
+    a queued Enter cannot confirm a dialog that opened in the meantime."""
+    styled, _, start, _ = codex_verified_capture(entry, run)
+    if trust_screen(entry, styled):
+        raise TrustCardOpen(TRUST_IN_TERMINAL)
+    if screen_prompt is None:
+        if start is None:
+            raise MenuChanged(CODEX_SCREEN_CHANGED + codex_screen_note(entry))
+    elif screen_prompt != codex_screen_binding(entry, prompt_actions.plain(styled)):
+        raise MenuChanged(CODEX_SCREEN_CHANGED)
+
+
+def stop_codex(entry, run=subprocess.run):
+    """Stop: one Escape, only into a verified composer of a working turn (B1334). Codex hides its status row while it
+    streams a reply, so a busy transcript proves the turn too. The caller holds SEND_LOCK and verified the pane."""
+    styled, _, start, _ = codex_verified_capture(entry, run)
+    if start is None:
+        raise MenuChanged(CODEX_SCREEN_CHANGED + codex_screen_note(entry))
+    if not (codex_screen_working(prompt_actions.plain(styled)) or transcript_busy(entry.get('transcript'))):
+        raise MenuChanged(CODEX_NOT_WORKING)
+    run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'], check=True, capture_output=True, timeout=5)
+
+
+def codex_key_check(entry, key, revision, run=subprocess.run, *, screen_prompt=None):
     """A key from the chat (/key) on a Codex tab. On the model picker the only key is Cancel (Escape), bound to the
-    revision of the card the user saw, on a measured capture of the whole card. Every other screen takes keys as
-    before, and a revision there names a card that is gone."""
+    revision of the card the user saw, on a measured capture of the whole card. A revision on another screen names a
+    card that is gone. Every other key but Ctrl+C, which never confirms a choice, needs codex_screen_check."""
     menu, card = codex_card_read(entry, run, [])
     if card:
         if key != 'Escape':
@@ -2825,6 +2865,8 @@ def codex_key_check(entry, key, revision, run=subprocess.run):
             raise MenuChanged(menu_refusal(entry))
     elif revision is not None:
         raise MenuChanged(menu_refusal(entry))
+    elif key != 'C-c':
+        codex_screen_check(entry, screen_prompt, run)
 
 
 TRUST_IN_TERMINAL = 'Codex asks to trust a folder. Choose Trust in the terminal: Tether does not answer it. Nothing was sent.'
@@ -4063,6 +4105,13 @@ def live_status(entry, run=subprocess.run, *, on_screen=None, read_only=False):
         # Scheduled jobs (CronCreate), so the tab list can mark a tab that wakes itself up.
         crons = claude_hooks.crons(entry, strict=True) if read_only else claude_hooks.crons(entry)
         status['crons'] = [{key: job[key] for key in ('id', 'label', 'every', 'next') if key in job} for job in crons]
+    if entry['agent'] == 'codex':
+        card = status.get('approval') or status.get('attention')
+        # A trust card takes no raw key. A composer screen needs no binding, and its clock would break one.
+        if (card and not card.get('trust') and not trust_screen(entry, styled_screen)
+                and not parse_screen(codex_composer_ready, screen)):
+            if binding := codex_screen_binding(entry, screen):
+                card['screenPrompt'] = binding
     if not read_only:
         try:
             fallback_recorder.observe(entry, status, styled_screen)
@@ -7173,7 +7222,7 @@ def antigravity_typed(entry, text, run=subprocess.run, sleep=time.sleep):
                                   'terminal.' + agy_screen_note(entry, screen))
 
 
-def type_text(entry, text, enter=False, run=subprocess.run, login_url=None, sleep=time.sleep):
+def type_text(entry, text, enter=False, run=subprocess.run, login_url=None, sleep=time.sleep, *, screen_prompt=None):
     _refuse_acp_screen_write(entry)
     if not isinstance(text, str) or not 0 < len(text) <= 500 or any(ord(c) < 32 or ord(c) == 127 for c in text):
         raise ValueError('Enter up to 500 characters of text.')
@@ -7187,10 +7236,15 @@ def type_text(entry, text, enter=False, run=subprocess.run, login_url=None, slee
             require_antigravity_type_screen(entry, run, enter=enter)
         if entry['agent'] == 'codex':
             refuse_trust_screen(entry, run)
+            if codex_card_read(entry, run, [])[1]:  # "s" and Enter on an effort list would choose it (B1337)
+                raise MenuChanged(CODEX_CARD_KEYS)
+            codex_screen_check(entry, screen_prompt, run)
         run([paths.TMUX, 'send-keys', '-t', entry['id'], '-l', '--', text], check=True, capture_output=True, timeout=5)
         if enter:
             if entry['agent'] == 'antigravity':
                 antigravity_typed(entry, text, run, sleep)  # B1415 r2 #2: the last capture before Enter
+            elif entry['agent'] == 'codex' and screen_prompt is None:
+                codex_screen_check(entry, None, run)  # a dialog that opened while Tether typed takes no Enter
             run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
         return
     verify(entry, run)

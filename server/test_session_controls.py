@@ -1852,7 +1852,8 @@ class AttentionTests(unittest.TestCase):
         sent = []
         run = lambda argv, **kwargs: sent.append(argv[3:])
         # B1170: Codex text is checked against the folder trust card first; this screen is a plain composer.
-        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', return_value='› \n'):
+        composer = (Path(__file__).parent / 'fixtures' / 'codex_0.177.3_composer' / 'idle-120.ansi').read_text()
+        with patch.object(terminal, 'verify'), patch.object(terminal, 'capture', return_value=composer + 'tether-width=120\n'):
             for enter in (True, False):  # B695: unbound text on a Claude screen can answer a prompt
                 with self.assertRaises(terminal.ScreenPromptChanged):
                     terminal.type_text(self.CLAUDE, 'my answer', enter=enter, run=run)

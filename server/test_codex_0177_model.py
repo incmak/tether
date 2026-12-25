@@ -625,7 +625,7 @@ class CodexReviewRound3Test(unittest.TestCase):
                         with self.assertRaises(terminal_input.MenuChanged):
                             terminal_input.codex_key_check(ENTRY, key, given, run)
         # Other screens keep their keys: the composer, and a Codex menu that is not the model picker.
-        run, _ = replay(self, plain(COMPOSER / 'model-menu-120.ansi').split('  Select Model')[0] + '›\n')
+        run, _ = replay(self, (COMPOSER / 'idle-120.ansi').read_text())
         terminal_input.codex_key_check(ENTRY, 'Enter', None, run)
 
     # Finding 3: one structural check for the panel and the card, and the count from the installed Codex's catalog.
@@ -737,10 +737,11 @@ class CodexReviewRound4Test(unittest.TestCase):
             menu, revision = card_of(screen)
             self.assertEqual(menu['question'], 'Usage')
             self.assertFalse(terminal_input.codex_picker_shown(screen))
+            bound = terminal_input.codex_screen_binding(ENTRY, screen)  # the card the user saw (B1334)
             for key in ('Escape', 'Enter', 'Down'):
                 with self.subTest(heading=heading, key=key):
                     run, _ = replay(self, screen)
-                    terminal_input.codex_key_check(ENTRY, key, None, run)
+                    terminal_input.codex_key_check(ENTRY, key, None, run, screen_prompt=bound)
             with self.subTest(heading=heading, write='menu Enter'):
                 run, keys = replay(self, screen, CODEX_CLOSED)
                 terminal_input.menu_choose(ENTRY, 1, label='View analytics', revision=revision, run=run,

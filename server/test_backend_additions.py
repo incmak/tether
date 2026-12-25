@@ -341,7 +341,8 @@ class BackendTests(unittest.TestCase):
         self.entries.return_value = [entry]
         hold_epoch = server.ask_bridge.pending.epoch('%12')
         with (patch.object(terminal_input, 'stop_turn') as restore,
-              patch.object(terminal_input, 'stop_antigravity', return_value={}) as stop_agy):
+              patch.object(terminal_input, 'stop_antigravity', return_value={}) as stop_agy,
+              patch.object(terminal_input, 'stop_codex') as stop_codex):
             for agent, key, flag, status in (('claude', 'Escape', 1, 409), ('claude', 'Escape', False, 409),
                                              ('claude', 'C-c', True, 200), ('codex', 'Escape', True, 200),
                                              ('antigravity', 'Escape', 1, 409), ('antigravity', 'Escape', False, 409),
@@ -354,6 +355,7 @@ class BackendTests(unittest.TestCase):
                         self.run.return_value.stdout = busy.read_text()
                     body = {'session': '%12', 'thread': CHAT, 'key': key, 'stop': flag, 'holdEpoch': hold_epoch}
                     self.run.reset_mock()
+                    stop_codex.reset_mock()
                     code, payload = self.request('/mobile/api/key', body)
                     self.assertEqual(code, status)
                     if status == 409:
@@ -367,6 +369,8 @@ class BackendTests(unittest.TestCase):
                         if agent == 'antigravity' and key == 'Escape' and flag is True:
                             stop_agy.assert_called_once_with(entry)
                             self.run.assert_not_called()
+                        elif agent == 'codex':  # B1334: Stop goes through the screen check.
+                            stop_codex.assert_called_once()
                         else:
                             stop_agy.assert_not_called()
                             self.assertEqual(self.run.call_args.args[0][-1], key)

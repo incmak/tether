@@ -502,6 +502,8 @@ class InputGuardTests(unittest.TestCase):
                     self.assertEqual(card['id'], terminal.bound_approval(entry, screen)['id'])
                     self.assertRegex(card.pop('screenPrompt'), r'^[0-9a-f]{64}$')
                     self.assertEqual(card.pop('screenKeys'), ['Up', 'Down', 'Enter'])
+                if agent == 'codex':  # B1334: a card off the composer names its screen.
+                    self.assertRegex(card.pop('screenPrompt'), r'^[0-9a-f]{64}$')
                 card['id'] = card.pop('text_id')
                 want = {key: value for key, value in expected.items() if not key.startswith('_')}
                 if agent == 'antigravity':

@@ -54,6 +54,7 @@ WRITES = {
     'terminal_input:_leave_agent_view': ('A', 'stop_turn, /key with stop'),
     'terminal_input:_leave_claude_footer': ('A', 'stop_turn, /key with stop'),
     'terminal_input:stop_turn': ('A', '/key with stop'),
+    'terminal_input:stop_codex': ('A', '/key with stop on Codex'),
     'terminal_input:submit': ('B', 'submit_locked. The rename routes use an A reservation around the same primitive.'),
     'terminal_input:type_text': ('A', '/type'),
     'terminal_input:unqueue': ('A', '/unqueue'),

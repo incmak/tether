@@ -272,6 +272,10 @@ def fingerprints():
                             if card:
                                 card.pop('screenPrompt', None)
                                 card.pop('screenKeys', None)
+                    if agent == 'codex':  # B1334: test_codex_key_binding checks the screen binding.
+                        for card in (status.get('approval'), status.get('attention')):
+                            if card:
+                                card.pop('screenPrompt', None)
                 observed['status'][agent] = statuses
         canonical = json.dumps(observed, sort_keys=True, separators=(',', ':'))
         yield str(path.relative_to(FIXTURES)), hashlib.sha256(canonical.encode()).hexdigest()

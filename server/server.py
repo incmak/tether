@@ -6897,13 +6897,19 @@ class Handler(BaseHTTPRequestHandler):
                             return
                         if config['agent'] == 'codex':
                             # On the model picker only Cancel passes, bound to the card the user saw (review r2 #2).
-                            from terminal_input import codex_key_check, MenuChanged
+                            # Every other key is bound to the card or the composer the user saw (B1334).
+                            from terminal_input import codex_key_check, stop_codex, MenuChanged
                             revision = body.get('revision')
                             try:
                                 if not (revision is None or isinstance(revision, str)
                                         and re.fullmatch('[a-f0-9]{64}', revision)):
                                     raise MenuChanged('The question changed or is no longer open.')
-                                codex_key_check(config, key, revision, subprocess.run)
+                                if key == 'Escape' and body.get('stop') is True:
+                                    stop_codex(config, subprocess.run)
+                                    self.respond(200, {'accepted': True})
+                                    return
+                                codex_key_check(config, key, revision, subprocess.run,
+                                                screen_prompt=body.get('screenPrompt'))
                             except MenuChanged as exc:
                                 self.respond(409, {'error': str(exc)})
                                 return
@@ -6989,8 +6995,8 @@ class Handler(BaseHTTPRequestHandler):
                     from terminal_input import MenuChanged
                     try:
                         type_text(config, body.get('text'), enter=body.get('enter') is True,
-                                  login_url=body.get('login_url'))
-                    except MenuChanged as exc:  # a Codex folder trust card is on screen (B1170)
+                                  login_url=body.get('login_url'), screen_prompt=body.get('screenPrompt'))
+                    except MenuChanged as exc:  # a Codex screen that is not the one the user saw (B1170, B1334)
                         self.respond(409, {'error': str(exc)})
                         return
                     if body.get('enter') is True and not body.get('login_url'):
