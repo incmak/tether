@@ -663,8 +663,9 @@ def _ask_346(rows, include_hints):
             if match['box']:
                 option['checked'] = match['box'] == '[✔]'
             options.append(option)
-        elif match := re.fullmatch(r'  (❯ |  )   (Submit|Next)', text):
-            if control or not options or 'checked' not in options[-1]:
+        elif options and 'checked' in options[-1] and (match := re.fullmatch(r'  (❯ |  )   (Submit|Next)', text)):
+            # On a single-select question the same text is a wrapped own answer.
+            if control:
                 return None
             control = {'kind': match[2].lower(), 'selected': match[1] == '❯ '}
         elif options and not control and re.fullmatch(r' {7,}\S.*', text) and text.strip() == text[7 + 4 * ('checked' in options[-1]):].strip():
@@ -677,7 +678,7 @@ def _ask_346(rows, include_hints):
         last = options[-1]
         last['label'] = last['text'] = ' '.join(filter(None, (last['label'], last['description'])))
         last['description'] = ''
-    if (len(options) < 2 or options[-1]['label'].startswith('Chat about this')
+    if (len(options) < 2 or options[-1]['label'] == 'Chat about this'
             or [o['id'] for o in options] != list(range(1, len(options) + 1))
             or any(('checked' in o) != multi for o in options)
             or multi != (control is not None)

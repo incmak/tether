@@ -16,7 +16,6 @@ import shlex
 import sqlite3
 import stat
 import subprocess
-import textwrap
 import threading
 import time
 import unicodedata
@@ -2736,6 +2735,24 @@ def drop_buffer(buffer, run):
         pass
 
 
+def _answer_rows(answer, width):
+    """The rows a one-line answer takes: Claude wraps at words, and a wide character is never split. A long word
+    starts its own row here, which can count one row too many, never one too few."""
+    rows, used = 1, 0
+    for word in answer.split(' '):
+        sizes = [2 if unicodedata.east_asian_width(char) in 'WF' else 1 for char in word]
+        if used and used + 1 + sum(sizes) <= width:
+            used += 1 + sum(sizes)
+            continue
+        if used:
+            rows, used = rows + 1, 0
+        for size in sizes:
+            if used + size > width:
+                rows, used = rows + 1, 0
+            used += size
+    return rows
+
+
 def refuse_long_answer(entry, answer, run):
     """Claude 2.1.346+ scrolls a question taller than the pane, and Tether cannot read it then: the typed text would
     stay unsent in a card it can no longer answer. So refuse such an answer before any key."""
@@ -2744,9 +2761,9 @@ def refuse_long_answer(entry, answer, run):
     width, height = int(size[0]), int(size[1])
     rows = capture(entry, run).rstrip().splitlines()
     rule = next((i for i in range(len(rows) - 1, -1, -1) if re.fullmatch(r'─{3,}', rows[i].rstrip())), 0)
-    cells = ''.join('xx' if unicodedata.east_asian_width(char) in 'WF' else char for char in answer)
-    needed = len(textwrap.wrap(cells, max(width - 8, 1), break_on_hyphens=False))
-    # The card already holds one row for the answer. Two rows stay spare for Claude's own word wrap.
+    needed = _answer_rows(answer, max(width - 10, 2))  # measured on 2.1.358: 37 text columns in a 47-column pane
+    # The card already holds one row for the answer. The spare row is for the hints, which can take a second
+    # row when the cursor moves to the own-answer row.
     if needed + 1 > height - (len(rows) - rule):
         raise ValueError('This answer is too long for the terminal to show, so Tether sent nothing. '
                          'Shorten it, or type it in the terminal.')
@@ -2863,6 +2880,8 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
         raise ValueError('This option takes no text.')
     placeholder = options[target].get('placeholder', 'Type something.')
     if answer is not None and placeholder == choice_state.ASK_346_FREE:
+        if answer.strip() == 'Chat about this':
+            raise ValueError('Tether reads that text as a different row, so it sent nothing. Type it in the terminal.')
         refuse_long_answer(entry, ' '.join(answer.split()), run)
     if label is not None and not free and options[target]['text'] != label:
         raise MenuChanged(menu_refusal(entry))

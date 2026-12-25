@@ -1251,6 +1251,21 @@ class Claude358OwnAnswerTests(unittest.TestCase):
             self.choose('empty_120', 'typed_120', self.ANSWER + ' and more')
         self.assertEqual(self.sent, ['paste'])
 
+    def test_an_answer_that_looks_like_a_control_or_chat_row_still_reads(self):
+        for last in ('Submit', 'Next'):
+            frame = self.frame('typed_47').replace('fit/in/one/row/of/a/narrow/pane ok', last)
+            self.assertIn(last, frame)
+            menu = terminal.verified_numbered_menu(self.entries['single'], frame)
+            self.assertTrue(menu['options'][-1]['text'].endswith(' ' + last))
+        frame = self.frame('typed_120').replace('Please use medium', 'Chat about this first')
+        self.assertTrue(terminal.verified_numbered_menu(self.entries['single'], frame)['options'][-1]['text']
+                        .startswith('Chat about this first'))
+
+    def test_row_count_uses_the_real_wrap_width(self):
+        self.assertEqual(terminal._answer_rows(self.ANSWER, 37), 4)  # one more than on screen, never fewer
+        self.assertEqual(terminal._answer_rows(('a' * 19 + ' ') * 30, 37), 30)
+        self.assertEqual(terminal._answer_rows('語' * 500, 37), 28)
+
     def test_an_answer_taller_than_the_pane_sends_nothing(self):
         for answer, size in (('word ' * 700, '120 40'), ('語' * 700, '47 40'), (self.ANSWER, '47 14')):
             with self.subTest(size=size):
