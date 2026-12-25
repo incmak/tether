@@ -1831,6 +1831,20 @@ def menu_lines(lines, limit=80):
 MENU_HINT_START = detection_rules.pattern('common', 'MENU_HINT_START')
 
 
+# Claude 2.1.358 draws this under the input box after a usage limit, while it will continue by itself. It is not a
+# menu: the box below the limit banner takes a message and Enter as usual (B159).
+CLAUDE_AUTO_CONTINUE = re.compile(r'⚠ Usage limit reached · limit resets [^·]+ Continuing automatically at [^·]+ '
+                                  r'· esc to cancel')
+
+
+def _past_auto_continue(rows):
+    """The rows under the input box without that notice, matched whole. A narrow pane wraps it."""
+    for end in range(2, min(len(rows), 8) + 1):
+        if CLAUDE_AUTO_CONTINUE.fullmatch(' '.join(' '.join(rows[:end]).split())):
+            return rows[end:]
+    return rows
+
+
 def claude_input_box(lines, row):
     """Distinguish a ruled draft from a menu whose key hint follows its closing rule.
 
@@ -1860,7 +1874,7 @@ def claude_input_box_bottom(lines, row, *, draft_layout=False):
             if (not closing or closing.strip('─')
                     or _terminal_columns(line.rstrip()) != _terminal_columns(above.rstrip())):
                 return None
-            after = lines[index + 1:]
+            after = _past_auto_continue(lines[index + 1:])
             if any(INPUT_HINT.search(line) for line in after) or INPUT_HINT.search(joined_lines(after)):
                 return None
             return index
@@ -2277,6 +2291,71 @@ def picker_binding(entry, picker):
 
 def heads_up_binding(entry, card):
     return screen_binding(entry, 'heads-up', card, (option['key'] for option in card['options']))
+
+
+USAGE_LIMIT_FOOTER = 'enter to confirm · esc to cancel'
+USAGE_LIMIT_WAIT = 5  # seconds for Claude's input box after Escape closes the usage-limit menu
+
+
+def usage_limit_menu(screen):
+    """Claude's "What do you want to do?" menu after a usage limit, at the bottom of this plain screen (B159)."""
+    lines = [line.rstrip() for line in screen.splitlines() if line.strip()]
+    for wrapped in (1, 2, 3):  # a narrow pane wraps the footer
+        if ' '.join(line.strip() for line in lines[-wrapped:]) == USAGE_LIMIT_FOOTER:
+            lines = lines[:-wrapped]
+            break
+    else:
+        return False
+    for at in range(len(lines) - 1, 0, -1):
+        if lines[at].strip() == 'What do you want to do?':
+            break
+    else:
+        return False
+    if not re.fullmatch(r'▔{10,}', lines[at - 1]):  # column 0, so chat that quotes the menu does not count
+        return False
+    options = []
+    for line in lines[at + 1:]:
+        if row := re.fullmatch(r'\s*(?:❯\s*)?\d\. (.+)', line):
+            options.append(row[1])
+        elif options and line.startswith('     '):  # a narrow pane wraps a long option onto indented rows
+            options[-1] += ' ' + line.strip()
+        else:
+            return False
+    return 'Stop and wait for limit to reset' in options and any(line.lstrip().startswith('❯') for line in lines[at + 1:])
+
+
+def clear_usage_limit_menu(entry, run=subprocess.run, sleep=time.sleep):
+    """Close Claude's usage-limit menu with one Escape, which picks nothing and spends nothing. False, and no key,
+    on any other screen or one that cannot be read: delivery then reports its own error. The caller holds SEND_LOCK."""
+    if entry.get('agent') != 'claude':
+        return False
+
+    def shown():
+        styled = capture(entry, run, styled=True)
+        return styled if usage_limit_menu(prompt_actions.plain(styled)) else None
+
+    try:
+        if not shown():
+            return False
+    except (OSError, subprocess.SubprocessError):
+        return False
+    with ask_bridge.screen_reply(entry):
+        styled = shown()
+        if not styled:
+            return False
+        binding = screen_key_prompt(entry, styled, run)[1]
+        if 'Escape' not in binding.get('screenKeys', ()):
+            return False
+        verify(entry, run)  # the listed pane may be seconds old: same agent, same conversation, not in copy mode
+        verify_screen_key(entry, binding['screenPrompt'], 'Escape', run)
+        run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Escape'], check=True, capture_output=True, timeout=5)
+        escape_sent(entry)
+        for _ in range(int(USAGE_LIMIT_WAIT / .1)):
+            sleep(.1)
+            if not shown():
+                return True
+    raise RuntimeError("Tether pressed Escape on that helper's usage-limit menu, but it did not close. "
+                       'Nothing was sent. Look at the tab.')
 
 
 def screen_key_prompt(entry, styled, run=subprocess.run, *, heads_up=False, parse_screen=None, login_screen=None,

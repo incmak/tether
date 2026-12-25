@@ -37,6 +37,7 @@ WRITES = {
     'terminal_input:choose_permissions_tab': ('A', '/key with permissionsTab, checks the dialog before each arrow.'),
     'terminal_input:close_agy_panel': ('C', 'Antigravity only.'),
     'terminal_input:close_info_panel': ('B', 'Inherits the submit reservation.'),
+    'terminal_input:clear_usage_limit_menu': ('A', 'agent_tab_cli send, under SEND_LOCK and ask_bridge.screen_reply.'),
     'terminal_input:fork_chat': ('C', 'Launches a fork in a new shell pane.'),
     'terminal_input:leave_scrollback': ('B', 'Inherits the submit reservation.'),
     'terminal_input:menu_choose': ('A', '/menu and task-tree/answer'),

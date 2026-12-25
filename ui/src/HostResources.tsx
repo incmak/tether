@@ -38,7 +38,7 @@ function warnings(groups: Group[]) {
 }
 interface Stats {
   host: { cpu_pct: number | null; cpus: number; mem_bytes: number | null; mem_total: number | null; disk_bytes: number | null; disk_total: number | null; load: number[]; uptime: number | null }
-  // From the v2 server, which samples in the background. collecting: no sample yet; failed: the newest sample failed.
+  // The server samples in the background (host_stats.py). collecting: no sample yet; failed: the newest sample failed.
   state?: 'collecting' | 'ready' | 'failed'; age_seconds?: number | null
   groups: Group[]; btop: boolean; glances?: boolean; actions?: boolean; processes?: { pid: number; name: string; cpu_pct: number }[]
 }

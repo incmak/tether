@@ -225,6 +225,18 @@ class AuthTests(unittest.TestCase):
         self.assertEqual(post.status, 401)
         self.assertEqual(self.request('DELETE', '/mobile/api/session', '{}', {'Origin': 'http://phone.test', 'X-Codex-Mobile': '1'})[0].status, 401)
 
+    def test_old_v2_addresses_open_the_chat_page(self):
+        for path, target in (('/chat/v2', '/chat/'), ('/chat/v2/?session=%25308', '/chat/?session=%25308'),
+                             ('/chat/v2/assets/x.js', '/chat/'), ('/mobile/ui', '/chat/')):
+            page, _ = self.request('GET', path)
+            self.assertEqual((page.status, page.getheader('Location')), (302, target), path)
+        switch, _ = self.request('POST', '/mobile/ui', 'ui=v2', {'Origin': 'http://phone.test'})
+        self.assertEqual((switch.status, switch.getheader('Location')), (303, '/chat/'))
+        # An open v2 page asks this when its stream ends. Another shape makes it offer Reload.
+        self.assertEqual(self.request('GET', '/mobile/api/v2/health')[0].status, 401)
+        health, data = self.request('GET', '/mobile/api/v2/health', headers=self.tailscale_header)
+        self.assertEqual((health.status, json.loads(data)['value']['shape']), (200, 'closed'))
+
     def test_your_tailscale_login_signs_in_without_the_token(self):
         for address in ('100.64.0.9', 'fd7a:115c:a1e0::9 '):
             with self.subTest(address=address):
