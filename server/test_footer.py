@@ -979,9 +979,11 @@ class ModeTests(unittest.TestCase):
                 self.assertNotIn('mode_problem', result)
                 self.assertEqual(footer.mode_key(result['mode']), 'default')
                 self.assertIn('mode_row', result)
-        for other in ('  tmux focus-events on… · draft stashed', '  tmux something else… · draft stashed'):
-            with self.subTest(other=other):
-                self.assertNotEqual(terminal_input.CLAUDE_FOOTER_NOTICE.sub('', other), '')
+        for other in ('  tmux focus-events on… · draft stashed', '  tmux something else… · draft stashed',
+                      '  anything… · draft stashed', '  Esc… · draft stashed', '  ctrl+g_bad… · draft stashed',
+                      '  ⏸ manual mode on · unknown… · draft stashed'):
+            with self.subTest(other=other):  # only the label may go: the unknown text stays, and is refused
+                self.assertIn('…', terminal_input.CLAUDE_FOOTER_NOTICE.sub('', other))
 
     def test_mode_screen_accepts_every_captured_footer(self):
         fixtures = Path(__file__).parent / 'fixtures'

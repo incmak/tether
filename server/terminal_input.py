@@ -4062,7 +4062,7 @@ _CLAUDE_NOTICE = (r'tmux focus-events off ·(?: .*|…)|[○◔◐◕●] (?:low
                   r"|You've used \d+% of your(?: (?:[\w-]+ )+limit(?: ·(?: .*|…))?|[\w -]*…)")
 # The same notices cut short, as seen only before a draft label.
 _CUT_NOTICE = '(?:' + '|'.join(
-    [_cut_of('tmux focus-events off'), _cut_of('ctrl+y to paste deleted text'), _cut_of('ctrl+g to edit in ') + r'\S*']
+    [_cut_of('tmux focus-events off'), _cut_of('ctrl+y to paste deleted text'), _cut_of('ctrl+g to edit in '), r'ctrl\+g to edit in \S*']
     + ['[○◔◐◕●]' + _cut_of(f' {level} · /effort') for level in ('low', 'medium', 'high', 'xhigh', 'max')]) + ')…'
 # A stash adds "draft stashed", and briefly "draft restored"; both can show at once (B1731). The labels stand alone or
 # after a notice, with as little as one space in front.
