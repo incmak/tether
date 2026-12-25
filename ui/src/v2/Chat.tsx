@@ -1,12 +1,12 @@
 // The timeline of one chat: which rows are drawn, where they stand, and when older ones load.
 import { useEffectEvent, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
-import type { ReactNode } from 'react'
-import { ArrowDown, ChevronLeft } from 'lucide-react'
-import Asks from './Asks'
+import { ArrowDown, LoaderCircle } from 'lucide-react'
 import Items from './Items'
-import type { Tab } from './types'
+import { Mark, useNow } from './parts'
+import type { Item, Tab } from './types'
 import { chatKey, older, world, newest } from './wire'
 import type { ChatView } from './wire'
+import { span, turnWords } from './words'
 import './chat.css'
 
 type Place = { end: boolean; top: number; row: Element | null; at: number; below: number }
@@ -63,9 +63,25 @@ const useSteady = (onMove: (box: HTMLElement, end: boolean) => void) => {
   return { box, list, look, hold, toEnd }
 }
 
-type TimelineProps = { chat: string; view: ChatView; empty: string; onRun: (run: string) => void; children: ReactNode }     // children = what stands under the last row
-const Timeline = ({ chat, view, empty, onRun, children }: TimelineProps) => {
-  const { items, start } = view
+/** Since when the agent of this chat works. null = it does not. */
+const working = ({ turn, runs }: Tab, run: string): number | null => {
+  if (run !== '') return runs.find(({ id, state }) => id === run && state === 'running')?.since ?? null
+  return turn.kind === 'working' ? turn.since : null
+}
+/** What the agent does now, or why it does nothing. The panel below asks the questions, and a finished reply speaks for itself. */
+const State = ({ tab, run, last }: { tab: Tab; run: string; last: Item | undefined }) => {
+  const now = useNow(1), since = working(tab, run), { line, tone } = turnWords(tab, now)
+  if (since !== null) return <p className="now muted"><LoaderCircle className="mark spin" aria-hidden="true" />{since === 0 ? 'Working' : `Working for ${span(now - since)}`}</p>
+  const said = tone === 'error' && last?.kind === 'note' && last.tone === 'error', ready = tab.turn.kind === 'idle' && tab.turn.last === 'none'
+  if (run !== '' || ready || said || tone === 'attention' || tone === 'done') return null
+  return <p className={`now ${tone}`}>{(tone === 'error' || tab.turn.kind === 'asleep') && <Mark tab={tab} now={now} />}{line}</p>
+}
+
+type TimelineProps = { chat: string; view: ChatView; tab: Tab; run: string; onRun: (run: string) => void }
+const Timeline = ({ chat, view, tab, run, onRun }: TimelineProps) => {
+  const { start } = view
+  // A step that waits for Mak does not run: his question is in the panel.
+  const items = run === '' && tab.turn.kind === 'waiting' ? view.items.filter(item => item.kind !== 'tool' || item.state !== 'running') : view.items
   const [from, setFrom] = useState(() => items.at(-STEP)?.n ?? 0)                // the first record that is drawn
   const [left, setLeft] = useState<number | null>(null)                          // the last record when the reader left the end
   const [why, setWhy] = useState('')
@@ -86,19 +102,20 @@ const Timeline = ({ chat, view, empty, onRun, children }: TimelineProps) => {
     if (why === '' && node.scrollTop < 2 * node.clientHeight) void more()
   })
 
-  if (items.length === 0 && start === 0) return <p className="chat-empty muted">{empty}</p>
+  const state = <State tab={tab} run={run} last={items.at(-1)} />
+  if (items.length === 0 && start === 0) return <div className="chat-empty muted">{tab.turn.kind !== 'unknown' && <p>No messages yet</p>}{state}</div>
   const top = why !== '' ? <><span className="error">Older messages did not load: {why}</span> <button onClick={() => { setWhy(''); void more() }}>Try again</button></>
-    : start === 0 && first <= 0 ? 'Start of this chat' : <button className="bare" onClick={() => void more()}>Older messages</button>
+    : start === 0 && first <= 0 ? null : <button className="bare" onClick={() => void more()}>Older messages</button>
   return <>
     <div className="scroll" ref={box} onScroll={look} onClickCapture={event => hold(event.target)} role="log" aria-live="off" aria-label="Messages" tabIndex={0}>
       <div className="rows" ref={list}>
-        <div className="top small muted">{top}</div>
+        {top !== null && <div className="older small muted">{top}</div>}
         <Items chat={chat} items={from === 0 ? items : items.slice(Math.max(0, first))} onRun={onRun} />
-        {children}
+        {state}
       </div>
     </div>
-    {left !== null && <button className="to-end small" aria-label={last > left ? 'New messages' : 'Go to the end'} onClick={toEnd}>
-      <ArrowDown size={16} aria-hidden="true" />{last > left && 'New messages'}</button>}
+    {left !== null && <button className="to-end" aria-label={last > left ? 'New messages' : 'Go to the end'} onClick={toEnd}>
+      <ArrowDown aria-hidden="true" />{last > left && 'New messages'}</button>}
   </>
 }
 
@@ -106,9 +123,7 @@ export default function Chat({ tab, run, onRun }: { tab: Tab; run: string; onRun
   const chat = chatKey(tab.id, tab.thread, run)
   const view = useSyncExternalStore(world.subscribe, () => world.get().chats.get(chat))
   return <section className="chat" aria-label="Chat">
-    {run !== '' && <header className="run-head"><button className="bare" onClick={() => onRun('')}><ChevronLeft size={18} aria-hidden="true" />Back to main chat</button>
-      <span className="clip small muted">{tab.runs.find(({ id }) => id === run)?.title}</span></header>}
     {view === undefined ? <p className="chat-empty muted late">Loading this chat…</p>
-      : <Timeline key={chat} chat={chat} view={view} empty={run === '' ? 'Send a message to start.' : 'No messages yet.'} onRun={onRun}>{run === '' && <Asks tab={tab} />}</Timeline>}
+      : <Timeline key={chat} chat={chat} view={view} tab={tab} run={run} onRun={onRun} />}
   </section>
 }

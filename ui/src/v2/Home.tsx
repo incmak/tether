@@ -1,53 +1,101 @@
-// The first screen: what waits for Mak, then what works, then the replies that he has not seen.
-import { useState } from 'react'
-import type { ReactNode } from 'react'
-import { Menu, Plus } from 'lucide-react'
-import Icon from './Icon'
+// The hub: the first tab that waits for Mak with its answers, then the others, then what the rest do.
+import { useLayoutEffect, useRef } from 'react'
+import type { MouseEvent } from 'react'
+import { flushSync } from 'react-dom'
+import { ChevronRight, Ellipsis, LoaderCircle, Plus, Search, TriangleAlert } from 'lucide-react'
+import Answer from './Answer'
+import Groups, { Group } from './Groups'
+import './home.css'
 import { v1 } from './links'
-import { Row, useNow } from './parts'
-import { openPanel } from './place'
-import { markSeen } from './seen'
+import { Boundary, Row, useEarly, useNow } from './parts'
+import { openPanel, openTab } from './place'
 import type { Tab } from './types'
-import { queue, since, span, turnWords } from './words'
+import { ago, command, headline, since, span, turnWords } from './words'
 
-const FIRST = 5          // so that the groups below the to-dos stay in reach
-const Card = ({ tab, now, onPick }: { tab: Tab; now: number; onPick: (tab: string) => void }) =>
-  <li><button className="card" onClick={() => onPick(tab.id)}>
-    <span className="card-top small muted"><Icon tab={tab} size={14} /><span className="clip">{tab.project}</span><b className="attention">{span(now - since(tab))}</b></span>
-    <strong>{tab.name}</strong>
-    <span className="card-text small">{turnWords(tab, now).line}</span>
-  </button></li>
+const isAsk = (tab: Tab) => tab.turn.kind === 'waiting'
+/** Three choices with a few words each stand side by side. */
+const inOneRow = ({ turn }: Tab): boolean => turn.kind === 'waiting' && turn.prompt.kind === 'form' && turn.prompt.questions.every(({ options }) =>
+  options.length === 3 && options.every(({ label, text }) => label.length <= 8 && text.length <= 30))
 
-const Group = ({ title, action, children }: { title: string; action?: ReactNode; children: ReactNode }) =>
-  <section><header><h2>{title}</h2>{action}</header><ul>{children}</ul></section>
+/** Which tab asks. */
+const Who = ({ tab }: { tab: Tab }) => <><b className="clip">{tab.project}</b><span className="clip">{tab.name}</span></>
 
-type Props = { tabs: readonly Tab[]; unseen: ReadonlySet<string>; wide: boolean; onPick: (tab: string) => void }
-export default function Home({ tabs, unseen, wide, onPick }: Props) {
-  const now = useNow(5), [all, setAll] = useState(false), waiting = queue(tabs)
-  const questions = waiting.filter(tab => tab.turn.kind === 'waiting'), todo = waiting.filter(tab => tab.turn.kind !== 'waiting')
-  const rest = tabs.filter(tab => !waiting.includes(tab)), working = rest.filter(tab => tab.turn.kind === 'working')
-  const later = rest.filter(tab => tab.need?.later === true && tab.turn.kind !== 'working')
-  const replies = rest.filter(tab => unseen.has(tab.id) && !later.includes(tab))
-  const cards = (rows: readonly Tab[]) => rows.map(tab => <Card key={tab.id} tab={tab} now={now} onPick={onPick} />)
-  const lines = (rows: readonly Tab[], line: (tab: Tab) => string) => rows.map(tab => <li key={tab.id}>
-    <Row title={tab.name} line={line(tab)} end={span(now - since(tab))} tone={turnWords(tab, now).tone} current={false} unseen={false} onClick={() => onPick(tab.id)} /></li>)
-  if (tabs.length === 0) return <p className="empty">No tabs yet. <a className="button" href={v1('new', '')}>New tab in v1</a></p>
-  return <>
-    <header className="home-head">
-      {!wide && <button className="bare icon" aria-label="All tabs" onClick={() => openPanel('', 'tabs')}><Menu size={24} /></button>}
-      <h1>{waiting.length === 0 ? 'Nothing needs you' : `${waiting.length} ${waiting.length === 1 ? 'needs' : 'need'} you`}</h1>
-      {!wide && <a className="icon" aria-label="New tab in v1" href={v1('new', '')}><Plus size={22} /></a>}
-    </header>
-    <div className="home-groups">
-      {questions.length > 0 && <Group title="Questions">{cards(questions)}</Group>}
-      {todo.length > 0 && <Group title="To do">
-        {cards(all ? todo : todo.slice(0, FIRST))}
-        {!all && todo.length > FIRST && <li><button className="bare more" onClick={() => setAll(true)}>Show {todo.length - FIRST} more</button></li>}
-      </Group>}
-      {replies.length > 0 && <Group title="New replies" action={<button className="bare small" onClick={() => markSeen(replies)}>Mark all read</button>}>
-        {lines(replies, tab => turnWords(tab, now).tone === 'error' ? turnWords(tab, now).line : tab.project)}</Group>}
-      {working.length > 0 && <Group title="Working">{lines(working, tab => tab.project)}</Group>}
-      {later.length > 0 && <Group title="Later">{lines(later, tab => tab.need?.text ?? '')}</Group>}
+/** One waiting tab with its answers. The first one is the lead: it alone has the filled colour. */
+const Tile = ({ tab, lead, now }: { tab: Tab; lead: boolean; now: number }) => <article className={`tile ${lead ? 'lead' : ''} ${inOneRow(tab) ? 'chips' : ''}`}>
+  <button className="bare open" onClick={() => openTab(tab.id)}>
+    <strong>{turnWords(tab, now).line}</strong>
+    <span className="sub"><Who tab={tab} /><span className="num" title={ago(since(tab), now)}>{span(now - since(tab))}</span><ChevronRight aria-hidden="true" /></span>
+  </button>
+  <Boundary region="Question" tab={tab.id}><Answer tab={tab} where="tile" /></Boundary>
+</article>
+
+const still = matchMedia('(prefers-reduced-motion: reduce)')
+type Answered = { button: Element; at: number; tall: number }
+/** After an answer the next tile comes up into the free place and takes the focus. For a moment no tap counts there. */
+const Tiles = ({ tiles, wide, now }: { tiles: readonly Tab[]; wide: boolean; now: number }) => {
+  const box = useRef<HTMLDivElement>(null), last = useRef<Answered>(null)
+  const shown = tiles.map(({ id, turn, need }) => `${id} ${turn.kind === 'waiting' ? turn.prompt.id : need?.id ?? ''}`).join(), early = useEarly(shown)
+  useLayoutEffect(() => {
+    const node = box.current, answered = last.current
+    if (node === null || answered === null || answered.button.isConnected) return
+    last.current = null
+    const places = [...node.children], next = places[Math.min(answered.at, places.length - 1)], from = Math.max(24, answered.tall - node.offsetHeight)
+    if (document.activeElement === document.body) (next?.querySelector<HTMLElement>('.open') ?? document.querySelector<HTMLElement>('.screen'))?.focus()
+    if (!still.matches) for (const part of wide ? places.slice(answered.at) : [node, node.nextElementSibling])
+      part?.animate([{ transform: `translateY(${from}px)` }, { transform: 'none' }], { duration: 240, easing: 'cubic-bezier(.2, .85, .25, 1)' })
+  }, [shown, wide])
+  const press = (event: MouseEvent<HTMLDivElement>) => {
+    early(event)
+    const { target: button, currentTarget: node } = event
+    if (button instanceof Element) last.current = { button, at: [...node.children].findIndex(tile => tile.contains(button)), tall: node.offsetHeight }
+  }
+  return <div className="tiles" ref={box} onClickCapture={press}>{tiles.map((tab, at) => <Tile key={tab.id} tab={tab} lead={at === 0} now={now} />)}</div>
+}
+
+const Menu = () => <button className="bare icon" aria-label="Menu" onClick={() => openPanel('', 'menu')}><Ellipsis /></button>
+
+/** What the others do. A tap goes to their group. */
+const State = ({ tabs, now }: { tabs: readonly Tab[]; now: number }) => {
+  const failed = tabs.filter(tab => turnWords(tab, now).tone === 'error').length, working = tabs.filter(tab => tab.turn.kind === 'working').length
+  const jump = () => document.getElementById(failed > 0 ? 'Failed' : 'Working')?.scrollIntoView({ behavior: still.matches ? 'auto' : 'smooth' })
+  return failed + working > 0 && <button className="bare" onClick={jump}>
+    {failed > 0 && <span className="error"><TriangleAlert aria-hidden="true" />{failed} failed</span>}
+    {working > 0 && <span><LoaderCircle className="spin" aria-hidden="true" />{working} working</span>}
+  </button>
+}
+
+/** The box of All tabs in its place: a tap opens that page, ready to type. */
+const find = () => { flushSync(() => openPanel('', 'tabs')); document.querySelector<HTMLElement>('.find input')?.focus() }
+const Find = ({ dock }: { dock: boolean }) => <div className={dock ? 'dock box find' : 'box find'}>
+  <button className="bare" onClick={find}><Search aria-hidden="true" />Find a tab</button>
+  <a className="icon button bare" aria-label="New tab in v1" href={v1('new', '')}><Plus /></a>
+</div>
+
+let top = 0              // how far Mak had scrolled when he left Home
+type Props = { tabs: readonly Tab[]; waiting: readonly Tab[]; unseen: ReadonlySet<string>; wide: boolean; full: boolean }
+export default function Home({ tabs, waiting, unseen, wide, full }: Props) {
+  const now = useNow(5), box = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => { box.current?.scrollTo(0, top) }, [])
+  const tiles = waiting.filter((tab, at) => at === 0 || (wide && isAsk(tab))), left = waiting.filter(tab => !tiles.includes(tab)), todo = left.filter(tab => !isAsk(tab))
+  const row = (tab: Tab, big: boolean) => <li key={tab.id}>
+    <Row title={turnWords(tab, now).line} big={big} code={command(tab)} end={span(now - since(tab))} onClick={() => openTab(tab.id)}><Who tab={tab} /></Row></li>
+  return <main className="screen home" tabIndex={-1}>
+    <div className="scroll" ref={box} onScroll={event => { top = event.currentTarget.scrollTop }}>
+      <header className="top">
+        <h1 aria-live="polite">{headline(waiting)}</h1>
+        {wide && <Find dock={false} />}
+        <button className="usage-pill" onClick={() => openPanel('', 'usage')}>{full && <TriangleAlert role="img" aria-label="A limit is almost used up" />}Usage</button>
+        {wide && <Menu />}
+      </header>
+      <div className="state"><State tabs={tabs} now={now} />{!wide && <Menu />}</div>
+      <Tiles tiles={tiles} wide={wide} now={now} />
+      <div className="plane rest">
+        <ul>{left.filter(isAsk).map(tab => row(tab, true))}</ul>
+        {todo.length > 0 && <Group title="To do">{todo.map(tab => row(tab, false))}</Group>}
+        <Groups tabs={tabs} unseen={unseen} current="" />
+        {tabs.length === 0 && <p className="muted">No tabs yet.</p>}
+      </div>
     </div>
-  </>
+    {!wide && <Find dock />}
+  </main>
 }

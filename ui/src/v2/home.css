@@ -1,0 +1,89 @@
+/* Home and the rail, which is Home in small beside a chat. */
+.home { --base: var(--plane); }
+.home .top { align-items: flex-start; padding: 16px 8px 0 24px; }
+.home .top h1 { font-size: min(40px, 10.3vw); line-height: 48px; letter-spacing: -.025em; outline: none; }
+.usage-pill { --well: var(--plane); border-radius: 24px; font-weight: 500; }
+.usage-pill svg { width: 20px; height: 20px; color: var(--bad); }
+.state { display: flex; align-items: center; min-height: 48px; padding: 0 8px 0 12px; color: var(--dim); }
+.state button:not(.icon) { gap: 20px; padding: 0 12px; font-size: 16px; font-weight: 400; }
+.state span { display: flex; align-items: center; gap: 8px; }
+.state span svg { width: 18px; height: 18px; }
+.state .icon { margin-left: auto; }
+
+/* A question with its answers. The lead is the one filled surface of the page. */
+.tiles { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 0 8px; }
+.tile { --main: var(--s3); --main-ink: var(--ink); --main-press: color-mix(in srgb, var(--s3), var(--ink) 8%); padding: 0 10px 10px; border-radius: 28px; background: var(--plane); }
+.tile.lead { --well: var(--go-well); --main: var(--go-ink); --main-ink: var(--go); --main-press: color-mix(in srgb, var(--go-ink), var(--go) 14%); --dim: var(--go-dim); --bad: var(--go-ink); --pick: var(--go-ink); --pick-ink: var(--go); background: var(--go); color: var(--go-ink); }
+.lead :focus-visible { outline-color: var(--go-ink); }
+.lead .attention { color: inherit; }
+.tile .open { display: grid; justify-content: stretch; gap: 8px; width: 100%; padding: 18px 6px 16px; border-radius: 18px; font-weight: 400; text-align: left; }
+.tile .open:hover { background: none !important; }
+.tile strong { font-size: 27px; line-height: 32px; letter-spacing: -.015em; font-weight: 600; text-wrap: balance; overflow-wrap: anywhere; }
+.tile .sub .num { margin-left: auto; }
+.tile .sub svg { margin: 0 -4px; }
+/* The fade is below the last line of a short command. */
+.tile .prompt > .prompt-text { max-height: 101px; margin-bottom: -10px; padding-bottom: 20px; }
+/* Three choices with a few words each */
+.tile.chips .options { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.chips .opt { grid-template-columns: minmax(0, 1fr) 20px; align-content: start; gap: 0 2px; padding: 10px 6px 10px 10px; }
+.chips .opt b { grid-area: 1 / 1; font-size: 17px; line-height: 22px; }
+.chips .opt span { grid-column: 1 / -1; margin-right: -4px; font-size: 13px; line-height: 17px; }
+.chips .opt .tick { grid-area: 1 / 2; width: 20px; height: 20px; border-radius: 6px; }
+.chips .opt [type="radio"] + .tick { border-radius: 10px; }
+.chips .tick svg { width: 14px; height: 14px; margin: 3px; }
+
+.rest { min-height: 100%; margin-top: 12px; padding: 8px 8px 112px; }
+.rest .big { padding-block: 12px; }
+.rest > .muted { padding: 16px; }
+.group { padding-top: 28px; }
+.group header { display: flex; align-items: center; justify-content: space-between; min-height: 34px; padding: 0 0 6px 16px; }
+.group header button { margin: -10px 0; font-size: 16px; }
+.group .mark { width: 18px; height: 18px; }
+.group h2 { letter-spacing: -.01em; }
+.group:has(details:not([open])) + .group:has(details) { padding-top: 0; }
+
+.find { display: flex; align-items: center; min-height: 56px; border-radius: 28px; background: var(--s3); }
+.find > button { flex: 1; justify-content: flex-start; gap: 12px; min-height: 56px; padding: 0 16px; border-radius: 28px; font-size: 16px; font-weight: 400; }
+.find > a { margin-right: 4px; color: inherit; background: none; }
+
+.rail { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.rail .top { justify-content: space-between; padding: 14px 12px 0 8px; }
+.rail .top .bare:not(.icon) { padding: 6px 16px; font: 600 30px/36px var(--sans); letter-spacing: -.02em; text-align: left; }
+.rail .scroll { padding: 16px 12px 24px 8px; mask-image: linear-gradient(transparent 8px, #000 20px); scroll-padding-block: 24px; }
+.rail .row > b { font-size: 17px; line-height: 23px; }
+.rail .row { padding: 8px 16px; }
+.rail .group h2 { font-size: 18px; line-height: 24px; }
+.rail [aria-current] { background: var(--plane); }
+
+@media (max-width: 350px) {
+  .usage-pill { padding: 6px 12px; }
+  .tile strong { font-size: 24px; line-height: 29px; }
+  .chips .opt { padding: 10px 6px 10px 8px; }
+  .chips .opt b { font-size: 16px; }
+}
+@media (min-width: 900px) {
+  .home { --base: transparent; }
+  .home .scroll { display: grid; grid-template: auto auto 1fr / minmax(0, 1fr) min(420px, 36%); align-content: start; column-gap: 24px; padding: 28px max(40px, calc(50% - 590px)) 40px; }
+  .home .top, .home .state { grid-column: 1 / -1; }
+  .home .top { align-items: center; gap: 8px; padding: 0 0 0 24px; }
+  .home .top h1 { font-size: 56px; line-height: 64px; }
+  .home .top > .icon { background: var(--plane); }
+  .home .state { margin-bottom: 12px; }
+  .home .find { width: 304px; background: var(--plane); }
+  .tiles { align-content: start; padding: 0; }
+  .tile { padding: 0 24px 24px; }
+  .tile .open { padding: 22px 0 18px; }
+  .tile strong { font-size: 24px; line-height: 30px; }
+  .lead strong { font-size: 34px; line-height: 40px; }
+  .tile .answers:not(.options) { max-width: 480px; }
+  .tile .answers:not(.options, .pair, .trio) { grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: none; }
+  .tile .prompt :is(p, legend, .prompt-text) { padding-inline: 0; }
+  .chips .opt span { font-size: 14px; line-height: 18px; }
+  /* Send stands beside the three choices. */
+  .chips .prompt { grid-template-columns: minmax(0, 1fr) 26%; align-items: center; }
+  .chips .prompt > :not(fieldset, .pair) { grid-column: 1 / -1; }
+  .rest { min-height: auto; margin: 0; padding: 8px 8px 24px; border-radius: 28px; }
+  /* Nothing to answer: the groups are the page. */
+  .tiles:empty { display: none; }
+  .tiles:empty + .rest { grid-column: 1 / -1; }
+}

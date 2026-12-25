@@ -1,12 +1,11 @@
 // The box that Mak types in, and what became of the messages that left it.
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
-import type { KeyboardEvent, RefObject } from 'react'
+import type { KeyboardEvent, MouseEvent, ReactNode, RefObject } from 'react'
 import { ArrowUp, Plus, Square, X } from 'lucide-react'
 import { cell, chatCall, press, running, tabShows } from './calls'
-import './input.css'
 import { checkable, checkOp, dismissOp, draft, inChat, NO_RECORD, ops, placed, sendAgain, sendMessage } from './ops'
 import type { Op, Place } from './ops'
-import { ActButton, CallLine, useCall, useNow } from './parts'
+import { ActButton, CallLine, useCall, useEarly, useNow } from './parts'
 import { send } from './post'
 import type { Act, Held, Json, Tab } from './types'
 import { request, world } from './wire'
@@ -63,7 +62,7 @@ const Delivery = ({ tab, op, onEdit }: { tab: Tab; op: Op; onEdit: (text: string
     <p className="message">{op.text}</p>
     {state()}
     {op.state.kind === 'sending' ? null
-      : <button className="bare icon" aria-label="Hide this message" onClick={() => dismissOp(op)}><X size={16} /></button>}
+      : <button className="bare icon" aria-label="Hide this message" onClick={() => dismissOp(op)}><X /></button>}
   </li>
 }
 
@@ -89,7 +88,7 @@ const Wake = ({ tab, wake, onSaid }: { tab: Tab; wake: Act; onSaid: (text: strin
     const woke = WOKE[words(reply?.body['state'])]
     onSaid(woke === undefined ? '' : `${AGENT[tab.agent]} ${woke}`)
   }
-  return <button className="main" disabled={waking} onClick={() => void go()}>{waking ? 'Waking…' : 'Wake'}</button>
+  return <button className="main wake" disabled={waking} onClick={() => void go()}>{waking ? 'Waking…' : 'Wake'}</button>
 }
 
 /** Tells v1 that Mak looks at this chat, so an urgent question does not page him. */
@@ -117,13 +116,14 @@ const Lines = ({ tab }: { tab: Tab }) => {
 const Files = ({ files, onDrop }: { files: readonly Attached[]; onDrop: (file: Attached) => void }) => files.length === 0 ? null
   : <ul className="files small">{files.map(file => <li key={file.id}>
     <span className="clip">{file.path === '' ? `Attaching ${file.name}…` : file.name}</span>
-    <button className="bare icon" aria-label={`Remove ${file.name}`} onClick={() => onDrop(file)}><X size={16} /></button>
+    <button className="bare icon" aria-label={`Remove ${file.name}`} onClick={() => onDrop(file)}><X /></button>
   </li>)}</ul>
 
 const Submit = ({ label, off, onSend }: { label: string; off: boolean; onSend: () => void }) =>
-  <button className="main icon" aria-label={label} title={label} disabled={off} onClick={onSend}><ArrowUp size={20} /></button>
+  <button className="main icon send" aria-label={label} title={label} disabled={off} onClick={onSend}><ArrowUp /></button>
 
-const Box = ({ tab, typingRef }: { tab: Tab; typingRef: RefObject<boolean> }) => {
+type BoxProps = { tab: Tab; typingRef: RefObject<boolean>; onTap: ((event: MouseEvent) => void) | undefined; children: ReactNode }
+const Box = ({ tab, typingRef, onTap, children }: BoxProps) => {
   const agent = AGENT[tab.agent], { turn, stop } = tab, asleep = turn.kind === 'asleep', working = turn.kind === 'working'
   const [text, setText] = useState(() => draft.open(tab.id, tab.thread))
   const box = useRef(text)                             // the text now, also for an answer that comes later
@@ -188,7 +188,7 @@ const Box = ({ tab, typingRef }: { tab: Tab; typingRef: RefObject<boolean> }) =>
   const held = tab.held.kind === 'known' ? tab.held.value : []
   const queued = (op: Op) => op.state.kind === 'accepted' && held.some(row => row.where === 'queue' && row.text.trim() === op.text.trim())
   const open = mine.filter(op => !queued(op))
-  return <section className="composer" aria-label="Message">
+  return <section className="composer" aria-label="Message" onClickCapture={onTap}>
     {open.length + held.length === 0 ? null : <ul className="waits">
       {held.map((row, index) => <Waits key={index} tab={tab} held={row} onReply={onReply} />)}
       {open.map(op => <Delivery key={op.id} tab={tab} op={op} onEdit={giveBack} />)}
@@ -196,24 +196,31 @@ const Box = ({ tab, typingRef }: { tab: Tab; typingRef: RefObject<boolean> }) =>
     {said === '' ? null : <p className="small muted" role="status">{said}</p>}
     <Lines tab={tab} />
     {/* The question above has its own answers, and no message can leave now. A draft stays in sight. */}
-    <div className="box" hidden={turn.kind === 'waiting' && text === '' && files.length === 0} onDragOver={event => event.preventDefault()} onDrop={event => {
+    <div className="box message-box" hidden={turn.kind === 'waiting' && text === '' && files.length === 0} onDragOver={event => event.preventDefault()} onDrop={event => {
       if (event.dataTransfer.files.length > 0) { event.preventDefault(); void attach(Array.from(event.dataTransfer.files)) }
     }}>
       <Files files={files} onDrop={file => drop([file])} />
       <input ref={picker} type="file" multiple hidden onChange={event => { void attach(Array.from(event.target.files ?? [])); event.target.value = '' }} />
-      <button className="bare icon" aria-label="Attach files" disabled={asleep} onClick={() => picker.current?.click()}><Plus size={22} /></button>
       <textarea ref={area} onFocus={() => { typingRef.current = true }} onBlur={() => { typingRef.current = false }} rows={1} aria-label={`Message ${agent}`} placeholder={`Message ${agent}`} value={text} onKeyDown={onKey}
         onChange={event => write(event.target.value)}
         onPaste={event => { if (event.clipboardData.files.length > 0) { event.preventDefault(); void attach(Array.from(event.clipboardData.files)) } }} />
-      {stop.kind === 'post' && <button className="icon stop" aria-label={stopping ? 'Stopping' : 'Stop'} title="Stop" aria-keyshortcuts="Control+Shift+." disabled={stopping} onClick={() => void stopNow()}>
-        <Square size={14} fill="currentColor" /></button>}
-      {turn.kind === 'asleep' ? <Wake tab={tab} wake={turn.wake} onSaid={setSaid} />
-        : (canSend || stop.kind !== 'post') && <Submit label={working ? 'Queue' : 'Send'} off={!canSend} onSend={submit} />}
+      <div className="tools">
+        <button className="bare icon" aria-label="Attach files" disabled={asleep} onClick={() => picker.current?.click()}><Plus /></button>
+        {stop.kind === 'post' && <button className="icon stop" aria-label={stopping ? 'Stopping' : 'Stop'} title="Stop" aria-keyshortcuts="Control+Shift+." disabled={stopping} onClick={() => void stopNow()}>
+          <Square fill="currentColor" /></button>}
+        {children}
+        {turn.kind === 'asleep' ? <Wake tab={tab} wake={turn.wake} onSaid={setSaid} />
+          : (canSend || stop.kind !== 'post') && <Submit label={working ? 'Queue' : 'Send'} off={!canSend} onSend={submit} />}
+      </div>
     </div>
   </section>
 }
 
-export default function Composer({ tab }: { tab: Tab }) {
+/** `children` = the chat's own settings, in the line below the text. */
+export default function Composer({ tab, children }: { tab: Tab; children: ReactNode }) {
   const typingRef = useRef(false)                         // a chat that gets its id, or a new chat, replaces the box while Mak types
-  return <Box key={tab.thread} tab={tab} typingRef={typingRef} />
+  // The box comes where an answer stood: the second of two quick taps on that answer is not a Stop.
+  const asks = tab.turn.kind === 'waiting', [asked, setAsked] = useState(asks), early = useEarly(String(asks), asked ? 1000 : 0)
+  if (asks && !asked) setAsked(true)
+  return <Box key={tab.thread} tab={tab} typingRef={typingRef} onTap={asks ? undefined : early}>{children}</Box>
 }

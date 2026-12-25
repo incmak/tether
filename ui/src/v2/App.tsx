@@ -1,22 +1,22 @@
 import { useEffect, useSyncExternalStore } from 'react'
 import type { ReactNode } from 'react'
 import { useKeyboardState } from '../keyboardState'
+import AllTabs from './AllTabs'
 import Chat from './Chat'
-import Composer from './Composer'
-import { ControlLine, ControlMenu, listed } from './Controls'
+import { ControlMenu, tightest } from './Controls'
+import Dock from './Dock'
 import Head from './Head'
 import Home from './Home'
-import { mayLeave, v1 } from './links'
-import Nav, { More } from './Nav'
-import { Boundary, Panel, useNow } from './parts'
+import { HomeMenu, TabMenu } from './Menus'
+import './pages.css'
+import { Boundary, Panel, useFocus, useNow } from './parts'
 import { back, openPanel, openRun, openTab, place, wide } from './place'
 import type { PanelName } from './place'
-import PromptCard from './PromptCard'
+import Rail from './Rail'
 import Runs from './Runs'
 import { useUnseen } from './seen'
-import './shell.css'
-import Sidebar from './Sidebar'
 import Terminal from './Terminal'
+import type { Tab } from './types'
 import Usage from './Usage'
 import { chatKey, show, tryNow, world } from './wire'
 import { AGENTS, linkWords, queue } from './words'
@@ -38,9 +38,9 @@ const usePushes = () => useEffect(() => {
 const ConnectionLine = () => {
   const link = useSyncExternalStore(world.subscribe, () => world.get().link), words = linkWords(link, useNow(1))
   if (words === '') return null
-  return <p className="connection small" role="status">
+  return <p className="connection" role="status">
     <span>{words}</span>
-    {link.kind === 'lost' && words.includes('does not answer') && <><button onClick={tryNow}>Try now</button><a className="button" href="/chat/?ui=v1">Open v1</a></>}
+    {link.kind === 'lost' && words.startsWith('No answer') && <div><button onClick={tryNow}>Try now</button><a className="button bare" href="/chat/?ui=v1">Open v1</a></div>}
     {link.kind === 'signed_out' && <a className="button" href="/mobile/login">Sign in</a>}
     {link.kind === 'old_page' && <button onClick={() => location.reload()}>Reload</button>}
   </p>
@@ -54,13 +54,15 @@ export default function App() {
   const order = [...tabs.values()].sort((a, b) => a.order - b.order), waiting = queue(order)
   const tab = tabs.get(here.tab), id = tab?.id ?? '', run = here.run
   const chat = tab === undefined ? '' : chatKey(id, tab.thread, run)
-  const unseen = useUnseen(tabs, id)
+  const covered = here.panel === 'tabs' || here.panel === 'usage', unseen = useUnseen(tabs, covered ? '' : id)
 
   usePushes()
   useKeyboardState()
   useEffect(() => show(chat), [chat])
+  useFocus(covered ? here.panel : id, () => document.querySelector<HTMLElement>('.screen'))
   useEffect(() => {
     const press = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && covered && !event.defaultPrevented && !(event.target instanceof HTMLInputElement && event.target.value !== '')) back()
       const step = { ArrowUp: -1, ArrowDown: 1, KeyM: 0 }[event.code]
       if (!event.altKey || event.ctrlKey || event.metaKey || step === undefined || tab === undefined) return
       event.preventDefault()
@@ -71,38 +73,34 @@ export default function App() {
     return () => removeEventListener('keydown', press)
   })
 
-  const open = (panel: PanelName) => { openPanel(id, panel) }
-  const onRun = (next: string) => { if (next === '') back(); else openRun(id, next) }
-  const sheet = (name: PanelName, title: string, children: ReactNode) =>
-    <Panel title={title} open={here.panel === name} onClose={back}>{children}</Panel>
+  const account = tab && accounts.get(tab.account), now = useNow(60)
   const plans = [...accounts.values()].toSorted((a, b) => AGENTS.indexOf(a.agent) - AGENTS.indexOf(b.agent))
-  const list = <Sidebar tabs={order} current={id} unseen={unseen} accounts={plans} onUsage={() => open('usage')} onPick={openTab} onClose={both ? null : back} />
+  const onRun = (next: string) => { openRun(id, next) }
+  const sheet = (name: PanelName, title: string, children: ReactNode) => <Panel title={title} open={here.panel === name} onClose={back}>{children}</Panel>
+  const chatScreen = (open: Tab) => <main key={open.id} className="screen chat-screen" tabIndex={-1}>
+    <Head tab={open} run={run} wide={both} waiting={waiting} account={account} />
+    {open.agent === 'shell' ? <Terminal tab={open.id} /> : <div className="body">
+      <Boundary key={chat} region="Chat" tab={open.id}><Chat tab={open} run={run} onRun={onRun} /></Boundary>
+      <Dock tab={open} run={run} waiting={waiting} account={account} />
+    </div>}
+    {sheet('model', 'Model', <ControlMenu tab={open} account={account} />)}
+    {sheet('runs', 'Agents and tasks', <Runs tab={open} onRun={onRun} />)}
+    {sheet('terminal', 'Terminal', <Terminal tab={open.id} />)}
+    {sheet('menu', 'Menu', <TabMenu tab={open} />)}
+  </main>
+  const screen = () => {
+    if (here.panel === 'tabs') return <AllTabs tabs={order} unseen={unseen} current={id} />
+    if (here.panel === 'usage') return <Usage accounts={plans} />
+    if (tab !== undefined) return chatScreen(tab)
+    return loaded && <Home tabs={order} waiting={waiting} unseen={unseen} wide={both} full={plans.some(plan => (tightest(plan, now, '')?.used ?? 0) >= 95)} />
+  }
+  const split = both && tab !== undefined && !covered
   return <div className="app">
     <ConnectionLine />
-    {both && <aside>{list}</aside>}
-    {!both && <Panel title="All tabs" drawer open={here.panel === 'tabs'} onClose={back}>{list}</Panel>}
-    <Nav here={here} tabs={tabs} waiting={waiting.length} wide={both} />
-    {tab === undefined && <main className="home">{loaded && <Home tabs={order} unseen={unseen} wide={both} onPick={openTab} />}</main>}
-    {tab !== undefined && <main key={tab.id}>
-      <Head tab={tab} waiting={waiting} wide={both} />
-      {tab.agent === 'shell' ? <Terminal tab={tab.id} /> : <>
-        <Boundary key={chat} region="Chat" tab={tab.id}><Chat tab={tab} run={run} onRun={onRun} /></Boundary>
-        {tab.turn.kind === 'waiting' && <Boundary region="Question" tab={tab.id}><PromptCard tab={tab} waiting={tab.turn} /></Boundary>}
-        {run === '' && <>
-          {tab.turn.kind !== 'waiting' && <Boundary region="Controls" tab={tab.id}><ControlLine tab={tab} accounts={accounts} onOpen={open} /></Boundary>}
-          <Boundary region="Message" tab={tab.id}><Composer tab={tab} /></Boundary>
-        </>}
-      </>}
-      {sheet('model', tab.controls.scope === 'chat' ? 'Model for this chat' : 'Model and effort', <ControlMenu tab={tab} account={accounts.get(tab.account)} />)}
-      {sheet('runs', 'Agents and tasks', <Runs tab={tab} runs={tab.runs} models={listed(accounts.get(tab.account))} onRun={onRun} />)}
-      {sheet('terminal', `Terminal: ${tab.name}`, <Terminal tab={tab.id} />)}
-      {sheet('tab', tab.name, <div className="menu">
-        {tab.runs.length > 0 && <button className="bare" onClick={() => open('runs')}>Agents and tasks</button>}
-        <button className="bare" onClick={() => open('model')}>Model, effort and mode</button>
-        <a className="button" href={v1('chat', tab.id)} onClick={event => { if (!mayLeave(tab)) event.preventDefault() }}>Open in v1 to rename, sleep or close</a>
-      </div>)}
-    </main>}
-    {sheet('usage', 'Usage', <Usage accounts={plans} />)}
-    {sheet('pages', 'Open in v1', <More tab={tab} />)}
+    <div className={split ? 'stage split' : 'stage'}>
+      {split && <Rail tabs={order} waiting={waiting} unseen={unseen} current={id} />}
+      {screen()}
+    </div>
+    {here.tab === '' && sheet('menu', 'Menu', <HomeMenu />)}
   </div>
 }

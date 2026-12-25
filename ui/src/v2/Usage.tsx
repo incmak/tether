@@ -1,33 +1,33 @@
 // How much of each plan is used, and when it resets.
-import { usageTone } from './Controls'
-import { ActButton, CallLine, Freshness, useNow } from './parts'
-import type { Account, Action, Window } from './types'
+import { RotateCw, TriangleAlert } from 'lucide-react'
+import { press, running } from './calls'
+import { CallLine, Freshness, Page, useCall, useNow } from './parts'
+import type { Account, Window } from './types'
 import { AGENT, clock } from './words'
 
 const Limit = ({ window: { name, used, resets_at }, now }: { window: Window; now: number }) => {
-  const old = resets_at !== null && resets_at <= now
-  return <>
-    <dt>{name}</dt>
-    <dd className={old ? 'muted' : usageTone(used)}>{old ? '' : `${Math.floor(used)}% used`}</dd>
-    <dd className="small muted">{resets_at === null ? '' : `${old ? 'reset' : 'resets'} ${clock(resets_at)}`}</dd>
-  </>
+  const old = resets_at !== null && resets_at <= now, full = !old && used >= 95
+  return <li className={full ? 'limit full' : 'limit'}>
+    {!old && <i style={{ width: `${Math.min(100, used)}%` }} />}
+    <span><b>{name}</b>{resets_at !== null && <small className="small">{old ? 'Reset' : 'Resets'} {clock(resets_at)}</small>}</span>
+    {!old && <strong className="num">{full && <TriangleAlert role="img" aria-label="Almost used up" />}{Math.floor(used)}%</strong>}
+  </li>
 }
 
-const Plan = ({ account }: { account: Account }) => {
-  const now = useNow(10), { agent, usage } = account, name = `check/${account.id}`
-  const check: Action = { label: 'Check now', tone: 'plain', act: { kind: 'post', path: '/mobile/api/v2/check', body: { agent } } }
+const Plan = ({ account: { id, agent, usage } }: { account: Account }) => {
+  const now = useNow(10), name = `check/${id}`, busy = running(useCall(name)) !== ''
+  const check = () => press(name, 'Check', { kind: 'post', path: '/mobile/api/v2/check', body: { agent } }, {}, call => call.kind === 'accepted')
   return <section>
-    <div className="plan">
-      <h3>{AGENT[agent]}</h3>
-      {usage.kind === 'unsupported' ? null
-        : <ActButton name={name} action={check} busy="Checking…" shown={call => call.kind === 'accepted'} />}
-    </div>
-    {usage.kind !== 'known' ? null : <dl>{usage.value.map(window => <div key={window.name}><Limit window={window} now={now} /></div>)}</dl>}
-    <Freshness fact={usage} what="usage" />
+    <header>
+      <div><h2>{AGENT[agent]}</h2><Freshness fact={usage} what="usage" /></div>
+      {usage.kind !== 'unsupported' && <button className="bare icon muted" aria-label={`Check ${AGENT[agent]} now`} disabled={busy} onClick={() => void check()}>
+        <RotateCw className={busy ? 'spin' : ''} /></button>}
+    </header>
+    {usage.kind === 'known' && <ul>{usage.value.map(window => <Limit key={window.name} window={window} now={now} />)}</ul>}
     <CallLine name={name} refused="Not checked" unsure="Not checked." />
   </section>
 }
 
 export default function Usage({ accounts }: { accounts: readonly Account[] }) {
-  return <div className="usage">{accounts.map(account => <Plan key={account.id} account={account} />)}</div>
+  return <Page name="usage" title="Usage">{accounts.map(account => <Plan key={account.id} account={account} />)}</Page>
 }
