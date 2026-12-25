@@ -20,6 +20,7 @@ write anything in the backlog folder, so the server cannot prove who made a chan
 and a change undone before observation leaves no trace."""
 import contextlib
 from collections import Counter, defaultdict
+from functools import lru_cache
 import fcntl
 import hashlib
 import json
@@ -884,12 +885,17 @@ def done_ids():
     text = _file_text(_read_file(_path(), 4 * LIMIT + 1))
     if len(text) > LIMIT:
         raise ProjectError(413, f'The backlog is over {LIMIT:,} characters. Shorten {_path()}.')
-    current = _audit_items(text)[0]
     contents = _read_file(archive, ARCHIVE_READ + 1)
     if len(contents) > ARCHIVE_READ:
         raise invalid(f'The backlog archive is over {ARCHIVE_READ:,} bytes. Tether does not read it.')
-    archived = _audit_items(_file_text(contents))[0]
-    return {ident for ident, item in (archived | current).items() if item[2] == 'done'}
+    return set(_done_in(_file_text(contents), text))
+
+
+@lru_cache(maxsize=4)
+def _done_in(archived, current):
+    """The done IDs of the two texts. Every tab list asks, and the texts rarely change (B1735)."""
+    items = _audit_items(archived)[0] | _audit_items(current)[0]
+    return frozenset(ident for ident, item in items.items() if item[2] == 'done')
 
 
 def _pane_hint(kind, block):

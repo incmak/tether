@@ -1143,24 +1143,27 @@ def _invoking_agy(launch_dir, pane_pid=None, pane_start=None, *, chain=None):
     return None
 
 
-def _find_launched_process(pane_pid, pane_start, launch_dir):
+def _process_table():
+    """(pid -> parent, pid -> start ticks) of every process. Darwin gives no start ticks here."""
+    if procinfo.DARWIN:
+        return procinfo.darwin_parents(1), {}
+    parents, starts = {}, {}
+    for pid in procinfo.pids():
+        try:
+            fields = procinfo.stat_fields(pid)
+            parents[pid] = int(fields[1])
+            starts[pid] = fields[19]
+        except (OSError, ValueError, IndexError):
+            continue
+    return parents, starts
+
+
+def _find_launched_process(pane_pid, pane_start, launch_dir, table=None):
     """Find the live child/descendant (pid, start_ticks) under pane_pid carrying --add-dir launch_dir."""
     if not _valid_pid_start(pane_pid, pane_start) or not _process_alive(pane_pid, pane_start):
         return None
     try:
-        if procinfo.DARWIN:
-            parents = procinfo.darwin_parents(1)
-            starts = {}
-        else:
-            parents = {}
-            starts = {}
-            for pid in procinfo.pids():
-                try:
-                    fields = procinfo.stat_fields(pid)
-                    parents[pid] = int(fields[1])
-                    starts[pid] = fields[19]
-                except (OSError, ValueError, IndexError):
-                    continue
+        parents, starts = _process_table() if table is None else table
     except (OSError, subprocess.SubprocessError):
         return None
     children = {}
@@ -1396,6 +1399,23 @@ def _record_is_live(record, pane_pid_s, launch_path, *, is_alive=None, has_launc
     return False
 
 
+def _shared_table_check():
+    """_pane_has_launch_process for one cleanup pass: the panes share one process table. A scan per pane, every
+    two seconds, kept the server busy (B1735). "No process" is checked again with a new scan before it counts."""
+    table = []
+
+    def check(pane_pid, pane_start, launch_dir):
+        if not table:
+            try:
+                table.append(_process_table())
+            except (OSError, subprocess.SubprocessError):
+                return _pane_has_launch_process(pane_pid, pane_start, launch_dir)
+        return (_find_launched_process(pane_pid, pane_start, launch_dir, table=table[0]) is not None
+                or _pane_has_launch_process(pane_pid, pane_start, launch_dir))
+
+    return check
+
+
 def cleanup_stale(run=subprocess.run, *, base=None, is_alive=None, has_launch_proc=None, now=None):
     """Remove birth-verified launch folders whose pane or agent is no longer alive.
 
@@ -1416,6 +1436,8 @@ def cleanup_stale(run=subprocess.run, *, base=None, is_alive=None, has_launch_pr
                          capture_output=True, text=True, timeout=5)
         except (OSError, subprocess.SubprocessError):
             return 0
+        if has_launch_proc is None:
+            has_launch_proc = _shared_table_check()
         stale_pane_records = {}  # (pane_id, nonce) -> birth dict (or None)
         malformed_panes = []
         dead_bound = set()

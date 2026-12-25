@@ -17,6 +17,7 @@ import agy_acp
 import codex_provider
 import tool_details
 import activity
+import file_cache
 import history
 import paths
 import plan_usage
@@ -1567,15 +1568,19 @@ def claude_queue(state, index, record):
                 break
 
 
+def _json_file(path):
+    return json.loads(path.read_text())
+
+
 def claude_report(thread):
     """Claude's saved status-line report for this conversation (claude_usage.py)."""
     if not isinstance(thread, str) or not re.fullmatch(r'[a-zA-Z0-9-]+', thread):
         return {}
     try:
-        report = json.loads((METRICS / (thread + '.json')).read_text())
+        report = file_cache.read(METRICS / (thread + '.json'), _json_file)
     except (OSError, ValueError, RecursionError):
         return {}
-    return report if isinstance(report, dict) else {}
+    return dict(report) if isinstance(report, dict) else {}
 
 
 def claude_snapshot(entry, clean):

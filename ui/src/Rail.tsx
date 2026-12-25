@@ -1,13 +1,12 @@
 import { useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode, type Ref } from 'react'
 import {
-  ArrowLeft, AudioLines, BellRing, Check, ClipboardList, Columns2, Columns3, Ellipsis, Factory, Folder,
+  AudioLines, BellRing, Check, ClipboardList, Columns2, Columns3, Ellipsis, Factory, Folder,
   FolderCog, Hand, Home, Images, Inbox, LayoutDashboard, LayoutGrid, LayoutTemplate, ListFilter, MessageCircle, PanelLeft, PanelsTopLeft,
   Rows2, Save, Settings, Square, SquareKanban, SquareSplitHorizontal, SquareSplitVertical, SquareTerminal, WifiOff,
 } from 'lucide-react'
 import type { Api, Pane } from './api'
 import { ASSISTANT } from './assistant'
 import { useBacklogNews } from './backlogNews'
-import { backToV2 } from './backToV2'
 import { HistoryButtons } from './HistoryButtons'
 import type { Anchor } from './hooks'
 import { keyLabel } from './keys'
@@ -329,9 +328,6 @@ export function Rail({ api, screen, desk, workspace, waiting, inboxCount, oldest
         </button>}
       </div>
       <div className="desktop-rail-bottom">
-        {backToV2 && <button type="button" className="app-rail-button" aria-label="Back to Tether v2" title="Back to Tether v2" onClick={backToV2}>
-          <ArrowLeft aria-hidden="true" /><span className="desktop-rail-label">To v2</span>
-        </button>}
         {connectionName && <span className="app-rail-button desktop-rail-connection" role="status" aria-label={connectionName}
           title={error || connectionName}><WifiOff aria-hidden="true" /></span>}
         {oldest && <button type="button" className="app-rail-button desktop-rail-oldest" aria-label={oldestName} title={oldestName}

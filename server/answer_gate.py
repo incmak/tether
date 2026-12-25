@@ -67,8 +67,6 @@ POST_ROUTES = {
             'browser/extension/pair', 'browser/extension/revoke', 'browser/new', 'browser/close', 'browser/show',
             'browser/navigate', 'browser/history', 'browser/input', 'browser/window-view', 'browser/device',
             'browser/bookmarks/add', 'browser/bookmarks/remove'),
-    **_rows(MAK, 'changes the model, effort or Ultracode of a tab, checks usage, or switches the page Mak sees',
-            'v2/controls', 'v2/check', '/mobile/ui'),
     **_rows(MAK, 'decides a review: grant, stall, a link that resets the round cap, or a stop',
             'review-grant', 'review-stalled', 'review-link', 'review-stop'),
     **_rows(MAK, 'changes what agents may do: autonomy, levels, gates, limits, launch flags, trust, roles, passkeys, '
@@ -137,6 +135,7 @@ POST_ROUTES = {
     **_rows(AGENT, 'sign-in or pairing that carries its own proof: the password, or the one-time code from '
                    'browser/extension/pair (mak-only)',
             '/mobile/login', 'browser/extension/exchange'),
+    **_rows(AGENT, 'an old page address: it only redirects to /chat/ and changes nothing', '/mobile/ui'),
     **_rows(AGENT, 'no POST action: the module answers 404 or 405', 'attention', 'attention/log', 'upkeep/ops/note',
             'friday-notes', 'friday-notes/target'),
 }
