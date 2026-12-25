@@ -4512,7 +4512,13 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
     elif entry['agent'] == 'antigravity':
         report = current_report(entry)
         screen_working, has_composer = parse_screen(_antigravity_screen_activity, screen)
-        working = report.get('agent_state') in BUSY_STATES or screen_working is True
+        busy = report.get('agent_state') in BUSY_STATES
+        # agy can end a turn and leave "working" as its last status report (B1621): 21 of 56 chats on agy 1.6.3 did.
+        # A working turn draws a spinner and "esc to cancel", so an old report loses to a screen that shows neither.
+        if (busy and time.time() - report.get('reported_at', time.time()) > AGY_REPORT_SETTLE
+                and parse_screen(antigravity_stop_state, screen) is False):
+            busy = False
+        working = busy or screen_working is True
         if screen_working is None and has_composer:
             idle_state = 'Unknown'
         if report.get('tool_confirmation_pending'):
@@ -4979,6 +4985,8 @@ def agy_unverified_box(entry=None):
 
 AGY_WORKING = 'Antigravity is working. Send the command when it finishes.'
 AGY_BUSY_HINT = 'esc to cancel'
+# The screen can turn idle shortly before agy reports it, and busy shortly after (B1621: 0.5 s live on 1.6.4).
+AGY_REPORT_SETTLE = 15
 AGY_QUEUE_HINT = ' (alt+m to send immediately)'
 AGY_QUEUE_HINT_WIDTH = 40
 AGY_STATUS_ROW = detection_rules.pattern('antigravity', 'AGY_STATUS_ROW')
@@ -5272,6 +5280,10 @@ def antigravity_stop_state(plain_screen):
         return None
     start, _, footer = box
     hint = _antigravity_footer_hint(footer)
+    # A footer with no left hint must be a status agy is known to draw: at 32 columns it cuts the queue hint and no
+    # spinner row is readable on a working turn (B1621 review).
+    if hint is None and footer and not _antigravity_known_status(footer.strip()):
+        return None
     # The queue hint shows exactly when a queued row sits on the composer's top rule (B738 captures).
     queued = _antigravity_has_queue_row(rows, start)
     if queued != (hint == AGY_QUEUE_FOOTER):
