@@ -1,0 +1,40 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;248mv2.1.358[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;248mOpus 5.6 · Claude Max[39m
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;248m~/work/w047[39m
+
+[38;5;174m▎[39m [1mAuto mode is now Claude Code's default permission mode.[0m
+[38;5;174m▎[39m [38;5;248mAuto mode lets Claude handle permission prompts automatically. Claude checks each tool call for risky actions and [39m
+[38;5;174m▎[39m [38;5;248mprompt injection before executing, runs the ones it assesses as lower-risk, and blocks the rest.[39m
+[38;5;174m▎[39m [38;5;248mhttps://code.claude.com/docs/en/permission-modes[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mfirst task[39m
+[38;5;248m[49m  ⎿  [38;5;211mYou've hit your 5-hour limit · resets 12:57am (Asia/Kolkata)[39m
+
+[38;5;248m∷[39m [3m[38;5;248mUsage limit reached · set to continue automatically at 12:57am[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                  [38;5;248mtmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and reattach for focus tracking[39m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m❯ [7m [0m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;231m⚠ Usage limit reached · limit resets 12:57am[39m
+    [38;5;231mContinuing automatically at 12:57am · esc to cancel[39m
+  [38;5;220m⏵⏵ auto mode on[38;5;248m (shift+tab to cycle)[39m

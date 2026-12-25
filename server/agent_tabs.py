@@ -34,7 +34,7 @@ import task_tree_api
 import undo
 import undo_store
 import worktrees
-from terminal_input import UUID, live_status
+from terminal_input import UUID, clear_usage_limit_menu, live_status
 
 PATH = '/mobile/api/agent-tab'
 # ECMAScript whitespace used by trim() and \s in the tab linker.
@@ -626,7 +626,8 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                     raise ValueError('That session has ended. Select another tab.')
                 result = helper_tabs.send_message(
                     body, caller, entries, run, status, _from(caller, send), last_reply, lock,
-                    before_send=lambda helper: _before_helper_send(helper, run))
+                    before_send=lambda helper: _before_helper_send(helper, run),
+                    clear_limit=lambda helper: clear_usage_limit_menu(helper, run))
                 # A prompt from another agent continues the worker's current review task (B189).
                 pane = result[1]['pane']
                 worker = next((entry for entry in entries if entry['id'] == pane), {})

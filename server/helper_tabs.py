@@ -381,7 +381,7 @@ def reply_ask_id(pane, thread):
     return ask['id'] if ask and ask.get('kind') == 'reply' else None
 
 
-def send_message(body, caller, entries, run, status, send, last_reply, lock, before_send=None, *, answered=False):
+def send_message(body, caller, entries, run, status, send, last_reply, lock, before_send=None, *, answered=False, clear_limit=None):
     """answered: refuse unless the helper is Idle and has replied since the last send (a reused test tab, B1149)."""
     pane = _pane(body)
     message = body.get('message')
@@ -408,6 +408,10 @@ def send_message(body, caller, entries, run, status, send, last_reply, lock, bef
         state = status(helper)['state']
         if state == 'Unavailable':
             raise RuntimeError('Messaging is unavailable for that helper.')
+        # The usage-limit menu asks nothing of the helper's owner: close it, then deliver as to an idle tab (B159).
+        # The screen decides, not the state: a menu that just opened can still read as Idle.
+        if not answered and clear_limit is not None and clear_limit(helper):
+            state = 'Idle'
         if state in ('Approval', 'Input needed'):
             raise RuntimeError('That helper waits on a prompt. Use wait to read it, then ask the user to answer it.')
         if answered and (state != 'Idle' or digest(last_reply(helper)) == record.get('before')):
