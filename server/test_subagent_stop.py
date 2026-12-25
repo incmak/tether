@@ -33,6 +33,25 @@ class Claude358TasksTests(unittest.TestCase):
     def screen(self, name):
         return terminal.ANSI_SGR.sub('', (self.FOLDER / f'{name}.ansi').read_text())
 
+    def test_the_new_footers_count_as_open_dialogs(self):
+        for name in ('tasks_list_120', 'tasks_list_60', 'tasks_detail_120', 'tasks_detail_60'):
+            with self.subTest(name=name):
+                screen = self.screen(name)
+                self.assertTrue(stop.dialog_open(screen))
+                self.assertTrue(stop.tasks_panel_open(screen))
+        history = self.screen('tasks_list_120').replace('x to stop · ', '').replace('f to foreground · ', '')
+        self.assertTrue(stop.dialog_open(history))
+
+    def test_only_the_dimmed_prompt_that_was_read_is_a_suggestion(self):
+        rule = '──────────'
+        for box, prompt, suggested in (
+                ('❯ \x1b[2mcheck\x1b[0m', ['❯ check'], True),
+                ('\x1b[2mnot a prompt\x1b[0m', ['❯ check'], False),
+                ('❯ \n  ', ['❯ ', '  '], False),
+                ('❯ \x1b[2mother\x1b[0m', ['❯ check'], False)):
+            with self.subTest(box=box), patch.object(terminal, 'capture', return_value=f'{rule}\n{box}\n{rule}\n'):
+                self.assertEqual(stop.only_suggested({}, None, prompt), suggested)
+
     def test_lists_and_details_read_at_both_widths(self):
         for name in ('tasks_list_120', 'tasks_list_60'):
             with self.subTest(name=name):
@@ -433,18 +452,40 @@ class StopTests(unittest.TestCase):
         self.assertTrue(self.stop()['ok'])
         self.assertEqual(self.pane.keys[0], ('Escape',))
 
-    def test_dialog_that_will_not_close_gets_only_three_escapes(self):
+    def test_dialog_that_will_not_close_gets_one_escape(self):
         self.pane.closes = False
         with self.assertRaisesRegex(stop.StopError, 'tasks dialog did not close'):
             self.stop()
-        self.assertEqual(self.pane.keys.count(('Escape',)), 3)
+        self.assertEqual(self.pane.keys.count(('Escape',)), 1)
 
-    def test_leftover_dialog_that_will_not_close_gets_only_three_escapes(self):
+    def test_a_late_x_redraw_gets_one_escape_after_it_shows(self):
+        late = []
+
+        def redraw(drawn):
+            if self.pane.keys[-1:] != [('x',)]:
+                return drawn
+            late.append(drawn)
+            if len(late) <= 4:  # The old detail view, with its stop action.
+                return drawn.replace(DETAIL_HINT.replace(' · x to stop', ''), DETAIL_HINT)
+            self.pane.detail = False
+            return self.pane.draw()
+
+        self.pane.redraw = redraw
+        self.assertTrue(self.stop()['ok'])
+        self.assertGreater(len(late), 4)
+        self.assertEqual(self.pane.keys[-2:], [('x',), ('Escape',)])
+
+    def test_an_x_that_never_shows_gets_no_escape(self):
+        self.pane.redraw = lambda drawn: drawn.replace(DETAIL_HINT.replace(' · x to stop', ''), DETAIL_HINT)
+        self.stop()
+        self.assertEqual(self.pane.keys[-1], ('x',))
+
+    def test_leftover_dialog_that_will_not_close_gets_one_escape(self):
         self.pane.open = True
         self.pane.closes = False
         with self.assertRaisesRegex(stop.StopError, 'tasks dialog did not close'):
             self.stop()
-        self.assertEqual(self.pane.keys, [('Escape',)] * 3)
+        self.assertEqual(self.pane.keys, [('Escape',)])
 
     def test_readonly_panel_is_not_closed_with_escape(self):
         self.pane.before = 'Settings: Status   Config   Usage\nSome usage\nEsc to close'
@@ -459,13 +500,14 @@ class StopTests(unittest.TestCase):
         self.assertNotIn(('x',), self.pane.keys)
         self.assertEqual(self.pane.keys[-1], ('Escape',))
 
-    def test_navigation_is_bounded_at_40_keys(self):
+    def test_navigation_sends_no_second_down_on_an_unmoved_list(self):
         self.pane.after_move = framed(
             'Background\nLocal agents (2)\n❯ ● Beta wait    running · Haiku 5.5\n'
             '  ● Alpha wait    running · Haiku 5.5\n' + LIST_HINT)
         with self.assertRaisesRegex(stop.StopError, 'Could not reach'):
             self.stop()
-        self.assertEqual(self.pane.keys.count(('Down',)), 40)
+        self.assertEqual(self.pane.keys.count(('Down',)), 1)
+        self.assertEqual(self.pane.keys[-1], ('Down',))
         self.assertNotIn(('x',), self.pane.keys)
 
     def test_key_failure_still_closes_and_does_not_expose_subprocess_output(self):
@@ -1172,7 +1214,9 @@ class RealScreenTests(unittest.TestCase):
     def test_matching_monitor_suffix_appears_during_selection(self):
         screen = (self.FOLDER_327 / 'list.txt').read_text().replace('    Shells', '    Monitors').replace(
             '  ❯ ● Stop canary monitor', '    ● Stop canary monitor').replace('    ● sleep 600', '  ❯ ● sleep 600')
-        changed = screen.replace('Stop canary monitor   running', 'Stop canary monitor   running · unknown')
+        # The Up shows (the cursor is on the monitor) together with the new suffix.
+        changed = screen.replace('  ❯ ● sleep 600', '    ● sleep 600').replace(
+            '    ● Stop canary monitor   running', '  ❯ ● Stop canary monitor   running · unknown')
         target = {'task': True, 'labels': ['Stop canary monitor'], 'body': 'sleep 599'}
         with patch.object(stop, 'visible', side_effect=[TYPED, screen, changed]), \
                 patch.object(stop, 'press') as press, self.assertRaisesRegex(stop.StopError, 'Could not identify that task'):
@@ -1519,10 +1563,9 @@ class AgentBarTests(unittest.TestCase):
     def test_second_down_with_a_rowless_redraw_cannot_authorize_escape(self):
         prompt, pill, *_ = self.wide_frames()
         refused = pill[0].replace('waiting on 1 shell, 1 monitor', 'waiting on 2 shells')
-        with self.assertRaisesRegex(stop.StopError, 'agent bar did not close') as raised:
+        with self.assertRaisesRegex(stop.StopError, 'Could not reach'):
             self.drive([prompt, pill, (refused, None)])
         self.assertEqual(self.keys, ['Down', 'Down'])
-        self.assertEqual(str(raised.exception.__cause__.__context__), stop.BAR_ID_ERROR)
 
     def test_prompt_footer_that_mimics_the_pill_never_gets_a_second_escape(self):
         frames = self.wide_frames()
@@ -1791,10 +1834,17 @@ class AgentBarTests(unittest.TestCase):
             with self.subTest(agent=number):
                 self.agent.update(description=f'Probe agent {number}', waiting={'shell': 1, 'monitor': 0})
                 *moves, last = [self.more_screen(f'waiting_{name}') for name in names]
-                frames = [*((screen, 'Down') for screen in moves), (last, 'x'), (last, 'Escape'),
+                frames = [*((screen, 'Down') for screen in moves), (last, 'x'),
+                          (last.replace('x to stop', 'x to clear'), 'Escape'),
                           (self.more_screen('waiting_idle_120'), None)]
                 self.assertEqual(self.drive(frames), {'ok': True, 'state': 'stopped'})
                 self.assertEqual(self.keys, ['Down'] * len(moves) + ['x', 'Escape'])
+
+    def test_more_above_is_read_apart_from_more_below(self):
+        # A scroll changes "above"; an agent that starts changes only "below", which is no sign that Down showed.
+        for name, above, below in (('first', 0, 2), ('last', 2, 0)):
+            bar = stop.agent_bar(terminal.ANSI_SGR.sub('', self.more_screen(f'waiting_focus_{name}_120')))
+            self.assertEqual((bar['above'], bar['below']), (above, below))
 
     def test_a_cut_name_below_the_list_refuses_before_any_key(self):
         self.agent.update(description='Probe agent 7', waiting={'shell': 1, 'monitor': 0})
@@ -1809,13 +1859,12 @@ class AgentBarTests(unittest.TestCase):
             self.drive([(screen.replace('\x1b[2mcheck', 'check'), None)])
         self.assertEqual(self.keys, [])
 
-    def test_cleanup_stops_after_three_escape_keys(self):
+    def test_cleanup_sends_no_second_escape_while_the_first_does_not_show(self):
         frames = self.wide_frames()
         stopped = frames[4][0]
         with self.assertRaisesRegex(stop.StopError, 'agent bar did not close'):
-            self.drive([*frames[:4], (stopped, 'Escape'), (stopped, 'Escape'),
-                        (stopped, 'Escape'), (stopped, None)])
-        self.assertEqual(self.keys, ['Down', 'Down', 'Down', 'x', 'Escape', 'Escape', 'Escape'])
+            self.drive([*frames[:4], (stopped, 'Escape'), (stopped, None)])
+        self.assertEqual(self.keys, ['Down', 'Down', 'Down', 'x', 'Escape'])
 
 
 if __name__ == '__main__':
