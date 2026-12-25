@@ -1867,17 +1867,18 @@ def _row_foreground(styled, row):
 def claude_shell_row(lines, row, styled=None):
     """True only for Claude's shell-mode input row, in one layout: the "!" row right under the top rule, continuation
     rows indented two spaces, the closing rule, then only status rows indented two spaces (no rule) and the shell-mode
-    hint as the last row. With the styled capture, the hint must also be in the shell colour, both rules in one
-    rule colour, and the "!" in a marker colour. A "! cmd" row in the chat has no rules around it; anything else is refused."""
+    hint as the last row, with only known notices right of it or under it. With the styled capture, the hint must also
+    be in the shell colour, both rules in one rule colour, and the "!" in a marker colour. A "! cmd" row in the chat
+    has no rules around it; anything else is refused."""
     if row is None or not 1 <= row < len(lines) or not CLAUDE_SHELL_ROW.match(lines[row]) or not lines[row - 1].strip():
         return False  # the top rule sits right above the "!" row; claude_input_box_bottom checks that it is a rule
     bottom = claude_input_box_bottom(lines, row, draft_layout=True)
     if bottom is None:
         return False
     below = lines[bottom + 1:]
-    while below and not below[-1].strip():
+    while below and not CLAUDE_FOOTER_NOTICE.sub('', below[-1].rstrip()):
         below.pop()
-    if not below or below[-1].rstrip() != '  ' + CLAUDE_SHELL_HINT:
+    if not below or CLAUDE_FOOTER_NOTICE.sub('', below[-1].rstrip()) != '  ' + CLAUDE_SHELL_HINT:
         return False
     if any(line.strip() and (not line.startswith('  ') or line.lstrip().startswith(tuple('─━│┃╭╮╰╯┌┐└┘├┤┬┴┼═║')))
            for line in below[:-1]):
@@ -4048,8 +4049,9 @@ def _idle_status_rows(agent, screen, folders, repo, branch, width, *, codex_box=
 
 CLAUDE_SPINNER = detection_rules.pattern('claude', 'SPINNER')
 # One-line notices Claude 2.1.358 shows under or right of the mode row. None takes a key.
-CLAUDE_FOOTER_NOTICE = re.compile(r"(?:^\s*|\s{3,})(?:tmux focus-events off · .*|[○◔◐◕●] (?:low|medium|high|xhigh|max) · /effort"
-                                  r'|ctrl\+g to edit in \S+|ctrl\+y to paste deleted text)$')
+CLAUDE_FOOTER_NOTICE = re.compile(r"(?:^\s*|\s{3,})(?:tmux focus-events off ·(?: .*|…)|[○◔◐◕●] (?:low|medium|high|xhigh|max) · /effort"
+                                  r'|ctrl\+g to edit in \S+|ctrl\+y to paste deleted text'
+                                  r"|You've used \d+% of your(?: (?:[\w-]+ )+limit(?: ·(?: .*|…))?|[\w -]*…))$")
 
 
 def _claude_composer_bounds(lines, anchor):
@@ -4097,15 +4099,13 @@ def claude_screen_working(plain_screen, styled=None):
 
 
 def claude_stop_frame(styled):
-    """The styled frame without the notices under Claude's input box, so that the footer checks see only controls.
-    Only Stop uses it: the mode switch stays strict about every footer row (footer.mode_screen)."""
+    """The styled frame without the IDE context in the mode row. Only Stop uses it: no capture shows this part, so the
+    mode switch refuses it (footer.mode_screen)."""
     rows = styled.splitlines()
     plain = [ANSI_SGR.sub('', row).rstrip() for row in rows]
     rule = next((i for i in reversed(range(len(rows))) if plain[i].startswith('─')), len(rows))
     for index in range(rule + 1, len(rows)):
-        row = CLAUDE_FOOTER_NOTICE.sub('', plain[index])
-        row = re.sub(r' · ⧉ [^·…]*(?= · |$)', '', row)  # the IDE context: an open file or selected lines
-        row = re.sub(r' ·…$', ' · …', row)  # cut right after the separator
+        row = re.sub(r' · ⧉ [^·…]*(?= · |$)', '', plain[index])  # an open file or selected lines
         if row != plain[index]:
             rows[index] = row
     return '\n'.join(rows)

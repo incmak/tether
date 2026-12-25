@@ -861,12 +861,48 @@ class ModeTests(unittest.TestCase):
                     self.assertEqual('mode_row' in footer.mode_screen(frame), accepted)
         for row, pane in (('  ⏸ manual mode on · 2 backgrounds', 44), ('  ⏸ manual mode on · 2 ·', 26),
                           ('  ⏸ manual mode on · 1 shell ·', 60), ('  ⏸ manual mode on · 1 background task', 60),
-                          # "1" is the start of "1 shell, 1 monitor"; "background tasks" means 2 or more.
-                          ('  ⏸ manual mode on · 1', 28), ('  ⏸ manual mode on · 0', 28),
+                          ('  ⏸ manual mode on · 1', 32), ('  ⏸ manual mode on · 0', 28),  # "1 monitor" fits 32 columns
                           ('  ⏸ manual mode on · 2 background', 30)):  # wider than the pane
             frame = manual.replace('  ⏸ manual mode on', row).replace('─' * 60, '─' * pane)
             with self.subTest(row=row, pane=pane):
                 self.assertNotIn('mode_row', footer.mode_screen(frame))
+
+    def test_known_notices_do_not_block_the_mode_switch(self):
+        """B1701: real rows under the mode row that take no key, and counts that Claude cuts with no "…"."""
+        folder = Path(__file__).parent / 'fixtures' / 'claude_2.1.358_mode_notices'
+        captures = sorted(folder.glob('*.ansi'))
+        self.assertEqual(len(captures), 10)
+        for file in captures:
+            text = file.read_text()
+            with self.subTest(capture=file.stem):
+                press = Mock()
+                if file.stem.startswith('shell_'):  # shell mode shows no permission mode
+                    with self.assertRaisesRegex(RuntimeError, '^Cannot read the permission mode'):
+                        footer.set_mode(lambda: footer.mode_screen(text), press, 'accept')
+                else:
+                    self.assertEqual(footer.set_mode(lambda: footer.mode_screen(text), press, 'default'),
+                                     {'mode': 'default'})
+                press.assert_not_called()
+        manual = (MODE_SCREENS / 'idle_manual_60col.txt').read_text().rstrip('\n')
+        for row in ('  tmux focus-events off ·…', "  You've used 82% of your weekly limit ·…", "  You've used 82% of your…"):
+            with self.subTest(row=row):
+                self.assertNotIn('mode_problem', footer.mode_screen(manual + '\n' + row))
+        for row in ("  You've used 82% of your files", "  You've used all of your weekly limit", '  tmux focus-events on',
+                    "  Tip: You've used 82% of your weekly limit", '  ◐ medium', '  ctrl+y to paste deleted text now'):
+            with self.subTest(row=row):
+                self.assertRegex(footer.mode_screen(manual + '\n' + row)['mode_problem'], '^Unknown row under')
+
+    def test_counts_cut_without_ellipsis(self):
+        manual = (MODE_SCREENS / 'idle_manual_60col.txt').read_text()
+        for part, room, accepted in (
+                ('1 shell, 1 monito', 2, True), ('1 shell, 1', 6, True), ('1 shell,', 4, True), ('1', 5, True),
+                ('1 shell, 1 monito', 3, False), ('1 shell, 1', 20, False), ('1 shell,', 10, False),  # the rest fits
+                ('1 shell, 1 mango', 0, False), ('1 shel, 1', 2, False), (', 1', 2, False), ('1 shell, 0', 2, False),
+                ('1 shell, 1 background', 0, False), ('1 background task', 0, False), ('1,', 0, False)):
+            row = '  ⏸ manual mode on · ' + part
+            frame = manual.replace('  ⏸ manual mode on', row).replace('─' * 60, '─' * (footer.terminal_columns(row) + room))
+            with self.subTest(part=part, room=room):
+                self.assertEqual('mode_row' in footer.mode_screen(frame), accepted)
 
     def test_mode_switch_refuses_in_an_agent_view(self):
         """B1704, B1707: the label is known now, so only the view itself can refuse these."""
@@ -899,11 +935,6 @@ class ModeTests(unittest.TestCase):
                         self.assertEqual(result.get('mode_problem'), footer.QUESTION_OPEN)
                     elif terminal_input.claude_footer_focus(text) == 'agent view':
                         self.assertIn('mode_problem', result)  # the keys go to a background agent's own chat (B1704)
-                    elif result.get('mode_problem', '').startswith(('Unknown row under the permission mode',
-                                                                    'Unknown text after the permission mode')):
-                        # The mode switch refuses a notice on its own row, and a row cut right after a separator
-                        # ("·…"). Only Stop reads past the known ones (B1290, B1698).
-                        self.assertNotIn('mode_problem', footer.mode_screen(terminal_input.claude_stop_frame(text)))
                     else:
                         self.assertEqual('mode_problem' in result, not box)
         self.assertGreaterEqual(checked, 60)

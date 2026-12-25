@@ -274,11 +274,13 @@ def mode_key(mode):
 
 def known_mode_suffix(part, clipped):
     """A part after the mode label. clipped: the part ends the row and the row reaches the pane edge, so Claude may
-    have cut it with '…', or right after a whole count's separator."""
+    have cut it with '…', or right after a separator: '1 shell ·', 'esc to interrupt ·…'."""
     if part in MODE_SUFFIX_ACTIONS or MODE_SUFFIX_COUNTS.fullmatch(part):
         return True
     if clipped and part.endswith(' ·') and MODE_SUFFIX_COUNTS.fullmatch(part[:-2]):
         return True
+    if clipped and part.endswith(' ·…'):
+        return known_mode_suffix(part[:-3], False)
     stem = part.removesuffix('…').rstrip()
     if not clipped or stem == part:
         return False
@@ -293,14 +295,20 @@ def known_mode_suffix(part, clipped):
 
 
 def _cut_task_count(part, room):
-    """Claude 2.1.358 cuts "N background tasks" with no '…' when it is the last part, and can drop whole words.
-    room: the columns from the row's end to the pane edge. Claude keeps 2 of them free, so only a label that does not
+    """Claude 2.1.358 cuts the task counts with no '…' when they are the last part, and can drop whole words:
+    "2 background", "1 shell, 1 monito", "1 shell, 1", "1 shell,".
+    room: the columns from the row's end to the pane edge. Claude keeps 2 of them free, so only a count that does not
     fit in the rest can be cut."""
-    number = re.match(r'\d+', part)
-    if not number or int(number[0]) < 2 or room < 0:  # kinds differ, so there are at least 2 tasks
+    match = re.fullmatch(rf'(?:{MODE_SUFFIX_COUNT}, )*(?P<count>(?P<number>\d+)\D*)', part)
+    if not match or room < 0:
         return False
-    label = f'{number[0]} background tasks'
-    return label.startswith(part) and len(label) - len(part) > room - 2
+    number, count = match['number'], match['count']
+    if count.endswith(','):  # the whole next count is gone: at least " 1 shell"
+        return bool(re.fullmatch(MODE_SUFFIX_COUNT, count[:-1])) and len(' 1 shell') > room - 2
+    # Only the words seen cut. "background tasks" are of different kinds, so there are at least 2.
+    words = {'0': (), '1': ('shell', 'monitor')}.get(number, ('shells', 'monitors', 'background tasks'))
+    return any(label.startswith(count) and len(label) - len(count) > room - 2
+               for label in (f'{number} {word}' for word in words))
 
 
 def _mode_like(stripped):
@@ -314,7 +322,8 @@ AGENT_VIEW = "A background agent's own chat is open. Go back to the main chat, t
 def mode_screen(styled):
     """parse() for the mode switch, which presses Shift+Tab. The input box must pass the shared Claude input box check.
     Under its closing rule every capture has the status rows
-    (any number, a custom status line can use several), then exactly one mode row, then only agent rows. The mode row
+    (any number, a custom status line can use several), then exactly one mode row, then only agent rows and the notices
+    in CLAUDE_FOOTER_NOTICE, which take no key (B1701). The mode row
     must match MODE_ROW as shown, with known parts; only a row that reaches the pane edge (the bottom rule's width) may
     end in a part cut with '…'. A verified row is stored in 'mode_row'; any other shape sets 'mode_problem'.
     set_mode acts only on a verified row with one of SWITCH_LABELS."""
@@ -338,7 +347,7 @@ def mode_screen(styled):
         result['mode_problem'] = 'Tether cannot verify the Claude input box.'
         return result
     width = terminal_columns(plain[bottom])
-    rows = [line for line in plain[bottom + 1:] if line.strip()]
+    rows = [line for line in plain[bottom + 1:] if CLAUDE_FOOTER_NOTICE.sub('', line).strip()]
     agent = [bool((AGENT.match(line) or AGENT_LOOSE.match(line) or [None] * 3)[2] not in (None, '❯')) for line in rows]
     modes = [index for index, line in enumerate(rows) if not agent[index] and _mode_like(line.strip())]
     if len(modes) > 1:

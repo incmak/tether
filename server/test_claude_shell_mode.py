@@ -145,6 +145,17 @@ class ClaudeShellDraftTests(unittest.TestCase):
                 self.assertFalse(draft.complete)
                 self.assertFalse(terminal._pending_draft(draft, '!echo hi'))
 
+    def test_a_known_notice_under_the_hint_keeps_the_box(self):
+        """B1701: "◐ medium · /effort" and the usage limit can take their own row under the shell-mode hint."""
+        folder = Path(__file__).parent / 'fixtures' / 'claude_2.1.358_mode_notices'
+        for name in ('shell_effort_48', 'shell_effort_same_row_48'):
+            with self.subTest(name=name):
+                text = (folder / f'{name}.ansi').read_text()
+                with patch.object(terminal, 'capture', return_value=text):
+                    draft = terminal.prompt_draft(self.entry)
+                self.assertTrue(draft.complete)
+                self.assertTrue(terminal._pending_draft(draft, '!echo hi'))
+
     def test_shell_row_refuses_a_partial_layout(self):
         styled = screen('shell_draft_120col').split('\n')
         lines = terminal.ANSI_SGR.sub('', '\n'.join(styled)).split('\n')

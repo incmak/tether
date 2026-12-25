@@ -1644,7 +1644,9 @@ cwd = "worker"
             # B1699's Codex captures are in Plan mode, which Sleep refuses: Wake would leave it.
             manual_mode = ((source in ('claude_2.1.337_screen_keys', 'claude_2.1.358_background_tasks')
                             or source.endswith('_plan_mode') and source.startswith('codex'))
-                           and file.stem.startswith('idle'))
+                           and file.stem.startswith('idle')
+                           # B1701's 2.1.358 captures are all in manual mode or shell mode.
+                           or source == 'claude_2.1.358_mode_notices')
             facts = None
             if source == 'claude_2.1.337_modes':
                 # B722's mode captures. Sleep refuses manual mode (B1010: Wake would resume in the settings default
