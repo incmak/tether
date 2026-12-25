@@ -34,6 +34,8 @@ Limits: this closes the easy path, not every path.
 - A browser started inside a tmux pane is refused like an agent.
 - On macOS a failed lsof lookup reads as "another user", so that request passes (B1393).
 """
+import sys
+
 import ask_bridge
 import auth
 import caller_pane
@@ -212,7 +214,8 @@ def refusal(handler, body, *, path, locate=None, grant=None):
         found = locate(handler)
     except caller_pane.Mismatch:
         found = None
-    except caller_pane.Unknown:
+    except caller_pane.Unknown as exc:
+        print(f'caller check failed for {path}: {exc}', file=sys.stderr)
         return 503, {'error': caller_pane.UNKNOWN_MESSAGE}
     pid, pane = found or (None, None)
     if profile is not None:

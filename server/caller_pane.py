@@ -24,7 +24,7 @@ class Mismatch(Exception):
 
 
 class Unknown(Exception):
-    """The socket origin could not be established."""
+    """The socket origin could not be established. The text names the step, for the server log."""
 
 
 def _pane_list(timeout):
@@ -49,7 +49,7 @@ def verify(handler, claimed, **readers):
         raise Mismatch
     found = locate(handler, **readers)
     if found is None:
-        raise Unknown
+        raise Unknown("another user's socket")
     if found[1] != claimed:
         raise Mismatch
 
@@ -66,7 +66,7 @@ def locate(handler, *, pane_reader=_pane_list, clock=time.monotonic, proc=procin
     def remaining():
         left = deadline - clock()
         if left <= 0:
-            raise Unknown
+            raise Unknown('time limit')
         return left
 
     try:
@@ -90,12 +90,12 @@ def locate(handler, *, pane_reader=_pane_list, clock=time.monotonic, proc=procin
             rows = procinfo.tcp_socket_rows(peer_port, local_port, proc, read=read_text, check=remaining,
                                             addresses=addresses)
             if len(rows) != 1:
-                raise Unknown
+                raise Unknown(f'{len(rows)} socket rows')
             owner, inode = rows[0]
             if owner != uid:
                 return None
             if not inode or inode == '0':
-                raise Unknown
+                raise Unknown('socket has no inode')
             panes, _ = _panes(pane_reader(min(1, remaining())))
 
             def parent(pid):
@@ -114,14 +114,14 @@ def locate(handler, *, pane_reader=_pane_list, clock=time.monotonic, proc=procin
             pid = procinfo.pid_with_socket(inode, uid, proc, candidates=newest_first, ls=list_dir, link=read_link,
                                            owner=uid_of, check=remaining)
             if pid is None:
-                raise Unknown
+                raise Unknown('no process holds the socket')
             actual = procinfo.pane_for_pid(pid, panes, parent, remaining)
             if procinfo.pid_with_socket(inode, uid, proc, candidates=(pid,), ls=list_dir, link=read_link,
                                        owner=uid_of, check=remaining) is None:
-                raise Unknown
+                raise Unknown('the process let go of the socket')
         remaining()
     except (OSError, ValueError, IndexError, KeyError, subprocess.SubprocessError) as exc:
-        raise Unknown from exc
+        raise Unknown(repr(exc)) from exc
     return pid, actual
 
 

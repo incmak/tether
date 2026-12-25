@@ -48,6 +48,7 @@ import agents
 import ask_bridge
 import claude_screen_canary
 import auth
+import caller_pane
 import backlog
 import paths
 import procinfo
@@ -834,7 +835,11 @@ class HoldError(CanaryError):
     pass
 
 
-def _connection(profile=CLAUDE):
+# The server refuses with UNKNOWN_MESSAGE before it acts, so the same request is safe to send again.
+CALLER_TRIES = 5
+
+
+def _connection(profile=CLAUDE, wait=time.sleep):
     try:
         port = int(os.environ.get('MOBILE_TMUX_PORT') or ask_bridge.install_settings().get('port') or 0)
         token = auth.TOKEN_FILE.read_text().strip()
@@ -848,6 +853,22 @@ def _connection(profile=CLAUDE):
     opener = build_opener(ProxyHandler({}))
 
     def request(route, body=None):
+        for _ in range(CALLER_TRIES - 1):
+            try:
+                return send(route, body)
+            except ApiError as exc:
+                if not _caller_unknown(exc):
+                    raise
+                wait(2)
+        try:
+            return send(route, body)
+        except ApiError as exc:
+            if not _caller_unknown(exc):
+                raise
+            # A loaded server, not a changed screen: not an ApiError, so no case records a refusal.
+            raise CanaryError(exc.error) from None
+
+    def send(route, body):
         payload = json.dumps(body).encode() if body is not None else None
         try:
             with opener.open(Request(url + route, payload, headers), timeout=20) as response:
@@ -866,6 +887,10 @@ def _connection(profile=CLAUDE):
         except (OSError, ValueError):
             raise CanaryError(f'{route.split("?")[0]} failed') from None
     return request
+
+
+def _caller_unknown(exc):
+    return exc.code == 503 and exc.error == caller_pane.UNKNOWN_MESSAGE
 
 
 def _registry(pane, thread, cwd):
