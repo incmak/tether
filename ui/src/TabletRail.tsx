@@ -36,7 +36,7 @@ function Badge({ count = 0 }: { count?: number }) {
 }
 
 function RailItem({ label, nameLabel, figure, count, onClick }: { label: string; nameLabel?: string; figure: ReactNode; count?: number; onClick: () => void }) {
-  return <button type="button" aria-label={nameLabel} aria-haspopup="dialog" onClick={onClick}>
+  return <button type="button" aria-label={nameLabel} data-ui-label={label} aria-haspopup="dialog" onClick={onClick}>
     <span className="tablet-rail-figure" aria-hidden="true">{figure}<Badge count={count} /></span>
     <span>{label}</span>
   </button>

@@ -55,11 +55,13 @@ function ModalFrame({
   title,
   kicker,
   tone,
+  logName,
   wide = false,
   onClose,
   children,
 }: {
   title: string
+  logName?: string  // for the UI usage log, when the title is a name
   kicker?: React.ReactNode
   tone?: 'blocked' | 'asks'
   wide?: boolean
@@ -140,6 +142,7 @@ function ModalFrame({
       role="dialog"
       aria-modal="true"
       aria-label={title}
+      data-ui-label={logName}
       tabIndex={-1}
     >
       <div className="ff-sheet-head">
@@ -338,7 +341,7 @@ export function AnswerModal({
     <span>{ask.kind === 'blocked' ? 'Blocked on permission' : 'Asks you'} · {task.ref ?? task.id} · {task.projectName}</span>
   </span>
 
-  return <ModalFrame title={task.title} kicker={kicker} tone={ask.kind} onClose={onClose}>
+  return <ModalFrame title={task.title} logName="Task" kicker={kicker} tone={ask.kind} onClose={onClose}>
     <div className="ff-bound-pill">
       <span>Bound target:</span>
       <code>{pane ? `pane ${pane.id}${pane.thread ? ` · thread ${pane.thread.slice(0, 12)}` : ''}` : `work item ${task.id}`}</code>

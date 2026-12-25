@@ -212,6 +212,8 @@ async function main() {
         // A task row of the Sessions view: Catch up has none, and every build logs it.
         await scan(event => drawerSeen(event) && event.c === 'button' && /, Task, idle$/.test(event.l), 'seen task row in the Sessions drawer')
         const seen = usage().filter(drawerSeen)
+        check(`${at} logs a named control outside rows in its fixed form`, usage().some(event => /^(Actions for …|New tab in …)$/.test(event.l)), JSON.stringify([...new Set(usage().map(event => event.l))]))
+        check(`${at} keeps fixed labels whole`, !usage().some(event => /^(Backlog|Reminders|Files), …/.test(event.l)), JSON.stringify([...new Set(usage().map(event => event.l))]))
         check(`${at} logs redacted sidebar close and tab rows`, seen.some(event => event.l === 'Close …') && seen.some(event => event.l === '…, Task, idle'))
         const leaks = nameLeaks(seen)
         check(`${at} sidebar scan has no tab or session names or paths`, !leaks.length, JSON.stringify(leaks))

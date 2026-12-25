@@ -106,7 +106,7 @@ function PlaceItems({ place, pending, onClose }: { place: Place | undefined; pen
 function SessionPicker({ label, targets, pending, extra, onPick, onCancel }: { label: string; targets: Session[]; pending: boolean; extra?: React.ReactNode; onPick: (target: Session) => void; onCancel: () => void }) {
   const search = useListSearch(targets, target => [target.name, target.dir, ...target.panes.map(paneTitle)])
   const { shown, query, setQuery, input, setList, listKeys, searchable } = search
-  return <div role="group" aria-label={label}>
+  return <div role="group" aria-label={label} data-ui-label="Session picker">
     <p className="action-label">{label}</p>
     <ListSearch search={search} label="Find a session" noun="sessions" pick />
     {!targets.length && !extra && <p className="hint">There is no other session.</p>}
