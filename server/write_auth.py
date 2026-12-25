@@ -1029,12 +1029,6 @@ def handles(path):
     return isinstance(path, str) and path.split('?', 1)[0] in (CONFIRM_PATH, FRIDAY_CONFIRM_PATH, RECEIPT_PATH, RECORD_PATH)
 
 
-def running(op_id):
-    """True while the first request with this `op_id` still runs."""
-    with _RECEIPT_LOCK:
-        return op_id in _INFLIGHT_OPS
-
-
 def get_receipt_http(handler):
     """HTTP handler for GET /mobile/api/command/receipt?op=<id>."""
     if _has_friday_header(handler):
@@ -1046,12 +1040,11 @@ def get_receipt_http(handler):
         handler.respond(400, {'error': 'Invalid operation id.'})
         return
     try:
-        in_flight = running(values[0])  # read first: a request that ends in between is then found
         receipt = get_receipt(values[0])
     except ValueError:
         handler.respond(400, {'error': 'Invalid operation id.'})
         return
-    handler.respond(200, {'found': receipt is not None, 'receipt': receipt, 'running': in_flight and receipt is None})
+    handler.respond(200, {'found': receipt is not None, 'receipt': receipt})
 
 
 def post_record_http(handler, body=None):

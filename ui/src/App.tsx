@@ -986,9 +986,6 @@ function App() {
     else if (go === 'cleanup') { setDrawer(false); setCleanup(true) }
     else if (go === 'backlog') { setDrawer(false); setBacklog({ mode: 'page' }) }
     else if (go === 'reminders') { setDrawer(false); if (reminder) focusReminder(reminder); setRemindersOpen(true) }
-    // Tether v2 links to these two (v2/links.ts).
-    else if (go === 'files') { setDrawer(false); setScreen('files') }
-    else if (go === 'settings') { setDrawer(false); setSettings(true) }
     // A framed Tether's notification hint opens this server's own window here (SettingsControls.tsx).
     else if (go === 'notifications') { setDrawer(false); setSettings('notifications') }
     // A paid route paused at its daily limit (spend_guard.py): its push opens the limits, where Mak can raise one.

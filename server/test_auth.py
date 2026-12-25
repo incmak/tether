@@ -232,10 +232,6 @@ class AuthTests(unittest.TestCase):
             self.assertEqual((page.status, page.getheader('Location')), (302, target), path)
         switch, _ = self.request('POST', '/mobile/ui', 'ui=v2', {'Origin': 'http://phone.test'})
         self.assertEqual((switch.status, switch.getheader('Location')), (303, '/chat/'))
-        # An open v2 page asks this when its stream ends. Another shape makes it offer Reload.
-        self.assertEqual(self.request('GET', '/mobile/api/v2/health')[0].status, 401)
-        health, data = self.request('GET', '/mobile/api/v2/health', headers=self.tailscale_header)
-        self.assertEqual((health.status, json.loads(data)['value']['shape']), (200, 'closed'))
 
     def test_your_tailscale_login_signs_in_without_the_token(self):
         for address in ('100.64.0.9', 'fd7a:115c:a1e0::9 '):

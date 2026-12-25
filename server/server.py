@@ -5207,8 +5207,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, dict(used, servers=found, previews=dev_previews.PREVIEWS.state()))
             elif path == '/mobile/api/host':
                 self.respond(200, {'name': socket.gethostname().split('.')[0], 'resources': host_stats.enabled(), 'terminal': TTYD_PORT > 0, 'office': office_addon.enabled()})
-            elif path == '/mobile/api/v2/health':  # an open v2 page sees another shape and offers Reload, which lands on /chat/
-                self.respond(200, {'ok': True, 'value': {'shape': 'closed'}})
             elif path == '/mobile/api/office/copy':
                 if not office_addon.enabled():
                     self.respond(404, {'error': 'The Office editor add-on is not installed.', 'code': 'office-off'})

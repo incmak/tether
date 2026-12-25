@@ -155,7 +155,7 @@ def write_record(target: Path, record: dict, name: str = RECORD):
 
 def deploy(build: Path, target: Path, repo: Path = REPO, force: bool = False, dry_run: bool = False,
            warn=lambda text: print(f'Warning: {text}', file=sys.stderr), *, verified: str | None = None,
-           log: Path | None = None, shots: Path | None = None, base: str = '/chat/') -> int:
+           log: Path | None = None, shots: Path | None = None) -> int:
     """Install the build and log its verification stamp and any screenshots."""
     try:
         verified = verification.valid(verified)
@@ -164,9 +164,9 @@ def deploy(build: Path, target: Path, repo: Path = REPO, force: bool = False, dr
     build, target = build.resolve(), target.resolve()
     log = Path(log) if log else verification.log_path(repo)
     if dry_run and not target.is_dir():
-        return install(build, target, repo, force, dry_run, warn, verified, log, shots, base)
+        return install(build, target, repo, force, dry_run, warn, verified, log, shots)
     with locked(target):
-        return install(build, target, repo, force, dry_run, warn, verified, log, shots, base)
+        return install(build, target, repo, force, dry_run, warn, verified, log, shots)
 
 
 def observe_deploy(build: Path, target: Path, repo: Path, warn, has_shots: bool):
@@ -206,12 +206,12 @@ def observe_deploy(build: Path, target: Path, repo: Path, warn, has_shots: bool)
 
 
 def install(build: Path, target: Path, repo: Path, force: bool, dry_run: bool, warn, verified: str, log: Path,
-            shots: Path | None, base: str) -> int:
+            shots: Path | None) -> int:
     entry = build / 'index.html'
     if build == target or not entry.is_file():
         raise ValueError('Use a separate build folder with index.html.')
-    assets = re.findall(rf'(?:src|href)=["\']({re.escape(base)}assets/[^"\']+)["\']', entry.read_text())
-    if not assets or any(not (build / url.removeprefix(base)).is_file() for url in assets):
+    assets = re.findall(r'(?:src|href)=["\'](/chat/assets/[^"\']+)["\']', entry.read_text())
+    if not assets or any(not (build / url.removeprefix('/chat/')).is_file() for url in assets):
         raise ValueError('The entry page must reference files present in the build.')
     stamp = None
     guard_error = None
@@ -261,7 +261,7 @@ def install(build: Path, target: Path, repo: Path, force: bool, dry_run: bool, w
         (target / RECORD).unlink(missing_ok=True)
         warn(f'The live commit is unknown, so {RECORD} was removed. The guard starts again with the next stamped build.')
     else:
-        write_record(target, {**stamp, **proof, 'entry': assets[0].removeprefix(base), 'verified': verified,
+        write_record(target, {**stamp, **proof, 'entry': assets[0].removeprefix('/chat/'), 'verified': verified,
                               'deployed': datetime.now(timezone.utc).isoformat(timespec='seconds')})
     pending.unlink()
     commit = (stamp or {}).get('commit')
@@ -302,7 +302,7 @@ def copy_build(build: Path, target: Path, entry: Path) -> int:
     return len(files)
 
 
-def record_live(commit: str, target: Path, repo: Path = REPO, base: str = '/chat/') -> str:
+def record_live(commit: str, target: Path, repo: Path = REPO) -> str:
     """Record the commit of the build that is live now, for a target installed before B92."""
     found = git(repo, 'rev-parse', '--verify', '--quiet', f'{commit}^{{commit}}')
     if found.returncode != 0:
@@ -312,7 +312,7 @@ def record_live(commit: str, target: Path, repo: Path = REPO, base: str = '/chat
         raise ValueError(f'{target} has no index.html.')
     full = found.stdout.strip()
     with locked(target):
-        entry = re.search(rf'src=["\']{re.escape(base)}(assets/index-[^"\']+\.js)', (target / 'index.html').read_text())
+        entry = re.search(r'src=["\']/chat/(assets/index-[^"\']+\.js)', (target / 'index.html').read_text())
         write_record(target, {'commit': full, 'dirty': False, 'changes': [], 'entry': entry[1] if entry else None,
                               'deployed': None, 'recorded': datetime.now(timezone.utc).isoformat(timespec='seconds')})
         (target / PENDING).unlink(missing_ok=True)
@@ -332,7 +332,6 @@ def main():
     parser.add_argument('--verified', metavar='STAMP',
                         help='how this build was verified: "tests(server 412 ok) review(codex APPROVED)" or '
                              '"none (reason)". Required to install.')
-    parser.add_argument('--base', default='/chat/', help='the address the build is served at (v2: /chat/v2/)')
     parser.add_argument('--record-live', metavar='COMMIT',
                         help='record COMMIT as the live build in TARGET; install nothing')
     args = parser.parse_args()
@@ -340,10 +339,9 @@ def main():
         parser.error('give BUILD TARGET, or --record-live COMMIT TARGET')
     try:
         if args.record_live:
-            print(f'Recorded {record_live(args.record_live, args.paths[0], base=args.base)} as the live commit.')
+            print(f'Recorded {record_live(args.record_live, args.paths[0])} as the live commit.')
             return
-        count = deploy(*args.paths, force=args.force, dry_run=args.dry_run, verified=args.verified,
-                       shots=args.shots, base=args.base)
+        count = deploy(*args.paths, force=args.force, dry_run=args.dry_run, verified=args.verified, shots=args.shots)
     except Refused as error:
         parser.exit(1, f'Deployment refused: {error}\nUse --force only when you mean to remove that work.\n')
     except ReviewRefused as error:
