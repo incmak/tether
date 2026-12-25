@@ -157,12 +157,15 @@ def _parse_socket_owner(text, local_port, remote_port, addresses=None, *, unique
     return found
 
 
+# open(), not Path(): every tab list and send reads /proc many times, and pathlib doubled the CPU of a read (B1735).
 def read_text(path):
-    return Path(path).read_text(errors='surrogateescape')
+    with open(path, errors='surrogateescape') as stream:
+        return stream.read()
 
 
 def read_bytes(path):
-    return Path(path).read_bytes()
+    with open(path, 'rb') as stream:
+        return stream.read()
 
 
 def list_dir(path):
@@ -180,7 +183,7 @@ def uid_of(path):
 def pids(proc=Path('/proc')):
     if DARWIN:
         return list(_darwin_snapshot())
-    return [int(entry.name) for entry in proc.iterdir() if entry.name.isdigit()]
+    return [int(name) for name in os.listdir(proc) if name.isdigit()]
 
 
 def stat_fields(pid, proc=Path('/proc')):
@@ -191,7 +194,7 @@ def stat_fields(pid, proc=Path('/proc')):
         fields[0], fields[1], fields[2] = row['stat'][0], str(row['ppid']), str(row['pgid'])
         fields[5], fields[19] = str(row['tpgid']), start_ticks(pid)
         return fields
-    return (proc / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
+    return read_text(f'{proc}/{pid}/stat').rsplit(')', 1)[1].split()
 
 
 def _linux_stats(proc, pids_to_read, *, check_time=lambda: None):
@@ -298,7 +301,7 @@ def comm(pid, proc=Path('/proc')):
 def argv(pid, proc=Path('/proc')):
     if DARWIN:
         return _darwin_procargs(pid)[1]
-    return (proc / str(pid) / 'cmdline').read_bytes().split(b'\0')
+    return read_bytes(f'{proc}/{pid}/cmdline').split(b'\0')
 
 
 def exe(pid, proc=Path('/proc')):
