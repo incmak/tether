@@ -57,6 +57,7 @@ class HeaderTests(MessageHandler, unittest.TestCase):
         self.enterContext(patch.object(time, 'perf_counter', self.clock))
         self.entry = {'id': '%12', 'agent': 'claude', 'thread': 'test-thread', 'writable': True}
         self.enterContext(patch.object(server.auth, 'signed_in', return_value=True))
+        self.enterContext(patch.object(server, 'SESSIONS_LATEST', [0, []]))  # no list: the send takes choose()
         self.choose = self.enterContext(patch.object(server, 'choose', side_effect=lambda *a, **k:
                                                      self.clock.advance(0.125, self.entry)))
         self.enterContext(patch.object(server, 'forget_sessions'))

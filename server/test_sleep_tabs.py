@@ -3643,6 +3643,7 @@ class SleepReadTests(unittest.TestCase):
             return [after]
 
         with patch.object(server, 'sessions', side_effect=entries), \
+                patch.object(server, 'SESSIONS_LATEST', [0, []]), \
                 patch.object(server, 'discover', side_effect=locked_entries) as discover, \
                 patch.object(server, 'agent_folder', return_value=str(self.root)), \
                 patch.object(server, 'live_status', return_value={'state': 'Idle'}), patch.object(server, 'capture'), \
