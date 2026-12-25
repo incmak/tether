@@ -73,7 +73,7 @@ class AgentNoticeTests(unittest.TestCase):
                 self.assertEqual(report['weekly']['percent'], 25)
                 self.assertEqual(report['five_hour']['percent'], 0)
 
-    def test_expired_account_allowance_displays_zero(self):
+    def test_expired_account_allowance_shows_no_figure(self):
         with tempfile.TemporaryDirectory() as folder, own_time(agents, time=lambda: 100):
             folder = Path(folder)
             with patch.object(paths, 'CACHE', folder), patch.object(agents, 'METRICS', folder):
@@ -83,9 +83,7 @@ class AgentNoticeTests(unittest.TestCase):
                 ]})
                 entry = {'thread': 'new', 'transcript': str(folder / 'empty.jsonl')}
                 report = agents.claude_snapshot(entry, lambda text: text)['usage']
-                self.assertEqual(report['five_hour']['percent'], 0)
-                self.assertIsNone(report['five_hour']['resets_at'])
-                self.assertEqual(plan_usage.latest('claude')['windows'][0]['percent'], 99)
+                self.assertEqual(report['five_hour'], {})
 
     def test_claude_native_error_and_terminal_warning_do_not_duplicate(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -340,8 +340,8 @@ export function Rail({ api, screen, desk, workspace, waiting, inboxCount, oldest
         {meters.length ? meters.map(({ id, name, used, tone, label }) =>
           <button key={id} type="button" className="app-rail-button desktop-rail-usage" data-tone={tone}
             aria-label={label} title={label} aria-haspopup="dialog" aria-expanded={usageOpen} onClick={onUsage}>
-            <strong>{used}%</strong>
-            <span className={`meter-bar ${tone}`} aria-hidden="true"><span style={{ width: `${used}%` }} /></span>
+            <strong>{used === null ? '–' : `${used}%`}</strong>
+            <span className={`meter-bar ${tone}`} aria-hidden="true"><span style={{ width: `${used ?? 0}%` }} /></span>
             {meters.length > 1 && <small>{name}</small>}
             <span className="desktop-rail-label">Used</span>
           </button>) : !allUsageHidden && <button type="button" className="app-rail-button desktop-rail-usage" aria-label="Plan usage"

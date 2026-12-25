@@ -37,7 +37,7 @@ class AccountSwitchUsage(unittest.TestCase):
             (live_usage, '_cache', {'at': 90, 'report': {'old': True}, 'error': 'old'}),
         ):
             self.enterContext(patch.object(target, name, value))
-        self.enterContext(patch.object(server, '_scan_rates', return_value=([], None, 0)))
+        self.enterContext(patch.object(server, 'recent_rates', return_value=([], None)))
         self.enterContext(patch.object(server.accounts, 'summary', return_value={}))
 
     def switch(self, agent='claude', code=0):
@@ -63,9 +63,9 @@ class AccountSwitchUsage(unittest.TestCase):
         self.assertIsNotNone(plan_usage.latest('claude'))
         self.switch()
         self.assertIsNone(plan_usage.latest('claude'))
-        self.assertEqual(server.usage_summary(now=110)['claude']['windows'][0]['percent'], 0)
+        self.assertEqual(server.usage_summary()['claude']['windows'][0]['percent'], 0)
         self.save_claude(101, 12)
-        report = server.usage_summary(now=110)['claude']
+        report = server.usage_summary()['claude']
         self.assertEqual(report['reported_at'], 101)
         self.assertEqual(report['windows'][0]['percent'], 12)
 
@@ -81,7 +81,7 @@ class AccountSwitchUsage(unittest.TestCase):
                         path = self.metrics / (name + '.json')
                         path.write_text(json.dumps(metric))
                         os.utime(path, (120, 120))
-                    self.assertEqual(server.usage_summary(now=120)['claude']['windows'][0]['percent'], 25)
+                    self.assertEqual(server.usage_summary()['claude']['windows'][0]['percent'], 25)
                     snapshot = agents.claude_snapshot(entry, lambda text: text)['usage']
                     self.assertEqual(snapshot['weekly']['percent'], 25)
                     self.assertEqual(snapshot['context']['percent'], 42)
@@ -95,7 +95,7 @@ class AccountSwitchUsage(unittest.TestCase):
         self.switch()
         saved_accounts._snapshot['claude'].insert(0, {
             'active': False, 'windows': [{'label': '7d', 'percent': 93, 'resets_at': None}]})
-        self.assertEqual(server.usage_summary(now=110)['claude'], {
+        self.assertEqual(server.usage_summary()['claude'], {
             'windows': [{'label': '5h', 'percent': 0.0, 'resets_at': 1893456000.0, 'name': 'Current session',
                          'period': 'session', 'headline': True, 'severity': None},
                         {'label': '7d', 'percent': 0.0, 'resets_at': None, 'name': 'Current week (all models)',
@@ -118,7 +118,7 @@ class AccountSwitchUsage(unittest.TestCase):
     def test_no_switch_file_keeps_old_reports(self):
         self.save_claude(90, 93)
         self.rates.write_text(json.dumps({'windows': [{'label': '168h', 'percent': 80}], 'reported_at': None}))
-        report = server.usage_summary(now=110)
+        report = server.usage_summary()
         self.assertEqual(report['claude']['windows'][0]['percent'], 93)
         self.assertEqual(report['codex']['windows'][0]['percent'], 80)
 
@@ -129,12 +129,12 @@ class AccountSwitchUsage(unittest.TestCase):
         for reported in (None, '1970-01-01T00:01:30Z', 90):
             with self.subTest(reported=reported):
                 self.rates.write_text(json.dumps({'windows': windows, 'reported_at': reported}))
-                self.assertIsNone(server.usage_summary(now=110)['codex'])
+                self.assertIsNone(server.usage_summary()['codex'])
                 self.rates.unlink()
-                with patch.object(server, '_scan_rates', return_value=(rollout, reported, 0)):
-                    self.assertIsNone(server.usage_summary(now=110)['codex'])
+                with patch.object(server, 'recent_rates', return_value=(rollout, reported)):
+                    self.assertIsNone(server.usage_summary()['codex'])
         self.rates.write_text(json.dumps({'windows': windows, 'reported_at': 101}))
-        self.assertEqual(server.usage_summary(now=110)['codex']['reported_at'], 101)
+        self.assertEqual(server.usage_summary()['codex']['reported_at'], 101)
 
     def test_live_reports_before_switch_are_ignored(self):
         self.switch('codex')
@@ -151,7 +151,7 @@ class AccountSwitchUsage(unittest.TestCase):
                     return {'report': report, 'error': 'check failed'}
 
                 with patch.object(claude_probe, 'check_usage', side_effect=claude), patch.object(live_usage, 'check', side_effect=codex):
-                    report = server.usage_summary(now=110, live_age=30)
+                    report = server.usage_summary(live_age=30)
                 self.assertEqual(report['claude']['source'], 'account' if reported == 90 else 'live')
                 self.assertEqual(report['codex'] is None, reported == 90)
                 self.assertEqual(report['live_errors'], {'claude': 'check failed', 'codex': 'check failed'})
@@ -173,7 +173,7 @@ class AccountSwitchUsage(unittest.TestCase):
     def test_saved_live_reply_survives_reload(self):
         report = self.save_claude(90)
         self.assertEqual(importlib.reload(plan_usage).latest('claude'), report)
-        self.assertEqual(server.usage_summary(now=110)['claude'], report)
+        self.assertEqual(server.usage_summary()['claude'], report)
 
     def test_unreadable_usage_store_returns_no_report(self):
         self.save_claude(90)
