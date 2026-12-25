@@ -12,7 +12,7 @@ from test_agy_file_approval import ChooserHarness
 FOLDER = Path(__file__).with_name('fixtures') / 'antigravity_1.6.4_command'
 COMMANDS = json.loads((FOLDER / 'commands.json').read_text())
 WHOLE = ('wrap_120', 'wrap_50', 'long_120', 'lines_120', 'lines_50', 'token_50', 'short_50')
-CUT = ('long_50', 'long_50x20', 'many_120', 'many_50x20', 'short_30')
+CUT = ('long_50', 'long_50x20', 'many_120', 'many_50x20')
 
 
 def capture(name):
@@ -50,7 +50,11 @@ class CommandRequestTests(ChooserHarness):
         self.entry['agent_version'] = '1.6.4'
         for name in CUT:
             with self.subTest(name=name):
-                self.assert_no_only(self.show_command(name, COMMANDS.get(name, COMMANDS['short_50'])))
+                self.assert_no_only(self.show_command(name, COMMANDS[name]))
+
+    def test_a_pane_under_34_columns_takes_no_answer(self):
+        card = self.show_command('short_30', COMMANDS['short_50'])
+        self.assertFalse(card['actionable'])
 
     def test_a_command_the_screen_does_not_show_gets_no_only(self):
         self.entry['agent_version'] = '1.6.4'
@@ -61,6 +65,25 @@ class CommandRequestTests(ChooserHarness):
                               ('wrap_50', wrapped + '\u202e')):
             with self.subTest(name=name, command=command):
                 self.assert_no_only(self.show_command(name, command))
+
+    def test_a_request_frame_that_does_not_parse_takes_no_answer(self):
+        six = (FOLDER.parent / 'antigravity_1.6.4_denied' / 'command_120.ansi').read_text()
+        for name, raw in (('4-row', capture('short_50')), ('6-row', six)):
+            screen = '\n'.join(row.rstrip() for row in terminal.prompt_actions.plain(raw).splitlines())
+            for change, old, new in (('renamed title', '\nCommand\n', '\nRunner\n'),
+                                     ('no head', 'Requesting permission for:', 'Wants:'),
+                                     ('unknown row', 'Requesting permission for:', 'WARNING\nRequesting permission for:'),
+                                     ('no indent', '\n   ', '\n')):
+                with self.subTest(name=name, change=change):
+                    changed = screen.replace(old, new)
+                    self.assertNotEqual(changed, screen)
+                    parsed = terminal.approval(changed, agent='antigravity') or {}
+                    self.assertFalse(parsed.get('actionable'))
+
+    def test_a_wrapped_row_never_stands_for_a_new_line(self):
+        self.assertTrue(terminal._agy_rows_are(('   echo a', '   b'), 'echo a\nb'))
+        for command in ('echo a   b', 'echo a    b'):
+            self.assertFalse(terminal._agy_rows_are(('   echo a', '   b'), command))
 
     def test_no_still_answers_a_cut_command(self):
         card = self.show_command('many_120', COMMANDS['many_120'])

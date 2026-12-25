@@ -1114,14 +1114,18 @@ def _agy_command_request(lines, start):
 
 def _agy_rows_are(block, command):
     """B1382: True when the command rows of a 4-row or 6-row chooser show all of `command` and nothing else. A row with
-    3 spaces starts the next line of the command once the line before it is used up. Any other row is the wrapped rest
-    of the line, after at most one space that agy dropped."""
+    3 spaces always starts the next line of the command, and the line before it must be used up. Any other row is the
+    wrapped rest of the line: it starts at the left edge, after at most one space that agy dropped."""
     lines, at, pos = command.split('\n'), -1, 0
     for row in block:
-        if row.startswith('   ') and (at < 0 or pos == len(lines[at])):
+        if row.startswith('   '):
+            if at >= 0 and pos != len(lines[at]):
+                return False
             at, pos, row = at + 1, 0, row[3:]
             if at == len(lines):
                 return False
+        elif row.startswith(' '):
+            return False
         elif lines[at][pos:pos + 1] == ' ' and not lines[at].startswith(row, pos):
             pos += 1
         if not lines[at].startswith(row, pos):
@@ -1373,10 +1377,11 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
         begin = frame + 1  # agy keeps a long diff's frame and path on top, more than 15 rows up (B1359)
     short = _agy_command_request(lines, start) if agy is AGY_SHORT_COMMAND else None
     run_rows = None
-    if agy_question == AGY_COMMAND_QUESTION and agy and agy is not AGY_SHORT_COMMAND and not mcp_question:
+    run_chooser = bool(agy_question == AGY_COMMAND_QUESTION and agy and agy is not AGY_SHORT_COMMAND and not mcp_question)
+    if run_chooser:
         request = _agy_command_request(lines, start)
-        run_rows = {'block': request and request['block'], 'reason': request and request['reason']}
         if request:
+            run_rows = {'block': request['block'], 'reason': request['reason']}
             begin = request['begin']
     if short:
         begin = short['begin']  # the reason and the whole command: a wrapped row may start with "Command" or "$ "
@@ -1456,7 +1461,8 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     # Only a complete, known one-time label can back the legacy "approve once"
     # action. A cut "Yes, and don't ask again" must never become an implicit Yes.
     # Antigravity's one-time rows count only in their own chooser, matched row for row (B967 review 3, B1359).
-    agy_chooser = (agy_question if agy and not gap and (short or agy is not AGY_SHORT_COMMAND)
+    # A command chooser whose request does not parse is an unknown screen: no answer at all (B1382).
+    agy_chooser = (agy_question if agy and not gap and (short or agy is not AGY_SHORT_COMMAND) and (run_rows or not run_chooser)
                    and _agy_chooser(agy, frame, lines, start, question_end, choices, options, selected, last)
                    else None)
     agy_command = agy_chooser == AGY_COMMAND_QUESTION

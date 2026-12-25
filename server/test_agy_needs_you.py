@@ -56,7 +56,7 @@ class NeedsYouRowTests(unittest.TestCase):
                 self.assertIs(card(last_row(text, row))['actionable'], bool(approve))
 
     def test_a_narrow_pane_cuts_the_hint(self):
-        for width, approve in ((43, 1), (42, 1), (30, 1), (28, None)):
+        for width, approve in ((43, 1), (42, 1), (30, None), (28, None)):
             with self.subTest(width=width):
                 self.assertIs(card(screen(f'command_four_{width}'))['actionable'], bool(approve))
 
