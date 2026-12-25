@@ -506,7 +506,7 @@ class FreeRowAskTests(unittest.TestCase):
             terminal.menu_choose(self.entry, 4, answer=self.typed, run=run, sleep=lambda _: None, revision=revision)
         self.assertEqual(sent, ['Down', 'Down', 'Down', ('paste', self.typed.encode()), 'Enter'])
 
-    def replay_own_answer_clear(self, sent, *, stale_reads):
+    def replay_own_answer_clear(self, sent, *, stale_reads, errors=None):
         draft = self.frame('freerow-text-120')
         empty = self.frame('freerow-empty-120')
         menu = terminal.verified_numbered_menu(self.entry, draft)
@@ -517,6 +517,8 @@ class FreeRowAskTests(unittest.TestCase):
 
         def run(argv, **kwargs):
             nonlocal loaded
+            if errors and argv[1] in errors:
+                raise errors[argv[1]]
             if argv[1] == 'send-keys':
                 sent.extend(argv[4:])
             elif argv[1] == 'load-buffer':
@@ -545,6 +547,17 @@ class FreeRowAskTests(unittest.TestCase):
         sent = []
         self.replay_own_answer_clear(sent, stale_reads=5)
         self.assertEqual(sent, ['End', *['BSpace'] * (len(self.typed) + 2), ('paste', self.typed.encode()), 'Enter'])
+
+    def test_menu_choose_keeps_its_result_when_the_buffer_cleanup_fails(self):
+        cleanup = subprocess.TimeoutExpired('tmux delete-buffer', 5)
+        sent = []
+        self.replay_own_answer_clear(sent, stale_reads=0, errors={'delete-buffer': cleanup})
+        self.assertEqual(sent[-2:], [('paste', self.typed.encode()), 'Enter'])
+        paste, sent = subprocess.TimeoutExpired('tmux paste-buffer', 5), []
+        with self.assertRaises(subprocess.TimeoutExpired) as caught:
+            self.replay_own_answer_clear(sent, stale_reads=0, errors={'paste-buffer': paste, 'delete-buffer': cleanup})
+        self.assertIs(caught.exception, paste)
+        self.assertNotIn('Enter', sent)
 
     def test_menu_choose_times_out_when_the_own_answer_row_never_clears(self):
         sent = []

@@ -2726,6 +2726,15 @@ def refuse_trust_screen(entry, run=subprocess.run):
         raise TrustCardOpen(TRUST_IN_TERMINAL if trusted else trust_unread(entry))
 
 
+def drop_buffer(buffer, run):
+    """Delete a paste buffer that a send left behind. A failed cleanup never replaces the send result (B1038, B1225).
+    paste-buffer -d already deletes a pasted buffer, so callers skip this after a good paste."""
+    try:
+        run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, sleep=time.sleep, *, digest=None,
                 current_prompt=None, revision=None, dialog=None):
     """Answer a numbered menu by moving the cursor, not by a digit key. A digit types text when the cursor sits on
@@ -2875,13 +2884,16 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
                 raise RuntimeError('Could not clear the old answer. Open the terminal to answer it.')
         buffer = 'tmux-mobile-' + uuid.uuid4().hex
         typed = ' '.join(answer.split())
+        buffer_pending = True
         try:
             run([paths.TMUX, 'load-buffer', '-b', buffer, '-'], input=typed.encode(), check=True, capture_output=True, timeout=5)
             with ask_bridge.screen_reply(entry):
                 confirm_cursor(target)
                 run([paths.TMUX, 'paste-buffer', '-p', '-d', '-b', buffer, '-t', entry['id']], check=True, capture_output=True, timeout=5)
+                buffer_pending = False
         finally:
-            run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
+            if buffer_pending:
+                drop_buffer(buffer, run)
         sleep(.3)
     press('Enter', index=target, typed=typed if answer is not None else None, check=True)
 
@@ -8833,13 +8845,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
     finally:
         if cells is not None:
             cells.close()
-        # paste-buffer -d already deletes a successfully pasted buffer, so a pending buffer means a send error is in
-        # flight. A failed cleanup must not replace that error or its unsent note (B1038).
-        if buffer_pending:
-            try:
-                run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
-            except (OSError, subprocess.SubprocessError):
-                pass
+        if buffer_pending:  # A send error is in flight: its error and unsent note must survive the cleanup.
+            drop_buffer(buffer, run)
 
 
 AGENT_TITLES = {'claude': 'Claude', 'codex': 'Codex'}
@@ -9458,6 +9465,7 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
             _check_single_line_command(command)
             agy_trust_wt = None
     buffer = 'tmux-mobile-launch-' + uuid.uuid4().hex
+    buffer_pending = True
     try:
         run([paths.TMUX, 'load-buffer', '-b', buffer, '-'], input=command.encode(), check=True, capture_output=True, timeout=5)
         if shell_prompt(entry, run) != prompt:
@@ -9470,6 +9478,7 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
                 agy_trust_wt = None
                 run([paths.TMUX, 'load-buffer', '-b', buffer, '-'], input=command.encode(), check=True, capture_output=True, timeout=5)
         run([paths.TMUX, 'paste-buffer', '-p', '-d', '-b', buffer, '-t', entry['id']], check=True, capture_output=True, timeout=5)
+        buffer_pending = False
         deadline = time.monotonic() + 2
         while True:
             current = shell_prompt(entry, run)
@@ -9486,7 +9495,8 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
             agy_hooks.clear_launch(entry['id'], run=run)
         raise
     finally:
-        run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
+        if buffer_pending:
+            drop_buffer(buffer, run)
     if agent == 'antigravity':
         if hooks_dir is not None:
             agy_hooks.bind_launch_process(entry['id'], hooks_dir, run=run)
@@ -9543,13 +9553,16 @@ def shell_submit(entry, message, run=subprocess.run):
     if not re.search(r'[$#>%❯➜]$', prompt):
         raise RuntimeError('Clear the existing terminal draft before sending a command.')
     buffer = 'tmux-mobile-shell-' + uuid.uuid4().hex
+    buffer_pending = True
     try:
         run([paths.TMUX, 'load-buffer', '-b', buffer, '-'], input=message.encode(), check=True, capture_output=True, timeout=5)
         if shell_prompt(entry, run) != prompt:
             raise RuntimeError('The shell input changed. Try again after clearing its draft.')
         run([paths.TMUX, 'paste-buffer', '-p', '-d', '-b', buffer, '-t', entry['id']], check=True, capture_output=True, timeout=5)
+        buffer_pending = False
         time.sleep(.1)
         shell_prompt(entry, run)  # Recheck the idle foreground shell before Enter.
         run([paths.TMUX, 'send-keys', '-t', entry['id'], 'Enter'], check=True, capture_output=True, timeout=5)
     finally:
-        run([paths.TMUX, 'delete-buffer', '-b', buffer], check=False, capture_output=True, timeout=5)
+        if buffer_pending:
+            drop_buffer(buffer, run)
