@@ -776,6 +776,10 @@ AGY_MCP_REFUSALS = {AGY_MCP_QUESTION: (AGY_MCP_ROWS, AGY_MCP_UNCONFIRMED),
                     AGY_HOST_QUESTION: (AGY_HOST_ROWS, AGY_HOST_UNCONFIRMED)}
 # A card shows this much of a longer URL: at 320 px a longer text pushes Deny under the composer. agy shows only the host.
 AGY_URL_SHOWN = 90
+# The 4-row and 6-row command choosers (B1382, fixtures/antigravity_1.6.4_command) show the request of the 2-row one
+# below. agy cuts a long command ("..." or "⋯ (8 lines hidden)"), wraps it at the left edge and drops the space there,
+# and starts each line of a multi-line command with 3 spaces. Approve and the "always allow" rows need the command of
+# this process's own transcript to be exactly what those rows show (_agy_rows_are). Otherwise: No only.
 # The 2-row "Run this command?" chooser (B1391, fixtures/antigravity_1.5.30_approval/command_short_*): agy asks it to
 # run a command outside the sandbox after the sandboxed run failed, and in accept-edits mode. Its request is
 # "Requesting permission for:", then the command (first row indented 3 spaces, wrapped rows at the left edge), under
@@ -1104,7 +1108,30 @@ def _agy_command_request(lines, start):
             or said and not said[0].startswith('Reason: ') or AGY_REQUEST_HEAD in said):
         return None
     return {'command': ' '.join([block[0][3:], *block[1:]]), 'whole': titled and len(block) == 1,
+            'block': tuple(block) if titled else None,
             'reason': ' '.join(said) or None, 'begin': top + 1, 'from': top - 1 if titled else top}
+
+
+def _agy_rows_are(block, command):
+    """B1382: True when the command rows of a 4-row or 6-row chooser show all of `command` and nothing else. A row with
+    3 spaces always starts the next line of the command, and the line before it must be used up. Any other row is the
+    wrapped rest of the line: it starts at the left edge, after at most one space that agy dropped."""
+    lines, at, pos = command.split('\n'), -1, 0
+    for row in block:
+        if row.startswith('   '):
+            if at >= 0 and pos != len(lines[at]):
+                return False
+            at, pos, row = at + 1, 0, row[3:]
+            if at == len(lines):
+                return False
+        elif row.startswith(' '):
+            return False
+        elif lines[at][pos:pos + 1] == ' ' and not lines[at].startswith(row, pos):
+            pos += 1
+        if not lines[at].startswith(row, pos):
+            return False
+        pos += len(row)
+    return at == len(lines) - 1 and pos == len(lines[at])
 
 
 def agy_bind_call(pending, snapshot):
@@ -1127,6 +1154,17 @@ def agy_confirm_command(entry, pending):
     The proof and the card's id come from one read of the transcript (agy_bind_call, B1360 r3 #1)."""
     if (pending or {}).get('_agy_mcp'):
         return agy_confirm_mcp(entry, pending)
+    run = (pending or {}).get('_agy_run')
+    if run and pending['actionable']:
+        snapshot = antigravity.pending_snapshot(entry)
+        pending = agy_bind_call(pending, snapshot)
+        command = antigravity.pending_command(snapshot)
+        if (not run['block'] or command is None or _unshown(command.replace('\n', ''))
+                or not _agy_rows_are(run['block'], command)):
+            return pending
+        reason = run['reason'] + '\n\n' if run['reason'] else ''
+        return dict(pending, text=f'{reason}{AGY_REQUEST_HEAD}\n{command}', _once=0,
+                    answers=dict(pending['answers'], approve=pending['_numbers'][0]))
     short = (pending or {}).get('_agy_short')
     if not short or not pending['actionable']:
         return pending
@@ -1338,6 +1376,13 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     if frame:
         begin = frame + 1  # agy keeps a long diff's frame and path on top, more than 15 rows up (B1359)
     short = _agy_command_request(lines, start) if agy is AGY_SHORT_COMMAND else None
+    run_rows = None
+    run_chooser = bool(agy_question == AGY_COMMAND_QUESTION and agy and agy is not AGY_SHORT_COMMAND and not mcp_question)
+    if run_chooser:
+        request = _agy_command_request(lines, start)
+        if request:
+            run_rows = {'block': request['block'], 'reason': request['reason']}
+            begin = request['begin']
     if short:
         begin = short['begin']  # the reason and the whole command: a wrapped row may start with "Command" or "$ "
     complete = True
@@ -1416,7 +1461,8 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     # Only a complete, known one-time label can back the legacy "approve once"
     # action. A cut "Yes, and don't ask again" must never become an implicit Yes.
     # Antigravity's one-time rows count only in their own chooser, matched row for row (B967 review 3, B1359).
-    agy_chooser = (agy_question if agy and not gap and (short or agy is not AGY_SHORT_COMMAND)
+    # A command chooser whose request does not parse is an unknown screen: no answer at all (B1382).
+    agy_chooser = (agy_question if agy and not gap and (short or agy is not AGY_SHORT_COMMAND) and (run_rows or not run_chooser)
                    and _agy_chooser(agy, frame, lines, start, question_end, choices, options, selected, last)
                    else None)
     agy_command = agy_chooser == AGY_COMMAND_QUESTION
@@ -1437,7 +1483,7 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
     # B1360 r1 #1): the screen alone does not prove which call row 1 answers.
     once = None if mcp_question else one_time_index(
         (option['text'] for option in options),
-        agy_once=options[0]['text'] if agy_chooser and agy is not AGY_SHORT_COMMAND else None)
+        agy_once=options[0]['text'] if agy_chooser and agy_question != AGY_COMMAND_QUESTION else None)
     mcp_tool = agy['head'].fullmatch(lines[frame + 2].rstrip())['path'] if mcp_question and agy_chooser else None
     if mcp_tool:
         text = f"{'Site' if agy_question == AGY_HOST_QUESTION else 'MCP tool'}: {mcp_tool}\n\n{agy_question}"
@@ -1475,6 +1521,7 @@ def approval(screen, claude=False, *, show_unknown=False, agent=None):
             '_agy_file': bool(agy and agy['title'] and agy is not AGY_SHORT_COMMAND and not agy.get('mcp')),
             '_agy_short': {'command': short['command'], 'whole': short['whole'], 'rows': short_rows} if short else None,
             '_agy_run_question': run_question,
+            '_agy_run': run_rows if agy_chooser else None,  # the 4-row and 6-row command choosers (B1382)
             '_agy_denied': agy is AGY_DENIED_COMMAND,
             '_agy_mcp': mcp_question, '_agy_mcp_tool': mcp_tool,  # the request row: the tool, or the host
             # The line of each row's cursor mark, for the redraw rule in respond_approval (B1360 r3 #2): every agy
@@ -4552,7 +4599,7 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
         if entry['agent'] == 'antigravity':
             pending = agy_confirm_command(entry, pending)
         if (entry['agent'] == 'antigravity' and not pending['_agy_file'] and not pending['_agy_short']
-                and not pending.get('_agy_mcp')):
+                and not pending.get('_agy_mcp') and not pending.get('_agy_run')):
             pending = dict(pending, text=parse_screen(reflow_prompt, pending['text']))
         card = {k: v for k, v in pending.items() if not k.startswith('_')}
         if entry['agent'] == 'antigravity':
@@ -4562,7 +4609,12 @@ def _live_status(entry, run, screen, login_screen=None, styled_screen=None, *, p
         if entry['agent'] == 'antigravity' and card['actionable'] and pending['_agy_short'] and pending['_once'] is None:
             # No only (B1391): the card offers the No row and the terminal; the server refuses row 1.
             card['options'] = [option for option in card['options'] if option['id'] != pending['_numbers'][0]]
-        if (entry['agent'] == 'antigravity' and card['actionable']
+        unproven = pending.get('_agy_run') and card['actionable'] and pending['_once'] is None
+        if unproven:
+            # B1382: No only. The other rows run the command or change agy's standing permissions.
+            card['options'] = [card['options'][pending['_reject']]]
+            card['text'] += '\n\n' + AGY_COMMAND_NOT_WHOLE
+        if (entry['agent'] == 'antigravity' and card['actionable'] and not unproven
                 and (pending.get('_agy_mcp') or pending.get('_agy_denied'))):
             # Allow once and Deny only (B1360, B1541): the other rows change agy's standing permissions, and the server
             # refuses them.
@@ -8951,7 +9003,7 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
                 # The first agy question seen names the version of every later refusal (B1415 r1 #6).
                 note = agy_screen_note(entry, prompt_actions.plain(screen))
                 asked['note'] = note if note != agy_screen_changed(entry) else None
-            if pending and (pending['_agy_run_question'] or pending.get('_agy_mcp')):
+            if pending and (pending['_agy_run_question'] or pending.get('_agy_mcp') or pending.get('_agy_run')):
                 pending = agy_confirm_command(entry, pending)
         finally:
             instance = approval_identity.observe(entry, pending['id'] if pending else None,
@@ -8989,7 +9041,7 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
                 or same_as is not None and (not current['actionable'] or any(
                     current.get(field) != same_as.get(field)
                     for field in ('_once', '_reject', '_agy_command', '_agy_chooser', '_agy_short', '_agy_mcp',
-                                  '_agy_mcp_tool', '_agy_denied')))
+                                  '_agy_mcp_tool', '_agy_denied', '_agy_run')))
                 or claude and key is not None and key not in current['_keys']):
             if claude:
                 raise ScreenPromptChanged(entry)
@@ -9034,6 +9086,8 @@ def respond_approval(entry, identifier, action=None, run=subprocess.run, choice=
         target = pending['_once'] if action == 'approve' else pending['_reject']
     if pending.get('_agy_short') and (target is None or target not in (pending['_once'], pending['_reject'])):
         # No only: row 1 runs a command the card does not show whole
+        raise RuntimeError(AGY_COMMAND_NOT_WHOLE + agy_note())
+    if pending.get('_agy_run') and pending['_once'] is None and (target is None or target != pending['_reject']):
         raise RuntimeError(AGY_COMMAND_NOT_WHOLE + agy_note())
     if pending.get('_agy_mcp') and pending['_once'] is None and (target == 0 or target is None and action == 'approve'):
         # Row 1 waits for the transcript proof (r1 #1).

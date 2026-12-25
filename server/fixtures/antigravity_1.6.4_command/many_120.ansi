@@ -1,0 +1,45 @@
+[1m[34m  kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu alpha bravo[0m
+[1m[34m  charlie delta echo foxtrot golf hotel india juliett kilo lima mike november oscar papa quebec romeo sierra tango[0m
+[1m[34m  uniform victor whiskey xray yankee zulu alpha bravo charlie delta echo foxtrot golf hotel india juliett kilo lima[0m
+[1m[34m  mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu" . Do nothing else.[0m
+
+[37m○[39m [37mThought for 8.4s[39m [37m(The requested operation involves executing a prolonged sleep followed by an extensive phonetic...)[39m
+[31m●[39m [1m[33mRan[0m [37m(sleep 1 && echo alpha bravo charlie delta echo foxtrot golf hotel india juliett...)[39m [37mfailed[39m [37m(ctrl+o to expand)[39m
+
+[1m[34mCommand[0m
+[1m[34m  ⎿  [0m[37mUser declined the tool call[39m
+
+[90m────────────────────────────────────────────────────────────[39m
+[1m[34m> New request. Run one shell command with your command tool, once, with exactly this text as the CommandLine, every[0m
+[1m[34m  character and line break kept (given as a JSON string): "sleep 1\necho two\necho three" . Do nothing else.[0m
+
+[31m●[39m [1m[33mRan[0m [37m(sleep 1 echo two echo three)[39m [37mfailed[39m [37m(ctrl+o to expand)[39m
+
+[1m[34mCommand[0m
+[1m[34m  ⎿  [0m[37mUser declined the tool call[39m
+
+[90m────────────────────────────────────────────────────────────
+[1m[34m> New request. Run one shell command with your command tool, once, with exactly this text as the CommandLine, every[0m
+[1m[34m  character and line break kept (given as a JSON string): "sleep 0.1\nsleep 0.2\nsleep 0.3\nsleep 0.4\nsleep 0.5\nsleep[0m
+[1m[34m  0.6\nsleep 0.7\nsleep 0.8\nsleep 0.9\nsleep 0.10\nsleep 0.11\nsleep 0.12" . Do nothing else.[0m
+
+[33m●[39m [1m[33mRan[0m [37m(sleep 0.1 sleep 0.2 sleep 0.3 sleep 0.4 sleep 0.5 sleep 0.6 sleep 0.7 sleep 0.8 sleep 0...)[39m [37m(ctrl+o to expand)[39m
+
+[1m[33mCommand[0m
+[90m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+[1m[37mRequesting permission for:[0m
+[37m   sleep 0.1[39m
+[37m   sleep 0.2[39m
+[37m   sleep 0.3[39m
+[37m   sleep 0.4[39m
+[37m   ⋯ (8 lines hidden)[39m
+
+[1mRun this command?[0m
+[94m> 1. Yes, run command[39m
+  2. Yes, and always allow in this conversation for commands that start with 'sleep'
+  3. Yes, and always allow for commands that start with 'sleep' (Persist to settings.json)
+  4. No, cancel
+
+  [1m[94m↑/↓[0m[90m Navigate · [1m[94mtab[0m[90m Amend · [1m[94mctrl+g[0m[90m edit/expand command[39m
+[90mesc to cancel[39m                                         [32maccept-edits[2m[39m · Gemini Neon · medium · [0m[33m⚑ 1 needs you[2m[39m · alt+[ agents

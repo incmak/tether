@@ -37,7 +37,8 @@ class OrchestratorFooterTests(unittest.TestCase):
             with self.subTest(name):
                 card = terminal.approval(plain(capture(name)), agent='antigravity')
                 self.assertTrue(card['actionable'])
-                self.assertEqual(card['answers'], {'approve': 1, 'reject': reject})
+                # A command gets Approve from the transcript, not from the screen alone (B1382).
+                self.assertEqual(card['answers'], {'approve': None if name.startswith('command') else 1, 'reject': reject})
 
     def test_a_chooser_with_an_unknown_status_offers_no_answer(self):
         screen = plain(capture('command_four_120'))

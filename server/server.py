@@ -2048,6 +2048,42 @@ def choose(identifier=None, *, allow_stale=True, refresh=False, entries=None):
     return entry
 
 
+# The fields that only a scan of every tab can set: a label shared by two panes and the newest of a tab's names.
+LISTED_FIELDS = ('label', 'pane_name', 'pane_named_at', 'agent_name', 'agent_named_at')
+
+
+def send_target(pane, thread):
+    """The pane a message goes to. A list under one second old answers at once. An older one does not wait for a
+    scan of every tab, which took 5 to 12 seconds with 140 tabs open (B1735): only this pane is read, with a
+    fresh process table. Every other case takes the full scan: a new, sleeping or shell pane, a changed
+    conversation, and a Codex conversation that the pane does not prove itself, because another pane can rule
+    out a Codex guess."""
+    with SESSIONS_LOCK:
+        at, cached = SESSIONS_CACHE
+        fresh = bool(at) and time.monotonic() - at <= SESSIONS_TTL
+        rows = cached if fresh else SESSIONS_LATEST[1]
+    listed = next((row for row in rows if row['id'] == pane), None)
+    if (listed is not None and PANEL_WRITE.get() is None and not listed.get('sleeping')
+            and listed.get('agent') in ('claude', 'codex', 'antigravity')):
+        if fresh and listed.get('thread') == thread:
+            return listed
+        try:
+            found = next(iter(discover(settings(), subprocess.run, repair_zoom=False, pane_id=pane)), None)
+        except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError, sqlite3.Error):
+            found = None  # The full scan below gives the answer, or the reason.
+        if (found is not None and not found.get('sleeping') and found.get('thread') == thread
+                and all(found.get(key) == listed.get(key) for key in ('agent', 'pane_start'))
+                and (found['agent'] != 'codex' or listed.get('thread') == thread
+                     and found.get('codex_binding') in ('open', 'title') and not found.get('codex_unresolved'))):
+            # The names belong to a conversation: keep the read's own after /clear or /resume.
+            names = LISTED_FIELDS if listed.get('thread') == thread else ('label',)
+            return dict(found, **{key: listed[key] for key in names if key in listed})
+    config = choose(pane, allow_stale=False)
+    if config['agent'] in ('claude', 'codex') and thread != config.get('thread'):
+        config = choose(pane, allow_stale=False, refresh=True)  # The list can predate a conversation change.
+    return config
+
+
 AGY_ESCAPE_OLD_PAGE = 'This page is out of date, so Tether did not send Escape. Reload the page, then try again.'
 SEND_CONVERSATION_CHANGED = 'This session changed conversations. Reload its tab before sending.'
 
@@ -6626,11 +6662,10 @@ class Handler(BaseHTTPRequestHandler):
             config = None
             if resume_check is None:
                 with send_timing.phase('choose'):
-                    config = choose(session, allow_stale=False)
-                    if (self.path == '/mobile/api/message' and config['agent'] in ('claude', 'codex')
-                            and thread != config.get('thread')):
-                        # The current action cache can still predate a conversation change.
-                        config = choose(session, allow_stale=False, refresh=True)
+                    if self.path == '/mobile/api/message':
+                        config = send_target(session, thread)
+                    else:
+                        config = choose(session, allow_stale=False)
             if starting or shell_mode:
                 arrived = time.monotonic()
                 agent = body.get('agent') if starting else None
