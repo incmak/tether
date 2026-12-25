@@ -306,10 +306,11 @@ def antigravity_picker_frame(text):
     rows = lines[heading + 2:hint]
     if rows and rows[0].startswith('  ') and RULE_LINE.match(rows[0]):
         rows = rows[1:]  # The search field can have its own underline.
-    roles = (len(rows) > 2 and all(pattern.fullmatch(line) for pattern, line in zip(AGY_ORCHESTRATOR_ROLES, rows[-2:]))
-             and any(AGY_ORCHESTRATOR_CURSOR.fullmatch(line) for line in rows[:-2]))
-    if roles:
-        rows = rows[:-2]
+    # Either focus marker is accepted here so that Escape still closes the picker; antigravity_panel is stricter.
+    roles = ()
+    if (len(rows) > 2 and all(pattern.fullmatch(line) for pattern, line in zip(AGY_ORCHESTRATOR_ROLES, rows[-2:]))
+            and any(AGY_ORCHESTRATOR_CURSOR.fullmatch(line) for line in rows[:-2])):
+        rows, roles = rows[:-2], tuple(rows[-2:])
     if not all(line.startswith(('  ', '> ')) for line in rows):
         return None
     # The unindented rule above the title spans the pane when the composer is visible.
@@ -325,7 +326,11 @@ def antigravity_panel(text):
         return None
     rows, width, shown_keys, status, roles = frame
     lock_note = None
-    if rows and AGY_LOCK_NOTE.fullmatch(rows[-1]) and not AGY_CURRENT_CONTEXT.search(rows[-1]):
+    # The hint says Left/Right acts on the Planner, so only it may carry the focus, and no slider or plan note fits.
+    if roles and (not roles[0].startswith('▸ ') or not roles[1].startswith('  ')
+                  or any(line.startswith('  Effort ') for line in rows)):
+        return None
+    if not roles and rows and AGY_LOCK_NOTE.fullmatch(rows[-1]) and not AGY_CURRENT_CONTEXT.search(rows[-1]):
         if not AGY_LOCKED_HINT.startswith(shown_keys) or any(line.startswith('  Effort ') for line in rows[:-1]):
             return None
         lock_note = rows.pop().strip()
@@ -1322,9 +1327,9 @@ def antigravity_apply(entry, model, effort, run, sleep, *, label=None, active=Fa
     check_antigravity_plan(landed, row)
     level = landed['effort']
     if effort:
+        if row['label'] == AGY_ORCHESTRATOR:
+            raise PickerError('Orchestrator sets effort for its planner and executor. Change it in the terminal view.')
         if not level:
-            if row['label'] == AGY_ORCHESTRATOR:
-                raise PickerError('Orchestrator sets effort for its planner and executor. Change it in the terminal view.')
             raise PickerError('This model has no effort setting.')
         level = set_effort(entry, effort, level, run, sleep, model_row=row)
         landed = snapshot(entry, run)
@@ -1393,7 +1398,7 @@ def confirmation_matches(agent, message, expected, *, effort=None):
         # Only the expected name is folded: "gpt-6.2-codex max" is a model and an effort, not "GPT-6.2 Codex Max".
         if label.startswith(slug := expected.replace(' ', '-')):
             expected = slug
-    if agent == 'antigravity' and expected.lower() == AGY_ORCHESTRATOR.lower() and AGY_ORCHESTRATOR_RECEIPT.fullmatch(label):
+    if agent == 'antigravity' and not wanted and expected.lower() == AGY_ORCHESTRATOR.lower() and AGY_ORCHESTRATOR_RECEIPT.fullmatch(label):
         return True
     if label == expected:
         # A Codex Advanced Reasoning choice needs an effort in the receipt.

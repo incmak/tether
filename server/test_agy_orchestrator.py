@@ -3,7 +3,7 @@ import unittest_isolated  # noqa: F401
 
 from pathlib import Path
 import unittest
-from unittest import mock  # noqa: F401
+from unittest import mock
 
 import footer
 import model_picker
@@ -108,6 +108,18 @@ class OrchestratorPickerTests(unittest.TestCase):  # B1642
             with self.subTest(new):
                 self.assertIn(old, screen)
                 self.assertIsNone(model_picker.antigravity_panel(screen.replace(old, new)))
+        planner, executor = (next(line for line in screen.splitlines() if role in line) for role in ('Planner ', 'Executor '))
+        unfocused, both = planner.replace('▸', ' '), '▸' + executor[1:]
+        mixed = {'two markers': screen.replace(executor, both), 'no marker': screen.replace(planner, unfocused),
+                 'executor focus': screen.replace(planner, unfocused).replace(executor, both),
+                 'slider': screen.replace(planner, '  Effort ○ Low ● Medium ○ High\n' + planner),
+                 'plan note': screen.replace(planner, '  Paid plan · Available on paid plans.\n' + planner),
+                 'locked': screen.replace(planner, '  Paid plan · Available on paid plans.\n' + planner).replace(
+                     model_picker.AGY_ORCHESTRATOR_HINT, model_picker.AGY_LOCKED_HINT)}
+        for name, changed in mixed.items():
+            with self.subTest(name):
+                self.assertNotEqual(changed, screen)
+                self.assertIsNone(model_picker.antigravity_panel(changed))
         effort = picker('orch_up1_120')  # the Planner hint without its two rows
         self.assertIsNone(model_picker.antigravity_panel(effort.replace('←/→ Effort', '←/→ Planner  tab Next Field')))
 
@@ -117,6 +129,7 @@ class OrchestratorPickerTests(unittest.TestCase):  # B1642
                 message = model_picker.confirmation_lines(picker(name))[-1]
                 self.assertTrue(model_picker.confirmation_matches('antigravity', message, 'Orchestrator'), message)
                 self.assertFalse(model_picker.confirmation_matches('antigravity', message, 'Gemini Neon'), message)
+                self.assertFalse(model_picker.confirmation_matches('antigravity', message, 'Orchestrator', effort='high'))
         for message in ('Model set to Orchestrator: Gemini Neon', 'Model set to Gemini Neon (High)',
                         'Model set to Orchestrator: Gemini Neon (High) plans'):
             with self.subTest(message):
@@ -125,8 +138,13 @@ class OrchestratorPickerTests(unittest.TestCase):  # B1642
     def test_an_effort_for_orchestrator_is_refused_without_a_slider_key(self):
         screen = model_picker.parse_antigravity(picker('orch_open_120'))
         entry = {'agent': 'antigravity'}
-        with unittest.mock.patch.object(model_picker, 'move_to', return_value=screen), \
-                unittest.mock.patch.object(model_picker, 'redraw') as key, \
+        with mock.patch.object(model_picker, 'move_to', return_value=screen), \
+                mock.patch.object(model_picker, 'redraw') as key, \
+                self.assertRaisesRegex(model_picker.PickerError, 'planner and executor'):
+            model_picker.antigravity_apply(entry, 'Orchestrator', 'high', None, None, label='Orchestrator')
+        key.assert_not_called()
+        with mock.patch.object(model_picker, 'move_to', return_value={**screen, 'effort': 'medium'}), \
+                mock.patch.object(model_picker, 'redraw') as key, \
                 self.assertRaisesRegex(model_picker.PickerError, 'planner and executor'):
             model_picker.antigravity_apply(entry, 'Orchestrator', 'high', None, None, label='Orchestrator')
         key.assert_not_called()

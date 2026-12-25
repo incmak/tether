@@ -10,4 +10,4 @@ hint says `←/→ Planner  tab Next Field`. Up and Down still move between mode
 - `orch_up1_*`, `orch_down1_*`: the cursor one row above and one below, with Orchestrator current.
 - `plain_on_orch_*`: the cursor on Orchestrator, with another model current.
 - `receipt_*`: agy's answer after Enter on Orchestrator, with the Gemini Neon or Gemini Carbon planner.
-- `plain_open_40`: a footer with no padding left of the status line.
+- `plain_open_40`: the picker as it opens with Gemini Neon current. `orch_*_40` have a status line with no left padding.
