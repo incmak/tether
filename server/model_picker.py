@@ -488,7 +488,7 @@ def codex_kind(text):
 
 def codex_panel(text):
     """Verify a Codex panel by its heading, numbered rows and active key hint."""
-    lines = choice_state.codex_number_rows(text.rstrip().splitlines())
+    lines = text.rstrip().splitlines()
     hint = ''
     while lines and lines[-1].strip():
         hint = ' '.join((lines.pop().lower() + ' ' + hint).split())
@@ -502,6 +502,8 @@ def codex_panel(text):
     row_lines, marks = [], set()
     while lines:
         line = lines[-1]
+        if choice_state.CODEX_UNNUMBERED.fullmatch(line.rstrip()):
+            return None  # a row with no number that the catalog did not confirm
         if NUMBERED.match(line):
             if '↑' in marks:  # Codex draws ↑ above the first row only.
                 return None
@@ -590,7 +592,7 @@ def picker_screen(entry, run=subprocess.run, *, strict=False):
     if not codex_measured(text.splitlines(), width):
         return ''
     if names := entry.get('codex_model_names'):
-        # Past row 16 a window can hold no numbered row.
+        # From row 10 the list draws no numbers.
         text = '\n'.join(choice_state.codex_number_rows(text.splitlines(), names))
     panel = codex_panel(text)
     if panel and panel[0] == 'models' and not choice_state.codex_window_complete(
@@ -1223,13 +1225,15 @@ def codex_advanced_refusal(entry, effort=None, label=None, *, keep=False):
 
 
 def with_codex_catalog(entry):
-    """The entry with what the installed Codex's catalog says about the /model list, read once."""
-    names = []
-    total = codex_model_total(entry, names)
+    """The entry with what Codex's catalog says about the /model list, read once. The names number the rows from 10 on:
+    each one is checked against the screen, so a tab whose catalog differs is refused, not misread."""
+    import codex_level
+    total = codex_model_total(entry)
+    names = [choice_state.codex_drawn_names(model['name']) for model in codex_level.models()]
     return {**entry, 'codex_model_total': total, 'codex_model_names': names}
 
 
-def codex_model_total(entry, names=None):
+def codex_model_total(entry):
     """How many models /model lists, from the installed Codex's own catalog, not from the screen (review r2 #3).
     None when the catalog may not be the tab's: a profile tab reads another CODEX_HOME, and a tab of another Codex
     version may list other models (B1350)."""
@@ -1241,8 +1245,6 @@ def codex_model_total(entry, names=None):
     models = codex_level.models()
     if not models:
         raise PickerError('Tether could not read the Codex model list. Try again.')
-    if names is not None:
-        names.extend(model['name'] for model in models)
     return len(models)
 
 

@@ -8,8 +8,9 @@ import model_picker
 import terminal_input
 
 FIXTURES = pathlib.Path(__file__).parent / 'fixtures' / 'codex_model_rows_past9'
-NAMES_20 = ['GPT-6.3-Astra', 'GPT-6.2-Astra', 'GPT-6.2-Sol', 'GPT-6.1 Terra', 'GPT-6.1-Sol', 'GPT-6-Astra', 'GPT-6-Sol',
-            'GPT-6-Luna', 'GPT-5.6-Luna'] + [f'GPT-Test-{number}' for number in range(10, 21)]
+CATALOG = ['GPT-6.3-Astra', 'GPT-6.2-Astra', 'GPT-6.2-Sol', 'GPT-6.1 Terra', 'GPT-6.1-Sol', 'GPT-6-Astra', 'GPT-6-Sol',
+           'GPT-6-Luna', 'GPT-5.6-Luna'] + [f'GPT-{number}.1-Sol' for number in range(10, 21)]
+NAMES = [choice_state.codex_drawn_names(name) for name in CATALOG]
 
 
 def screen(name):
@@ -20,41 +21,55 @@ def plain(name):
     return terminal_input.ANSI_SGR.sub('', screen(name))
 
 
+def numbered(text, names=NAMES):
+    return '\n'.join(choice_state.codex_number_rows(text.splitlines(), names))
+
+
 def ids_and_cursor(panel):
     kind, rows, _ = panel
     return kind, [int(row['id']) for row in rows], [row['label'] for row in rows if row['selected']]
 
 
+def window(*rows):
+    return '\n'.join(['  Select Model and Effort', '', '↑', *rows, '↓', '  enter select · esc back'])
+
+
 class CodexModelRowsPast9Test(unittest.TestCase):
-    def test_rows_past_9_take_the_next_numbers(self):
-        for width in (120, 40):
-            with self.subTest(width=width):
-                name = f'0.180.0_w{width}_12models_row11'
-                panel = model_picker.codex_panel(plain(name))
-                self.assertEqual(ids_and_cursor(panel), ('models', list(range(4, 12)), ['GPT-Test-11']))
-                menu = choice_state.codex_numbered_menu(screen(name))
-                self.assertEqual([option['id'] for option in menu['options']], list(range(4, 12)))
-                self.assertTrue(menu['options'][-1]['selected'])
+    def test_rows_past_9_are_numbered_from_the_catalog(self):
+        cases = (('0.180.0_w120_12models_row11', range(4, 12), 'GPT-11.1 Sol'),
+                 ('0.180.0_w40_12models_row11', range(4, 12), 'GPT-11.1 Sol'),
+                 ('0.177.3_w120_20models_row17', range(10, 18), 'GPT-17.1-Sol'))
+        for name, ids, cursor in cases:
+            with self.subTest(name=name):
+                text = plain(name)
+                self.assertEqual(ids_and_cursor(model_picker.codex_panel(numbered(text))), ('models', list(ids), [cursor]))
+                self.assertEqual(list(map(len, numbered(text).splitlines())), list(map(len, text.splitlines())))
+
+    def test_without_the_catalog_the_list_is_refused_but_still_a_picker(self):
+        for name in ('0.180.0_w120_12models_row11', '0.180.0_w40_12models_row11', '0.177.3_w120_20models_row17'):
+            with self.subTest(name=name):
+                self.assertIsNone(model_picker.codex_panel(plain(name)))
+                self.assertIsNone(choice_state.codex_numbered_menu(screen(name)))
                 self.assertTrue(terminal_input.codex_picker_shown(plain(name)))
 
-    def test_a_window_with_no_numbered_row_needs_the_catalog_names(self):
-        text = plain('0.177.3_w120_20models_row17')
-        self.assertIsNone(model_picker.codex_panel(text))
-        self.assertTrue(terminal_input.codex_picker_shown(text))  # still a picker: no key without a verified card
-        numbered = '\n'.join(choice_state.codex_number_rows(text.splitlines(), NAMES_20))
-        self.assertEqual(ids_and_cursor(model_picker.codex_panel(numbered)),
-                         ('models', list(range(10, 18)), ['GPT-Test-17']))
-        self.assertEqual([len(line) for line in numbered.splitlines()], [len(line) for line in text.splitlines()])
+    def test_a_row_the_catalog_does_not_confirm_refuses_the_list(self):
+        nine = ['  8. GPT-6 Luna', '  9. GPT-5.6 Luna']
+        cases = {
+            'wrapped (current) under row 10': window(*nine, '      GPT-10.1 Sol', '      (current)', '›     GPT-11.1 Sol'),
+            'unknown row 10': window(*nine, '›     GPT-99 Nova'),
+            'row in the wrong position': window(*nine, '›     GPT-11.1 Sol'),
+            'top row unknown, rest known': window('      GPT-99 Nova', '›     GPT-10.1 Sol', '      GPT-11.1 Sol'),
+            'blank number after row 8': window('  7. GPT-6 Sol', '› 8. GPT-6 Luna', '      GPT-5.6 Luna'),
+        }
+        for case, text in cases.items():
+            with self.subTest(case=case):
+                self.assertIsNone(model_picker.codex_panel(numbered(text)))
+                self.assertIsNone(choice_state.codex_numbered_menu(text))
 
-    def test_an_unknown_name_stays_unnumbered(self):
-        text = plain('0.177.3_w120_20models_row17')
-        for names in ([], [name.replace('Test', 'Other') for name in NAMES_20], NAMES_20 + NAMES_20):
-            with self.subTest(names=len(names)):
-                self.assertEqual(choice_state.codex_number_rows(text.splitlines(), names), text.splitlines())
-
-    def test_blank_numbers_count_only_from_row_9(self):
-        lines = ['  8. One', '      Two']
-        self.assertEqual(choice_state.codex_number_rows(lines), lines)
+    def test_drawn_names_follow_codex_0180(self):
+        self.assertEqual(choice_state.codex_drawn_names('GPT-6.1-Sol'), {'GPT-6.1-Sol', 'GPT-6.1 Sol'})
+        self.assertEqual(choice_state.codex_drawn_names('gpt-oss-120b'), {'gpt-oss-120b', 'GPT-oss-120b'})
+        self.assertEqual(choice_state.codex_drawn_names('Claude'), {'Claude'})
 
 
 if __name__ == '__main__':
