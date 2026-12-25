@@ -326,7 +326,7 @@ class AgySnapshotToolsAndStepsTests(unittest.TestCase):
             # CANCELED = complete and failed.
             self.assertEqual(tools['1.t1']['status'], 'complete')
             self.assertTrue(tools['1.t1']['is_error'])
-            self.assertNotIn('note', tools['1.t1'])
+            self.assertEqual(tools['1.t1']['note'], 'Stopped')
             self.assertEqual(tools['1.t1']['ended'], '2026-12-16T04:00:05Z')
 
             self.assertEqual(tools['1.t2']['status'], 'complete')

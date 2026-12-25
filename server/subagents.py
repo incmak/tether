@@ -38,7 +38,8 @@ PROJECTS = paths.CLAUDE / 'projects'
 _tasks_cache = OrderedDict()
 _MISSING = object()
 _store = None
-_STORE_VERSION = f'{sha256(Path(__file__).read_bytes()).hexdigest()}:{subagents_store.FORMAT}'
+# The saved parses hold tool titles and notes, so a change in tool_details.py also makes them old.
+_STORE_VERSION = f'{sha256(Path(__file__).read_bytes() + Path(tool_details.__file__).read_bytes()).hexdigest()}:{subagents_store.FORMAT}'
 
 
 def enable_store(path):
@@ -298,9 +299,9 @@ def _parse(path, previous=None):
                 elif part.get('type') == 'tool_result':
                     identifier = part.get('tool_use_id')
                     if isinstance(identifier, str):
-                        data['_results'][identifier] = tool_details.failed(part)
+                        data['_results'][identifier] = tool_details.outcome(part, record.get('toolUseResult'), record.get('toolDenialKind'))
                         if identifier in calls:
-                            calls[identifier].update(status='complete', is_error=data['_results'][identifier])
+                            calls[identifier].update(data['_results'][identifier], status='complete')
                 if step is not None:
                     steps.append(step)
                     if len(steps) > 400:
@@ -331,12 +332,9 @@ def _path(config, agent_id):
     if not isinstance(agent_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', agent_id):
         raise ValueError(_UNAVAILABLE)
     try:
-        files, _ = _agent_files(config, _tasks_dir(config))
-        if agent_id in files:
-            return files[agent_id][-1]
-    except (OSError, ValueError, RuntimeError):
-        pass
-    raise ValueError(_UNAVAILABLE)
+        return _files_of(config, agent_id)[-1]
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise ValueError(_UNAVAILABLE) from exc
 
 
 def _stamp(value):
@@ -542,6 +540,54 @@ def _agent_files(config, tasks_dir, *, metadata=False, strict=False, watch=None)
     return {identifier: list(group) for identifier, group in files.items()}, current
 
 
+def _journal(path):
+    """The agents of one workflow run that gave their result."""
+    with path.open('rb') as stream:
+        return frozenset(row['agentId'] for row in _records(stream) if row['type'] == 'result' and isinstance(row.get('agentId'), str))
+
+
+def _workflow_files(config, since, *, strict=False, watch=None):
+    """Return (files by agent id, ids with a result) for the workflow runs that this Claude process still runs.
+    Claude writes workflows/<run>.json when a run ends. Workflow agents have no row of their own in the terminal,
+    so they stay out of _agent_files and bar_candidates, which place the Stop keys."""
+    files, done = {}, set()
+    folder = _folder(config)
+    if folder is None or since is None:
+        return files, done
+    runs = folder / 'workflows'
+    if watch:
+        watch(runs)
+        watch(folder.parent / 'workflows')
+    for run in _scan_files(runs, 'wf_*', strict):
+        try:
+            journal = run / 'journal.jsonl'
+            if watch:
+                watch(run)
+                watch(journal)
+            if (folder.parent / 'workflows' / f'{run.name}.json').is_file() or not journal.is_file() or journal.stat().st_mtime < since:
+                continue
+            done |= _cached(journal, _journal, namespace='journal')[0]
+            for path in _scan_files(run, 'agent-*.jsonl', strict):
+                identifier = path.name.removeprefix('agent-').removesuffix('.jsonl')
+                if watch:
+                    watch(path)
+                    watch(path.with_suffix('.meta.json'))
+                resolved = path.resolve()
+                if re.fullmatch(r'[A-Za-z0-9_-]{1,64}', identifier) and resolved.is_relative_to(folder) and resolved.is_file():
+                    files[identifier] = [resolved]
+        except (OSError, ValueError, RuntimeError):
+            if strict:
+                raise
+    return files, done
+
+
+def _files_of(config, agent_id):
+    files = {**_workflow_files(config, _owner_since(config))[0], **_agent_files(config, _tasks_dir(config))[0]}
+    if agent_id not in files:
+        raise ValueError(_UNAVAILABLE)
+    return files[agent_id]
+
+
 def bar_candidates(config):
     """Read agent names before any listing filters, including agents carried across /clear."""
     # Claude Code 2.1.330 jbe -> sg -> Ndo reads the process's tasks. IQs keeps
@@ -611,7 +657,7 @@ def _agent_data(files):
             pass
     for step in steps:
         if step['kind'] == 'tool' and step['id'] in results:
-            step.update(status='complete', is_error=results[step['id']])
+            step.update(results[step['id']], status='complete')
     data.update(prompt=prompt or '', steps=steps[-400:], tool_ids=tool_ids,
                 steps_cut=data['steps_cut'] or len(steps) > 400)
     return data, meta
@@ -1083,6 +1129,9 @@ def _listing(config, *, limit=True, include_finished=False, strict=False, watch=
             members = None
     try:
         files, current = _agent_files(config, tasks_dir, strict=strict, watch=watch)
+        flows, done = _workflow_files(config, since, strict=strict, watch=watch)
+        files = {**flows, **files}
+        current |= flows.keys()
         folder = _folder(config)
         if folder is None or (not folder.is_dir() and tasks_dir is None):
             return result
@@ -1098,17 +1147,21 @@ def _listing(config, *, limit=True, include_finished=False, strict=False, watch=
     except (OSError, ValueError):
         if strict:
             raise
+    notifications = {**notifications, **{identifier: ('completed', None) for identifier in done}}
     now = time.time()
     candidates = {}
     for identifier, group in files.items():
         try:
-            entry, data, meta = _entry(identifier, group, now, notifications, since, members)
+            # A workflow agent has no output link in the tasks folder.
+            entry, data, meta = _entry(identifier, group, now, notifications, since, None if identifier in flows else members)
         except (OSError, ValueError, UnicodeError, RecursionError):
             if strict:
                 raise
             continue
         if identifier not in current and entry['state'] not in ('running', 'finished') and not include_finished:
             continue
+        if identifier in flows:
+            entry['can_stop'] = False
         candidates[identifier] = entry, data['tool_ids'], meta.get('toolUseId')
 
     sources = {identifier: group for identifier, group in files.items()
@@ -1135,7 +1188,10 @@ def _listing(config, *, limit=True, include_finished=False, strict=False, watch=
         entry['parent'] = parent if parent != entry['id'] else None
     result['agents'].sort(key=lambda entry: (_stamp(entry['started']) is not None, _stamp(entry['started']) or 0))
     if limit:
-        result['agents'] = result['agents'][-40:]
+        # A large workflow must not push an ordinary agent out: Stop looks it up here.
+        ordinary = [entry['id'] for entry in result['agents'] if entry['id'] not in flows]
+        cut = set(ordinary[:-40])
+        result['agents'] = [entry for entry in result['agents'] if entry['id'] not in cut]
     shown = {item['id'] for item in result['agents']}
     for task in tasks:
         in_scope = task.pop('_scope')
@@ -1253,16 +1309,21 @@ def _codex_scan(path, previous=None):
                     report = payload.get('last_agent_message')
                     data.update(state='finished' if kind == 'task_complete' else 'stopped', ended=record.get('timestamp'),
                                 report=tool_details.bounded(report)[0] if isinstance(report, str) else data['report'])
-            if record['type'] != 'response_item':
-                continue
             step = None
+            if record['type'] == 'event_msg' and kind == 'item_completed':
+                rows = [{'tool': row} for row in steps if row['kind'] == 'tool']
+                if failed := tool_details.mark_item(rows, payload.get('item') or {}):
+                    step = dict(failed, kind='tool')
+                    data['tools'] += 1
+            elif record['type'] != 'response_item':
+                continue
             call = payload.get('call_id')
             if kind in _CODEX_CALLS and isinstance(call, str) and call:
                 step = dict(tool_details.summary(payload), kind='tool')
                 calls[call] = step
                 data['tools'] += 1
             elif kind in _CODEX_OUTPUTS and isinstance(call, str) and call in calls:
-                calls[call].update(status='complete', is_error=tool_details.failed(payload))
+                tool_details.mark_result([{'tool': calls[call]}], call, payload)
             elif kind == 'agent_message' and not data['prompt'] and parent_path and (
                     payload.get('author') == parent_path and payload.get('recipient') == agent_path):
                 data['prompt'] = tool_details.bounded(_codex_text(payload, 'input_text'))[0]
@@ -1371,8 +1432,7 @@ def detail(config, agent_id):
         entry = next((entry for entry in _listing(config, limit=False)['agents'] if entry['id'] == agent_id), None)
         if entry is None:
             raise ValueError(_UNAVAILABLE)
-        files, _ = _agent_files(config, _tasks_dir(config))
-        data, _ = _agent_data(files[agent_id])
+        data, _ = _agent_data(_files_of(config, agent_id))
     except (OSError, ValueError, RuntimeError) as exc:
         raise ValueError(_UNAVAILABLE) from exc
     entry.update(prompt=data['prompt'], steps=deepcopy(data['steps']),
@@ -1387,21 +1447,12 @@ def tool(config, agent_id, call_id):
         path, data, *_ = _codex_worker(config, agent_id)
         if not call_id:
             raise ValueError('Choose a tool call.')
-        call, result = None, None
         try:
             with path.open('rb') as stream:
                 if sha256(stream.readline()).digest() != data['_header']:
                     raise ValueError(_UNAVAILABLE)
                 stream.seek(data['_history_end'])
-                for record, payload in _codex_records(stream):
-                    if record['type'] != 'response_item' or payload.get('call_id') != call_id:
-                        continue
-                    if payload.get('type') in _CODEX_CALLS:
-                        call = payload
-                    elif payload.get('type') in _CODEX_OUTPUTS:
-                        result = payload
-                    if call is not None and result is not None:
-                        break
+                call, result = tool_details.codex_call(stream, call_id)
         except OSError as exc:
             raise ValueError(_UNAVAILABLE) from exc
         if call is None:
@@ -1412,10 +1463,9 @@ def tool(config, agent_id, call_id):
         raise ValueError(_UNAVAILABLE)
     if not call_id:
         raise ValueError('Choose a tool call.')
-    files, _ = _agent_files(config, _tasks_dir(config))
     call, result = None, None
     try:
-        ordered = sorted(files[agent_id], key=lambda path: _stamp(
+        ordered = sorted(_files_of(config, agent_id), key=lambda path: _stamp(
             _cached(path, _parse, incremental=True, span=_parse_span, persist='parse')[0]['started']) or 0)
         for path in ordered:
             with path.open('rb') as stream:

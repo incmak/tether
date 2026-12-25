@@ -62,11 +62,14 @@ MAX_LINE = 160
 MAX_ACTIONS = 200
 
 
+def short(text):
+    text = ' '.join(str(text).split())
+    return text if len(text) <= MAX_LINE else text[:MAX_LINE - 1] + '…'
+
+
 def action(identifier, time, text):
     """One thing the agent did (ran a command, edited a file), as a single short line."""
-    text = ' '.join(str(text).split())
-    return {'id': str(identifier), 'role': 'assistant', 'kind': 'action',
-            'text': text if len(text) <= MAX_LINE else text[:MAX_LINE - 1] + '…', 'time': time}
+    return {'id': str(identifier), 'role': 'assistant', 'kind': 'action', 'text': short(text), 'time': time}
 
 
 def group_actions(messages):

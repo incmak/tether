@@ -63,7 +63,7 @@ export function ToolRow({ tool, api, session, live, onOpen, path, compact = fals
       {compact
         ? <span className="tool-inline"><strong>{toolLabel(tool.name)}</strong>{FILE_TOOLS.has(tool.name) && tool.title ? <code title={tool.title}>{tool.title.split('/').pop()}</code> : <span>{tool.description || tool.title}</span>}</span>
         : <><ToolIcon name={tool.name} failed={!!(tool.is_error || detail?.is_error)} running={live && tool.status === 'pending'} /><span className="tool-text"><strong>{tool.description || toolLabel(tool.name)}</strong>{tool.title && tool.title !== tool.description && <span className="tool-title">{tool.title}</span>}</span></>}
-      {!compact && <StepTime tool={tool} live={live} />}{!compact && tool.note && <small className="tool-time">{tool.note}</small>}{(tool.is_error || detail?.is_error) && <span className="tool-error">Error</span>}<ChevronRight className="chevron" size={15} aria-hidden="true" />
+      {!compact && <StepTime tool={tool} live={live} />}{!compact && !tool.is_error && tool.note && <small className="tool-time">{tool.note}</small>}{(tool.is_error || detail?.is_error) && <span className="tool-error">{(tool.is_error && tool.note) || 'Error'}</span>}<ChevronRight className="chevron" size={15} aria-hidden="true" />
     </button>
     {open && <div id={id}>
       {error ? <p role="alert">{error} <RetryButton label="Retry" className="" busy={busy} onRetry={() => { setBusy(true); setAttempt(attempt + 1) }} /></p> : !detail ? <Loading label="Loading tool detail…" /> : <>

@@ -425,6 +425,17 @@ class StopTests(unittest.TestCase):
             self.stop()
         self.assertEqual(self.pane.commands, [])
 
+    def test_workflow_agent_refused_without_terminal_writes(self):
+        run = self.meta.parent / 'workflows' / 'wf_1'
+        run.mkdir(parents=True)
+        (run / 'journal.jsonl').write_text('{"type":"started","agentId":"flow"}\n')
+        os.utime(run / 'journal.jsonl', (1800000001, 1800000001))
+        source = self.meta.with_name(self.meta.name.replace('.meta.json', '.jsonl'))
+        (run / 'agent-flow.jsonl').write_bytes(source.read_bytes())
+        with self.assertRaisesRegex(stop.StopError, 'belongs to a workflow'):
+            self.stop('flow')
+        self.assertEqual(self.pane.commands, [])
+
     def test_invalid_ids_and_non_claude_refused_without_terminal_access(self):
         for identifier in ('../alpha', '', 'a/b', None, 'a' * 65):
             with self.subTest(identifier=identifier), self.assertRaises(stop.StopError):

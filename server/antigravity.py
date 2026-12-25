@@ -783,6 +783,8 @@ def _agy_tool_summary(call, identifier, *, started=None, result=None, cwd=None):
         item['is_error'] = is_error
         if result.get('status') == 'RUNNING':
             item['note'] = 'Background'
+        elif result.get('status') == 'CANCELED':
+            item['note'] = 'Stopped'
         if res_started:
             item['started'] = res_started
         if ended:

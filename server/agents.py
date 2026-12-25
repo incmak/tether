@@ -1432,7 +1432,7 @@ def claude_consume(messages, index, record, clean, *, state=None):
         for part in content:
             if isinstance(part, dict) and part.get('type') == 'tool_result':
                 tool_details.mark_result(messages, part.get('tool_use_id'), part, time=record.get('timestamp'),
-                                          details=record.get('toolUseResult'))
+                                          details=record.get('toolUseResult'), denied=record.get('toolDenialKind'))
     if role == 'assistant' and isinstance(content, list):
         ts = record.get('timestamp')
         for position, part in enumerate(content):

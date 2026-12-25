@@ -372,6 +372,77 @@ class ToolDetailsTests(unittest.TestCase):
         self.assertEqual(detail['format'], 'diff')
         self.assertIn('-old\n+new', detail['detail'])
 
+    def codex_chat(self, *payloads):
+        """The rows and the rollout of one Codex chat."""
+        entries = [{'type': 'event_msg' if payload['type'] == 'item_completed' else 'response_item', 'payload': payload} for payload in payloads]
+        with tempfile.NamedTemporaryFile('w', suffix='.jsonl', delete=False) as stream:
+            stream.writelines(json.dumps(entry) + '\n' for entry in entries)
+        self.addCleanup(Path(stream.name).unlink)
+        state = server.codex_state()
+        for index, entry in enumerate(entries):
+            server.codex_consume(state, index, entry)
+        return [message['tool'] for message in state['messages']], {'agent': 'codex', 'transcript': stream.name}
+
+    def command_item(self, identifier, command, code):
+        return {'type': 'item_completed', 'item': {'type': 'CommandExecution', 'id': identifier, 'command': ['/bin/bash', '-lc', command],
+                'status': 'failed' if code else 'completed', 'exit_code': code, 'aggregated_output': f'output of {command}'}}
+
+    def test_codex_script_shows_its_commands_and_keeps_their_failure(self):
+        rows, config = self.codex_chat(
+            {'type': 'custom_tool_call', 'call_id': 'script', 'name': 'exec', 'input': 'const run = c => tools.exec_command(c)'},
+            self.command_item('item-1', 'git status', 0), self.command_item('item-2', 'npm test', 1),
+            {'type': 'custom_tool_call_output', 'call_id': 'script', 'output': [{'type': 'input_text', 'text': 'Script completed'}]})
+        self.assertEqual([(row['title'], row['is_error'], row['note'], row['status']) for row in rows],
+                         [('git status; npm test', True, 'exit 1', 'complete')])
+        detail = tools.lookup(config, 'script')['detail']
+        self.assertIn('git status\nnpm test', detail)
+        self.assertNotIn('const run', detail)
+
+    def test_codex_script_without_output_does_not_show_the_next_scripts_commands(self):
+        _, config = self.codex_chat(
+            {'type': 'custom_tool_call', 'call_id': 'lost', 'name': 'exec', 'input': 'run()'}, self.command_item('item-1', 'git status', 0),
+            {'type': 'custom_tool_call', 'call_id': 'next', 'name': 'exec', 'input': 'run()'}, self.command_item('item-2', 'npm test', 0))
+        self.assertNotIn('npm test', tools.lookup(config, 'lost')['detail'])
+
+    def test_codex_command_that_ends_after_its_script_has_a_row_only_when_it_failed(self):
+        rows, config = self.codex_chat(self.command_item('fine', 'true', 0), self.command_item('late', 'npm test', 2))
+        self.assertEqual([(row['id'], row['title'], row['is_error'], row['note']) for row in rows], [('late', 'npm test', True, 'exit 2')])
+        self.assertIn('output of npm test', tools.lookup(config, 'late')['detail'])
+
+    def test_codex_patch_script_is_named_for_the_patch_and_keeps_its_input(self):
+        script = 'tools.apply_patch("*** Begin Patch\\n*** Update File: a.py\\n*** End Patch")'
+        rows, config = self.codex_chat(
+            {'type': 'custom_tool_call', 'call_id': 'script', 'name': 'exec', 'input': script},
+            {'type': 'item_completed', 'item': {'type': 'FileChange', 'id': 'item-1', 'status': 'completed', 'changes': {'a.py': {}}}},
+            {'type': 'item_completed', 'item': {'type': 'FileChange', 'id': 'item-2', 'status': 'completed', 'changes': {'b.py': {}}}},
+            {'type': 'custom_tool_call_output', 'call_id': 'script', 'output': 'Script completed'})
+        self.assertEqual([(row['name'], row['title']) for row in rows], [('apply_patch', 'a.py, b.py')])
+        self.assertIn('*** Update File: a.py', tools.lookup(config, 'script')['detail'])
+
+    def test_codex_output_pictures_are_counted_and_an_encrypted_message_is_no_title(self):
+        rows, config = self.codex_chat(
+            {'type': 'custom_tool_call', 'call_id': 'look', 'name': 'exec', 'input': 'view()'},
+            {'type': 'custom_tool_call_output', 'call_id': 'look', 'output': [
+                {'type': 'input_image', 'image_url': 'data:image/png;base64,' + base64.b64encode(b'picture').decode()}]},
+            {'type': 'function_call', 'call_id': 'send', 'name': 'send_message',
+             'arguments': json.dumps({'message': 'gAAAAABciphertext', 'target': '/root/check_files'})})
+        self.assertEqual(rows[0]['images'], 1)
+        self.assertEqual(tools.image(config, 'look', 0), ('image/png', b'picture'))
+        self.assertEqual(rows[1]['title'], '/root/check_files')
+
+    def test_claude_result_note_says_refused_or_background(self):
+        for extra, note in (({'toolDenialKind': 'user-rejected'}, 'You said no'),
+                            ({'toolUseResult': {'backgroundTaskId': 'b1'}}, 'Background')):
+            with self.subTest(note=note):
+                messages = []
+                for index, record in enumerate((
+                        {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+                            {'type': 'tool_use', 'id': 'call-1', 'name': 'Bash', 'input': {'command': 'sleep 9'}}]}},
+                        {'type': 'user', **extra, 'message': {'role': 'user', 'content': [
+                            {'type': 'tool_result', 'tool_use_id': 'call-1', 'content': 'text'}]}})):
+                    agents.claude_consume(messages, index, record, lambda value: value)
+                self.assertEqual(messages[0]['tool']['note'], note)
+
     def test_multiedit_write_search_and_other_input(self):
         result = tools.build({'name': 'MultiEdit', 'input': {'file_path': 'a', 'edits': [
             {'old_string': 'one', 'new_string': 'two'}, {'old_string': '', 'new_string': 'three'}]}})

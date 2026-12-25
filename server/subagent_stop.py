@@ -923,6 +923,8 @@ def stop(entry, agent_id, run=subprocess.run, sleep=time.sleep, clock=time.time,
             subagents._path(entry, agent_id)  # Preserve validation and unavailable errors.
         if agent is None or agent['state'] != 'running':
             raise StopError(f'That {noun} is not running.')
+        if agent.get('can_stop') is False:
+            raise StopError('This agent belongs to a workflow. Stop the workflow in the terminal.')
         target = task_target(entry, agent, is_task)
         waiting = not is_task and 'waiting' in agent
 

@@ -2194,34 +2194,6 @@ def pane_write(body=None, *, bind=False):
             LOCKED_ENTRIES.reset(token)
 
 
-CODEX_COMMAND = re.compile(r'\bcmd\s*:\s*("(?:[^"\\]|\\.)*")')
-QUIET_CALLS = {'wait', 'sleep'}
-
-
-def codex_action_lines(payload):
-    """One short line per command or tool call in a Codex response item."""
-    name = payload.get('name') or 'tool'
-    raw = payload.get('input') if payload.get('type') == 'custom_tool_call' else payload.get('arguments')
-    if not isinstance(raw, str):
-        return ['Ran a script' if name == 'exec' else name]
-    commands = []
-    for found in CODEX_COMMAND.findall(raw):
-        try:
-            commands.append(json.loads(found))
-        except ValueError:
-            continue
-    if not commands and payload.get('type') == 'function_call':
-        try:
-            arguments = json.loads(raw)
-            commands = [arguments.get('cmd') or arguments.get('command')] if isinstance(arguments, dict) else []
-        except ValueError:
-            pass
-    commands = [command for command in commands if isinstance(command, str) and command.strip()]
-    if commands:
-        return ['Ran ' + command.strip().split('\n')[0] for command in commands]
-    return [] if name in QUIET_CALLS else ['Ran a script' if name == 'exec' else name]
-
-
 # The Factory view reads each agent tab's latest tool calls with the agent's own transcript parser (factory.py).
 FACTORY_READERS = {
     'claude': (lambda: {'messages': []},
@@ -2355,12 +2327,14 @@ def codex_consume(state, index, entry, *, offset=None):
         messages.append(activity.notice(index, entry.get('timestamp'), 'Turn ' + str(payload.get('reason') or 'aborted') + '.'))
         return
     if entry.get('type') == 'response_item' and kind in ('custom_tool_call', 'function_call'):
-        lines = codex_action_lines(payload)
-        item = activity.action(f'{index}.0', entry.get('timestamp'), '; '.join(lines))
-        item['tool'] = tool_details.summary(payload)
+        tool = tool_details.summary(payload)
         if entry.get('timestamp'):
-            item['tool']['started'] = entry['timestamp']
-        messages.append(item)
+            tool['started'] = entry['timestamp']
+        messages.append(dict(activity.action(f'{index}.0', entry.get('timestamp'), tool_details.chat_line(tool)), tool=tool))
+        return
+    if entry.get('type') == 'event_msg' and kind == 'item_completed':
+        if tool := tool_details.mark_item(messages, payload.get('item') or {}):
+            messages.append(dict(activity.action(f'{index}.0', entry.get('timestamp'), tool_details.chat_line(tool)), tool=tool))
         return
     if entry.get('type') == 'response_item' and kind in ('function_call_output', 'custom_tool_call_output'):
         tool_details.mark_result(messages, payload.get('call_id'), payload, time=entry.get('timestamp'))

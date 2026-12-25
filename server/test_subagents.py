@@ -311,7 +311,7 @@ class SubagentTests(unittest.TestCase):
         self.assertEqual(first, snapshot)
         self.assertEqual(second['prompt'], 'Late prompt')
         self.assertIn('dropped', second['tool_ids'])
-        self.assertIs(second['_results']['dropped'], False)
+        self.assertEqual(second['_results']['dropped'], {'is_error': False})
         self.assertEqual([(step['title'], step['status'], step['is_error'])
                           for step in second['steps'] if step['kind'] == 'tool'], [
             ('first command', 'pending', False),
@@ -862,6 +862,46 @@ class SubagentTests(unittest.TestCase):
             with patch.object(server, 'choose', return_value=self.config):
                 handler.do_GET()
             handler.respond.assert_called_once_with(503, {'error': 'The conversation is currently unavailable.'})
+
+    def run_of(self, name, agents, done=(), *, ended=False):
+        """A workflow run, with its end file when it is over."""
+        run = self.folder / 'workflows' / name
+        run.mkdir(parents=True)
+        self.write(run / 'journal.jsonl', [{'type': 'launched'}, *({'type': 'started', 'agentId': identifier} for identifier in agents),
+                                           *({'type': 'result', 'agentId': identifier} for identifier in done)])
+        os.utime(run / 'journal.jsonl', (self.now - 10, self.now - 10))
+        for identifier in agents:
+            self.agent(identifier).rename(run / f'agent-{identifier}.jsonl')
+        if ended:
+            (self.main.with_suffix('') / 'workflows').mkdir(exist_ok=True)
+            (self.main.with_suffix('') / 'workflows' / f'{name}.json').write_text('{}')
+
+    def test_only_live_runs_are_listed_and_every_run_opens(self):
+        self.run_of('wf_1', ['one', 'two'], done=['one'])
+        self.run_of('wf_2', ['three'])
+        self.run_of('wf_3', ['over'], done=['over'], ended=True)
+        entries = {entry['id']: entry for entry in subagents.listing(self.config)['agents']}
+        self.assertEqual({identifier: entry['state'] for identifier, entry in entries.items()},
+                         {'one': 'finished', 'two': 'running', 'three': 'running'})
+        self.assertFalse(any(entry['can_stop'] for entry in entries.values()))
+        for identifier in ('one', 'three'):
+            self.assertEqual(subagents.detail(self.config, identifier)['prompt'], 'Check the files')
+            self.assertIn('/work/a.py', subagents.tool(self.config, identifier, 'read-1')['detail'])
+        with self.assertRaises(ValueError):
+            subagents.detail(self.config, 'over')
+        # A run from before this Claude process started is over, also without an end file.
+        journal = self.folder / 'workflows' / 'wf_2' / 'journal.jsonl'
+        os.utime(journal, (self.now - 900, self.now - 900))
+        self.assertNotIn('three', [entry['id'] for entry in subagents.listing(self.config)['agents']])
+
+    def test_a_large_run_leaves_the_ordinary_agents_and_the_stop_keys_alone(self):
+        self.agent('plain', meta={'description': 'Plain', 'agentType': 'Explore'})
+        before = subagents.bar_candidates(self.config)
+        self.run_of('wf_1', [f'flow-{index}' for index in range(50)])
+        agents = subagents.listing(self.config)['agents']
+        self.assertEqual(len(agents), 51)
+        self.assertTrue(next(entry for entry in agents if entry['id'] == 'plain').get('can_stop', True))
+        self.assertEqual(subagents.bar_candidates(self.config), before)
 
 
 class ProcessTasksTests(unittest.TestCase):

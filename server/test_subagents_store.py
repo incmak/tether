@@ -116,11 +116,12 @@ class SubagentStoreTests(unittest.TestCase):
             {'_offset': True}, {'_offset': -1}, {'tokens': True}, {'model': 123},
             {'started': []}, {'ended': True}, {'prompt': {}}, {'report': []},
             {'tools': -1}, {'_has_prompt': 1}, {'_assistant': 0}, {'steps_cut': 1},
-            {'tool_ids': [1]}, {'_results': {'read-1': 1}}, {'extra': None},
+            {'tool_ids': [1]}, {'_results': {'read-1': True}}, {'_results': {'read-1': {'is_error': False, 'note': 1}}}, {'extra': None},
             {'steps': [{'kind': 'text', 'text': 1}]},
             {'steps': [{'kind': 'text', 'text': ''}] * 401},
             {'steps': [dict(payload['steps'][1], is_error=0)]},
             {'steps': [dict(payload['steps'][1], description=None)]},
+            {'steps': [dict(payload['steps'][1], note=1)]},
         ):
             with self.subTest(fields=list(fields)):
                 invalid = zlib.compress(json.dumps(dict(payload, **fields)).encode())
