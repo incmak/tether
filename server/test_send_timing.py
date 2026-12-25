@@ -153,6 +153,19 @@ class HeaderTests(MessageHandler, unittest.TestCase):
             self.post('key', key='Enter')
             self.assertFalse(self.sending())
 
+    def test_one_send_id_types_once(self):
+        """B1743: the page sends again with the same id; a late first request must not type the message twice."""
+        statuses = []
+        with patch.object(send_timing, '_open_sends', {}), patch.object(send_timing, '_entered', deque()), \
+                patch.object(send_timing, '_open_ids', set()), patch.object(server, 'send_text') as send:
+            send.side_effect = lambda *a, **k: (statuses.append(self.post('message', message='test', send='a')[0])
+                                                if not statuses else None, send_timing.entered(), 'submitted')[-1]
+            self.assertEqual(self.post('message', message='test', send='a')[0], 200)
+            status, _, body = self.post('message', message='test', send='a')
+        self.assertEqual(statuses, [503])  # while the first is open
+        self.assertEqual((status, body['code']), (503, 'delivery-unconfirmed'))  # after its Enter
+        send.assert_called_once()
+
     def test_a_check_reads_which_sends_may_have_reached_the_agent(self):
         """B1659: the page that lost the reply must not say "Not sent" after an Enter, also when no record follows."""
         uncertain = terminal_input.DeliveryUncertain

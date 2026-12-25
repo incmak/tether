@@ -3719,9 +3719,16 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
 
 def finish_send():
     """B1688: a restart that lands between the paste and Enter leaves the text unsent in the tab's input box. Wait for the
-    send in progress, and keep the lock so that no other send starts before the process ends."""
-    if SEND_LOCK.acquire(timeout=SEND_FINISH):
+    open sends, also the ones that wait for the lock (B1743), and keep the lock so that no other send starts before the
+    process ends. Then hand the list of entered sends to the next server."""
+    deadline = time.monotonic() + SEND_FINISH
+    send_timing.wait_idle(SEND_FINISH)
+    if SEND_LOCK.acquire(timeout=max(0, deadline - time.monotonic())):
         review_links.finish_deliveries(2)
+        try:
+            send_timing.save(paths.ENTERED_SENDS)
+        except OSError as exc:
+            logging.getLogger(__name__).warning('Could not save the entered sends: %s', exc)
 
 
 def _task_stop_notice(config, task, body):
@@ -5814,7 +5821,10 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise ValueError('Invalid request.')
             if self.path == '/mobile/api/message':
-                send_timing.open_send(body.get('session'), body.get('send'))
+                if not send_timing.open_send(body.get('session'), body.get('send')):
+                    self.respond(503, {'error': 'Tether already has this message.', 'draft': False,
+                                       'code': 'delivery-unconfirmed'})
+                    return
             if answer_gate.handles(self.path, body) and (refused := answer_gate.refusal(self, body, path=self.path)):
                 self.respond(*refused)
                 return
@@ -7501,6 +7511,7 @@ if __name__ == '__main__':
     # Staging copies that a stopped delete left can hold private words.
     command_history.clear_leftovers()
     _load_startup_receipts()
+    send_timing.load(paths.ENTERED_SENDS)
     import agy_hooks
     try:
         agy_hooks.cleanup_stale()
@@ -7570,10 +7581,14 @@ if __name__ == '__main__':
     atexit.register(watch_runner.stop)
 
     def stop_sends():
+        started = time.monotonic()
+        http.socket.close()  # a new request fails at once, and the page sends its message again (B1743)
         watch_runner.stop()  # first: its thread can wait for the lock that finish_send keeps
+        watched = time.monotonic() - started
         finish_send()
         if v2_mount:
             v2_mount.stop()
+        print(f'Stop: watches {watched:.1f} s, all sends done at {time.monotonic() - started:.1f} s', flush=True)
 
     parser_store.install_sigterm_flush((coordinator.FEED.parser_store, REVIEW_PARSERS), cleanup=stop_sends)
     watch_runner.start()

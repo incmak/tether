@@ -56,6 +56,7 @@ CONFIG = Path(os.environ.get('MOBILE_TMUX_CONFIG') or HOME / '.config/mobile-tmu
 CALLS_CONFIG = CONFIG / 'calls' / 'briskbot.json'
 ATTENTION = Path(os.environ.get('TETHER_ATTENTION') or CACHE / 'attention.json')  # Attention mode asks (attention.py)
 ASK_RESERVATIONS = Path(os.environ.get('TETHER_ASK_RESERVATIONS') or CONFIG / 'ask-reservations.json')
+ENTERED_SENDS = Path(os.environ.get('TETHER_ENTERED_SENDS') or CONFIG / 'entered-sends.json')
 URGENT_CALLS = Path(os.environ.get('TETHER_URGENT_CALLS') or CACHE / 'urgent-calls.json')  # urgent call planner (urgent_call.py)
 URGENT_CALL_SETTINGS = Path(os.environ.get('TETHER_URGENT_CALL_SETTINGS') or CACHE / 'urgent-call-settings.json')
 CALL_PIN = Path(os.environ.get('TETHER_CALL_PIN') or CACHE / 'call-pin.json')

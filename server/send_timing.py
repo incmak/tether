@@ -3,6 +3,9 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from functools import wraps
+import json
+import os
+from pathlib import Path
 import sys
 import threading
 import time
@@ -21,6 +24,10 @@ _open_sends = {}  # pane -> [open sends, monotonic time when the last one ended]
 ENTERED_MAX = 1000
 _entered = deque()  # (pane, id, wall time)
 _entered_since = time.time()  # the list is complete for sends after this time
+_open_ids = set()  # (pane, id) of the open sends: a page sends a message again with the same id after a restart (B1743)
+# B1743: a clean stop hands the list to the next server, so a page can prove that a send never reached Enter. An older
+# file could miss sends that another server typed in between.
+CARRY_MAX_AGE = 300
 
 
 class _RequestTiming:
@@ -65,18 +72,25 @@ def timed_post(post):
 
 
 def open_send(pane, send_id=None):
-    """Count this message request as an open send to `pane` until the request ends. send_id: the page's id for it."""
+    """Count this message request as an open send to `pane` until the request ends. send_id: the page's id for it.
+    False: a request with this id is open or reached Enter, so this one must not type."""
     timing = _request.get()
     if timing is None or timing.pane is not None or not isinstance(pane, str):
-        return
+        return True
+    if not (isinstance(send_id, str) and 0 < len(send_id) <= 64):
+        send_id = None
     with _sends_lock:
+        if send_id is not None and ((pane, send_id) in _open_ids
+                                    or any(entry[:2] == (pane, send_id) for entry in _entered)):
+            return False
         now = time.monotonic()
         for other in [key for key, (count, ended) in _open_sends.items() if not count and now - ended >= SEND_SETTLE]:
             del _open_sends[other]
         _open_sends.setdefault(pane, [0, now])[0] += 1
-    timing.pane = pane
-    if isinstance(send_id, str) and 0 < len(send_id) <= 64:
-        timing.send_id = send_id
+        if send_id is not None:
+            _open_ids.add((pane, send_id))
+    timing.pane, timing.send_id = pane, send_id
+    return True
 
 
 def entered():
@@ -98,6 +112,44 @@ def _close_send(timing):
         entry = _open_sends[timing.pane]
         entry[0] -= 1
         entry[1] = time.monotonic()
+        _open_ids.discard((timing.pane, timing.send_id))
+
+
+def wait_idle(timeout):
+    """Wait until no send request is open."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with _sends_lock:
+            if not any(count for count, _ in _open_sends.values()):
+                return
+        time.sleep(.02)
+
+
+def save(path):
+    """Keep the list of entered sends for the next server. The caller holds the send lock, so no Enter can follow."""
+    with _sends_lock:
+        data = {'saved': time.time(), 'since': _entered_since, 'entered': list(_entered)}
+    path = Path(path)
+    temporary = path.with_name(path.name + '.tmp')
+    temporary.write_text(json.dumps(data))
+    os.replace(temporary, path)
+
+
+def load(path):
+    """Take over the list of the server before, once. Without it the list starts now."""
+    global _entered_since
+    try:
+        data = json.loads(Path(path).read_text())
+        os.unlink(path)  # first: after a crash this list would miss this server's sends
+        if not 0 <= time.time() - data['saved'] <= CARRY_MAX_AGE:
+            return
+        entries = [(str(pane), str(send_id), float(at)) for pane, send_id, at in data['entered']]
+        since = float(data['since'])
+    except (OSError, ValueError, TypeError, KeyError):
+        return
+    with _sends_lock:
+        _entered.extendleft(reversed(entries))
+        _entered_since = since
 
 
 def sending(pane):
