@@ -19,6 +19,7 @@ import unicodedata
 
 import auth
 import claude_hooks
+import file_cache
 import paths
 import procinfo
 
@@ -50,12 +51,16 @@ TOKEN = re.compile(r'[a-zA-Z0-9_-]{20,100}')
 LOG = logging.getLogger(__name__)
 
 
+def _install_file(path):
+    return json.loads(path.read_text())
+
+
 def install_settings():
     target = Path(os.environ.get('TETHER_INSTALL_STATE') or paths.HOME / '.config/tether/install.json')
     try:
-        saved = json.loads(target.read_text())
+        saved = file_cache.read(target, _install_file)
         options = saved.get('options') if isinstance(saved, dict) else None
-        return options if isinstance(options, dict) else {}
+        return dict(options) if isinstance(options, dict) else {}
     except (OSError, ValueError):
         return {}
 

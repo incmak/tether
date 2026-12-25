@@ -37,6 +37,7 @@ import codex_messages
 import codex_queue
 import continuations
 import coordinator
+import file_cache
 import injected_prompts
 import pane_icons
 import parser_store
@@ -2356,19 +2357,32 @@ _CODEX_CWD = re.compile(rb'"type":"turn_context","payload":\{.*?' + _JSON_CWD)
 def claude_cwd(entry):
     """Where a Claude or Antigravity session is working now: its transcript records the folder, which changes as it moves around."""
     try:
-        with open(entry['transcript'], 'rb') as handle:
-            size = handle.seek(0, 2)
-            window = 131072
-            pattern = _AGY_CWD if entry.get('agent') == 'antigravity' else _JSON_CWD
-            while True:  # a long run of tool output can push the last folder record far from the end: widen until found
-                handle.seek(max(0, size - window))
-                found = re.findall(pattern, handle.read())
-                if found or window >= size or window >= 33554432:
-                    break
-                window *= 4
-        return json.loads('"' + found[-1].decode('utf-8', 'ignore') + '"') if found else None
+        return file_cache.read(entry['transcript'],
+                               _antigravity_folder if entry.get('agent') == 'antigravity' else _claude_folder)
     except (OSError, KeyError, ValueError):
         return None
+
+
+def _claude_folder(transcript):
+    return _last_folder(transcript, _JSON_CWD)
+
+
+def _antigravity_folder(transcript):
+    return _last_folder(transcript, _AGY_CWD)
+
+
+def _last_folder(transcript, pattern):
+    """The last folder that the transcript records."""
+    with open(transcript, 'rb') as handle:
+        size = handle.seek(0, 2)
+        window = 131072
+        while True:  # a long run of tool output can push the last folder record far from the end: widen until found
+            handle.seek(max(0, size - window))
+            found = re.findall(pattern, handle.read())
+            if found or window >= size or window >= 33554432:
+                break
+            window *= 4
+    return json.loads('"' + found[-1].decode('utf-8', 'ignore') + '"') if found else None
 
 
 def codex_cwd(entry):

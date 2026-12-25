@@ -201,16 +201,22 @@ def update_prompt_resolution(state, data, event, agent, now):
         state['resolved'] = sorted(resolved, key=lambda item: item['at'])[-32:]
 
 
+def _state_file(path):
+    """One hook state file. Read through file_cache: do not change what this returns."""
+    return json.loads(path.read_text())
+
+
 def prompt_resolution(entry):
     """Read evidence of Claude hook activity and completed requests."""
     session = entry.get('thread')
     missing = (), float('-inf'), None
     if entry.get('agent') != 'claude' or entry.get('ambiguous') or not valid_session(session):
         return missing
+    import file_cache
     import paths
 
     try:
-        state = json.loads((paths.CACHE / 'hooks' / (session + '.json')).read_text())
+        state = file_cache.read(paths.CACHE / 'hooks' / (session + '.json'), _state_file)
         if state.get('session_id') != session or state.get('agent', 'claude') != 'claude':
             return missing
         resolved = [item for item in state.get('resolved', []) if isinstance(item, dict)
@@ -911,10 +917,11 @@ def crons(config, now=None, *, strict=False):
     """The session's cron jobs for the tab list, from the last Stop hook; [] when unknown or ended."""
     if config.get('agent') != 'claude' or config.get('ambiguous') or not valid_session(config.get('thread')):
         return []
+    import file_cache
     import paths
     import session_crons
     try:
-        state = json.loads((paths.CACHE / 'hooks' / (config['thread'] + '.json')).read_text())
+        state = file_cache.read(paths.CACHE / 'hooks' / (config['thread'] + '.json'), _state_file)
         if state.get('session_id') != config['thread'] or state.get('ended'):
             return []
         return session_crons.summary(state.get('session_crons'), time.time() if now is None else now)
