@@ -769,7 +769,8 @@ def close(entry, run=subprocess.run, sleep=time.sleep):
 def open_picker(entry, run=subprocess.run, sleep=time.sleep):
     """Open the model picker. A Codex tab in Plan mode is marked in entry['codex_plan_mode']."""
     from terminal_input import (CODEX_PLAN_MODE, PROMPT_MARKERS, DraftError, _captured_draft, antigravity_command_screen_ready,
-                                codex_frame_state, codex_input_box, codex_verified_capture, draft_present, empty_prompt,
+                                codex_frame_state, codex_input_box, codex_verified_capture, codex_without_context,
+                                draft_present, empty_prompt,
                                 live_status, verify)
     verify(entry, run)
     close(entry, run, sleep)  # a picker left open by an earlier attempt would look like an unsent draft
@@ -787,7 +788,8 @@ def open_picker(entry, run=subprocess.run, sleep=time.sleep):
             raise PickerError('Could not verify the Codex input box. Check the terminal view.')
         if draft_present(_captured_draft(entry, run, styled, read_only=False, verified_box=True, pane_width=width)):
             raise DraftError('There is an unsent draft in the agent input. Clear it, then send again.')
-        entry['codex_plan_mode'] = any(CODEX_PLAN_MODE.search(line.rstrip()) for line in lines[start + 1:])
+        entry['codex_plan_mode'] = any(CODEX_PLAN_MODE.search(codex_without_context(line.rstrip()))
+                                      for line in lines[start + 1:])
 
     def command_ready(text, width=None):
         lines = text.splitlines()

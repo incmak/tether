@@ -99,6 +99,8 @@ def fingerprints():
                                                    'codex_0.180.0_draft',
                                                    # B1669's drafts with no hint row: test_codex_no_hint checks them.
                                                    'codex_0.177.3_no_hint', 'codex_0.180.0_no_hint',
+                                                   # B1692's screens with an empty status line: test_codex_empty_status checks them.
+                                                   'codex_0.177.3_empty_status', 'codex_0.180.0_empty_status',
                                                    # B1364's captures of a message held during startup:
                                                    # test_codex_startup and
                                                    # test_codex_01773_picture_draft check them.
