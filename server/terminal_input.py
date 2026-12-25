@@ -5790,13 +5790,10 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
         styled = capture(entry, run, styled=True, join_wrapped=True)
     else:
         styled = capture(entry, run, styled=True)
-    draft = _captured_draft(entry, run, styled, read_only=read_only, verified_box=verified_box, raw_codex=raw_codex,
-                            busy_ok=busy_ok, _size_retry=_size_retry, width=width, exact_codex_wrap=exact_codex_wrap,
-                            known_box=_known_box, idle_facts=_idle_facts, pane_width=pane_width, cursor=cursor,
-                            menu=_blank_hint)
-    if agent == 'claude' and isinstance(draft, _DraftRows):
-        draft.stash_waits = _claude_stash_waits(ANSI_SGR.sub('', OSC.sub('', styled)))
-    return draft
+    return _captured_draft(entry, run, styled, read_only=read_only, verified_box=verified_box, raw_codex=raw_codex,
+                           busy_ok=busy_ok, _size_retry=_size_retry, width=width, exact_codex_wrap=exact_codex_wrap,
+                           known_box=_known_box, idle_facts=_idle_facts, pane_width=pane_width, cursor=cursor,
+                           menu=_blank_hint)
 
 
 def _input_draft_complete(agent, rows):
@@ -6017,6 +6014,8 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
                               scroll_margin=scroll_margin, agent=agent, shell=shell)
     rows.blank_rows = agent == 'codex' and codex_blank_only(lines, start, end)
     rows.pane_width = pane_width
+    if agent == 'claude':
+        rows.stash_waits = _claude_stash_waits(lines[end + 1:])  # This capture's footer, also after a resize.
     if agent == 'codex' and frame and complete:
         last = next(index for index in range(len(lines) - 1, -1, -1) if lines[index].strip())
         rows.codex_status = lines[end + 1:last]
@@ -8127,12 +8126,12 @@ SEND_BUDGET = 8.5
 STASH_ENTER_WAIT = 3
 
 
-def _claude_stash_waits(screen):
+def _claude_stash_waits(footer_rows):
     """True when Claude's footer says that a stashed draft waits (2.1.358, B1690). Claude brings it back after the next
     submit, also a stash that the user made or that a restarted Tether left behind."""
-    rows = screen.split('\n')
-    rules = [index for index, row in enumerate(rows) if row.startswith('──')]
-    return bool(rules) and any(row.rstrip().endswith('draft stashed') for row in rows[rules[-1] + 1:])
+    return any(OSC.sub('', row).rstrip().endswith('draft stashed') for row in footer_rows)
+
+
 # Agents whose input box is polled around Enter (live-tested in B826). Antigravity slash commands keep the fixed
 # waits and read once before and after each Enter (antigravity_command_submit).
 ENTER_POLL = ('claude', 'codex')
@@ -8779,8 +8778,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 if stash_waits:
                     # The box cannot tell a swallowed Enter from a slow Claude, and a second Enter would submit the
                     # draft that Claude restores (B1690). Only the transcript settles it.
-                    confirm(allow_queue=True)
-                    return confirmed()
+                    return confirmed(confirm(allow_queue=True))
                 if attempt == 3 or codex_command:
                     break
                 verify(entry, run)

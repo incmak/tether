@@ -1854,11 +1854,28 @@ class SubmitTimingTests(unittest.TestCase):
                         return self.run_tmux(command, **kwargs)
 
                     if received:
-                        terminal.submit(self.entry, self.message, run, expected_restore=stash)
+                        self.assertEqual(terminal.submit(self.entry, self.message, run, expected_restore=stash),
+                                         'submitted')
                     else:
                         with self.assertRaises(terminal.DeliveryUncertain):
                             terminal.submit(self.entry, self.message, run, expected_restore=stash)
                     self.assertEqual(len(self.enters), 1)
+
+    def test_a_stash_send_reports_a_message_that_claude_queued(self):
+        self.reset_pane('claude')
+        self.swallow = 1
+        self.receipt_log('claude')
+
+        def run(command, **kwargs):
+            if command[1] == 'send-keys':
+                stamp = datetime.fromtimestamp(terminal.time.time() + .01, timezone.utc).isoformat()
+                record = {'type': 'queue-operation', 'operation': 'enqueue', 'timestamp': stamp,
+                          'sessionId': self.entry['thread'], 'content': self.message}
+                with open(self.entry['transcript'], 'a') as stream:
+                    stream.write(json.dumps(record) + '\n')
+            return self.run_tmux(command, **kwargs)
+
+        self.assertEqual(terminal.submit(self.entry, self.message, run, expected_restore='my question'), 'queued')
 
     def test_an_ignored_enter_is_retried_without_a_stash(self):
         self.reset_pane('claude')

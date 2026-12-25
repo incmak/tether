@@ -36,8 +36,9 @@ class ClaudeStashLabelTests(unittest.TestCase):
         waiting = set()
         for path in fixtures.rglob('*.ansi'):
             if 'claude' in str(path.relative_to(fixtures)):
-                styled = path.read_text(errors='replace')
-                if terminal._claude_stash_waits(terminal.ANSI_SGR.sub('', terminal.OSC.sub('', styled))):
+                rows = terminal.ANSI_SGR.sub('', path.read_text(errors='replace')).split('\n')
+                rules = [index for index, row in enumerate(rows) if row.startswith('──')]
+                if rules and terminal._claude_stash_waits(rows[rules[-1] + 1:]):
                     waiting.add(path.relative_to(fixtures).as_posix())
         self.assertEqual(waiting, {'claude_2.1.358_stash/hidden-stash-120.ansi', 'claude_2.1.358_stash/stashed-40.ansi'})
 
@@ -48,6 +49,13 @@ class ClaudeStashLabelTests(unittest.TestCase):
             with self.subTest(name=name), patch.object(terminal, 'capture', return_value=screen):
                 draft = terminal.prompt_draft(entry)
                 self.assertEqual((any(draft), draft.stash_waits), (False, True))
+
+    def test_the_label_survives_a_pane_that_tether_resizes_first(self):
+        screen = (Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash' / 'hidden-stash-120.ansi').read_text()
+        with patch.object(terminal, 'capture', side_effect=['too small\n', screen]), \
+                patch.object(terminal, 'small_pane_reason', return_value='The pane is too small.'), \
+                patch.object(terminal.window_size, 'apply'), patch.object(terminal.time, 'sleep'):
+            self.assertTrue(terminal.prompt_draft({'id': '%1', 'agent': 'claude'}).stash_waits)
 
 
 class ReviewDraftTests(unittest.TestCase):
