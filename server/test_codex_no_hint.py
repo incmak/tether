@@ -81,6 +81,10 @@ TALL = {
     'fill-tall-60': (numbered('line', 45), 'fill-empty-60', (10, 38)),
 }
 
+# A pane so short, or a draft so tall, that the status takes both footer rows down to the last one (B1728). In
+# `short-status` the empty box cut its one status row. In `tall-status` it showed both.
+TWO_ROW_STATUS = {'short-status-60': numbered('row', 1), 'tall-status-60': numbered('row', 21)}
+
 # The empty box before each 60-column draft with a picture: its status rows must be the same.
 IDLE_60 = {name: 'picture-empty-60' for name in [*PICTURES, 'picture-wrap-60'] if name.endswith('-60')}
 IDLE_60.update({'picture-status-60': 'picture-status-empty-60', 'picture-warning-60': 'picture-status-empty-60',
@@ -97,6 +101,8 @@ def width_of(name):
 
 
 def idle(version, name):
+    if name in TWO_ROW_STATUS:
+        return load(version, name.replace('-60', '-empty-60'))
     if name in TALL:
         return load(version, TALL[name][1])
     if name.startswith('fill-'):
@@ -209,6 +215,42 @@ class CodexNoHintTest(unittest.TestCase):
             terminal_input.submit(dict(CODEX, agent_version=version), message or MESSAGES[name], run)
         self.assertTrue(run.pasted)
         self.assertNotIn('Enter', run.keys)
+
+    def test_a_status_on_both_footer_rows_gets_one_enter(self):
+        for version, name, screen, width in each(TWO_ROW_STATUS):
+            with self.subTest(version=version, name=name):
+                self.assertNotEqual(plain(screen)[-1], '')
+                run = Screen(idle(version, name), width, screen)
+                terminal_input.submit(dict(CODEX, agent_version=version), TWO_ROW_STATUS[name], run)
+                self.assertEqual(run.keys.count('Enter'), 1, run.keys)
+
+    def test_a_hint_on_the_last_footer_row_is_refused(self):
+        for version, name, screen, _ in each(TWO_ROW_STATUS):
+            rows = screen.rstrip('\n').split('\n')
+            cut = plain(load(version, 'short-status-empty-60'))[-2]
+            self.assertTrue(cut.endswith('…'))
+            for hint in ('  Paste pending.', '  ctrl+c again to quit', '  reverse-i-search: '):
+                for label, status in (('cut', cut), ('whole first row', rows[-2])):
+                    with self.subTest(version=version, name=name, hint=hint, status=label):
+                        self.refuse(version, name, '\n'.join([*rows[:-2], status, hint, '']), TWO_ROW_STATUS[name])
+            with self.subTest(version=version, name=name, status='changed'):
+                self.refuse(version, name, screen.replace('probe-1 default', 'probe-2 default'), TWO_ROW_STATUS[name])
+
+    def test_two_footer_rows_need_the_status_of_the_empty_box(self):
+        whole, cut = ['  a · b · c · d'], ['  a · b · c…']
+        for label, below, idle_status, accepted in (
+                ('past the cut', ['  a · b ·', '  c · d'], cut, True),
+                ('cut inside a word', ['  a · bb', 'bbbbbb · d'], ['  a · bbbbb…'], True),
+                ('the first row holds all the cut showed', ['  a · b · c', 'ontinued'], cut, False),
+                ('not past the cut', ['  a · b · c · d', '  Paste pending.'], cut, False),
+                ('another text', ['  a · b ·', '  Paste pending.'], cut, False),
+                ('the empty box showed it all', ['  a · b · c · d', '  Paste pending.'], whole, False),
+                ('the two rows of the empty box', ['  a · b ·', '  c · d'], ['  a · b ·', '  c · d'], True),
+                ('one of its two rows changed', ['  a · b ·', '  Paste pending.'], ['  a · b ·', '  c · d'], False),
+                ('blank last row', ['  a · b ·', ''], cut, False), ('one row', ['  a · b · c · d'], cut, False),
+                ('no empty box', ['  a · b ·', '  c · d'], None, False)):
+            with self.subTest(label):
+                self.assertEqual(terminal_input._codex_status_wrapped(below, idle_status), accepted)
 
     def test_each_real_draft_gets_one_enter(self):
         for version, name, screen, width in each():
@@ -575,9 +617,10 @@ class CodexNoHintTest(unittest.TestCase):
                 self.assertNotIn('Enter', run.keys)
 
     def test_only_a_picture_leaves_out_the_hint_row(self):
-        for version, name, screen, _ in each(['one-row-120', 'one-row-60', 'wrapped-status-60']):
+        for version, name, screen, _ in each(['one-row-120', 'one-row-60']):
             with self.subTest(version=version, name=name):
                 self.refuse(version, name, screen[:-1])
+        # Except a status of two rows: it takes the hint row too, and is then the status of the empty box (B1728).
 
     def test_a_typed_label_is_not_read_as_a_picture(self):
         for version, name, screen, width in each(['picture-text-120']):

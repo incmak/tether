@@ -5628,7 +5628,8 @@ def _codex_status_block(lines, start, end, idle_status):
     send started from. A tall draft leaves one footer row or none (B1685, _codex_composer_full). A hint takes one row
     before the status gets any (FooterLayout::allocate), so when that row is the status there is no hint. The caller
     checks that it is. No row at all is an empty list, and only the filled box can show that. "Paste pending." has no
-    row there either, so a picture is refused."""
+    row there either, so a picture is refused. A short pane can give the status two rows down to the last one, although
+    the empty box cut it to one (B1728, _codex_status_wrapped)."""
     below = lines[end + 1:]
     picture = re.search(r'\[Image\s+#\d+\]', ' '.join(row.strip() for row in lines[start:end]))
     if _codex_composer_full(lines, start) and (
@@ -5636,7 +5637,22 @@ def _codex_status_block(lines, start, end, idle_status):
         return below
     if below and not below[-1].strip():
         return below[:-1] or None
-    return below if below == idle_status and picture else None
+    return below if below == idle_status and picture or _codex_status_wrapped(below, idle_status) else None
+
+
+def _codex_status_wrapped(below, idle_status):
+    """True when these two or more rows down to the last row of the screen are all status. A hint leaves the status one
+    row less (FooterLayout::allocate), so it cannot stand below the rows of the empty box, or below text that this box
+    cut off. Either the rows are the empty box's status rows, or that box cut its one row with "…" and these rows go on
+    past the cut with the same text. Codex wraps at a word or inside a long one, so blanks are not compared."""
+    if len(below) < 2 or not idle_status or not below[-1].strip():
+        return False
+    if len(idle_status) > 1:
+        return below == idle_status
+    cut = ''.join(idle_status[0].split())
+    rows = [''.join(row.split()) for row in below]
+    return (cut.endswith('…') and len(cut) - 1 > len(rows[0])
+            and ''.join(rows).startswith(cut[:-1]))
 
 
 def _codex_context_alone(rows, width):
