@@ -164,7 +164,7 @@ def copy_answer(entry, shown, run=subprocess.run, sleep=time.sleep, capture=None
                 if ours:
                     answer = answer or read.stdout.strip('\n')[:MAX_ANSWER]
                     # Remove only the buffers this key made. The user's own buffers stay.
-                    run([paths.TMUX, 'delete-buffer', '-b', name], check=False, capture_output=True, timeout=5)
+                    terminal.drop_buffer(name, run)
             return answer
 
 

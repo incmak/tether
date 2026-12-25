@@ -1200,6 +1200,49 @@ class ShellPromptTests(unittest.TestCase):
         self.assertEqual([argv[-1] for argv, _ in calls if 'send-keys' in argv], ['Enter'])
 
 
+class BufferCleanupTests(unittest.TestCase):
+    """A failed tmux delete-buffer never replaces the result of a send (B1225)."""
+    entry = {'id': '%1', 'agent': 'shell'}
+
+    def tmux(self, paste_error=None, cleanup_error=subprocess.TimeoutExpired('tmux delete-buffer', 5)):
+        def run(argv, **_):
+            if argv[1] == 'paste-buffer' and paste_error:
+                raise paste_error
+            if argv[1] == 'delete-buffer':
+                raise cleanup_error
+            return subprocess.CompletedProcess(argv, 0, stdout='')
+        return Mock(side_effect=run)
+
+    def send(self, kind, run):
+        command = 'pwd' if kind == 'shell' else 'claude'
+        prompts = ['user@host:~$'] * 2 + ['user@host:~$ ' + command]
+        with patch.object(terminal, 'foreground_program', return_value=False), \
+                patch.object(terminal, 'shell_prompt', side_effect=prompts if kind == 'launch' else ['user@host:~$'] * 3), \
+                own_time(terminal, sleep=Mock()):
+            if kind == 'shell':
+                terminal.shell_submit(self.entry, command, run=run)
+            else:
+                terminal.start_agent(self.entry, command, run=run)
+
+    def test_a_delivered_command_is_not_reported_as_failed(self):
+        for kind in ('shell', 'launch'):
+            with self.subTest(kind=kind):
+                run = self.tmux()
+                self.send(kind, run)
+                self.assertEqual(run.call_args_list[-1].args[0][-1], 'Enter')
+
+    def test_the_send_error_survives_a_failed_cleanup(self):
+        for kind in ('shell', 'launch'):
+            for cleanup in (subprocess.TimeoutExpired('tmux delete-buffer', 5), OSError('no tmux')):
+                with self.subTest(kind=kind, cleanup=type(cleanup).__name__):
+                    paste = subprocess.TimeoutExpired('tmux paste-buffer', 5)
+                    run = self.tmux(paste, cleanup)
+                    with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                        self.send(kind, run)
+                    self.assertIs(caught.exception, paste)
+                    self.assertIn('delete-buffer', [call.args[0][1] for call in run.call_args_list])
+
+
 class FakeClaudePane:
     """Stateful stand-in for tmux: tracks the text in Claude's input box."""
     def __init__(self, text='', swallow_enters=0, ghost=False, card=False, placeholder=None):
