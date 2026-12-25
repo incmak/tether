@@ -29,6 +29,27 @@ from own_time import own_time
 from test_tmux_isolation import private_tmux
 
 
+class ClaudeStashLabelTests(unittest.TestCase):
+    def test_only_the_captures_with_a_hidden_stash_report_one(self):
+        # B1690: real 2.1.358 captures. Claude keeps the label under the box for as long as the stash waits.
+        fixtures = Path(__file__).parent / 'fixtures'
+        waiting = set()
+        for path in fixtures.rglob('*.ansi'):
+            if 'claude' in str(path.relative_to(fixtures)):
+                styled = path.read_text(errors='replace')
+                if terminal._claude_stash_waits(terminal.ANSI_SGR.sub('', terminal.OSC.sub('', styled))):
+                    waiting.add(path.relative_to(fixtures).as_posix())
+        self.assertEqual(waiting, {'claude_2.1.358_stash/hidden-stash-120.ansi', 'claude_2.1.358_stash/stashed-40.ansi'})
+
+    def test_the_empty_box_carries_the_label_to_the_send(self):
+        entry = {'id': '%1', 'agent': 'claude'}
+        for name in ('hidden-stash-120.ansi', 'stashed-40.ansi'):
+            screen = (Path(__file__).parent / 'fixtures' / 'claude_2.1.358_stash' / name).read_text()
+            with self.subTest(name=name), patch.object(terminal, 'capture', return_value=screen):
+                draft = terminal.prompt_draft(entry)
+                self.assertEqual((any(draft), draft.stash_waits), (False, True))
+
+
 class ReviewDraftTests(unittest.TestCase):
     entry = {'id': '%1', 'agent': 'claude'}
     message = '[Tether review] Please review this work.\n\nLast reply: fixed.'

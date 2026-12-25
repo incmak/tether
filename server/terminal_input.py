@@ -5408,6 +5408,7 @@ class _DraftRows(list):
         self.scrolled = scrolled
         self.exact_codex_wrap = exact_codex_wrap
         self.claude_wrap = claude_wrap
+        self.stash_waits = False  # set for Claude by prompt_draft, from the footer under these rows
         # The first row starts with the "!" that Claude draws as its shell-mode marker: it takes no cell after the marker.
         self.claude_shell = claude_shell
 
@@ -5789,10 +5790,13 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
         styled = capture(entry, run, styled=True, join_wrapped=True)
     else:
         styled = capture(entry, run, styled=True)
-    return _captured_draft(entry, run, styled, read_only=read_only, verified_box=verified_box, raw_codex=raw_codex,
-                           busy_ok=busy_ok, _size_retry=_size_retry, width=width, exact_codex_wrap=exact_codex_wrap,
-                           known_box=_known_box, idle_facts=_idle_facts, pane_width=pane_width, cursor=cursor,
-                           menu=_blank_hint)
+    draft = _captured_draft(entry, run, styled, read_only=read_only, verified_box=verified_box, raw_codex=raw_codex,
+                            busy_ok=busy_ok, _size_retry=_size_retry, width=width, exact_codex_wrap=exact_codex_wrap,
+                            known_box=_known_box, idle_facts=_idle_facts, pane_width=pane_width, cursor=cursor,
+                            menu=_blank_hint)
+    if agent == 'claude' and isinstance(draft, _DraftRows):
+        draft.stash_waits = _claude_stash_waits(ANSI_SGR.sub('', OSC.sub('', styled)))
+    return draft
 
 
 def _input_draft_complete(agent, rows):
@@ -8119,8 +8123,16 @@ CODEX_LIVE_RESERVE = 2  # This much of SEND_BUDGET stays for the paste and its c
 # The transcript check after Enter gets what is left of this, counted from the start of the send, so that the answer
 # reaches the chat before its 10 s request timeout (ui/src/api.ts).
 SEND_BUDGET = 8.5
-# How long Claude may show a sent message before Tether presses Enter again while a stashed draft waits (B1049).
+# How long Tether watches Claude's box after Enter while a stashed draft waits, before it asks the transcript (B1049).
 STASH_ENTER_WAIT = 3
+
+
+def _claude_stash_waits(screen):
+    """True when Claude's footer says that a stashed draft waits (2.1.358, B1690). Claude brings it back after the next
+    submit, also a stash that the user made or that a restarted Tether left behind."""
+    rows = screen.split('\n')
+    rules = [index for index, row in enumerate(rows) if row.startswith('──')]
+    return bool(rules) and any(row.rstrip().endswith('draft stashed') for row in rows[rules[-1] + 1:])
 # Agents whose input box is polled around Enter (live-tested in B826). Antigravity slash commands keep the fixed
 # waits and read once before and after each Enter (antigravity_command_submit).
 ENTER_POLL = ('claude', 'codex')
@@ -8558,6 +8570,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
     # Codex puts an unknown command back in the box, so a second Enter would run it again (B1674).
     codex_command = agent == 'codex' and codex_menu_text(message) == 'command'
     cells = queued_before = None
+    stash_waits = expected_restore is not None
     try:
         for index, part in enumerate(parts):
             buffer_pending = True
@@ -8567,6 +8580,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 empty = empty_prompt(draft_entry, run, **({'busy_ok': True} if agy_prompt and not idle_only else {}))
                 if unchecked is not None and _codex_unchecked_refusal(empty, typed, parts):
                     raise DraftUnverified(unchecked=unchecked, pasted=False)
+                # From the empty box, before the paste: a slash command's menu covers Claude's footer.
+                stash_waits = stash_waits or getattr(empty, 'stash_waits', False)
                 if codex_pictures:
                     empty = live_codex_box(empty)
                     if with_pictures:
@@ -8749,9 +8764,9 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     confirm()
                     return confirmed()
                 patience = 2 if codex_command else .3
-                if expected_restore is not None:
-                    # A slow Claude can still show the message it accepted, and a second Enter would then submit the stash
-                    # that it restores (B1049). This ends as soon as the box changes, in 0.3 to 0.6 s on Claude 2.1.358.
+                if stash_waits:
+                    # A slow Claude can still show the message it accepted, so give the box longer to change (B1049).
+                    # This ends as soon as it does, in 0.3 to 0.6 s on Claude 2.1.358.
                     patience = max(.3, min(STASH_ENTER_WAIT, send_by - time.monotonic()))
                 draft = wait_for_draft(draft_entry, run, present=False, budget=patience,
                                        submitted=typed, expected_restore=expected_restore, pictures=pictures,
@@ -8760,6 +8775,11 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     return confirmed()
                 if same_stash:
                     confirm()
+                    return confirmed()
+                if stash_waits:
+                    # The box cannot tell a swallowed Enter from a slow Claude, and a second Enter would submit the
+                    # draft that Claude restores (B1690). Only the transcript settles it.
+                    confirm(allow_queue=True)
                     return confirmed()
                 if attempt == 3 or codex_command:
                     break
