@@ -97,6 +97,9 @@ export function normalizeUsageData(data: UsageData | null | undefined): UsageDat
   return { ...data, claude: validReport(data?.claude), codex: validReport(data?.codex), gemini: validReport(data?.gemini) }
 }
 
+/** The window has reset since the last reply, so its percent is over and the new one is not known yet. */
+export const resetPassed = (window: UsageWindow, now: number) => window.resets_at !== null && window.resets_at <= now
+
 /** The window a single figure shows: the agent's own pick, else the most used one. */
 export function headlineWindow(report: UsageReport) {
   return report.windows.find(window => window.headline)
@@ -119,8 +122,8 @@ export function reportAge(report: UsageReport, now: number) {
   return Number.isFinite(reported) ? Math.max(0, now - reported) : null
 }
 
-// The server checks again every 10 minutes while a page is open; a reply older than 30 minutes means checks fail.
-export const STALE_AFTER = 30 * 60
+// The server checks each agent every 2 to 10 minutes (USAGE_EVERY in server.py); an older reply means checks fail.
+export const STALE_AFTER = 15 * 60
 
 /** "just now", "3 min ago", "2 hr ago", "1 day ago", or null when the time is unknown. */
 export function ageText(age: number | null) {
@@ -146,36 +149,23 @@ function resetLabel(reset: number | null, now: number) {
   return sameDay(at, now * 1000) ? `resets ${time}` : `resets ${fmtDate(at, { weekday: 'short', day: 'numeric', month: 'short' })} ${time}`
 }
 
-/** One rail figure per agent: the headline window's percent used. The label names every visible window, used and left, its reset and the check time. */
+/** One rail figure per agent: the headline window's percent used, or null when every window has reset. The label names every visible window, used and left, its reset and the check time. */
 export function planUsageMeters(data: UsageData | undefined, now: number, hidden: readonly string[] = []) {
   const hiddenSet = new Set(hidden)
   return SIDEBAR_USAGE_AGENTS.flatMap(([id, name]) => {
     const report = validReport(data?.[id])
     if (!report) return []
     const visible = report.windows.filter(window => !hiddenSet.has(`${id}:${window.label}`))
-    const top = headlineWindow({ ...report, windows: visible })
-    if (!top) return []
+    if (!visible.length) return []
+    const top = headlineWindow({ ...report, windows: visible.filter(window => !resetPassed(window, now)) })
     const age = reportAge(report, now)
     const stale = age === null || age > STALE_AFTER
-    const used = percentUsed(top.percent, id)
-    const tone = stale ? 'stale' : usageTone(top, id)
-    const windows = visible.map(window =>
+    const used = top ? percentUsed(top.percent, id) : null
+    const tone = stale || !top ? 'stale' : usageTone(top, id)
+    const windows = visible.map(window => resetPassed(window, now) ? `${windowName(window)} has reset, waiting for a new figure.` :
       `${windowName(window)} ${percentUsed(window.percent, id)}% used, ${percentLeft(window.percent, id)}% left, ${resetLabel(window.resets_at, now)}.`)
     return [{ id, name, used, tone, label: `${name} plan usage: ${windows.join(' ')} ${usageProblem(data, id, now) || `${checkedLabel(age)}.`}` }]
   })
-}
-
-/** Highest headline percent across visible agents, for the tablet rail's single Used figure. */
-export function highestPlanUsage(data: UsageData | undefined | null, hidden: readonly string[] = []): number | null {
-  const hiddenSet = new Set(hidden)
-  const headlines = SIDEBAR_USAGE_AGENTS.flatMap(([id]) => {
-    const report = validReport(data?.[id])
-    if (!report) return []
-    const visible = report.windows.filter(window => !hiddenSet.has(`${id}:${window.label}`))
-    const top = headlineWindow({ ...report, windows: visible })
-    return top ? [percentUsed(top.percent, id)] : []
-  })
-  return headlines.length ? Math.max(...headlines) : null
 }
 
 /** The server waits at most 15 s for the agents; the rest is for a slow connection. */
@@ -188,5 +178,6 @@ export function usePlanUsage(api: Api) {
   }, [api])
   const polled = usePolling(fetcher, 60000)
   useEffect(() => shareUsage(polled.data), [polled.data])
-  return polled
+  const shared = useSharedUsage()  // a live check in the /usage sheet is newer than the last poll
+  return { ...polled, data: shared ?? polled.data }
 }

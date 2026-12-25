@@ -25,7 +25,6 @@ const {
   visibleSidebarUsageRows,
   toggleSidebarUsageRow,
   planUsageMeters,
-  highestPlanUsage,
   percentLeft,
   percentUsed,
 } = output
@@ -120,30 +119,35 @@ const noGemini = normalizeUsageData({ claude: fullUsage.claude, codex: null, gem
 assert.equal(noGemini.gemini, null)
 assert.deepEqual(plain(sidebarUsageRows(noGemini).map(row => row.id)), ['claude:7d', 'claude:7d Fable'])
 
-// Desktop rail (planUsageMeters) and tablet rail (highestPlanUsage) include Gemini and follow the same hidden rows.
+// Both rails draw planUsageMeters: it includes Gemini and follows the hidden rows.
 const railAll = planUsageMeters(fullUsage, 1050)
 assert.deepEqual(
   plain(railAll.map(meter => [meter.id, meter.name, meter.used])),
   [['claude', 'Claude', 42], ['codex', 'Codex', 65], ['gemini', 'Gemini', 75]],
 )
-assert.equal(highestPlanUsage(fullUsage), 75)
 
-// Hiding Gemini 5h switches Gemini's rail figure to Gemini Week (30%) and drops tablet highest to Codex (65%).
+// Hiding Gemini 5h switches Gemini's rail figure to Gemini Week (30%).
 const railNo5h = planUsageMeters(fullUsage, 1050, ['gemini:5h'])
 assert.deepEqual(
   plain(railNo5h.map(meter => [meter.id, meter.used])),
   [['claude', 42], ['codex', 65], ['gemini', 30]],
 )
 assert(!railNo5h[2].label.includes('5h limit'), 'hidden window is omitted from rail tooltip label')
-assert.equal(highestPlanUsage(fullUsage, ['gemini:5h']), 65)
 
 // Hiding both Gemini rows removes Gemini from the desktop rail.
 const railNoGemini = planUsageMeters(fullUsage, 1050, ['gemini:7d', 'gemini:5h'])
 assert.deepEqual(plain(railNoGemini.map(meter => meter.id)), ['claude', 'codex'])
 
-// Hiding every row empties both the desktop rail and tablet rail highest figure.
+// Hiding every row empties the rails.
 assert.deepEqual(plain(planUsageMeters(fullUsage, 1050, allOff)), [])
-assert.equal(highestPlanUsage(fullUsage, allOff), null)
+
+// A window whose reset has passed gives no figure: the rail takes the next one, and a dash (null) when none is left.
+const [afterReset] = planUsageMeters({ claude: null, codex: null, gemini: fullUsage.gemini }, 1600)
+assert.deepEqual([afterReset.used, afterReset.tone], [30, 'normal'])
+assert(afterReset.label.includes('5h limit has reset, waiting for a new figure.'))
+const [allReset] = planUsageMeters({ claude: fullUsage.claude, codex: null }, 2000)
+assert.deepEqual([allReset.used, allReset.tone], [null, 'stale'])
+assert(!allReset.label.includes('% used'))
 
 // Codex prints "{100 - used:.0}% left" and Rust rounds a tie to even. A Codex row's used figure must equal 100 minus
 // that left figure, so the sidebar and a Codex footer agree on every value, ties included.

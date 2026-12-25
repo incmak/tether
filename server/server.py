@@ -2468,7 +2468,6 @@ def home_path(path):
 
 RATES_FILE = paths.CACHE / 'codex_rates.json'
 LAST_RATES = [None]
-_usage_refresh_lock = threading.Lock()
 
 
 def account_rates(rates):
@@ -2483,23 +2482,11 @@ def account_rates(rates):
     return rates if limit is None or (isinstance(limit, str) and limit.lower() == 'codex') else None
 
 
-# A Codex turn under a model's own limit writes no account-wide figure (account_rates skips it), but it used the
-# account. Such a turn, newer than the last live check and the figure shown, makes the live check due after this many
-# seconds instead of the passive live_age. A failed check follows its own backoff (plan_usage.recheck_after).
-CODEX_ACTIVITY_AGE = 120
-
-
 def recent_rates(limit=6, tail=400_000):
-    """The newest allowance report found in the most recent Codex history files, as (windows, reported_at)."""
-    return _scan_rates(limit, tail)[:2]
-
-
-def _scan_rates(limit=6, tail=400_000):
-    """(windows, reported_at, other_at): the newest account-wide report, and the time of the newest record from
-    another limit (0 if none)."""
+    """The newest account-wide allowance report found in the most recent Codex history files, as (windows, reported_at)."""
     open_tabs = [entry['transcript'] for entry in SESSIONS_CACHE[1]
                  if entry.get('agent') == 'codex' and entry.get('transcript')]
-    newest, reported, other = [], None, 0
+    newest, reported = [], None
     for path in codex_rollouts.newest(paths.CODEX / 'sessions', limit, also=open_tabs):
         try:
             with open(path, 'rb') as stream:
@@ -2521,11 +2508,9 @@ def _scan_rates(limit=6, tail=400_000):
             if not isinstance(payload, dict) or payload.get('type') != 'token_count':
                 continue
             rates = account_rates(payload.get('rate_limits'))
-            stamp = plan_usage.epoch(entry.get('timestamp')) or 0
             if rates is None:
-                if isinstance(payload.get('rate_limits'), dict):
-                    other = max(other, stamp)
                 continue
+            stamp = plan_usage.epoch(entry.get('timestamp')) or 0
             if reported is not None and stamp <= reported:
                 continue
             windows = []
@@ -2538,7 +2523,7 @@ def _scan_rates(limit=6, tail=400_000):
                         windows.append(window)
             if windows:
                 newest, reported = plan_usage.headline(windows), stamp
-    return newest, reported, other
+    return newest, reported
 
 
 def _saved_codex_usage():
@@ -2558,29 +2543,42 @@ def _saved_codex_usage():
 
 
 USAGE_WAIT = 15  # seconds for all plan usage checks together; a slower one ends in its thread and saves its own reply
+USAGE_EVERY = {'claude': 300, 'codex': 120, 'gemini': 600}  # seconds between background checks
+USAGE_CHECKS = {'claude': lambda age: claude_probe.check_usage(age), 'codex': lambda age: live_usage.check(age),
+                'gemini': lambda age: antigravity.check_gemini_usage(age)}
 
 
-def _check_plan_usage(live_age, codex_age=None):
-    checks = {'claude': lambda: claude_probe.check_usage(live_age),
-              'codex': lambda: live_usage.check(codex_age or live_age),
-              'gemini': lambda: antigravity.check_gemini_usage(live_age)}
+def watch_usage(agent):
+    """Keep one agent's plan usage current without an open page. Each agent has its own thread, so a slow one delays no
+    other. Most ticks only read the last reply: the check functions decide what is due and back off after a failure."""
+    lock = saved_accounts.LOCKS.get(agent)
+    while True:
+        wait = 15
+        try:
+            if not (lock and lock.locked()):  # an account switch is writing the login that the check would read
+                entry = USAGE_CHECKS[agent](USAGE_EVERY[agent])
+                resets = [window.get('resets_at') or 0 for window in (entry.get('report') or {}).get('windows', [])]
+                # A limit has reset since the last check. A reply can be a minute old, so one from just after the reset
+                # does not settle it. A failed check keeps its backoff.
+                if not entry.get('error') and any(entry['at'] - plan_usage.RETRY_AFTER < reset <= time.time() for reset in resets):
+                    USAGE_CHECKS[agent](plan_usage.RETRY_AFTER)
+        except Exception as exc:  # noqa: BLE001 - the watch lives as long as the server
+            print(f'plan usage watch failed: agent={agent} {type(exc).__name__}', file=sys.stderr, flush=True)
+            wait = USAGE_EVERY[agent]  # the check saved no result, so the next tick would start the agent again
+        time.sleep(wait)
+
+
+def _check_plan_usage(live_age):
     results = {}
-    workers = [threading.Thread(target=lambda agent=agent, check=check: results.update({agent: check()}), daemon=True)
-               for agent, check in checks.items()]
+    workers = [threading.Thread(target=lambda agent=agent, check=check: results.update({agent: check(live_age)}), daemon=True)
+               for agent, check in USAGE_CHECKS.items()]
     for worker in workers:
         worker.start()
     deadline = time.monotonic() + USAGE_WAIT
     for worker in workers:
         worker.join(max(0, deadline - time.monotonic()))
     slow = {'error': 'The check is still running. The figures update when it ends.'}
-    return {agent: error for agent in checks if (error := results.get(agent, slow).get('error'))}
-
-
-def _refresh_plan_usage(live_age, codex_age=None):
-    try:
-        _check_plan_usage(live_age, codex_age)
-    finally:
-        _usage_refresh_lock.release()
+    return {agent: error for agent in USAGE_CHECKS if (error := results.get(agent, slow).get('error'))}
 
 
 def _claude_account_usage(switched):
@@ -2608,53 +2606,26 @@ def antigravity_account_warning():
     return antigravity_accounts.mismatch_warning(entries, run=subprocess.run)
 
 
-def usage_summary(now=None, live_age=None, wait=True):
-    """Return account allowances. A passive refresh serves the saved replies while the checks run."""
-    errors = _check_plan_usage(live_age) if live_age is not None and wait else {}
-    now = time.time() if now is None else now
+def usage_summary(live_age=None):
+    """Return account allowances from the saved replies. Only live_age (Refresh) starts checks; watch_usage runs the others."""
+    errors = _check_plan_usage(live_age) if live_age is not None else None
     claude = plan_usage.latest('claude')
     live = plan_usage.latest('codex')
     gemini = antigravity.gemini_usage_report()
     saved = _saved_codex_usage()
-    windows, reported, other_at = _scan_rates()
+    windows, reported = recent_rates()
     rollout = live_usage.snapshot(windows, plan_usage.epoch(reported) or 0, 'saved') if windows else None
     switched = saved_accounts.switched_at('codex')
     codex = max((report for report in (live, saved, rollout) if report is not None and report['reported_at'] >= switched),
                 key=lambda report: report['reported_at'], default=None)
-    codex_age = None
-    if live_age is not None and not wait:
-        due = False
-        checks = [('claude', claude, claude_probe.usage_status()),
-                  ('codex', live, live_usage.usage_status())]
-        if antigravity.gemini_usage_available():
-            checks.append(('gemini', gemini, antigravity.gemini_usage_status()))
-        for agent, report, status in checks:
-            checked, error = status
-            switched = saved_accounts.switched_at(agent) if agent in ('claude', 'codex') else 0
-            if checked and checked >= switched:
-                if error:
-                    errors[agent] = error
-            else:
-                checked = 0
-            # A failed check is due again after RETRY_AFTER; the check itself applies the longer backoff.
-            fresh = ((checked and now - checked < (min(live_age, plan_usage.RETRY_AFTER) if error else live_age))
-                     or (report is not None and report.get('reported_at') is not None and now - report['reported_at'] < live_age))
-            if agent == 'codex' and fresh and not error and live_age > CODEX_ACTIVITY_AGE:
-                asked = max(checked or 0, report['reported_at'] if report is not None else 0)
-                shown = codex['reported_at'] if codex is not None else 0
-                if other_at > max(asked, shown) and now - asked >= CODEX_ACTIVITY_AGE:
-                    fresh, codex_age = False, CODEX_ACTIVITY_AGE
-            due |= not fresh
-        if due and _usage_refresh_lock.acquire(blocking=False):
-            try:
-                threading.Thread(target=_refresh_plan_usage, args=(live_age, codex_age), daemon=True).start()
-            except RuntimeError:
-                _usage_refresh_lock.release()
-                raise
     if claude is None and (switched := saved_accounts.switched_at('claude')):
         claude = _claude_account_usage(switched)
-    claude, codex, gemini = (dict(report, windows=plan_usage.current_windows(report['windows'], now))
-                             if report is not None else None for report in (claude, codex, gemini))
+    if errors is None:
+        # A figure newer than the failed check makes its reason out of date.
+        errors = {agent: error for agent, report, (checked, error) in (
+                      ('claude', claude, claude_probe.usage_status()), ('codex', codex, live_usage.usage_status()),
+                      ('gemini', gemini, antigravity.gemini_usage_status()))
+                  if error and checked >= max(saved_accounts.switched_at(agent), (report or {}).get('reported_at') or 0)}
     return {'claude': claude, 'codex': codex, 'gemini': gemini, 'accounts': accounts.summary(), 'live_errors': errors}
 
 
@@ -5331,7 +5302,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.respond(400, {'error': str(exc)})
             elif path == '/mobile/api/usage':
                 live = parse_qs(urlsplit(self.path).query).get('live') == ['1']
-                self.respond(200, usage_summary(live_age=30 if live else 600, wait=live))
+                self.respond(200, usage_summary(live_age=30 if live else None))
             elif path == '/mobile/api/history/hidden':
                 hidden = chat_hidden.load()
                 index = history.all_chats()
@@ -7621,6 +7592,8 @@ if __name__ == '__main__':
     antigravity_models.warm()
     codex_models.serve()  # this process runs `codex debug models`; hooks and CLIs only read its answers (B1322)
     roles.configure(usage=usage_summary, notify=roles_alert)
+    for agent in USAGE_EVERY:
+        threading.Thread(target=watch_usage, args=(agent,), name=f'usage-{agent}', daemon=True).start()
     REMINDERS.start()  # its own thread: a failing session scan never delays a reminder
     outcome_store = outcomes.Store()
     watch_runner = watches.Runner(

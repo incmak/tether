@@ -9,7 +9,6 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import tempfile
-import threading
 import unittest
 from unittest.mock import DEFAULT, patch, Mock
 from urllib.parse import urlencode
@@ -630,24 +629,23 @@ class BackendTests(unittest.TestCase):
             agent.assert_called_once_with(claude, 'shop')
             self.assertEqual(self.run.call_args.args[0][1:7], ['set-option', '-p', '-t', '%12', '@chat_name', 'shop'])
 
-    def test_usage_summary_displays_expired_windows_on_a_copy(self):
+    def test_usage_summary_keeps_a_passed_reset_as_reported(self):
         windows = [{'label': '5h', 'name': 'Current session', 'percent': 12, 'resets_at': 200,
                     'period': 'session', 'headline': False, 'severity': 'normal'},
                    {'label': '7d', 'name': 'Current week (all models)', 'percent': 40, 'resets_at': 50,
                     'period': 'weekly', 'headline': True, 'severity': 'normal'}]
         with patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', self.root / 'unused.json'):
-            empty = server.usage_summary(now=100)
+            empty = server.usage_summary()
             self.assertEqual((empty['claude'], empty['codex'], empty['gemini']), (None, None, None))
             plan_usage.save('claude', {'reported_at': 45, 'source': 'live', 'session_limit': True, 'windows': windows})
-            report = server.usage_summary(now=100)['claude']
-            self.assertEqual(report['windows'], [windows[0], dict(windows[1], percent=0, resets_at=None)])
-            self.assertEqual(plan_usage.latest('claude')['windows'], windows)
+            report = server.usage_summary()['claude']
+            self.assertEqual(report['windows'], windows)
 
     def test_usage_summary_includes_google_gemini_quota_without_email(self):
         agy_cache = self.root / 'antigravity'
         agy_cache.mkdir(parents=True)
         with patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', self.root / 'unused.json'):
-            self.assertIsNone(server.usage_summary(now=100)['gemini'])
+            self.assertIsNone(server.usage_summary()['gemini'])
             # Non-Gemini buckets (3p-*) and model-specific sub-buckets do not duplicate Gemini Week/5h.
             (agy_cache / '11111111-2222-4333-8444-555555555555.json').write_text(json.dumps({
                 'conversation_id': '11111111-2222-4333-8444-555555555555',
@@ -660,7 +658,7 @@ class BackendTests(unittest.TestCase):
                     '3p-weekly': {'remaining_fraction': 0.1, 'reset_time': 250},
                 },
             }))
-            report = server.usage_summary(now=100)['gemini']
+            report = server.usage_summary()['gemini']
             self.assertEqual(report, {
                 'windows': [
                     {'label': '7d', 'name': 'Weekly limit', 'percent': 30.0, 'resets_at': 200,
@@ -673,11 +671,6 @@ class BackendTests(unittest.TestCase):
                 'session_limit': True,
             })
             self.assertNotIn('@', json.dumps(report))
-            # Expired Gemini windows reset to 0% on a copy.
-            after_reset = server.usage_summary(now=250)['gemini']
-            self.assertEqual(after_reset['windows'][0]['percent'], 0)
-            self.assertIsNone(after_reset['windows'][0]['resets_at'])
-            self.assertEqual(after_reset['windows'][1]['percent'], 75.0)
 
     def test_gemini_cli_fallback_throttles_refreshes_and_keeps_email_out(self):
         payload = {
@@ -787,42 +780,6 @@ class BackendTests(unittest.TestCase):
                           'GOOGLE_CLOUD_PROJECT', 'AGY_CLI_CUSTOM'):
             self.assertNotIn(forbidden, captured['kwargs']['env'])
 
-    def test_usage_summary_passive_poll_triggers_background_refresh_for_stale_gemini(self):
-        started = threading.Event()
-        release = threading.Event()
-        workers = []
-
-        def create_worker(*args, **kwargs):
-            worker = threading.Thread(*args, **kwargs)
-            workers.append(worker)
-            return worker
-
-        def refresh(age, codex_age=None):
-            started.set()
-            release.wait(5)
-
-        fresh = {'reported_at': 100, 'source': 'live', 'session_limit': False, 'windows': []}
-        with (patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', self.root / 'unused.json'),
-              patch.object(server, 'threading', Mock(Thread=create_worker)),
-              patch.object(server, '_usage_refresh_lock', threading.Lock()),
-              patch.object(server.claude_probe, 'usage_status', return_value=(0, None)),
-              patch.object(server.live_usage, 'usage_status', return_value=(0, None)),
-              patch.object(server.antigravity, 'gemini_usage_available', return_value=True),
-              patch.object(server.antigravity, 'gemini_usage_status', return_value=(0, None)),
-              patch.object(server, '_check_plan_usage', side_effect=refresh) as check):
-            for agent in ('claude', 'codex'):
-                plan_usage.save(agent, fresh)
-            try:
-                summary = server.usage_summary(now=200, live_age=600, wait=False)
-                self.assertIsNone(summary['gemini'])
-                self.assertTrue(started.wait(5))
-                self.assertEqual(len(workers), 1)
-                check.assert_called_once_with(600, None)
-            finally:
-                release.set()
-                for worker in workers:
-                    worker.join(5)
-
     def test_ensure_status_line_adds_when_missing_and_preserves_existing(self):
         agy_dir = self.root / '.gemini/antigravity-cli'
         settings = agy_dir / 'settings.json'
@@ -877,65 +834,69 @@ class BackendTests(unittest.TestCase):
         with patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', rates):
             plan_usage.save('codex', {'windows': [dict(weekly, percent=30)], 'reported_at': 65,
                                      'source': 'live', 'session_limit': False})
-            found = server.usage_summary(now=100)['codex']
+            found = server.usage_summary()['codex']
             self.assertEqual(found, {'windows': [weekly], 'reported_at': 75, 'source': 'saved', 'session_limit': False})
             saved['reported_at'] = 76
             rates.write_text(json.dumps(saved))
-            found = server.usage_summary(now=100)['codex']
+            found = server.usage_summary()['codex']
             self.assertEqual(found['windows'][0], dict(weekly, percent=48))
             self.assertEqual(found['windows'][1]['period'], 'five_hour')
             self.assertTrue(found['session_limit'])
             live = {'windows': [dict(weekly, percent=92)], 'reported_at': 76, 'source': 'live', 'session_limit': False}
             plan_usage.save('codex', live)
-            self.assertEqual(server.usage_summary(now=100)['codex'], live)
+            self.assertEqual(server.usage_summary()['codex'], live)
 
-    def test_usage_poll_returns_saved_reply_and_starts_only_one_background_check(self):
-        started = threading.Event()
-        release = threading.Event()
-        workers = []
-
-        def create_worker(*args, **kwargs):
-            worker = threading.Thread(*args, **kwargs)
-            workers.append(worker)
-            return worker
-
-        def refresh(age, codex_age=None):
-            self.assertEqual(age, 600)
-            started.set()
-            release.wait(5)
-
-        cached = {'reported_at': 100, 'source': 'live', 'session_limit': False, 'windows': []}
+    def test_passive_usage_starts_no_check_and_drops_an_error_older_than_the_figure(self):
+        refuse = Mock(side_effect=AssertionError('a passive read started a check'))
         with (patch.object(paths, 'CACHE', self.root), patch.object(server, 'RATES_FILE', self.root / 'unused.json'),
-              patch.object(server, 'threading', Mock(Thread=create_worker)),
-              patch.object(server, '_usage_refresh_lock', threading.Lock()),
-              patch.object(server.claude_probe, 'usage_status', return_value=(0, None)),
-              patch.object(server.live_usage, 'usage_status', return_value=(0, None)),
-              patch.object(server, '_check_plan_usage', side_effect=refresh) as check):
-            for agent in ('claude', 'codex'):
-                plan_usage.save(agent, cached)
-            self.assertEqual(server.usage_summary(now=699, live_age=600, wait=False)['claude'], cached)
-            self.assertEqual(workers, [])
-            try:
-                self.assertEqual(server.usage_summary(now=700, live_age=600, wait=False)['claude'], cached)
-                self.assertTrue(started.wait(5))
-                self.assertTrue(workers[0].is_alive())
-                self.assertEqual(server.usage_summary(now=701, live_age=600, wait=False)['claude'], cached)
-                self.assertEqual(len(workers), 1)
-                check.assert_called_once_with(600, None)
-            finally:
-                release.set()
-                for worker in workers:
-                    worker.join(5)
-            self.assertFalse(workers[0].is_alive())
-            self.assertFalse(server._usage_refresh_lock.locked())
+              patch.object(server, '_check_plan_usage', refuse),
+              patch.object(server.claude_probe, 'usage_status', return_value=(150, 'claude failed')),
+              patch.object(server.live_usage, 'usage_status', return_value=(150, 'codex failed'))):
+            for agent, reported in (('claude', 100), ('codex', 200)):
+                plan_usage.save(agent, {'reported_at': reported, 'source': 'live', 'session_limit': False, 'windows': []})
+            self.assertEqual(server.usage_summary()['live_errors'], {'claude': 'claude failed'})
+
+    def test_usage_watch_checks_again_after_a_reset_and_survives_a_failure(self):
+        waits = []
+
+        def ticks(replies, now=1000):
+            """The max_age of each check in one tick of the watch per reply."""
+            ages, left = [], list(replies)
+            waits.clear()
+
+            def check(age):
+                ages.append(age)
+                if isinstance(left[0], Exception):
+                    raise left[0]
+                return left[0]
+
+            def sleep(seconds):
+                waits.append(seconds)
+                left.pop(0)
+                if not left:
+                    raise SystemExit
+            with (patch.dict(server.USAGE_CHECKS, codex=check), patch.object(server.sys, 'stderr', io.StringIO()),
+                  patch.object(server, 'time', Mock(time=lambda: now, sleep=sleep)), self.assertRaises(SystemExit)):
+                server.watch_usage('codex')
+            return ages
+        reply = lambda at, reset, error=None: {'at': at, 'error': error, 'report': {'windows': [{'resets_at': reset}, {'resets_at': None}]}}
+        self.assertEqual(ticks([reply(900, 1100)]), [120])
+        self.assertEqual(ticks([reply(900, 990)]), [120, 60])  # the reset passed after the last check
+        self.assertEqual(ticks([reply(995, 990)]), [120, 60])  # that reply can still be from before the reset
+        self.assertEqual(ticks([reply(990, 900)]), [120])  # checked well after the reset: no loop
+        self.assertEqual(ticks([reply(900, 990, 'failed')]), [120])  # a failure keeps its backoff
+        self.assertEqual(ticks([OSError('gone'), {'at': 900, 'error': None, 'report': None}]), [120, 120])
+        self.assertEqual(waits, [120, 15])  # an unexpected error is in no cache: the next tick must not start the agent again
+        with server.saved_accounts.LOCKS['codex']:
+            self.assertEqual(ticks([reply(900, 990)]), [])  # an account switch is running
 
     def test_usage_endpoint_selects_passive_poll_or_live_refresh(self):
         with patch.object(server, 'usage_summary', return_value={}) as summary:
             self.assertEqual(self.request('/mobile/api/usage', method='GET'), (200, {}))
-            summary.assert_called_once_with(live_age=600, wait=False)
+            summary.assert_called_once_with(live_age=None)
             summary.reset_mock()
             self.assertEqual(self.request('/mobile/api/usage?live=1', method='GET'), (200, {}))
-            summary.assert_called_once_with(live_age=30, wait=True)
+            summary.assert_called_once_with(live_age=30)
 
     def test_split_rejects_bad_input_and_reports_tmux_errors(self):
         for body in ({}, {'session': '%12'}, {'session': '%12', 'direction': 'left'}, {'session': '$1', 'direction': 'right'},
