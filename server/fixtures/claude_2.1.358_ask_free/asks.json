@@ -1,0 +1,59 @@
+{
+ "single": {
+  "questions": [
+   {
+    "question": "Which pill size?",
+    "header": "Size",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "Small",
+      "description": "Compact pill, fits tight rows."
+     },
+     {
+      "label": "Medium",
+      "description": "Default pill size."
+     },
+     {
+      "label": "Large",
+      "description": "Bigger pill, easier to tap."
+     }
+    ]
+   }
+  ]
+ },
+ "two": {
+  "questions": [
+   {
+    "question": "Which colours?",
+    "header": "Color",
+    "multiSelect": true,
+    "options": [
+     {
+      "label": "Red",
+      "description": "Warm accent colour."
+     },
+     {
+      "label": "Blue",
+      "description": "Cool accent colour."
+     }
+    ]
+   },
+   {
+    "question": "Which pill size?",
+    "header": "Size",
+    "multiSelect": false,
+    "options": [
+     {
+      "label": "Small",
+      "description": "Compact pill, fits tight rows."
+     },
+     {
+      "label": "Large",
+      "description": "Bigger pill, easier to tap."
+     }
+    ]
+   }
+  ]
+ }
+}

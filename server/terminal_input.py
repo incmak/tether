@@ -16,6 +16,7 @@ import shlex
 import sqlite3
 import stat
 import subprocess
+import textwrap
 import threading
 import time
 import unicodedata
@@ -2735,6 +2736,22 @@ def drop_buffer(buffer, run):
         pass
 
 
+def refuse_long_answer(entry, answer, run):
+    """Claude 2.1.346+ scrolls a question taller than the pane, and Tether cannot read it then: the typed text would
+    stay unsent in a card it can no longer answer. So refuse such an answer before any key."""
+    size = run([paths.TMUX, 'display-message', '-p', '-t', entry['id'], '#{pane_width} #{pane_height}'], check=True,
+               capture_output=True, text=True, timeout=5).stdout.split()
+    width, height = int(size[0]), int(size[1])
+    rows = capture(entry, run).rstrip().splitlines()
+    rule = next((i for i in range(len(rows) - 1, -1, -1) if re.fullmatch(r'─{3,}', rows[i].rstrip())), 0)
+    cells = ''.join('xx' if unicodedata.east_asian_width(char) in 'WF' else char for char in answer)
+    needed = len(textwrap.wrap(cells, max(width - 8, 1), break_on_hyphens=False))
+    # The card already holds one row for the answer. Two rows stay spare for Claude's own word wrap.
+    if needed + 1 > height - (len(rows) - rule):
+        raise ValueError('This answer is too long for the terminal to show, so Tether sent nothing. '
+                         'Shorten it, or type it in the terminal.')
+
+
 def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, sleep=time.sleep, *, digest=None,
                 current_prompt=None, revision=None, dialog=None):
     """Answer a numbered menu by moving the cursor, not by a digit key. A digit types text when the cursor sits on
@@ -2812,13 +2829,14 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
         content = menu_digest(menu)
         if expected is not None and expected != content:
             raise MenuChanged(menu_refusal(entry, helper=digest is not None))
-        if digest is not None:
-            for option in menu['options']:
-                if option.get('free'):
-                    current = ' '.join((option['text'] + ' ' + option['detail']).split())
-                    if (current != typed if option['id'] == choice and typed is not None
-                            else current != option.get('placeholder', 'Type something.')):
-                        raise DraftError('The free-answer field has different text. Open the helper to check its draft.')
+        for option in menu['options']:
+            if option.get('free'):
+                # A wrapped answer breaks long words and CJK text anywhere, so compare without spaces.
+                current = ''.join((option['text'] + option['detail']).split())
+                wanted = typed if option['id'] == choice and typed is not None else (
+                    None if digest is None else option.get('placeholder', 'Type something.'))
+                if wanted is not None and current != ''.join(wanted.split()):
+                    raise DraftError('The free-answer field has different text. Open the terminal to check its draft.')
         return menu['options'], content
 
     expected = digest or revision
@@ -2843,9 +2861,9 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
         raise ValueError('Type your answer in the message box, then send it.')
     if answer is not None and not free:
         raise ValueError('This option takes no text.')
-    if answer is not None and options[target].get('placeholder') == choice_state.ASK_346_FREE:
-        # Claude Code 2.1.346 redrew the own-answer row; how it takes typed text is not verified (B1485).
-        raise ValueError('Type this answer in the terminal: Tether cannot type into a Claude 2.1.346 question yet.')
+    placeholder = options[target].get('placeholder', 'Type something.')
+    if answer is not None and placeholder == choice_state.ASK_346_FREE:
+        refuse_long_answer(entry, ' '.join(answer.split()), run)
     if label is not None and not free and options[target]['text'] != label:
         raise MenuChanged(menu_refusal(entry))
     for _ in range(len(options) * 2 + 2):
@@ -2873,12 +2891,12 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
         raise RuntimeError('Could not move to that option. Open the terminal to answer it.')
     if answer is not None:
         old = options[target]['text'] + (' ' + options[target]['detail'] if options[target]['detail'] else '')
-        if old != 'Type something.':
+        if old != placeholder:
             press('End', *['BSpace'] * (len(old) + 2), index=target)
             for _ in range(30):  # up to 3 s: Claude redraws a long draft's backspaces over several frames
                 sleep(.1)
                 row = look()[0][target]
-                if row['text'] == 'Type something.' and not row['detail']:
+                if row['text'] == placeholder and not row['detail']:
                     break
             else:
                 raise RuntimeError('Could not clear the old answer. Open the terminal to answer it.')
@@ -2894,7 +2912,13 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
         finally:
             if buffer_pending:
                 drop_buffer(buffer, run)
-        sleep(.3)
+        for _ in range(30):  # up to 3 s for the redraw
+            sleep(.1)
+            try:
+                look(typed)
+                break
+            except (DraftError, MenuChanged):  # a half-drawn frame; press() checks again
+                pass
     press('Enter', index=target, typed=typed if answer is not None else None, check=True)
 
 

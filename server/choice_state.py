@@ -592,7 +592,7 @@ def _codex_rate_nudge(header, items):
 
 # Claude Code 2.1.346 question screen (fixtures/claude_2.1.346_asks, B1485): a rule, then "Ask · Size" for one
 # question or "Ask  Size ✔   Color   Submit" for several (the current tab is bold and reversed), the question, numbered
-# options with a last "Type something else" row, a "Submit" row under a multi-select list, and one row of key hints.
+# options with a last own-answer row ("Type something else" until someone types in it), a "Submit" row under a multi-select list, and one row of key hints.
 # There is no "Chat about this" row. A narrow pane drops "↑/↓ to navigate" from the hints.
 ASK_346_HINTS = {'↑/↓ to navigate', '←/→ to switch', 'Enter to select', 'Enter to submit', 'Enter to confirm',
                  'Space to toggle', 'ctrl+g to edit in Vim', 'Esc to cancel'}
@@ -672,7 +672,12 @@ def _ask_346(rows, include_hints):
         else:
             return None
     multi = bool(options) and 'checked' in options[0]
-    if (len(options) < 2 or options[-1]['label'] != ASK_346_FREE or options[-1]['description']
+    if options:
+        # The last row is the own-answer row: the placeholder until someone types, then their text, which wraps.
+        last = options[-1]
+        last['label'] = last['text'] = ' '.join(filter(None, (last['label'], last['description'])))
+        last['description'] = ''
+    if (len(options) < 2 or options[-1]['label'].startswith('Chat about this')
             or [o['id'] for o in options] != list(range(1, len(options) + 1))
             or any(('checked' in o) != multi for o in options)
             or multi != (control is not None)
@@ -681,8 +686,9 @@ def _ask_346(rows, include_hints):
     options[-1]['kind'] = 'free'
     # The hints name the one action for the cursor row; a missing or contradictory action is refused.
     cursor = next((o for o in options if o['selected']), None)
-    action = ('Enter to confirm' if cursor is None else 'Space to toggle' if multi
-              else 'Enter to submit' if cursor['kind'] == 'free' else 'Enter to select')
+    action = ('Enter to confirm' if cursor is None
+              else ('Enter to confirm' if multi else 'Enter to submit') if cursor['kind'] == 'free'
+              else 'Space to toggle' if multi else 'Enter to select')
     if [hint for hint in hints if hint in ASK_346_ACTIONS] != [action]:
         return None
     index = active[0]

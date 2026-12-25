@@ -1,0 +1,16 @@
+[49m───────────────────────────────────────────────
+  [1mAsk [0m[38;5;248m· [39mSize
+
+  Which pill size?
+    [38;5;248m1. [39mSmall
+       [38;5;248mCompact pill, fits tight rows.[39m
+    [38;5;248m2. [39mMedium
+       [38;5;248mDefault pill size.[39m
+    [38;5;248m3. [39mLarge
+       [38;5;248mBigger pill, easier to tap.[39m
+  [38;5;153m❯ [38;5;248m4. [39mPlease use medium, see https://exampl
+       e.com/a/very/long/path/that/does/not/
+       fit/in/one/row/of/a/narrow/pane ok
+
+  [38;5;248menter to submit · ctrl+g to edit in Vim ·[39m
+[38;5;248m  esc to cancel[39m
