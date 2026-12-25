@@ -392,7 +392,7 @@ def processes(proc=Path('/proc')):
     out = {}
     for pid in procinfo.pids(proc):
         try:
-            stat = procinfo.read_text(proc / str(pid) / 'stat')
+            stat = procinfo.read_text(f'{proc}/{pid}/stat')
             argv = procinfo.argv(pid, proc)
         except OSError:
             continue

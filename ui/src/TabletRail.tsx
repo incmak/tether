@@ -5,7 +5,7 @@ import { useModal } from './hooks'
 import { useBacklogNews } from './backlogNews'
 import { PhoneNavigation, type PhoneNavigationProps } from './PhoneTabs'
 import { RunningList, UsageSheet, runningPanes, runningSummary, type Session } from './Sidebar'
-import { highestPlanUsage, planUsageMeters, sidebarUsageRows, usageProblem, usePlanUsage, visibleSidebarUsageRows } from './usage'
+import { planUsageMeters, sidebarUsageRows, usageProblem, usePlanUsage, visibleSidebarUsageRows } from './usage'
 import { useNow } from './attention'
 import type { WorkLinks } from './WorkTrigger'
 import './TabletRail.css'
@@ -62,9 +62,11 @@ export function TabletRail({ api, navigation, panelOpen, onTogglePanel, catchUp,
   const working = running.filter(item => shownWorking(item.pane)).length
   const runningTone = running.length > working ? 'attention' : working ? 'working' : ''
   // The highest of the visible agents' headline figures, matching the desktop rail.
-  const highest = highestPlanUsage(usage.data, usageHidden)
   const now = useNow()
-  const top = planUsageMeters(usage.data, now, usageHidden).find(meter => meter.used === highest)
+  const meters = planUsageMeters(usage.data, now, usageHidden)
+  const figures = meters.flatMap(meter => meter.used ?? [])
+  const highest = figures.length ? Math.max(...figures) : null
+  const top = meters.find(meter => meter.used === highest)
   const problem = top && usageProblem(usage.data, top.id, now)
   const allUsageHidden = sidebarUsageRows(usage.data).length > 0 && visibleSidebarUsageRows(usage.data, usageHidden).length === 0
 

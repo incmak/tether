@@ -36,7 +36,7 @@ import type { Prefs } from './prefs'
 import { DRAG_CHAT, DRAG_PANE, DRAG_SESSION } from './workspace'
 import { resumeChat, resumeInNewSession, useChatHistory, useRemovedChat } from './ChatPicker'
 import type { ResumeTarget } from './ChatPicker'
-import { LIVE_CHECK_WAIT, STALE_AFTER, ageText, checkedLabel, contextWarning, percentLeft, percentUsed, reportAge, shortWindow, sidebarUsageRows, usageProblem, usageTone, usePlanUsage, useSharedUsage, visibleSidebarUsageRows, windowName, type UsageAgent } from './usage'
+import { LIVE_CHECK_WAIT, STALE_AFTER, ageText, checkedLabel, contextWarning, normalizeUsageData, percentLeft, percentUsed, reportAge, resetPassed, shareUsage, shortWindow, sidebarUsageRows, usageProblem, usageTone, usePlanUsage, useSharedUsage, visibleSidebarUsageRows, windowName, type UsageAgent } from './usage'
 import { useHost } from './host'
 import { HostMenu } from './HostMenu'
 import { UpdateBanner } from './UpdateBanner'
@@ -1106,14 +1106,14 @@ export function resetsIn(resets: number | null) {
   return hours < 1 ? `${Math.max(1, Math.round(hours * 60))}m` : hours < 48 ? `${Math.round(hours)}h` : `${Math.round(hours / 24)}d`
 }
 
-function Meter({ agent, name, window }: { agent: UsageAgent; name: string; window: UsageWindow }) {
+function Meter({ agent, name, window, now }: { agent: UsageAgent; name: string; window: UsageWindow; now: number }) {
+  const passed = resetPassed(window, now)
   const percent = percentUsed(window.percent, agent)
   const reset = resetsIn(window.resets_at)
-  const label = windowName(window)
-  return <li className="meter" aria-label={`${name} ${label}: ${percent}% used${reset ? `, resets in ${reset}` : ''}`}>
+  return <li className="meter" aria-label={`${name} ${windowName(window)}: ${passed ? 'waiting for a new figure' : `${percent}% used${reset ? `, resets in ${reset}` : ''}`}`}>
     <span className="meter-name">{name}</span><span className="meter-window">{shortWindow(window)}</span>
-    <span className={`meter-bar ${usageTone(window, agent)}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
-    <span className="meter-value">{percent}%</span><span className="meter-reset">{reset}</span>
+    <span className={`meter-bar ${passed ? 'stale' : usageTone(window, agent)}`} aria-hidden="true"><span style={{ width: `${passed ? 0 : percent}%` }} /></span>
+    <span className="meter-value">{passed ? '–' : `${percent}%`}</span><span className="meter-reset">{reset}</span>
   </li>
 }
 
@@ -1124,10 +1124,11 @@ function UsageMeters({ data, hidden, onOpen }: { data: UsageData; hidden: readon
     const visible = visibleSidebarUsageRows(data, hidden)
     if (!visible.length) return null
     const problems = new Map(visible.map(row => [row.agentName, usageProblem(data, row.agent, now)] as const).filter(([, problem]) => problem))
-    const notes = [...problems].map(([name, problem]) => `${name}: ${problem}`)
+    const notes = [...visible.filter(row => resetPassed(row.window, now)).map(row => `${row.label} has reset, waiting for a new figure`),
+      ...[...problems].map(([name, problem]) => `${name}: ${problem}`)]
     return <button type="button" className="usage-button" aria-label={['Plan usage. Show details', ...notes].join('. ')} onClick={onOpen}>
       <ul className="usage">
-        {visible.map(row => <Meter key={row.id} agent={row.agent} name={row.agentName} window={row.window} />)}
+        {visible.map(row => <Meter key={row.id} agent={row.agent} name={row.agentName} window={row.window} now={now} />)}
         {notes.map(note => <li key={note} className="meter-problem">{note}</li>)}
       </ul>
     </button>
@@ -1161,7 +1162,7 @@ export function PlanUsage({ api, onClose }: { api: Api; onClose: () => void }) {
   const [error, setError] = useState('')
   const [pending, setPending] = useState(true)
   const load = useCallback((live: boolean) => (live ? api<UsageData>('usage?live=1', undefined, undefined, undefined, LIVE_CHECK_WAIT) : api<UsageData>('usage'))
-    .then(next => { setData(next); setError('') }, failure => setError(errorText(failure))), [api])
+    .then(next => { const usage = normalizeUsageData(next); setData(usage); shareUsage(usage); setError('') }, failure => setError(errorText(failure))), [api])
   useEffect(() => { void load(false).then(() => load(true)).then(() => setPending(false)) }, [load])
   if (!data && !error) return null
   return <UsageSheet data={data ?? { claude: null, codex: null }} api={api} onDone={() => load(false)} onClose={onClose} error={error} pending={pending} />
@@ -1183,6 +1184,16 @@ function MergeConfirm({ source, target, marks, onMerge, onCancel }: { source: Se
 
 const stale = (age: number | null) => age === null || age > STALE_AFTER
 const OldFigures = () => <p className="hint">These figures may be out of date. Refresh to check again.</p>
+function UsageRow({ window, agent, now }: { window: UsageWindow; agent: UsageAgent; now: number }) {
+  const passed = resetPassed(window, now)
+  const percent = percentUsed(window.percent, agent)
+  return <div className="usage-row">
+    <div><strong>{windowName(window)}</strong><span>{passed ? '–' : `${percent}% used · ${percentLeft(window.percent, agent)}% left`}</span></div>
+    <span className={`meter-bar ${passed ? 'stale' : usageTone(window, agent)}`} aria-hidden="true"><span style={{ width: `${passed ? 0 : percent}%` }} /></span>
+    <small>{!window.resets_at ? 'Reset time not reported' : passed ? `Reset ${when(window.resets_at)}. Waiting for a new figure.` : `Resets ${when(window.resets_at)} (in ${resetsIn(window.resets_at)})`}</small>
+  </div>
+}
+
 export function UsageSheet({ data, api, onDone, onClose, error, pending }: { data: UsageData; api: Api; onDone: () => Promise<void> | void; onClose: () => void; error?: string; pending?: boolean }) {
   useTetherZone()
   const modal = useModal(true, onClose)
@@ -1210,14 +1221,7 @@ export function UsageSheet({ data, api, onDone, onClose, error, pending }: { dat
       {/* A sign-in or account switch changes whose limits these are: check live at once. */}
       <AccountLogin agent={agent} api={api} account={data.accounts?.[agent]} onDone={reload} />
       {agent === 'codex' && <CodexProviderSwitch api={api} />}
-      {report?.windows.length ? report.windows.map(window => {
-        const percent = percentUsed(window.percent, agent)
-        return <div key={window.label + windowName(window)} className="usage-row">
-          <div><strong>{windowName(window)}</strong><span>{percent}% used · {percentLeft(window.percent, agent)}% left</span></div>
-          <span className={`meter-bar ${usageTone(window, agent)}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
-          <small>{window.resets_at ? `Resets ${when(window.resets_at)} (in ${resetsIn(window.resets_at)})` : 'Reset time not reported'}</small>
-        </div>
-      }) : <p className="hint">{report ? `${name} reports no plan limits for this account.` : missing}</p>}
+      {report?.windows.length ? report.windows.map(window => <UsageRow key={window.label + windowName(window)} window={window} agent={agent} now={now} />) : <p className="hint">{report ? `${name} reports no plan limits for this account.` : missing}</p>}
       {report?.session_limit === false && report.windows.length > 0 && <p className="hint">{noSession}</p>}
     </section>
   }
@@ -1226,22 +1230,15 @@ export function UsageSheet({ data, api, onDone, onClose, error, pending }: { dat
     <p className="sheet-sub sheet-note">Limits are for your whole account, not one session.</p>
     {(failed || error) && <p className="hint" role="alert">{failed || error}</p>}
     {pending && <p className="hint" role="status">Loading usage…</p>}
-    {section('Claude', data.claude, 'No reply from Claude yet. Tether asks Claude Code for its /usage figures every 10 minutes.', 'claude', 'No session limit on this account right now.')}
-    {section('Codex', data.codex, 'No reply from Codex yet. Tether asks Codex for its /status figures every 10 minutes.', 'codex', 'No 5-hour limit on this account right now.')}
+    {section('Claude', data.claude, 'No reply from Claude yet. Tether checks every few minutes.', 'claude', 'No session limit on this account right now.')}
+    {section('Codex', data.codex, 'No reply from Codex yet. Tether checks every few minutes.', 'codex', 'No 5-hour limit on this account right now.')}
     <p className="hint">These are the figures <code>/usage</code> shows in Claude and <code>/status</code> shows in Codex.</p>
     <section className="usage-detail">
       <h3>Antigravity{data.gemini?.reported_at != null && <small>Last Gemini report {ageText(reportAge(data.gemini, now)) ?? 'time unknown'}</small>}</h3>
       {data.live_errors?.gemini && <p className="hint">{data.live_errors.gemini}</p>}
       {data.gemini && stale(reportAge(data.gemini, now)) && <OldFigures />}
       <AntigravityProviderSwitch api={api} refresh={refreshTick} />
-      {data.gemini?.windows.length ? data.gemini.windows.map(window => {
-        const percent = percentUsed(window.percent)
-        return <div key={'gemini:' + window.label + windowName(window)} className="usage-row">
-          <div><strong>{windowName(window)}</strong><span>{percent}% used · {percentLeft(window.percent)}% left</span></div>
-          <span className={`meter-bar ${usageTone(window)}`} aria-hidden="true"><span style={{ width: `${percent}%` }} /></span>
-          <small>{window.resets_at ? `Resets ${when(window.resets_at)} (in ${resetsIn(window.resets_at)})` : 'Reset time not reported'}</small>
-        </div>
-      }) : null}
+      {data.gemini?.windows.map(window => <UsageRow key={window.label + windowName(window)} window={window} agent="gemini" now={now} />)}
     </section>
     <section className="usage-detail"><h3>Urgent calls</h3><CallsSetup api={api} /></section>
   </dialog>

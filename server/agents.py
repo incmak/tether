@@ -1617,7 +1617,7 @@ def claude_snapshot(entry, clean):
     metrics = claude_report(entry['thread'])
     context = metrics.get('context_window', {})
     allowance = plan_usage.latest('claude') or {}
-    rates = plan_usage.current_windows(allowance.get('windows', []), time.time())
+    rates = allowance.get('windows', [])
     report = usage({'percent': context.get('used_percentage'),
                     'tokens': context.get('total_input_tokens'),
                     'limit': context.get('context_window_size')}, rates, metrics.get('reported_at'), period_only=True)
