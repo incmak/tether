@@ -1347,11 +1347,53 @@ class Claude358OwnAnswerTests(unittest.TestCase):
         with self.assertRaises(terminal.MenuChanged):  # no record of an answer: do not report success
             self.done_from_own_row('multi_one_typed_47', 'one', 'gone')
 
-    def test_the_new_review_screen_is_left_to_the_user(self):
-        for name in ('multi_review_120', 'multi_review_47'):
-            self.assertTrue(choice_state.ask_review_open(self.frame(name)), name)
-        for name in ('multi_typed_47', 'multi_wrapped_120', 'typed_47'):
-            self.assertFalse(choice_state.ask_review_open(self.frame(name)), name)
+    def test_done_on_the_last_question_leaves_the_review_on_the_card(self):
+        self.assertEqual(self.done_from_own_row('multi_last_typed_120', 'pets', 'multi_review_120'), ['Down', 'Enter'])
+
+    def test_the_review_screen_shows_every_answer_and_submits(self):
+        for name in ('multi_review_120', 'multi_review_47', 'multi_review_long_47', 'multi_review_note_120',
+                     'multi_review_unanswered_120'):
+            with self.subTest(name=name):
+                menu = self.menu(name, 'pets')
+                self.assertEqual([option['text'] for option in menu['options']], ['Submit answers', 'Cancel'])
+                self.assertIn('Which colours?\n→ ', menu['question'])
+                self.assertIn('Which pets?\n→ ', menu['question'])
+        self.assertIn('and → arrow ● dot"', self.menu('multi_review_long_47', 'pets')['question'])
+        revision = terminal.menu_digest(self.menu('multi_review_47', 'pets'))
+        choose = lambda entry, run: terminal.menu_choose(entry, 1, 'Submit answers', run=run, sleep=lambda _: None,
+                                                         revision=revision)
+        self.assertEqual(self.keys(['multi_review_47'], 'pets', choose), ['Enter'])
+        # Other answers than the ones the user saw: nothing is pressed.
+        with self.assertRaises(terminal.MenuChanged):
+            self.keys(['multi_review_120'], 'pets', choose)
+        self.assertEqual(self.sent, [])
+
+    def test_a_send_on_the_review_screen_says_to_pick_an_option(self):
+        styled = (Path(__file__).with_name('fixtures') / 'claude_2.1.358_ask_free' / 'multi_review_47.ansi').read_text()
+        with self.assertRaisesRegex(Exception, 'asking you to pick an option'):
+            terminal._refuse_claude_question({'agent': 'claude'}, styled)
+
+    def test_a_review_screen_needs_its_enter_hint_and_only_submit_current(self):
+        styled = (Path(__file__).with_name('fixtures') / 'claude_2.1.358_ask_free' / 'multi_review_47.ansi').read_text()
+        self.assertTrue(choice_state.ask_review_346(styled))
+        for footer in ('esc to cancel', 'space to toggle · esc to cancel', 'ctrl+g to edit in Vim · esc to cancel'):
+            changed = styled.replace('enter to select · esc to cancel', footer)
+            self.assertNotEqual(changed, styled)
+            self.assertIsNone(choice_state.ask_review_346(changed), footer)
+        head = next(line for line in styled.split('\n') if 'Submit' in line and 'Ask' in line)
+        for changed in (head.replace('Submit', '\x1b[27m\x1b[48;5;236mSubmit'), head.replace('Color', '\x1b[7mColor\x1b[27m')):
+            self.assertNotEqual(changed, head)
+            self.assertIsNone(choice_state.ask_review_346(styled.replace(head, changed)), changed)
+
+    def test_a_review_screen_tether_cannot_read_gets_no_key(self):
+        frame = self.frame('multi_review_47')
+        for name, changed in (('scrolled', self.frame('multi_review_short_47')),
+                              ('other tab', frame.replace('Pet:', 'Cow:')),
+                              ('extra row', frame.replace('  \x1b[1mPet:', 'Warning\n  \x1b[1mPet:'))):
+            with self.subTest(name=name):
+                self.assertNotEqual(changed, frame)
+                self.assertIsNone(terminal.verified_numbered_menu(self.entries['pets'], changed))
+        self.assertIsNone(self.menu('multi_review_47', 'single'))  # another question is open
 
     def test_row_count_uses_the_real_wrap_width(self):
         self.assertEqual(terminal._answer_rows(self.ANSWER, 37), 4)  # one more than on screen, never fewer

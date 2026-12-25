@@ -520,11 +520,22 @@ def claude_confirm_menu(frame):
             'options': options, 'menu_identity': ['claude confirm']}
 
 
+def review_menu(review, questions, identity):
+    """The review screen as a numbered menu. The answers are part of the question, so a revision names them."""
+    answers = '\n\n'.join(f'{question}\n→ {answer}' for question, (_, answer) in zip(questions, review['blocks']))
+    options = [{'id': number, 'text': text, 'detail': '', 'selected': (number == 1) == review['selected'],
+                'kind': 'option'} for number, text in enumerate(('Submit answers', 'Cancel'), 1)]
+    return {'question': 'Submit these answers?\n\n' + answers, 'options': options, 'multi': False,
+            'menu_identity': identity}
+
+
 def numbered_prompt(frame, agent):
     """Read complete prompt content for alerts, independently of the authority to answer."""
     if agent == 'claude':
         if menu := claude_confirm_menu(frame):
             return menu
+        if review := ask_review_346(frame):
+            return review_menu(review, [header for header, _ in review['blocks']], ['claude review'])
         current = ask_current(frame)
         if current is None or current['ellipsis']:
             return None
@@ -849,13 +860,60 @@ def _plain_ask_options(rows, item_row):
     return options, control, multi
 
 
-def ask_review_open(frame):
-    """Is Claude 2.1.346+'s review screen open? Tether only names it: it does not read or submit its answers."""
-    rows = [text.strip() for text, _ in _rows(frame) if text.strip()]
-    rule = next((i for i in range(len(rows) - 1, -1, -1) if re.fullmatch(r'─{3,}', rows[i])), None)
-    return (rule is not None and len(rows) - rule >= 5 and rows[rule + 1].startswith('Ask  ')
-            and rows[rule + 1].endswith(' Submit') and rows[-3] in ('❯ 1. Submit answers', '1. Submit answers')
-            and rows[-2] in ('2. Cancel', '❯ 2. Cancel') and rows[-1].endswith('esc to cancel'))
+def ask_review_346(frame):
+    """Read Claude 2.1.346+'s review screen of a several-question ask: each tab's answer and the cursor on Submit
+    answers or Cancel. None on anything else, also when the pane is too short to show the whole screen."""
+    import claude_hints
+    rows = _rows(frame)
+    end = len(rows)
+    while end and not rows[end - 1][0].strip():
+        end -= 1
+    start = end
+    while start and rows[start - 1][0].strip():
+        start -= 1  # the key hints: the rows below the last blank row
+    if not 1 <= end - start <= 2 or any(not text.startswith('  ') for text, _ in rows[start:end]):
+        return None
+    hints = claude_hints.earlier_case(' '.join(text.strip() for text, _ in rows[start:end])).split(' · ')
+    if (hints[-1] != 'Esc to cancel' or 'Enter to select' not in hints
+            or not set(hints) <= {'↑/↓ to navigate', '←/→ to switch', 'Enter to select', 'Esc to cancel'}):
+        return None
+    rule = next((i for i in range(start - 1, -1, -1) if re.fullmatch(r'─{3,}', rows[i][0])), None)
+    if rule is None:
+        return None
+    body = [row for row in rows[rule + 1:start] if row[0].strip()]
+    if len(body) < 5:
+        return None
+    head, head_styles = body[0]
+    if not re.match(r'  Ask  \S', head):
+        return None
+    tabs = list(re.finditer(r'\S+(?: \S+)*', head[5:]))
+    if not 3 <= len(tabs) <= 5 or tabs[-1][0] != 'Submit':
+        return None
+    styles = [head_styles[5 + tab.start():5 + tab.end()] for tab in tabs]
+    if not all(style['reverse'] for style in styles[-1]) or any(map(_emphasis, styles[:-1])):
+        return None  # only the Submit tab is current on the review screen
+    headers = [tab[0].removesuffix(' ✔') for tab in tabs[:-1]]
+    buttons = tuple(text for text, _ in body[-2:])
+    selected = buttons == ('  ❯ 1. Submit answers', '    2. Cancel')
+    if not selected and buttons != ('    1. Submit answers', '  ❯ 2. Cancel'):
+        return None
+    # "Header:  value": all values start in one column, and a wrapped value continues in that column.
+    blocks, column = [], None
+    for text, styles in body[1:-2]:
+        match = re.fullmatch(r'  (?P<label>\S(?:.*?\S)?): +(?P<value>\S.*)', text)
+        if match and any(s['bold'] for s in styles[2:match.end('label')]):
+            at = terminal_columns(text[:match.start('value')])
+            if column not in (None, at):
+                return None
+            column = at
+            blocks.append((match['label'], [match['value']]))
+        elif blocks and text.startswith(' ' * column) and text.strip():
+            blocks[-1][1].append(text.strip())
+        else:
+            return None
+    if [label for label, _ in blocks] != headers:
+        return None
+    return {'selected': selected, 'blocks': [(label, ' '.join(value)) for label, value in blocks]}
 
 
 def ask_review(frame):

@@ -2379,7 +2379,12 @@ def screen_key_prompt(entry, styled, run=subprocess.run, *, heads_up=False, pars
     if parse(_settings_row, parse(_attention_lines, screen)) is not None:
         dialog = dialog or claude_dialog.read(entry, styled, run, parse_screen=parse)
         return 'dialog', screen_binding(entry, 'dialog', dialog, sorted(claude_dialog.allowed(dialog))) if dialog else {}
-    if confirm := parse(choice_state.claude_confirm_menu, styled):
+    confirm = parse(choice_state.claude_confirm_menu, styled)
+    if not confirm and parse(choice_state.ask_review_346, styled):
+        confirm = verified_numbered_menu(entry, styled, parse_screen=parse)
+        if not confirm:
+            return 'menu', {}
+    if confirm:
         selected = next(option['id'] for option in confirm['options'] if option['selected'])
         return 'menu', screen_binding(entry, 'menu-key', [menu_digest(confirm), selected],
                                       ('Up', 'Down', 'Enter', 'Escape'))
@@ -2674,6 +2679,13 @@ def verified_numbered_menu(entry, frame, *, parse_screen=None, dialog=None):
         return None
     if confirm := parse_screen(choice_state.claude_confirm_menu, frame):
         return confirm
+    if review := parse_screen(choice_state.ask_review_346, frame):
+        ask = _open_claude_ask(entry)
+        if ask is None or ([' '.join(item['header'].split()) for item in ask['questions']]
+                           != [header for header, _ in review['blocks']]):
+            return None
+        return choice_state.review_menu(review, [item['question'] for item in ask['questions']],
+                                        ['claude review', ask['id']])
     if not (current := parse_screen(choice_state.ask_current, frame)):
         return None
     ask = _open_claude_ask(entry)
@@ -3211,7 +3223,8 @@ def _finish_claude_multi(entry, menu, press, run, sleep):
             if following and following['menu_identity'][0] == index + 1 and following['menu_identity'][3] == ask_id:
                 return True
         elif _open_claude_ask(entry) == menu['ask']:
-            return 'open' if choice_state.ask_review_open(frame) else choice_state.ask_review(frame)
+            # 2.1.346+: the card shows every answer on this screen, and the user submits it there.
+            return True if choice_state.ask_review_346(frame) else choice_state.ask_review(frame)
         elif menu['menu_identity'][1] == 1 and not choice_state.ask_current(frame):
             return True  # 2.1.358 sends one question's answer straight from Submit, with no review
         return None
@@ -3219,8 +3232,6 @@ def _finish_claude_multi(entry, menu, press, run, sleep):
     result = _wait_for_picker_redraw(look, sleep)
     if result is True:
         return
-    if result == 'open':
-        raise MenuChanged(REVIEW_OPEN)
     if result:
         blocks = result['blocks']
         questions = [' '.join(item['question'].split()) for item in menu['ask']['questions']]
@@ -3565,7 +3576,8 @@ def attention(entry, screen, working, now=None, login_screen=None, styled_screen
           # Submit or Next row, and in a narrow pane whose key hint wraps to a row that starts with "· ".
           or entry['agent'] == 'claude' and (
               (current := parse_screen(choice_state.ask_current, styled_screen or screen))
-              or parse_screen(choice_state.claude_confirm_menu, styled_screen or screen))):
+              or parse_screen(choice_state.claude_confirm_menu, styled_screen or screen)
+              or parse_screen(choice_state.ask_review_346, styled_screen or screen))):
         reason = 'menu'
         tail = menu_window(lines)
         frame = styled_screen or screen
@@ -6107,7 +6119,7 @@ def _refuse_claude_question(entry, styled):
     draft, but Claude drops a paste there and Enter answers the dialog (B1407)."""
     if not choice_state.claude_question_open(styled):
         return
-    if choice_state.claude_confirm_menu(styled):
+    if choice_state.claude_confirm_menu(styled) or choice_state.ask_review_346(styled):
         raise _PickerOpen('Claude is asking you to pick an option. Answer it above, then send again.')
     version = _agent_version(entry)
     raise _PickerOpen('Claude shows a question that Tether cannot read, so Tether typed nothing. Open the terminal '
