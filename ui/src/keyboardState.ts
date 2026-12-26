@@ -9,12 +9,16 @@ function editable(element: Element | null) {
   return element instanceof HTMLElement && (element.isContentEditable || element.tagName === 'IFRAME')
 }
 
-// At phone width the tab bar hides while a text box has the focus (ExplorerPhone.css). A press on a control would move
-// the focus, the bar would return, and the control would move away before the click. So a press leaves the focus in the box.
-// Put this on each area just above the message box. A press on another text box still moves the focus.
+// The text boxes that hide the phone tab bar: the :focus rule in ExplorerPhone.css (also read-only boxes) and data-keyboard below.
+const typingBox = (element: Element | null) => !!element?.matches('textarea, input:not([type]), input[type=text], input[type=search], iframe') || editable(element)
+
+// A press on a control would move the focus out of the text box. The keyboard would close or the tab bar would return,
+// and the control would move away before the click. So a press leaves the focus in the box. On a desktop the box keeps the caret.
+// Put this on the message box area and each area just above it. A press on another text box still moves the focus.
 export function keepTypingFocus(event: MouseEvent) {
-  const target = event.target as Element
-  if (event.button === 0 && editable(document.activeElement) && target.closest('button, a, label, summary') && !editable(target) && !target.closest('select')) event.preventDefault()
+  const target = event.target
+  if (event.button === 0 && target instanceof Element && typingBox(document.activeElement)
+    && target.closest('button, a, label, summary') && !typingBox(target) && !target.closest('select')) event.preventDefault()
 }
 
 // Keep the keyboard state in sync with focus and the measured viewport.

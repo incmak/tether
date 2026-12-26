@@ -44,6 +44,10 @@ const CASES = [
   ['helper question: option, message box', {}, [helper], box, page => page.locator('.task-answer-actions button').first(), 'ask-answer'],
   ['notice: Show all, own answer box', { ...askChat, notices: true }, [], own, named('Show all')],
   ['jump button, message box', longChat, [], box, named('Jump to latest message'), undefined, scrollUp],
+  ['composer: attach, own answer box', askChat, [], own, page => page.locator('.composer button.attach')],
+  ['composer: attach, helper answer box', {}, [helper], helperBox, page => page.locator('.composer button.attach')],
+  ['composer: Recover drafts, message box', { oldDraft: true }, [], box, page => page.locator('.draft-recovery summary')],
+  ['question card: Chat about this, read-only message box', { ...askChat, readOnly: true }, [], box, named('Chat about this'), 'ask-answer'],
   ['action deck: Send', {}, [urgent], deckBox, page => page.locator('.deck-reply button[type=submit]'), 'message'],
   ['working line: Review, message box', { state: 'Working', busy: true, denied: true }, [], box, page => page.locator('.denied-tool')],
 ]
@@ -67,8 +71,8 @@ async function main() {
       })
       const page = await context.newPage()
       page.setDefaultTimeout(7000)
-      const posts = [], prefs = prefsStore()
-      const { notices, denied, ...chatFields } = chat
+      const { notices, denied, readOnly, oldDraft, ...chatFields } = chat
+      const posts = [], prefs = prefsStore({ prefs: oldDraft ? { drafts: { '%1': { text: 'Old draft', at: now } } } : {} })
       const fixture = {
         ...emptyApiFixtures,
         sessions: { sessions: [pane('%1', 'Main', { state: chat.state ?? 'Idle', attention: chat.attention ?? null }), ...panes], default_thread: 't1' },
@@ -100,11 +104,12 @@ async function main() {
       })
       try {
         await page.setViewportSize({ width, height: width === 320 ? 640 : 800 })
-        await page.goto(`${origin}/chat/?session=%251`)
+        await page.goto(`${origin}/chat/?session=%251`, { timeout: 30000 })
         await input(page).waitFor()
         if (before) await before(page)
         await input(page).click()
         await input(page).fill('my text')
+        if (readOnly) await input(page).evaluate(el => { el.readOnly = true })  // as while a message is sent
         if (width === 320 && kind === 'mouse') await page.locator('.phone-tabbar').waitFor({ state: 'hidden' })
         const control = target(page)
         await control.scrollIntoViewIfNeeded()
@@ -119,6 +124,7 @@ async function main() {
         else if (kind === 'keyboard') { await control.focus(); await page.keyboard.press('Enter') }
         else { await page.mouse.move(x, y); await page.mouse.down(); await page.waitForTimeout(80); await page.mouse.up() }
         if (endpoint) await page.waitForTimeout(250)
+        if (process.env.PRESS_SHOTS) await page.screenshot({ path: path.join(SHOTS, `${at.replace(/[^a-z0-9]+/gi, '-')}-pressed.png`) })
         const { clicks } = await page.evaluate(() => window.pressed)
         const focused = target !== own || await control.evaluate(el => el === document.activeElement)
         const sent = posts.filter(api => api === endpoint).length
