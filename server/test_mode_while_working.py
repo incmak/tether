@@ -260,11 +260,11 @@ class ModeWhileWorkingTests(unittest.TestCase):
         self.assertEqual(keys, ['BTab'])
         self.assertEqual(status, 503)
 
-        # Codex: no mode supported by Tether; refuses with 400 and 0 keys.
+        # Codex in a terminal: only a direct Codex tab has modes; refuses with 400 and 0 keys.
         codex_working = (FIXTURES / 'codex_0.177.3_composer' / 'working-120.ansi').read_text(encoding='utf-8')
         status, body, keys = _post_mode(self.codex_entry, 'plan', [codex_working])
         self.assertEqual((status, keys), (400, []))
-        self.assertIn('Claude and Antigravity', body['error'])
+        self.assertIn('direct Codex sessions', body['error'])
 
 
 if __name__ == '__main__':

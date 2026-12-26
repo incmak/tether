@@ -23,6 +23,8 @@ import antigravity
 import antigravity_provider
 import ask_bridge
 import audit
+import claude_acp
+import codex_acp
 import delegate
 import helper_close
 import model_picker
@@ -494,9 +496,30 @@ class FullAutoAndCliTests(unittest.TestCase):
         self.assertEqual(body['channel'], 'acp')
         default_body = agent_tab_cli.arguments(['start', '--agent', 'antigravity', 'Check status'])
         self.assertNotIn('channel', default_body)
-        self.assertEqual(agent_tab_cli.arguments(['start', '--agent', 'claude', '--channel', 'acp', 'Hi'])['channel'], 'acp')
+        for agent in ('claude', 'codex'):
+            self.assertEqual(agent_tab_cli.arguments(['start', '--agent', agent, '--channel', 'acp', 'Hi'])['channel'], 'acp')
         with self.assertRaises(ValueError):
-            agent_tab_cli.arguments(['start', '--agent', 'codex', '--channel', 'acp', 'Check status'])
+            agent_tab_cli.arguments(['start', '--agent', 'codex', '--channel', 'screen', 'Check status'])
+
+    def test_a_direct_start_needs_the_agents_own_adapter(self):
+        source = {'id': '%1', 'agent': 'claude', 'thread': 't1'}
+        for agent, module in (('claude', claude_acp), ('codex', codex_acp)):
+            body = {'session': '%1', 'thread': 't1', 'agent': agent, 'channel': 'acp', 'message': 'Hi'}
+            with self.subTest(agent=agent), mock.patch.object(claude_acp, 'refusal', return_value=''), \
+                    mock.patch.object(codex_acp, 'refusal', return_value=''), \
+                    mock.patch.object(module, 'refusal', return_value='not installed'), \
+                    self.assertRaisesRegex(ValueError, '^not installed$'):
+                delegate.validate(body, [source])
+
+    def test_a_direct_codex_start_refuses_another_provider(self):
+        run = mock.Mock()
+        with mock.patch.object(delegate, '_launch_profile', return_value='foundry'), \
+                mock.patch.object(delegate, '_check_profile'), mock.patch.object(delegate, '_check_launch_model'), \
+                self.assertRaises(ValueError) as raised:
+            delegate.start({'id': '%1', 'agent': 'codex', 'thread': 't1'},
+                           {'agent': 'codex', 'channel': 'acp', 'message': 'Hi'}, '/srv/work', run=run)
+        self.assertEqual(str(raised.exception), codex_acp.PLAN_ONLY)
+        run.assert_not_called()
 
     def test_test_mark_separates_acp_from_tui(self):
         acp_mark = agent_tabs._test_mark({'agent': 'antigravity', 'channel': 'acp'}, {})
