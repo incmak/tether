@@ -96,8 +96,15 @@ class TerminalChoiceTests(unittest.TestCase):
                 with self.subTest(name, width=width), patch('terminal_input.capture', return_value=screen), \
                         patch('agents.claude_metrics', return_value={}):
                     self.assertEqual(restart_tab._terminal_choices({'thread': THREAD}, Mock())[2], mode)
-        with patch('terminal_input.capture', return_value='no mode row'), patch('agents.claude_metrics', return_value={}):
-            self.assertEqual(restart_tab._terminal_choices({'thread': THREAD}, Mock())[2], 'default')
+        plan = (screens / 'idle_plan_120col.ansi').read_text()
+        self.assertIn('plan mode on', plan)
+        covered = plan.replace('plan mode on', 'some new mode on')  # a label that Tether does not know
+        cut = '\n'.join(line for line in plan.splitlines() if 'plan mode on' not in line)  # a menu or notice hides the row
+        for name, screen in (('no footer', 'no mode row'), ('unknown label', covered), ('hidden row', cut)):
+            with self.subTest(name), patch('terminal_input.capture', return_value=screen), \
+                    patch('agents.claude_metrics', return_value={}), self.assertRaises(restart_tab.Refused) as raised:
+                restart_tab._terminal_choices({'thread': THREAD}, Mock())
+            self.assertEqual(str(raised.exception), restart_tab.MODE_UNKNOWN)
 
     def test_a_full_model_id_becomes_the_value_the_adapter_offers(self):
         options = [{'id': 'model', 'options': [
@@ -202,9 +209,33 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(self.done[:2], ['close', 'clear'])
         self.assertTrue(self.done[2].endswith('--model opus --effort high --permission-mode plan'), self.done[2])
 
-    def test_an_unknown_mode_becomes_the_one_that_asks(self):
-        self.assertTrue(restart_tab._terminal_command(THREAD, 'default', None, None).endswith(
+    def test_the_mode_is_always_named(self):
+        self.assertTrue(restart_tab._terminal_command(THREAD, 'default', None, 'default').endswith(
             f'{THREAD} --permission-mode default'))
+
+    def test_a_direct_tab_without_a_known_mode_is_left_alone(self):
+        self.entry.update(agent_channel='acp', acp_instance='d' * 32)
+        session = Mock()
+        session.snapshot.return_value = {'config_options': OPTIONS[:2]}
+        with patch.object(agy_acp.POOL, 'connect', return_value=session):
+            self.assertEqual(self.refused('tui'), restart_tab.MODE_UNKNOWN)
+
+    def test_a_host_that_does_not_close_keeps_its_pane(self):
+        self.close.side_effect = agy_acp.HostError('Claude is working. Wait until it finishes.')
+        self.entry.update(agent_channel='acp', acp_instance='d' * 32)
+        session = Mock()
+        session.snapshot.return_value = {'config_options': OPTIONS}
+        with patch.object(agy_acp.POOL, 'connect', return_value=session):
+            self.assertIn('is working', self.refused('tui'))
+        self.assertIs(self.close.call_args.kwargs['only_idle'], True)
+        self.entry.pop('agent_channel')
+        self.direct.return_value = {'started': False}  # the start was only late: its host is up and works
+        self.assertIs(self.switch('acp')['started'], False)
+        self.resume.assert_not_called()
+
+    def test_a_turn_that_starts_during_the_switch_stops_it(self):
+        self.idle.side_effect = [None, restart_tab.Refused(409, 'busy')]
+        self.assertEqual(self.refused('acp'), 'busy')
 
     def test_refusals_change_nothing(self):
         self.assertEqual(self.refused('tui'), 'This tab already uses that connection.')
@@ -278,6 +309,73 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(self.post('/mobile/api/key', dict(body, key='Escape', stop=True, turn='t1'))[0], 200)
             stop.assert_called_once_with(self.config, turn='t1')
         self.assertFalse([call for call in run.call_args_list if 'send-keys' in call.args[0]])
+
+
+class CloseTests(unittest.TestCase):
+    """The switch and the restart end a direct tab's host only while it is idle."""
+
+    def close(self, host, **fields):
+        return hosts.call(host, host.dispatch, host.tether, {'op': 'close', 'session': host.session_id, **fields})
+
+    def test_the_host_checks_and_closes_in_one_step(self):
+        def own_turn(host):
+            hosts.update(host, sessionUpdate='async_task_spawned', asyncTaskId='a', taskType='turn')
+
+        def shell(host):
+            hosts.update(host, sessionUpdate='async_task_spawned', asyncTaskId='b', taskType='shell', name='sleep 9')
+
+        def unread(host):
+            self.enterContext(patch.object(host, '_unread', return_value=[(('agy-out', None), 1)]))
+        for work in (hosts.go, own_turn, shell, unread):
+            with self.subTest(work.__name__):
+                host = hosts.make_host(agent='claude')
+                work(host)
+                self.assertEqual(self.close(host, only_idle=True).code, 'busy')
+                self.assertIsNone(host._shutdown)
+        host = hosts.make_host(agent='claude')
+        self.assertEqual(self.close(host, only_idle=True).result, {'closing': True})
+        host = hosts.make_host(agent='claude')
+        hosts.go(host)
+        self.assertEqual(self.close(host).result, {'closing': True})  # closing the tab itself still ends the turn
+
+    def test_the_caller_hears_a_refusal_an_unreachable_host_and_one_that_stays(self):
+        session = Mock(closed=False)
+        session.snapshot.return_value = {'pid': os.getpid(), 'session_id': THREAD}
+        pool = Mock()
+        pool._candidates.return_value = [{}]
+        with patch.object(agy_acp, 'IDLE_CLOSE_WAIT', .1):
+            for reply, text in (({'ok': False, 'error': 'Claude is working.'}, 'is working'),
+                                (TimeoutError(), 'did not answer'), ({'ok': True, 'result': {}}, 'not stopped yet')):
+                with self.subTest(text):
+                    pool.connect.return_value = session
+                    session.call.side_effect = [reply]
+                    with self.assertRaisesRegex(agy_acp.HostError, text):
+                        agy_acp.close_host('%7', pool=pool, only_idle=True, allowed_pids={1})
+            pool.connect.return_value = None
+            with self.assertRaisesRegex(agy_acp.HostError, 'could not reach'):
+                agy_acp.close_host('%7', pool=pool, only_idle=True, allowed_pids={1})
+
+
+class SettingTests(unittest.TestCase):
+    def test_a_claude_start_needs_every_setting_confirmed(self):
+        for wanted, kept in (({'model': 'gemini-4-carbon'}, {'model'}), ({'model': 'not-offered'}, set())):
+            with self.subTest(wanted):
+                host = hosts.make_host(agent='claude')
+                host.keep = kept
+                with self.assertRaises(hosts.agy_acp_host.StartError):
+                    host._apply_config(wanted)
+        host = hosts.make_host(agent='claude')
+        host._apply_config({'effort': 'high', 'mode': 'plan'})  # this model has no effort setting
+        self.assertEqual(host.desired, {'mode': 'plan'})
+        effort = {'id': 'effort', 'type': 'select', 'name': 'Effort', 'currentValue': 'low',
+                  'options': [{'value': 'low', 'name': 'Low'}, {'value': 'high', 'name': 'High'}]}
+        for wanted, kept in (('high', {'effort'}), ('max', set())):
+            with self.subTest(wanted):
+                host = hosts.make_host(agent='claude')
+                host.config_options.append(dict(effort))
+                host.keep = kept
+                with self.assertRaises(hosts.agy_acp_host.StartError):
+                    host._apply_config({'effort': wanted})
 
 
 class OwnTurnTests(unittest.TestCase):

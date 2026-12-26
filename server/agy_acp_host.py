@@ -1462,12 +1462,17 @@ class Host:
         """Set config after new or resume. agy does not keep model, effort or mode across resume (probe 1).
 
         A mode that agy refuses, or does not report back, stops the start: the tab must not run in another mode than
-        the one asked for. A model or effort that agy refuses only warns, in the pane and as an event.
+        the one asked for. A model or effort that agy refuses only warns, in the pane and as an event. A Claude tab
+        has no pane text to warn in, so there every setting must be confirmed. Effort is skipped for a Claude model
+        that has none.
         """
         if self.agent == 'claude' and 'model' in wanted:
             wanted = dict(wanted, model=claude_acp.offered_model(self.config_options, wanted['model']))
         order = [key for key in CONFIG_ORDER if key in wanted] + [key for key in wanted if key not in CONFIG_ORDER]
         for config_id in order:
+            if self.agent == 'claude' and config_id == 'effort' and not any(
+                    isinstance(o, dict) and o.get('id') == 'effort' for o in self.config_options):
+                continue
             box = {}
             try:
                 self.set_config(config_id, wanted[config_id], STARTUP,
@@ -1478,7 +1483,7 @@ class Host:
                 if box['done'] is not None:
                     raise box['done']
             except OpError as exc:
-                if config_id in REQUIRED_CONFIG or exc.code in ('closing', 'gone', 'session_ended'):
+                if self.agent == 'claude' or config_id in REQUIRED_CONFIG or exc.code in ('closing', 'gone', 'session_ended'):
                     raise StartError(f'Could not set {config_id} to {wanted[config_id]}: {exc.message}') from exc
                 self.say(f'could not set {config_id}: {exc.message}')
                 self.emit({'type': 'warning', 'config_id': config_id, 'value': wanted[config_id],
@@ -2396,11 +2401,18 @@ class Host:
             self._check_session(request)
             self._check_open()
             self._commit(client)
+            if request.get('only_idle') and not self._idle():
+                raise OpError('busy', f'{self.name} is working. Wait until it finishes.')
             self._shutdown = 'close'
             self.cancel('close', INTERNAL)
             self.set_state('closing')
             return {'closing': True}
         raise OpError('invalid', f'Unknown op {op!r}.')
+
+    def _idle(self):
+        """True when a close ends no work: nothing runs or waits for an answer, and no unread line can say otherwise."""
+        return (self.state == 'idle' and not (self.turn or self.pending or self.tasks) and not self.conn.partial
+                and not any(kind in ('agy-out', 'agy-exit') for (kind, _item), _mask in self._unread()))
 
     # socket --------------------------------------------------------------------------------------------------------
     def _accept(self):

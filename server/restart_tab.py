@@ -301,6 +301,8 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
         cur_model = next((o.get('currentValue') for o in opts if isinstance(o, dict) and o.get('id') == 'model'), None)
         cur_effort = (agy_acp._effort_option(opts) or {}).get('currentValue')
         cur_mode = agy_acp.current_mode(snap)
+        if agent == 'claude' and not cur_mode:
+            raise Refused(409, MODE_UNKNOWN)
         # B4/B3: only pass --full-auto when cur_mode is unknown or 'auto', and check sandbox once here so
         # fallback sets @agy_launch_notice and returns launch_notice.
         fallback_notice = None
@@ -316,8 +318,11 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
                                        credential=entry.get('agy_credential'), agent=agent)
         shell = default_shell(run, pane)
         title = delegate.source_title(entry, fallback=pane)
+        if agent == 'claude':
+            _close_idle(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed_before, run=run)
         audit.record('tab.restart', f'Restarted tab {title} (acp)', pane=pane, channel=agy_acp.CHANNEL)
-        agy_acp.close_host(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed_before, run=run)
+        if agent != 'claude':
+            agy_acp.close_host(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed_before, run=run)
         return _start_direct(run, pane, agent, folder, shell, thread, command, sleep, notice=fallback_notice)
     profile = None
     if agent == 'codex':
@@ -341,11 +346,14 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
     return reply
 
 
+MODE_UNKNOWN = ('Tether could not read the permission mode of this tab, so it changed nothing. '
+                'Close any menu in the tab, then try again.')
 CLAUDE_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 
 
 def _terminal_choices(entry, run):
-    """(model, effort, mode id) of an idle Claude terminal tab. An unknown mode becomes the one that asks most."""
+    """(model, effort, mode id) of an idle Claude terminal tab. Refuses when the screen does not show the mode: a
+    guess could let a tab in plan mode write."""
     import agents
     import claude_acp
     import claude_hooks
@@ -358,8 +366,9 @@ def _terminal_choices(entry, run):
         state = None
     effort = claude_hooks.with_effort({}, metrics, state).get('effort')
     screen = footer.mode_screen(terminal_input.capture(entry, run, styled=True))
-    seen = screen.get('observed') and not screen.get('mode_problem')
-    mode = (footer.mode_key(screen.get('mode')) if seen else None) or 'default'
+    mode = footer.mode_key(screen['mode']) if screen.get('mode_row') and not screen.get('mode_problem') else None
+    if not mode:
+        raise Refused(409, MODE_UNKNOWN)
     return model, effort if effort in CLAUDE_EFFORTS else None, claude_acp.MODE_IDS.get(mode, mode)
 
 
@@ -367,10 +376,19 @@ def _terminal_command(thread, model, effort, mode):
     command = terminal_input.resume_command(thread)
     # The mode is always named: without it Claude starts in the settings' default mode, which may ask less.
     for flag, value in (('--model', None if model == 'default' else model), ('--effort', effort),
-                        ('--permission-mode', mode or 'default')):
+                        ('--permission-mode', mode)):
         if value:
             command += f' {flag} {shlex.quote(value)}'
     return command
+
+
+def _close_idle(pane, **options):
+    """End a direct Claude tab's host, only while it is idle. Refuses, and the pane must not be respawned, otherwise."""
+    import agy_acp
+    try:
+        agy_acp.close_host(pane, only_idle=True, **options)
+    except agy_acp.HostError as exc:
+        raise Refused(409, str(exc)) from exc
 
 
 def switch(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.sleep):
@@ -414,18 +432,21 @@ def switch(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.sl
         model = next((o.get('currentValue') for o in opts if isinstance(o, dict) and o.get('id') == 'model'), None)
         effort = (agy_acp._effort_option(opts) or {}).get('currentValue')
         choices = (model, effort if effort in CLAUDE_EFFORTS else None, agy_acp.current_mode(snap))
+        if not choices[2]:
+            raise Refused(409, MODE_UNKNOWN)
     else:
         try:
             agy_acp.require_trusted(folder, agent='claude')
         except ValueError as exc:
             raise Refused(409, str(exc)) from exc
         choices = _terminal_choices(entry, run)
+        _require_idle(entry, run, 'switch')  # again, right before the respawn: Claude can start a turn by itself
+    if direct:
+        _close_idle(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed, run=run)
     audit.record('tab.channel', f"Switched tab {title} to {'the terminal' if direct else 'a direct connection'}",
                  pane=pane, channel=channel)
     warning = None
-    if direct:
-        agy_acp.close_host(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed, run=run)
-    else:
+    if not direct:
         model, effort, mode = choices
         command = agy_acp.host_command(folder, pane=pane, resume=thread, model=model, effort=effort, mode=mode,
                                        agent='claude')
@@ -433,7 +454,10 @@ def switch(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.sl
         if reply['started']:
             return reply
         warning = 'Claude did not start on a direct connection, so Tether opened this chat in the terminal again.'
-        agy_acp.close_host(pane, run=run)
+        try:
+            _close_idle(pane, run=run)  # it may have become ready late
+        except Refused as exc:
+            return {**reply, 'warning': f'Claude did not confirm the direct connection in time. {exc}'}
     agy_acp.clear_pane_markers(pane, run=run)
     reply = {'pane': pane, 'thread': thread, 'agent': 'claude', 'channel': 'tui', 'started': False}
     if respawn_resume(run, pane, folder, shell, thread, _terminal_command(thread, *choices), sleep):

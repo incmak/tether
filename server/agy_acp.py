@@ -50,6 +50,7 @@ SERVER_SCRIPT = Path(__file__).resolve().with_name('server.py')
 _DEFAULT_RUN = subprocess.run
 
 START_READY_TIMEOUT = 22.0
+IDLE_CLOSE_WAIT = 20.0  # the host's own close, stdin, SIGTERM and SIGKILL steps take up to 18 s
 START_PROMPT_TIMEOUT = 6.0
 START_TOTAL_TIMEOUT = START_READY_TIMEOUT + START_PROMPT_TIMEOUT
 START_WORKTREE_TOTAL_TIMEOUT = 150.0
@@ -1680,8 +1681,14 @@ def set_mode(entry, mode, *, pool=None, run=None):
     return {'mode': mode_key(entry, current_mode({'config_options': updated}) or mode), 'config_options': updated}
 
 
-def close_host(pane, *, expected_instance=None, allowed_pids=None, run=None, timeout=5.0, wait_exit=2.0, pool=None):
-    """Ask a pane's ACP host to send session/close and shut down cleanly before kill-pane."""
+def close_host(pane, *, expected_instance=None, allowed_pids=None, run=None, timeout=5.0, wait_exit=2.0, pool=None,
+               only_idle=False):
+    """Ask a pane's ACP host to send session/close and shut down cleanly before kill-pane.
+
+    only_idle: the host checks that no work runs in the same step that starts the close. HostError when it refuses,
+    cannot be reached or does not end: then the caller must leave the pane alone."""
+    if only_idle:
+        wait_exit = IDLE_CLOSE_WAIT
     pool = pool or POOL
     if not isinstance(pane, str) or not _PANE.fullmatch(pane) or not pool._candidates(pane, paths.acp_runtime()):
         pool.forget(pane)
@@ -1691,18 +1698,26 @@ def close_host(pane, *, expected_instance=None, allowed_pids=None, run=None, tim
     sess = pool.connect(pane, expected_instance=expected_instance, allowed_pids=allowed_pids, timeout=2.0)
     if sess is None:
         pool.forget(pane)
+        if only_idle:
+            raise HostError('Tether could not reach the agent in this tab. Try again.')
         return False
     snap = sess.snapshot()
     pid = snap.get('pid')
     try:
-        sess.call('close', timeout=timeout, session=snap['session_id'])
-    except (OSError, TimeoutError, RuntimeError):
-        pass
+        reply = sess.call('close', timeout=timeout, session=snap['session_id'], **({'only_idle': True} if only_idle else {}))
+        if only_idle and (not isinstance(reply, dict) or reply.get('ok') is not True):
+            raise HostError((reply.get('error') if isinstance(reply, dict) else None) or 'The agent did not close. Try again.')
+    except (OSError, TimeoutError, RuntimeError) as exc:
+        if only_idle:
+            raise exc if isinstance(exc, HostError) else HostError('The agent did not answer the close. Try again.') from exc
     deadline = time.monotonic() + wait_exit
     while time.monotonic() < deadline:
         if sess.closed and (not isinstance(pid, int) or _pid_gone(pid)):
             break
         time.sleep(0.05)
+    else:
+        if only_idle:
+            raise HostError('The agent has not stopped yet. Open the tab to check.')
     pool.forget(pane)
     return True
 
