@@ -1125,6 +1125,32 @@ class SubmitTimingTests(unittest.TestCase):
                 with self.assertRaises(terminal.DeliveryUncertain):
                     self.submit_without_a_box_after_enter(message, record(text))
 
+    def test_plan_command_is_confirmed_when_its_plan_box_empties(self):
+        # Claude 2.1.358: Enter, "Plan: TEXT" in the box for 0.6 s, an empty box, and the record 11 s later (B1558).
+        for message, redraw, empties, typed, delivered in (
+                ('/plan fix the login bug', 'Plan: fix the login bug', .6, False, True),
+                ('/plan fix the login bug', 'Plan: fix the login bug', 60, False, False),
+                ('/plan fix the login bug', 'Plan: fix the login bug', .6, True, False),
+                ('fix the login bug', 'my own question', .6, False, False)):
+            with self.subTest(message=message, empties=empties, typed=typed):
+                self.reset_pane('claude')
+                self.receipt_log('claude')
+                self.rendered_draft, self.enter_delay = message, empties
+
+                def run(command, **kwargs):
+                    if command[1] == 'send-keys':
+                        self.rendered_draft = redraw
+                    return self.run_tmux(command, **kwargs)
+
+                with patch.object(terminal, '_typed_in_pane', side_effect=lambda *a, **k: typed and bool(self.enters)):
+                    if delivered:
+                        self.assertIsNone(terminal.submit(self.entry, message, run))
+                        self.assertLess(self.clock.now, 2)
+                    else:
+                        with self.assertRaises(terminal.DeliveryUncertain):
+                            terminal.submit(self.entry, message, run)
+                self.assertEqual(len(self.enters), 1)
+
     def test_box_gone_without_a_matching_record_stays_unconfirmed(self):
         for message, record in (('/restart', None), ('/restart', self.command_record('/clear')),
                                 ('/model opus', self.command_record('/model', 'sonnet')),
