@@ -4292,15 +4292,21 @@ class ModelPickerTests(unittest.TestCase):
     @contextlib.contextmanager
     def controlled_clock(self):
         """model_picker and receipt_record read self.now. Each mocked tmux call (tick) moves it 10 ms forward, so a
-        record written after a key is later than the mark, whatever real time the test takes."""
+        record written after a key is later than the mark, whatever real time the test takes. A slow tmux call (stall)
+        uses up model_picker's wait budgets, as a real one does."""
         import model_picker
         self.now = 1_800_000_000.0
-        clock = SimpleNamespace(monotonic=time.monotonic, sleep=time.sleep, time=lambda: self.now)
+        clock = SimpleNamespace(monotonic=lambda: self.now, sleep=time.sleep, time=lambda: self.now)
         with patch.object(model_picker, 'time', clock):
             yield
 
     def tick(self):
         self.now += 0.01
+
+    def stall(self):
+        """tmux takes as long as its own timeout, longer than the wait for Claude's answer."""
+        self.now += 5
+        return ''
 
     def fable_picker(self, top):
         return '\n'.join(top) + '\n▔' + self.screen(self.CLAUDE_MODEL).split('▔', 1)[1].replace(
@@ -4322,6 +4328,7 @@ class ModelPickerTests(unittest.TestCase):
                 if argv[1] == 'send-keys':
                     keys.append(argv[-1])
                     if argv[-1] in slow_keys:
+                        self.stall()
                         raise subprocess.TimeoutExpired('tmux', 5)
                     return subprocess.CompletedProcess(argv, 0, stdout='')
                 if not keys:
@@ -4333,6 +4340,8 @@ class ModelPickerTests(unittest.TestCase):
                     stream.write(''.join(item() if callable(item) else item for item in appends.get(index, ())))
                 screen = after[min(index, len(after) - 1)]
                 if isinstance(screen, Exception):  # tmux did not answer in time, or did not start
+                    if isinstance(screen, subprocess.TimeoutExpired):
+                        self.stall()
                     raise screen
                 if screen is None:  # a failed capture: tmux prints nothing and exits with an error
                     return subprocess.CompletedProcess(argv, 1, stdout='', stderr="can't find pane: %1")
@@ -4518,6 +4527,11 @@ class ModelPickerTests(unittest.TestCase):
                     picker, after, {receipt_read: [lambda: self.receipt_record('set', message)]}, slow_keys=slow)
                 self.assertEqual(result['message'], message)
                 self.assertEqual(sent, keys)
+        # A read that is slow but works shows the switch dialog after the wait is over: Enter still gets its own wait.
+        result, sent = self.transcript_switch(
+            picker, [dialog, picker, idle], {0: [self.stall], 1: [lambda: self.receipt_record('set', message)]})
+        self.assertEqual(result['message'], message)
+        self.assertEqual(sent, ['s', 'Enter'])
         # The key did not arrive: no receipt, so Tether refuses and closes the picker that is still open.
         result, sent = self.transcript_switch(picker, [picker], {}, slow_keys=('s',))
         self.assertTrue(str(result).startswith('Could not confirm the model change.'), str(result))

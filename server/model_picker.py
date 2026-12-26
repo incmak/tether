@@ -12,6 +12,7 @@ import subprocess
 import time
 from collections import Counter
 from datetime import datetime
+from functools import partial
 
 import choice_state
 import claude_probe
@@ -1606,7 +1607,16 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
     result = {'applied': True}
     # A failed Claude capture must not skip the transcript read: without it, apply() would press Escape after Claude
     # had already confirmed (B1783).
-    for screen in screen_reads(entry, run, sleep, COMMAND_TIMEOUT, skip_failed=agent == 'claude'):
+    reads = partial(screen_reads, entry, run, sleep, COMMAND_TIMEOUT, skip_failed=agent == 'claude')
+
+    def answer_screens():
+        for screen in reads():
+            yield screen
+            if 'note' in result:  # Enter just confirmed the switch dialog: it gets its own wait, and at least one read
+                yield from reads()
+                return
+
+    for screen in answer_screens():
         if agent == 'claude' and 'note' not in result and (switch_model := claude_switch_model(screen)):
             if not switch_matches(switch_model, model_label):
                 # Esc cancels the dialog and returns to the picker (checked live on 2.1.336). Wait for the picker, so
