@@ -1767,9 +1767,31 @@ def _web_draft(pane, *, bounded=False, scope=None):
     return latest_text
 
 
+# After its first thread arrives, an open page moves a draft from the tab's pre-thread keys within about 25 seconds
+# (hooks.ts replaces a silent stream after that time). A page opened later offers that draft only under "Recover drafts".
+EARLY_DRAFT_HOLD = 60
+EARLY_DRAFTS = {}  # pane -> ((thread, text), when this state was first seen)
+
+
 def _chat_draft(entry):
-    """The unsent text of the tab's current chat. A draft left in an earlier conversation must not hold back a watch alert."""
-    return _web_draft(entry['id'], bounded=True, scope=tab_tidy.draft_scope(entry))
+    """The unsent text of the tab's current chat. A draft that its message box does not show must not hold back a
+    watch alert: one from an earlier conversation, or one left under a pre-thread key after the thread arrived."""
+    pane, thread, scope = entry['id'], helper_tabs._thread(entry), tab_tidy.draft_scope(entry)
+    if not thread:
+        return _web_draft(pane, bounded=True, scope=scope)
+    current = [pane, thread]
+    # Read the early keys first: a draft that the page moves between these two reads then shows up in one of them.
+    early = _web_draft(pane, bounded=True, scope=[key for key in scope if key != current])
+    now, state = time.monotonic(), (thread, early)
+    seen, since = EARLY_DRAFTS.get(pane, (None, now))
+    if not early:
+        EARLY_DRAFTS.pop(pane, None)
+    elif seen != state:
+        since = now
+        EARLY_DRAFTS[pane] = state, since
+    if text := _web_draft(pane, bounded=True, scope=[current]):
+        return text
+    return early if early and now - since < EARLY_DRAFT_HOLD else ''
 
 
 def undo_env():

@@ -189,6 +189,85 @@ class RunnerTests(unittest.TestCase):
         drafts = server.prefs_sync.load()['prefs']['drafts']
         self.assertEqual({key: drafts[key]['text'] for key in past}, past)
 
+    def test_a_stranded_draft_from_before_the_thread_stops_holding_back_the_wake(self):
+        thread, other = '11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222'
+        self.enterContext(patch.object(server.prefs_sync, 'FILE', self.root / 'prefs.json'))
+        self.enterContext(patch.object(server.time, 'monotonic', side_effect=lambda: self.now))
+        self.enterContext(patch.dict(server.EARLY_DRAFTS, clear=True))
+        self.entry.update(owner_pid=24, process_start='800')
+        pane, agent = self.entry['id'], self.entry['agent']
+
+        def save(key, text):
+            self.now += 0.001  # the store keeps the newest edit
+            server.prefs_sync.save({'drafts': {json.dumps(key): {'text': text, 'at': self.now}}})
+
+        for early in ([pane, None, agent], [pane, 'pending-24-800']):
+            with self.subTest(key=early):
+                self.entry['thread'] = thread
+                save(early, 'typed before the first thread')
+                self.assertTrue(server._chat_draft(self.entry))
+                self.now += server.EARLY_DRAFT_HOLD - 1
+                self.assertTrue(server._chat_draft(self.entry), 'an open page can still move it')
+                self.now += 1
+                self.assertEqual(server._chat_draft(self.entry), '')
+                save(early, 'typed before the first thread, and still being typed')
+                self.assertTrue(server._chat_draft(self.entry), 'an edit starts the hold again')
+                self.now += server.EARLY_DRAFT_HOLD
+                self.assertEqual(server._chat_draft(self.entry), '')
+                self.entry['thread'] = other
+                self.assertTrue(server._chat_draft(self.entry), 'a new thread starts the hold again')
+                self.now += server.EARLY_DRAFT_HOLD
+                save([pane, other], 'in the box')
+                self.assertEqual(server._chat_draft(self.entry), 'in the box')
+                save([pane, other], '')
+                self.assertEqual(server._chat_draft(self.entry), '')
+                self.entry['thread'] = None
+                self.assertTrue(server._chat_draft(self.entry), 'without a thread the box shows it')
+                self.now += server.EARLY_DRAFT_HOLD
+                self.assertTrue(server._chat_draft(self.entry), 'without a thread the box shows it')
+                self.assertTrue(server._web_draft(pane), 'closing and sleeping still see it')
+                save(early, '')
+                self.assertEqual(server._chat_draft(self.entry), '')
+                self.entry['thread'] = other
+                self.assertEqual(server._chat_draft(self.entry), '')
+                self.assertEqual(server.EARLY_DRAFTS, {})
+
+    def test_a_wake_goes_out_past_a_stranded_draft_and_keeps_it(self):
+        self.enterContext(patch.object(server.prefs_sync, 'FILE', self.root / 'prefs.json'))
+        self.enterContext(patch.object(server.time, 'monotonic', side_effect=lambda: self.now))
+        self.enterContext(patch.dict(server.EARLY_DRAFTS, clear=True))
+        self.entry.update(thread='11111111-1111-4111-8111-111111111111', owner_pid=24, process_start='800')
+        key = json.dumps([self.entry['id'], 'pending-24-800'])
+        server.prefs_sync.save({'drafts': {key: {'text': 'stranded', 'at': self.now}}})
+        self.runner.draft = server._chat_draft
+        watch_id, child = self.run_watch()
+        child.lines = ['event']
+        with self.assertLogs('watches', 'WARNING'):
+            self.tick()
+        self.submit.assert_not_called()
+        with self.assertLogs('watches', 'WARNING'):
+            self.tick(10)
+        self.submit.assert_not_called()
+        self.tick(server.EARLY_DRAFT_HOLD)
+        self.submit.assert_called_once()
+        self.assertEqual(self.read(watch_id)['delivered'], 1)
+        self.assertEqual(server.prefs_sync.load()['prefs']['drafts'][key]['text'], 'stranded')
+
+    def test_a_draft_that_the_page_moves_between_the_reads_still_counts(self):
+        thread = '11111111-1111-4111-8111-111111111111'
+        entry = dict(self.entry, thread=thread, owner_pid=24, process_start='800')
+        pane = entry['id']
+        store = {json.dumps([pane, 'pending-24-800']): {'text': 'moving', 'at': 1}}
+
+        def load(**_):
+            before = dict(store)
+            store.clear()
+            store[json.dumps([pane, thread])] = {'text': 'moving', 'at': 2}
+            return {'prefs': {'drafts': before}}
+
+        with patch.object(server.prefs_sync, 'load', side_effect=load), patch.dict(server.EARLY_DRAFTS, clear=True):
+            self.assertEqual(server._chat_draft(entry), 'moving')
+
     def test_busy_approval_and_draft_do_not_consume_events(self):
         watch_id, child = self.run_watch()
         child.lines = ['pending']
