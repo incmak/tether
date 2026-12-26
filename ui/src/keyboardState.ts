@@ -1,4 +1,5 @@
 import { useLayoutEffect } from 'react'
+import type { MouseEvent } from 'react'
 
 const TEXT_INPUT = new Set(['text', 'search', 'email', 'password', 'tel', 'url', 'number'])
 
@@ -6,6 +7,14 @@ function editable(element: Element | null) {
   if (element instanceof HTMLInputElement) return !element.readOnly && TEXT_INPUT.has(element.type)
   if (element instanceof HTMLTextAreaElement) return !element.readOnly
   return element instanceof HTMLElement && (element.isContentEditable || element.tagName === 'IFRAME')
+}
+
+// At phone width the tab bar hides while a text box has the focus (ExplorerPhone.css). A press on a control would move
+// the focus, the bar would return, and the control would move away before the click. So a press leaves the focus in the box.
+// Put this on each area just above the message box. A press on another text box still moves the focus.
+export function keepTypingFocus(event: MouseEvent) {
+  const target = event.target as Element
+  if (event.button === 0 && editable(document.activeElement) && target.closest('button, a, label, summary') && !editable(target) && !target.closest('select')) event.preventDefault()
 }
 
 // Keep the keyboard state in sync with focus and the measured viewport.

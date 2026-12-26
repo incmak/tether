@@ -6,6 +6,7 @@ export { formatElapsed } from './paneState'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ChevronDown, X } from 'lucide-react'
+import { keepTypingFocus } from './keyboardState'
 import './Notices.css'
 
 export type NoticeVariant = 'default' | 'info' | 'warning' | 'error'
@@ -56,11 +57,7 @@ function NoticeCard({ item }: { item: NoticeItem }) {
 export function NoticeStack({ items }: { items: NoticeItem[] }) {
   const ordered = GROUPS.flatMap(group => items.filter(item => (item.group ?? 'attention') === group))
   if (!ordered.length) return null
-  // On narrow screens the tab bar hides while the message box has the focus. A press on a button would move the focus, the bar
-  // would return, and the button would move away before the click. So a press on a button or link leaves the focus in the box.
-  return <div className="notice-stack" onMouseDown={event => {
-    if (event.button === 0 && document.activeElement?.matches('.composer textarea') && (event.target as Element).closest('button, a')) event.preventDefault()
-  }}>{ordered.map(item => <NoticeCard key={item.id} item={item} />)}</div>
+  return <div className="notice-stack" onMouseDown={keepTypingFocus}>{ordered.map(item => <NoticeCard key={item.id} item={item} />)}</div>
 }
 
 // Time since `since` (ms), updated each second without a React render.

@@ -158,9 +158,7 @@ export function DialogCard({ dialog, screenKeys, disabled, onAction }: { dialog:
       {block.more_below !== 0 && more('Down', block.more_below)}
     </ul>
   }
-  // On a phone the bottom bar hides while a text box has the focus. A press on a button would move the focus, the bar
-  // would return, and the button would move away under the finger. So a press on a button leaves the focus in the box.
-  return <div className="dlg-card" onMouseDown={event => { if (document.activeElement instanceof HTMLInputElement && (event.target as Element).closest('button')) event.preventDefault() }}>
+  return <div className="dlg-card">
     {dialog.tabs && <div ref={tabRowRef} className="perm-tabs" role="tablist" aria-label={`${dialog.title} tabs`}>
       {dialog.tabs.map(tab => <button key={tab} type="button" role="tab" aria-selected={tab === dialog.tab} aria-busy={busy === `tab-${tab}` || undefined} aria-disabled={off || undefined}
         onClick={() => { if (tab !== dialog.tab) void act(`tab-${tab}`, { action: 'tab', tab }) }}>{tab}</button>)}
