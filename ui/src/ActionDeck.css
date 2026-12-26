@@ -30,9 +30,10 @@
 .deck-branch { padding: 1px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
 .deck-context-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .deck-blast { padding: 1px 6px; border: 1px solid var(--line); border-radius: 4px; font-size: 11px; font-weight: 600; color: var(--muted); background: var(--surface); }
-.deck-blast.is-shared_checkout, .deck-blast.is-external { color: var(--attention); border-color: color-mix(in srgb, var(--attention) 40%, var(--line)); }
+.deck-blast.is-shared_checkout, .deck-blast.is-external { color: var(--attention-ink); border-color: color-mix(in srgb, var(--attention) 40%, var(--line)); }
 .deck-diff { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.deck-collision { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 4px; font-size: 11px; font-weight: 600; color: var(--attention); background: color-mix(in srgb, var(--attention) 12%, transparent); border: 1px solid color-mix(in srgb, var(--attention) 35%, transparent); }
+.deck-collision { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 4px; font-size: 11px; font-weight: 600; color: var(--attention-ink); background: color-mix(in srgb, var(--attention) 12%, transparent); border: 1px solid color-mix(in srgb, var(--attention) 35%, transparent); }
+.deck-nc { margin: 0; color: var(--error); font-size: 13px; overflow-wrap: anywhere; }
 .deck-collision.is-high { color: var(--error); background: color-mix(in srgb, var(--error) 12%, transparent); border-color: color-mix(in srgb, var(--error) 35%, transparent); }
 .deck-code { margin: 2px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); font-size: 12px; line-height: 1.45; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; }
 .deck-choices { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
