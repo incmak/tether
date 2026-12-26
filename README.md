@@ -140,6 +140,9 @@ App Store app's bundled CLI. If Tether cannot run the CLI, add the Serve name to
 
 For a trusted LAN, `MOBILE_TMUX_HOST=0.0.0.0` allows token access over the network.
 Plain HTTP sends the token and chat without encryption. Push notifications and home-screen installation need HTTPS.
+Plain HTTP is also slower with many chats open. Over HTTP/1.1 a browser opens at most 6 connections to one server,
+for all its tabs together. So each Tether window keeps a live connection for 2 chats, and the other chats it shows
+check for news every few seconds. An HTTPS front that speaks HTTP/2, such as Tailscale Serve, has no such limit.
 On a phone or tablet, open `/chat/` and use “Add to Home Screen” where the browser supports it.
 
 ### Tailscale Serve sign-in

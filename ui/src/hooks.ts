@@ -28,6 +28,30 @@ export function applyDelta<T>(shown: T | undefined, delta: Delta): T | undefined
   return next as T
 }
 
+// B27: over HTTP/1.x a browser opens at most 6 connections to one host, for all its tabs together, and each open
+// stream keeps one. With 6 streams (a split view and a second window) no other request starts: a chat never opens.
+// So on HTTP/1.x a page keeps at most 2 streams. Other panes poll at their interval and take a stream when one closes.
+// Browsers speak HTTP/2 only over TLS; an HTTPS front that answers in HTTP/1.1 says so in nextHopProtocol.
+export const HTTP1_STREAMS = 2
+const openStreams = new Set<EventSource>()
+function http1() {
+  if (location.protocol === 'http:') return true
+  const page = performance.getEntriesByType?.('navigation')[0] as PerformanceNavigationTiming | undefined
+  return /^http\/1/i.test(page?.nextHopProtocol ?? '')
+}
+function openStream(url: string) {
+  for (const stream of openStreams) if (stream.readyState === 2) openStreams.delete(stream)  // CLOSED by itself: no connection
+  if (openStreams.size >= HTTP1_STREAMS && http1()) return null
+  const stream = new EventSource(url)
+  openStreams.add(stream)
+  return stream
+}
+function closeStream(stream: EventSource | null) {
+  if (!stream) return
+  stream.close()
+  openStreams.delete(stream)
+}
+
 // One request at a time. Abort obsolete requests and pause polling in hidden tabs.
 // `initial` shows saved data at once (no loading state) while the first fetch runs.
 /** streamPath: an SSE path that pushes new data. As a function, it gets the data on screen when the stream opens,
@@ -82,7 +106,8 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
     const cancel = () => { active.current?.abort(); running.current = null }
     const connect = () => {
       if (!streamPath || !('EventSource' in window) || document.hidden || stopped) return
-      stream = new EventSource(`/mobile/api/${typeof streamPath === 'function' ? streamPath(shown.current) : streamPath}`)
+      stream = openStream(`/mobile/api/${typeof streamPath === 'function' ? streamPath(shown.current) : streamPath}`)
+      if (!stream) return  // B27: no stream slot free on HTTP/1.x; tick() polls and tries again
       stream.onmessage = event => {
         try {
           const result = normalizeBridge(JSON.parse(event.data) as T)
@@ -97,7 +122,7 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
         let version: unknown
         try { version = (JSON.parse((event as MessageEvent<string>).data) as { version?: unknown }).version } catch { version = undefined }
         if (!version || version !== (shown.current as { version?: unknown } | undefined)?.version) {
-          current.close(); if (stream === current) stream = null
+          closeStream(current); if (stream === current) stream = null
           received = 0
           return
         }
@@ -109,7 +134,7 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
         let next: T | undefined
         try { next = applyDelta(shown.current, JSON.parse((event as MessageEvent<string>).data) as Delta) } catch { next = undefined }
         if (next === undefined) {
-          current.close(); if (stream === current) stream = null
+          closeStream(current); if (stream === current) stream = null
           received = 0
           return
         }
@@ -124,7 +149,7 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
     const tick = async () => {
       if (stopped || document.hidden) return
       if (!received || Date.now() - received > 25000) {
-        if (received) { stream?.close(); stream = null; received = 0 }
+        if (received) { closeStream(stream); stream = null; received = 0 }
         // Fetch first, then open the stream with what is on screen: its first event is then a short `same`,
         // not the whole payload a second time on the same slow link.
         // Join a request that is already running, such as Retry: a second one would only cancel it (a slow link never loads).
@@ -138,7 +163,7 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
     }
     const visibility = () => {
       generation++
-      clearTimeout(timer); stream?.close(); stream = null; received = 0
+      clearTimeout(timer); closeStream(stream); stream = null; received = 0
       if (document.hidden) cancel()
       else void tick()
     }
@@ -146,7 +171,7 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
     document.addEventListener('visibilitychange', visibility)
     return () => {
       stopped = true
-      clearTimeout(timer); stream?.close()
+      clearTimeout(timer); closeStream(stream)
       cancel()
       document.removeEventListener('visibilitychange', visibility)
     }
