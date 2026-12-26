@@ -447,12 +447,10 @@ class HelperTests(unittest.TestCase):
         self.run.options['%14'] = json.dumps(dict(owner_pane='%13', sent_at=1000))
         review_links.add(worker='%14', reviewer='%13', reviewer_thread=HELPER, name='Review the work', agent='codex')
 
-        with patch.object(review_links, 'mark_parent_send') as stamp, \
-                patch.object(review_links, 'agent_prompt') as mark:
+        with patch.object(review_links, 'agent_prompt') as mark:
             self.assertEqual(self.request('send'), (200, {'sent': True, 'pane': '%13', 'delivery': 'queued'}))
         self.send.assert_called_once_with(self.entries[1], 'Follow up', 'Idle', held=True, agent_message=True, sender='%12')
-        stamp.assert_called_once_with('%13', worker_thread=HELPER)
-        mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER)
+        mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER, stamped=True)
 
     def test_agent_send_refuses_a_reviewer_when_its_worker_has_a_different_owner(self):
         self.run.options['%14'] = json.dumps(dict(owner_pane='%12', sent_at=1000))
@@ -476,13 +474,9 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(self.request('send')[0], 200)
         self.send.assert_called_once_with(self.entries[1], 'Follow up', 'Idle', held=True, agent_message=True, sender='%12')
 
-    def test_agent_send_stamps_the_review_cap_before_delivery_and_keeps_it_on_failure(self):
-        # B292: a parent's turn can finish before the send returns, so the stamp must already be stored. A failed
-        # send keeps it: the upgrade pause then holds for at most AGENT_PROMPT_TTL.
-        with patch.object(review_links, 'mark_parent_send') as stamp, \
-                patch.object(review_links, 'agent_prompt') as mark:
+    def test_agent_send_grants_only_after_delivery(self):
+        with patch.object(review_links, 'agent_prompt') as mark:
             def delivered(*args, **kwargs):
-                stamp.assert_called_once_with('%13', worker_thread=HELPER)
                 mark.assert_not_called()
                 return 'submitted'
             self.send.side_effect = delivered
@@ -490,12 +484,10 @@ class HelperTests(unittest.TestCase):
             mark.assert_called_once()
             for failure in (RuntimeError('tmux failed'), OSError('pane gone')):
                 with self.subTest(failure=type(failure).__name__):
-                    stamp.reset_mock()
                     mark.reset_mock()
                     self.reset_record()
                     self.send.side_effect = failure
                     self.assertNotEqual(self.request('send')[0], 200)
-                    stamp.assert_called_once()
                     mark.assert_not_called()
 
     def test_agent_send_marks_the_worker_review_links_only_when_delivered(self):
@@ -507,11 +499,11 @@ class HelperTests(unittest.TestCase):
             mark.assert_not_called()
             self.reset_record()
             self.assertEqual(self.request('send')[0], 200)
-            mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER)
+            mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER, stamped=True)
             mark.reset_mock()
             self.entries[0]['helper'] = 'reviewer'
             self.assertEqual(self.request('send')[0], 200)
-            mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER)
+            mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER, stamped=True)
             # A guessed owner id is no proof for a review grant.
             mark.reset_mock()
             self.reset_record(owner_thread=None)

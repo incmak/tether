@@ -104,6 +104,12 @@ def isolate_notice_monitor(test):
     test.enterContext(patch.object(server.activity_time.STORE, 'maybe_publish'))
 
 
+def parent_send():
+    """An owner agent's send to worker %13, as agent_tabs delivers it (B1405)."""
+    with review_links.agent_delivery('%13', worker_thread=WORKER_THREAD):
+        pass
+
+
 class ReviewLocationTests(unittest.TestCase):
     def test_normalizes_callback_location(self):
         folder = '/worktree'
@@ -5959,7 +5965,7 @@ class ReviewLinksTests(unittest.TestCase):
         rows += [dict(cap=True, worker='%13', worker_thread=WORKER_THREAD, name='Live', parent_send_at=900),
                  dict(cap=True, worker='%13', worker_thread=None, name='Saved', saved_at=990)]
         self.file.write_text(json.dumps(rows))
-        review_links.mark_parent_send('%13', worker_thread=WORKER_THREAD)
+        parent_send()
         caps = {row['name']: row for row in self.rows() if row.get('cap')}
         self.assertEqual(caps['Live']['parent_send_at'], 1000)
         self.assertNotIn('parent_send_at', caps['Saved'])
@@ -5984,7 +5990,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.file.write_text(json.dumps(self.legacy_pair(dict(rounds=3), dict(empty_rounds=2))))
         self.observe(elapsed=0)
         self.clock.return_value = 1001
-        review_links.mark_parent_send('%13', worker_thread=WORKER_THREAD)
+        parent_send()
         for source in (('user', 1002, 1004), ('user', 1001 + review_links.AGENT_PROMPT_TTL - 1, 1700)):
             with self.subTest(source=source):
                 self.turn_source = Mock(return_value=source)
@@ -6162,7 +6168,7 @@ class ReviewLinksTests(unittest.TestCase):
                     self.observe(elapsed=1, **{'%13': 'Working'})
                 self.clock.return_value = 1002
                 if evidence in ('stamp', 'both'):
-                    review_links.mark_parent_send('%13', worker_thread=WORKER_THREAD)
+                    parent_send()
                 if evidence in ('marker', 'both'):
                     review_links.agent_prompt('%13', worker_thread=WORKER_THREAD)
                 if evidence == 'flag':
@@ -6223,7 +6229,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.turn_source = Mock(return_value=('background', None, None))
                 self.observe(elapsed=0, **{'%13': 'Idle'})
                 self.clock.return_value = 1002
-                review_links.mark_parent_send('%13', worker_thread=WORKER_THREAD)
+                parent_send()
                 if marker is not None:
                     self.clock.return_value = marker
                     review_links.agent_prompt('%13', worker_thread=WORKER_THREAD)
@@ -6264,7 +6270,7 @@ class ReviewLinksTests(unittest.TestCase):
         earlier_turn = ('user', 1003, earlier_end)
 
         def read_after_parent_send(_worker):
-            review_links.mark_parent_send('%13', worker_thread=WORKER_THREAD)
+            parent_send()
             self.clock.return_value = earlier_end + 1
             self.turn_source.side_effect = None
             return earlier_turn

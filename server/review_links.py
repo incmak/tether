@@ -1458,22 +1458,6 @@ def _parent_can_decide(cap):
     return not _saved(cap) or stage.get('sent') or _feedback_in_flight.get(_cap_key(cap)) == stage
 
 
-def mark_parent_send(worker, *, worker_thread=None):
-    """Stamp the worker's live caps before a parent prompt is delivered: its turn can finish before the send
-    returns. Only an upgrade pause reads the stamp. A failed send keeps it: the pause then holds for at most
-    AGENT_PROMPT_TTL. agent_prompt() still runs after delivery (B189)."""
-    with _lock:
-        rows = _read()
-        at = time.time()
-        marked = False
-        for cap in rows:
-            if _is_cap(cap) and _matches(cap, worker, worker_thread) and not _saved(cap):
-                cap['parent_send_at'] = at
-                marked = True
-        if marked:
-            _write(rows)
-
-
 @contextmanager
 def agent_delivery(worker, *, worker_thread=None, definitely_unsent=()):
     """Stamp live caps before a non-Mak delivery so a fast turn or mid-tick watcher cannot reset them (B1405).
@@ -1549,8 +1533,10 @@ def agent_delivery(worker, *, worker_thread=None, definitely_unsent=()):
     _refresh_ttl()
 
 
-def agent_prompt(worker, sender=None, sender_thread=None, *, worker_thread=None):
-    """Mark an agent turn and let the parent grant two more rounds once per task."""
+def agent_prompt(worker, sender=None, sender_thread=None, *, worker_thread=None, stamped=False):
+    """Mark an agent turn and let the parent grant two more rounds once per task.
+    stamped: agent_delivery() covered this send. A second stamp here would outlive the agent's turn and hide Mak's
+    next one. Saved caps get no stamp there, so they still get one here."""
     with _lock:
         rows = _read()
         marked = False
@@ -1562,8 +1548,10 @@ def agent_prompt(worker, sender=None, sender_thread=None, *, worker_thread=None)
             grant = 'limit' not in cap and _from_parent(stage, sender, sender_thread)
             if _saved(cap) and not (grant and _parent_can_decide(cap)):
                 continue
-            stamps = [*_pending_agent_prompts(cap, at=now), {'at': now, 'ttl': now}]
-            _sync_agent_prompts(cap, stamps)
+            if stamped and not grant and not _saved(cap):
+                continue
+            if not stamped or _saved(cap):
+                _sync_agent_prompts(cap, [*_pending_agent_prompts(cap, at=now), {'at': now, 'ttl': now}])
             if grant:
                 cap['limit'] = MAX_ROUNDS + EXTRA_ROUNDS
                 cap['grant_rounds'] = _failed_rounds(cap)

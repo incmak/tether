@@ -417,11 +417,6 @@ def _clear_helper_limit(helper, run):
     return clear_usage_limit_menu(helper, run)
 
 
-def _before_helper_send(helper, run):
-    _check_helper_send(helper, run)
-    review_links.mark_parent_send(helper['id'], worker_thread=helper_tabs._thread(helper) or '')
-
-
 def _test_start_check(body):
     if body.get('test') is not True:
         raise ValueError('Test must be true.')
@@ -514,9 +509,9 @@ def _reuse_test_tab(handler, body, caller, entries, *, run, status, send, last_r
     pane, name = entry['id'], helper_tabs.visible_name(entry)
     _, result = helper_tabs.send_message(
         {'pane': pane, 'message': body['message']}, caller, entries, run, status, _from(caller, send), last_reply, lock,
-        before_send=lambda helper: _before_helper_send(helper, run), answered=True)
+        before_send=lambda helper: _check_helper_send(helper, run), answered=True)
     review_links.agent_prompt(pane, sender=caller['id'], sender_thread=owner_thread,
-                              worker_thread=helper_tabs._thread(entry) or '')
+                              worker_thread=helper_tabs._thread(entry) or '', stamped=True)
     audit.record('tab.reuse', f"Reused test tab {name} ({entry['agent']})", pane=pane)
     handler.respond(200, {'pane': pane, 'name': name, 'reused': True, 'test': True, 'delivery': result['delivery']})
     return True, stale_panes
@@ -636,13 +631,13 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                     raise ValueError('That session has ended. Select another tab.')
                 result = helper_tabs.send_message(
                     body, caller, entries, run, status, _from(caller, send), last_reply, lock,
-                    before_send=lambda helper: _before_helper_send(helper, run),
+                    before_send=lambda helper: _check_helper_send(helper, run),
                     clear_limit=lambda helper: _clear_helper_limit(helper, run))
                 # A prompt from another agent continues the worker's current review task (B189).
                 pane = result[1]['pane']
                 worker = next((entry for entry in entries if entry['id'] == pane), {})
                 review_links.agent_prompt(pane, sender=caller['id'], sender_thread=helper_tabs.verified_thread(caller),
-                                          worker_thread=helper_tabs._thread(worker) or '')
+                                          worker_thread=helper_tabs._thread(worker) or '', stamped=True)
             else:
                 handler.keep_sessions = True
                 result = 200, helper_tabs.poll(body, caller, entries, run, status, last_reply, timeline, reply_cut=reply_cut)

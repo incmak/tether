@@ -922,6 +922,51 @@ class AgentDeliveryAuthorityTests(_EndpointFixture, unittest.TestCase):
                     self.assertEqual(cap_b2['cap_reset'], 'original')
                     self.assertEqual(sent_reviews, [])
 
+    def test_helper_send_stamps_before_the_paste(self):
+        # B1405 r3 C1: the helper's turn can start, and be seen working, before the send returns. It must not reset
+        # the live cap, and Mak's next turn must.
+        for agent in ('claude', 'codex'):
+            for seen_during_send in (False, True):
+                with self.subTest(agent=agent, seen_during_send=seen_during_send):
+                    worker = dict(self.worker, agent=agent)
+                    if agent == 'codex':
+                        worker.pop('registry', None)
+                        worker['codex_binding'] = 'open'
+                    self.save_live_paused_cap()
+                    entries = [worker, self.reviewer]
+                    states = {'%1': 'Idle', self.reviewer['id']: 'Idle'}
+                    turn_read = ('user', 900.0, 901.0)
+
+                    def observe_once(now_at, state, read=None):
+                        nonlocal turn_read
+                        states['%1'] = state
+                        turn_read = read or turn_read
+                        with patch.object(server.review_links.time, 'time', return_value=now_at):
+                            server.review_links.observe(
+                                entries, lambda e: {'state': states[e['id']]},
+                                lambda *args, **kwargs: 'submitted', lambda e: '', turn_source=lambda e: turn_read,
+                                worker_reply=lambda e: 'Done.\nNeeds you: no',
+                                turn_reply=lambda e: 'Done.\nNeeds you: no')
+                        return next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+
+                    def delivered(*args, **kwargs):
+                        if seen_during_send:
+                            observe_once(1001.8, 'Working', ('user', 1001.5, None))
+                        return 'submitted'
+
+                    observe_once(1000.0, 'Idle')
+                    with patch.object(server, 'review_send', side_effect=delivered), \
+                            patch.object(server.review_links.time, 'time', return_value=1001.0):
+                        server._agent_tab_send(worker, 'Follow up', 'Idle')
+                    with patch.object(server.review_links.time, 'time', return_value=1002.0):
+                        server.review_links.agent_prompt('%1', worker_thread=WORKER_THREAD, stamped=True)
+                    observe_once(1003.0, 'Working', ('user', 1001.5, None))
+                    cap = observe_once(1005.0, 'Idle', ('user', 1001.5, 1005.0))
+                    self.assertEqual(cap['cap_reset'], 'original', "the agent's turn reset the cap")
+                    observe_once(1011.0, 'Working', ('user', 1010.0, None))
+                    cap = observe_once(1015.0, 'Idle', ('user', 1010.0, 1015.0))
+                    self.assertNotEqual(cap['cap_reset'], 'original', "Mak's turn did not reset the cap")
+
 
 class CliTests(unittest.TestCase):
     def setUp(self):

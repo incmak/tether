@@ -1209,6 +1209,13 @@ def _agent_delivery(entry, *, extra_unsent=()):
         yield
 
 
+def _agent_tab_send(config, message, state=None, *, sender=None):
+    """An owner agent's send to its helper (agent_tab_cli send, test-tab reuse). The stamp is stored before the
+    paste, so the helper's turn cannot read as Mak's (B1405)."""
+    with _agent_delivery(config):
+        return review_send(config, message, state, held=True, agent_message=True, sender=sender)
+
+
 def _restart_saved_review(entry, headers):
     try:
         review_links.mak_reply(entry['id'], helper_tabs.verified_thread(entry), actor=audit.actor_from_request(headers))
@@ -5993,7 +6000,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == agent_tabs.PATH:
                 agent_tabs.serve(self, body, sessions=current_sessions, fresh=fresh_sessions, folder=agent_folder, snapshot=marked_snapshot,
                                  last_reply=last_reply, reply_cut=reply_cut, run=subprocess.run, lock=pane_write(bind='thread' in body), send_lock=SEND_LOCK,
-                                 status=shared_status, send=partial(review_send, held=True, agent_message=True), timeline=timeline,
+                                 status=shared_status, send=_agent_tab_send, timeline=timeline,
                                  task_tree=live_task_tree, fresh_status=fresh_status, watching=watching,
                                  screen_write=screen_write, web_draft=partial(_web_draft, bounded=True),
                                  user_prompt_at=task_user_prompt_at, last_turn=last_turn)
