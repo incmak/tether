@@ -2794,6 +2794,10 @@ cwd = "worker"
 
 
 class PrivateTmuxSleepTests(unittest.TestCase):
+    # Ubuntu's /etc/zsh/zshrc runs compinit, which writes a completion dump into each new home. That takes seconds
+    # on a busy host and is not part of these tests.
+    ZSH_ENV = {'skip_global_compinit': '1'}
+
     def test_posix_wake_resumes_once_from_the_saved_folder(self):
         for shell in ('/bin/dash', '/bin/sh'):
             with self.subTest(shell=shell), tempfile.TemporaryDirectory() as home:
@@ -2892,9 +2896,11 @@ class PrivateTmuxSleepTests(unittest.TestCase):
              "read --prompt-str 'Choose profile> ' answer"),
         )
         for name, rc, question, read in shell_questions:
-            with self.subTest(shell=name), tempfile.TemporaryDirectory() as home:
+            with self.subTest(shell=name):
                 if not shutil.which(name):
                     self.skipTest(f'requires {name}')
+                # Cleanups run in reverse order: the private tmux stops before its home is removed.
+                home = self.enterContext(tempfile.TemporaryDirectory())
                 folder = Path(home)
                 answer = folder / 'answer'
                 started = folder / 'started'
@@ -2910,7 +2916,7 @@ class PrivateTmuxSleepTests(unittest.TestCase):
                         f'if [ ! -f "$ZDOTDIR/answer" ]; then\n  {read}\n'
                         '  printf "%s" "$answer" > "$ZDOTDIR/answer"\nfi\n'
                         'claude() { printf "%s\\n" "$*" >> "$ZDOTDIR/started"; }\n')
-                tmux = private_tmux(self, 'twake-rc-', {'HOME': home, 'ZDOTDIR': home,
+                tmux = private_tmux(self, 'twake-rc-', {'HOME': home, 'ZDOTDIR': home, **self.ZSH_ENV,
                                                        'XDG_CONFIG_HOME': str(folder / '.config')})
                 created = tmux.tmux('new-session', '-d', '-x', '60', '-P', '-F', '#{pane_id}', *sleep_state.command())
                 created.check_returncode()
@@ -2981,27 +2987,26 @@ class PrivateTmuxSleepTests(unittest.TestCase):
             working = folder / """working 'project' "quoted" #1 $work;"""
             working.mkdir()
             rc = """alias claude='fake_claude'
-fake_claude() { printf '%s\n%s %s\n' "$PWD" "$1" "$2" >> "$ZDOTDIR/wake-result"; }
+fake_claude() { printf '%s\n%s %s\n' "$PWD" "$1" "$2" >> "$WAKE_RESULT"; }
 PS1='host % '
 cd /
-cd() { printf 'cd function ran\n' >> "$ZDOTDIR/wake-result"; }
+cd() { printf 'cd function ran\n' >> "$WAKE_RESULT"; }
 """
             (folder / '.zshrc').write_text(rc.replace('host % ', 'host %% '))
             (folder / '.bash_profile').write_text(rc)
             fish_config = folder / '.config' / 'fish' / 'config.fish'
             fish_config.parent.mkdir(parents=True)
-            fish_config.write_text('function claude; printf "%s\\n%s %s\\n" "$PWD" $argv >> "$ZDOTDIR/wake-result"; end\n'
+            fish_config.write_text('function claude; printf "%s\\n%s %s\\n" "$PWD" $argv >> "$WAKE_RESULT"; end\n'
                                    'cd /\n')
-            tmux = private_tmux(self, 'twake-', {'HOME': home, 'ZDOTDIR': home,
+            tmux = private_tmux(self, 'twake-', {'HOME': home, 'ZDOTDIR': home, **self.ZSH_ENV,
                                                 'XDG_CONFIG_HOME': str(folder / '.config')})
             for name in ('zsh', 'bash', 'fish'):
                 with self.subTest(shell=name):
                     if not shutil.which(name):
                         self.skipTest(f'requires {name}')
-                    output = folder / 'wake-result'
-                    output.unlink(missing_ok=True)
-                    created = tmux.tmux('new-session', '-d', '-s', name, '-P', '-F', '#{pane_id}',
-                                       *sleep_state.command())
+                    output = folder / f'{name}-result'
+                    created = tmux.tmux('new-session', '-d', '-s', name, '-e', f'WAKE_RESULT={output}', '-P', '-F',
+                                       '#{pane_id}', *sleep_state.command())
                     created.check_returncode()
                     pane = created.stdout.strip()
                     sibling = tmux.tmux('split-window', '-d', '-t', pane, '-P', '-F', '#{pane_id}',
