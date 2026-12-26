@@ -43,38 +43,61 @@ class ScrolledCloseTests(unittest.TestCase):
 class ScrolledSendTests(unittest.TestCase):
     """A send clicks "Back to bottom" before it reads the box; no other read does (B1786)."""
 
-    def click(self, name, mouse='0 1 1'):
-        sent = []
+    PILLS = {'scrolled': (50, 35), 'scrolled_draft': (50, 35), 'scrolled_40': (10, 33),
+             'new_activity_120': (57, 35), 'new_activity_40': (17, 33), 'new_activity_30': (19, 33), 'new_activity_24': (12, 33)}
 
-        def run(command, **_):
-            sent.extend([bytes.fromhex(''.join(command[command.index('-H') + 1:]))] if '-H' in command else [])
-            return mock.Mock(stdout=mouse + '\n')
-        styled = terminal_input.OSC.sub('', (SCREENS / f'{name}.ans').read_text())
-        width = 40 if name.endswith('_40') else 120
-        return terminal_input._codex_to_latest(ENTRY, run, styled, width), sent
+    @staticmethod
+    def screen(name):
+        width = int(name.rsplit('_', 1)[1]) if name[-1].isdigit() else 120
+        return terminal_input.OSC.sub('', (SCREENS / f'{name}.ans').read_text()), width
 
-    def test_clicks_the_row_on_a_scrolled_screen(self):
-        for name, at in (('scrolled', b'<0;52;35'), ('scrolled_draft', b'<0;52;35'), ('scrolled_40', b'<0;12;33')):
+    def click(self, styled, width, answer='clicked'):
+        run = mock.Mock(return_value=mock.Mock(stdout=answer + '\n'))
+        with mock.patch.object(terminal_input, 'verify'):
+            return terminal_input._codex_to_latest(ENTRY, run, styled, width), run
+
+    def test_clicks_the_pill_on_a_scrolled_screen(self):
+        for name, (column, row) in self.PILLS.items():
             with self.subTest(name):
-                self.assertEqual(self.click(name), (True, [b'\x1b[' + at + b'M\x1b[' + at + b'm']))
+                clicked, run = self.click(*self.screen(name))
+                self.assertTrue(clicked)
+                report = f'\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m'.encode().hex(' ')
+                command = run.call_args.args[0]
+                self.assertEqual(command[1], 'if-shell')
+                self.assertIn(f'send-keys -t %1 -H {report} ;', command[-2])
 
-    def test_sends_nothing_without_the_row_or_mouse_reports(self):
-        for name in ('after_escape', 'after_escape_40', 'browsing_40'):
+    def test_reports_a_click_that_tmux_skipped(self):
+        self.assertFalse(self.click(*self.screen('scrolled'), answer='skipped')[0])
+
+    def test_refuses_any_other_screen(self):
+        styled, width = self.screen('scrolled')
+        pill = styled.split('\n')[34]
+        screens = {name: self.screen(name) for name in ('after_escape', 'after_escape_40', 'browsing_40')}
+        screens['chat text above the box'] = (styled.replace(pill, '  ↓ Back to bottom · esc'), width)
+        for name, hint in (('browsing', '  Browsing · ↵ rewind · esc back'), ('unknown footer', '  y/n')):
+            rows = styled.rstrip('\n').split('\n')
+            rows[-1] = hint
+            screens[name] = ('\n'.join(rows) + '\n', width)
+        screens['unknown width'] = (styled, None)
+        for name, screen in screens.items():
             with self.subTest(name):
-                self.assertEqual(self.click(name), (False, []))
-        for mouse in ('1 1 1', '0 0 0', '0 1 0'):
-            with self.subTest(mouse):
-                self.assertEqual(self.click('scrolled', mouse), (False, []))
+                clicked, run = self.click(*screen)
+                self.assertFalse(clicked)
+                run.assert_not_called()
 
-    def test_only_a_send_read_clicks(self):
-        styled = terminal_input.OSC.sub('', (SCREENS / 'scrolled.ans').read_text())
-        for entry, expected in ((ENTRY, 0), (dict(ENTRY, codex_follow_latest=True), 1)):
-            with self.subTest(expected), \
-                    mock.patch.object(terminal_input, 'capture_with_width', return_value=(styled, 120)), \
-                    mock.patch.object(terminal_input, '_codex_to_latest', return_value=False) as click:
-                with self.assertRaises(RuntimeError):
-                    terminal_input.prompt_draft(entry, mock.Mock())
-                self.assertEqual(click.call_count, expected)
+    def test_a_line_separator_in_the_chat_keeps_the_row(self):
+        styled, width = self.screen('scrolled')
+        clicked, run = self.click(styled.replace('\n', '\u2028\n', 1), width)
+        self.assertIn('1b 5b 3c 30 3b 35 30 3b 33 35 4d', run.call_args.args[0][-2])
+
+    def test_only_a_send_read_clicks_and_waits_for_the_pill_to_go(self):
+        scrolled = self.screen('scrolled')
+        latest = ('Back to bottom\n', 120)
+        for entry, clicks in ((ENTRY, 0), (dict(ENTRY, codex_follow_latest=True), 1)):
+            captures = mock.Mock(side_effect=[(*scrolled, None), (*latest, None)])
+            with self.subTest(clicks), mock.patch.object(terminal_input, '_codex_to_latest', return_value=True) as click:
+                terminal_input._codex_follow_latest(entry, mock.Mock(), captures)
+                self.assertEqual((click.call_count, captures.call_count), (clicks, 1 + clicks))
 
 
 if __name__ == '__main__':

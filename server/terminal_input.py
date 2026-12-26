@@ -4725,32 +4725,69 @@ def _codex_hint_mapped(lines, end, **options):
 # A history view scrolled with the wheel, or one Escape on an empty composer, changes only the hint row (B1645,
 # fixtures codex_0.177.3_scrolled/). Only the exact read that decides a close accepts these rows. No key may rest on
 # them: a send first returns the view to the latest row (_codex_to_latest).
-CODEX_VIEW_HINT = re.compile(r'  (?:(?:enter/)?esc latest(?: · \? shortcuts)?'
-                             r'(?:\s{2,}⚠ \d+ (?:warnings? · f2 to view|· f2))?|esc again to edit previous message)')
+CODEX_SCROLLED_HINT = re.compile(r'  (?:New(?: activity)? · )?(?:enter/)?esc latest(?: · \? shortcuts)?'
+                                 r'(?:\s+⚠ \d+(?: warnings?)?(?: · f2(?: to view)?)?)?')
+CODEX_VIEW_HINT = re.compile(f'{CODEX_SCROLLED_HINT.pattern}|  esc again to edit previous message')
 
 
-# Codex 0.177.3 draws this row above its box while its view is off the latest row (fixtures codex_0.177.3_scrolled/).
-CODEX_LATEST_ROW = re.compile(r' +↓ Back to bottom · esc *')
+# Codex 0.177.3 draws this pill above its box while its view is off the latest row, shorter on a narrow pane
+# (fixtures codex_0.177.3_scrolled/).
+CODEX_LATEST_ROW = re.compile(r' *(?:New(?: activity)? · )?(↓)(?: Back to bottom| Bottom)?(?: · esc)? *')
 CODEX_LATEST_WAIT = 1
 
 
+def _codex_latest_pill(styled, width):
+    '''The (column, row), from 1, of the "Back to bottom" pill on a scrolled screen that is verified as a whole, else
+    None: the composer with its frame, a footer that codex_input_box knows, and the coloured pill right above the box.
+    The rewind browser and the "esc again" hint fail the footer check.'''
+    raw = styled.removesuffix('\n').split('\n')
+    lines = [ANSI_SGR.sub('', row) for row in raw]  # split('\n'): one row of the pane each, for the row number.
+    start = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith(PROMPT_MARKERS['codex'])), None)
+    if start is None or width is None or approval('\n'.join(lines), agent='codex'):
+        return None
+    frame = _codex_draft_frame(lines, raw, start, width)
+    if not frame or not frame[0]:
+        return None
+    row = frame[0] - 1
+    match = CODEX_LATEST_ROW.fullmatch(lines[row])
+    if not match or '\x1b[38;' not in raw[row]:  # Chat text above the box has no such colour.
+        return None
+    last = next(i for i in range(len(lines) - 1, -1, -1) if lines[i].strip())
+    footed = list(lines)
+    if last > frame[1] and CODEX_SCROLLED_HINT.fullmatch(lines[last].rstrip()):
+        footed[last] = '  ? for shortcuts'
+    if codex_composer_row(footed, width) != start:
+        return None
+    return match.start(1) + 1, row + 1
+
+
 def _codex_to_latest(entry, run, styled, width):
-    """Click the "Back to bottom" row, for a send (B1786). A click submits nothing and keeps the draft. It needs the
-    row right above the box's full-width rule, and a Codex that reads mouse reports, which would else be typed into
-    the box. Returns True after a click."""
-    lines = ANSI_SGR.sub('', styled).splitlines()
-    start = next((i for i in range(len(lines) - 1, 1, -1) if lines[i].startswith(PROMPT_MARKERS['codex'])), None)
-    if (start is None or width is None or lines[start - 1].rstrip() != '─' * width
-            or not CODEX_LATEST_ROW.fullmatch(lines[start - 2])):
+    '''Click the "Back to bottom" pill, for a send (B1786). A click submits nothing and keeps the draft. tmux checks the
+    mouse mode and sends the click in one command, so the report cannot reach a program that would type it. Returns
+    True after a click.'''
+    if not (at := _codex_latest_pill(styled, width)) or not re.fullmatch(r'%\d+', entry['id']):
         return False
-    if run([paths.TMUX, 'display-message', '-p', '-t', entry['id'], '#{pane_in_mode} #{mouse_any_flag} #{mouse_sgr_flag}'],
-           check=True, capture_output=True, text=True, timeout=5).stdout.split() != ['0', '1', '1']:
-        return False
-    at = f"<0;{lines[start - 2].index('Back') + 1};{start - 1}"
-    report = f'\x1b[{at}M\x1b[{at}m'.encode()
-    run([paths.TMUX, 'send-keys', '-t', entry['id'], '-H', *(f'{byte:02x}' for byte in report)],
-        check=True, capture_output=True, timeout=5)
-    return True
+    verify(entry, run)
+    report = f'\x1b[<0;{at[0]};{at[1]}M\x1b[<0;{at[0]};{at[1]}m'.encode()
+    keys = ' '.join(f'{byte:02x}' for byte in report)
+    ready = ('#{&&:#{==:#{pane_in_mode},0},#{&&:#{alternate_on},#{&&:#{mouse_any_flag},#{mouse_sgr_flag}}}}')
+    return run([paths.TMUX, 'if-shell', '-F', '-t', entry['id'], ready,
+                f"send-keys -t {entry['id']} -H {keys} ; display-message -p clicked", 'display-message -p skipped'],
+               check=True, capture_output=True, text=True, timeout=5).stdout.strip() == 'clicked'
+
+
+def _codex_follow_latest(entry, run, read):
+    '''read() -> (styled, width, cursor). For a send's entry (codex_follow_latest), return the view to the latest row
+    first. A pill that stays leaves the scrolled screen, which the caller's read refuses.'''
+    styled, width, cursor = read()
+    if entry.get('codex_follow_latest') and _codex_to_latest(entry, run, styled, width):
+        redrawn_by = time.monotonic() + CODEX_LATEST_WAIT
+        while True:
+            time.sleep(.05)
+            styled, width, cursor = read()
+            if not _codex_latest_pill(styled, width) or time.monotonic() >= redrawn_by:
+                break
+    return styled, width, cursor
 
 
 def codex_composer_row(lines, width=None):
@@ -6208,14 +6245,7 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
         def read():
             return _capture_with_cursor(entry, run) if _blank_hint else (*capture_with_width(entry, run), None)
 
-        styled, pane_width, cursor = read()
-        if entry.get('codex_follow_latest') and not read_only and _codex_to_latest(entry, run, styled, pane_width):
-            redrawn_by = time.monotonic() + CODEX_LATEST_WAIT
-            while True:  # A row that stays leaves the old screen, which the read refuses.
-                time.sleep(.05)
-                styled, pane_width, cursor = read()
-                if 'Back to bottom' not in ANSI_SGR.sub('', styled) or time.monotonic() >= redrawn_by:
-                    break
+        styled, pane_width, cursor = read() if read_only else _codex_follow_latest(entry, run, read)
         if pane_width is not None and not read_only:
             if isinstance(version, str) and version.removeprefix('v') in CODEX_EXACT_WRAP_VERSIONS:
                 width = pane_width - 3  # Two columns for the marker and one on the right.
@@ -9000,7 +9030,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 return _confirm_new_codex(entry, recorded, entered_at, run, max(.5, send_by - time.monotonic()))
             return _confirm_transcript(entry, recorded, anchor, budget=budget, history=history, **options)
         except DeliveryUncertain:
-            if agent == 'codex' and (held := _codex_holds(draft_entry, recorded, run, queued_before)):
+            if agent == 'codex' and (held := _codex_holds(dict(draft_entry, codex_follow_latest=False), recorded, run,
+                                                          queued_before)):
                 raise DeliveryUncertain(held) from None
             raise
 
@@ -9185,12 +9216,17 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                                               pictures=pictures, blank_hint=blank_hint, startup_by=startup_by)):
                         return confirmed()
                     verify(entry, run)
+                held_entry = draft_entry
+                if hold is not None and agent == 'codex':
+                    # hold() must stay short, so the view returns to the latest row before it (B1786).
+                    _codex_follow_latest(draft_entry, run, lambda: (*capture_with_width(entry, run), None))
+                    held_entry = dict(draft_entry, codex_follow_latest=False)
                 with hold() if hold is not None else nullcontext():
                     # SEND_LOCK covers Tether terminal writers, and B555 also holds the ask here.
                     # A terminal keystroke can still land between the final capture and Enter.
                     # Labels hide which files they stand for, so they always need this second read (B1631).
                     if attempt or settle or hold is not None or first_pictures:
-                        current = wait_for_draft(draft_entry, run, present=not attempt, budget=0,
+                        current = wait_for_draft(held_entry, run, present=not attempt, budget=0,
                                                  submitted=typed if attempt else None, expected_restore=expected_restore,
                                                  allow_scrolled=empty_verified and not attempt, pictures=pictures,
                                                  blank_hint=blank_hint, startup_by=startup_by if attempt else None)
