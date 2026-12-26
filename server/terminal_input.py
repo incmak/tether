@@ -4640,26 +4640,30 @@ CODEX_CONTEXT_LEFT = re.compile(r'(?: ·)? +\d{1,3}% context left(?: · ⚠ (\d+
 
 # While Codex 0.177.3 and 0.180.0 stream reply text, no "Working" row is on the screen and the hint row holds this key
 # instead: after the agents hint, after the queue hint of a draft, or alone when a narrow row drops the agents hint
-# (stream_interrupt_key in passive_hints.rs; fixtures codex_*_streaming/; B1694). Vim insert mode says "twice".
-CODEX_STREAMING = re.compile(r'^  (?:(← for agents|tab to queue(?: message)?) · )?esc (?:twice )?to interrupt(?=\s|$)')
+# (stream_interrupt_key in passive_hints.rs; fixtures codex_*_streaming/; B1694). Vim insert mode says "twice". The whole
+# row must match: on the right only the Plan mode label, the context and the warnings, in that order.
+_STREAM_CONTEXT = r'\d{1,3}% context left'
+_STREAM_WARNING = r'⚠ \d+(?: warnings? · f2 to view| · f2)?'
+CODEX_STREAMING = re.compile(r'^  (?:(← for agents|tab to queue(?: message)?) · )?esc (?:twice )?to interrupt'
+                             rf'(?: +((?:Plan mode(?: · {_STREAM_CONTEXT})?|{_STREAM_CONTEXT})(?: · {_STREAM_WARNING})?'
+                             rf'|{_STREAM_WARNING}))? *$')
 
 
 def codex_without_interrupt(row):
     """The hint row without the interrupt key that Codex shows there while it streams text: the row it draws while a tool
-    runs. Beside the key, a narrow row shortens the warnings to their count and the queue hint to "tab to queue"."""
+    runs. Beside the key, a narrow row shortens the warnings to their count and the queue hint to "tab to queue". Only a
+    read that accepts a working turn may use this: the idle guards (read_only) must refuse the row."""
     found = CODEX_STREAMING.match(row)
     if not found:
         return row
     left = 'tab to queue message' if (found[1] or '').startswith('tab') else '← for agents'
-    right = re.sub(r'(⚠ \d+)$', r'\1 · f2', row[found.end():].rstrip())
-    return f'  {left}' + (f'  {right.lstrip()}' if right else '')
+    right = re.sub(r'(⚠ \d+)$', r'\1 · f2', found[2] or '')
+    return f'  {left}' + (f'  {right}' if right else '')
 
 
 def codex_without_context(row):
     """The hint row without the context that Codex shows there when its status line is empty: the row it draws with a
-    status line. Only a draft or an open popup leaves the context alone. That gives a blank row and proves nothing.
-    The interrupt key goes too (codex_without_interrupt)."""
-    row = codex_without_interrupt(row)
+    status line. Only a draft or an open popup leaves the context alone. That gives a blank row and proves nothing."""
     found = CODEX_CONTEXT_LEFT.search(row)
     if not found:
         return row
@@ -4671,9 +4675,9 @@ def codex_without_context(row):
 
 
 def codex_without_plan(row):
-    """The hint row without its context (codex_without_context) and its Plan mode label. A row with nothing left of the
-    label becomes the usual hint."""
-    row = codex_without_context(row)
+    """The hint row without its interrupt key (codex_without_interrupt), its context (codex_without_context) and its Plan
+    mode label. A row with nothing left of the label becomes the usual hint."""
+    row = codex_without_context(codex_without_interrupt(row))
     found = CODEX_PLAN_MODE.search(row)
     if not found:
         return row
@@ -4774,9 +4778,8 @@ def _codex_composer_end(lines, start, width=None):
 def _codex_hint(row, *, warnings_only=False):
     """Map the footer's last row to the usual hint: a row of warnings only (Codex 0.177.3 drops the hint when warnings
     fill the row), and unless warnings_only, the queue hint and the Plan mode label."""
-    hint = codex_without_context(row)
+    hint = codex_without_context(row) if warnings_only else codex_without_plan(row)
     if not warnings_only:
-        hint = codex_without_plan(hint)
         hint = CODEX_QUEUE_HINT.sub('  ← for agents', hint)
     return '  ? for shortcuts' if _CODEX_WARNINGS_ONLY.fullmatch(hint) else hint
 
@@ -4822,7 +4825,7 @@ def _codex_latest_pill(styled, width):
     if not match or '\x1b[38;' not in raw[row]:  # Chat text above the box has no such colour.
         return None
     last = next(i for i in range(len(lines) - 1, -1, -1) if lines[i].strip())
-    hint = codex_without_plan(codex_without_context(lines[last])).rstrip()
+    hint = codex_without_plan(lines[last]).rstrip()
     if last <= frame[1] or not CODEX_SCROLLED_HINT.fullmatch(hint):
         return None  # An unscrolled screen can show a coloured arrow above the box too.
     footed = list(lines)
@@ -5940,7 +5943,8 @@ _CODEX_WARNINGS_ONLY = re.compile(r'^\s+⚠ \d+ (?:warnings? · f2 to view|· f2
 _SGR_COLOURS = r'(?:\x1b\[[34]8;(?:5;\d+|2;\d+;\d+;\d+)m)*'
 _CODEX_STYLED_HINT = re.compile(r'\x1b\[(?:\d+;)*1(?:;\d+)*m' + _SGR_COLOURS + r'(?:\?|←|tab|f2|shift\+tab)\x1b\['
                                 # Streaming in a narrow pane can leave only the interrupt key.
-                                r'|\x1b\[(?:\d+;)*1(?:;\d+)*m' + _SGR_COLOURS + r'esc\x1b\[[0-9;]*m(?: twice)? to interrupt'
+                                r'|\x1b\[(?:\d+;)*1(?:;\d+)*m' + _SGR_COLOURS + r'esc\x1b\[[0-9;]*m' + _SGR_COLOURS
+                                + r'(?: twice)? to interrupt'
                                 # At 40 columns with an empty status line: only the colored warning count.
                                 r'|% context left(?:\x1b\[[0-9;]*m)* · ⚠ (?:\x1b\[[0-9;]*m)+\d')
 _CODEX_STYLED_PROMPT = re.compile(r'^\x1b\[1m(?:\x1b\[[0-9;]*m)*›\x1b\[0m' + _SGR_COLOURS + ' ')

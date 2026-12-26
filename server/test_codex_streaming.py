@@ -75,6 +75,7 @@ class CodexStreamingTest(unittest.TestCase):
                           ('  ← for agents · esc to interrupt ⚠ 1 · f2', '  ← for agents  ⚠ 1 · f2'),
                           ('  tab to queue · esc to interrupt  ⚠ 1', '  ← for agents  ⚠ 1 · f2'),
                           ('  ← for agents · esc to interrupt   Plan mode · ⚠ 1', '  ← for agents'),
+                          ('  esc to interrupt  Plan mode · 98% context left · ⚠ 1 · f2', '  ← for agents'),
                           ('  ← for agents · esc to interrupt     98% context left · ⚠ 1', '  ← for agents  ⚠ 1 · f2')):
             with self.subTest(row=row):
                 self.assertEqual(terminal_input._codex_hint(row), hint)
@@ -82,15 +83,35 @@ class CodexStreamingTest(unittest.TestCase):
 
     def test_a_row_that_does_not_match_is_refused_before_typing(self):
         screen = load('0.177.3', 'text-before-40')
-        for key in (KEY, KEY.replace('esc', '\x1b[38;5;116mesc')):  # The styled key alone is enough.
+        # The styled key alone is enough, also in the colors of a filled box (B1681).
+        for key in (KEY, '\x1b[1m\x1b[38;5;116mesc\x1b[0m\x1b[38;5;245m to interrupt\x1b[39m',
+                    '\x1b[1m\x1b[38;2;221;221;221mesc\x1b[0m\x1b[38;2;139;140;142m to interrupt\x1b[39m'):
             self.send('0.177.3', 40, before=with_last_row(screen, f'  {key}'))
         for row in (f'  \x1b[1m←\x1b[0m for agents · {KEY} now', f'  \x1b[1m←\x1b[0m for others · {KEY}',
                     f'  \x1b[1m←\x1b[0m for agents · {KEY}  ⚠ x', f'  \x1b[1m←\x1b[0m for agents {KEY}',
-                    '  esc to interrupt', '  \x1b[1mesc\x1b[0m to cancel'):
+                    '  esc to interrupt', '  \x1b[1mesc\x1b[0m to cancel',
+                    f'  \x1b[1m←\x1b[0m for agents · {KEY} · ? for shortcuts', f'  {KEY} · ? for shortcuts',
+                    f'  {KEY} · ← for agents', f'  \x1b[1m←\x1b[0m for agents · {KEY} · 98% context left',
+                    f'  \x1b[1m←\x1b[0m for agents · {KEY}\t⚠ 1'):
             with self.subTest(row=row):
                 with self.assertRaises(RuntimeError):
                     self.send('0.177.3', 40, before=with_last_row(screen, row))
                 self.assertEqual((self.keys, self.pasted), ([], False))
+                # Without its style, the key alone still says that Codex works. No other row here does.
+                self.assertEqual(terminal_input.codex_screen_working('› Ask\n\n' + plain(row)[-1]),
+                                 row == '  esc to interrupt')
+
+    def test_the_idle_guards_refuse_a_streaming_tab(self):
+        # Sleep, restart and tidy close a tab after this read, so a reply that still streams must stop them.
+        frames = [(v, f'text-{name}-{w}') for v, w in CASES for name in ('before', 'sent')] + [('0.177.3', 'picture-sent-40')]
+        for version, name in frames:
+            screen = load(version, name)
+            if 'esc to interrupt' not in plain(screen)[-1]:
+                continue
+            for exact in (False, True):
+                with self.subTest(version=version, name=name, exact=exact), self.assertRaises(RuntimeError):
+                    terminal_input._captured_draft(dict(CODEX, agent_version=version), None, screen, read_only=True,
+                                                   exact=exact, pane_width=int(name.rsplit('-', 1)[1]))
 
     def test_an_unknown_screen_after_enter_is_not_reported_as_sent(self):
         after = load('0.177.3', 'picture-sent-40').replace('for agents', 'for others')
