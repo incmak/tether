@@ -255,7 +255,7 @@ CALL = re.compile(
     # Web Locks (navigator.locks.request) and Screen Wake Lock (wakeLock.request) calls are not HTTP requests.
     r'\b(?<!function )(?:(?P<lock_receiver>locks|wakeLock)\s*(?:\?\.|\.)\s*)?'
     r'(?P<helper>api|baseApi|request|requestIfChanged|withApproval|usePoll|'
-    r'fetch|reach|EventSource|openLive|xhr\.open|usePolling|write|act)\b\s*(?:<(?:[^\n]*?|[^()]*?)>\s*)?\('
+    r'fetch|reach|EventSource|openStream|openLive|xhr\.open|usePolling|write|act)\b\s*(?:<(?:[^\n]*?|[^()]*?)>\s*)?\('
 )
 JS_TOKEN = re.compile(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\x60|//[^\n]*|/\*.*?\*/|[()[\]{},]""", re.S)
 TEMPLATE_TOKEN = re.compile(r'\\.|\x60|\$\{', re.S)
@@ -389,7 +389,8 @@ COMPUTED_ROUTES = {
     ('outbox.ts', 'POST', 'api', 'path'): (),
     ('api.ts', 'GET', 'fetch', 'input'): (),
     ('approval.ts', 'POST', 'api', 'path'): (),
-    ('hooks.ts', 'GET', 'EventSource', "`/mobile/api/${typeof streamPath === 'function' ? streamPath(shown.current) : streamPath}`"): (),
+    ('hooks.ts', 'GET', 'EventSource', 'url'): (),
+    ('hooks.ts', 'GET', 'openStream', "`/mobile/api/${typeof streamPath === 'function' ? streamPath(shown.current) : streamPath}`"): (),
     # These calls use another origin, a static asset, or the unrelated RegExp helper.
     ('BrowserPanel.tsx', 'GET', 'fetch', 'liveSrc'): (),
     ('HostMenu.tsx', 'GET', 'fetch', "origin + '/chat/icon.svg'"): (),
