@@ -7,6 +7,7 @@ import re
 import shlex
 import socket
 import subprocess
+import sys
 import time
 import unittest
 from unittest.mock import patch
@@ -323,6 +324,153 @@ class CodexEmojiSendTest(unittest.TestCase):
         self.assertEqual([command[1] for command in pane.commands if command[1] == 'pipe-pane'],
                          ['pipe-pane', 'pipe-pane', 'pipe-pane'])  # The stale copy, its end, the new copy.
         self.assertIsNot(codex_cells._KEPT.get('%1'), stale)
+
+
+def leftover(screen):
+    """The empty box as tmux 3.4 can show it: one character of the last message stays beside the placeholder."""
+    changed = re.sub(r'(›(?:\x1b\[[\d;:]*m)*) ', r'\1e', screen)
+    assert changed != screen
+    return changed
+
+
+class LeftoverTest(unittest.TestCase):
+    """An empty box that shows a leftover, when no copy can correct it (B1812)."""
+
+    def setUp(self):
+        self.enterContext(patch.object(terminal_input, 'verify'))
+        self.enterContext(patch.object(terminal_input, 'small_pane_reason', return_value=None))
+        self.enterContext(own_time(terminal_input))
+        drop_kept(self)
+        self.pane = Pane(HEARTS)
+        self.addCleanup(self.pane.stop)
+
+    def repaint(self, works=True):
+        def repaint(pane, run):
+            if works:
+                self.pane.screen = self.pane.screen.replace(leftover(self.pane.send['empty']), self.pane.send['empty'])
+            return works
+        return self.enterContext(patch.object(codex_cells, 'repaint', side_effect=repaint))
+
+    def test_a_leftover_from_before_a_restart_is_cleared(self):
+        self.pane.screen = leftover(self.pane.send['empty'])
+        repaint = self.repaint()
+        self.assertFalse(any(terminal_input.empty_prompt(entry(HEARTS), self.pane)))
+        repaint.assert_called_once()
+
+    def test_a_box_that_was_not_drawn_again_stays_refused(self):
+        self.pane.screen = leftover(self.pane.send['empty'])
+        self.repaint(works=False)
+        with self.assertRaises(terminal_input.DraftError):
+            terminal_input.empty_prompt(entry(HEARTS), self.pane)
+        self.assertEqual(self.pane.keys, [])
+
+    def test_a_draft_that_survives_the_repaint_is_refused(self):
+        self.pane.screen = leftover(self.pane.send['empty'])
+        with patch.object(codex_cells, 'repaint', return_value=True), self.assertRaises(terminal_input.DraftError):
+            terminal_input.empty_prompt(entry(HEARTS), self.pane)
+
+    def test_a_reader_never_starts_a_repaint(self):
+        self.pane.screen = leftover(self.pane.send['empty'])
+        repaint = self.repaint()
+        with self.assertRaises(RuntimeError):
+            terminal_input.empty_prompt(entry(HEARTS), self.pane, read_only=True)
+        repaint.assert_not_called()
+
+    def enter(self, works):
+        """A send whose copy misses Codex's output after Enter, so only the raw screen is left."""
+        sync, pane = codex_cells.Cells._sync, self.pane
+        pane.send = {**pane.send}
+        call = Pane.__call__
+
+        def draws(self, command, **kwargs):
+            result = call(self, command, **kwargs)
+            if command[1] == 'send-keys':
+                self.screen = leftover(self.send['empty'])
+            return result
+        self.repaint(works)
+        with (patch.object(Pane, '__call__', draws),
+              patch.object(codex_cells.Cells, '_sync', lambda cells: not pane.keys and sync(cells))):
+            terminal_input.submit(entry(HEARTS), pane.send['message'], pane, proof={})
+
+    def test_a_leftover_after_enter_does_not_hide_the_delivery(self):
+        self.enter(works=True)
+        self.assertEqual(self.pane.keys, ['Enter'])
+
+    def test_without_a_repaint_the_delivery_stays_uncertain(self):
+        with self.assertRaises(terminal_input.DeliveryUncertain):
+            self.enter(works=False)
+        self.assertEqual(self.pane.keys, ['Enter'])
+
+
+class RepaintTest(unittest.TestCase):
+    """`repaint` on a program that draws its screen again when the size changes, as Codex does (B1812)."""
+
+    PROGRAM = r"""
+import os, signal, sys, time
+def draw(*_):
+    rows = os.get_terminal_size().lines
+    os.write(1, b'\x1b[H\x1b[J\x1b[%d;1Hbox %d' % (rows - 1, rows))
+if sys.argv[1] == 'draws':
+    signal.signal(signal.SIGWINCH, draw)
+draw()
+os.write(1, b'\x1b[1;1Hleftover')
+while True:
+    time.sleep(1)
+"""
+
+    def setUp(self):
+        self.tmux = private_tmux(self, 'b1812')
+
+    def pane(self, kind):
+        program = Path(self.tmux.socket).parent / 'program.py'
+        program.write_text(self.PROGRAM, encoding='utf-8')
+        pane = self.tmux.tmux('new-session', '-d', '-x', '40', '-y', '9', '-P', '-F', '#{pane_id}',
+                              f'exec {shlex.quote(sys.executable)} {shlex.quote(str(program))} {kind}').stdout.strip()
+        deadline = time.monotonic() + 5
+        while 'leftover' not in self.screen(pane) and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertIn('leftover', self.screen(pane))
+        return pane
+
+    def screen(self, pane):
+        return self.tmux.tmux('capture-pane', '-p', '-t', pane).stdout
+
+    def size(self, pane):
+        """The size that the program sees."""
+        device = self.tmux.tmux('display-message', '-p', '-t', pane, '#{pane_tty}').stdout.strip()
+        with open(device, 'rb', buffering=0) as terminal:
+            return tuple(os.get_terminal_size(terminal.fileno()))
+
+    def test_it_clears_the_leftover_and_keeps_the_size(self):
+        pane = self.pane('draws')
+        self.assertTrue(codex_cells.repaint(pane, self.tmux.run))
+        self.assertNotIn('leftover', self.screen(pane))
+        self.assertIn('box 9', self.screen(pane))
+        self.assertEqual(self.size(pane), (40, 9))
+
+    def test_a_program_that_does_not_draw_is_not_proved(self):
+        pane = self.pane('silent')
+        with patch.object(codex_cells, 'REPAINT_WAIT', .1):
+            self.assertFalse(codex_cells.repaint(pane, self.tmux.run))
+        self.assertEqual(self.size(pane), (40, 9))
+
+    def test_a_resize_by_tmux_meanwhile_wins(self):
+        pane, run = self.pane('draws'), self.tmux.run
+        self.tmux.tmux('set-option', '-g', 'window-size', 'manual')
+        captures = []
+
+        def resizing(command, **options):
+            if 'capture-pane' in command:
+                captures.append(command)
+                if len(captures) == 2:  # Between the two size changes.
+                    self.tmux.tmux('resize-window', '-t', pane, '-x', '50', '-y', '12')
+            return run(command, **options)
+        with patch.object(codex_cells, 'REPAINT_WAIT', .1):
+            codex_cells.repaint(pane, resizing)
+        self.assertEqual(self.size(pane), (50, 12))
+
+    def test_a_pane_that_is_gone_is_not_proved(self):
+        self.assertFalse(codex_cells.repaint('%99', self.tmux.run))
 
 
 class KeptCopyTest(unittest.TestCase):

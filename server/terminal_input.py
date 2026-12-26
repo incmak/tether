@@ -7179,6 +7179,9 @@ def _refuse_draft(draft):
     return draft
 
 
+_CODEX_PLACEHOLDER = re.compile('Ask.Codex.to.do.anything')  # A leftover character can stand in a blank cell.
+
+
 def empty_prompt(entry, run=subprocess.run, *, read_only=False, busy_ok=False):
     if isinstance(entry, dict) and entry.get('agent_channel') == 'acp':
         if read_only:
@@ -7194,6 +7197,10 @@ def empty_prompt(entry, run=subprocess.run, *, read_only=False, busy_ok=False):
         if read_only or 'input box' not in str(exc) or not close_info_panel(entry, run):
             raise
         draft = prompt_draft(entry, run, **({'busy_ok': True} if busy_ok else {}))
+    if (not read_only and entry['agent'] == 'codex' and _CODEX_PLACEHOLDER.search('\n'.join(draft))
+            and codex_cells.repaint(entry['id'], run)):
+        # Codex shows its placeholder only in an empty box, so the other text can be a leftover of tmux 3.4 (B1812).
+        draft = prompt_draft(entry, run)
     return _refuse_draft(draft)
 
 
@@ -9161,6 +9168,20 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
     cells = queued_before = None
     stash_waits = expected_restore is not None
     tmux_run = run
+
+    def after_enter(budget):
+        def read():
+            return wait_for_draft(draft_entry, run, present=False, budget=budget,
+                                  submitted=typed, expected_restore=expected_restore, pictures=pictures,
+                                  blank_hint=blank_hint, startup_by=startup_by)
+        try:
+            return read()
+        except RuntimeError:
+            # While Codex draws, its copy can miss the last output. The box then shows a leftover (B1812).
+            if cells is None or not codex_cells.repaint(entry['id'], tmux_run):
+                raise
+            return read()
+
     if agent == 'codex' and unchecked is None and (cells := codex_cells.take(entry['id'], run)):
         run = cells.run  # tmux can still show a character of the last emoji message in the box (B1689).
     try:
@@ -9374,9 +9395,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                     # A slow Claude can still show the message it accepted, so give the box longer to change (B1049).
                     # This ends as soon as it does, in 0.3 to 0.6 s on Claude 2.1.358.
                     patience = max(.3, min(STASH_ENTER_WAIT, send_by - time.monotonic()))
-                draft = wait_for_draft(draft_entry, run, present=False, budget=patience,
-                                       submitted=typed, expected_restore=expected_restore, pictures=pictures,
-                                       blank_hint=blank_hint, startup_by=startup_by)
+                draft = after_enter(patience)
                 if not any(draft):
                     return confirmed()
                 if same_stash:
@@ -9389,9 +9408,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 if attempt == 3 or codex_command:
                     break
                 verify(entry, run)
-                draft = wait_for_draft(draft_entry, run, present=False, budget=.2,
-                                       submitted=typed, expected_restore=expected_restore, pictures=pictures,
-                                       blank_hint=blank_hint, startup_by=startup_by)
+                draft = after_enter(.2)
                 if not any(draft):
                     return confirmed()
                 attempt += 1
@@ -9422,6 +9439,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         raise
     finally:
         if cells is not None:
+            if codex_cells.needed(typed):
+                codex_cells.repaint(entry['id'], tmux_run)  # Else a leftover in the box reads as a draft (B1812).
             codex_cells.keep(cells, codex_cells.needed(typed))
         if buffer_pending:  # A send error is in flight: its error and unsent note must survive the cleanup.
             drop_buffer(buffer, run)
