@@ -6008,9 +6008,16 @@ def _codex_menu_choice(lines, styled, top):
     return None
 
 
-# The last row of a panel that took the place of the composer: "/status", "/permissions", "/skills".
-_CODEX_PANEL_LEGEND = re.compile(r'\x1b\[(?:0;)?1m' + _SGR_COLOURS + r'esc\x1b\[0;2m' + _SGR_COLOURS
-                                 + r' (?:back|close)(?:\x1b\[0m)?' + _SGR_COLOURS + '$')
+# The last row of a panel that took the place of the composer: "/status", "/permissions", "/skills". When its words do not
+# fit, "/status" draws a compact row with no word after "esc" (B1683; status_view.rs hints(), the same in rust-v0.177.3
+# and rust-v0.180.0). Only that whole row counts, with the default keys. "u usage" shows with a ChatGPT sign-in.
+_CODEX_KEY = r'\x1b\[(?:0;)?1m' + _SGR_COLOURS
+_CODEX_DIM = r'\x1b\[0;2m' + _SGR_COLOURS
+_CODEX_PANEL_LEGEND = re.compile(
+    '(?:' + _CODEX_KEY + 'esc' + _CODEX_DIM + ' (?:back|close)'
+    + '|^' + _SGR_COLOURS + '  ' + _CODEX_KEY + '←→' + _CODEX_DIM + '  ' + _CODEX_KEY + '↑/↓/j/k' + _CODEX_DIM + '  '
+    + _CODEX_KEY + 'c' + _CODEX_DIM + ' all  (?:' + _CODEX_KEY + 'u' + _CODEX_DIM + ' usage  )?' + _CODEX_KEY + 'esc'
+    + r')(?:\x1b\[0m)?' + _SGR_COLOURS + '$')
 
 
 def _codex_panel_open(lines, styled, start, width):
