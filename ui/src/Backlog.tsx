@@ -817,7 +817,9 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   const detailItem = detailOpen ? allItems.find(row => itemKey(row) === selected) ?? null : undefined
   const overlay = detailOpen && !beside
   const sendPanel = (row: Item) => <SendPanel item={row} api={api} links={links} command={saved?.command} onClose={() => setSendFor(null)}
-    onSending={async () => { if (queue.current.length || queueRun.current) await work() }}
+    onSending={async () => {
+      if ((queue.current.length || queueRun.current) && !await work()) throw new Error('Your last change is not saved, so nothing was sent. Try again.')
+    }}
     onRefused={message => { setSendFor(null); setError(message) }}
     onSent={(pane, name) => { setSendFor(null); setSent({ label: `Sent ${row.ref} to ${name}`, pane }) }} />
   const rowButton = (key: string) => list.current?.querySelector<HTMLButtonElement>(`[data-backlog-key="${CSS.escape(key)}"] .backlog-open`)

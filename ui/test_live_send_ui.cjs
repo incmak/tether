@@ -63,7 +63,7 @@ async function exercise(browser, code, width) {
     const page = await context.newPage()
     page.setDefaultTimeout(5000)
     const writes = []
-    let unconfirmed = false, refuseClaim = ''
+    let unconfirmed = false, refuseClaim = '', messageFails = null
     await page.route('**/*', route => {
       const request = route.request()
       const url = new URL(request.url())
@@ -86,6 +86,7 @@ async function exercise(browser, code, width) {
           if (request.postDataJSON().session === claude.id) {
             return route.fulfill({ status: 409, json: { hold: true, error: holdError } })
           }
+          if (messageFails) return route.fulfill({ status: 503, json: messageFails })
           if (unconfirmed) return route.fulfill({ status: 503, json: { code: 'delivery-unconfirmed', draft: false, error: 'Delivery is unconfirmed.' } })
           return route.fulfill({ json: { ok: true } })
         case '/mobile/api/projects/backlog-claim':
@@ -158,6 +159,19 @@ async function exercise(browser, code, width) {
       assert.equal(write.body.holdEpoch, claude.holdEpoch)
       writes.length = 0
     }
+
+    // B1489: a failed send gives the claim back only when nothing can have reached the chat.
+    for (const [failure, released] of [
+      [{ error: 'Could not confirm delivery. Check the terminal before retrying.', draft: false }, false],
+      [{ error: 'Delivery unknown.', delivery: 'unknown' }, false],
+      [{ error: 'The draft differs.', draft: false, code: 'draft-unverified' }, false],
+      [{ error: 'The chat has an unsent draft.', draft: true }, true],
+    ]) {
+      messageFails = failure
+      await call('backlog_send', backlog).catch(() => null)
+      assert.equal(writes.splice(0).some(entry => entry.body.previous), released, failure.error)
+    }
+    messageFails = null
 
     // B356: confirm_token + op_id + backlog_item are forwarded intact on authorized Friday writes.
     await update([pane])

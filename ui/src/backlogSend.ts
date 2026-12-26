@@ -1,5 +1,5 @@
 // Hands a backlog item to an agent: the Backlog sheet's Send panel and Friday's backlog_send use these.
-import { ApiError, DELIVERY_UNKNOWN, noResponse } from './api'
+import { ApiError, noResponse } from './api'
 import type { Api, Pane } from './api'
 import type { Item } from './backlogItems'
 import { chatBefore, sendMessage } from './delivery'
@@ -42,8 +42,13 @@ export async function startTab(api: Api, beside: Pane, message: string) {
 /** The server refused the claim, so nothing was sent. */
 export class ClaimRefused extends Error {}
 
-/** False when a failed send can still have reached the chat. A second send would then repeat the task. */
-export const chatUnsent = (failure: unknown) => !(failure instanceof Error && failure.message === DELIVERY_UNKNOWN)
+/** True only when a failed send surely did not reach the chat; after any other failure a second send could repeat the
+ *  task. postMessage rethrows a lost reply (no response, 502, 504) only after a chat read shows that nothing entered.
+ *  A 503 is safe only for a draft that blocked the paste. */
+export const chatUnsent = (failure: unknown) => failure instanceof ApiError
+  ? failure.status < 500 || failure.status === 502 || failure.status === 504
+    || (failure.status === 503 && failure.draft && !failure.code && !failure.deliveryUnknown)
+  : noResponse(failure)
 export const tabUnsent = (failure: unknown) => !noResponse(failure) && failure instanceof ApiError && failure.status < 500
 
 /** B1489: claim the item on the server, then send it, so an item that is done, waits or was taken meanwhile reaches no
