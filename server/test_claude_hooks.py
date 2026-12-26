@@ -46,12 +46,12 @@ class HookTests(unittest.TestCase):
 
     def cleared(self, *events, pane='%1', processes=None):
         """Feed (session, event, extra, now, process) rows; return what the hook asked to move."""
-        with patch.object(helper_tabs, 'rebind') as rebind, patch.dict(os.environ, TMUX_PANE=pane), \
+        with patch.object(claude_hooks.subprocess, 'Popen') as popen, patch.dict(os.environ, TMUX_PANE=pane), \
                 patch.object(claude_hooks, 'claude_ancestor') as ancestor:
             for session, event, extra, now, process in events:
                 ancestor.return_value = process
                 claude_hooks.capture(dict(session_id=session, hook_event_name=event, **extra), now)
-        return [call.args[:3] for call in rebind.call_args_list]
+        return [tuple(call.args[0][3:]) for call in popen.call_args_list]
 
     def test_clear_moves_the_records_to_the_new_conversation_each_time(self):
         end = {'reason': 'clear'}
@@ -88,6 +88,15 @@ class HookTests(unittest.TestCase):
                 note.write_text(text)
                 self.assertEqual(self.cleared(start), [])
                 self.assertFalse(note.exists())
+
+    def test_the_detached_step_moves_the_records_and_logs_a_failure(self):
+        with patch.object(helper_tabs, 'rebind') as rebind:
+            claude_hooks.run_rebind('%1', 'a', 'b')
+        self.assertEqual(rebind.call_args.args[:3], ('%1', 'a', 'b'))
+        with patch.object(helper_tabs, 'rebind', side_effect=RuntimeError('busy')), \
+                patch('syslog.syslog') as log:
+            claude_hooks.run_rebind('%1', 'a', 'b')
+        self.assertIn('busy', log.call_args.args[0])
 
     def test_claude_ancestor_is_the_nearest_claude_however_young(self):
         proc = self.cache / 'proc'

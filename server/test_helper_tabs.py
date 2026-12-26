@@ -203,6 +203,20 @@ class HelperTests(unittest.TestCase):
         self.assertEqual({pane: json.loads(self.run.options[pane]) for pane in others},
                          dict(others, **{'%16': dict(others['%16'], root_thread=NEW_OWNER)}))
 
+    def test_rebind_moves_the_other_helpers_when_one_pane_is_gone(self):
+        record = self.reset_record()
+        self.run.options.update({'%14': json.dumps(record), '%15': json.dumps(record)})
+
+        def run(args, **kwargs):
+            if args[1] == 'display-message' and args[4] == '%13':
+                return subprocess.CompletedProcess(args, 1, stdout='\n')
+            return self.run(args, **kwargs)
+        with patch.object(helpers.syslog, 'syslog') as log:
+            helpers.rebind('%12', OWNER, NEW_OWNER, run)
+        self.assertEqual([json.loads(self.run.options[pane])['owner_thread'] for pane in ('%13', '%14', '%15')],
+                         [OWNER, NEW_OWNER, NEW_OWNER])
+        self.assertIn('%13', log.call_args.args[0])
+
     def test_owner_sends_and_waits_after_clear(self):
         self.entries[0]['thread'] = NEW_OWNER
         self.assertEqual(self.request('send')[0], 409)

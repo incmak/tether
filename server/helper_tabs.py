@@ -16,6 +16,7 @@ import json
 import re
 import subprocess
 import sys
+import syslog
 import threading
 import time
 import unicodedata
@@ -207,17 +208,27 @@ def mark_reported(pane, owner_pane, owner_thread, run, now=time.time):
         return False
 
 
+def log_move_failure(pane, exc):
+    syslog.syslog(f'tether: helper record of {pane} not moved after /clear: {exc!r}')
+
+
 def rebind(pane, old, new, run):
     """/clear in this pane made conversation `new` from `old`: every record that names `old` now names `new`.
 
     Only the Claude hook calls this, with that proof (claude_hooks.link_cleared)."""
+    if not (PANE.fullmatch(pane) and UUID.fullmatch(old) and UUID.fullmatch(new)):
+        return
     with record_lock():
         for other, options in read_panes(run).items():
             record = options.record or {}
             changes = {f'{side}_thread': new for side in ('owner', 'home', 'root')
                        if record.get(f'{side}_pane') == pane and record.get(f'{side}_thread') == old}
-            if changes:
+            if not changes:
+                continue
+            try:
                 write_record(other, record, dict(record, **changes), run)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:  # one gone pane stops no other
+                log_move_failure(other, exc)
 
 
 def placement_owner(record):

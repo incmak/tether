@@ -213,14 +213,20 @@ def link_cleared(folder, session, data, now):
     note = notes / f'{pane}-{process[0]}-{process[1]}.json'
     try:
         if event == 'SessionEnd' and data.get('reason') == 'clear':
-            notes.mkdir(mode=0o700, exist_ok=True)
+            notes.mkdir(mode=0o700, parents=True, exist_ok=True)
             for old in notes.iterdir():
-                if old.stat().st_mtime < time.time() - CLEAR_GAP:
-                    old.unlink(missing_ok=True)
+                try:
+                    if old.stat().st_mtime < time.time() - CLEAR_GAP:
+                        old.unlink()
+                except OSError:
+                    continue  # another pane's hook removed it
             temporary = note.with_suffix(f'.{os.getpid()}.tmp')
-            with os.fdopen(os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), 'w') as stream:
-                json.dump({'session': session, 'at': now}, stream)
-            temporary.replace(note)
+            try:
+                with os.fdopen(os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), 'w') as stream:
+                    json.dump({'session': session, 'at': now}, stream)
+                temporary.replace(note)
+            finally:
+                temporary.unlink(missing_ok=True)
             return
         try:
             if event != 'SessionStart' or data.get('source') != 'clear':
@@ -229,13 +235,27 @@ def link_cleared(folder, session, data, now):
         finally:
             note.unlink(missing_ok=True)  # any other start or end makes a waiting note stale
         old, at = earlier['session'], earlier['at']
-        if not valid_session(old) or old == session or not isinstance(at, float) or not 0 <= now - at <= CLEAR_GAP:
+        if not valid_session(old) or old == session or not is_timestamp(at) or not 0 <= now - at <= CLEAR_GAP:
             return
+        # The hook has 1 s and the record lock can be held longer: a detached process moves the records.
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'rebind', pane, old, session],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except FileNotFoundError:
+        pass  # no /clear is waiting for this start
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        print(f'helper records not moved after /clear in {pane}: {exc!r}', file=sys.stderr)
+
+
+def run_rebind(pane, old, new):
+    """The detached step of link_cleared. It logs to the journal: no one reads its stderr."""
+    try:
         _ensure_server_path()
         import helper_tabs
-        helper_tabs.rebind(pane, old, session, subprocess.run)
-    except Exception as exc:  # a hook stays quiet and fail-open; the records stay as they were
-        print(f'helper records not moved after /clear in {pane}: {exc!r}', file=sys.stderr)
+        helper_tabs.rebind(pane, old, new, subprocess.run)
+    except Exception as exc:
+        import syslog
+        syslog.syslog(f'tether: helper records not moved after /clear in {pane}: {exc!r}')
 
 
 def short(value):
@@ -499,6 +519,8 @@ def capture(data, now=None, agent='claude'):
             os.utime(mark, (now, now))
         except OSError:
             pass
+    if agent == 'claude':
+        link_cleared(folder, session, data, now)
     # Atomic rename protects readers; a short lock also protects concurrent writers.
     with contextlib.ExitStack() as stack:
         # Give permission requests up to 0.5 s for the writer lock. Claude's hook timeout is 1 s.
@@ -519,8 +541,6 @@ def capture(data, now=None, agent='claude'):
         if not isinstance(state, dict) or state.get('session_id') != session or state.get('agent', agent) != agent:
             state = {'session_id': session}
         state['agent'] = agent
-        if agent == 'claude':
-            link_cleared(folder, session, data, now)
         update(state, data, now)
         update_lineage(state, now)
         temporary = folder / (session + '.' + str(os.getpid()) + '.tmp')
@@ -1202,6 +1222,9 @@ def _run_agy_hook(args):
 def main():
     if sys.argv[1:2] == ['agy']:
         _run_agy_hook(sys.argv[2:])
+        return
+    if sys.argv[1:2] == ['rebind'] and len(sys.argv) == 5:
+        run_rebind(*sys.argv[2:])
         return
     if sys.argv[1:] == ['install-codex']:
         added = install_codex()
