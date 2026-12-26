@@ -125,7 +125,7 @@ POST_ROUTES = {
     **_rows(AGENT, 'notes, reminders, backlog and task lists, which agents keep through their own tools too',
             'reminders', 'reminders/add', 'reminders/delete', 'reminders/done', 'reminders/edit', 'reminders/reopen',
             'reminders/resolve', 'reminders/restore', 'reminders/snooze', 'projects/backlog', 'projects/backlog-add',
-            'projects/backlog-start', 'projects/note', 'projects/note-delete', 'tasks/backlog', 'tasks/settings',
+            'projects/backlog-start', 'projects/backlog-claim', 'projects/note', 'projects/note-delete', 'tasks/backlog', 'tasks/settings',
             'tasks/sync', 'friday-notes/hold', 'friday-notes/drop', 'friday-notes/draft',
             'friday-notes/draft-edit', 'friday-notes/draft-close', 'friday-notes/draft-asked', 'friday-think',
             'friday-think/start', 'friday-think/say', 'friday-think/close', 'friday-think/asked',

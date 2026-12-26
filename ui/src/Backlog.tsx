@@ -6,13 +6,13 @@ import { ArrowDownUp, Check, ChevronLeft, ChevronRight, CircleCheck, ClipboardLi
 import { PersonalNotes } from './PersonalNotes'
 import { ApiError, errorText } from './api'
 import type { Api, Pane } from './api'
-import { addItem, blockOf, moveItem, openGroups, parseBacklog, keptLength, removeItem, restoreItem, rewordItem, setDone, startItem, tabOfSource, withIds } from './backlogItems'
+import { addItem, blockOf, moveItem, openGroups, parseBacklog, keptLength, removeItem, restoreItem, rewordItem, setDone, tabOfSource, withIds } from './backlogItems'
 import type { Change, Item, Note, Source, Status } from './backlogItems'
 import { copyText } from './clipboard'
 import { useModal } from './hooks'
 import { usePanelPoll } from './panelProps'
 import { BACKLOG_PATH, highestRef, markSeen } from './backlogNews'
-import { agentTabs, itemPrompt, sendToTab, startTab } from './backlogSend'
+import { agentTabs, itemPrompt, sendToTab, startTab, chatOwner, chatUnsent, claimAndSend, ClaimRefused, tabUnsent } from './backlogSend'
 import { Bone } from './Skeleton'
 import { SelectMenu } from './SelectMenu'
 import { DEFAULT_VIEW, SORT_LABELS, STATUS_LABELS, WHO_LABELS, canReorder, detailMatched, highlight, isFiltered, matchesStatus, matchesWho, projectCounts, projectGroups, viewGroups } from './backlogView'
@@ -77,13 +77,19 @@ function WaitsOn({ refs }: { refs: string[] }) {
 const folderName = (dir: string) => dir.replace(/\/+$/, '').split('/').pop() || dir
 
 /** Pick a chat for an item: send it there, or start a new tab beside it. */
-function SendPanel({ item, api, links, command, onSent, onClose }: { item: Item; api: Api; links: Links; command?: string; onSent: (who: string, pane: Pane | null, name: string) => void; onClose: () => void }) {
+function SendPanel({ item, api, links, command, onSending, onSent, onRefused, onClose }: { item: Item; api: Api; links: Links; command?: string
+  onSending: () => Promise<unknown>; onSent: (pane: Pane | null, name: string) => void; onRefused: (message: string) => void; onClose: () => void }) {
+  // B1489: the item as it was when the picker opened. The server refuses the send when it changed since then.
+  const [seen] = useState(item)
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const tabs = agentTabs(links.panes)
   const run = async (key: string, work: () => Promise<void>) => {
     setBusy(key); setError('')
-    try { await work() } catch (failure) { setError(errorText(failure)); setBusy('') }
+    try { await onSending(); await work() } catch (failure) {
+      if (failure instanceof ClaimRefused) { onRefused(failure.message); return }
+      setError(errorText(failure)); setBusy('')
+    }
   }
   const message = itemPrompt(item, command)
   return <div className="backlog-send" role="group" aria-label={`Send ${item.ref} to a chat`} onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); onClose() } }}>
@@ -92,10 +98,19 @@ function SendPanel({ item, api, links, command, onSent, onClose }: { item: Item;
       : <ul>{tabs.map(pane => <li key={pane.id}>
           <span className="backlog-send-name"><strong>{tabName(pane)}</strong><span>{pane.agent} · {folderName(pane.dir)}</span></span>
           <button type="button" className="secondary" disabled={!!busy} autoFocus={pane === tabs[0]}
-            onClick={() => void run(`send ${pane.id}`, async () => { const thread = await sendToTab(api, pane, message); onSent(`${pane.agent} · pane ${pane.id}${thread ? ` · chat ${thread}` : ''}`, pane, tabName(pane)) })}>
+            onClick={() => void run(`send ${pane.id}`, async () => {
+              await claimAndSend(api, seen, chatOwner(pane, pane.thread), async () => ({ value: null, who: chatOwner(pane, await sendToTab(api, pane, message)) }), chatUnsent)
+              onSent(pane, tabName(pane))
+            })}>
             <Send size={14} aria-hidden="true" />{busy === `send ${pane.id}` ? 'Sending…' : 'Send'}</button>
           <button type="button" className="secondary" disabled={!!busy || !pane.thread} title={pane.thread ? `A new ${pane.agent} tab in ${folderName(pane.dir)}` : 'This tab has no chat yet'}
-            onClick={() => void run(`new ${pane.id}`, async () => { const made = await startTab(api, pane, message); onSent(`${pane.agent} · pane ${made.pane}`, null, made.name) })}>
+            onClick={() => void run(`new ${pane.id}`, async () => {
+              const made = await claimAndSend(api, seen, `${pane.agent} · new tab`, async () => {
+                const made = await startTab(api, pane, message)
+                return { value: made, who: `${pane.agent} · pane ${made.pane}` }
+              }, tabUnsent)
+              onSent(null, made.name)
+            })}>
             <Plus size={14} aria-hidden="true" />{busy === `new ${pane.id}` ? 'Starting…' : 'New tab'}</button>
         </li>)}</ul>}
     {error && <p className="error" role="alert">{error}</p>}
@@ -802,7 +817,9 @@ export function Backlog({ api, guard: guardRef, active = true, panes = [], onOpe
   const detailItem = detailOpen ? allItems.find(row => itemKey(row) === selected) ?? null : undefined
   const overlay = detailOpen && !beside
   const sendPanel = (row: Item) => <SendPanel item={row} api={api} links={links} command={saved?.command} onClose={() => setSendFor(null)}
-    onSent={(who, pane, name) => { setSendFor(null); change(startItem(row.raw, row.line, who)); setSent({ label: `Sent ${row.ref} to ${name}`, pane }) }} />
+    onSending={async () => { if (queue.current.length || queueRun.current) await work() }}
+    onRefused={message => { setSendFor(null); setError(message) }}
+    onSent={(pane, name) => { setSendFor(null); setSent({ label: `Sent ${row.ref} to ${name}`, pane }) }} />
   const rowButton = (key: string) => list.current?.querySelector<HTMLButtonElement>(`[data-backlog-key="${CSS.escape(key)}"] .backlog-open`)
   const openDetail = (target: Item) => { setSendFor(null); setSelected(itemKey(target)) }
   const closeDetail = () => {

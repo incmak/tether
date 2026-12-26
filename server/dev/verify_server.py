@@ -67,7 +67,7 @@ ALLOWED = {
     'POST': {'prefs', 'projects/backlog', 'projects/personal-notes', 'factory/history', 'factory/goals',
              'ui-usage', 'command-history/count', 'command-history/delete', 'command/record', 'command/route',
              'saved-layouts/save', 'saved-layouts/rename', 'saved-layouts/update', 'saved-layouts/delete',
-             'saved-layouts/restore', 'saved-layouts/opened'},
+             'saved-layouts/restore', 'saved-layouts/opened', 'projects/backlog-claim'},
 }
 def factory_fixture(_pane):
     import factory_history

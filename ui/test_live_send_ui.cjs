@@ -63,7 +63,7 @@ async function exercise(browser, code, width) {
     const page = await context.newPage()
     page.setDefaultTimeout(5000)
     const writes = []
-    let unconfirmed = false
+    let unconfirmed = false, refuseClaim = ''
     await page.route('**/*', route => {
       const request = route.request()
       const url = new URL(request.url())
@@ -88,9 +88,10 @@ async function exercise(browser, code, width) {
           }
           if (unconfirmed) return route.fulfill({ status: 503, json: { code: 'delivery-unconfirmed', draft: false, error: 'Delivery is unconfirmed.' } })
           return route.fulfill({ json: { ok: true } })
-        case '/mobile/api/projects/backlog-start':
+        case '/mobile/api/projects/backlog-claim':
           assert.equal(request.method(), 'POST')
-          return route.fulfill({ json: { ok: true } })
+          if (refuseClaim) return route.fulfill({ status: 400, json: { error: refuseClaim } })
+          return route.fulfill({ json: request.postDataJSON().claim ? {} : { claim: '- Doing: claim', previous: [] } })
         default: return route.fulfill({ status: 404 })
       }
     })
@@ -124,11 +125,19 @@ async function exercise(browser, code, width) {
 
     const backlog = { chat: send.chat, pane: send.pane, thread: send.thread, item: 'B12' }
     assert.deepEqual(await call('backlog_send', backlog), { ...submitted, item: 'B12' })
+    const who = 'codex · pane %41 · chat bound-thread', claimPath = '/mobile/api/projects/backlog-claim'
+    const claimed = { path: claimPath, body: { item: 'B12', who, expect: '' } }
     assert.deepEqual(writes.splice(0), [
+      claimed,
       { path: '/mobile/api/message', body: { session: '%41', thread: 'bound-thread', message:
         'Backlog item B12: Review docs\n\nWhen it is finished, mark B12 done in the backlog with what you did.' } },
-      { path: '/mobile/api/projects/backlog-start', body: { item: 'B12', who: 'codex · pane %41 · chat bound-thread' } },
-    ], 'The backlog message and start record use the bound thread')
+      { path: claimPath, body: { item: 'B12', claim: '- Doing: claim', who } },
+    ], 'B1489: the item is claimed before the message, then names the bound thread')
+
+    refuseClaim = 'B12 waits on B2, which is not done. Nothing was sent.'
+    assert.deepEqual(await call('backlog_send', backlog), { error: refuseClaim })
+    assert.deepEqual(writes.splice(0), [claimed], 'A refused claim sends no message')
+    refuseClaim = ''
 
     await update([pane, antigravity])
     assert.deepEqual(await call('backlog_send', { ...backlog, chat: 'Gravity', pane: '%43', thread: 'gravity-thread' }),
@@ -139,8 +148,10 @@ async function exercise(browser, code, width) {
     const claudeBinding = { chat: claude.pane_name, pane: claude.id, thread: claude.thread }
     for (const [tool, args] of [['send_to_chat', send], ['backlog_send', backlog]]) {
       assert.deepEqual(await call(tool, { ...args, ...claudeBinding }), { error: holdError })
-      const [write] = writes
-      assert.equal(writes.length, 1, 'A refused send cannot start the backlog item')
+      const write = writes[tool === 'backlog_send' ? 1 : 0]
+      if (tool === 'backlog_send') {
+        assert.deepEqual(writes.map(entry => entry.body.previous ?? null), [null, null, []], 'A refused send releases the claim')
+      } else assert.equal(writes.length, 1)
       assert.equal(write.path, '/mobile/api/message')
       assert.equal(write.body.session, claude.id)
       assert.equal(write.body.thread, claude.thread)

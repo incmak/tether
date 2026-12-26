@@ -26,7 +26,7 @@ import { HeldNotes, type HeldDraftRequest } from './HeldNotes'
 import { LiveRelay } from './LiveRelay'
 import { askToClose, createThinkWatch, thinkClose, thinkRead, thinkSay, thinkStart } from './fridayThink'
 import { parseBacklog, type Item } from './backlogItems'
-import { itemPrompt } from './backlogSend'
+import { itemPrompt, chatOwner, chatUnsent, claimAndSend, ClaimRefused } from './backlogSend'
 import { reportVoice } from './voiceLog'
 import { ASSISTANT } from './assistant'
 import { answered, heard, remember, type Hero, type Line, type Spoken } from './liveHistory'
@@ -745,9 +745,14 @@ export function Live({ api, panes, sessions, visibleSidebarTab, home, chatsLoadi
             backlog_item: typeof backlog_item === 'string' && backlog_item.trim() ? backlog_item.trim() : item.ref,
           }
         : undefined
-      const delivery = await flow.current.deliver(pane, itemPrompt(item, data.command), bound.thread, auth)
-      const who = [pane.agent, `pane ${pane.id}`, `chat ${bound.thread}`].join(' · ')
-      await live.current.api(`${BACKLOG_PATH}-start`, { item: item.ref, who }).catch(() => null)
+      let delivery: Awaited<ReturnType<typeof flow.current.deliver>>
+      try {
+        delivery = await claimAndSend(live.current.api, item, chatOwner(pane, bound.thread),
+          async () => ({ value: await flow.current.deliver(pane, itemPrompt(item, data.command), bound.thread, auth) }), chatUnsent)
+      } catch (failure) {
+        if (failure instanceof ClaimRefused) return { error: failure.message }
+        throw failure
+      }
       return { ok: true, item: item.ref, chat: paneTitle(pane), delivery, ...(delivery === 'unconfirmed' && { note: UNCONFIRMED_NOTE }) }
     },
     reminder_add: async ({ reminders: asked }) => addReminders(live.current.api, asked),
