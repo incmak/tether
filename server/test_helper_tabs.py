@@ -185,6 +185,38 @@ class HelperTests(unittest.TestCase):
         return helpers.poll({'pane': '%13', 'session': '%12'}, self.entries[0] if caller else None,
                             self.entries, self.run, self.status, self.reply, self.timeline, now=lambda: now)
 
+    def cleared_owner(self, links):
+        self.entries[0] = dict(id='%12', agent='claude', thread=OTHER, registry='/fake/12.json', writable=True)
+        self.reset_record()
+        return patch.object(helpers.claude_hooks, 'follows',
+                            side_effect=lambda thread, earlier: (thread, earlier) in links)
+
+    def test_owner_keeps_its_helper_after_clear(self):
+        with self.cleared_owner({(OTHER, OWNER)}):
+            self.assertEqual(self.request('send')[0], 200)
+        self.assertEqual(json.loads(self.run.options['%13'])['owner_thread'], OTHER)
+
+    def test_another_conversation_in_the_owner_pane_stays_refused(self):
+        with self.cleared_owner(set()):
+            status, body = self.request('send')
+        self.assertEqual(status, 409)
+        self.assertIn('This tab changed conversations', body['error'])
+        self.assertEqual(json.loads(self.run.options['%13'])['owner_thread'], OWNER)
+        self.send.assert_not_called()
+
+    def test_another_agent_in_the_owner_pane_stays_refused(self):
+        with self.cleared_owner({(OTHER, OWNER)}):
+            self.entries[0].update(agent='codex', codex_binding='open')
+            self.assertEqual(self.request('send')[0], 409)
+        self.send.assert_not_called()
+
+    def test_listing_pass_moves_owner_and_home_to_the_cleared_conversation(self):
+        with self.cleared_owner({(OTHER, OWNER)}):
+            record = self.reset_record(home_pane='%12', home_thread=OWNER)
+            helpers.follow_all(self.run, self.entries, [('%13', record), ('%12', None)])
+        saved = json.loads(self.run.options['%13'])
+        self.assertEqual((saved['owner_thread'], saved['home_thread']), (OTHER, OTHER))
+
     def test_load_rejects_unowned_and_malformed_records_for_both_commands(self):
         for agent in ('claude', 'codex'):
             self.entries[1]['agent'] = agent

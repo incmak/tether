@@ -22,6 +22,7 @@ import unicodedata
 
 from antigravity_provider import GEMINI_KEY, VERTEX
 import attention
+import claude_hooks
 import optimizations
 import paths
 from agents import BOUND
@@ -318,6 +319,31 @@ def listing_fields(run, entries, *, options=None):
     return fields
 
 
+def follow(pane, record, by_id, run):
+    """Move a record to the conversation /clear gave its owner or home tab (B1424). Changes `record` in place."""
+    changes = {}
+    for side in ('owner', 'home'):
+        entry, bound = by_id.get(record.get(side + '_pane')), record.get(side + '_thread')
+        seen = verified_thread(entry)
+        if bound and seen and bound != seen and entry.get('agent') == 'claude' and claude_hooks.follows(seen, bound):
+            changes[side + '_thread'] = seen
+    if changes:
+        write_record(pane, record, dict(record, **changes), run)
+        record.update(changes)
+
+
+def follow_all(run, entries, records):
+    """follow() for each (pane, record). A failed write is tried again on the next pass."""
+    by_id = {entry['id']: entry for entry in entries}
+    for pane, record in records:
+        if record is None:
+            continue
+        try:
+            follow(pane, record, by_id, run)
+        except (Stale, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            print(f'helper follow failed for {pane}: {exc!r}', file=sys.stderr)
+
+
 def check(caller_pane, caller, helper, record, run, *, pane=None):
     # A discovery miss has no helper entry; retain the requested pane for owner binding.
     if record is None or record['owner_pane'] != caller_pane:
@@ -334,6 +360,7 @@ def check(caller_pane, caller, helper, record, run, *, pane=None):
         if wanted == GEMINI_KEY and actual != GEMINI_KEY:
             raise Stale('That test tab is no longer running on the Gemini API key. Start a new test tab.')
     pane = helper['id'] if helper is not None else pane
+    follow(pane, record, {caller_pane: caller}, run)
     bindings = {}
     for side, entry, subject, stale in (
             ('owner', caller, 'this tab', 'This tab changed conversations. Its helper tabs no longer accept its commands.'),

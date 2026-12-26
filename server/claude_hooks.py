@@ -25,6 +25,8 @@ MODES = {'default': '', 'plan': '⏸ plan mode on', 'acceptEdits': '⏵⏵ accep
 TURN_MAX_AGE = 1800
 LINEAGE_DEPTH = 32
 LINEAGE_HISTORY = 8
+FOLLOWS = 32  # earlier conversations one record names, over repeated /clear (B1424)
+CLEAR_GAP = 60  # seconds from /clear ending one conversation to it starting the next
 LINEAGE_FRESH = 5  # seconds: a hook's own wrapper processes start this close to the hook
 PROC = Path('/proc')
 RESOLVING_EVENTS = ('PostToolUse', 'PostToolUseFailure', 'PermissionDenied')
@@ -173,6 +175,45 @@ def update_lineage(state, now):
     chain = process_lineage()
     if chain and (not lineage or chain != lineage[-1]['chain']):
         state['lineage'] = (lineage + [{'at': now, 'chain': chain}])[-LINEAGE_HISTORY:]
+
+
+def link_cleared(folder, state, data, now):
+    """Record that /clear made this conversation from an earlier one (B1424).
+
+    One Claude process ends the old conversation with reason "clear", then starts the new one with source "clear".
+    The note between the two hooks is keyed by the pane and that process. A resume, a new process or another pane
+    gets no link. No link is the safe result: the tab's helpers keep refusing the new conversation."""
+    event = data['hook_event_name']
+    if data.get('agent_id') or not ((event == 'SessionEnd' and data.get('reason') == 'clear')
+                                     or (event == 'SessionStart' and data.get('source') == 'clear')):
+        return
+    pane, chain = os.environ.get('TMUX_PANE', ''), process_lineage()
+    if not re.fullmatch(r'%[0-9]+', pane) or not chain:
+        return
+    note = folder / 'cleared' / f'{pane}-{chain[0][0]}-{chain[0][1]}.json'
+    try:
+        if event == 'SessionEnd':
+            note.parent.mkdir(exist_ok=True, mode=0o700)
+            with os.fdopen(os.open(note, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600), 'w') as stream:
+                json.dump({'session': data['session_id'], 'follows': state.get('follows', []), 'at': now}, stream)
+            return
+        earlier = json.loads(note.read_text())
+        note.unlink()
+        if 0 <= now - earlier['at'] <= CLEAR_GAP and earlier['session'] != data['session_id']:
+            state['follows'] = [*earlier['follows'], earlier['session']][-FOLLOWS:]
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+
+
+def follows(thread, earlier):
+    """True when the hooks saw /clear make Claude conversation `thread` from `earlier`, directly or in steps."""
+    if not valid_session(thread):
+        return False
+    try:
+        state = read_state(thread)
+        return state.get('session_id') == thread and earlier in state.get('follows', [])
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
 
 
 def short(value):
@@ -456,6 +497,8 @@ def capture(data, now=None, agent='claude'):
         if not isinstance(state, dict) or state.get('session_id') != session or state.get('agent', agent) != agent:
             state = {'session_id': session}
         state['agent'] = agent
+        if agent == 'claude':
+            link_cleared(folder, state, data, now)
         update(state, data, now)
         update_lineage(state, now)
         temporary = folder / (session + '.' + str(os.getpid()) + '.tmp')

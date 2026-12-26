@@ -43,6 +43,40 @@ class HookTests(unittest.TestCase):
     def read(self, now=110):
         return claude_hooks.overlay(self.config, self.screen, now)
 
+    def clear(self, old, new, at, *, pane='%7', process=(42, '500'), end='clear', start='clear'):
+        with patch.dict(os.environ, TMUX_PANE=pane), \
+                patch.object(claude_hooks, 'process_lineage', return_value=[list(process)]):
+            claude_hooks.capture(dict(session_id=old, hook_event_name='SessionEnd', reason=end), at)
+            claude_hooks.capture(dict(session_id=new, hook_event_name='SessionStart', source=start), at + 1)
+
+    def test_clear_links_the_new_conversation_to_every_earlier_one(self):
+        self.clear('first', 'second', 100)
+        self.clear('second', 'third', 200)
+        self.assertTrue(claude_hooks.follows('second', 'first'))
+        self.assertTrue(claude_hooks.follows('third', 'first'))
+        self.assertTrue(claude_hooks.follows('third', 'second'))
+        self.assertFalse(claude_hooks.follows('first', 'third'))
+        self.assertEqual(list((self.cache / 'hooks' / 'cleared').iterdir()), [])
+        claude_hooks.capture(dict(session_id='third', hook_event_name='Stop'), 300)
+        self.assertTrue(claude_hooks.follows('third', 'first'))  # later events keep the link
+
+    def test_no_link_without_a_clear_by_the_same_process_in_the_same_pane(self):
+        cases = {'resume': dict(end='resume', start='resume'), 'new-agent': dict(end='other', start='startup'),
+                 'resume-after-clear': dict(start='resume')}
+        for name, changes in cases.items():
+            with self.subTest(name):
+                self.clear('old-' + name, 'new-' + name, 100, **changes)
+                self.assertFalse(claude_hooks.follows('new-' + name, 'old-' + name))
+        for name, other in (('pane', dict(pane='%8')), ('process', dict(process=(43, '600'))), ('late', {})):
+            with self.subTest(name):
+                self.clear('old-' + name, 'unused-' + name, 100, start='startup')
+                at = 500 if name == 'late' else 101
+                with patch.dict(os.environ, TMUX_PANE=other.get('pane', '%7')), patch.object(
+                        claude_hooks, 'process_lineage', return_value=[list(other.get('process', (42, '500')))]):
+                    claude_hooks.capture(dict(session_id='new-' + name, hook_event_name='SessionStart',
+                                              source='clear'), at)
+                self.assertFalse(claude_hooks.follows('new-' + name, 'old-' + name))
+
     def test_resolution_keeps_only_last_32_digests_and_tracks_main_turns(self):
         for index in range(33):
             event = claude_hooks.RESOLVING_EVENTS[index % 3]

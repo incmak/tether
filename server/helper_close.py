@@ -278,6 +278,7 @@ class Closer:
         if panes is None:
             return []
         by_id = {entry['id']: entry for entry in entries}
+        helper_tabs.follow_all(run, entries, ((pane, record) for pane, (record, _, _) in panes.items()))
         links = review_links.link_states()  # one read: a close in this sweep drops links, not this view of them
         idle_limit, waiting = 30 * 60, set()
         if optimizations.enabled('keep-helpers-open'):
