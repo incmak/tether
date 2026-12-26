@@ -10,20 +10,24 @@ copies that output without a change to the pane.
 Anything this reader does not know makes its cells unknown. The capture then stays as it is, and the exact comparison
 with the message refuses it.
 
-After the send, tmux can still show a leftover character in the box, until Codex draws that cell again. Codex has no
-repaint that Tether can start without a key or a resize. So the copy stays open for the next send to the pane (`keep`
-and `take`, B1689). tmux 3.5a and later count these emoji as Codex does.
+After the send, tmux can still show a leftover character in the box, until Codex draws that cell again. `repaint` makes
+Codex draw its whole screen again, after such a send and when an empty box reads as a draft (B1812). Emoji in the chat
+rows still draw wrong after it, so the copy also stays open for the next send to the pane (`keep` and `take`, B1689).
+tmux 3.5a and later count these emoji as Codex does.
 """
 import codecs
+import fcntl
 import os
 import re
 import select
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import unicodedata
@@ -47,6 +51,7 @@ _HAND_OVER = ('import socket,sys;s=socket.socket(socket.AF_UNIX);s.connect(sys.a
 OPEN_WAIT = 2  # How long that process may take to start.
 SYNC_WAIT = 1  # How long the copy may take to catch up with a capture.
 TRIES = 5  # Captures to take while Codex changes the draft.
+REPAINT_WAIT = 1  # How long Codex may take to draw each of the two sizes of `repaint`.
 
 _KEPT = {}  # pane id -> Cells, a copy kept for the next send to that pane (B1689)
 _KEPT_LOCK = threading.Lock()
@@ -59,6 +64,70 @@ _OFF = {'22': '12', '23': '3', '24': '4', '25': '5', '27': '7', '28': '8', '29':
 def needed(text):
     """True when a character of this text has several code points. tmux 3.4 can count its columns wrong."""
     return not text.isascii() and any(len(cluster) > 1 for _, cluster in codex_wrap._graphemes(text))
+
+
+def _log(pane, reason):
+    """One journal line without screen text: why a copy ended or a repaint failed (B1812)."""
+    try:
+        print(f'Codex screen copy of {pane}: {reason}', file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def repaint(pane, run):
+    """Make Codex draw its whole screen again, without a key: tell its terminal device that the pane is one row lower,
+    then the real size again. tmux and its clients keep their size. True when both drawings were seen (B1812)."""
+    def ask(*command):
+        return run([paths.TMUX, *command], check=True, capture_output=True, text=True, timeout=5).stdout
+
+    def last_row():
+        rows = ask('capture-pane', '-p', '-t', pane).removesuffix('\n').split('\n')
+        return max((index for index, row in enumerate(rows) if row.strip()), default=-1)
+
+    def drawn(row):
+        # Codex draws from the top to its status row, so the box is complete when the last row is in place.
+        deadline = time.monotonic() + REPAINT_WAIT
+        while last_row() != row:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(.01)
+        return True
+
+    try:
+        device = ask('display-message', '-p', '-t', pane, '#{pane_tty}').strip()
+        if not device.startswith('/dev/'):
+            return False
+        terminal = os.open(device, os.O_RDWR | os.O_NOCTTY)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    try:
+        def size():
+            return struct.unpack('4H', fcntl.ioctl(terminal, termios.TIOCGWINSZ, bytes(8)))
+
+        def resize(rows, columns):
+            fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack('4H', rows, columns, *before[2:]))
+        before, row = size(), last_row()
+        if row < 1 or before[0] < 2:
+            return False
+        try:
+            resize(before[0] - 1, before[1])
+            lower = drawn(row - 1)
+        finally:
+            resize(*before[:2])
+            for _ in range(TRIES):  # tmux may have changed the size meanwhile, so its size wins.
+                rows, columns = map(int, ask('display-message', '-p', '-t', pane,
+                                             '#{pane_height},#{pane_width}').split(','))
+                if size()[:2] == (rows, columns):
+                    break
+                resize(rows, columns)
+        done = drawn(row) and lower
+        if not done:
+            _log(pane, 'Codex did not draw its screen again')
+        return done
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    finally:
+        os.close(terminal)
 
 
 def _restyled(style, args):
@@ -139,7 +208,7 @@ class Grid:
         self.at = self.style = None
         self.drawing = False  # Inside a frame.
         self.rest = ''
-        self.lost = False
+        self.lost = False  # Or the reason, without screen text.
 
     @property
     def cursor(self):
@@ -155,7 +224,7 @@ class Grid:
             elif match['skip'] is None:
                 self._control(match['args'], match['kind'])
         self.rest = text[position:]
-        self.lost = self.lost or not _PARTIAL.match(self.rest)
+        self.lost = self.lost or not _PARTIAL.match(self.rest) and 'an incomplete sequence'
 
     def _print(self, text):
         for _, cluster in codex_wrap._graphemes(text):
@@ -163,7 +232,7 @@ class Grid:
             row, column = self.at or (len(self.rows), 0)
             if (wide < 1 or self.style is None or any(unicodedata.category(ch) == 'Cc' for ch in cluster)
                     or row >= len(self.rows) or column + wide > self.width):
-                self.lost = True
+                self.lost = f'text of {wide} columns at {self.at} on {self.width}x{len(self.rows)}'
                 return
             self.rows[row][column:column + wide] = [(cluster, self.style)] + [(' ', self.style)] * (wide - 1)
             self.at = row, column + 1  # Codex counts cells here, not columns.
@@ -187,8 +256,8 @@ class Grid:
             self.drawing = kind == 'h'
             if self.drawing:
                 self.style = _PLAIN  # Codex ends each frame with a reset, so the frame before this one is complete.
-        elif kind != ' q':
-            self.lost = True
+        elif kind not in (' q', 'n', 'c'):  # The cursor's shape, and questions such as CSI 6n, draw nothing.
+            self.lost = f'the sequence CSI {args}{kind}'
 
     def row(self, index):
         """The characters of a row with their styles, or None when a cell is not known."""
@@ -274,6 +343,7 @@ class Cells:
                 data = self._read()
             if data is not None:
                 self.grid = None  # Someone closed or replaced the copy.
+                _log(self.pane, 'someone closed or replaced it')
                 return False
             if received is None:
                 return True
@@ -306,7 +376,7 @@ class Cells:
         lines = captured[:size.start()].removesuffix('\n').split('\n') if size else []
         if len(lines) != len(self.grid.rows) or int(size[1]) != self.grid.width:
             if size:
-                self.grid.lost = True  # The pane has another size now (B1689).
+                self.grid.lost = 'the pane has another size'  # (B1689)
             return captured
         shown = written = _PLAIN  # The style at the start of the line, in the capture and in the corrected one.
         for index, line in enumerate(lines):
@@ -358,6 +428,8 @@ class Cells:
 
     def close(self):
         """End the copy. A copy that someone else started in its place stays."""
+        if self.grid is not None and self.grid.lost:
+            _log(self.pane, f'ended, because of {self.grid.lost}')
         self.grid, copy, self.copy = None, self.copy, None
         if copy is None:
             return
