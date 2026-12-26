@@ -1614,8 +1614,9 @@ def claude_trust_request(rows, title, width):
 
 def trust_folder_ok(entry, card):
     """Whether the paths on a trust card name the pane's folder. A row Tether does not know below a full-width path row
-    reads as more path (B1566), and only the folder itself tells them apart. Claude Code 2.1.358 shows the folder, or
-    the repository that holds it; from a linked worktree it shows the main repository and "Opened from" the folder."""
+    reads as more path (B1566), and only the folder itself tells them apart. Claude Code 2.1.358 shows the folder or
+    the repository that holds it. From a linked worktree outside it, it shows the main repository (a bare repository
+    for its worktrees) and "Opened from" the folder."""
     shown = card.get('_trust_paths')
     if not shown:
         return True
@@ -1623,26 +1624,28 @@ def trust_folder_ok(entry, card):
     if not os.path.isabs(cwd):
         return False
     folder = Path(cwd)
-    if len(shown) == 2 and shown[1] != ''.join(cwd.split()):
-        return False
-    holders = [folder, *folder.parents, _main_repository(folder)]
+    holders = [folder, *folder.parents]
+    if len(shown) == 2:
+        if shown[1] != ''.join(str(folder).split()):
+            return False
+        holders.append(_main_repository(folder))
     return shown[0] in {''.join(str(path).split()) for path in holders if path}
 
 
 def _main_repository(folder):
-    """The main repository of the linked worktree that holds folder, read from Git's link files; else None."""
-    for top in (folder, *folder.parents):
-        try:
-            link = top / '.git'
-            if link.is_dir():
-                return None
-            if link.is_file():
-                private = top / link.read_text(encoding='utf-8').removeprefix('gitdir:').strip()
-                common = Path(os.path.normpath(private / (private / 'commondir').read_text(encoding='utf-8').strip()))
-                return common.parent if common.name == '.git' else None
-        except (OSError, ValueError):
-            return None
-    return None
+    """The repository of the linked worktree that holds folder, else None. The folder is not trusted yet, so read Git's
+    link files with project_launch's bounded reader and accept only a worktree the repository links back to."""
+    from project_launch import _canon, _gitdir, _join, _read
+    dot_git = next((top / '.git' for top in (folder, *folder.parents) if os.path.lexists(top / '.git')), None)
+    if not dot_git or not (git_dir := _gitdir(dot_git)) or not (real := _canon(git_dir)):
+        return None
+    real = Path(real)
+    common = real.parent.parent
+    back, commondir = _read(real / 'gitdir'), _read(real / 'commondir')
+    if (real.parent.name != 'worktrees' or not back or not commondir or not (common / 'HEAD').is_file()
+            or _canon(_join(real, back)) != _canon(dot_git) or _canon(_join(real, commondir)) != str(common)):
+        return None
+    return common.parent if common.name == '.git' else common
 
 
 PLAN_MENU_OPTION = detection_rules.pattern('claude', 'PLAN_MENU_OPTION')

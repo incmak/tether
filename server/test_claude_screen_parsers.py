@@ -328,17 +328,44 @@ class ClaudeApprovalKeysTests(unittest.TestCase):
 
     def test_main_repository_of_a_linked_worktree(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            private = root / 'repo/.git/worktrees/wt'
-            private.mkdir(parents=True)
-            (private / 'commondir').write_text('../..\n')
-            (root / 'wt/sub').mkdir(parents=True)
-            (root / 'wt/.git').write_text(f'gitdir: {private}\n')
-            (root / 'mod').mkdir()
-            (root / 'mod/.git').write_text('gitdir: ../repo/.git/modules/mod\n')
-            self.assertEqual(terminal._main_repository(root / 'wt/sub'), root / 'repo')
+            root = Path(tmp).resolve()
+
+            def worktree(common, name):
+                private, top = common / 'worktrees' / name, root / name
+                private.mkdir(parents=True)
+                (top / 'sub').mkdir(parents=True)
+                (common / 'HEAD').write_text('ref: refs/heads/main\n')
+                (private / 'commondir').write_text('../..\n')
+                (private / 'gitdir').write_text(f'{top}/.git\n')
+                (top / '.git').write_text(f'gitdir: {private}\n')
+                return top
+
+            top, of_bare = worktree(root / 'repo/.git', 'wt'), worktree(root / 'bare.git', 'wt-bare')
+            self.assertEqual(terminal._main_repository(top / 'sub'), root / 'repo')
+            self.assertEqual(terminal._main_repository(of_bare), root / 'bare.git')
             self.assertIsNone(terminal._main_repository(root / 'repo'))
-            self.assertIsNone(terminal._main_repository(root / 'mod'))
+            private = root / 'repo/.git/worktrees/wt'
+            for name, content in (('no prefix', f'{private}\n'), ('empty', ''), ('submodule', 'gitdir: ../repo/.git/modules/m\n'),
+                                  ("another worktree's", f'gitdir: {private}\n'), ('too large', 'gitdir: ' + 'x' * 70000)):
+                (root / name).mkdir()
+                (root / name / '.git').write_text(content)
+                (root / name / 'commondir').write_text(f'{root}/repo/.git\n')
+                with self.subTest(name):
+                    self.assertIsNone(terminal._main_repository(root / name))
+            # One path names the folder or a parent. The repository elsewhere needs "Opened from", and only then.
+            repo, here = ''.join(str(root / 'repo').split()), ''.join(str(top).split())
+            entry = dict(ENTRY, cwd=f'{top}/')
+            self.assertTrue(terminal.trust_folder_ok(entry, {'_trust_paths': [repo, here]}))
+            self.assertFalse(terminal.trust_folder_ok(entry, {'_trust_paths': [repo]}))
+
+    def test_358_extra_row_below_opened_from(self):
+        root = '/var/tmp/b1566-nz3x8ji2'
+        entry = dict(ENTRY, cwd=f'{root}/wt/a long folder name with spaces that has to wrap inside the worktree')
+        screen = frame('worktree_long_60.txt', 'claude_2.1.358_trust')
+        added = screen.replace(' worktree\n', ' worktree\n │ Project settings come from /srv/other\n')
+        self.assertNotEqual(added, screen)
+        with mock.patch.object(terminal, '_main_repository', return_value=Path(root, 'repo')):
+            self.assertEqual(terminal.pane_approval_keys(entry, approval(added)), [])
 
     def test_353_trust_card_needs_its_rule_and_indent(self):
         folder = 'claude_2.1.353_screens'
