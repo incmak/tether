@@ -114,6 +114,7 @@ FIXTURES = {
     'factory': factory_fixture,
     'collisions': lambda _pane: {'at': 0, 'collisions': [], 'by_pane': {}},
     'triage-context': lambda _pane: {},
+    'verification': lambda _pane: {},
     'friday-think': thinking_fixture,
 }
 # The UI calls these routes, but the fixture server leaves them off. This list

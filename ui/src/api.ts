@@ -119,6 +119,29 @@ export interface BrokenOutcome {
   watch_id?: string | null
   cwd?: string
 }
+export type ReviewVerdict = 'approved' | 'approved_outdated' | 'reviewing' | 'changes' | 'stalled' | 'paused' | 'held' | 'waiting'
+export type ReviewSummaryStatus = 'approved' | 'partial' | 'outdated' | 'reviewing' | 'changes' | 'stalled' | 'paused' | 'waiting'
+export interface ReviewSummaryItem {
+  pane: string
+  name: string
+  agent: string
+  verdict: ReviewVerdict
+  label: string
+  commit?: string | null
+  preview?: string
+}
+export interface ReviewSummary {
+  total: number
+  approved: number
+  outdated: number
+  reviewing: number
+  changes: number
+  stalled: number
+  paused: number
+  status: ReviewSummaryStatus
+  label: string
+  reviewers: ReviewSummaryItem[]
+}
 
 export interface Pane {
   holdEpoch?: string
@@ -181,6 +204,8 @@ export interface Pane {
   keep_awake?: boolean  // the user said never to put this tab to sleep
   stall?: StallAlert | null
   collision?: PaneCollision | null
+  review_summary?: ReviewSummary | null
+  not_checked?: string | null
 }
 /** A watch this tab owns (server/watches.py, B1244): its state and the time of its last event in Unix seconds. */
 export interface PaneWatch { id: string; name: string; state: 'running' | 'backoff' | 'off' | 'failed'; last_event_at: number | null }

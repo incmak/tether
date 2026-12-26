@@ -16,6 +16,9 @@ import type { BayHealth, FloorBay, FloorModel, FloorTask } from './factoryFloorM
 import { formatElapsed } from './paneState'
 import { freedLabel, isAsleep, sleptFor, wakeNotice, wakeTab } from './sleep'
 import { fmtDate, sameDay } from './zone'
+import { VerificationCard } from './VerificationCard'
+import { fetchVerificationStrict, mergeTaskReceipts } from './verificationReceipts'
+import type { VerificationReceipt } from './verificationReceipts'
 
 const SCREEN_MS = 3000
 
@@ -909,6 +912,62 @@ export function TaskView({
     agent.tools.filter(tool => /(test|unittest|tsc -b|eslint|screenshot|SHOTS=|playwright)/i.test(`${tool.name} ${tool.title}`))
       .map(tool => ({ agent: agent.name, tool })),
   )
+  const sortedPaneIds = useMemo(() => {
+    const workers = task.agents.filter(a => a.role !== 'reviewer').map(a => a.pane.id)
+    const ids = workers.length ? workers : task.agents.map(a => a.pane.id)
+    return [...new Set(ids.filter(Boolean))].sort()
+  }, [task.agents])
+  const verifyKey = `${task.id}|${sortedPaneIds.join(',')}`
+  const [verifyState, setVerifyState] = useState<{
+    key: string
+    receipt: VerificationReceipt | null
+    stale: boolean
+  }>({ key: '', receipt: null, stale: false })
+
+  useEffect(() => {
+    const paneIds = verifyKey.slice(verifyKey.indexOf('|') + 1).split(',').filter(Boolean)
+    if (!paneIds.length) return
+    let active = true
+    const ctrl = new AbortController()
+    fetchVerificationStrict(api, paneIds, ctrl.signal).then(
+      map => {
+        if (!active) return
+        setVerifyState({
+          key: verifyKey,
+          receipt: mergeTaskReceipts(map, paneIds),
+          stale: false,
+        })
+      },
+      err => {
+        if (!active || (err as Error)?.name === 'AbortError') return
+        setVerifyState(prev => (
+          prev.key === verifyKey && prev.receipt
+            ? { ...prev, stale: true }
+            : { key: verifyKey, receipt: null, stale: true }
+        ))
+      },
+    )
+    return () => {
+      active = false
+      ctrl.abort()
+    }
+  }, [api, verifyKey])
+
+  const receipt = verifyState.key === verifyKey ? verifyState.receipt : null
+  const receiptStale = verifyState.key === verifyKey && verifyState.stale
+  const receiptLoading = sortedPaneIds.length > 0 && verifyState.key !== verifyKey
+  const backlogDone = task.item?.status?.kind === 'done' ? task.item.status.text : null
+  const backlogNotes = useMemo(
+    () => (task.item?.details ?? [])
+      .filter(d => /screenshot|shots|test|proof|verified/i.test(d.text))
+      .map(d => ({ key: String(d.line), text: d.text })),
+    [task.item],
+  )
+  const canOpenReviewerPane = (paneId: string) => task.agents.some(a => a.pane.id === paneId)
+  const openReviewerPane = (paneId: string) => {
+    const match = task.agents.find(a => a.pane.id === paneId)
+    if (match) onOpenPane(match.pane)
+  }
 
   const handleWake = async (agent: Agent) => {
     setWaking(agent.pane.id)
@@ -1081,27 +1140,19 @@ export function TaskView({
         {inspected && <LiveAgentScreen key={inspected.pane.id} id={liveScreenId} api={api} agent={inspected} />}
       </section>
 
-      {/* Right column: Proof, Commits, Phase history, Worktree sweep */}
+      {/* Right column: Reviews & Verification, Commits, Worktree sweep, Phase history */}
       <div className="ff-task-side">
-        <section className="ff-panel" aria-labelledby="ff-proof-h">
-          <div className="ff-panel-head"><h3 id="ff-proof-h">Proof &amp; deploys</h3></div>
-          <ul className="ff-proof-list">
-            {task.deploys.map(line => <li key={line.at + line.text}>
-              <Check size={14} className="is-done" aria-hidden="true" />
-              <span><b>DEPLOYED.md</b> {deployLabel(line)}: {line.text}</span>
-            </li>)}
-            {proofTools.slice(0, 6).map(({ agent, tool }, i) => <li key={i} className={tool.error ? 'is-err' : ''}>
-              <span><b>{agent}</b> {tool.error ? 'failed: ' : ''}{tool.name}: {tool.title} {tool.at ? <span className="ff-mono">{clock(toMs(tool.at))}</span> : null}</span>
-            </li>)}
-            {task.item?.status?.kind === 'done' && <li><span><b>Backlog</b> Done: {task.item.status.text}</span></li>}
-            {task.item?.details.filter(d => /screenshot|shots|test|proof|verified/i.test(d.text)).map(d => <li key={d.line}>
-              <span><b>Note</b> {d.text}</span>
-            </li>)}
-          </ul>
-          {!task.deploys.length && !proofTools.length && task.item?.status?.kind !== 'done' && (
-            <p className="ff-muted">No tests, screenshots, or DEPLOYED.md lines recorded yet.</p>
-          )}
-        </section>
+        <VerificationCard
+          receipt={receipt}
+          loading={receiptLoading}
+          stale={receiptStale}
+          deploys={task.deploys}
+          fallbackProofTools={proofTools}
+          backlogDone={backlogDone}
+          backlogNotes={backlogNotes}
+          onOpenPane={openReviewerPane}
+          canOpenPane={canOpenReviewerPane}
+        />
 
         <section className="ff-panel" aria-labelledby="ff-commits-h">
           <div className="ff-panel-head"><h3 id="ff-commits-h">Commits ({task.commits.length})</h3></div>

@@ -85,3 +85,22 @@
 @media (hover: hover) { .catchup-collision-btn:hover { background: var(--hover); } }
 .catchup-collision-peer { font-size: 11.5px; color: var(--muted); }
 @media (pointer: coarse) { .catchup-collision-btn { min-height: 44px; padding: 0 10px; } }
+.catchup-rev-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 10px 4px 28px; }
+.catchup-rev-chip { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--muted); font-size: 11px; font-weight: 600; line-height: 16px; white-space: nowrap; }
+.catchup-rev-chip.is-ok { border-color: color-mix(in srgb, var(--done) 45%, var(--line)); background: color-mix(in srgb, var(--done) 14%, var(--surface)); color: color-mix(in srgb, var(--done) 62%, var(--text)); }
+.catchup-rev-chip.is-warn { border-color: color-mix(in srgb, var(--attention) 45%, var(--line)); background: color-mix(in srgb, var(--attention) 14%, var(--surface)); color: color-mix(in srgb, var(--attention) 62%, var(--text)); }
+.catchup-rev-chip.is-danger { border-color: color-mix(in srgb, var(--error) 50%, var(--line)); background: color-mix(in srgb, var(--error) 12%, var(--surface)); color: color-mix(in srgb, var(--error) 75%, var(--text)); }
+.catchup-rev-chip.is-info { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); background: color-mix(in srgb, var(--accent) 12%, var(--surface)); color: color-mix(in srgb, var(--accent) 62%, var(--text)); }
+.catchup-rev-chip.is-muted { border-color: var(--line); background: var(--surface); color: var(--muted); }
+.catchup-rev-toggle { display: inline-flex; align-items: center; gap: 3px; min-height: 22px; padding: 0 6px; border: 0; border-radius: 4px; background: none; color: var(--muted); font: inherit; font-size: 11px; font-weight: 500; cursor: pointer; }
+@media (hover: hover) { .catchup-rev-toggle:hover { background: var(--hover); color: var(--text); } }
+.catchup-rev-details { display: grid; gap: 5px; margin: 0 10px 6px 28px; padding: 6px 8px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.catchup-rev-nc { margin: 0; font-size: 11.5px; line-height: 1.35; color: var(--error); overflow-wrap: anywhere; }
+.catchup-rev-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.catchup-rev-item { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; font-size: 11.5px; }
+.catchup-rev-item .catchup-rev-chip { margin-left: auto; }
+.catchup-rev-agent { flex: none; padding: 0 4px; border-radius: 3px; border: 1px solid var(--line); color: var(--muted); font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.02em; }
+.catchup-rev-link { padding: 0; border: 0; background: none; color: var(--text); font: inherit; font-size: 11.5px; font-weight: 500; text-align: left; cursor: pointer; text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--text) 30%, transparent); text-underline-offset: 2px; overflow-wrap: anywhere; }
+@media (hover: hover) { .catchup-rev-link:hover { color: var(--accent); text-decoration-color: currentColor; } }
+.catchup-rev-name { color: var(--text); font-size: 11.5px; font-weight: 500; overflow-wrap: anywhere; }
+@media (pointer: coarse) { .catchup-rev-toggle, .catchup-rev-link { min-height: 44px; padding: 0 8px; display: inline-flex; align-items: center; } }

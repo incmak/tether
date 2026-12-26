@@ -51,7 +51,8 @@ ROLE_PATH = '/mobile/api/coordinator-role'
 OPTION = '@tether_role'
 MODES = ('all', 'needs', 'off')
 AGENTS = ('claude', 'codex')
-PARSER_VERSION = 2  # Bump when the Feed parser state or transcript interpretation changes.
+PEER_AGENTS = ('claude', 'codex', 'antigravity')
+PARSER_VERSION = 3  # Bump when the Feed parser state or transcript interpretation changes.
 PANE = re.compile(r'%[0-9]+')
 MARK = '[Tether status]'
 MAX_REPLY = 20000
@@ -155,7 +156,7 @@ def _mode(body, default):
 def _peers(caller, entries):
     return [entry for entry in entries
             if entry['id'] != caller['id'] and entry.get('tmux_session') == caller.get('tmux_session')
-            and entry.get('agent') in AGENTS]
+            and entry.get('agent') in PEER_AGENTS]
 
 
 def row(entry, status, last_reply, finished=None):
@@ -395,7 +396,7 @@ def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, 
             if not _same_chat(live.get(pane), session, chat) or pane not in marks(entries):
                 raise RuntimeError('This tab moved, started a new chat or is no longer the coordinator.')
             target = live.get(target_pane)
-            if not _same_chat(target, session, target_chat) or target.get('agent') not in AGENTS:
+            if not _same_chat(target, session, target_chat) or target.get('agent') not in PEER_AGENTS:
                 raise ValueError('That tab moved or started a new chat. Run tabs again.')
             state = _send_state(target, fresh_status)
             review_links.check_agent_send(target, run, error=COORDINATOR_REVIEWER_SEND)
@@ -571,6 +572,42 @@ def _codex_turn(state, index, record):
             state.update(kind=None, text='')
         if kind == 'agent_message' and payload.get('phase') != 'commentary' and isinstance(payload.get('message'), str):
             state['draft'] = payload['message']
+
+
+def _antigravity_turn(state, index, record):
+    kind = record.get('type')
+    status = record.get('status')
+    step_index = record.get('step_index')
+    numbered = type(step_index) is int
+    if numbered:
+        max_step = state.get('max_step')
+        if max_step is not None and step_index < max_step:
+            return
+        state['max_step'] = step_index
+    step_id = str(step_index if numbered else index)
+    if kind == 'USER_INPUT':
+        state.update(kind=None, text='', identity=step_id, active=True, draft='', interrupted=False)
+        return
+    turn_id = state['identity'] if state.get('active') and state.get('identity') else step_id
+    if (kind in ('CANCELLED', 'CANCELED') or status in ('CANCELLED', 'CANCELED')
+            or record.get('cancelled') or record.get('canceled')):
+        state.update(kind=None, text='', identity=turn_id, active=False, draft='', interrupted=True)
+        return
+    if kind in ('ERROR', 'ERROR_MESSAGE') or agents.error_message(record):
+        state.update(kind='failed', text=_error_text(record, 'Agent error.'), identity=turn_id,
+                     active=False, draft='', interrupted=False)
+        return
+    if state.get('interrupted'):
+        return
+    if kind in ('PLANNER_RESPONSE', 'AGENT_RESPONSE'):
+        content = record.get('content', '')
+        text = content if isinstance(content, str) and content.strip() else ''
+        if kind == 'PLANNER_RESPONSE' and record.get('tool_calls'):
+            state.update(kind=None, text='', identity=turn_id, active=True,
+                         draft=text or state.get('draft', ''))
+            return
+        if text:
+            state.update(kind='done', text=text, identity=turn_id, active=False, draft='')
 
 
 def deliver(pane, queue, events, *, lock, fresh, fresh_status, latest_outcome, submit_locked, reported=None):
@@ -830,7 +867,7 @@ class Feed:
         """The latest turn's outcome, with no transcript read when its file is unchanged."""
         empty = {'kind': None, 'text': '', 'identity': ''}
         pane, agent, path = entry['id'], entry.get('agent'), entry.get('transcript')
-        if agent not in AGENTS or not path or entry.get('ambiguous'):
+        if agent not in PEER_AGENTS or not path or entry.get('ambiguous'):
             return empty
         path = str(path)
         try:
@@ -848,7 +885,7 @@ class Feed:
                     if previous[0] >= signature[0]:
                         revision = info.st_mtime_ns  # a same-size rewrite or truncation needs a new parser state
                 parser_key = (*key, revision)
-                consume = _claude_turn if agent == 'claude' else _codex_turn
+                consume = {'claude': _claude_turn, 'codex': _codex_turn, 'antigravity': _antigravity_turn}[agent]
                 state = self.parser_store.advance(pane, parser_key, info, empty.copy, consume)
                 kind, text = state['kind'], state['text']
                 if kind == 'done' and attention.reply_ask(text)[0] == 'yes':
@@ -1003,7 +1040,7 @@ class Feed:
         for entry in entries:
             target = coordinators.get(entry.get('tmux_session'))
             pane = entry['id']
-            eligible = (target is not None and pane not in found and entry.get('agent') in AGENTS
+            eligible = (target is not None and pane not in found and entry.get('agent') in PEER_AGENTS
                         and entry.get('owner_pid') and entry.get('writable')
                         and not (entry.get('role') or entry.get('helper')))
             if not eligible and pane not in queued:

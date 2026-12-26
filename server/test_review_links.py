@@ -98,6 +98,7 @@ def isolate_notice_monitor(test):
     for observer in (
         server.NOTIFIER, server.auto_merge, server.attention.STORE, server.coordinator.FEED,
         server.stall_watch.WATCH, server.collision_radar.RADAR,
+        server.verification_receipts.NOT_CHECKED,
         server.tab_brief.BRIEFER, server.WORK_WATCHER, server.activity_time.STORE, server.work_jira.MOVER,
         server.work_feeds.POLLER, server.HELPER_CLOSER, server.UPKEEP,
     ):
@@ -17307,6 +17308,151 @@ class CapAlertGrantTextTests(unittest.TestCase):
                     self.assertIsNotNone(alert)
                     self.assertEqual('Allow 2 more rounds' in alert[1], accepted)
                     self.assertIn('restart reviews', alert[1])
+
+
+class WorkerReviewsTests(unittest.TestCase):
+    def test_worker_reviews_returns_read_only_snapshots_filtered_by_threads(self):
+        rows = [
+            {
+                'cap': True,
+                'worker': '%10',
+                'worker_thread': 'w-thread',
+                'paused': True,
+                'escalate': 'stuck',
+                'counts': {'%11:r-thread': {'rounds': 2, 'empty_rounds': 1}},
+            },
+            {
+                'worker': '%10',
+                'worker_thread': 'w-thread',
+                'reviewer': '%11',
+                'reviewer_thread': 'r-thread',
+                'agent': 'codex',
+                'name': 'rev-codex',
+                'held': False,
+                'awaiting': True,
+                'stalled': 'abcd1234',
+                'stalled_preview': 'no reply',
+                'approved_commit': 'a' * 40,
+                'approved_at': 123.5,
+                'review_commit': 'b' * 40,
+                'delivery_error': {'pane': '%11', 'message': 'busy'},
+            },
+            {
+                'worker': '%10',
+                'worker_thread': 'old-thread',
+                'reviewer': '%12',
+                'reviewer_thread': 'other-thread',
+                'agent': 'claude',
+                'name': 'stale-link',
+            },
+        ]
+        with patch.object(review_links, '_read', return_value=rows):
+            all_links = review_links.worker_reviews()
+            self.assertEqual(len(all_links['%10']), 2)
+            filtered = review_links.worker_reviews({'%10': 'w-thread', '%11': 'r-thread', '%12': 'other-thread'})
+        self.assertEqual(list(filtered.keys()), ['%10'])
+        self.assertEqual(len(filtered['%10']), 1)
+        snap = filtered['%10'][0]
+        self.assertEqual(snap['worker'], '%10')
+        self.assertEqual(snap['reviewer'], '%11')
+        self.assertEqual(snap['agent'], 'codex')
+        self.assertEqual(snap['name'], 'rev-codex')
+        self.assertTrue(snap['paused'])
+        self.assertFalse(snap['held'])
+        self.assertTrue(snap['awaiting'])
+        self.assertEqual(snap['stalled'], 'abcd1234')
+        self.assertEqual(snap['stalled_preview'], 'no reply')
+        self.assertEqual(snap['approved_commit'], 'a' * 40)
+        self.assertEqual(snap['approved_at'], 123.5)
+        self.assertEqual(snap['review_commit'], 'b' * 40)
+        self.assertEqual(snap['rounds'], 2)
+        self.assertEqual(snap['rounds_failed'], 2)
+        self.assertEqual(snap['empty_rounds'], 1)
+        self.assertEqual(snap['round_limit'], review_links.MAX_ROUNDS)
+        self.assertTrue(snap['escalated'])
+        self.assertEqual(snap['delivery_error'], 'busy')
+        self.assertIsNone(snap['pause_reason'])
+
+    def test_worker_reviews_checks_worker_thread_when_reviewer_closed(self):
+        rows = [
+            {
+                'worker': '%10',
+                'worker_thread': 'w-thread',
+                'reviewer': '%99',
+                'reviewer_thread': 'closed-thread',
+                'agent': 'codex',
+                'name': 'closed-matching',
+            },
+            {
+                'worker': '%10',
+                'worker_thread': 'stale-w-thread',
+                'reviewer': '%98',
+                'reviewer_thread': 'closed-thread-2',
+                'agent': 'claude',
+                'name': 'closed-stale',
+            },
+            {
+                'worker': '%10',
+                'worker_thread': None,
+                'reviewer': '%97',
+                'reviewer_thread': 'closed-thread-3',
+                'agent': 'antigravity',
+                'name': 'closed-unbound',
+            },
+        ]
+        with patch.object(review_links, '_read', return_value=rows):
+            filtered = review_links.worker_reviews({'%10': 'w-thread'})
+        names = [item['name'] for item in filtered['%10']]
+        self.assertEqual(names, ['closed-matching', 'closed-unbound'])
+
+    def test_worker_reviews_round_limit_and_pause_reason(self):
+        rows = [
+            {
+                'cap': True,
+                'worker': '%10',
+                'worker_thread': 'w-thread',
+                'mak_grants': 1,
+                'limit': 5,
+                'unreadable': True,
+                'counts': {'%11:r-thread': {'rounds': 0, 'empty_rounds': 2}},
+            },
+            {
+                'worker': '%10',
+                'worker_thread': 'w-thread',
+                'reviewer': '%11',
+                'reviewer_thread': 'r-thread',
+                'agent': 'codex',
+                'name': 'rev-granted',
+            },
+            {
+                'cap': True,
+                'worker': '%20',
+                'worker_thread': 'w2',
+                'paused': True,
+                'paused_reason': 'manual_hold',
+            },
+            {
+                'worker': '%20',
+                'worker_thread': 'w2',
+                'reviewer': '%21',
+                'reviewer_thread': 'r2',
+                'agent': 'claude',
+                'name': 'rev-paused',
+            },
+        ]
+        with patch.object(review_links, '_read', return_value=rows):
+            grouped = review_links.worker_reviews()
+        granted = grouped['%10'][0]
+        self.assertEqual(granted['rounds'], 0)
+        self.assertEqual(granted['rounds_failed'], 0)
+        self.assertEqual(granted['empty_rounds'], 2)
+        self.assertEqual(granted['round_limit'], 5)
+        self.assertTrue(granted['paused'])
+        self.assertEqual(granted['pause_reason'], 'unreadable')
+
+        paused = grouped['%20'][0]
+        self.assertTrue(paused['paused'])
+        self.assertEqual(paused['pause_reason'], 'manual_hold')
 
 
 if __name__ == '__main__':

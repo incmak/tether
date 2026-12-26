@@ -1,0 +1,357 @@
+/* Reviews & Verification card (scoped to TaskView inside dialog.factory). */
+
+.vc-panel {
+  gap: 0.85rem;
+}
+
+.vc-section {
+  display: grid;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.vc-section + .vc-section {
+  padding-top: 0.7rem;
+  border-top: 1px solid var(--ff-border);
+}
+
+.vc-subhead-wrap {
+  display: grid;
+  gap: 0.12rem;
+}
+
+.vc-subhead {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ff-ink2);
+}
+
+.vc-subnote {
+  font-size: 0.76rem;
+  color: var(--ff-ink3);
+}
+
+.vc-muted {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--ff-ink3);
+}
+
+/* Status pills */
+.vc-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.1rem 0.48rem;
+  border-radius: 999px;
+  border: 1px solid var(--ff-border);
+  background: var(--ff-raised);
+  color: var(--ff-ink2);
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.vc-pill.is-ok {
+  border-color: color-mix(in srgb, var(--ff-done) 55%, var(--ff-border));
+  background: var(--ff-done-bg);
+  color: var(--ff-done);
+}
+
+.vc-pill.is-warn {
+  border-color: color-mix(in srgb, var(--ff-heat) 55%, var(--ff-border));
+  background: var(--ff-heat-bg);
+  color: var(--ff-heat);
+}
+
+.vc-pill.is-danger {
+  border-color: color-mix(in srgb, var(--ff-blk) 60%, var(--ff-border));
+  background: var(--ff-blk-bg);
+  color: var(--ff-blk-text);
+}
+
+.vc-pill.is-info {
+  border-color: color-mix(in srgb, var(--ff-ask) 50%, var(--ff-border));
+  background: var(--ff-ask-bg);
+  color: var(--ff-ask-text);
+}
+
+.vc-pill.is-muted {
+  border-color: var(--ff-border);
+  background: var(--ff-raised);
+  color: var(--ff-ink2);
+}
+
+/* 1. Reviews list */
+.vc-review-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.45rem;
+}
+
+.vc-review-row {
+  display: grid;
+  gap: 0.28rem;
+  padding: 0.5rem 0.62rem;
+  border-radius: 9px;
+  border: 1px solid var(--ff-border);
+  background: var(--ff-surface);
+  min-width: 0;
+}
+
+.vc-review-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.45rem;
+  min-width: 0;
+}
+
+.vc-review-main .vc-pill {
+  margin-left: auto;
+}
+
+.vc-agent {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 0.06rem 0.38rem;
+  border-radius: 5px;
+  border: 1px solid var(--ff-border);
+  background: var(--ff-raised);
+  color: var(--ff-ink2);
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+
+dialog.factory button.vc-reviewer-btn {
+  padding: 0;
+  border: 0;
+  background-color: transparent;
+  color: var(--ff-ink);
+  font: inherit;
+  font-size: 0.84rem;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--ff-ink) 32%, transparent);
+  text-underline-offset: 2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  dialog.factory button.vc-reviewer-btn:not(:disabled):hover {
+    color: var(--ff-ask);
+    text-decoration-color: currentColor;
+  }
+}
+
+.vc-reviewer-name {
+  color: var(--ff-ink);
+  font-size: 0.84rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.vc-review-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.6rem;
+  font-size: 0.74rem;
+  color: var(--ff-ink3);
+  font-variant-numeric: tabular-nums;
+}
+
+.vc-commit {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  font-family: var(--ff-mono);
+  font-size: 0.72rem;
+  color: var(--ff-ink2);
+}
+
+.vc-review-preview {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--ff-ink2);
+  line-height: 1.38;
+  overflow-wrap: anywhere;
+}
+
+.vc-review-error {
+  margin: 0;
+  font-size: 0.78rem;
+  color: var(--ff-blk-text);
+  line-height: 1.38;
+  overflow-wrap: anywhere;
+}
+
+.vc-review-error b {
+  font-weight: 700;
+}
+
+/* 2. Tether checked facts */
+.vc-facts {
+  margin: 0;
+  display: grid;
+  gap: 0.32rem;
+}
+
+.vc-fact {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.2rem 0.6rem;
+  font-size: 0.82rem;
+  min-width: 0;
+}
+
+.vc-fact dt {
+  color: var(--ff-ink3);
+  font-weight: 500;
+}
+
+.vc-fact dd {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-weight: 600;
+  color: var(--ff-ink);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.vc-fact dd.is-ok { color: var(--ff-done); }
+.vc-fact dd.is-warn { color: var(--ff-heat); }
+.vc-fact dd.is-danger { color: var(--ff-blk); }
+.vc-fact dd.is-info { color: var(--ff-ask); }
+.vc-fact dd.is-muted { color: var(--ff-ink2); }
+
+.vc-not-checked {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  padding: 0.58rem 0.7rem;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--ff-blk) 65%, var(--ff-border));
+  background: var(--ff-blk-bg);
+  color: var(--ff-blk-text);
+  font-size: 0.82rem;
+  line-height: 1.38;
+}
+
+.vc-nc-icon {
+  flex: none;
+  margin-top: 0.14rem;
+  color: var(--ff-blk);
+}
+
+.vc-nc-body {
+  display: grid;
+  gap: 0.12rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.vc-nc-body b {
+  font-size: 0.74rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* 3. Agent reported (strictly neutral, never green verified badges) */
+.vc-stamp {
+  display: grid;
+  gap: 0.3rem;
+  padding: 0.45rem 0.58rem;
+  border-radius: 8px;
+  border: 1px solid var(--ff-border);
+  background: var(--ff-surface);
+  font-size: 0.8rem;
+}
+
+.vc-stamp-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.35rem;
+  color: var(--ff-ink2);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.vc-stamp-head svg {
+  flex: none;
+  margin-top: 0.14rem;
+  color: var(--ff-ink3);
+}
+
+.vc-stamp-head.is-err,
+.vc-stamp-head.is-err svg {
+  color: var(--ff-blk);
+}
+
+.vc-stamp-source {
+  color: var(--ff-ink3);
+  font-weight: 400;
+}
+
+.vc-stamp-items {
+  margin: 0;
+  padding-left: 1.1rem;
+  display: grid;
+  gap: 0.18rem;
+  color: var(--ff-ink2);
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+
+.vc-stamp-items b {
+  color: var(--ff-ink);
+  font-weight: 600;
+}
+
+.vc-reported-list {
+  font-size: 0.8rem;
+  color: var(--ff-ink2);
+}
+
+.vc-reported-list b {
+  color: var(--ff-ink);
+}
+
+.vc-time {
+  color: var(--ff-ink3);
+  font-size: 0.72rem;
+}
+
+/* Coarse pointer touch targets (44 px minimum) */
+@media (pointer: coarse) {
+  dialog.factory button.vc-reviewer-btn {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+}
+
+/* Narrow viewports (320 px safety) */
+@media (max-width: 420px) {
+  .vc-review-main .vc-pill {
+    margin-left: 0;
+  }
+  .vc-fact {
+    flex-direction: column;
+    gap: 0.06rem;
+  }
+}

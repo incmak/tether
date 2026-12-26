@@ -194,6 +194,7 @@ import factory_goals
 import factory_history
 import stall_watch
 import triage_context
+import verification_receipts
 import command_history
 import command_auto
 import command_router
@@ -1428,6 +1429,10 @@ def monitor_notices():
         except Exception as exc:  # post-start sandbox watch must never stop the monitor
             print(f'agy sandbox watch failed: {exc!r}', file=sys.stderr)
         try:
+            verification_receipts.NOT_CHECKED.observe(loud, last_reply)
+        except Exception as exc:  # not-checked cache must never stop the monitor
+            print(f'not-checked observe failed: {exc!r}', file=sys.stderr)
+        try:
             helper_fields = (helper_tabs.listing_fields(subprocess.run, entries)
                              if any(entry.get('agent') in stall_watch.AGENTS for entry in entries) else {})
         except Exception:
@@ -1918,11 +1923,21 @@ def build_listing():
         options, helper_fields = {}, {}
     owned_watches = listing_watches()
     by_id = {entry['id']: entry for entry in entries}
+    row_threads = {entry['id']: helper_tabs._thread(entry) for entry in entries}
+    try:
+        review_summaries = verification_receipts.review_summary_for_listing(
+            entries, threads=row_threads, status_of=shared_status)
+    except Exception:  # review summary must not hide the session list
+        review_summaries = {}
     for row in rows:
         if owned_watches.get(row['id']):
             row['watches'] = owned_watches[row['id']]
         if links.get(row['id']):
             row['reviewers'] = links[row['id']]
+        if row['id'] in review_summaries:
+            row['review_summary'] = review_summaries[row['id']]
+        if (not_checked := verification_receipts.NOT_CHECKED.for_pane(row['id'], row_threads.get(row['id']))):
+            row['not_checked'] = not_checked
         row['reviewers_paused'] = paused.get(row['id'], [])
         row['reviewers_held'] = held.get(row['id'], [])
         if row['id'] in stalls:
@@ -5660,6 +5675,20 @@ class Handler(BaseHTTPRequestHandler):
                     groups_of=_groups_of_lookup(),
                     collision_of=collision_radar.RADAR.for_pane,
                     helper_fields=helper_fields,
+                ), cache='no-store')
+            elif path == verification_receipts.PATH:
+                query = parse_qs(urlsplit(self.path).query)
+                raw_panes = query.get('panes', [''])[0]
+                wanted = [p.strip() for p in raw_panes.split(',') if re.fullmatch(r'%[0-9]+', p.strip())][:verification_receipts.MAX_PANES] if raw_panes else None
+                live_entries = sessions()
+                self.respond(200, verification_receipts.build(
+                    live_entries,
+                    panes=wanted,
+                    status_of=shared_status,
+                    folder_of=tab_folder,
+                    last_reply_of=last_reply,
+                    readers=FACTORY_READERS,
+                    deployed_lines=factory.deployed(),
                 ), cache='no-store')
             elif path == '/mobile/api/subagents':
                 query = parse_qs(urlsplit(self.path).query)

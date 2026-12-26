@@ -1202,6 +1202,82 @@ def approved_commits():
         return result
 
 
+def worker_reviews(threads=None):
+    """Read-only snapshot of linked reviewers grouped by worker pane.
+
+    Reads the store once under `_lock` without mutating state. When `threads` is
+    provided, skips links whose worker is absent from `threads`, always checks
+    `worker_thread` (an unbound `None` still matches), and when the reviewer is
+    also present requires `_current_pair` to match.
+    """
+    with _lock:
+        rows = _read()
+        caps = {}
+        for row in rows:
+            if _is_cap(row):
+                caps[_cap_key(row)] = row
+        result = {}
+        for row in rows:
+            if not _is_link(row):
+                continue
+            worker = row['worker']
+            reviewer = row['reviewer']
+            if threads is not None:
+                if worker not in threads:
+                    continue
+                if row.get('worker_thread') not in (None, threads.get(worker)):
+                    continue
+                if reviewer in threads and not _current_pair(row, threads.get(worker), threads.get(reviewer)):
+                    continue
+            cap = caps.get(_cap_key(row)) or {}
+            cap_counts = cap.get('counts') if isinstance(cap.get('counts'), dict) else {}
+            rev_counts = cap_counts.get(_reviewer_key(row))
+            if isinstance(rev_counts, dict):
+                rounds = rev_counts.get('rounds', 0)
+                empty_rounds = rev_counts.get('empty_rounds', 0)
+            else:
+                rounds = None
+                empty_rounds = None
+            unreadable = bool(cap.get('unreadable') or row.get('unreadable'))
+            cap_paused_reason = cap.get('paused_reason')
+            if unreadable:
+                pause_reason = 'unreadable'
+            elif isinstance(cap_paused_reason, str) and cap_paused_reason:
+                pause_reason = cap_paused_reason
+            else:
+                pause_reason = None
+            err = row.get('delivery_error')
+            if isinstance(err, dict):
+                delivery_error = err.get('message') if isinstance(err.get('message'), str) else None
+            elif isinstance(err, str):
+                delivery_error = err
+            else:
+                delivery_error = None
+            stalled_id = row.get('stalled')
+            result.setdefault(worker, []).append({
+                'worker': worker,
+                'reviewer': reviewer,
+                'agent': row.get('agent') or '',
+                'name': row.get('name') or '',
+                'paused': bool(cap.get('paused') or unreadable),
+                'pause_reason': pause_reason,
+                'held': bool(row.get('held')),
+                'awaiting': bool(row.get('awaiting')),
+                'stalled': stalled_id if isinstance(stalled_id, str) and stalled_id else None,
+                'stalled_preview': row.get('stalled_preview') if isinstance(row.get('stalled_preview'), str) else '',
+                'approved_commit': row.get('approved_commit') if isinstance(row.get('approved_commit'), str) else None,
+                'approved_at': row.get('approved_at') if isinstance(row.get('approved_at'), (int, float)) else None,
+                'review_commit': row.get('review_commit') if isinstance(row.get('review_commit'), str) else None,
+                'rounds': rounds,
+                'rounds_failed': rounds,
+                'empty_rounds': empty_rounds,
+                'round_limit': _round_limit(cap),
+                'escalated': bool(cap.get('escalate')),
+                'delivery_error': delivery_error,
+            })
+        return result
+
+
 def claim_approval(worker, reviewer, expected, max_age):
     """Claim all current approvals for the worker. Keep the claims across link replacement and Undo."""
     import review_gate

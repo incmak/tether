@@ -2703,5 +2703,215 @@ class FeedPersistence(unittest.TestCase):
         self.assertEqual(data['version'], 1)
 
 
+class AntigravityPeer(unittest.TestCase):
+    def setUp(self):
+        temporary = self.enterContext(tempfile.TemporaryDirectory())
+        self.temp = Path(temporary)
+        self.enterContext(patch.object(review_links, 'FILE', self.temp / 'review-links.json'))
+        self.world = World()
+        self.agy_thread = '4f8fad5b-d9cb-469f-a165-70867728950e'
+        self.agy = tab('%4', agent='antigravity', thread=self.agy_thread)
+        self.world.entries.append(self.agy)
+        self.world.replies['%4'] = 'Implemented the patch.\n\nNeeds you: no'
+
+    def test_antigravity_cannot_claim_coordinator_role(self):
+        with self.assertRaisesRegex(ValueError, 'Only a Claude or Codex tab'):
+            self.world.act('%4', action='claim')
+        with self.assertRaisesRegex(ValueError, 'Only a Claude or Codex tab'):
+            self.world.change_role(pane='%4', thread=self.agy_thread, mode='all')
+        self.agy['coordinator'] = 'all'
+        self.assertEqual(coordinator.marks(self.world.entries), {})
+
+    def test_coordinator_lists_reads_and_sends_to_verified_antigravity_peer(self):
+        for coord_pane in ('%1', '%3'):  # Claude and Codex coordinators
+            with self.subTest(coordinator=coord_pane):
+                self.world.sent.clear()
+                self.world.act(coord_pane, action='claim', take=True)
+                tabs = self.world.act(coord_pane, action='tabs')['tabs']
+                self.assertIn('%4', [row['pane'] for row in tabs])
+                agy_row = next(row for row in tabs if row['pane'] == '%4')
+                self.assertEqual(agy_row['agent'], 'antigravity')
+                self.assertEqual(agy_row['last_reply'], 'Implemented the patch. Needs you: no')
+
+                replied = self.world.act(coord_pane, action='reply', pane='%4')
+                self.assertEqual(replied['pane'], '%4')
+                self.assertEqual(replied['reply'], 'Implemented the patch.\n\nNeeds you: no')
+
+                sent = self.world.act(coord_pane, action='send', pane='%4', message='Check the diff.')
+                self.assertTrue(sent['sent'])
+                self.assertEqual(self.world.sent, [('%4', 'Check the diff.')])
+
+    def test_send_refuses_unverified_ambiguous_and_reply_asking_antigravity_peer(self):
+        self.world.act('%1', action='claim')
+        store = attention.Attention(self.temp / 'attention.json')
+        ask_reply = 'Should I commit?\n\nNext: Reply 1A.\n\nNeeds you: yes'
+        store.note_reply('%4', self.agy_thread, ask_reply, 1, now=1000)
+
+        with patch.object(attention, 'STORE', store):
+            # Reply ask blocks coordinator send and is never cleared.
+            with self.assertRaises(RuntimeError) as ctx:
+                self.world.act('%1', action='send', pane='%4', message='Continue.')
+            self.assertEqual(str(ctx.exception), coordinator.COORDINATOR_USER_ASK_SEND)
+            self.assertIsNotNone(store.ask('%4', self.agy_thread))
+            self.assertEqual(self.world.sent, [])
+
+            # Pending conversation is refused as unverified.
+            self.agy['pending_conversation'] = True
+            with self.assertRaises(RuntimeError) as ctx:
+                self.world.act('%1', action='send', pane='%4', message='Continue.')
+            self.assertEqual(str(ctx.exception), coordinator.COORDINATOR_UNVERIFIED_SEND)
+            self.assertIsNotNone(store.ask('%4', self.agy_thread))
+            self.agy.pop('pending_conversation')
+
+            # Ambiguous entry is refused as unverified.
+            self.agy['ambiguous'] = True
+            with self.assertRaises(RuntimeError) as ctx:
+                self.world.act('%1', action='send', pane='%4', message='Continue.')
+            self.assertEqual(str(ctx.exception), coordinator.COORDINATOR_UNVERIFIED_SEND)
+            self.assertIsNotNone(store.ask('%4', self.agy_thread))
+            self.agy.pop('ambiguous')
+
+            # Missing thread is refused as unverified.
+            self.agy.pop('thread')
+            with self.assertRaises(RuntimeError) as ctx:
+                self.world.act('%1', action='send', pane='%4', message='Continue.')
+            self.assertEqual(str(ctx.exception), coordinator.COORDINATOR_UNVERIFIED_SEND)
+            self.assertIsNotNone(store.ask('%4', self.agy_thread))
+            self.assertEqual(self.world.sent, [])
+
+    def test_latest_outcome_parses_antigravity_records(self):
+        log = self.temp / 'agy.jsonl'
+        entry = tab('%4', agent='antigravity', transcript=str(log))
+        feed = coordinator.Feed(clock=lambda: 100.0)
+
+        def write(rows):
+            log.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+            return feed.latest_outcome(entry)
+
+        # USER_INPUT followed by PLANNER_RESPONSE with tool_calls keeps turn open and does NOT emit done.
+        outcome = write([
+            {'type': 'USER_INPUT', 'step_index': 1, 'content': '<USER_REQUEST>Run checks</USER_REQUEST>'},
+            {'type': 'PLANNER_RESPONSE', 'step_index': 2, 'content': 'Checking now.', 'tool_calls': [{'name': 'run_command'}]},
+        ])
+        self.assertIsNone(outcome['kind'])
+        self.assertEqual(outcome['identity'], '1')
+        self.assertEqual(outcome['text'], '')
+        self.assertTrue(outcome['open'])
+
+        # Direct unit check verifies prose from tool_calls step is stored in draft, not kind='done'.
+        state = {'kind': None, 'text': '', 'identity': ''}
+        coordinator._antigravity_turn(state, 0, {'type': 'USER_INPUT', 'step_index': 1, 'content': 'Run checks'})
+        coordinator._antigravity_turn(state, 1, {'type': 'PLANNER_RESPONSE', 'step_index': 2, 'content': 'Checking now.',
+                                                  'tool_calls': [{'name': 'run_command'}]})
+        self.assertIsNone(state['kind'])
+        self.assertEqual(state['draft'], 'Checking now.')
+        self.assertTrue(state['active'])
+
+        # Final PLANNER_RESPONSE closes the turn with the same identity.
+        outcome = write([
+            {'type': 'USER_INPUT', 'step_index': 1, 'content': '<USER_REQUEST>Run checks</USER_REQUEST>'},
+            {'type': 'PLANNER_RESPONSE', 'step_index': 2, 'content': 'Checking now.', 'tool_calls': [{'name': 'run_command'}]},
+            {'type': 'PLANNER_RESPONSE', 'step_index': 3, 'content': 'All checks passed.'},
+        ])
+        self.assertEqual(outcome['kind'], 'done')
+        self.assertEqual(outcome['identity'], '1')
+        self.assertEqual(outcome['text'], 'All checks passed.')
+        self.assertFalse(outcome['open'])
+
+        # Empty content without tool_calls does not clobber earlier text.
+        outcome = write([
+            {'type': 'USER_INPUT', 'step_index': 1, 'content': '<USER_REQUEST>Run checks</USER_REQUEST>'},
+            {'type': 'PLANNER_RESPONSE', 'step_index': 2, 'content': 'Partial reply.'},
+            {'type': 'PLANNER_RESPONSE', 'step_index': 3, 'content': '   '},
+        ])
+        self.assertEqual(outcome['kind'], 'done')
+        self.assertEqual(outcome['text'], 'Partial reply.')
+
+        # AGENT_RESPONSE asking the user produces kind='asks'.
+        outcome = write([
+            {'type': 'USER_INPUT', 'step_index': 10, 'content': '<USER_REQUEST>Deploy?</USER_REQUEST>'},
+            {'type': 'AGENT_RESPONSE', 'step_index': 11, 'content': 'Deploy to prod?\n\nNeeds you: yes'},
+        ])
+        self.assertEqual(outcome['kind'], 'asks')
+        self.assertEqual(outcome['identity'], '10')
+        self.assertFalse(outcome['open'])
+
+        # Repeated step_index without USER_INPUT replaces earlier text cleanly.
+        outcome = write([
+            {'type': 'PLANNER_RESPONSE', 'step_index': 20, 'content': 'Draft text.'},
+            {'type': 'PLANNER_RESPONSE', 'step_index': 20, 'content': 'Replaced text.'},
+        ])
+        self.assertEqual(outcome['kind'], 'done')
+        self.assertEqual(outcome['identity'], '20')
+        self.assertEqual(outcome['text'], 'Replaced text.')
+
+        # Rewritten older step_index does NOT overwrite a newer reply.
+        outcome = write([
+            {'type': 'USER_INPUT', 'step_index': 21, 'content': '<USER_REQUEST>First</USER_REQUEST>'},
+            {'type': 'PLANNER_RESPONSE', 'step_index': 22, 'content': 'Newest reply.'},
+            {'type': 'PLANNER_RESPONSE', 'step_index': 21, 'content': 'Stale rewrite.'},
+            {'type': 'USER_INPUT', 'step_index': 20, 'content': '<USER_REQUEST>Older</USER_REQUEST>'},
+        ])
+        self.assertEqual(outcome['kind'], 'done')
+        self.assertEqual(outcome['identity'], '21')
+        self.assertEqual(outcome['text'], 'Newest reply.')
+        self.assertFalse(outcome['open'])
+
+        # ERROR_MESSAGE (real Antigravity record shape) sets kind='failed' and active=False.
+        outcome = write([
+            {'type': 'USER_INPUT', 'step_index': 30, 'content': '<USER_REQUEST>Go</USER_REQUEST>'},
+            {'type': 'ERROR_MESSAGE', 'step_index': 31, 'content': 'Backend timeout.'},
+        ])
+        self.assertEqual(outcome['kind'], 'failed')
+        self.assertEqual(outcome['identity'], '30')
+        self.assertEqual(outcome['text'], 'Backend timeout.')
+        self.assertFalse(outcome['open'])
+
+        # Cancelled turns clear draft and emit kind=None, ignoring stray later replies until next USER_INPUT.
+        for cancel_record in (
+            {'type': 'CANCELLED', 'step_index': 42},
+            {'type': 'PLANNER_RESPONSE', 'step_index': 42, 'status': 'CANCELLED'},
+            {'type': 'PLANNER_RESPONSE', 'step_index': 42, 'status': 'CANCELED'},
+            {'type': 'PLANNER_RESPONSE', 'step_index': 42, 'cancelled': True},
+        ):
+            with self.subTest(cancel=cancel_record):
+                cancel_state = {'kind': None, 'text': '', 'identity': ''}
+                coordinator._antigravity_turn(cancel_state, 0, {'type': 'USER_INPUT', 'step_index': 40, 'content': 'Go'})
+                coordinator._antigravity_turn(cancel_state, 1, {'type': 'PLANNER_RESPONSE', 'step_index': 41,
+                                                                 'content': 'In progress.', 'tool_calls': [{'name': 'bash'}]})
+                coordinator._antigravity_turn(cancel_state, 2, cancel_record)
+                self.assertIsNone(cancel_state['kind'])
+                self.assertEqual(cancel_state['text'], '')
+                self.assertEqual(cancel_state['draft'], '')
+                self.assertFalse(cancel_state['active'])
+                self.assertTrue(cancel_state['interrupted'])
+
+                # A stray reply in the same cancelled turn must not emit done.
+                coordinator._antigravity_turn(cancel_state, 3, {'type': 'PLANNER_RESPONSE', 'step_index': 43,
+                                                                 'content': 'Late reply.'})
+                self.assertIsNone(cancel_state['kind'])
+                self.assertEqual(cancel_state['text'], '')
+
+                outcome = write([
+                    {'type': 'USER_INPUT', 'step_index': 40, 'content': '<USER_REQUEST>Go</USER_REQUEST>'},
+                    {'type': 'PLANNER_RESPONSE', 'step_index': 41, 'content': 'Working.', 'tool_calls': [{'name': 'bash'}]},
+                    cancel_record,
+                ])
+                self.assertIsNone(outcome['kind'])
+                self.assertEqual(outcome['text'], '')
+                self.assertFalse(outcome['open'])
+
+    def test_observe_delivers_antigravity_peer_updates(self):
+        self.world.act('%1', action='claim')
+        self.world.tick()
+        self.world.run_turn('%4', work=10)
+        self.world.tick(coordinator.JOIN)
+        self.assertEqual(len(self.world.sent), 1)
+        pane, msg = self.world.sent[0]
+        self.assertEqual(pane, '%1')
+        self.assertIn('`tab 4` (%4) finished', msg)
+        self.assertIn('Implemented the patch.', msg)
+
+
 if __name__ == '__main__':
     unittest.main()
