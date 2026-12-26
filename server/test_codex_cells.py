@@ -21,8 +21,18 @@ from test_tmux_isolation import private_tmux
 FIXTURES = Path(__file__).with_name('fixtures') / 'codex_vs16_draft'
 SENDS = {path.stem: json.loads(path.read_text(encoding='utf-8')) for path in sorted(FIXTURES.glob('*.json'))}
 HEARTS = '0.177.3_60_plain-vs16'
+NEXT = Path(__file__).with_name('fixtures') / 'codex_vs16_next'
 CAPTURE = [paths.TMUX, 'capture-pane', '-e', '-p', '-t', '%1', ';', 'display-message', '-p', '-t', '%1',
            codex_cells.WIDTH_FORMAT]
+
+
+def drop_kept(case):
+    """End the copies that a test left for a next send."""
+    def drop():
+        for pane, kept in list(codex_cells._KEPT.items()):
+            if (cells := codex_cells.take(pane, kept.tmux)) is not None:
+                cells.close()
+    case.addCleanup(drop)
 
 
 def entry(name):
@@ -243,6 +253,7 @@ class CodexEmojiSendTest(unittest.TestCase):
         self.enterContext(patch.object(terminal_input, 'verify'))
         self.enterContext(patch.object(terminal_input, 'small_pane_reason', return_value=None))
         self.enterContext(own_time(terminal_input))
+        drop_kept(self)
 
     def submit(self, name, piped='0'):
         pane, folders = Pane(name, piped), []
@@ -258,6 +269,11 @@ class CodexEmojiSendTest(unittest.TestCase):
                 terminal_input.submit(entry(name), pane.send['message'], pane, proof={})
             finally:
                 self.assertEqual([os.path.exists(folder) for folder in folders], [False] * (piped == '0'))
+                # The copy stays for the next send, which may still see a leftover character (B1689).
+                self.assertEqual(pane.writer is not None, piped == '0')
+                self.assertEqual('%1' in codex_cells._KEPT, piped == '0')
+                if (kept := codex_cells.take('%1', pane)) is not None:
+                    kept.close()
                 self.assertIsNone(pane.writer)
         return pane
 
@@ -294,10 +310,75 @@ class CodexEmojiSendTest(unittest.TestCase):
         self.assertEqual(self.pane.keys, [])
         self.assertFalse([command for command in self.pane.commands if 'pipe-pane' in command])
 
+    def test_a_kept_copy_that_no_longer_knows_the_screen_is_replaced(self):
+        # It learns that only after `take`, for example from a capture of another size (review of 4f1f20d1).
+        pane = Pane(HEARTS)
+        self.addCleanup(pane.stop)
+        stale = codex_cells.Cells('%1', pane)
+        stale.grid.lost = True
+        with patch.object(codex_cells, 'take', return_value=stale):
+            terminal_input.submit(entry(HEARTS), pane.send['message'], pane, proof={})
+        self.assertEqual(pane.keys, ['Enter'])
+        self.assertIsNone(stale.copy)
+        self.assertEqual([command[1] for command in pane.commands if command[1] == 'pipe-pane'],
+                         ['pipe-pane', 'pipe-pane', 'pipe-pane'])  # The stale copy, its end, the new copy.
+        self.assertIsNot(codex_cells._KEPT.get('%1'), stale)
+
+
+class KeptCopyTest(unittest.TestCase):
+    """`keep`, `take` and the thread between them (B1689)."""
+
+    def setUp(self):
+        drop_kept(self)
+
+    def cells(self):
+        pane = Pane(HEARTS)
+        self.addCleanup(pane.stop)
+        cells = codex_cells.Cells('%1', pane)
+        self.assertIsNotNone(cells.grid)
+        return pane, cells
+
+    def test_a_capture_of_another_size_ends_what_the_copy_knows(self):
+        pane, cells = self.cells()
+        pane.paste()
+        cells.run(CAPTURE)
+        self.assertIs(cells.changed, True)  # The copy knows the screen.
+        pane.send['width'] += 1  # The pane grew, and Codex has not drawn yet.
+        self.assertNotIn('tether-cells', cells.run(CAPTURE).stdout)
+        self.assertTrue(cells.grid.lost)
+        codex_cells.keep(cells, True)
+        self.assertNotIn('%1', codex_cells._KEPT)
+        self.assertIsNone(pane.writer)
+
+    def test_take_right_after_keep_gets_the_copy(self):
+        for _ in range(50):
+            pane, cells = self.cells()
+            codex_cells.keep(cells, True)
+            self.assertIs(codex_cells.take('%1', pane), cells)
+            self.assertIsNotNone(cells.grid)
+            cells.close()
+            self.assertIsNone(pane.writer)
+
+    def test_a_copy_ends_before_a_send_can_open_another(self):
+        pane, cells = self.cells()
+        codex_cells.keep(cells, True)
+        seen, close = [], codex_cells.Cells.close
+
+        def closing(self):
+            seen.append(codex_cells._KEPT.get('%1') is self)
+            close(self)
+        with patch.object(codex_cells.Cells, 'close', closing):
+            pane.writer.sendall(b'\x1b[2S')  # A scroll: the reader does not model it.
+            cells.drain[0].join(5)
+        self.assertEqual(seen, [True])
+        self.assertNotIn('%1', codex_cells._KEPT)
+        self.assertIsNone(pane.writer)
+
 
 class RealTmuxTest(unittest.TestCase):
     def setUp(self):
         self.tmux = private_tmux(self, 'b1677')
+        drop_kept(self)
 
     def pane(self, script):
         pane = self.tmux.tmux('new-session', '-d', '-x', '40', '-y', '6', '-P', '-F', '#{pane_id}',
@@ -376,6 +457,105 @@ class RealTmuxTest(unittest.TestCase):
         self.tmux.tmux(*users)  # The user's copy takes the place of ours.
         cells.close()
         self.assertEqual(self.piped(pane), '1')
+
+
+
+
+class NextSendTest(unittest.TestCase):
+    """The send after an emoji message, on Codex output that real tmux draws (B1689)."""
+
+    def setUp(self):
+        self.tmux = private_tmux(self, 'b1689')
+        drop_kept(self)
+        self.sends = json.loads((NEXT / 'sends.json').read_text(encoding='utf-8'))
+        self.version = self.tmux.tmux('-V').stdout.split()[-1]
+
+    def until(self, check):
+        deadline = time.monotonic() + 5
+        while not check() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(check())
+
+    def replay(self, version):
+        """A pane that shows Codex's idle box, then the box after the emoji message when it gets a key."""
+        send, folder = self.sends[version], Path(self.tmux.socket).parent
+        data = (NEXT / f'{version}_120_wrap.bin').read_bytes()
+        (folder / 'idle').write_bytes(data[:send['emoji_send']])
+        (folder / 'sent').write_bytes(data[send['emoji_send']:send['next_send']])
+        self.go = folder / 'go'
+        self.go.unlink(missing_ok=True)
+        # Codex's output asks the terminal questions, so tmux types answers: the pane waits for a file, not a key.
+        script = (f"stty -echo raw; cat {folder}/idle; until [ -e {folder}/go ]; do sleep .05; done; "
+                  f"cat {folder}/sent; exec sleep 60")
+        pane = self.tmux.tmux('new-session', '-d', '-x', str(send['width']), '-y', str(send['height']),
+                              '-P', '-F', '#{pane_id}', script).stdout.strip()
+        self.until(lambda: 'Ask Codex to do anything' in self.tmux.tmux('capture-pane', '-p', '-t', pane).stdout)
+        return pane
+
+    def box(self, pane, version, run):
+        return terminal_input.prompt_draft({'id': pane, 'agent': 'codex', 'agent_version': version}, run,
+                                           _size_retry=False)
+
+    def test_the_next_send_reads_the_box_through_the_kept_copy(self):
+        for version in ('0.177.3', '0.180.0'):
+            with self.subTest(version):
+                pane = self.replay(version)
+                cells = codex_cells.Cells(pane, self.tmux.run)
+                self.assertIsNotNone(cells.grid)
+                codex_cells.keep(cells, True)  # As after the emoji send.
+                self.assertIs(codex_cells._KEPT[pane], cells)
+                self.go.touch()  # Codex draws the box after Enter, and the copy reads it.
+                self.until(lambda: 'hearts' in self.tmux.tmux('capture-pane', '-p', '-t', pane).stdout)
+                time.sleep(.2)
+                if self.version == '3.4' and self.sends[version]['raw_box'] == 'refused':
+                    # The leftover character reads as a draft, or as a box with a hole.
+                    try:
+                        refused = terminal_input.draft_present(self.box(pane, version, self.tmux.run))
+                    except RuntimeError:
+                        refused = True
+                    self.assertTrue(refused)
+                kept = codex_cells.take(pane, self.tmux.run)
+                self.assertIs(kept, cells)
+                self.assertNotIn(pane, codex_cells._KEPT)
+                draft = self.box(pane, version, kept.run)
+                self.assertTrue(draft.complete)
+                self.assertFalse(terminal_input.draft_present(draft), list(draft))
+                codex_cells.keep(kept, False)  # The copy stays while tmux still shows a leftover.
+                self.assertEqual(codex_cells._KEPT.get(pane) is kept, kept.changed)
+                self.assertEqual(kept.changed, self.version == '3.4')  # In 0.180.0 the leftover is in other rows.
+
+    def test_a_copy_without_a_leftover_ends_after_the_send(self):
+        pane = self.tmux.tmux('new-session', '-d', '-x', '40', '-y', '6', '-P', '-F', '#{pane_id}',
+                              r"stty -echo; read _; printf '\033[0m\033[1;1Hplain\033[?25h'; exec sleep 60").stdout.strip()
+        cells = codex_cells.Cells(pane, self.tmux.run)
+        self.tmux.tmux('send-keys', '-t', pane, 'Enter')  # It draws as Codex does, so the copy knows the cursor.
+        self.until(lambda: 'plain' in self.tmux.tmux('capture-pane', '-p', '-t', pane).stdout)
+        self.assertFalse(cells.leftover())
+        self.assertIs(cells.changed, False)  # Proved: tmux shows every cell as drawn.
+        codex_cells.keep(cells, False)
+        self.assertNotIn(pane, codex_cells._KEPT)
+        self.assertEqual(self.tmux.tmux('display-message', '-p', '-t', pane, '#{pane_pipe}').stdout.strip(), '0')
+
+    def test_a_kept_copy_ends_when_the_reader_no_longer_knows_the_screen(self):
+        pane = self.tmux.tmux('new-session', '-d', '-x', '40', '-y', '6', '-P', '-F', '#{pane_id}',
+                              r"stty -echo; printf '\033[1;1Hplain'; read _; printf '\033[2S'; exec sleep 60"
+                              ).stdout.strip()
+        self.until(lambda: 'plain' in self.tmux.tmux('capture-pane', '-p', '-t', pane).stdout)
+        codex_cells.keep(codex_cells.Cells(pane, self.tmux.run), True)
+        self.assertIn(pane, codex_cells._KEPT)
+        self.tmux.tmux('send-keys', '-t', pane, 'Enter')  # A scroll: the reader does not model it.
+        piped = lambda: self.tmux.tmux('display-message', '-p', '-t', pane, '#{pane_pipe}').stdout.strip()
+        self.until(lambda: pane not in codex_cells._KEPT and piped() == '0')
+        self.assertIsNone(codex_cells.take(pane, self.tmux.run))
+
+    def test_a_kept_copy_ends_with_its_pane(self):
+        pane = self.tmux.tmux('new-session', '-d', '-x', '40', '-y', '6', '-P', '-F', '#{pane_id}',
+                              r"stty -echo; printf '\033[1;1Hplain'; exec sleep 60").stdout.strip()
+        self.tmux.tmux('new-session', '-d', 'exec sleep 60')  # The server stays.
+        self.until(lambda: 'plain' in self.tmux.tmux('capture-pane', '-p', '-t', pane).stdout)
+        codex_cells.keep(codex_cells.Cells(pane, self.tmux.run), True)
+        self.tmux.tmux('kill-pane', '-t', pane)
+        self.until(lambda: pane not in codex_cells._KEPT)
 
 
 if __name__ == '__main__':

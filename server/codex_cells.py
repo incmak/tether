@@ -9,16 +9,22 @@ copies that output without a change to the pane.
 
 Anything this reader does not know makes its cells unknown. The capture then stays as it is, and the exact comparison
 with the message refuses it.
+
+After the send, tmux can still show a leftover character in the box, until Codex draws that cell again. Codex has no
+repaint that Tether can start without a key or a resize. So the copy stays open for the next send to the pane (`keep`
+and `take`, B1689). tmux 3.5a and later count these emoji as Codex does.
 """
 import codecs
 import os
 import re
+import select
 import shlex
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 
@@ -41,6 +47,9 @@ _HAND_OVER = ('import socket,sys;s=socket.socket(socket.AF_UNIX);s.connect(sys.a
 OPEN_WAIT = 2  # How long that process may take to start.
 SYNC_WAIT = 1  # How long the copy may take to catch up with a capture.
 TRIES = 5  # Captures to take while Codex changes the draft.
+
+_KEPT = {}  # pane id -> Cells, a copy kept for the next send to that pane (B1689)
+_KEPT_LOCK = threading.Lock()
 
 # A style is (attributes, text color, fill), each as in the SGR codes that tmux writes.
 _PLAIN = frozenset(), '39', '49'
@@ -200,6 +209,8 @@ class Cells:
         self.pane, self.tmux = pane, run
         self.grid = self.copy = None
         self.decode = codecs.getincrementaldecoder('utf-8')('replace').decode
+        self.changed = None  # Whether the last corrected capture differed from tmux's, or None when not known.
+        self.drain = None  # (thread, stop event) while the copy is kept between sends.
         try:
             self._open()
         except (OSError, ValueError, IndexError, subprocess.SubprocessError):
@@ -272,6 +283,7 @@ class Cells:
         if self.grid is None or WIDTH_FORMAT not in command:
             return self.tmux(command, **options)
         command = [*command, ';', 'display-message', '-p', '-t', self.pane, _CURSOR_FORMAT]
+        self.changed = None
         for _ in range(TRIES):
             result = self.tmux(command, **options)
             captured, found, cursor = result.stdout.rpartition(_CURSOR)
@@ -283,7 +295,8 @@ class Cells:
             except (OSError, subprocess.SubprocessError):
                 break  # The capture itself is good, and the caller may have pressed Enter already.
             if self.grid.cursor == cursor.strip():
-                captured = self._corrected(captured)
+                corrected = self._corrected(captured)
+                self.changed, captured = corrected != captured, corrected
                 break
         return subprocess.CompletedProcess(result.args, result.returncode, captured, result.stderr)
 
@@ -292,6 +305,8 @@ class Cells:
         size = _SCREEN.search(captured)
         lines = captured[:size.start()].removesuffix('\n').split('\n') if size else []
         if len(lines) != len(self.grid.rows) or int(size[1]) != self.grid.width:
+            if size:
+                self.grid.lost = True  # The pane has another size now (B1689).
             return captured
         shown = written = _PLAIN  # The style at the start of the line, in the capture and in the corrected one.
         for index, line in enumerate(lines):
@@ -309,6 +324,37 @@ class Cells:
             if written is None:
                 return captured
         return '\n'.join(lines) + '\n' + captured[size.start():]
+
+    def leftover(self):
+        """True when the copy proves that tmux shows a cell other than as Codex drew it."""
+        try:
+            self.run([paths.TMUX, 'capture-pane', '-e', '-p', '-t', self.pane, ';',
+                      'display-message', '-p', '-t', self.pane, WIDTH_FORMAT],
+                     check=True, capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return self.changed is True
+
+    def _drained(self, stop):
+        """Read the kept copy until `take` stops it, so tmux holds no output for it. It ends the copy when the copy
+        ends or the reader no longer knows the screen."""
+        poller = select.poll()
+        poller.register(self.copy, select.POLLIN)
+        while not stop.is_set():
+            try:
+                if not poller.poll(50) or (data := self._read()) is None:
+                    continue
+            except (OSError, ValueError):
+                data = b''
+            if data:
+                self.grid.feed(self.decode(data))
+            if not data or self.grid.lost:
+                # End the copy first: while it is in _KEPT, a send waits in `take` and does not open another.
+                self.close()
+                with _KEPT_LOCK:
+                    if _KEPT.get(self.pane) is self:
+                        del _KEPT[self.pane]
+                return
 
     def close(self):
         """End the copy. A copy that someone else started in its place stays."""
@@ -328,3 +374,45 @@ class Cells:
                     self.tmux([paths.TMUX, 'pipe-pane', '-t', self.pane], check=False, capture_output=True, timeout=5)
                 except (OSError, subprocess.SubprocessError):
                     pass
+
+
+def take(pane, run):
+    """The copy kept for this pane by the last send, now read with `run`, or None."""
+    with _KEPT_LOCK:
+        cells = _KEPT.pop(pane, None)
+    if cells is None:
+        return None
+    thread, stop = cells.drain
+    stop.set()
+    thread.join()
+    cells.drain, cells.tmux = None, run
+    if cells.grid is None or cells.grid.lost:
+        cells.close()
+        return None
+    return cells
+
+
+def keep(cells, needed):
+    """After a send: keep the copy for the next send to the pane when the message `needed` it or tmux still shows a
+    leftover character, else end it."""
+    useful = cells.grid is not None and not cells.grid.lost and (needed or cells.leftover())
+    if not useful or cells.grid is None:  # leftover() drops a grid that it cannot bring up to date.
+        cells.close()
+        return
+    stop = threading.Event()
+    thread = threading.Thread(target=cells._drained, args=(stop,), name='codex-cells', daemon=True)
+    cells.drain = thread, stop
+    with _KEPT_LOCK:  # Stored and started at once, so `take` never joins a thread that has not started.
+        old = _KEPT.pop(cells.pane, None)
+        _KEPT[cells.pane] = cells
+        try:
+            thread.start()
+        except RuntimeError:
+            del _KEPT[cells.pane]
+            thread = None
+    if old is not None:  # tmux allows one copy per pane, so this one has ended already.
+        old.drain[1].set()
+        old.drain[0].join()
+        old.close()
+    if thread is None:
+        cells.close()
