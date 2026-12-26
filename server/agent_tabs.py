@@ -34,7 +34,7 @@ import task_tree_api
 import undo
 import undo_store
 import worktrees
-from terminal_input import UUID, live_status
+from terminal_input import UUID, clear_usage_limit_menu, live_status
 
 PATH = '/mobile/api/agent-tab'
 # ECMAScript whitespace used by trim() and \s in the tab linker.
@@ -396,20 +396,25 @@ def _start_request(body, caller):
     if channel is not None:
         if channel not in ('tui', 'acp'):
             raise ValueError('Choose tui or acp for --channel.')
-        if channel == 'acp' and request['agent'] != 'antigravity':
-            raise ValueError('--channel acp is only supported with --agent antigravity.')
+        if channel == 'acp' and request['agent'] == 'codex':
+            raise ValueError('--channel acp is only supported with --agent claude or antigravity.')
         request['channel'] = channel
     return request
 
 
-def _before_helper_send(helper, run):
+def _check_helper_send(helper, run):
+    """Refuse a send that is not allowed. Read-only, so it can run before any key."""
     # An agent's task to a helper on a paid route (also a reused test tab) runs paid turns: the cost guard applies.
     try:
         spend_guard.check_entry(helper)
     except spend_guard.Paused as exc:
         raise ValueError(str(exc)) from None
     review_links.check_agent_send(helper, run)
-    review_links.mark_parent_send(helper['id'], worker_thread=helper_tabs._thread(helper) or '')
+
+
+def _clear_helper_limit(helper, run):
+    _check_helper_send(helper, run)
+    return clear_usage_limit_menu(helper, run)
 
 
 def _test_start_check(body):
@@ -482,7 +487,7 @@ def _reuse_test_tab(handler, body, caller, entries, *, run, status, send, last_r
             continue
         if entry['agent'] == 'antigravity' and entry.get('agy_credential') != expected_agy:
             continue
-        if entry['agent'] == 'antigravity' and (entry.get('agent_channel') == 'acp') != (request.get('channel') == 'acp'):
+        if (entry.get('agent_channel') == 'acp') != (request.get('channel') == 'acp'):
             continue
         thread = helper_tabs.verified_thread(entry)
         if thread is None:
@@ -504,9 +509,9 @@ def _reuse_test_tab(handler, body, caller, entries, *, run, status, send, last_r
     pane, name = entry['id'], helper_tabs.visible_name(entry)
     _, result = helper_tabs.send_message(
         {'pane': pane, 'message': body['message']}, caller, entries, run, status, _from(caller, send), last_reply, lock,
-        before_send=lambda helper: _before_helper_send(helper, run), answered=True)
+        before_send=lambda helper: _check_helper_send(helper, run), answered=True)
     review_links.agent_prompt(pane, sender=caller['id'], sender_thread=owner_thread,
-                              worker_thread=helper_tabs._thread(entry) or '')
+                              worker_thread=helper_tabs._thread(entry) or '', stamped=True)
     audit.record('tab.reuse', f"Reused test tab {name} ({entry['agent']})", pane=pane)
     handler.respond(200, {'pane': pane, 'name': name, 'reused': True, 'test': True, 'delivery': result['delivery']})
     return True, stale_panes
@@ -626,12 +631,13 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                     raise ValueError('That session has ended. Select another tab.')
                 result = helper_tabs.send_message(
                     body, caller, entries, run, status, _from(caller, send), last_reply, lock,
-                    before_send=lambda helper: _before_helper_send(helper, run))
+                    before_send=lambda helper: _check_helper_send(helper, run),
+                    clear_limit=lambda helper: _clear_helper_limit(helper, run))
                 # A prompt from another agent continues the worker's current review task (B189).
                 pane = result[1]['pane']
                 worker = next((entry for entry in entries if entry['id'] == pane), {})
                 review_links.agent_prompt(pane, sender=caller['id'], sender_thread=helper_tabs.verified_thread(caller),
-                                          worker_thread=helper_tabs._thread(worker) or '')
+                                          worker_thread=helper_tabs._thread(worker) or '', stamped=True)
             else:
                 handler.keep_sessions = True
                 result = 200, helper_tabs.poll(body, caller, entries, run, status, last_reply, timeline, reply_cut=reply_cut)
@@ -675,11 +681,11 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
         made = worktrees.from_body(body, body.get('cwd', directory))
         with lock, worktrees.keeping(made):
             acp_deadline = None
-            if request['agent'] == 'antigravity' and request.get('channel') == 'acp':
+            if request.get('channel') == 'acp':
                 import agy_acp
                 acp_deadline = arrived + agy_acp.START_WORKTREE_TOTAL_TIMEOUT
                 if acp_deadline - time.monotonic() <= 0:
-                    raise agy_acp.HostError('Antigravity ACP start timed out waiting for the write lock.')
+                    raise agy_acp.HostError(f'{agy_acp.start_name(request["agent"])} start timed out waiting for the write lock.')
             fresh = sessions()
             caller = delegate.validate(request, fresh)
             launch_info = {}
@@ -730,11 +736,11 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
             request = _start_request(body, caller)
             delegate.validate(request, entries)
             acp_deadline = None
-            if request['agent'] == 'antigravity' and request.get('channel') == 'acp':
+            if request.get('channel') == 'acp':
                 import agy_acp
                 acp_deadline = arrived + agy_acp.START_TOTAL_TIMEOUT
                 if acp_deadline - time.monotonic() <= 0:
-                    raise agy_acp.HostError('Antigravity ACP start timed out waiting for the write lock.')
+                    raise agy_acp.HostError(f'{agy_acp.start_name(request["agent"])} start timed out waiting for the write lock.')
             if 'cwd' in body and (not isinstance(body['cwd'], str) or not os.path.isabs(body['cwd'])
                                   or not os.path.isdir(body['cwd'])):
                 raise ValueError('Choose an absolute path to an existing directory.')  # before a stack is made

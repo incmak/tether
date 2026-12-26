@@ -96,12 +96,13 @@ button.agent-node:focus-visible { outline: 2px solid var(--focus); outline-offse
 
 /* The buttons stay in reach at the foot of the sheet while the tool list scrolls. */
 .agent-actions {
-  position: sticky; bottom: 0; z-index: 1; display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 10px;
+  position: sticky; bottom: 0; z-index: 1; display: flex; flex-wrap: wrap; gap: 10px;
   margin-top: 14px; padding-top: 12px; background: var(--surface); box-shadow: 0 -10px 12px -8px var(--surface);
 }
-.agent-actions button { width: 100%; min-height: 44px; border: 1px solid var(--line); border-radius: var(--radius); }
+/* The error takes its own line below; the buttons share the first one. */
+.agent-actions button { flex: 1 1 0; min-width: 0; min-height: 44px; border: 1px solid var(--line); border-radius: var(--radius); }
 .agent-actions .agent-stop { color: var(--error); }
-.agent-actions p { grid-column: 1 / -1; margin: 0; color: var(--error); font-size: 13px; }
+.agent-actions p { flex: 1 0 100%; margin: 0; color: var(--error); font-size: 13px; }
 
 /* Transcript view. */
 .agent-steps { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }

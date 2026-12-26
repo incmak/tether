@@ -14,6 +14,7 @@ import time
 
 import audit
 import backlog_release
+import damaged_file
 import helper_close
 import paths
 
@@ -45,7 +46,7 @@ def _read():
     except FileNotFoundError:
         return {}
     except (ValueError, OverflowError, RecursionError) as exc:
-        print(f'self close: could not read saved closes: {exc!r}', file=sys.stderr)
+        damaged_file.keep(FILE, exc)  # the next write replaces the file
         return {}
 
 
@@ -250,6 +251,7 @@ def watch(entry, run, status, *, sessions, lock, fresh, sleep=time.sleep, now=ti
         limit = now() + max(0.0, deadline - wall())
         expired = lambda: wall() >= deadline or now() >= limit
         quiet_since = None
+        unavailable = False
         while not expired():
             sleep(POLL)
             info = status(entry)
@@ -257,8 +259,12 @@ def watch(entry, run, status, *, sessions, lock, fresh, sleep=time.sleep, now=ti
             if expired():
                 break
             if state == 'Unavailable':
-                outcome = 'gone'
-                break
+                if unavailable:
+                    outcome = 'gone'
+                    break
+                unavailable, quiet_since = True, None  # one bad read is not the end of the tab: look once more
+                continue
+            unavailable = False
             if not helper_close.is_quiet(info, entry):
                 quiet_since = None
                 continue

@@ -13,7 +13,7 @@
 //   Verify  the worker's latest steps run tests, type checks, lint or screenshots.
 //   Spec    the worker's recent steps only read and search: no edits yet.
 //   Build   anything else that has a tab: edits, or no step evidence at all ("guessed").
-import type { Pane } from './api'
+import type { CollisionGroup, Pane, StallAlert } from './api'
 import type { Item, Row } from './backlogItems'
 import { tabOfSource } from './backlogItems'
 import { needsYou, shownWorking } from './paneState'
@@ -32,7 +32,7 @@ export type SweepKind = 'behind' | 'checks' | 'idle'
 export interface SweepLine { pane: string; name: string; branch: string; kind: SweepKind; text: string }
 export interface Sweep { at: number; every: number; lines: SweepLine[] }
 export const SWEEP_NAMES: Record<SweepKind, string> = { behind: 'Behind main', checks: 'Checks fail', idle: 'Idle worktree' }
-export interface FactoryData { now: number; tools: Record<string, FactoryTool[]>; deployed: Deploy[]; commits: Commit[]; sweep?: Sweep; history: History }
+export interface FactoryData { now: number; tools: Record<string, FactoryTool[]>; deployed: Deploy[]; commits: Commit[]; sweep?: Sweep; stalls?: Record<string, StallAlert>; collisions?: CollisionGroup[]; history: History }
 
 export type Role = 'main' | 'worker' | 'reviewer' | 'advisor'
 /** working: the agent runs a turn. prompt: a permission, question or plan on screen waits for Mak. waits: the turn ended with a question for Mak. idle: nothing. */

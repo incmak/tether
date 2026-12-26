@@ -915,13 +915,14 @@ class SubmitTimingTests(unittest.TestCase):
         self.commands = []
         self.reads_before_enter = []
         self.pane_options = {}
+        self.stash_label = ''
 
     def input_screen(self, draft):
         if self.entry['agent'] == 'codex':
             menu = f'\x1b[1;7m› {draft}  what it does\x1b[0m\n\n' if draft[:1] == '/' and len(draft.split()) == 1 else '\n\n'
             return f'{menu}› {draft or "Ask Codex to do anything"}\n\n  ? for shortcuts\n'
         rule = '─' * 120
-        return f'{rule}\n❯ {draft}\n{rule}\n'
+        return f'{rule}\n❯ {draft}\n{rule}\n{self.stash_label}\n'
 
     def run_tmux(self, command, **options):
         operation = command[1]
@@ -1835,11 +1836,98 @@ class SubmitTimingTests(unittest.TestCase):
                 self.assertEqual(len(self.enters), 1)
                 self.assertLess(self.clock.now - self.enters[0], delay + .3)
 
-    def test_an_enter_that_claude_ignored_is_still_retried_with_a_stash(self):
+    def test_a_stash_gets_no_second_enter_however_slow_claude_is(self):
+        # B1690: the box cannot tell an ignored Enter from a slow Claude. The footer also shows a stash that this send
+        # did not make: Tether was killed after Ctrl+S, or the person pressed it.
+        label = '  ⏸ manual mode on · ? for shortcuts            draft stashed'
+        wrapped = '  ⏸ manual mode\n   · draft\n     stashed'  # Under 20 columns (B1778).
+        for stash, footer in (('my own half-written question', ''), (None, label), (None, wrapped)):
+            for received in (True, False):
+                with self.subTest(stash=stash, received=received):
+                    self.reset_pane('claude')
+                    self.stash_label = footer
+                    self.swallow = 1
+                    append = self.receipt_log('claude')
+
+                    def run(command, **kwargs):
+                        if command[1] == 'send-keys' and received:
+                            append(self.message)
+                        return self.run_tmux(command, **kwargs)
+
+                    if received:
+                        self.assertEqual(terminal.submit(self.entry, self.message, run, expected_restore=stash),
+                                         'submitted')
+                    else:
+                        with self.assertRaises(terminal.DeliveryUncertain):
+                            terminal.submit(self.entry, self.message, run, expected_restore=stash)
+                    self.assertEqual(len(self.enters), 1)
+
+    def test_a_stash_that_came_back_proves_the_submit_without_a_record(self):
+        # B1732: the record waits for the prompt hooks and can miss the send budget. The footer changes at once.
+        # B1771: Claude's "draft restored" notice can wait behind another notice, so only the gone label counts.
+        waits = '  ⏸ manual mode on                      draft stashed'
+        notice = '  ⏸ manual mode on         ctrl+y to paste deleted text'
+        restored = '  ⏸ manual mode on                      draft restored'
+        both = '  ⏸ manual mode on     draft stashed · draft restored'
+        theirs = 'my own half-written question'
+        menu = '    /model    Set the AI model for Claude Code'  # A "/" or "@" menu replaces the footer.
+        wrapped = '  ⏸ manual mode\n   · draft\n     stashed'  # Under 20 columns.
+        # paste: the footer from the paste on, when it differs from the one over the empty box.
+        for before, after, box, typed, paste, delivered in (
+                (waits, notice, theirs, False, None, True), (waits, restored, theirs, False, None, True),
+                (waits, waits, theirs, False, None, False), (waits, both, theirs, False, None, False),
+                (waits, '', theirs, False, None, False), (waits, notice, None, False, None, False),
+                (waits, menu, theirs, False, None, False), (waits, wrapped, theirs, False, None, False),
+                ('', restored, theirs, False, None, False), (restored, restored, theirs, False, '', False),
+                ('', waits, theirs, False, waits, False), (waits, notice, theirs, True, None, False),
+                # B1778: an "@" menu row that ends in "stashed" is no label; Enter only completes the file name.
+                ('', '  ⏸ manual mode on · ? for shortcuts', 'check @dir/stashed', False, '    + dir/stashed', False)):
+            with self.subTest(before=before, after=after, box=box, typed=typed):
+                self.reset_pane('claude')
+                self.stash_label = before
+                self.swallow = 1  # The box keeps text in it, as after Claude restores the stash.
+                self.receipt_log('claude')
+
+                def run(command, **kwargs):
+                    if paste is not None and command[1] == 'paste-buffer':
+                        self.stash_label = paste
+                    if command[1] == 'send-keys':
+                        self.stash_label = after
+                        if box:
+                            self.rendered_draft = box
+                    return self.run_tmux(command, **kwargs)
+
+                with patch.object(terminal, '_typed_in_pane',
+                                  side_effect=lambda *a, **k: typed and bool(self.enters)):
+                    if delivered:
+                        self.assertIsNone(terminal.submit(self.entry, self.message, run))
+                    else:
+                        with self.assertRaises(terminal.DeliveryUncertain):
+                            terminal.submit(self.entry, self.message, run)
+                if waits in (before, paste):
+                    self.assertEqual(len(self.enters), 1)
+
+    def test_a_stash_send_reports_a_message_that_claude_queued(self):
         self.reset_pane('claude')
         self.swallow = 1
         self.receipt_log('claude')
-        terminal.submit(self.entry, self.message, self.run_tmux, expected_restore='my own half-written question')
+
+        def run(command, **kwargs):
+            if command[1] == 'send-keys':
+                stamp = datetime.fromtimestamp(terminal.time.time() + .01, timezone.utc).isoformat()
+                record = {'type': 'queue-operation', 'operation': 'enqueue', 'timestamp': stamp,
+                          'sessionId': self.entry['thread'], 'content': self.message}
+                with open(self.entry['transcript'], 'a') as stream:
+                    stream.write(json.dumps(record) + '\n')
+            return self.run_tmux(command, **kwargs)
+
+        self.assertEqual(terminal.submit(self.entry, self.message, run, expected_restore='my question'), 'queued')
+
+    def test_an_ignored_enter_is_retried_without_a_stash(self):
+        self.reset_pane('claude')
+        self.swallow = 1
+        self.receipt_log('claude')
+        terminal.submit(self.entry, self.message, self.run_tmux)
         self.assertEqual(len(self.enters), 2)
 
     def test_live_codex_blank_rows_and_soft_and_hard_wrap_send(self):
@@ -2130,6 +2218,21 @@ class SubmitTimingTests(unittest.TestCase):
                 self.reset_pane(agent)
                 self.assert_delivery_unconfirmed(run)
                 self.assertAlmostEqual(self.clock.now, .3)
+
+    def test_an_unread_box_after_enter_records_no_proof(self):
+        # B1072: a box that could not be read is not an empty box, so it cannot restart a saved review.
+        def run(command, **kwargs):
+            if command[1] == 'capture-pane' and self.enters:
+                return Mock(stdout='redrawing')
+            return self.run_tmux(command, **kwargs)
+
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.reset_pane(agent)
+                proof = {}
+                with self.assertRaises(terminal.DeliveryUncertain):
+                    terminal.submit(self.entry, self.message, run, proof=proof)
+                self.assertEqual(proof, {})
 
     def test_unverified_input_during_retry_window_leaves_delivery_unconfirmed(self):
         self.swallow = 1

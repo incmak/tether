@@ -1,0 +1,39 @@
+  [38;5;248m⎿  [1m54 [0m[38;5;248mskills available[39m
+
+[38;5;231m● [39m┌─────────────┬────────┐
+  │   Format    │ Picked │
+  ├─────────────┼────────┤
+  │ Short table │ Yes    │
+  └─────────────┴────────┘
+
+  Needs you: no
+
+[38;5;248m✻ Baked for 8s · done 3:42 AM[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mNow use AskUserQuestion with two [39m
+  [38;5;231msingle-choice questions: header Size, [39m
+  [38;5;231mquestion 'Which size?', options Small and [39m
+  [38;5;231mLarge; header Colour, question 'Which [39m
+  [38;5;231mcolour?', options Red and Blue. Then reply [39m
+  [38;5;231mwith one short line.[39m
+
+[38;5;248m[49m● [39mAnswered Claude's questions:
+  [38;5;248m⎿  · Which size? → Large[39m
+[38;5;248m     · Which colour? → Red[39m
+
+[38;5;231m● [39mRecorded your picks: Large and Red.
+
+  Needs you: no
+
+[38;5;248m✻ Worked for 17s · done 3:43 AM[39m
+
+[38;5;244m───────────────────────────────────────────────
+[39m❯ 
+[38;5;244m───────────────────────────────────────────────
+  [38;5;248mSonnet 5.6 | ctx 39% (78k/1000k) | 7d 20% …[39m
+  [38;5;220m⏵⏵ auto mode on [38;5;248m(shift+tab to cycle)[39m
+
+
+
+
+

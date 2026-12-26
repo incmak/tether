@@ -171,7 +171,9 @@ class Container:
                 raise ContainerError('The browser container did not start: %s' % (result.stderr.strip()[-300:] or 'docker run failed'))
 
     def _remove(self):
-        result = self.runner(['docker', 'rm', '-f', self.name], timeout=30)
+        # -v takes the image's anonymous /config volume along. Without it, a forced removal of a running container
+        # beats --rm's own removal and leaves the browser profile behind (B1723). Named volumes and bind mounts stay.
+        result = self.runner(['docker', 'rm', '-f', '-v', self.name], timeout=30)
         return result.returncode == 0
 
     def stop(self):

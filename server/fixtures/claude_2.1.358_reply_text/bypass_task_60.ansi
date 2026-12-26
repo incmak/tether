@@ -1,0 +1,40 @@
+[38;5;114m●[38;5;248m [1m[39mBash[0m(sleep 100)
+  [38;5;248m⎿  Running[38;5;114m [38;5;248min the background (↓ to manage)[39m
+
+[38;5;231m● [39mstarted
+
+[38;5;248m✻ Worked for 3s · done 12:06 AM[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mWithout any tool, write about 1500 words of plain prose [39m
+  [38;5;231mon how tides work. No headings, no lists.[39m
+
+[38;5;231m[49m● [39mThe tides are, at bottom, a story about gravity and the
+  difference in gravity from one side of the Earth to the
+  other. Most people learn that the Moon pulls the oceans
+  toward it, and that is roughly right, but the more
+  accurate picture is subtler and more interesting. The Moon
+  does not simply lift the water on the near side. It pulls
+  on everything, the solid Earth included, and the ocean
+  responds to the differences in that pull across the
+  planet.
+
+  Start with the Moon's gravity alone. Gravity weakens with
+  distance, so the side of the Earth facing the Moon is
+  pulled slightly harder than the Earth's center, and the
+  far side is pulled slightly less. If you imagine the Earth
+  as a loose bag of matter that can move freely, the near
+  side is drawn outward toward the Moon and the far side
+  lags behind, leaving the center of the Earth being pulled
+  a little differently from both edges. The result is a
+  stretching force along the line joining the Earth and the
+  Moon. Physicists call this the tidal force, and it is a
+  gradient, a difference from place to place, rather than a
+  single push. The Earth's own gravity holds everything
+  together against the average pull of the Moon, so what is
+
+[38;5;244m────────────────────────────────────────────────────────────
+[38;5;248m❯ [39m
+[38;5;244m────────────────────────────────────────────────────────────
+[39m  [38;5;248mHaiku 5.5 | ctx 8% (33k/1000k) | 7d 33% | empty | main[39m
+  [38;5;211m⏵⏵ bypass permissions on [38;5;248m· [38;5;44m1 shell[39m [38;5;248m· esc to interrupt ·…[39m
+

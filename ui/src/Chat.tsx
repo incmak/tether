@@ -22,7 +22,7 @@ import { requestUndo, useUndoNext } from './undoState'
 import { MineBar, MINE_BAR_SPACE, startedLabel } from './MineBar'
 import { useTetherZone } from './zone'
 import { AssistantRuntimeProvider, ThreadPrimitive, useExternalStoreRuntime } from '@assistant-ui/react'
-import { ApiError, askAnswerError, bridgeNoticeMatches, bridgeOf, bridgeReplyNotice, canFork, chatMessages, cleanChat, creditsLabel, cronsLabel, cronSummary, errorText, goalStatusLabel, latestHoldEpoch, NO_ANSWER, normalizeBridge, postAskAnswer, screenKeysFor, serverNow, prefixedErrorText } from './api'
+import { ApiError, askAnswerError, bridgeNoticeMatches, bridgeOf, bridgeReplyNotice, canFork, chatMessages, cleanChat, creditsLabel, cronsLabel, cronSummary, errorText, goalStatusLabel, latestHoldEpoch, NO_ANSWER, normalizeBridge, SLOW_ANSWER, postAskAnswer, screenKeysFor, serverNow, prefixedErrorText, ownAnswerOption } from './api'
 import type { AdvisorCall, AntigravityDelivery, Api, Approval, AskAnswer, AskBridge, Attention, BridgeNotice, ChatData, ChatMessage, Choice, DialogAction, Footer, Pane, PromptAction } from './api'
 import { usePolling } from './hooks'
 import { cacheChat, chatCache } from './chatCache'
@@ -42,7 +42,7 @@ import type { Session } from './Sidebar'
 import { shownState } from './paneState'
 import { MuteItem, Tools, Usage } from './Sheets'
 import { ModelPicker } from './ModelPicker'
-import { pillAnchor } from './modelOptions'
+import { pillAnchor, readsTerminal } from './modelOptions'
 import { AgentMap, AgentPill, useSubAgents } from './AgentMap'
 import { ImageViewer } from './ImageViewer'
 import { SentContent, sentContent } from './SentImages'
@@ -242,13 +242,14 @@ const MODES: Record<string, string> = { default: 'Manual', accept: 'Accept edits
 const AGY_MODES: Record<string, string> = { auto: 'Auto', 'accept-edits': 'Accept edits', plan: 'Plan', default: 'Default' }
 const modeKey = (mode?: string | null) => (['accept', 'plan', 'auto', 'bypass'].find(key => (mode ?? '').toLowerCase().includes(key)) ?? 'default')
 // What the terminal is waiting for, as a drawer above the message box: the question, then each real option.
-interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; reviewDraft?: boolean; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; sentAt?: number; checkUntil?: number; unconfirmed?: boolean; sendId?: string; postedAt?: number; terminal?: { lastId: string | null; unconfirmed?: boolean } }
+interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; reviewDraft?: boolean; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; sentAt?: number; checkUntil?: number; unconfirmed?: boolean; sendId?: string; postedAt?: number; resend?: boolean; resent?: boolean; terminal?: { lastId: string | null; unconfirmed?: boolean } }
 // Ordinary queue entries expire. Keep uncertain sends and recovered text until they are resolved.
 const PENDING_KEY = 'tether.pending'
 const PENDING_TTL = 1800000
 const SLASH_CHECK = 3000
 const BTW_TIMEOUT = 10000
 const DELIVERY_RECHECK = 3000
+const RESEND_WINDOW = 120_000  // B1743: after this, only you send a message again
 const keepPending = (item: Pending) => item.deliveryUnknown !== undefined || item.checkUntil !== undefined || (!item.terminal && item.recoveredImageText) || Date.now() - item.at < PENDING_TTL
 function keepPendingOnLoad(item: Pending) {
   if (keepPending(item)) return true
@@ -360,12 +361,23 @@ function afterTranscript(item: Pending, data: ChatData, all: Pending[]): Pending
   // Older Codex versions could take an image from a combined paste and drop the prose.
   const key = squash(images.rest).slice(0, 80)
   return { ...item, text: images.rest, key, seen: matches(data.messages, key), thread: data.thread,
-    failed: 'Image delivered, but the message text was not sent.', offline: false, recoveredImageText: true }
+    failed: 'Image delivered, but the message text was not sent.', offline: false, recoveredImageText: true, resend: false }
 }
 
 /** B1659: the message may have reached the agent: the reply said so, or it was lost and the server's list does not rule
  *  it out. `sentAt` cannot tell that: a Retry or an equal prompt moves it back. */
 const mayHaveEntered = (item: Pending, data: ChatData) => !!item.unconfirmed || inEntered(data, item.sendId, item.postedAt)
+
+/** B1743: this read proves that the message never entered, as after a restart, and nothing newer waits behind it. The page
+ *  then sends it once more by itself, with the same id. */
+function canResend(item: Pending, data: ChatData, all: Pending[]) {
+  const posted = item.postedAt
+  if (item.resent || !item.sendId || posted === undefined || serverNow() - posted >= RESEND_WINDOW) return false
+  if (!data.writable || data.sending || data.entered === undefined || mayHaveEntered(item, data) || changedThread(item, data)) return false
+  if (data.agent === 'antigravity' || slashCommand(item.text)) return false
+  return data.queued !== null && !data.queued?.length && !all.some(other => other.id !== item.id && (other.postedAt ?? 0) > posted)
+    && !data.messages.some(message => message.role === 'user' && Date.parse(message.time) > posted + 2000)
+}
 
 /** B1625: what a chat read says about a send whose reply was lost. The same item means the check is not finished. */
 function afterDeliveryCheck(item: Pending, data: ChatData, all: Pending[]): Pending | null {
@@ -387,7 +399,8 @@ function afterDeliveryCheck(item: Pending, data: ChatData, all: Pending[]): Pend
   const settled = { ...item, checkUntil: undefined, at: Date.now() }
   // A command can run without a chat record, another chat cannot show this message, and the chat data has no Antigravity
   // queue. After an Enter without a record, a hook can have blocked the message. None of these proves "Not sent".
-  return entered || command || changedThread(item, data) || data.agent === 'antigravity' ? { ...settled, deliveryUnknown: null } : { ...settled, failed: NO_ANSWER, offline: true }
+  if (entered || command || changedThread(item, data) || data.agent === 'antigravity') return { ...settled, deliveryUnknown: null }
+  return { ...settled, failed: NO_ANSWER, offline: true, resend: canResend(item, data, all) }
 }
 
 // ttyd's page exposes its xterm.js terminal as window.term. Only the parts used here.
@@ -514,7 +527,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // The /permissions tab to open once the dialog shows, such as Recently blocked from a blocked notice.
   const [permissionsTab, setPermissionsTab] = useState<string | null>(null)
   useEffect(() => {
-    const down = offline || (!!error && !!data)
+    const down = offline || (!!error && error !== SLOW_ANSWER && !!data)
     if (down) wasDown.current = true
     else if (wasDown.current && data) { wasDown.current = false; setToast('Reconnected.') }
   }, [offline, error, data])
@@ -1094,9 +1107,9 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // still sending can sit there that long (a slow paste or confirmation), so it is not shown twice.
   const inputDraft = data?.inputDraft && !queued.some(item => !item.failed && item.deliveryUnknown === undefined
     && item.text.replace(/\s+/g, '') === data.inputDraft!.text.replace(/\s+/g, '')) ? data.inputDraft : undefined
-  const notSent = queued.filter(item => item.failed).length
+  const notSent = queued.filter(item => item.failed && !item.resend).length
   const uncertain = queued.filter(item => item.deliveryUnknown !== undefined).length
-  const checking = queued.filter(item => item.checkUntil !== undefined).length
+  const checking = queued.filter(item => item.checkUntil !== undefined || item.resend).length
   const waiting = queued.length - notSent - uncertain - checking
   // Match the server preview to local bubbles. Show the remaining entries in screen order.
   const localWaiting = queued.filter(isWaiting)
@@ -1427,7 +1440,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // Stop before Claude replies: Claude drops the turn and puts the message (and any queued ones) back in its input box.
   // The server moves the draft here if it can verify the text.
   async function stop() {
-    if (activePane.agent !== 'claude' && activePane.agent !== 'antigravity') { void sendKey(activePane.agent === 'shell' ? 'C-c' : 'Escape'); return }
+    if (activePane.agent === 'shell') { void sendKey('C-c'); return }
     if (!data || acting) return
     setActing(draftMount); setSendError(''); setDraftBlocked(false)
     try {
@@ -1453,14 +1466,14 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         await refresh()
         if (shownDraft.current === draftMount) {
           const message = errorText(error)
-          setToast(activePane.agent === 'antigravity' ? { fullText: message } : message)
+          setToast(activePane.agent === 'claude' ? message : { fullText: message })
         }
       }
       else { setSendError(errorText(error)); setDraftBlocked(error instanceof ApiError && error.draft) }
     } finally { setActing(current => current === draftMount ? false : current) }
   }
   // While Claude asks a question, the message box answers it through its own-answer row (checked on the server).
-  const menuBlocksComposer = !bridge && !data?.approval && (data?.attention?.menu_verified === false || data?.attention?.ask_current?.multi === true)
+  const menuBlocksComposer = !bridge && !data?.approval && (data?.attention?.menu_verified === false || data?.attention?.ask_current?.multi === true && !ownAnswerOption(data.attention))
   const replyNotice = bridgeNotice && data && bridgeNotice.pane === pane.id && bridgeNoticeMatches(bridgeNotice, data) ? bridgeNotice : null
   if (bridgeNotice && data && !replyNotice) setBridgeNotice(null)
   useLayoutEffect(() => {
@@ -1468,7 +1481,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       panelRef.current?.querySelector<HTMLTextAreaElement>('.composer textarea')?.focus({ preventScroll: true })
   }, [replyNotice, term, menuBlocksComposer, writable])
   const menuRevision = data?.attention?.menu_verified || undefined
-  const ownAnswer = !bridge && !menuBlocksComposer && !data?.approval && data?.attention?.reason === 'menu' ? data.attention.options?.find(option => option.free) : undefined
+  const ownAnswer = !bridge && !data?.approval ? ownAnswerOption(data?.attention) : undefined
   // Wake the sleeping agent and wait until it holds this chat again. Returns the chat id to send to, or null when the
   // agent is not ready for a message yet: then the message stays in the box and a notice says why.
   async function wake(): Promise<string | null> {
@@ -1516,7 +1529,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     // Equal prompts that are on their way or already here must not count as this one. The server clock is known to about a second.
     const baseline = retryOf?.sentAt !== undefined ? { sentAt: retryOf.sentAt, seen: retryOf.seen }
       : deliveryBaseline(fresh, { text, key }, serverNow() - 2000, pending.filter(item => item !== bangItem && item.id !== retryOf?.id))
-    const sendId = newSendId()
+    const sendId = retryOf?.resend ? retryOf.sendId! : newSendId()  // B1743: the server types one id only once
     const postedAt = serverNow() - 2000 // the server clock is known to about a second
     const accepted = await write('message', { session: pane.id, thread, message: text, send: sendId, ...(activePane.agent === 'shell' ? { mode: 'shell' } : {}) })
     const failure = lastFailure.current
@@ -1538,6 +1551,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         sentAt: noReply ? baseline.sentAt : retryOf?.sentAt,
         // eslint-disable-next-line react-hooks/purity -- as above
         checkUntil: noReply ? Date.now() + DELIVERY_CHECK : undefined, unconfirmed, sendId: noReply ? sendId : undefined, postedAt: noReply ? postedAt : undefined,
+        resend: false, resent: retryOf?.resend || retryOf?.resent,
         failed: lost && !noReply ? errorText(failure) : undefined, offline: false }
       setPending(list => {
         const queued = list.filter(other => !other.terminal)
@@ -1550,22 +1564,36 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   }
   // Retry a "Not sent" bubble. First reload the chat: if the message did arrive after all, the bubble just becomes a normal one.
   const [retrying, setRetrying] = useState<number | null>(null)
-  async function retry(item: Pending) {
+  // `resend` (B1743): the page retries by itself. It sends only if this new read still allows it, and says nothing if not.
+  async function retry(item: Pending, resend = false) {
     if (retrying !== null) return
     setRetrying(item.id)
     try {
       const fresh = await readChat()
-      if (!fresh) { setToast('Could not check delivery. Reconnect and try again.'); return }
+      if (!fresh) { if (!resend) setToast('Could not check delivery. Reconnect and try again.'); return }
       if (fresh.session !== pane.id || changedThread(item, fresh)) {
-        setToast('The thread changed. Use Edit to recover this message.'); void refresh(); return
+        if (!resend) setToast('The thread changed. Use Edit to recover this message.')
+        void refresh(); return
       }
       const next = afterTranscript(item, fresh, pending)
       if (next !== item) {
         setPending(list => list.flatMap(other => other.id !== item.id ? [other] : next ? [next] : [])); void refresh(); return
       }
+      if (resend && !canResend(item, fresh, pendingByPane.get(pane.id) ?? [])) return
       await send(item.text, item, fresh)  // count equal prompts in this read, not in the older copy on the page
-    } finally { setRetrying(null) }
+    } finally {
+      setRetrying(null)
+      // Not sent by itself: the bubble gets its Retry, Edit and Delete buttons back.
+      if (resend) setPending(list => list.map(other => other.id === item.id && other.resend ? { ...other, resend: false } : other))
+    }
   }
+  const resendNext = retrying === null ? pending.find(item => item.resend) : undefined
+  const resendNow = useEffectEvent((item: Pending) => void retry(item, true))
+  useEffect(() => {
+    if (!resendNext) return
+    const timer = window.setTimeout(() => resendNow(resendNext))
+    return () => window.clearTimeout(timer)
+  }, [resendNext])
   function editFailed(item: Pending) {
     setPending(list => list.filter(other => other.id !== item.id))
     setDraft(current => current ? `${current}\n${item.text}` : item.text)
@@ -1703,6 +1731,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // Keep chat-usage fallback (Antigravity) separate from live footer model so stale usage never overrides ModelPicker.
   const liveModel = footer.model || (activePane.agent === 'codex' ? '' : footer.status?.split('|')[0].trim())
   const model = liveModel || (activePane.agent === 'antigravity' ? data?.usage?.model : undefined)
+  const modelMenu = writable && (state !== 'Working' || !readsTerminal(activePane))  // a terminal read would press keys in the turn
   const advisorAlert = activePane.agent === 'claude' && !!footer.advisor?.problems.length
   const tier = footer.tier === 'fast' || footer.tier === 'ultrafast' ? footer.tier : ''
   const tierLabel = tier ? `. ${tier === 'fast' ? 'Fast' : 'Ultrafast'} mode on` : ''
@@ -1822,6 +1851,13 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       // Arrows plus Enter, checked on the screen: a digit key types text when the cursor sits on the own-answer row.
       else await write('menu', { session: pane.id, thread: data?.thread ?? null, holdEpoch: data?.holdEpoch, choice: option.id, label: option.text, revision: menuRevision })
     } finally { setActing(false) }
+  }
+  // An empty answer removes the typed one from a multi-select question, and its tick.
+  async function clearOwnAnswer(option: Choice) {
+    if (acting) return
+    setActing(true)
+    try { await write('menu', { session: pane.id, thread: data?.thread ?? null, holdEpoch: data?.holdEpoch, choice: option.id, answer: '', revision: menuRevision }) }
+    finally { setActing(false) }
   }
   async function start(agent: 'claude' | 'codex' | 'antigravity') {
     if (acting) return
@@ -2004,7 +2040,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       onOpen={() => setTerm(false)} onTerminal={() => askAnswer(bridge, { choice: 'handoff' })} />}
     {term ? <LiveTerminal paneId={activePane.id} onChat={() => setTerm(false)}
       onImages={activePane.agent === 'codex' ? files => { terminalPaste.current = { files, key: draftKey }; setTerm(false) } : undefined} /> : <>
-    {(offline || error) && (data || !error) && <div className="reconnect-banner" role="status"><WifiOff size={15} /><span>{offline ? 'You are offline. Tether reconnects when the network is back.' : `Cannot reach ${host}. Reconnecting…`}</span><RetryButton label="Retry now" className="" onRetry={refresh} /></div>}
+    {(offline || error) && (data || !error) && <div className="reconnect-banner" role="status"><WifiOff size={15} /><span>{offline ? 'You are offline. Tether reconnects when the network is back.' : error === SLOW_ANSWER ? `${host} is slow to answer. Tether keeps trying.` : `Cannot reach ${host}. Reconnecting…`}</span><RetryButton label="Retry now" className="" onRetry={refresh} /></div>}
     {activePane.agent === 'shell' && !sleeping && <ShellStartOptions api={api} ready={!!data} disabled={!writable || acting} onStart={agent => void start(agent)} />}
     <div className="chat-pager" id={tabPanelId} role={session && showTabs ? 'tabpanel' : undefined} aria-label={session && showTabs ? chatTitle(pane, session) : undefined}><div className="chat-page" ref={page}>
     <ThreadPrimitive.Root className={opening ? 'thread opening' : 'thread'}><div className="chat-scroll" ref={viewport} onTouchStart={swipeStart} onTouchMove={event => { pullMove(event); swipeMove(event) }} onTouchEnd={swipeEnd} onTouchCancel={swipeCancel} onScroll={() => {
@@ -2038,7 +2074,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     }}><div className="messages" ref={content}>
       {error && !data && <div className="chat-empty chat-unloaded"><WifiOff size={27} strokeWidth={1.4} aria-hidden="true" />
         <div role="alert"><h2>This chat did not load</h2>
-          <p>{offline ? 'You are offline. The chat loads when the network is back.' : error === NO_ANSWER ? `No answer from ${host} yet. Tether keeps trying.` : error}</p></div>
+          <p>{offline ? 'You are offline. The chat loads when the network is back.' : error === NO_ANSWER || error === SLOW_ANSWER ? `No answer from ${host} yet. Tether keeps trying.` : error}</p></div>
         <RetryButton label="Try now" className="secondary lg" onRetry={refresh} /></div>}
       {loading && <Skeleton label="Loading conversation…" className="sk-chat">
         <Bone className="sk-ask" /><div className="sk-answer"><span><Bone w="94%" /></span><span><Bone w="88%" /></span><span><Bone w="61%" /></span></div>
@@ -2074,10 +2110,11 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     {state === 'Stopped' && <div className="working-line" role="status"><span className="state-dot" aria-hidden="true" /><span><strong>Stopped by a restart</strong><small>Send a message to continue.</small></span></div>}
     {shown === 'Working' && <div className="working-line" role="status"><span className="work-glyph" aria-hidden="true">✻</span><span><span className="working-head"><strong className="work-verb">{footer.spinner?.verb ?? 'Working…'}<span className="work-glint" aria-hidden="true"><span>{footer.spinner?.verb ?? 'Working…'}</span></span></strong>{footer.spinner?.detail ? <small>{footer.spinner.detail}</small> : workingSince && <Elapsed since={workingSince.at} />}</span>{footer.running && <span className="running-tool"><Terminal size={13} /><span><span className="running-title">{footer.running.title}{footer.running.elapsed && <small> · {footer.running.elapsed}</small>}</span>{footer.running.command && footer.running.command !== footer.running.title && <code>{footer.running.command}</code>}</span></span>}{footer.denied && <button type="button" className="running-tool denied-tool" disabled={!writable || acting} title="Open /permissions, tab Recently blocked" onClick={() => void openPermissions('Recently blocked')}><ShieldAlert size={13} /><span>{footer.denied.text}{footer.denied.reason && <small>{footer.denied.reason}</small>}</span><span className="denied-review">Review</span></button>}</span></div>}
     <StatusStack priorityKey={bridge ? `bridge:${bridge.id}` : data?.approval ? `approval:${approvalKey}` : data?.attention ? `attention:${data.attention.id}` : data?.plan ? `plan:${data.plan.id}` : headsUp ? 'heads' : browserAsk ? `browser-ask:${browserAsk.id}` : ''} chips={(footer.goal || !!footer.tasks?.length || !!footer.crons?.length || (footer.suggestion && !draft.trim() && state !== 'Working')) ? <>{(footer.goal || !!footer.tasks?.length || !!footer.crons?.length) ? <div className="live-chips">{footer.goal && <button type="button" className="live-chip" aria-haspopup="dialog" onClick={() => setLiveSheet('goal')}><Target size={14} />{footer.goal_status ? `Goal · ${goalStatusLabel(footer.goal_status)}` : `Goal active${footer.goal !== 'active' ? ` · ${footer.goal}` : ''}`}<ChevronRight size={13} /></button>}{footer.tasks?.map(task => <button type="button" key={task} className="live-chip" aria-haspopup="dialog" onClick={() => setLiveSheet('tasks')}><Layers size={14} /><span className="live-chip-text">{taskLabel(task, footer.task_details)}</span><ChevronRight size={13} /></button>)}{!!footer.crons?.length && <button type="button" className="live-chip" aria-haspopup="dialog" title={cronSummary(footer.crons)} onClick={() => setLiveSheet('crons')}><CalendarClock size={14} /><span className="live-chip-text">{cronsLabel(footer.crons)}</span><ChevronRight size={13} /></button>}</div> : null}{(footer.suggestion && !draft.trim() && state !== 'Working' ? <button type="button" className="prompt-suggestion" title="Use this suggested prompt" onClick={() => setDraft(footer.suggestion ?? '')}><CornerDownRight size={15} /><span>{footer.suggestion}</span></button> : null)}</> : null} items={[
-      { id: 'action', label: bridge?.kind === 'plan' || !bridge && data?.plan ? 'Review plan' : bridge?.kind === 'ask' ? `${agentNames[activePane.agent]} asks` : bridge?.kind === 'permission' || data?.approval ? `${agentNames[activePane.agent]} needs permission` : data?.attention?.reason === 'permissions' ? 'Permissions' : data?.attention?.reason === 'side' ? 'Side question' : data?.attention?.reason === 'dialog' ? data.attention.dialog?.title ?? 'Dialog' : data?.attention?.reason === 'command-center' ? data.attention.center?.state === 'locked' ? 'Conversation open elsewhere' : data.attention.unread?.kind === 'blocked' ? 'Codex is blocked here' : 'Agent command center' : data?.attention?.reason === 'panel' || data?.attention?.reason === 'info' ? (data.attention.title ? `${agentNames[activePane.agent]} · ${data.attention.title}` : `${agentNames[activePane.agent]} panel open`) : `${agentNames[activePane.agent]} needs attention`, active: !!(data?.approval || dockAttention || data?.plan), content: <>{data && (data.approval != null || dockAttention || data.plan) && <ChoiceDock key={bridge ? `bridge:${bridge.id}:${bridge.nonce}` : approvalKey ?? (typeof data.attention?.menu_verified === 'string' ? data.attention.menu_verified : undefined) ?? data.attention?.id ?? 'choice'} approval={data.approval as Approval | null} attention={dockAttention ?? null} plan={data.plan} agent={agentNames[activePane.agent]} disabled={!writable || acting} onChoose={choose} onKey={sendKey} screenKeys={screenKeys} onPermissionsTab={tab => sendKey('Right', { screenPrompt: dockAttention?.screenPrompt, permissionsTab: tab })} onOpenTerminal={openTerminal} permissionsTab={permissionsTab} onAction={action => promptAction(data.attention!, action)} onDialog={action => dialogAction(data.attention!, action)} onPick={pickRow} onAsk={askAnswer} onType={(text, loginUrl) => write('type', { session: activePane.id, thread: data?.thread ?? null, holdEpoch: data?.holdEpoch, text, enter: true, ...loginUrl ? { login_url: loginUrl } : {} })} />}</> },
+      { id: 'action', label: bridge?.kind === 'plan' || !bridge && data?.plan ? 'Review plan' : bridge?.kind === 'ask' ? `${agentNames[activePane.agent]} asks` : bridge?.kind === 'permission' || data?.approval ? `${agentNames[activePane.agent]} needs permission` : data?.attention?.reason === 'permissions' ? 'Permissions' : data?.attention?.reason === 'side' ? 'Side question' : data?.attention?.reason === 'dialog' ? data.attention.dialog?.title ?? 'Dialog' : data?.attention?.reason === 'command-center' ? data.attention.center?.state === 'locked' ? 'Conversation open elsewhere' : data.attention.unread?.kind === 'blocked' ? 'Codex is blocked here' : 'Agent command center' : data?.attention?.reason === 'panel' || data?.attention?.reason === 'info' ? (data.attention.title ? `${agentNames[activePane.agent]} · ${data.attention.title}` : `${agentNames[activePane.agent]} panel open`) : `${agentNames[activePane.agent]} needs attention`, active: !!(data?.approval || dockAttention || data?.plan), content: <>{data && (data.approval != null || dockAttention || data.plan) && <ChoiceDock key={bridge ? 'bridge' : approvalKey ?? (typeof data.attention?.menu_verified === 'string' ? data.attention.menu_verified : undefined) ?? data.attention?.id ?? 'choice'} approval={data.approval as Approval | null} attention={dockAttention ?? null} plan={data.plan} agent={agentNames[activePane.agent]} disabled={!writable || acting} onChoose={choose} onClearAnswer={clearOwnAnswer} onKey={sendKey} screenKeys={screenKeys} onPermissionsTab={tab => sendKey('Right', { screenPrompt: dockAttention?.screenPrompt, permissionsTab: tab })} onOpenTerminal={openTerminal} permissionsTab={permissionsTab} onAction={action => promptAction(data.attention!, action)} onDialog={action => dialogAction(data.attention!, action)} onPick={pickRow} onAsk={askAnswer} onType={(text, loginUrl) => write('type', { session: activePane.id, thread: data?.thread ?? null, holdEpoch: data?.holdEpoch, screenPrompt: screenCard?.screenPrompt, text, enter: true, ...loginUrl ? { login_url: loginUrl } : {} })} />}</> },
       { id: 'heads', label: '✦ Heads up', active: !!headsUp, content: <>{headsUp && <HeadsUp card={headsUp} disabled={!writable || acting} onKey={key => headsUpKey(key, headsUp.screenPrompt, footer.holdEpoch)} onChat={note => { setDraft(note); requestAnimationFrame(() => { const box = panelRef.current?.querySelector<HTMLTextAreaElement>('.composer textarea'); box?.focus(); box?.setSelectionRange(box.value.length, box.value.length) }) }} />}</> },
       { id: 'agents', label: `${background.length} agents running`, active: background.length > 0, content: <>{background.length > 0 && <div className="agents-strip"><ul>{background.map((agent, index) => <li key={index}><strong>{agent.name}</strong><span>{agent.task}</span><small>{agent.detail}</small></li>)}</ul></div>}</> },
       { id: 'queue', label: queueLabel, active: queued.length + otherQueued.length > 0, content: <>{queued.map(item => {
+        if (item.resend) return <div key={item.id} className="user-message pending-message"><SentContent {...sentContent(item.text, activePane.id)} /><small><Clock3 size={12} /><span role="status">Sending again…</span></small></div>
         if (item.failed || item.deliveryUnknown !== undefined) return <div key={item.id} className="user-message pending-message failed-message"><span>{item.text}</span><small role="alert">{item.deliveryUnknown !== undefined ? <span className="failed-reason">Delivery unknown. Check the terminal.</span> : item.offline ? <><WifiOff size={12} />Not sent</> : <span className="failed-reason">Not sent: {item.failed}</span>}
           {item.reviewDraft ? <button type="button" disabled={!data || changedThread(item, data)} className="failed-action" onClick={openTerminal}><SquareTerminal size={13} />Review in terminal</button>
             : item.deliveryUnknown === undefined && <button type="button" className="failed-action" disabled={retrying !== null || !writable} onClick={() => void retry(item)}><RotateCcw size={13} />{retrying === item.id ? 'Sending…' : 'Retry'}</button>}
@@ -2162,7 +2199,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     ]} />
     {info && <SessionDetails key={`${activePane.id} ${data?.thread ?? activePane.thread ?? ''}`} api={api} pane={activePane} session={session} stack={groupName} footer={footer} mode={activePane.agent === 'antigravity' ? agyModeLabel : MODES[currentMode]} model={model ?? ''} context={context} state={shown} thread={data?.thread ?? activePane.thread} onClose={() => setInfo(false)}
       onFiles={folder => { setInfo(false); window.dispatchEvent(new CustomEvent('tether:open-files', { detail: { path: folder } })) }}
-      onModel={writable && state !== 'Working' ? () => { setInfo(false); setModelSheet(true) } : undefined}
+      onModel={modelMenu ? () => { setInfo(false); setModelSheet(true) } : undefined}
       onUsage={activePane.agent === 'claude' || activePane.agent === 'antigravity' ? () => { setInfo(false); setPlanSheet(true) } : activePane.agent === 'codex' ? () => { setInfo(false); setUsageSheet(true) } : undefined}
       onLive={show => { setInfo(false); setLiveSheet(show) }} onTools={activePane.agent !== 'shell' ? () => { setInfo(false); setTools(true) } : undefined}
       onBacklog={query => { setInfo(false); window.dispatchEvent(new CustomEvent('tether:open-backlog', { detail: { query } })) }} onRenamed={onUpdate} />}
@@ -2171,7 +2208,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     {planSheet && <PlanUsage api={api} onClose={() => setPlanSheet(false)} />}
     {continueSheet && <ContinueWith api={api} pane={activePane} thread={data?.thread ?? null} idle={state === 'Idle' || state === 'Stopped'} onClose={() => setContinueSheet(false)} onCreated={id => { setContinueSheet(false); onContinued(id) }} />}
     {modelSheet && <ModelPicker key={`${activePane.id} ${data?.thread ?? ''}`} api={api} pane={activePane} thread={data?.thread ?? null} holdEpoch={controlEpoch} at={modelSheet === true ? undefined : modelSheet}
-      currentLabel={activePane.agent === 'antigravity' ? undefined : liveModel} currentEffort={footer.effort} advisor={footer.advisor} onClose={() => setModelSheet(false)}
+      currentLabel={activePane.agent === 'antigravity' ? undefined : liveModel} currentEffort={footer.effort} advisor={footer.advisor} working={state === 'Working'} onClose={() => setModelSheet(false)}
       onApplied={(message, shown, wrap) => { if (!shown) setToast(wrap ? { fullText: message } : message); readFooter.current(); if (activePane.agent === 'antigravity') { void refresh(); onUpdate() } }}
       onContinue={activePane.agent === 'claude' || activePane.agent === 'codex' ? () => { setModelSheet(false); setContinueSheet(true) } : undefined} />}
     {waitingFor && waitList && <WaitingList waiting={waitingFor} at={waitList === true ? undefined : waitList} onOpen={onOpenPane} onClose={() => setWaitList(null)} />}
@@ -2179,7 +2216,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
     {activePane.agent === 'antigravity' && data?.usage?.billing === 'Vertex AI · Friday Google Cloud project' && <p className="agy-billing">Vertex AI test tab · billed to the Friday Google Cloud project</p>}
     <Composer key={draftMount} keepInputFocus={keepComposerFocus} desktopCompact={desktopCompact} recoverable={recoverable} onRecover={previous => recoverDraft(draftKey, previous)}
       onTerminalEscape={allowsKey('Escape') ? () => void sendKey('Escape') : undefined} options={activePane.agent === 'shell' ? waitPill && <span className="composer-pills">{waitPill}</span> : <span className="composer-pills">
-      <button type="button" className="pill" aria-label={`Model and effort${advisorAlert ? `. Advisor ${footer.advisor?.name} is not attached` : ''}${tierLabel}`} disabled={!writable || state === 'Working'} aria-haspopup="dialog" aria-expanded={!!modelSheet} onClick={event => setModelSheet(modelSheet ? false : pillAnchor(event.currentTarget))}>
+      <button type="button" className="pill" aria-label={`Model and effort${advisorAlert ? `. Advisor ${footer.advisor?.name} is not attached` : ''}${tierLabel}`} disabled={!modelMenu} aria-haspopup="dialog" aria-expanded={!!modelSheet} onClick={event => setModelSheet(modelSheet ? false : pillAnchor(event.currentTarget))}>
         {advisorAlert && <TriangleAlert size={13} className="pill-warning" aria-hidden="true" />}
         <span className="pill-text">{model || 'Model'}</span>
         {footer.effort && <span className="pill-effort">· {footer.effort}</span>}
@@ -2193,7 +2230,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         {modeMenu && <div className="attach-menu mode-menu" role="menu">{Object.entries(AGY_MODES).map(([key, label]) => <button key={key} role="menuitemradio" aria-checked={key === agyModeRaw} type="button" onClick={() => void chooseMode(key)}>{label}{key === agyModeRaw && <Check size={16} />}</button>)}</div>}</span>}
       {activePane.agent === 'claude' && (footer.observed || footer.status || footer.mode) && <span className="mode-container" onKeyDown={event => { if (modeMenu && event.key === 'Escape') { event.stopPropagation(); setModeMenu(false); modeButton.current?.focus() } }}><button ref={modeButton} type="button" className="pill" aria-label={`Mode: ${MODES[currentMode]}. Change mode`} aria-expanded={modeMenu} disabled={!writable || !!modeBusy} onClick={() => setModeMenu(!modeMenu)}><Gauge size={13} /><span className="pill-text">{modeBusy ? `${MODES[modeBusy]}…` : MODES[currentMode]}</span></button>
         {modeMenu && <div className="attach-menu mode-menu" role="menu">{Object.entries(MODES).map(([key, label]) => <button key={key} role="menuitemradio" aria-checked={key === currentMode} type="button" onClick={() => void chooseMode(key)}>{label}{key === currentMode && <Check size={16} />}</button>)}</div>}</span>}
-    </span>} api={api} pane={activePane} thread={draftThread} disabled={!data || (!writable && !sleeping) || waking || menuBlocksComposer} onSend={send} error={sendError} errorAction={draftBlocked ? <button type="button" disabled={acting} onClick={() => void clearAgentInput()}>Clear {agentNames[activePane.agent]}’s input</button> : null} draft={draft} setDraft={setDraft} working={shown === 'Working'} onStop={() => void stop()} micOk={micOk} chime={chime} handsFree={handsFree && readAloud} listenRequest={listenRequest} sent={sentPrompts} onTools={() => setTools(true)} hint={ownAnswer ? `Answer ${agentNames[activePane.agent]}’s question` : sleeping ? `Message wakes ${agentNames[sleeping.agent]}` : undefined} />
+    </span>} api={api} pane={activePane} thread={draftThread} disabled={!data || (!writable && !sleeping) || waking || menuBlocksComposer} onSend={send} error={sendError} errorAction={draftBlocked ? <button type="button" disabled={acting} onClick={() => void clearAgentInput()}>Clear {agentNames[activePane.agent]}’s input</button> : null} draft={draft} setDraft={setDraft} working={shown === 'Working'} onStop={() => void stop()} micOk={micOk} chime={chime} handsFree={handsFree && readAloud} listenRequest={listenRequest} sent={sentPrompts} onTools={() => setTools(true)} hint={ownAnswer ? data?.attention?.ask_current?.multi ? 'Add your own answer' : `Answer ${agentNames[activePane.agent]}’s question` : sleeping ? `Message wakes ${agentNames[sleeping.agent]}` : undefined} />
     </div>{nextPane && <ChatPeek id={nextPane.id} data={chatCache.get(nextPane.id)} api={api} side={1} peekRef={peekNext} />}{previousPane && <ChatPeek id={previousPane.id} data={chatCache.get(previousPane.id)} api={api} side={-1} peekRef={peekPrevious} />}</div>
     </>}
     <ImageViewer image={opened} close={() => setOpened(null)} onShow={showInFiles(opened && !opened.error ? opened.name : null, () => setOpened(null))} />

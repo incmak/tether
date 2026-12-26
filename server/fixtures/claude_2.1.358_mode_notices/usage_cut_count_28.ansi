@@ -1,0 +1,40 @@
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mFirst use Bash once with [39m
+  [38;5;231mrun_in_background true [39m
+  [38;5;231mand the command: python3 [39m
+  [38;5;231m-c "import time; [39m
+  [38;5;231mtime.sleep(170)"   Then [39m
+  [38;5;231muse the Monitor tool once[39m
+  [38;5;231mwith the command: [39m
+  [38;5;231mpython3 -c "import time; [39m
+  [38;5;231mtime.sleep(170)"   Then [39m
+  [38;5;231mreply with the word [39m
+  [38;5;231mstarted and end your [39m
+  [38;5;231mturn.[39m
+
+[38;5;114m[49m● [1m[39mBash[0m(python3 -c "import
+      time;
+      time.sleep(170)")
+  [38;5;248m⎿  Running in the…[39m
+
+[38;5;114m● [1m[39mMonitor[0m(Sleep 170 seconds,
+         no output
+         expected)
+  [38;5;248m⎿  [39mMonitor started [38;5;248m·[39m
+     [38;5;248mtask b5axqq7au ·[39m
+     [38;5;248mtimeout 5m[39m
+
+[38;5;231m● [39mstarted
+
+[38;5;248m✻ Worked for 3s · done 11:49
+[39m  [38;5;248mAM · 1 shell, 1 monitor[39m
+  [38;5;248mstill running[39m
+
+[38;5;244m────────────────────────────
+[39m❯ 
+[38;5;244m────────────────────────────
+[39m  [38;5;248mHaiku 5.5 | ctx 9% (37k…[39m
+  [38;5;248m⏸ manual mode on · [38;5;44m1[39m
+  [38;5;220mYou've used 83% of your…[39m
+

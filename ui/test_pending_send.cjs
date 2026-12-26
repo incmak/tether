@@ -510,6 +510,7 @@ async function main() {
     const loseEntered = route => { sentIds.push(route.request().postDataJSON().send); return route.abort('failed') }
     await page.route('**/mobile/api/message', loseEntered)
     const report = (entered, since = 0) => ({ entered, enteredSince: since })
+    const poll = async done => { for (let i = 0; !done(); i++) { assert.ok(i < 80, 'Timed out'); await page.waitForTimeout(100) } }
     // The hooks run past the check time, then one blocks the message.
     await start()
     await sendLost(long)
@@ -533,8 +534,15 @@ async function main() {
     await start()
     await sendLost(long)
     chatExtra = report([sentIds.at(-2)])
+    // B1743: the page sends it once more by itself, with the same id. After that only you send it again.
+    const tries = sentIds.length
+    await endCheck()
+    await poll(() => sentIds.length === tries + 1)
+    assert.equal(sentIds.at(-1), sentIds.at(-2))
+    await checking.waitFor()
     await endCheck()
     await failure.click()
+    assert.equal(sentIds.length, tries + 1)
     assert.equal(await card.getByRole('button', { name: 'Retry', exact: true }).count(), 1)
     // A Retry is a new send with its own id and time. The server restarted between the first send and the Retry.
     const early = await readPending()

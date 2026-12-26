@@ -633,6 +633,7 @@ class ShortCommandTests(ChooserHarness):
                 self.changes = {}
 
     def test_the_four_row_command_chooser_is_unchanged(self):
+        self.waits_on('sleep 2')
         shown = self.show('command_120')
         self.assertEqual(shown['answers'], {'approve': 1, 'reject': 4})
         self.assertEqual(len(shown['options']), 4)

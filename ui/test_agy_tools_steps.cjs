@@ -47,6 +47,15 @@ assert.equal(summary.toolLabel('update_steps'), 'Update steps')
 assert.equal(summary.toolLabel('call_mcp_tool'), 'MCP')
 assert.equal(summary.toolLabel('Bash'), 'Bash')
 
+for (const [name, kind, label] of [
+  ['TaskStop', 'other', 'TaskStop'],
+  ['ListAgents', 'other', 'ListAgents'],
+  ['TaskUpdate', 'plan', 'TaskUpdate'],
+  ['write_stdin', 'command', 'Type into a command'],
+  ['mcp__claude_ai_Google_Drive__read_file_content', 'other', 'Drive: read file content'],
+]) assert.deepEqual([summary.toolKind(name), summary.toolLabel(name)], [kind, label])
+
+assert.equal(summary.toolHeadline([{ id: '1.t0', name: 'wait', title: '', is_error: false, status: 'complete' }]), 'Waited for a script')
 assert.equal(summary.toolHeadline([
   { id: '1.t0', name: 'update_steps', title: '1/4 steps', is_error: false, status: 'complete' },
 ]), 'Updated the plan')

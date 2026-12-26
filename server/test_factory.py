@@ -327,6 +327,37 @@ class PayloadTests(unittest.TestCase):
         self.assertEqual(data['days'], 7)
         self.assertTrue(any('--since=168.hours' in cmd for cmd in runs))
 
+    def test_tail_cache_evicts_least_recently_used_entry_without_wiping(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(factory, 'MAX_TAIL_CACHE', 3):
+            paths = []
+            for idx in range(4):
+                path = Path(folder) / f'chat-{idx}.jsonl'
+                path.write_text(json.dumps(tool_use('Read', {'file_path': f'{idx}.py'})) + '\n')
+                paths.append(str(path))
+            with mock.patch.object(factory, '_tail_cache', factory._tail_cache.__class__()):
+                for path in paths[:3]:
+                    factory.recent_tools({'id': '%1', 'agent': 'claude', 'transcript': path}, claude_readers())
+                # Hit paths[0] so paths[1] becomes the least recently used entry.
+                factory.recent_tools({'id': '%1', 'agent': 'claude', 'transcript': paths[0]}, claude_readers())
+                factory.recent_tools({'id': '%1', 'agent': 'claude', 'transcript': paths[3]}, claude_readers())
+                self.assertEqual(len(factory._tail_cache), 3)
+                self.assertIn(paths[0], factory._tail_cache)
+                self.assertIn(paths[2], factory._tail_cache)
+                self.assertIn(paths[3], factory._tail_cache)
+                self.assertNotIn(paths[1], factory._tail_cache)
+
+    def test_payload_includes_default_and_custom_stalls_and_collisions(self):
+        factory._root_cache.clear(); factory._commit_cache.clear()
+        empty = factory.payload([], lambda _e: None, {}, run=lambda *a, **k: SimpleNamespace(returncode=1, stdout=''), now=1794884800)
+        self.assertEqual(empty['stalls'], {})
+        self.assertEqual(empty['collisions'], [])
+        custom_stalls = {'%1': {'kind': 'silent_working'}}
+        custom_collisions = [{'files': ['a.py']}]
+        with_data = factory.payload([], lambda _e: None, {}, run=lambda *a, **k: SimpleNamespace(returncode=1, stdout=''),
+                                    now=1794884800, stalls=custom_stalls, collisions=custom_collisions)
+        self.assertEqual(with_data['stalls'], custom_stalls)
+        self.assertEqual(with_data['collisions'], custom_collisions)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -205,18 +205,6 @@ export function rewordItem(item: Item, wording: string): Change {
   }
 }
 
-/** Mark an item as sent to a chat. A second send replaces the first. */
-export function startItem(raw: string, near: number, who: string): Change {
-  return text => {
-    const lines = text.split('\n'), at = find(lines, raw, near)
-    if (at < 0) return null
-    const end = blockEnd(lines, at)
-    const kept = lines.slice(at + 1, end).filter(line => !STATUS.test(line))
-    lines.splice(at + 1, end - at - 1, `  - Doing: ${who}`, ...kept)
-    return lines.join('\n')
-  }
-}
-
 export interface Removed { lines: string[]; before: string | null; line: number }
 
 /** The item's lines, and what undoing its removal needs. */

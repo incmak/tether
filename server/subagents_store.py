@@ -93,10 +93,10 @@ def _parse_step(step):
     if step['kind'] == 'text':
         _require(step.keys() == {'kind', 'text'} and isinstance(step['text'], str))
     else:
-        _require(step.keys() - {'description'} == _TOOL_TEXT_FIELDS | {'kind', 'is_error'}
+        _require(step.keys() - {'description', 'note'} == _TOOL_TEXT_FIELDS | {'kind', 'is_error'}
                  and all(isinstance(step[field], str) for field in _TOOL_TEXT_FIELDS)
                  and type(step['is_error']) is bool
-                 and ('description' not in step or isinstance(step['description'], str)))
+                 and all(isinstance(step.get(field, ''), str) for field in ('description', 'note')))
 
 
 def decode(kind, blob):
@@ -119,7 +119,10 @@ def decode(kind, blob):
         _require(all(value[field] is None or type(value[field]) in (str, int, float)
                      for field in ('started', 'ended')))
         _require(_strings(value['tool_ids']))
-        _require(isinstance(value['_results'], dict) and all(type(result) is bool for result in value['_results'].values()))
+        _require(isinstance(value['_results'], dict))
+        for ended in value['_results'].values():
+            _require(isinstance(ended, dict) and ended.keys() - {'note'} == {'is_error'} and type(ended['is_error']) is bool
+                     and isinstance(ended.get('note', ''), str))
         _require(isinstance(value['steps'], list) and len(value['steps']) <= 400)
         for step in value['steps']:
             _parse_step(step)

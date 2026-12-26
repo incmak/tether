@@ -31,14 +31,28 @@ export function applyDelta<T>(shown: T | undefined, delta: Delta): T | undefined
 // One request at a time. Abort obsolete requests and pause polling in hidden tabs.
 // `initial` shows saved data at once (no loading state) while the first fetch runs.
 /** streamPath: an SSE path that pushes new data. As a function, it gets the data on screen when the stream opens,
- *  so the server can skip sending that data again (B63). */
+ *  so the server can skip sending that data again (B63).
+ *  A new fetcher asks for something else (another tab, another filter), so nothing from the old one shows under it.
+ *  asOf: with an error, when the data on screen came (ms); 0 when this page did not load it. */
 export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, interval: number, streamPath?: string | ((shown: T | undefined) => string), initial?: T) {
+  const [owner, setOwner] = useState(() => fetcher)
+  const [asOf, setAsOf] = useState(0)
   const [data, setData] = useState<T | undefined>(initial)
   const shown = useRef<T | undefined>(initial)
+  const good = useRef(0)  // the last good answer; a ref, so a repeated answer does not draw the page again
+  const source = useRef(fetcher)
+  const first = useRef(initial)
+  useEffect(() => { first.current = initial }, [initial])
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(initial === undefined)
   const active = useRef<AbortController | null>(null)
   const running = useRef<Promise<void> | null>(null)
+  // shown.current always belongs to this fetcher, so a failure cannot bring back the data of the one before.
+  const show = useCallback((error = '') => {
+    if (!error) good.current = Date.now()
+    else setAsOf(good.current)
+    setOwner(() => fetcher); setData(shown.current); setError(error); setLoading(false)
+  }, [fetcher])
   // A refresh replaces the request that is running. The replaced call then settles with the newer one, so a caller that
   // waits (Retry, the poll below) never takes a replaced request for a finished one.
   const refresh = useCallback(() => {
@@ -48,11 +62,9 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
     const load = async () => {
       try {
         const result = await fetcher(controller.signal)
-        if (!controller.signal.aborted) { shown.current = result; setData(result); setError('') }
+        if (!controller.signal.aborted) { shown.current = result; show() }
       } catch (error) {
-        if (!controller.signal.aborted) setError(errorText(error))
-      } finally {
-        if (!controller.signal.aborted) setLoading(false)
+        if (!controller.signal.aborted) show(errorText(error))
       }
     }
     const attempt: Promise<void> = load().then(() => {
@@ -61,8 +73,9 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
     })
     running.current = attempt
     return attempt
-  }, [fetcher])
+  }, [fetcher, show])
   useEffect(() => {
+    if (source.current !== fetcher) { source.current = fetcher; shown.current = first.current; good.current = 0 }
     let timer: ReturnType<typeof setTimeout>
     let stopped = false, received = 0, generation = 0
     let stream: EventSource | null = null
@@ -74,7 +87,7 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
         try {
           const result = normalizeBridge(JSON.parse(event.data) as T)
           cancel()  // an older poll must not overwrite a pushed update
-          received = Date.now(); shown.current = result; setData(result); setError(''); setLoading(false)
+          received = Date.now(); shown.current = result; show()
         } catch { received = 0 }
       }
       // The server did not send the data again because the screen already shows that version. EventSource reconnects
@@ -89,7 +102,7 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
           return
         }
         cancel()  // an older fallback poll must not bring back an error banner
-        received = Date.now(); setError(''); setLoading(false)
+        received = Date.now(); show()
       })
       // B66: only what changed since the last event. It must fit the data on screen; if not, resync like a stale `same`.
       current.addEventListener('delta', event => {
@@ -102,9 +115,9 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
         }
         cancel()  // an older poll must not overwrite a pushed update
         next = normalizeBridge(next)
-        received = Date.now(); shown.current = next; setData(next); setError(''); setLoading(false)
+        received = Date.now(); shown.current = next; show()
       })
-      stream.addEventListener('idle', () => { if (received) received = Date.now() })
+      stream.addEventListener('idle', () => { if (received) received = good.current = Date.now() })
       stream.addEventListener('unavailable', () => { received = 0 })
       stream.onerror = () => { received = 0 }
     }
@@ -137,8 +150,10 @@ export function usePolling<T>(fetcher: (signal: AbortSignal) => Promise<T>, inte
       cancel()
       document.removeEventListener('visibilitychange', visibility)
     }
-  }, [refresh, interval, streamPath])
-  return { data, error, loading, refresh }
+  }, [fetcher, refresh, show, interval, streamPath])
+  // The first render after a switch still holds the old state.
+  if (owner !== fetcher) return { data: initial, error: '', loading: initial === undefined, asOf: 0, refresh }
+  return { data, error, loading, asOf, refresh }
 }
 
 /** step.view: a name that lets Forward open this dialog again after Back closed it (backNav.ts setViewOpener). */

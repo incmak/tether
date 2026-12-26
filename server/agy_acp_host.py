@@ -63,6 +63,7 @@ import uuid
 
 import acp_jsonrpc
 from acp_jsonrpc import Closed, RpcError
+import claude_acp
 import paths
 import procinfo
 
@@ -96,6 +97,7 @@ SESSION_TIMEOUT = 120.0
 CONFIG_TIMEOUT = 30.0
 WITHDRAWING_CONFIG = ('model',)  # settings whose answer may withdraw other options (a model has its own)
 MAX_LATE_SETTINGS = 8  # settings past their deadline whose answer agy still owes; past it the session ends
+MAX_TASKS = 200  # background commands and monitors that the snapshot names
 MAX_CANCEL_WAITERS = 4  # Tether cancels that wait for one session/cancel delivery; a later one gets "busy"
 CLOSE_TIMEOUT = 5.0
 SUN_PATH_MAX = 107
@@ -108,7 +110,7 @@ HINT = 'This tab takes input in Tether chat.'
 REFUSED = 'This socket serves Tether only.'
 NOT_TRUSTED = ('Antigravity does not trust {cwd}. Open the folder in an Antigravity terminal tab and trust it '
                'there first. Tether does not change folder trust.')
-CONFIG_ORDER = ('model', 'thought_level', 'mode')
+CONFIG_ORDER = ('model', 'thought_level', 'effort', 'mode')
 REQUIRED_CONFIG = ('mode',)  # a mode that agy refuses stops the start; model and effort only warn
 REQUEST_METHODS = frozenset({'session/request_permission', 'elicitation/create'})  # ACP methods that must arrive as requests (with id)
 NOTIFICATION_METHODS = frozenset({'session/update'})  # ACP methods that must arrive as notifications (without id)
@@ -148,6 +150,7 @@ class _CrashTimer(threading.Timer):
             self._on_crash()
 
 
+AUTO_TURN = 'the agent started a turn by itself'  # why a queued prompt was not written
 INTERNAL = 'internal'  # authority of the host itself: shutdown, Ctrl-C in the pane
 STARTUP = 'startup'  # authority of the start: refused once a signal comes
 
@@ -218,7 +221,7 @@ def bind_socket(path):
 def set_subreaper():
     """Rule 2 support: orphans of agy's commands (double fork, setsid) stay under this host, so they stay refused."""
     if not sys.platform.startswith('linux'):
-        raise StartError('The Antigravity ACP pilot runs on Linux only.')
+        raise StartError('The Antigravity ACP pilot and direct Claude tabs run on Linux only.')
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
         raise StartError(f'prctl(PR_SET_CHILD_SUBREAPER) failed: errno {ctypes.get_errno()}')
@@ -723,7 +726,9 @@ class Host:
     """
 
     def __init__(self, *, cwd, pane, agy_argv, gate, runtime_dir, resume=None, config=(), settings=None, out=None,
-                 stdin_fd=0, clock=time.time, monotonic=time.monotonic, exit_fn=os._exit):
+                 stdin_fd=0, clock=time.time, monotonic=time.monotonic, exit_fn=os._exit, agent='antigravity'):
+        self.agent = agent  # 'antigravity' or 'claude': the ACP program behind this tab. Names below say "agy" for both.
+        self.name, self.prog = ('Claude', 'Claude') if agent == 'claude' else ('Antigravity', 'agy')
         self.cwd = os.path.realpath(cwd)  # trust and agy both use the resolved folder, never a symlink spelling
         self.pane = pane
         self.agy_argv = list(agy_argv)
@@ -750,6 +755,9 @@ class Host:
         self.last_turn = None  # how the last turn ended: {'token', 'stop_reason', 'error', 'ended_at'} (B1477)
         self.poisoned = set()  # (type, id) of request ids that agy sent twice in this turn
         self.tool_titles = {}
+        self._auto = None  # id of the turn that Claude started by itself and that still runs (B1774)
+        self._commands = {}  # pid -> start time: processes that ran below Claude when the host began to stop it
+        self.tasks = {}  # asyncTaskId -> {'id', 'kind', 'name', 'started_at', 'can_stop'}: Claude's background work
         self.ended_tools = set()  # toolCallIds that completed or failed in this turn; never evicted
         self.ended_overflow = False  # more than MAX_ENDED_TOOLS ended: every approval is refused until the next turn
         self.poison_overflow = False  # more than MAX_POISONED duplicate ids: every approval is refused until then
@@ -781,6 +789,7 @@ class Host:
         self._stdin_reader = None  # a nonblocking descriptor of our own on the pane's stdin
         self._session_ended = None  # why the host ended the agy session (fail closed), or None
         self._cancel_delivery = None  # {'turn', 'state', 'result', 'waiters'}: the session/cancel of the running turn
+        self._stopping_tasks = set()  # ids of the tasks whose stop answer Claude still owes: one request per task
         self._late_settings = 0  # settings past their deadline whose answer agy still owes
         self._busy = False  # the last pump ended with input still unread: frames that carry authority wait
         self._reap_lock = threading.RLock()  # serializes reap with graceful and emergency group kills across threads
@@ -796,6 +805,11 @@ class Host:
     # pane log and crash-only boundary ------------------------------------------------------------------------------
     def say(self, text):
         self.pane_log.write(f"{time.strftime('%H:%M:%S')} {CONTROL.sub(' ', str(text))}\n")
+
+    def _note_commands(self):
+        """Remember what runs below Claude now: once Claude has exited, its commands are no longer below it."""
+        if self.agent == 'claude' and self.agy is not None and not self._agy_reaped:
+            self._commands.update(claude_acp.commands_below(self.agy.pid))
 
     def _kill_agy_now(self):
         """Last-resort SIGKILL of agy's entire process group under _reap_lock.
@@ -838,7 +852,14 @@ class Host:
         """Crash-only fail-closed rule: kill agy's process group and exit immediately with status 3.
         Do no other in-process cleanup or recovery; HostClient settles open ops on EOF."""
         try:
-            self._kill_agy_now()
+            try:
+                self._note_commands()
+            except BaseException:
+                pass  # the kill of the group below matters more
+            try:
+                self._kill_agy_now()
+            finally:
+                claude_acp.kill_commands(self._commands)
         finally:
             self._exit(3)
 
@@ -881,10 +902,11 @@ class Host:
     def snapshot(self):
         return {
             'instance': self.instance, 'pid': os.getpid(), 'pane': self.pane, 'cwd': self.cwd,
-            'session_id': self.session_id, 'agent': self.agent_info, 'state': self.state,
+            'session_id': self.session_id, 'agent': self.agent_info, 'program': self.agent, 'state': self.state,
             'turn': {key: self.turn[key] for key in ('token', 'started_at', 'sent', 'cancelling')} if self.turn else None,
             'config_options': self.config_options,
             'modes': self.modes, 'pending': [self.public_pending(e) for e in self.pending.values()],
+            'tasks': [dict(task) for task in self.tasks.values()],
             'seq': self.seq, 'last_turn': dict(self.last_turn) if self.last_turn else None,
         }
 
@@ -1208,13 +1230,20 @@ class Host:
             self._shutdown = reason
 
     # start ---------------------------------------------------------------------------------------------------------
+    def _check_trust(self):
+        if self.agent == 'claude':
+            known, text = claude_acp.trusted(self.cwd, self.settings), claude_acp.NOT_TRUSTED
+        else:
+            known, text = trusted(self.cwd, self.settings), NOT_TRUSTED
+        if not known:
+            raise StartError(text.format(cwd=self.cwd))
+
     def start(self):
         if not PANE.fullmatch(self.pane or ''):
-            raise StartError('Run the Antigravity ACP host in a tmux pane (TMUX_PANE is not set).')
+            raise StartError(f'Run the {self.name} ACP host in a tmux pane (TMUX_PANE is not set).')
         if not os.path.isdir(self.cwd):
             raise StartError(f'The folder {self.cwd} does not exist.')
-        if not trusted(self.cwd, self.settings):
-            raise StartError(NOT_TRUSTED.format(cwd=self.cwd))
+        self._check_trust()
         set_subreaper()
         folder = secure_dir(self.runtime_dir)
         self.socket_path = folder / f'{self.instance}.sock'
@@ -1229,17 +1258,17 @@ class Host:
             self._check_stopping()
             try:
                 self.agy = subprocess.Popen(self.agy_argv, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                            stderr=stderr, start_new_session=True, bufsize=0)
+                                            stderr=stderr, start_new_session=True, bufsize=0,
+                                            env=claude_acp.env() if self.agent == 'claude' else None)
             except OSError as exc:
-                raise StartError(f'Could not start agy: {exc.strerror or exc}') from exc
+                raise StartError(f'Could not start {self.prog}: {exc.strerror or exc}') from exc
             self._agy_pid = self.agy.pid
         finally:
             os.close(stderr)
-        self.say(f'started agy acp (pid {self.agy.pid}) in {self.cwd}')
+        self.say(f'started {self.prog} acp (pid {self.agy.pid}) in {self.cwd}')
         self._attach_agy()
         self._initialize()
-        if not trusted(self.cwd, self.settings):  # trust can change while agy starts; check it at the last moment
-            raise StartError(NOT_TRUSTED.format(cwd=self.cwd))
+        self._check_trust()  # trust can change while agy starts; check it at the last moment
         self._open_session()
         self._apply_config(self.desired)
         self._drain_signals()
@@ -1250,7 +1279,7 @@ class Host:
         self.listener.setblocking(False)
         self.sel.register(self.listener, selectors.EVENT_READ, ('listener', None))
         self._watch_stdin()
-        self.set_state('idle')
+        self.set_state('working' if self.turn is not None else 'idle')  # a resumed Claude may have started a turn
         self._write_ready()
         self.say(f'ready: session {self.session_id}. {HINT}')
 
@@ -1259,7 +1288,7 @@ class Host:
         self.conn = acp_jsonrpc.Connection(write=write, close_writer=close_writer, on_request=self.on_agent_request,
                                            on_notification=self.on_agent_notification, on_close=self.on_agent_close,
                                            on_violation=self._end_session, write_guard=self._write_guard,
-                                           log=lambda text: self.say(f'agy stream: {text}'), clock=self.mono)
+                                           log=lambda text: self.say(f'{self.prog} stream: {text}'), clock=self.mono)
 
     @contextlib.contextmanager
     def _write_guard(self, frame):
@@ -1301,7 +1330,7 @@ class Host:
 
     def _agy_write(self, view):
         if self._agy_in is None:
-            raise BrokenPipeError('agy stdin is closed')
+            raise BrokenPipeError(f'{self.prog} stdin is closed')
         if self._writing_authority:
             if self._signals or (signal.sigpending() & STOP_SIGNALS):
                 return 0
@@ -1357,35 +1386,35 @@ class Host:
         if 'done' not in box:
             if self._shutdown is not None:
                 raise StartError(f'stopped before the start ended: {self._shutdown}')
-            raise StartError(f'agy did not answer {method}: '
-                             + ('agy exited' if self._agy_exited() else f'no answer in {timeout:g} s'))
+            raise StartError(f'{self.prog} did not answer {method}: '
+                             + (f'{self.prog} exited' if self._agy_exited() else f'no answer in {timeout:g} s'))
         result, error = box['done']
         if isinstance(error, Closed):
             if self._shutdown is not None:
                 raise StartError(f'stopped before the start ended: {self._shutdown}')
-            raise StartError(f'agy did not answer {method}: {error}')
+            raise StartError(f'{self.prog} did not answer {method}: {error}')
         if error is not None:
-            raise StartError(f'agy refused {method}: {RpcError(error).error.get("message")}')
+            raise StartError(f'{self.prog} refused {method}: {RpcError(error).error.get("message")}')
         return result
 
     def _initialize(self):
+        capabilities = {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False,
+                        'elicitation': {'form': {}}}
+        if self.agent == 'claude':
+            capabilities['_meta'] = claude_acp.CLIENT_META
         result = self._call('initialize', {
             'protocolVersion': PROTOCOL_VERSION,
-            'clientCapabilities': {
-                'fs': {'readTextFile': False, 'writeTextFile': False},
-                'terminal': False,
-                'elicitation': {'form': {}},
-            },
+            'clientCapabilities': capabilities,
             'clientInfo': {'name': 'tether', 'version': '1'},
         }, 60)
         if not isinstance(result, dict) or result.get('protocolVersion') != PROTOCOL_VERSION:
-            raise StartError(f'agy speaks ACP version {result.get("protocolVersion") if isinstance(result, dict) else "?"},'
+            raise StartError(f'{self.prog} speaks ACP version {result.get("protocolVersion") if isinstance(result, dict) else "?"},'
                              f' not {PROTOCOL_VERSION}.')
         info = result.get('agentInfo')
         self.agent_info = {k: info.get(k) for k in ('name', 'version')} if isinstance(info, dict) else {}
         caps = result.get('agentCapabilities')
         self.capabilities = caps if isinstance(caps, dict) else {}
-        self.say(f"agy {self.agent_info.get('version') or '(version unknown)'} speaks ACP {PROTOCOL_VERSION}")
+        self.say(f"{self.prog} {self.agent_info.get('version') or '(version unknown)'} speaks ACP {PROTOCOL_VERSION}")
 
     def _session_caps(self):
         caps = self.capabilities.get('sessionCapabilities')
@@ -1395,6 +1424,8 @@ class Host:
         """Open a new session, or the asked one. A result that is not an object, or that does not name the session
         that was asked for, stops the start."""
         base = {'cwd': self.cwd, 'mcpServers': []}
+        if self.agent == 'claude' and (meta := claude_acp.session_meta()):
+            base['_meta'] = meta
         method = 'session/new'
         if self.resume_id is None:
             result = self._call(method, base, SESSION_TIMEOUT)
@@ -1409,19 +1440,19 @@ class Host:
             finally:
                 self._replaying = False
         else:
-            raise StartError('This agy cannot resume a session over ACP.')
+            raise StartError(f'This {self.prog} cannot resume a session over ACP.')
         if not isinstance(result, dict):
-            raise StartError(f'agy sent a {method} result that is not an object. Tether did not use it.')
+            raise StartError(f'{self.prog} sent a {method} result that is not an object. Tether did not use it.')
         session_id = result.get('sessionId')
         if self.resume_id is not None and session_id != self.resume_id:
             # a resume or load that names no session, or another one, is no proof that the asked one is open
             if session_id is None:
-                raise StartError(f'agy did not confirm session {self.resume_id}. Tether did not use it.')
-            raise StartError(f'agy opened session {session_id!r}, not {self.resume_id}. Tether did not use it.')
+                raise StartError(f'{self.prog} did not confirm session {self.resume_id}. Tether did not use it.')
+            raise StartError(f'{self.prog} opened session {session_id!r}, not {self.resume_id}. Tether did not use it.')
         if not isinstance(session_id, str) or not session_id:
-            raise StartError('agy did not return a session id.')
+            raise StartError(f'{self.prog} did not return a session id.')
         if len(session_id) > MAX_SESSION_ID:
-            raise StartError(f'agy returned a session id longer than {MAX_SESSION_ID} characters. Tether did not use it.')
+            raise StartError(f'{self.prog} returned a session id longer than {MAX_SESSION_ID} characters. Tether did not use it.')
         self.session_id = session_id
         self.modes = result.get('modes')
         options = result.get('configOptions')
@@ -1432,21 +1463,28 @@ class Host:
         """Set config after new or resume. agy does not keep model, effort or mode across resume (probe 1).
 
         A mode that agy refuses, or does not report back, stops the start: the tab must not run in another mode than
-        the one asked for. A model or effort that agy refuses only warns, in the pane and as an event.
+        the one asked for. A model or effort that agy refuses only warns, in the pane and as an event. A Claude tab
+        has no pane text to warn in, so there every setting must be confirmed. Effort is skipped for a Claude model
+        that has none.
         """
+        if self.agent == 'claude' and 'model' in wanted:
+            wanted = dict(wanted, model=claude_acp.offered_model(self.config_options, wanted['model']))
         order = [key for key in CONFIG_ORDER if key in wanted] + [key for key in wanted if key not in CONFIG_ORDER]
         for config_id in order:
+            if self.agent == 'claude' and config_id == 'effort' and not any(
+                    isinstance(o, dict) and o.get('id') == 'effort' for o in self.config_options):
+                continue
             box = {}
             try:
                 self.set_config(config_id, wanted[config_id], STARTUP,
                                 lambda result=None, error=None: box.setdefault('done', error))
                 self.run_until(lambda: 'done' in box or self._stopping(), self.config_timeout + 1)
                 if 'done' not in box:
-                    raise OpError('closing' if self._shutdown is not None else 'gone', 'agy did not answer in time.')
+                    raise OpError('closing' if self._shutdown is not None else 'gone', f'{self.prog} did not answer in time.')
                 if box['done'] is not None:
                     raise box['done']
             except OpError as exc:
-                if config_id in REQUIRED_CONFIG or exc.code in ('closing', 'gone', 'session_ended'):
+                if self.agent == 'claude' or config_id in REQUIRED_CONFIG or exc.code in ('closing', 'gone', 'session_ended'):
                     raise StartError(f'Could not set {config_id} to {wanted[config_id]}: {exc.message}') from exc
                 self.say(f'could not set {config_id}: {exc.message}')
                 self.emit({'type': 'warning', 'config_id': config_id, 'value': wanted[config_id],
@@ -1460,7 +1498,7 @@ class Host:
         """
         path = self.runtime_dir / f'{self.instance}.ready.json'
         data = json.dumps({'instance': self.instance, 'pid': os.getpid(), 'pane': self.pane,
-                           'socket': os.fspath(self.socket_path), 'session_id': self.session_id})
+                           'socket': os.fspath(self.socket_path), 'session_id': self.session_id, 'agent': self.agent})
         tmp = path.with_name(f'.{path.name}.{secrets.token_hex(8)}.tmp')
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
@@ -1566,9 +1604,9 @@ class Host:
             self._new_turn_tables()
         retired = self._take_pending(list(self.pending.values()))
         self._kill_group()
-        self.say(f'ended the agy session: {reason}')
+        self.say(f'ended the {self.prog} session: {reason}')
         if self.conn is not None and not self.conn.closed:
-            self.conn.abort(f'the agy session ended: {reason}')
+            self.conn.abort(f'the {self.prog} session ended: {reason}')
         for entry in retired:
             self.emit({'type': 'pending_removed', 'request_id': entry['request_id'],
                        'approval_id': entry['approval_id'], 'tool_call_id': entry['tool_call_id'],
@@ -1577,7 +1615,7 @@ class Host:
         self._settle_open_ops('session_ended')
         if turn is not None and turn['sent']:
             self.emit({'type': 'turn_ended', 'turn': turn['token'], 'stop_reason': None,
-                       'error': 'the agy session ended'})
+                       'error': f'the {self.prog} session ended'})
         self.emit({'type': 'session_ended', 'reason': reason})
         self.set_state('closing')
 
@@ -1598,7 +1636,7 @@ class Host:
         if duplicate is not None:
             self._retire([duplicate], 'duplicate')
         self._respond(rid, error={'code': acp_jsonrpc.INVALID_PARAMS, 'message': 'duplicate request id'})
-        self.say('refused an agy request with a duplicate id; both requests were denied')
+        self.say(f'refused an {self.prog} request with a duplicate id; both requests were denied')
         return True
 
     def _poison(self, key):
@@ -1620,7 +1658,7 @@ class Host:
 
     def on_agent_request(self, rid, method, params):
         if method in NOTIFICATION_METHODS:
-            self._end_session(f'agy sent {method} as a request')
+            self._end_session(f'{self.prog} sent {method} as a request')
             return
         turn = self.turn
         if method == 'session/request_permission' and turn is not None:
@@ -1635,7 +1673,7 @@ class Host:
         if method == 'elicitation/create':
             if not _valid_elicitation(params, self.session_id):
                 self._respond(rid, error={'code': acp_jsonrpc.INVALID_PARAMS, 'message': 'malformed elicitation request'})
-                note = 'refused a malformed question request from agy'
+                note = f'refused a malformed question request from {self.prog}'
             elif turn is None or turn['cancelling'] or not turn['sent'] or not self._open():
                 self._respond(rid, {'action': 'cancel'})
                 note = 'answered a late question request "cancel": no turn is running'
@@ -1660,7 +1698,7 @@ class Host:
             self._respond(rid, error={'code': acp_jsonrpc.METHOD_NOT_FOUND, 'message': f'{method} is not supported'})
         elif not _valid_permission(params, self.session_id):
             self._respond(rid, error={'code': acp_jsonrpc.INVALID_PARAMS, 'message': 'malformed permission request'})
-            note = 'refused a malformed approval request from agy'
+            note = f'refused a malformed approval request from {self.prog}'
         elif turn is None or turn['cancelling'] or not turn['sent'] or not self._open():
             # no running turn to bind it to: a late request after a cancel, a turn end or shutdown
             self._respond(rid, {'outcome': {'outcome': 'cancelled'}})
@@ -1704,7 +1742,7 @@ class Host:
 
     def on_agent_notification(self, method, params):
         if method in REQUEST_METHODS:
-            self._end_session(f'agy sent {method} as a notification')
+            self._end_session(f'{self.prog} sent {method} as a notification')
             return
         if method != 'session/update' or not isinstance(params, dict):
             return
@@ -1713,7 +1751,7 @@ class Host:
             return
         kind = update.get('sessionUpdate')
         call_id = update.get('toolCallId')
-        note = None
+        note = self._async_task(kind, update) if self.agent == 'claude' else None
         if kind == 'config_option_update':
             # only a complete list replaces the known choices; a queued setting whose choice is gone is then dropped
             # at write time (set_config's check)
@@ -1736,8 +1774,61 @@ class Host:
         if note:
             self.say(note)
 
+    # work that Claude starts by itself (B1774) -----------------------------------------------------------------------
+    def _async_task(self, kind, update):
+        """Follow the turns that Claude starts without a prompt, for example when a background command ends, and its
+        background work. Returns a line for the pane, or None."""
+        task_id = update.get('asyncTaskId')
+        if not isinstance(task_id, str) or not task_id or len(task_id) > 200:
+            return None
+        if kind == 'async_task_spawned':
+            if update.get('taskType') == 'turn':
+                self._auto = task_id
+                if self.turn is None:
+                    self._open_auto_turn()
+                elif not self.turn['sent']:  # a prompt still waits for the pipe: it must not join this turn
+                    self.conn.drop_frame(self.turn.get('frame'), AUTO_TURN)
+                return None
+            if task_id in self.tasks or len(self.tasks) < MAX_TASKS:
+                self.tasks[task_id] = {'id': task_id, 'kind': _text(update.get('taskType'), 'task')[:40],
+                                       'name': _text(update.get('name'), 'Background work')[:200],
+                                       'started_at': self.clock(), 'can_stop': update.get('canStop') is not False}
+        elif kind == 'async_task_state_update' and update.get('state') not in ('running', 'pending'):
+            if task_id == self._auto:
+                self._auto = None
+                if self.turn is not None and self.turn.get('auto') == task_id:
+                    self._end_auto_turn(None if update.get('state') == 'completed' else f'{self.name} did not finish this turn')
+            self.tasks.pop(task_id, None)
+        return None
+
+    def _open_auto_turn(self):
+        """Make the turn that Claude started a real turn of this tab: its approvals bind to it and Stop ends it."""
+        if self._auto is None or self.turn is not None or not self._open():
+            return
+        self.turn = {'token': uuid.uuid4().hex, 'started_at': self.clock(), 'sent': True, 'cancelling': False,
+                     'auto': self._auto}
+        self._new_turn_tables()
+        if self.state == 'idle':
+            self.set_state('working')
+        self.emit({'type': 'turn_started', 'turn': self.turn['token'], 'chars': 0})
+        self.say(f'{self.name} started a turn by itself')
+
+    def _end_auto_turn(self, error):
+        turn, self.turn = self.turn, None
+        self._new_turn_tables()
+        self._drop_turn_cancel(turn)
+        self._retire([e for e in self.pending.values() if e['turn'] == turn['token']], 'turn_ended')
+        stop = 'cancelled' if turn['cancelling'] else None if error else 'end_turn'
+        self.emit({'type': 'turn_ended', 'turn': turn['token'], 'stop_reason': stop, 'error': None if stop else error})
+        if self.state == 'working':
+            self.set_state('idle')
+        self.say(f'turn ended: {stop or error}')
+
     def on_agent_close(self, _reason=None):
         self._agy_gone = True
+        self.tasks.clear()
+        if self.turn is not None and self.turn.get('auto'):
+            self._end_auto_turn(f'{self.prog} stopped')
         retired = self._take_pending(list(self.pending.values()))
         self._settle_open_ops('session_ended' if self._session_ended is not None else 'gone')
         reason = self._stop_word()
@@ -1810,22 +1901,24 @@ class Host:
         if self._shutdown is not None or self.state in ('closing', 'exited'):
             raise OpError('closing', 'This tab is closing.')
         if self._agy_gone or (self.conn is not None and self.conn.closed):
-            raise OpError('gone', 'agy has stopped.')
+            raise OpError('gone', f'{self.prog} has stopped.')
 
     def _failed(self, reason, what):
         """The OpError for a frame that was not written, or an operation that the commit point refused."""
         if reason == 'session_ended' or self._session_ended is not None:
-            return OpError('session_ended', f'The agy session ended: {self._session_ended or "unknown"}.')
+            return OpError('session_ended', f'The {self.prog} session ended: {self._session_ended or "unknown"}.')
+        if reason == AUTO_TURN:
+            return OpError('busy', f'{self.name} is working. Stop it or wait for the turn to end.')
         if reason == 'expired':
-            return OpError('expired', f'The {what} waited too long for agy; Tether did not send it.')
+            return OpError('expired', f'The {what} waited too long for {self.prog}; Tether did not send it.')
         if reason == 'expired_sent':
-            return OpError('expired', f'agy did not answer the {what} in time; it may still take effect.')
+            return OpError('expired', f'{self.prog} did not answer the {what} in time; it may still take effect.')
         if reason == 'refused':
             return OpError('refused', REFUSED)
         if reason == 'closing':
             return OpError('closing', 'This tab is closing.')
         if reason == 'gone':
-            return OpError('gone', 'agy has stopped.' if what == 'request' else f'agy did not take the {what}.')
+            return OpError('gone', f'{self.prog} has stopped.' if what == 'request' else f'{self.prog} did not take the {what}.')
         return OpError('stale', f'The {what} no longer applies: {reason}.')
 
     def _not_written(self, error, what):
@@ -1842,12 +1935,13 @@ class Host:
             raise OpError('invalid', f'The prompt is longer than {MAX_PROMPT_CHARS} characters.')
         self._check_open()
         if self.state != 'idle' or self.turn is not None:
-            raise OpError('busy', 'Antigravity is working. Stop it or wait for the turn to end.')
+            raise OpError('busy', f'{self.name} is working. Stop it or wait for the turn to end.')
         turn = {'token': uuid.uuid4().hex, 'started_at': self.clock(), 'sent': False, 'cancelling': False}
         reply = self._track_op(reply)
 
         def check():
-            return self._write_refusal(auth) or ('cancelled' if turn['cancelling'] else None)
+            return self._write_refusal(auth) or ('cancelled' if turn['cancelling'] else None) \
+                or (AUTO_TURN if self._auto else None)
 
         def keep():
             # A prompt that loses its authority after its first byte ends the session: agy must never act on a part
@@ -1868,16 +1962,17 @@ class Host:
                 self.turn = None
                 self._new_turn_tables()
                 self._drop_turn_cancel(turn)
+                self._open_auto_turn()
             reply(error=self._not_written(error, 'prompt'))
 
         def done(result, error):
             stop = _stop_reason(result) if error is None else None
             if isinstance(error, Closed):
-                message = 'the agy session ended' if self._session_ended is not None else 'agy stopped'
+                message = f'the {self.prog} session ended' if self._session_ended is not None else f'{self.prog} stopped'
             elif error is not None:
-                message = _text(error.get('message') if isinstance(error, dict) else None, 'agy refused the prompt')
+                message = _text(error.get('message') if isinstance(error, dict) else None, f'{self.prog} refused the prompt')
             elif stop is None:
-                message = 'agy sent a prompt result without a stopReason'
+                message = f'{self.prog} sent a prompt result without a stopReason'
             else:
                 message = None
             mine = self.turn is turn
@@ -1893,18 +1988,19 @@ class Host:
             if self.state == 'working':
                 self.set_state('idle')
             self.say(f'turn ended: {stop or message}')
+            self._open_auto_turn()  # Claude started one of its own before this one ended
 
         self._open_ops.add(reply)
         self.turn = turn
         try:
-            self.conn.submit('session/prompt', {'sessionId': self.session_id,
-                                                'prompt': [{'type': 'text', 'text': text}]},
-                             done, check=check, keep=keep, on_written=written, on_drop=dropped,
-                             owner=self._owner(auth))
+            turn['frame'] = self.conn.submit('session/prompt', {'sessionId': self.session_id,
+                                                                'prompt': [{'type': 'text', 'text': text}]},
+                                             done, check=check, keep=keep, on_written=written, on_drop=dropped,
+                                             owner=self._owner(auth))
         except Closed:
             self.turn = None
             self._open_ops.discard(reply)
-            raise OpError('gone', 'agy has stopped.') from None
+            raise OpError('gone', f'{self.prog} has stopped.') from None
         return PENDING
 
     def answer(self, request, auth, reply):
@@ -1928,7 +2024,7 @@ class Host:
         if entry['tool_call_id'] != request['tool_call_id']:
             raise OpError('stale', 'This approval is for another tool call.')
         if option_id not in [o['optionId'] for o in entry['options']]:
-            raise OpError('invalid', 'Antigravity did not offer this choice.')
+            raise OpError('invalid', f'{self.name} did not offer this choice.')
         if entry['answering']:
             raise OpError('stale', 'This approval is already being answered.')
 
@@ -1973,7 +2069,7 @@ class Host:
         except Closed:
             entry['answering'] = False
             self._open_ops.discard(reply)
-            raise OpError('gone', 'agy has stopped.') from None
+            raise OpError('gone', f'{self.prog} has stopped.') from None
         return PENDING
 
     def answer_elicitation(self, request, auth, reply):
@@ -2047,7 +2143,7 @@ class Host:
         except Closed:
             entry['answering'] = False
             self._open_ops.discard(reply)
-            raise OpError('gone', 'agy has stopped.') from None
+            raise OpError('gone', f'{self.prog} has stopped.') from None
         return PENDING
 
     def cancel(self, source, auth, reply=None, turn_token=None):
@@ -2076,7 +2172,7 @@ class Host:
         if delivery is not None and delivery['turn'] is not turn:
             delivery = None
         if reply is not None and delivery is not None and delivery['callers'] >= MAX_CANCEL_WAITERS:
-            raise OpError('busy', f'{MAX_CANCEL_WAITERS} stops of this turn already wait for agy.')
+            raise OpError('busy', f'{MAX_CANCEL_WAITERS} stops of this turn already wait for {self.prog}.')
         tracked = None
         if reply is not None:
             tracked = self._track_op(reply)
@@ -2104,7 +2200,7 @@ class Host:
                     # nothing was written: the turn ended on its own, and the cancel did not stop it
                     new_delivery['state'] = 'ended'
                     self._serve_cancel(new_delivery, error=OpError('turn_ended',
-                                                                   'The turn ended before the cancel reached agy.'))
+                                                                   f'The turn ended before the cancel reached {self.prog}.'))
                     return
                 new_delivery['state'] = 'failed'
                 if self.turn is turn:
@@ -2187,9 +2283,9 @@ class Host:
         self._check_open()
         option = next((o for o in self.config_options if isinstance(o, dict) and o.get('id') == config_id), None)
         if option is None:
-            raise OpError('invalid', f'Antigravity has no setting {config_id}.')
+            raise OpError('invalid', f'{self.name} has no setting {config_id}.')
         if value not in _option_values(option):
-            raise OpError('invalid', f'Antigravity does not offer {value!r} for {config_id}.')
+            raise OpError('invalid', f'{self.name} does not offer {value!r} for {config_id}.')
         op = {'over': False, 'timer': None, 'known': None, 'written': False, 'late': False, 'frame': None,
               'deadline': self.mono() + self.config_timeout}
 
@@ -2212,7 +2308,7 @@ class Host:
             if expired():
                 return 'expired'
             return None if self._offered(config_id, value) else \
-                f'Antigravity no longer offers {value!r} for {config_id}'
+                f'{self.name} no longer offers {value!r} for {config_id}'
 
         def written():
             # the options that agy has when it reads the setting: its answer must hold every one of them
@@ -2231,17 +2327,17 @@ class Host:
                 finish(error=self._failed('expired_sent', 'setting'))
             if error is not None:
                 finish(error=OpError('agent_error', _text(error.get('message') if isinstance(error, dict) else None,
-                                                          'agy refused the setting')))
+                                                          f'{self.prog} refused the setting')))
                 return
             options = _config_result(result, config_id, op['known'] or set())
             if options is None:
-                finish(error=OpError('agent_error', 'agy sent an incomplete answer to the setting.'))
+                finish(error=OpError('agent_error', f'{self.prog} sent an incomplete answer to the setting.'))
                 return
             self.config_options = options
             self.emit({'type': 'config', 'config_options': options})
             current = _current_value(options, config_id)
             if current != value:
-                finish(error=OpError('agent_error', f'agy kept {config_id} at {current!r}.'))
+                finish(error=OpError('agent_error', f'{self.prog} kept {config_id} at {current!r}.'))
                 return
             self.desired[config_id] = value
             if not late:
@@ -2257,7 +2353,7 @@ class Host:
                 self._late_settings += 1
                 finish(error=self._failed('expired_sent', 'setting'))
                 if self._late_settings > MAX_LATE_SETTINGS:
-                    self._end_session(f'agy did not answer {self._late_settings} settings')
+                    self._end_session(f'{self.prog} did not answer {self._late_settings} settings')
                 return
             if self.conn is None or not self.conn.drop_frame(op['frame'], 'expired'):
                 finish(error=self._failed('expired', 'setting'))
@@ -2274,6 +2370,76 @@ class Host:
             raise OpError('invalid', f'The setting is longer than {acp_jsonrpc.PIPE_BUF} bytes.') from None
         except Closed:
             self._open_ops.discard(finish)
+            raise self._failed('gone', 'request') from None
+        op['timer'] = self._after(self.config_timeout, timeout)
+        return PENDING
+
+    def stop_task(self, task_id, auth, reply):
+        """Stop one background command of Claude; the turn goes on (B1788). Only a task that this host lists and that
+        the adapter can stop. It succeeds only when the adapter confirms the stop. A task has one open request at a
+        time, so a late answer never adds up. reply(result=None, error=None) runs once."""
+        self._check_open()
+        task = self.tasks.get(task_id)
+        if self.agent != 'claude' or task is None:
+            raise OpError('stale', 'That task is not running.')
+        if not task['can_stop']:
+            raise OpError('unsupported', f'{self.name} cannot stop this task over a direct connection.')
+        if task_id in self._stopping_tasks:
+            raise OpError('busy', 'That task is already stopping.')
+        op = {'timer': None, 'written': False, 'frame': None, 'deadline': self.mono() + self.config_timeout}
+
+        def settled():
+            if op['timer'] is not None:
+                op['timer'][1] = None
+
+        finish = self._track_op(reply, on_settle=settled)
+
+        def check():
+            if finish not in self._open_ops:
+                return 'its caller stopped waiting'
+            reason = self._write_refusal(auth)
+            if reason:
+                return reason
+            if self.mono() >= op['deadline']:
+                return 'expired'
+            return None if task_id in self.tasks else 'the task ended'
+
+        def written():
+            op['written'] = True
+
+        def dropped(error):
+            self._stopping_tasks.discard(task_id)
+            finish(error=self._not_written(error, 'stop'))
+
+        def answered(result, error):
+            self._stopping_tasks.discard(task_id)
+            if isinstance(error, Closed):
+                finish(error=self._failed('gone', 'stop'))
+            elif error is not None:
+                finish(error=OpError('agent_error', _text(error.get('message') if isinstance(error, dict) else None,
+                                                          f'{self.prog} refused the stop')))
+            elif not isinstance(result, dict) or result.get('stopped') is not True:
+                finish(error=OpError('agent_error', f'{self.name} did not stop this task.'))
+            else:
+                self.say('background task stopped')
+                finish({'stopped': True})
+
+        def timeout():
+            if op['written']:
+                finish(error=self._failed('expired_sent', 'stop'))
+            elif self.conn is None or not self.conn.drop_frame(op['frame'], 'expired'):
+                finish(error=self._failed('expired', 'stop'))
+
+        self._open_ops.add(finish)
+        self._stopping_tasks.add(task_id)
+        try:
+            op['frame'] = self.conn.submit('_session/async_task/stop',
+                                           {'sessionId': self.session_id, 'asyncTaskId': task_id},
+                                           answered, check=check, on_written=written, on_drop=dropped,
+                                           atomic=True, owner=self._owner(auth))
+        except Closed:
+            self._open_ops.discard(finish)
+            self._stopping_tasks.discard(task_id)
             raise self._failed('gone', 'request') from None
         op['timer'] = self._after(self.config_timeout, timeout)
         return PENDING
@@ -2302,15 +2468,27 @@ class Host:
             if not isinstance(request.get('config_id'), str) or not isinstance(request.get('value'), str):
                 raise OpError('invalid', 'set_config needs config_id and value.')
             return self.set_config(request['config_id'], request['value'], client, reply)
+        if op == 'stop_task':
+            self._check_session(request)
+            if not isinstance(request.get('task_id'), str):
+                raise OpError('invalid', 'stop_task needs task_id.')
+            return self.stop_task(request['task_id'], client, reply)
         if op == 'close':
             self._check_session(request)
             self._check_open()
             self._commit(client)
+            if request.get('only_idle') and not self._idle():
+                raise OpError('busy', f'{self.name} is working. Wait until it finishes.')
             self._shutdown = 'close'
             self.cancel('close', INTERNAL)
             self.set_state('closing')
             return {'closing': True}
         raise OpError('invalid', f'Unknown op {op!r}.')
+
+    def _idle(self):
+        """True when a close ends no work: nothing runs or waits for an answer, and no unread line can say otherwise."""
+        return (self.state == 'idle' and not (self.turn or self.pending or self.tasks) and not self.conn.partial
+                and not any(kind in ('agy-out', 'agy-exit') for (kind, _item), _mask in self._unread()))
 
     # socket --------------------------------------------------------------------------------------------------------
     def _accept(self):
@@ -2585,7 +2763,7 @@ class Host:
             reason = 'session ended'
         self.set_state('exited')
         self.emit({'type': 'exited', 'reason': reason})
-        self.say(f'stopped: {reason}' + (f' (agy exit code {code})' if reason == 'agy exited' else ''))
+        self.say(f'stopped: {reason.replace("agy", self.prog)}' + (f' ({self.prog} exit code {code})' if reason == 'agy exited' else ''))
         self._cleanup()
         return 3 if reason in ('agy exited', 'session ended') else 0
 
@@ -2594,7 +2772,9 @@ class Host:
         with self._reap_lock:
             if self.agy is None or self._agy_reaped or getattr(self.agy, 'returncode', None) is not None:
                 return
+            self._note_commands()
             _killpg_retry(self.agy.pid, signal.SIGKILL)
+            claude_acp.kill_commands(self._commands)
 
     def _stop_agy(self):
         """Close agy's stdin (agy exits about 1 s later), then SIGTERM and SIGKILL its process group.
@@ -2603,6 +2783,7 @@ class Host:
         """
         if self.agy is None:
             return
+        self._note_commands()
         if self.conn is not None:
             self.conn.close()
         else:
@@ -2610,7 +2791,7 @@ class Host:
         for sig, grace in ((None, STOP_GRACE), (signal.SIGTERM, KILL_GRACE), (signal.SIGKILL, KILL_GRACE)):
             if sig is not None:
                 if self.conn is not None:
-                    self.conn.abort('agy is being stopped')
+                    self.conn.abort(f'{self.prog} is being stopped')
                 with self._reap_lock:
                     if not self._agy_reaped and getattr(self.agy, 'returncode', None) is None:
                         _killpg_retry(self.agy.pid, sig)
@@ -3027,11 +3208,12 @@ def _acp_agy_argv(agy, *, credential=None, full_auto=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Host one Antigravity tab driven through agy acp.')
+    parser = argparse.ArgumentParser(description='Host one Antigravity or Claude tab driven over ACP.')
     parser.add_argument('--cwd', required=True)
     parser.add_argument('--resume', help='ACP session id (the agy conversation id) to resume')
     parser.add_argument('--config', action='append', help='KEY=VALUE, e.g. model=gemini-4-neon; repeatable')
     parser.add_argument('--pane', default=os.environ.get('TMUX_PANE'))
+    parser.add_argument('--agent', choices=('antigravity', 'claude'), default='antigravity')
     parser.add_argument('--agy', help='agy binary (default: the one Tether finds)')
     parser.add_argument('--credential', choices=('vertex',), default=None,
                         help='Antigravity credential route (default: Google sign-in)')
@@ -3043,7 +3225,16 @@ def main(argv=None):
     parser.add_argument('--server-script', default=str(Path(__file__).resolve().parent / 'server.py'))
     parser.add_argument('--runtime-dir', default=None)
     args = parser.parse_args(argv)
-    agy_argv = _acp_agy_argv(args.agy, credential=args.credential, full_auto=args.full_auto)
+    config = parse_config(args.config)
+    if args.agent == 'claude':
+        agy_argv = claude_acp.argv()
+        if not agy_argv:
+            print(claude_acp.NOT_INSTALLED, file=sys.stderr)
+            return 2
+        if args.full_auto:
+            config['mode'] = claude_acp.FULL_AUTO_MODE
+    else:
+        agy_argv = _acp_agy_argv(args.agy, credential=args.credential, full_auto=args.full_auto)
     if not agy_argv:
         print('agy is not installed.', file=sys.stderr)
         return 2
@@ -3052,12 +3243,11 @@ def main(argv=None):
         import antigravity_provider
         settings_path = str(antigravity_provider.VERTEX_HOME / '.gemini/antigravity-cli/settings.json')
     gate = PeerGate(port=args.port, host=args.tether_host, server_script=args.server_script)
-    config = parse_config(args.config)
     host = None
     try:
         host = Host(cwd=args.cwd, pane=args.pane, agy_argv=agy_argv, gate=gate,
                     runtime_dir=args.runtime_dir or paths.acp_runtime(), resume=args.resume, config=config,
-                    settings=settings_path)
+                    settings=settings_path, agent=args.agent)
         host.install_signals()
         return host.run()
     except BaseException:

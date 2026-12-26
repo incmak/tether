@@ -201,6 +201,17 @@ async function main() {
       } else {
         check(`${at} tab strip has no visible close button`, !stripVisible || (await strip.locator('.tab-close').count()) === 0)
       }
+      // Controls outside rows whose label holds a tab's name: the log gets the form without it.
+      const named = await page.evaluate(() => [...document.querySelectorAll('button,a,select,input,textarea')]
+        .filter(element => !element.closest('li,[data-id],[data-ui-item],.messages') && /Fix login|Docs pass/.test(`${element.getAttribute('aria-label')} ${element.getAttribute('title')}`) && element.checkVisibility())
+        .map(element => [element.getAttribute('aria-label') ?? element.getAttribute('title'), element.getAttribute('data-ui'), element.getAttribute('data-ui-label') ?? element.getAttribute('data-ui-title')]))
+      // The log reads data-ui, else the form from the build (src/uiUsage.ts).
+      check(`${at} a named control outside rows has a form without the name`, named.some(([, , form]) => form === 'Message …')
+        && named.every(([, fixed, form]) => !/Fix login|Docs pass/.test(fixed ?? form ?? 'Fix login')), JSON.stringify(named))
+      if (width === 1280) {
+        const rail = usage().filter(event => event.r === 'Tether').map(event => event.l)
+        check(`${at} logs the rail's fixed labels whole`, ['Home', 'Chats', 'Files', 'Terminals', 'Backlog', 'Reminders'].every(label => rail.includes(label)) && !rail.includes('…'), JSON.stringify(rail))
+      }
       // Open Settings by clicks, then UI usage.
       if (width === 320) {
         await chat.getByRole('button', { name: /^Open sessions/ }).click()

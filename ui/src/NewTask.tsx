@@ -40,16 +40,17 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 interface TaskModel { id: string; label: string }
 // No antigravity key: agy is not installed, or the list came from an older server.
 // antigravity_loading: the server is reading `agy models` for the current sign-in; the list may grow soon.
-type TaskModels = Record<'claude' | 'codex', TaskModel[]> & { antigravity?: TaskModel[]; antigravity_loading?: boolean }
+type TaskModels = Record<'claude' | 'codex', TaskModel[]> & { antigravity?: TaskModel[]; antigravity_loading?: boolean; claude_direct?: boolean }
 // The model list comes from the server (claude aliases, the Codex model cache). Keep the last list for an instant first paint.
 // The Antigravity list belongs to the server's current sign-in, which may have changed: keep only that agy is there.
 const cachedTaskModels = (): TaskModels | null => {
   try {
     const saved = JSON.parse(localStorage.getItem('tether.newTask.models') ?? 'null') as TaskModels | null
-    return saved && { claude: saved.claude, codex: saved.codex, ...(saved.antigravity ? { antigravity: [] } : {}) }
+    return saved && { claude: saved.claude, codex: saved.codex, claude_direct: saved.claude_direct, ...(saved.antigravity ? { antigravity: [] } : {}) }
   } catch { return null }
 }
 const lastModel = (agent: Worker) => { try { return localStorage.getItem(`tether.newTask.model.${agent}`) ?? '' } catch { return '' } }
+const lastDirect = () => { try { return localStorage.getItem('tether.newTask.direct') === '1' } catch { return false } }
 const lastWorker = (): Worker => { try { const saved = localStorage.getItem('tether.newTask.agent'); return saved === 'codex' || saved === 'antigravity' ? saved : 'claude' } catch { return 'claude' } }
 const finePointer = () => typeof matchMedia === 'function' && matchMedia('(pointer: fine)').matches
 
@@ -120,6 +121,9 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
   const lostText = agyLost ? 'Antigravity is not available on this server now. Choose another agent.' : ''
   const worker: Worker = agent === 'shell' ? 'claude' : agent
   const shell = agent === 'shell'
+  // Claude without a terminal screen (server/claude_acp.py). The choice is remembered like the agent and the model.
+  const [directPick, setDirectPick] = useState(lastDirect)
+  const canDirect = kind !== 'session' && agent === 'claude' && !!models?.claude_direct
   const [reviewPick, setReview] = useState<Review>('off')
   const review: Review = reviewPick
   // '' = the agent's own default. A remembered model that left the list falls back to the default.
@@ -157,8 +161,8 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
     const load = (tries: number) => api<TaskModels>('task-models', {}, abort.signal).then(result => {
       setModels(result)
       try {
-        const { claude, codex, antigravity } = result
-        localStorage.setItem('tether.newTask.models', JSON.stringify({ claude, codex, ...(antigravity ? { antigravity: [] } : {}) }))
+        const { claude, codex, antigravity, claude_direct } = result
+        localStorage.setItem('tether.newTask.models', JSON.stringify({ claude, codex, claude_direct, ...(antigravity ? { antigravity: [] } : {}) }))
       } catch { /* private mode */ }
       if (result.antigravity_loading && tries > 0) timer = window.setTimeout(() => load(tries - 1), 2500)
     }).catch(() => { /* keep the cached list; Default always works */ })
@@ -220,7 +224,7 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
     if (file.url) { URL.revokeObjectURL(file.url); urls.current.delete(file.url) }
     setFiles(current => current.filter(item => item !== file))
   }
-  const remember = () => { try { if (!shell) { localStorage.setItem('tether.newTask.agent', worker); localStorage.setItem(`tether.newTask.model.${worker}`, model) } } catch { /* private mode */ } }
+  const remember = () => { try { if (!shell) { localStorage.setItem('tether.newTask.agent', worker); localStorage.setItem(`tether.newTask.model.${worker}`, model); if (canDirect) localStorage.setItem('tether.newTask.direct', directPick ? '1' : '0') } } catch { /* private mode */ } }
 
   /** A stack with no tab: the + and Empty stack. */
   async function emptyStack() {
@@ -290,7 +294,7 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
       const where = branch !== null ? { worktree: branch } : folder !== null ? { cwd: folder } : {}
       const result = await api<{ pane: string; name: string; worktree?: MadeWorktree; launch_notice?: string; warning?: string }>('delegate', {
         session: pane.id, thread: pane.thread, agent: worker, message, context: context && canContext, review: review === 'off' ? false : review,
-        ...(model ? { model } : {}), ...(!task && files.length ? { name: files[0].name } : {}), ...where, ...(kind === 'stack' ? { stack: name.trim() } : {}),
+        ...(model ? { model } : {}), ...(canDirect && directPick ? { channel: 'acp' } : {}), ...(!task && files.length ? { name: files[0].name } : {}), ...where, ...(kind === 'stack' ? { stack: name.trim() } : {}),
       }, abort.signal, undefined, branch !== null ? WORKTREE_TIMEOUT : TAB_START_TIMEOUT)
       remember()
       const warning = [result.launch_notice, result.warning].filter(Boolean).join(' ') || undefined
@@ -372,7 +376,7 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
           </label>}
           {/* The voice status and the mic stay together: when the row wraps, they move to the next row as one. */}
           <span className="task-voice">
-            <span className="composer-status" aria-live="polite" title={source === 'server' ? 'Server voice' : source === 'browser' ? 'Browser voice' : undefined}>{listening ? <><span className="task-rec-word">{source === 'server' ? 'Server voice · ' : 'Browser voice · '}</span>{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</> : transcribing ? 'Converting (server)…' : ''}</span>
+            <span className="composer-status" aria-live="polite" title={source === 'server' ? 'Server voice' : source === 'browser' ? 'Browser voice' : undefined}>{dictation.preparing ? 'Starting the mic…' : listening ? <><span className="task-rec-word">{source === 'server' ? 'Server voice · ' : 'Browser voice · '}</span>{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</> : transcribing ? 'Converting (server)…' : ''}</span>
             {micOk && canRecord && !shell && (transcribing
               ? <button type="button" className="icon-button mic active" aria-label="Stop converting and keep the live text" disabled={pending} onClick={() => dictation.cancelConverting()}><X size={19} /></button>
               : <button type="button" className={`icon-button mic ${listening ? 'active' : ''}`} aria-label={listening ? 'Stop recording' : 'Start voice input'} aria-pressed={listening} aria-keyshortcuts="Alt+V" title={`${listening ? 'Stop recording' : 'Voice input'} (${keyLabel('⌥V')})`} disabled={pending} onClick={() => void dictation.toggle()}>{listening ? <Square size={18} /> : <Mic size={20} />}</button>)}
@@ -396,6 +400,10 @@ export function NewTask({ api, kind = 'tab', pane, session, at, micOk, chime, ma
           <input type="checkbox" role="switch" checked={context && canContext} disabled={!canContext || pending} onChange={event => setContext(event.target.checked)} />
         </label>}
       </div>}
+      {canDirect && <label className="task-switch">
+        <span><strong>Direct connection (pilot)</strong><small>No terminal screen. You can switch in the tab menu.</small></span>
+        <input type="checkbox" role="switch" checked={directPick} disabled={pending} onChange={event => setDirectPick(event.target.checked)} />
+      </label>}
       {(error || lostText || dictation.error) && <p className="error task-error" role="alert">{error || lostText || dictation.error}</p>}
       <button className="primary task-create" disabled={pending || uploading > 0 || agyLost}>
         <span>{createLabel}</span>{pending ? <Spinner size={16} /> : <ArrowUp size={16} />}

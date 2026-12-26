@@ -69,10 +69,12 @@ class TestStoreIsolation(unittest.TestCase):
                     assert ask_bridge.pending.path is None  # only the backend attaches the saved reservations
                     assert paths.ASK_RESERVATIONS == paths.private_file('ask-reservations.json')
                     assert not paths.ASK_RESERVATIONS.is_relative_to(original_home)
+                    assert paths.ENTERED_SENDS == paths.private_file('entered-sends.json')
 
                 result = unittest.FunctionTestCase(test).run()
                 assert result.wasSuccessful(), result.failures + result.errors
             ''', HOME=original_home, TETHER_FRIDAY_DRAFTS=str(Path(original_home) / 'drafts'),
+                           TETHER_ENTERED_SENDS=str(Path(original_home) / 'entered-sends.json'),
                            TETHER_ASK_RESERVATIONS=str(Path(original_home) / 'ask-reservations.json'))
 
     def test_tempdir_under_original_home_is_replaced_even_if_cached(self):

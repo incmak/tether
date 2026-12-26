@@ -20,6 +20,13 @@ def _image_tags(content):
             and isinstance(part.get('text'), str) and (match := IMAGE_TAG.fullmatch(part['text']))}
 
 
+def picture(part):
+    """One Codex picture in Claude's image format, or None."""
+    url = part.get('image_url') if isinstance(part, dict) and part.get('type') == 'input_image' else None
+    data = IMAGE_DATA.match(url) if isinstance(url, str) else None
+    return {'type': 'image', 'source': {'type': 'base64', 'media_type': data[1], 'data': url[data.end():]}} if data else None
+
+
 def copied_pictures(payload):
     """The pictures of a user message, in Claude's image format, when Codex names its own temporary copy instead of the
     file that was sent (0.177.3 writes /tmp/codex-clipboard-ab12.png for an upload, B1631). That path means nothing to
@@ -34,15 +41,8 @@ def copied_pictures(payload):
     if not any(isinstance(part, dict) and part.get('type') == 'input_text' and isinstance(part.get('text'), str)
                and IMAGE_PLACEHOLDER.search(part['text']) for index, part in enumerate(content) if index not in tags):
         return []  # Without a label the message has no text, so the chat would show nothing. Keep the paths.
-    result = []
-    for index in tags:
-        picture = content[index + 1] if index + 1 < len(content) else None
-        url = picture.get('image_url') if isinstance(picture, dict) and picture.get('type') == 'input_image' else None
-        data = IMAGE_DATA.match(url) if isinstance(url, str) else None
-        if not data:
-            return []
-        result.append({'type': 'image', 'source': {'type': 'base64', 'media_type': data[1], 'data': url[data.end():]}})
-    return result
+    pictures = [picture(content[index + 1]) if index + 1 < len(content) else None for index in tags]
+    return pictures if all(pictures) else []
 
 
 def parts(payload):

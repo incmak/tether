@@ -20,12 +20,14 @@ write anything in the backlog folder, so the server cannot prove who made a chan
 and a change undone before observation leaves no trace."""
 import contextlib
 from collections import Counter, defaultdict
+from functools import lru_cache
 import fcntl
 import hashlib
 import json
 import logging
 import os
 import re
+import secrets
 import stat
 import threading
 import time
@@ -884,12 +886,17 @@ def done_ids():
     text = _file_text(_read_file(_path(), 4 * LIMIT + 1))
     if len(text) > LIMIT:
         raise ProjectError(413, f'The backlog is over {LIMIT:,} characters. Shorten {_path()}.')
-    current = _audit_items(text)[0]
     contents = _read_file(archive, ARCHIVE_READ + 1)
     if len(contents) > ARCHIVE_READ:
         raise invalid(f'The backlog archive is over {ARCHIVE_READ:,} bytes. Tether does not read it.')
-    archived = _audit_items(_file_text(contents))[0]
-    return {ident for ident, item in (archived | current).items() if item[2] == 'done'}
+    return set(_done_in(_file_text(contents), text))
+
+
+@lru_cache(maxsize=4)
+def _done_in(archived, current):
+    """The done IDs of the two texts. Every tab list asks, and the texts rarely change (B1735)."""
+    items = _audit_items(archived)[0] | _audit_items(current)[0]
+    return frozenset(ident for ident, item in items.items() if item[2] == 'done')
 
 
 def _pane_hint(kind, block):
@@ -1353,6 +1360,72 @@ def start(query, who, project='', notes=None, pane='', chat=''):
     return _change(change)
 
 
+def claim_send(ref, who, expect):
+    """Claim an item before the app sends it to a chat (B1489). expect: the Doing line the sender saw, or ''. An item
+    that is done, waits, or has another Doing line now is refused, so nothing is sent. Gives the new Doing line, which
+    send_settled needs, and the status lines that it replaced."""
+    who = _one_line(who) or 'someone'
+    pane = PANE_REF.search(who)
+    pane, chats = pane[1] if pane else '', owner_chats(f'- Doing: {who}')
+    made = {'claim': f'- Doing: {who} · send {secrets.token_hex(3)}'}
+
+    def change(lines):
+        try:
+            at = _match(lines, ref, '')
+        except ProjectError as error:  # say what did not happen too
+            raise invalid(f'{error} Nothing was sent.') from None
+        number = ID.search(lines[at])
+        name = f'B{number[1]}' if number else 'This item'
+        details = lines[at + 1:_item_end(lines, at)]
+        doing = _last_status(details, '- Doing:')
+        if (doing or '').strip() != _one_line(expect):
+            now = f'is in progress by {_worker(doing.split(":", 1)[1].strip())}' if doing else 'is no longer in progress'
+            raise invalid(f'{name} changed: it {now}. Nothing was sent. Open Send again.')
+        waiting = _waits_on(lines, at)
+        if waiting:
+            raise invalid(f'{name} waits on {", ".join(waiting)}, which {"is" if len(waiting) == 1 else "are"} not done. '
+                          'Nothing was sent.')
+        made['previous'] = [line for line in details if STATUS.match(line)]
+        _lose(lines, at, pane, chats[-1] if chats else '')
+        _drop_status(lines, at)
+        lines.insert(at + 1, f'  {made["claim"]}')
+        return lines[at]
+    _change(change)
+    return made
+
+
+def send_settled(ref, claim, who='', previous=()):
+    """After claim_send. who: the message was sent, so the Doing line now names the chat that got it. No who: nothing
+    was sent, so the claim goes and the replaced status lines come back. An item whose Doing line is no longer this
+    claim, for example because the new tab already ran start, stays as it is."""
+    who, claim = _one_line(who), _one_line(claim)
+    if not isinstance(previous, (list, tuple)) or len(previous) > 20 or not all(
+            isinstance(line, str) and STATUS.match(line) and '\n' not in line and '\r' not in line for line in previous):
+        raise invalid('Invalid status lines.')
+
+    def change(lines):
+        at = _match(lines, ref, '', need_open=False)
+        end = _item_end(lines, at)
+        doing = _last_status(lines[at + 1:end], '- Doing:')
+        if doing is None or doing.strip() != claim:
+            return lines[at]
+        if who:
+            pane = PANE_REF.search(who)
+            chats = owner_chats(f'- Doing: {who}')
+            _regain(lines, at, pane[1] if pane else '', chats[-1] if chats else '')
+            lines[lines.index(doing, at + 1)] = f'  - Doing: {who}'
+            return lines[at]
+        _drop_doing(lines, at, end)
+        replaced = _last_status(list(previous), '- Doing:')
+        if replaced:  # the record that claim_send added for the owner it replaced
+            lost = f'{LOST} {_doing_owner(replaced.split(":", 1)[1].strip())}'
+            end = _item_end(lines, at)
+            lines[at + 1:end] = [line for line in lines[at + 1:end] if line.strip() != lost]
+        lines[at + 1:at + 1] = previous
+        return lines[at]
+    _change(change)
+
+
 def _claim_id(ref, pane, chat):
     found = ID_QUERY.fullmatch(_one_line(ref))
     if not found:
@@ -1799,8 +1872,21 @@ def _card(lines, at, area, rank, now):
 
 def board_items(now=None):
     """The backlog's items as work board cards, in file order. Reads only: a read never writes the file."""
-    lines = read()['text'].split('\n')
+    global _board
+    text = read()['text']
     now = time.time() if now is None else now
+    key = text, now // 60  # an item done a week ago leaves the board with the next minute
+    saved, cards = _board
+    if saved != key:
+        cards = _board_cards(text.split('\n'), now)
+        _board = key, cards
+    return [dict(card) for card in cards]
+
+
+_board = None, ()  # the last board: ((text, minute), cards)
+
+
+def _board_cards(lines, now):
     area, cards = 'Inbox', []
     for at, line in enumerate(lines):
         heading = HEADING.fullmatch(line)

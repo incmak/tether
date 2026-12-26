@@ -392,13 +392,55 @@ def processes(proc=Path('/proc')):
     out = {}
     for pid in procinfo.pids(proc):
         try:
-            stat = procinfo.read_text(proc / str(pid) / 'stat')
+            stat = procinfo.read_text(f'{proc}/{pid}/stat')
             argv = procinfo.argv(pid, proc)
         except OSError:
             continue
         ppid = int(stat.rsplit(')', 1)[1].split()[1])
         out[pid] = (ppid, [part.decode(errors='replace') for part in argv if part])
     return out
+
+
+class ProcessTable:
+    """The last processes() result, shared by all readers. One scan runs at a time, and no lock is held while it runs:
+    a scan takes seconds on a busy host, and one scan per reader made a queue that browsers gave up on."""
+    FRESH_SECONDS = 3
+    USABLE_SECONDS = 30  # with no recent reader the last table can be hours old: then wait for the running scan
+    WAIT_SECONDS = 8  # less than the 10 s that the browser waits
+
+    def __init__(self):
+        self.procs = None  # only replaced, never changed, so a reader needs no lock
+        self._read_at = 0.0
+        self._scanning = False
+        self._changed = threading.Condition()
+
+    def _younger(self, seconds):
+        return self.procs is not None and time.monotonic() - self._read_at < seconds
+
+    def read(self):
+        with self._changed:
+            if self._younger(self.FRESH_SECONDS):
+                return self.procs
+            if self._scanning:
+                self._changed.wait_for(lambda: self._younger(self.USABLE_SECONDS) or not self._scanning,
+                                       self.WAIT_SECONDS)
+                if not self._younger(self.USABLE_SECONDS):
+                    raise TimeoutError('The process list is not ready.')
+                return self.procs
+            self._scanning = True
+        procs = None
+        try:
+            procs = processes()
+        finally:
+            with self._changed:
+                self._scanning = False
+                if procs is not None:
+                    self.procs, self._read_at = procs, time.monotonic()
+                self._changed.notify_all()
+        return procs
+
+
+PROCESSES = ProcessTable()
 
 
 def running(procs, pane_pids):
@@ -466,9 +508,8 @@ def pane_list(tmux=_tmux):
 
 def runs(now=None, tmux=_tmux, proc=Path('/proc'), codex_home=None):
     """{'today', 'running', 'panes': [{'pane', 'label', 'running'}]}, cached for a few seconds."""
-    clock = time.monotonic()
     with _lock:
-        if _cache['value'] is not None and clock - _cache['at'] < CACHE_SECONDS:
+        if _cache['value'] is not None and time.monotonic() - _cache['at'] < CACHE_SECONDS:
             return _cache['value']
         try:
             panes = pane_list(tmux)
@@ -479,7 +520,7 @@ def runs(now=None, tmux=_tmux, proc=Path('/proc'), codex_home=None):
         value = {'today': today_count(now, codex_home), 'running': total,
                  'panes': [{'pane': pane, 'label': labels.get(pane, pane), 'running': count}
                            for pane, count in sorted(by_pane.items(), key=lambda item: int(item[0][1:]))]}
-        _cache.update(at=clock, value=value)
+        _cache.update(at=time.monotonic(), value=value)  # the age starts when the work ends
         return value
 
 

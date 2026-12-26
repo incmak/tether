@@ -453,6 +453,14 @@ def _stop_group(process):
             pass
 
 
+def _may_overlap(first, second):
+    """True unless the two monitors started in separate spans. A process starts between its call and its result."""
+    times = (first['started'], first.get('reported'), second['started'], second.get('reported'))
+    if None in times:
+        return True
+    return times[0] <= times[3] + 1 and times[2] <= times[1] + 1
+
+
 def stop_task(config, identifier, *, notify, check_identity):
     """Bind a native task ID to a process in the selected conversation before writing or signaling."""
     import claude_hooks
@@ -479,9 +487,7 @@ def stop_task(config, identifier, *, notify, check_identity):
         output = _task_output(config, task)
         started = task['started']
         if task['kind'] == 'monitor' and started is not None:
-            window = task_process.START_BEFORE + task_process.START_AFTER
-            if any(other['command'] == task['command'] and (other['started'] is None or
-                   abs(other['started'] - started) <= window)
+            if any(other['command'] == task['command'] and _may_overlap(other, task)
                    for key, other in state['tasks'].items() if key != identifier and other['kind'] == 'monitor'):
                 raise ValueError('Could not distinguish this monitor from one with the same command.')
             if any(other.get('command') == task['command'] for other in state['pending'].values()):

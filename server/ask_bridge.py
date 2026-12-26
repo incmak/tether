@@ -19,11 +19,13 @@ import unicodedata
 
 import auth
 import claude_hooks
+import file_cache
 import paths
 import procinfo
 
 HOOK_PATH = '/mobile/api/ask-hook'
 ANSWER_PATH = '/mobile/api/ask-answer'
+DIRECT_ENV = 'TETHER_CLAUDE_DIRECT'  # Claude in a direct tab: the tab's host asks the user, so this hook must not hold it
 HOOK_TIMEOUT = 43200
 MAX_WAIT = HOOK_TIMEOUT - 60
 # A held hook can ride out a server stall (10.5 s observed in B546). Stay well under auth.HOOK_WINDOW (30 s).
@@ -50,12 +52,16 @@ TOKEN = re.compile(r'[a-zA-Z0-9_-]{20,100}')
 LOG = logging.getLogger(__name__)
 
 
+def _install_file(path):
+    return json.loads(path.read_text())
+
+
 def install_settings():
     target = Path(os.environ.get('TETHER_INSTALL_STATE') or paths.HOME / '.config/tether/install.json')
     try:
-        saved = json.loads(target.read_text())
+        saved = file_cache.read(target, _install_file)
         options = saved.get('options') if isinstance(saved, dict) else None
-        return options if isinstance(options, dict) else {}
+        return dict(options) if isinstance(options, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -566,6 +572,11 @@ class Pending:
                 return
         raise HoldEpochChanged(missing=required and 'holdEpoch' not in body)
 
+    def main_holds(self, pane):
+        """States of the main agent's live holds on this pane. The caller holds the record lock."""
+        return [item['state'] for item in self.records.values()
+                if item['state'] != 'retired' and item['identity'][0] == pane and item['agent'] is None]
+
     def advance_hold(self, item):
         # Use the same main-agent rule as screen_reply. The caller holds the record lock.
         if item['agent'] is None:
@@ -860,8 +871,10 @@ class Pending:
         if not self.lock.acquire(blocking=False):
             raise RuntimeError('Tether could not check the pending prompt. Try again.')
         try:
-            now = self.clock()
-            return any(item['identity'] == identity(entry) and item['state'] == 'pending' and item['expires'] > now
+            now = self.monotonic()  # the clock of 'expires'
+            # 'restored': a prompt that was open when the backend restarted.
+            return any(item['identity'] == identity(entry) and item['state'] in ('pending', 'restored')
+                       and item['expires'] > now
                        for item in self.records.values())
         finally:
             self.lock.release()
@@ -871,6 +884,25 @@ class Pending:
 # imports this module keeps an empty store in memory and never reads or writes the file.
 pending = Pending()
 _reserved_panes = ContextVar('ask_bridge_reserved_panes', default=frozenset())
+
+
+def wait_applied(entry, ready, timeout=2.0, sleep=time.sleep, clock=time.monotonic):
+    """Hold a message while Claude applies a card answer (B1739). The send still makes its own check."""
+    if entry.get('agent') != 'claude':
+        return
+    store, deadline, applying = pending, clock() + timeout, False
+    while True:  # read the holds only: a reservation here would refuse another write to this pane
+        dead = store.dead_processes(entry)
+        with store.lock:
+            store.prune(dead)
+            holds = store.main_holds(entry['id'])
+        if 'pending' in holds or clock() >= deadline:
+            return
+        # The hold ends before Claude redraws, so after one the screen must show the input box too.
+        if not holds and (not applying or ready(entry)):
+            return
+        applying = applying or bool(holds)
+        sleep(.1)
 
 
 @contextmanager
@@ -888,8 +920,7 @@ def screen_reply(entry, *, possible_claude=False):
     dead = store.dead_processes(entry)
     with store.lock:
         store.prune(dead)
-        holds = [item['state'] for item in store.records.values()
-                 if item['state'] != 'retired' and item['identity'][0] == pane and item['agent'] is None]
+        holds = store.main_holds(pane)
         if pane in store.screen_actions or holds:
             # With no card left to answer, wait for the hook to finish and the screen to settle.
             raise ScreenReplyBlocked(applying=bool(holds) and 'pending' not in holds)
@@ -1107,7 +1138,7 @@ def hook_decision(decision, kind, tool, data, suggestions, agent_id=None):
 def hook(data, request=None, wait=time.sleep, clock=time.monotonic):
     """Return a validated decision only after the server confirms retirement."""
     try:
-        if not isinstance(data, dict) or data.get('hook_event_name') != 'PermissionRequest':
+        if os.environ.get(DIRECT_ENV) or not isinstance(data, dict) or data.get('hook_event_name') != 'PermissionRequest':
             return None
         tool, original = data.get('tool_name'), data.get('tool_input')
         if not bounded_text(tool, 300) or not isinstance(original, dict):

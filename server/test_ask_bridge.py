@@ -660,6 +660,26 @@ class StoreTests(unittest.TestCase):
             self.settle_hooks(ENTRY)
             self.assertIs(bridge.overlay(ENTRY, fallback), fallback)
 
+    def test_message_waits_while_the_hook_applies_an_answer_but_not_for_an_open_card(self):
+        self.register()
+        naps = []
+        with patch.object(bridge, 'pending', self.store):
+            bridge.wait_applied(ENTRY, Mock(), sleep=naps.append)
+            self.assertEqual(naps, [])  # the card is open: the send is refused at once
+            self.store.records[next(iter(self.store.records))]['state'] = 'closing'
+
+            def nap(seconds):
+                naps.append(seconds)
+                if len(naps) == 3:
+                    self.settle_hooks(ENTRY)
+
+            ready = Mock(side_effect=[False, True])  # one frame still shows the answered question
+            bridge.wait_applied(ENTRY, ready, sleep=nap)
+            self.assertEqual(len(naps), 4)
+            self.assertEqual(ready.call_count, 2)
+            with bridge.screen_reply(ENTRY):
+                pass
+
     def test_status_cache_does_not_retain_bridge_payloads(self):
         status = {'state': 'Input needed', 'attention': {'askBridge': self.register()}}
         with patch.object(server, 'STATUS_CACHE', {}), patch.object(server, 'live_status', return_value=status), \

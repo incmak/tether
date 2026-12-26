@@ -92,16 +92,25 @@ def guard_subprocess(test):
 def isolate_notice_monitor(test):
     guard_subprocess(test)
     test.enterContext(patch.object(server.helper_tabs, 'read_panes', return_value={}))
+    test.enterContext(patch.object(server, 'listing_watches', return_value={}))
     # Keep the monitor loop real. Other observers can read or write panes,
     # start background jobs, or change shared state between tests.
     for observer in (
         server.NOTIFIER, server.auto_merge, server.attention.STORE, server.coordinator.FEED,
+        server.stall_watch.WATCH, server.collision_radar.RADAR,
+        server.verification_receipts.NOT_CHECKED,
         server.tab_brief.BRIEFER, server.WORK_WATCHER, server.activity_time.STORE, server.work_jira.MOVER,
         server.work_feeds.POLLER, server.HELPER_CLOSER, server.UPKEEP,
     ):
         test.enterContext(patch.object(observer, 'observe'))
     test.enterContext(patch.object(server.attention.STORE, 'digest_due', return_value=None))
     test.enterContext(patch.object(server.activity_time.STORE, 'maybe_publish'))
+
+
+def parent_send():
+    """An owner agent's send to worker %13, as agent_tabs delivers it (B1405)."""
+    with review_links.agent_delivery('%13', worker_thread=WORKER_THREAD):
+        pass
 
 
 class ReviewLocationTests(unittest.TestCase):
@@ -5959,7 +5968,7 @@ class ReviewLinksTests(unittest.TestCase):
         rows += [dict(cap=True, worker='%13', worker_thread=WORKER_THREAD, name='Live', parent_send_at=900),
                  dict(cap=True, worker='%13', worker_thread=None, name='Saved', saved_at=990)]
         self.file.write_text(json.dumps(rows))
-        review_links.mark_parent_send('%13', worker_thread=WORKER_THREAD)
+        parent_send()
         caps = {row['name']: row for row in self.rows() if row.get('cap')}
         self.assertEqual(caps['Live']['parent_send_at'], 1000)
         self.assertNotIn('parent_send_at', caps['Saved'])
@@ -5984,7 +5993,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.file.write_text(json.dumps(self.legacy_pair(dict(rounds=3), dict(empty_rounds=2))))
         self.observe(elapsed=0)
         self.clock.return_value = 1001
-        review_links.mark_parent_send('%13', worker_thread=WORKER_THREAD)
+        parent_send()
         for source in (('user', 1002, 1004), ('user', 1001 + review_links.AGENT_PROMPT_TTL - 1, 1700)):
             with self.subTest(source=source):
                 self.turn_source = Mock(return_value=source)
@@ -6162,7 +6171,7 @@ class ReviewLinksTests(unittest.TestCase):
                     self.observe(elapsed=1, **{'%13': 'Working'})
                 self.clock.return_value = 1002
                 if evidence in ('stamp', 'both'):
-                    review_links.mark_parent_send('%13', worker_thread=WORKER_THREAD)
+                    parent_send()
                 if evidence in ('marker', 'both'):
                     review_links.agent_prompt('%13', worker_thread=WORKER_THREAD)
                 if evidence == 'flag':
@@ -6223,7 +6232,7 @@ class ReviewLinksTests(unittest.TestCase):
                 self.turn_source = Mock(return_value=('background', None, None))
                 self.observe(elapsed=0, **{'%13': 'Idle'})
                 self.clock.return_value = 1002
-                review_links.mark_parent_send('%13', worker_thread=WORKER_THREAD)
+                parent_send()
                 if marker is not None:
                     self.clock.return_value = marker
                     review_links.agent_prompt('%13', worker_thread=WORKER_THREAD)
@@ -6264,7 +6273,7 @@ class ReviewLinksTests(unittest.TestCase):
         earlier_turn = ('user', 1003, earlier_end)
 
         def read_after_parent_send(_worker):
-            review_links.mark_parent_send('%13', worker_thread=WORKER_THREAD)
+            parent_send()
             self.clock.return_value = earlier_end + 1
             self.turn_source.side_effect = None
             return earlier_turn
@@ -8313,6 +8322,24 @@ class ReviewLinksTests(unittest.TestCase):
             self.observe(**{'%13': 'Idle'})
         self.assertEqual(self.send.call_count, count)
         self.assertTrue(self.links()[0]['paused'])
+
+    def test_agent_prompt_stamped_mid_tick_still_prevents_live_cap_reset(self):
+        # B1405: an agent send that stamps the cap while observe() is reading the turn must not reset the live cap.
+        self.turn_source = Mock(return_value='user')
+        self.fail_to_limit()
+        self.request_review()  # the ask turn
+        count = self.send.call_count
+        self.observe(**{'%13': 'Working'})
+
+        def turn_with_mid_tick_agent(_worker):
+            review_links.agent_prompt('%13', worker_thread=self.worker['thread'])
+            return 'user'
+
+        self.turn_source = Mock(side_effect=turn_with_mid_tick_agent)
+        self.observe(**{'%13': 'Idle'})
+        self.assertEqual(self.send.call_count, count)
+        self.assertTrue(self.links()[0]['paused'])
+        self.assertEqual(self.links()[0]['rounds'], review_links.MAX_ROUNDS)
 
     def test_limit_reached_during_maks_turn_counts_only_that_turn(self):
         # Mak starts a new task at two failed rounds; the third failed review lands during that turn.
@@ -17281,6 +17308,151 @@ class CapAlertGrantTextTests(unittest.TestCase):
                     self.assertIsNotNone(alert)
                     self.assertEqual('Allow 2 more rounds' in alert[1], accepted)
                     self.assertIn('restart reviews', alert[1])
+
+
+class WorkerReviewsTests(unittest.TestCase):
+    def test_worker_reviews_returns_read_only_snapshots_filtered_by_threads(self):
+        rows = [
+            {
+                'cap': True,
+                'worker': '%10',
+                'worker_thread': 'w-thread',
+                'paused': True,
+                'escalate': 'stuck',
+                'counts': {'%11:r-thread': {'rounds': 2, 'empty_rounds': 1}},
+            },
+            {
+                'worker': '%10',
+                'worker_thread': 'w-thread',
+                'reviewer': '%11',
+                'reviewer_thread': 'r-thread',
+                'agent': 'codex',
+                'name': 'rev-codex',
+                'held': False,
+                'awaiting': True,
+                'stalled': 'abcd1234',
+                'stalled_preview': 'no reply',
+                'approved_commit': 'a' * 40,
+                'approved_at': 123.5,
+                'review_commit': 'b' * 40,
+                'delivery_error': {'pane': '%11', 'message': 'busy'},
+            },
+            {
+                'worker': '%10',
+                'worker_thread': 'old-thread',
+                'reviewer': '%12',
+                'reviewer_thread': 'other-thread',
+                'agent': 'claude',
+                'name': 'stale-link',
+            },
+        ]
+        with patch.object(review_links, '_read', return_value=rows):
+            all_links = review_links.worker_reviews()
+            self.assertEqual(len(all_links['%10']), 2)
+            filtered = review_links.worker_reviews({'%10': 'w-thread', '%11': 'r-thread', '%12': 'other-thread'})
+        self.assertEqual(list(filtered.keys()), ['%10'])
+        self.assertEqual(len(filtered['%10']), 1)
+        snap = filtered['%10'][0]
+        self.assertEqual(snap['worker'], '%10')
+        self.assertEqual(snap['reviewer'], '%11')
+        self.assertEqual(snap['agent'], 'codex')
+        self.assertEqual(snap['name'], 'rev-codex')
+        self.assertTrue(snap['paused'])
+        self.assertFalse(snap['held'])
+        self.assertTrue(snap['awaiting'])
+        self.assertEqual(snap['stalled'], 'abcd1234')
+        self.assertEqual(snap['stalled_preview'], 'no reply')
+        self.assertEqual(snap['approved_commit'], 'a' * 40)
+        self.assertEqual(snap['approved_at'], 123.5)
+        self.assertEqual(snap['review_commit'], 'b' * 40)
+        self.assertEqual(snap['rounds'], 2)
+        self.assertEqual(snap['rounds_failed'], 2)
+        self.assertEqual(snap['empty_rounds'], 1)
+        self.assertEqual(snap['round_limit'], review_links.MAX_ROUNDS)
+        self.assertTrue(snap['escalated'])
+        self.assertEqual(snap['delivery_error'], 'busy')
+        self.assertIsNone(snap['pause_reason'])
+
+    def test_worker_reviews_checks_worker_thread_when_reviewer_closed(self):
+        rows = [
+            {
+                'worker': '%10',
+                'worker_thread': 'w-thread',
+                'reviewer': '%99',
+                'reviewer_thread': 'closed-thread',
+                'agent': 'codex',
+                'name': 'closed-matching',
+            },
+            {
+                'worker': '%10',
+                'worker_thread': 'stale-w-thread',
+                'reviewer': '%98',
+                'reviewer_thread': 'closed-thread-2',
+                'agent': 'claude',
+                'name': 'closed-stale',
+            },
+            {
+                'worker': '%10',
+                'worker_thread': None,
+                'reviewer': '%97',
+                'reviewer_thread': 'closed-thread-3',
+                'agent': 'antigravity',
+                'name': 'closed-unbound',
+            },
+        ]
+        with patch.object(review_links, '_read', return_value=rows):
+            filtered = review_links.worker_reviews({'%10': 'w-thread'})
+        names = [item['name'] for item in filtered['%10']]
+        self.assertEqual(names, ['closed-matching', 'closed-unbound'])
+
+    def test_worker_reviews_round_limit_and_pause_reason(self):
+        rows = [
+            {
+                'cap': True,
+                'worker': '%10',
+                'worker_thread': 'w-thread',
+                'mak_grants': 1,
+                'limit': 5,
+                'unreadable': True,
+                'counts': {'%11:r-thread': {'rounds': 0, 'empty_rounds': 2}},
+            },
+            {
+                'worker': '%10',
+                'worker_thread': 'w-thread',
+                'reviewer': '%11',
+                'reviewer_thread': 'r-thread',
+                'agent': 'codex',
+                'name': 'rev-granted',
+            },
+            {
+                'cap': True,
+                'worker': '%20',
+                'worker_thread': 'w2',
+                'paused': True,
+                'paused_reason': 'manual_hold',
+            },
+            {
+                'worker': '%20',
+                'worker_thread': 'w2',
+                'reviewer': '%21',
+                'reviewer_thread': 'r2',
+                'agent': 'claude',
+                'name': 'rev-paused',
+            },
+        ]
+        with patch.object(review_links, '_read', return_value=rows):
+            grouped = review_links.worker_reviews()
+        granted = grouped['%10'][0]
+        self.assertEqual(granted['rounds'], 0)
+        self.assertEqual(granted['rounds_failed'], 0)
+        self.assertEqual(granted['empty_rounds'], 2)
+        self.assertEqual(granted['round_limit'], 5)
+        self.assertTrue(granted['paused'])
+        self.assertEqual(granted['pause_reason'], 'unreadable')
+
+        paused = grouped['%20'][0]
+        self.assertTrue(paused['paused'])
+        self.assertEqual(paused['pause_reason'], 'manual_hold')
 
 
 if __name__ == '__main__':

@@ -88,6 +88,10 @@ class BackgroundCloseGuardTests(unittest.TestCase):
         self.assertEqual(helper_close.close_bucket(status, self.entry), 'idle')
         self.assertIs(helper_close.is_quiet(status, self.entry), True)
 
+    def test_background_tasks_footer_label_holds_the_tab(self):
+        status = {'tasks': ['2 background tasks', '↓ to manage']}  # B1707: a shell and an agent run
+        self.assertEqual(helper_close.background_work_hold(status), 'background')
+
     def test_unreadable_registry_fails_closed_at_status_and_discovery(self):
         for bad in (None, '{not json', '[]', '123'):
             with self.subTest(bad=bad):

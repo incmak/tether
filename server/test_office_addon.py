@@ -729,11 +729,11 @@ class OfficeTests(unittest.TestCase):
                     self.assertEqual(handler.headers.get('Tailscale-User-Login'), 'owner@test.invalid')
 
     def test_editor_origin_listener_start(self):
-        with mock.patch.object(server, 'ThreadingHTTPServer') as bind:
+        with mock.patch.object(server, 'TetherHTTPServer') as bind:
             self.assertIsNone(server.start_office_origin('127.0.0.1'))
             bind.assert_not_called()
         self.enable()
-        with mock.patch.object(server, 'ThreadingHTTPServer', side_effect=OSError('busy')) as bind, \
+        with mock.patch.object(server, 'TetherHTTPServer', side_effect=OSError('busy')) as bind, \
                 self.assertLogs(server.__name__, level='WARNING'):
             self.assertIsNone(server.start_office_origin('127.0.0.1'))
             bind.assert_called_once_with(('127.0.0.1', self.config['editor_port']), server.OfficeOriginHandler)

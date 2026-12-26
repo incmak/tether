@@ -15,9 +15,9 @@ RENAMED = FOLDER.with_name('antigravity_1.6.1_approval')
 SAME_ROW = [FOLDER.with_name(f'antigravity_{version}_approval') for version in ('1.6.2', '1.6.3', '1.6.4')]
 FLAG = '⚑ 1 needs you · alt+[ agents'
 STATUS = 'auto · Gemini 4 Neon · medium'
-# The MCP, URL and 2-row command choosers get Approve from the transcript, not from the screen alone.
+# The command, MCP and URL choosers get Approve from the transcript, not from the screen alone (B1382).
 REJECT = {'create': 2, 'edit': 2, 'access': 2, 'command_four': 4, 'command_short': 2, 'mcp': 4, 'url': 4}
-FROM_SCREEN = ('create', 'edit', 'access', 'command_four')
+FROM_SCREEN = ('create', 'edit', 'access')
 
 
 def screen(name, folder=FOLDER):
@@ -47,18 +47,18 @@ class NeedsYouRowTests(unittest.TestCase):
 
     def test_each_model_name_from_1_6_1_is_known_and_no_other(self):
         text = screen('command_four_85', RENAMED)
-        self.assertEqual(card(text)['answers']['approve'], 1)
+        self.assertTrue(card(text)['actionable'])
         for model, approve in (('Hydrogen', 1), ('Carbon', 1), ('Neon', 1), ('Helium', 1), ('Argon', None),
                                ('5 Neon', None), ('Neon 4', None), ('', None)):
             with self.subTest(model=model):
                 status = f'Gemini {model} · low · {FLAG}'
                 row = 'esc to cancel' + status.rjust(85 - len('esc to cancel'))
-                self.assertEqual(card(last_row(text, row))['answers']['approve'], approve)
+                self.assertIs(card(last_row(text, row))['actionable'], bool(approve))
 
     def test_a_narrow_pane_cuts_the_hint(self):
-        for width, approve in ((43, 1), (42, 1), (30, 1), (28, None)):
+        for width, approve in ((43, 1), (42, 1), (30, None), (28, None)):
             with self.subTest(width=width):
-                self.assertEqual(card(screen(f'command_four_{width}'))['answers']['approve'], approve)
+                self.assertIs(card(screen(f'command_four_{width}'))['actionable'], bool(approve))
 
     def test_any_other_last_row_refuses(self):
         def edge(text, width=120):
@@ -74,17 +74,17 @@ class NeedsYouRowTests(unittest.TestCase):
             'short of the edge': edge(f'{STATUS} · {FLAG}', 119),
             'no hint': f'{STATUS} · {FLAG}'.rjust(120),
         }
-        for name in FROM_SCREEN:
+        for name in (*FROM_SCREEN, 'command_four'):
             text = screen(f'{name}_120')
-            self.assertEqual(card(last_row(text, edge(FLAG)))['answers']['approve'], 1)  # the control
+            self.assertTrue(card(last_row(text, edge(FLAG)))['actionable'])  # the control
             for change, row in wide.items():
                 with self.subTest(name=name, change=change):
-                    self.assertIsNone(card(last_row(text, row))['answers']['approve'])
+                    self.assertFalse(card(last_row(text, row))['actionable'])
         narrow = screen('command_four_42')
         for change, row in {'shorter cut': 'esc to canc   ' + FLAG, 'other words': 'y allow all!  ' + FLAG}.items():
             with self.subTest(change=change):
                 self.assertEqual(len(row), 42)
-                self.assertIsNone(card(last_row(narrow, row))['answers']['approve'])
+                self.assertFalse(card(last_row(narrow, row))['actionable'])
 
     def test_the_slash_menu_and_composer_do_not_take_it(self):
         row = 'esc to cancel' + f'{STATUS} · {FLAG}'.rjust(107)

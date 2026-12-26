@@ -14,7 +14,7 @@ import {
   Mic, Minimize2, MoreVertical, OctagonX, Radio, RotateCw, Square, Trash2,
   Volume2, VolumeX, X,
 } from 'lucide-react'
-import { ApiError, errorText, noResponse } from './api'
+import { ApiError, errorText, NO_ANSWER, noResponse } from './api'
 import type { Api, Approval, Choice, GroupInfo, Pane } from './api'
 import { askAction } from './attention'
 import { parseBacklog } from './backlogItems'
@@ -406,7 +406,8 @@ function usePoll<T>(api: Api, path: string | null, every: number) {
         data => { if (live) setValue({ data, at: Date.now(), error: '', offline: false, path }) },
         (error: unknown) => {
           if (live && !control.signal.aborted) {
-            setValue(old => ({ ...old, error: errorText(error), offline: noResponse(error), path }))
+            const text = errorText(error)
+            setValue(old => ({ ...old, error: text, offline: text === NO_ANSWER, path }))
           }
         },
       ).finally(() => { if (live) timer = setTimeout(run, every) })
@@ -2907,6 +2908,9 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
                 model={model}
                 projectName={activeProject.name}
                 scopeBayId={scopeBayId}
+                sweep={factoryPoll.data?.sweep}
+                collisions={factoryPoll.data?.collisions}
+                stalls={factoryPoll.data?.stalls}
                 now={now}
                 hasFilters={hasAnyFilter}
                 onClearBayScope={() => setScopeBayId(null)}
@@ -2952,6 +2956,8 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
                 model={model}
                 projectName={activeProject.name}
                 sweep={factoryPoll.data?.sweep}
+                collisions={factoryPoll.data?.collisions}
+                stalls={factoryPoll.data?.stalls}
                 moved={moved}
                 now={now}
                 hasFilters={hasAnyFilter}
@@ -3093,7 +3099,7 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
             <span className="ff-voice-bar-msg">
               {offlineRecording
                 ? `Recording offline draft · ${offlineSeconds}s`
-                : dictation.listening
+                : dictation.preparing ? 'Starting the mic…' : dictation.listening
                   ? `Listening (${dictation.source === 'server' ? 'server' : 'browser'}) · ${dictation.seconds}s`
                   : isConverting
                     ? 'Converting recording…'
@@ -3264,7 +3270,6 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
       {activeModal?.kind === 'handled' && <HandledModal
         api={api}
         laterTasks={model?.laterTasks ?? []}
-        projects={model?.projects.map(p => ({ id: p.id, name: p.name }))}
         onOpenPane={pane => { onOpen(pane); closeFactory() }}
         onRefresh={triggerRefresh}
         onToast={msg => showToast(msg)}

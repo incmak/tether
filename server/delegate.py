@@ -219,8 +219,12 @@ def validate(body, entries, models=None):
     if channel is not None:
         if channel not in ('tui', 'acp'):
             raise ValueError('Choose tui or acp for channel.')
-        if channel == 'acp' and agent != 'antigravity':
-            raise ValueError('The acp channel is only supported for Antigravity.')
+        if channel == 'acp' and agent == 'codex':
+            raise ValueError('The acp channel is only supported for Claude and Antigravity.')
+        if channel == 'acp' and agent == 'claude':
+            import claude_acp
+            if why := claude_acp.refusal():
+                raise ValueError(why)
     _check_effort(agent, body.get('model'), body.get('effort'))
     review = normalize_review(body.get('review', False))
     if 'signin' in body:
@@ -516,16 +520,16 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
                    or (agent == 'antigravity' and credential == antigravity_provider.VERTEX)):
         raise ValueError('Vertex AI test tabs cannot join review links.')
     _check_launch_model(agent, body.get('model'), credential, entries=entries, run=run)
-    acp = agent == 'antigravity' and body.get('channel') == 'acp'
+    acp = agent in ('claude', 'antigravity') and body.get('channel') == 'acp'
     if acp:
         import agy_acp
         if credential not in (None, antigravity_provider.VERTEX):
             raise ValueError(agy_acp.UNSUPPORTED_CREDENTIAL)
-        agy_acp.require_trusted(folder, credential=credential)
+        agy_acp.require_trusted(folder, credential=credential, agent=agent)
         start_deadline = (deadline if deadline is not None
                           else time.monotonic() + agy_acp.START_READY_TIMEOUT + agy_acp.START_PROMPT_TIMEOUT)
         if start_deadline - time.monotonic() <= 0:
-            raise agy_acp.HostError('Antigravity ACP start timed out before launching the host.')
+            raise agy_acp.HostError(f'{agy_acp.start_name(agent)} start timed out before launching the host.')
     role = ROLES.get(body.get('role'))
     name = (name if name else body['name'].strip() if 'name' in body else
             f'{role[0]}: {source_title(entry)}'[:40] if role else
@@ -569,35 +573,37 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         import agy_acp
         start_head = review_scope.head(folder) if review == 'source' else None
         agy_acp.record_project_revision(pane, run=run)
-        want_full_auto = agy_full_auto()
-        sandbox = terminal_input._sandbox_decision(credential, want_full_auto)
-        acp_full_auto = want_full_auto and sandbox['mode'] == 'auto'
-        fallback_notice = antigravity_provider.default_fallback_notice(sandbox)
+        acp_full_auto, fallback_notice = False, None  # Claude starts in the mode its own settings give, as in a terminal
+        if agent == 'antigravity':
+            want_full_auto = agy_full_auto()
+            sandbox = terminal_input._sandbox_decision(credential, want_full_auto)
+            acp_full_auto = want_full_auto and sandbox['mode'] == 'auto'
+            fallback_notice = antigravity_provider.default_fallback_notice(sandbox)
         if fallback_notice:
             run([paths.TMUX, 'set-option', '-p', '-t', pane, '@agy_launch_notice', fallback_notice],
                 check=False, capture_output=True, timeout=5)
         command = agy_acp.host_command(
             folder, pane=pane, model=body.get('model'), effort=effort,
-            full_auto=acp_full_auto, credential=credential,
+            full_auto=acp_full_auto, credential=credential, agent=agent,
         )
         try:
             ready_budget = min(agy_acp.START_READY_TIMEOUT, start_deadline - time.monotonic())
             if ready_budget <= 0:
-                raise agy_acp.HostError('Antigravity ACP start timed out before launching the host.')
+                raise agy_acp.HostError(f'{agy_acp.start_name(agent)} start timed out before launching the host.')
             run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
             run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'], check=True, capture_output=True, timeout=5)
             ready_budget = min(agy_acp.START_READY_TIMEOUT, start_deadline - time.monotonic())
             if ready_budget <= 0:
-                raise agy_acp.HostError('Antigravity ACP start timed out while waiting for readiness.')
-            sess = agy_acp.wait_ready(pane, timeout=ready_budget, run=run)
+                raise agy_acp.HostError(f'{agy_acp.start_name(agent)} start timed out while waiting for readiness.')
+            sess = agy_acp.wait_ready(pane, timeout=ready_budget, run=run, agent=agent)
             prompt_budget = min(agy_acp.START_PROMPT_TIMEOUT, start_deadline - time.monotonic())
             if prompt_budget <= 0:
-                raise agy_acp.HostError('Antigravity ACP start timed out before sending the initial prompt.')
+                raise agy_acp.HostError(f'{agy_acp.start_name(agent)} start timed out before sending the initial prompt.')
             snap = sess.snapshot()
             reply = sess.call('prompt', timeout=prompt_budget, session=snap['session_id'], text=prompt)
             if not isinstance(reply, dict) or reply.get('ok') is not True:
                 raise RuntimeError((reply.get('error') if isinstance(reply, dict) else None)
-                                   or 'Could not send initial prompt to Antigravity ACP host.')
+                                   or f'Could not send initial prompt to {agy_acp.start_name(agent)} host.')
             if review == 'new':
                 review_links.add(worker=entry['id'], reviewer=pane, reviewer_thread=snap['session_id'],
                                  name=source_title(entry), agent=entry['agent'], seen_working=True,

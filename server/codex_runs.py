@@ -300,10 +300,13 @@ def get(handler, choose):
     if config.get('pane_pid') is not None:
         pid = int(config['pane_pid'])
         with _lock:
-            now = time.time()
-            cached = _fresh(pid, now)
-            runs = (copy.deepcopy(cached['answer']) if cached else
-                    runs_for_pane(pid, codex_level.processes(), now=now))
+            cached = _fresh(pid, time.time())
+            runs = copy.deepcopy(cached['answer']) if cached else None
+        if runs is None:
+            codex_level.PROCESSES.read()  # can scan /proc for seconds: never under _lock
+            with _lock:
+                # Take the newest table here. An older one could end a run that a newer one already showed.
+                runs = runs_for_pane(pid, codex_level.PROCESSES.procs, now=time.time())
     handler.respond(200, {'pane': config['id'],
                           'running': sum(run['state'] in ('starting', 'running', 'stalled') for run in runs),
                           'runs': runs})

@@ -1640,7 +1640,15 @@ cwd = "worker"
                 'claude_stream_spinner', 'claude_stream_no_spinner')
             # B695's live 2.1.337 idle captures end with '⏸ manual mode on', which Sleep does not know yet (B1010):
             # it must refuse them, never read them as Idle.
-            manual_mode = source == 'claude_2.1.337_screen_keys' and file.stem.startswith('idle')
+            # B1707's 2.1.358 idle captures are in manual mode too, with background tasks running.
+            # B1699's Codex captures are in Plan mode, which Sleep refuses: Wake would leave it.
+            manual_mode = ((source in ('claude_2.1.337_screen_keys', 'claude_2.1.358_background_tasks')
+                            or source.endswith('_plan_mode') and source.startswith('codex'))
+                           and file.stem.startswith('idle')
+                           # B1701's 2.1.358 captures are all in manual mode or shell mode.
+                           or source == 'claude_2.1.358_mode_notices'
+                           # B1727's captures have background agents running, or the agent list has the keys.
+                           or source == 'claude_2.1.358_more_agents')
             facts = None
             if source == 'claude_2.1.337_modes':
                 # B722's mode captures. Sleep refuses manual mode (B1010: Wake would resume in the settings default
@@ -3635,6 +3643,7 @@ class SleepReadTests(unittest.TestCase):
             return [after]
 
         with patch.object(server, 'sessions', side_effect=entries), \
+                patch.object(server, 'SESSIONS_LATEST', [0, []]), \
                 patch.object(server, 'discover', side_effect=locked_entries) as discover, \
                 patch.object(server, 'agent_folder', return_value=str(self.root)), \
                 patch.object(server, 'live_status', return_value={'state': 'Idle'}), patch.object(server, 'capture'), \
@@ -3664,6 +3673,7 @@ class SleepReadTests(unittest.TestCase):
             return [entry]
 
         with patch.object(server, 'SESSIONS_CACHE', [float('-inf'), []]), \
+                patch.object(server, 'SESSIONS_LATEST', [0, []]), \
                 patch.object(server, 'SESSIONS_GENERATION', [0]), \
                 patch.object(server, 'discover', side_effect=discover_entries) as discover, \
                 patch.object(server.window_size, 'apply'), patch.object(server, 'verify'), \
@@ -3693,6 +3703,7 @@ class SleepReadTests(unittest.TestCase):
             return [shell]
 
         with patch.object(server, 'SESSIONS_CACHE', [float('-inf'), []]), \
+                patch.object(server, 'SESSIONS_LATEST', [0, []]), \
                 patch.object(server, 'SESSIONS_GENERATION', [0]), \
                 patch.object(server, 'discover', side_effect=discover_entries) as discover, \
                 patch.object(server.window_size, 'apply'), patch.object(server, 'agent_folder', return_value=str(self.root)), \

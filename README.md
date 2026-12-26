@@ -273,7 +273,9 @@ Set `MOBILE_TMUX_DEV_PREVIEW_PORTS` to change the pool (`7700-7704`), or to `off
 Install the Git commit gate from the worktree with `python3 server/commit_gate.py install-hook`. It checks the final
 `Verified:` line for Claude, Codex and terminal commits, using the mode in Settings › Commit & merge. If you already have your
 own `commit-msg` hook, the installer gives you a line to add before the hook exits with status 0. Add
-`--uninstall` to remove the Tether hook. Both forms let the commit through if the gate takes more than 10 seconds.
+`--uninstall` to remove the Tether hooks. Both forms let the commit through if the gate takes more than 10 seconds.
+The installer also adds `post-commit` and `post-merge` hooks. They record each landed commit, so a review can
+still find it after `git gc` rewrites the reflog.
 For the line in your own hook, the helper uses `python3` unless you set `TETHER_PYTHON`.
 
 ## Review gate
@@ -286,6 +288,8 @@ pushes pass. Any lookup error refuses. Add `--uninstall` to remove the block.
 All agents run as one OS user, so `git push --no-verify` still bypasses the gate: it guards against mistakes and races.
 
 The leak check blocks pushes with secrets, private text, or an unexpected author or committer email.
+It also reads the lines that a merge resolution adds. It refuses a merge of three or more commits, which the secret
+scan cannot read. The check needs Git 2.36 or newer.
 Install it from the main checkout with `python3 server/leak_gate.py install-hook`.
 Set `tether.pushEmail` in local Git config to the one allowed email address.
 Add one `tether.leakPattern` value for each private regular expression.

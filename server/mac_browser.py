@@ -801,10 +801,17 @@ class RoutedAccess:
         self.mac.on_grant_started = callback
 
     def grant_for_pane(self, pane):
+        paused = None
         for access in (self.server, self.mac):
-            grant = access.grant_for_pane(pane)
+            try:
+                grant = access.grant_for_pane(pane)
+            except cdp.GrantPaused as exc:
+                paused = exc  # the other browser can hold a confirmed grant
+                continue
             if grant is not None:
                 return access, grant
+        if paused:
+            raise paused
         return None
 
     def has_grant(self, pane, identity, *, nonblocking=False):

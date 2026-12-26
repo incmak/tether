@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import claude_hooks
+import helper_tabs
 import footer
 import paths
 import procinfo
@@ -42,6 +43,72 @@ class HookTests(unittest.TestCase):
 
     def read(self, now=110):
         return claude_hooks.overlay(self.config, self.screen, now)
+
+    def cleared(self, *events, pane='%1', processes=None):
+        """Feed (session, event, extra, now, process) rows; return what the hook asked to move."""
+        with patch.object(claude_hooks.subprocess, 'Popen') as popen, patch.dict(os.environ, TMUX_PANE=pane), \
+                patch.object(claude_hooks, 'claude_ancestor') as ancestor:
+            for session, event, extra, now, process in events:
+                ancestor.return_value = process
+                claude_hooks.capture(dict(session_id=session, hook_event_name=event, **extra), now)
+        return [tuple(call.args[0][3:]) for call in popen.call_args_list]
+
+    def test_clear_moves_the_records_to_the_new_conversation_each_time(self):
+        end = {'reason': 'clear'}
+        start = {'source': 'clear'}
+        me = [42, '500']
+        self.assertEqual(self.cleared(('a', 'SessionEnd', end, 100.0, me), ('b', 'SessionStart', start, 102.0, me),
+                                      ('b', 'SessionEnd', end, 200.0, me), ('c', 'SessionStart', start, 201.0, me)),
+                         [('%1', 'a', 'b'), ('%1', 'b', 'c')])
+
+    def test_nothing_moves_without_a_clear_by_the_same_claude_in_the_same_pane(self):
+        end = ('a', 'SessionEnd', {'reason': 'clear'}, 100.0, [42, '500'])
+        start = ('b', 'SessionStart', {'source': 'clear'}, 102.0, [42, '500'])
+        resume = ('c', 'SessionStart', {'source': 'resume'}, 101.0, [42, '500'])
+        for name, events in (
+                ('resume', (end, ('b', 'SessionStart', {'source': 'resume'}, 102.0, [42, '500']))),
+                ('another start in between', (end, resume, start)),
+                ('another end in between', (end, ('c', 'SessionEnd', {'reason': 'resume'}, 101.0, [42, '500']), start)),
+                ('other process', (end, start[:4] + ([43, '900'],))),
+                ('no Claude process found', (end, start[:4] + (None,))),
+                ('late', (end, start[:3] + (161.0, [42, '500']))),
+                ('subagent', (end[:2] + ({'reason': 'clear', 'agent_id': 'x'},) + end[3:], start))):
+            with self.subTest(name):
+                self.assertEqual(self.cleared(*events), [])
+        self.cleared(end)
+        self.assertEqual(self.cleared(start, pane='%2'), [])
+
+    def test_an_unreadable_note_moves_nothing_and_is_removed(self):
+        start = ('b', 'SessionStart', {'source': 'clear'}, 102.0, [42, '500'])
+        note = self.cache / 'hooks' / 'cleared' / '%1-42-500.json'
+        for text in ('', '{', '[]', '{"session": "a"}', '{"session": 1, "at": 101.0}',
+                     '{"session": "a", "at": "101"}', '{"session": "a", "at": NaN}'):
+            with self.subTest(text=text):
+                note.parent.mkdir(parents=True, exist_ok=True)
+                note.write_text(text)
+                self.assertEqual(self.cleared(start), [])
+                self.assertFalse(note.exists())
+
+    def test_the_detached_step_moves_the_records_and_logs_a_failure(self):
+        with patch.object(helper_tabs, 'rebind') as rebind:
+            claude_hooks.run_rebind('%1', 'a', 'b')
+        self.assertEqual(rebind.call_args.args[:3], ('%1', 'a', 'b'))
+        with patch.object(helper_tabs, 'rebind', side_effect=RuntimeError('busy')), \
+                patch('syslog.syslog') as log:
+            claude_hooks.run_rebind('%1', 'a', 'b')
+        self.assertIn('busy', log.call_args.args[0])
+
+    def test_claude_ancestor_is_the_nearest_claude_however_young(self):
+        proc = self.cache / 'proc'
+        for pid, parent, exe in ((900, 800, '/usr/bin/dash'), (800, 700, '/opt/claude/versions/2.1.358'),
+                                 (700, 1, '/usr/bin/zsh')):
+            (proc / str(pid)).mkdir(parents=True)
+            (proc / str(pid) / 'stat').write_bytes(f'{pid} (x) S {parent} {"0 " * 17}{pid}0 0'.encode())
+            (proc / str(pid) / 'exe').symlink_to(exe)
+        with patch.object(os, 'getppid', return_value=900):
+            self.assertEqual(claude_hooks.claude_ancestor(proc), [800, '8000'])
+        with patch.object(os, 'getppid', return_value=700):
+            self.assertIsNone(claude_hooks.claude_ancestor(proc))
 
     def test_resolution_keeps_only_last_32_digests_and_tracks_main_turns(self):
         for index in range(33):

@@ -1,6 +1,7 @@
 import unittest_isolated  # noqa: F401
 import json
 import subprocess
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -55,6 +56,29 @@ class AntigravityScreenWorkingTests(unittest.TestCase):
         for at, quote in ((above, '  ⣯ Generating...'), (above - 1, '⣯ Generating...')):
             with self.subTest(quote=quote, row=at):
                 self.assertIs(terminal.antigravity_screen_working('\n'.join(rows[:at] + [quote] + rows[at + 1:])), False)
+
+    def test_old_working_report_loses_to_an_idle_screen(self):
+        entry = {'id': '%42', 'agent': 'antigravity', 'thread': 't', 'owner_pid': 123, 'process_start': '42',
+                 'writable': True}
+        for name, age, state in (('stopped_120', 3600, 'Idle'), ('task_idle_50', 3600, 'Idle'),
+                                 ('stopped_120', 1, 'Working'), ('tool_120', 3600, 'Working')):
+            report = {'agent_state': 'working', 'reported_at': time.time() - age}
+            run = Mock(return_value=Mock(stdout=capture(name, LATEST_FIXTURES)))
+            with self.subTest(frame=name, age=age), patch.object(terminal, 'current_report', return_value=report):
+                self.assertEqual(terminal.live_status(entry, run, read_only=True)['state'], state)
+
+    def test_old_working_report_stays_on_a_footer_tether_does_not_know(self):
+        entry = {'id': '%42', 'agent': 'antigravity', 'thread': 't', 'owner_pid': 123, 'process_start': '42',
+                 'writable': True}
+        report = {'agent_state': 'working', 'reported_at': time.time() - 3600}
+        drafts = FIXTURES.with_name('antigravity_1.6.3_drafts')
+        unknown = capture('stopped_120', LATEST_FIXTURES).replace('? for shortcuts', '  a new busy hint')
+        for name, screen in (('queue2_32x40', capture('queue2_32x40', drafts)),
+                             ('queue3_32x40', capture('queue3_32x40', drafts)), ('unknown footer', unknown)):
+            with self.subTest(frame=name), patch.object(terminal, 'current_report', return_value=report):
+                self.assertIsNone(terminal.antigravity_stop_state(plain(screen)))
+                run = Mock(return_value=Mock(stdout=screen))
+                self.assertEqual(terminal.live_status(entry, run, read_only=True)['state'], 'Working')
 
     def test_vertex_screen_status_before_during_and_after_a_turn(self):
         entry = {'id': '%42', 'agent': 'antigravity', 'thread': 'vertex-thread', 'agy_credential': 'vertex',
@@ -747,7 +771,8 @@ class AntigravityTaskAndSteps1529Tests(unittest.TestCase):
                 self.assertEqual(status['state'], state)
                 if state == 'Approval':
                     self.assertTrue(status['approval']['actionable'])
-                    self.assertEqual(status['approval']['answers'], {'approve': 1, 'reject': 4})
+                    # No transcript confirms the command here, so only No is offered (B1382).
+                    self.assertEqual(status['approval']['answers'], {'approve': None, 'reject': 4})
                 elif attention_reason is None:
                     self.assertIsNone(status.get('attention'))
                     self.assertIsNone(status.get('approval'))

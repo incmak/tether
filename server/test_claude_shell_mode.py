@@ -145,6 +145,19 @@ class ClaudeShellDraftTests(unittest.TestCase):
                 self.assertFalse(draft.complete)
                 self.assertFalse(terminal._pending_draft(draft, '!echo hi'))
 
+    def test_a_known_notice_under_the_hint_keeps_the_box(self):
+        """B1701: "◐ medium · /effort" and the usage limit can take their own row under the shell-mode hint."""
+        folder = Path(__file__).parent / 'fixtures' / 'claude_2.1.358_mode_notices'
+        for name in ('shell_effort_48', 'shell_effort_same_row_48'):
+            with self.subTest(name=name):
+                text = (folder / f'{name}.ansi').read_text()
+                with patch.object(terminal, 'capture', return_value=text):
+                    draft = terminal.prompt_draft(self.entry)
+                self.assertTrue(draft.complete)
+                self.assertTrue(terminal._pending_draft(draft, '!echo hi'))
+                parsed = footer.parse(text)
+                self.assertNotIn('shell mode', ' '.join([parsed['status'], *parsed['notices']]))
+
     def test_shell_row_refuses_a_partial_layout(self):
         styled = screen('shell_draft_120col').split('\n')
         lines = terminal.ANSI_SGR.sub('', '\n'.join(styled)).split('\n')
@@ -226,6 +239,28 @@ class ClaudeShellScreenTests(unittest.TestCase):
                     self.assertEqual(terminal.stop_turn(entry, run=run, require_working=True), {'restored': ''})
                 keys = [call.args[0] for call in run.call_args_list if 'send-keys' in call.args[0]]
                 self.assertEqual(keys, [[terminal.paths.TMUX, 'send-keys', '-t', '%1800', 'Escape']])
+
+    def test_stop_waits_for_a_late_restore_while_claude_still_works(self):
+        # B1739: under load Claude handled Escape after more than 2 s and then restored the prompt.
+        self.stop_restores_after(16, working=True)
+
+    def test_stop_waits_for_a_restore_drawn_after_the_spinner_is_gone(self):
+        # B1739, live 2.1.358 at load 65: idle at 1.9 s, the prompt back in the box at 2.7 s.
+        self.stop_restores_after(7, working=False)
+
+    def stop_restores_after(self, reads, *, working):
+        entry = {'id': '%1800', 'agent': 'claude'}
+        drafts = [['']] * (reads + 1) + [['sleep 41']] * 2
+        with patch.object(terminal, 'prompt_draft', side_effect=drafts), patch.object(terminal, 'verify'), \
+                patch.object(terminal.ask_bridge, 'screen_reply', return_value=nullcontext()), \
+                patch.object(terminal, 'drop_double_escape', return_value=False), \
+                patch.object(terminal, '_claude_transcript_mark', return_value=None), \
+                patch.object(terminal, 'escape_sent'), patch.object(terminal, 'capture', return_value=''), \
+                patch.object(terminal, 'claude_screen_working', return_value=working), \
+                patch.object(terminal, 'claude_draft_text', return_value='sleep 41'), \
+                patch.object(terminal, 'clear_draft') as clear:
+            self.assertEqual(terminal.stop_turn(entry, run=Mock(), sleep=Mock()), {'restored': 'sleep 41'})
+        clear.assert_called_once()
 
     def test_tall_shell_draft_needs_no_attention(self):
         lines = plain('shell_long_120col').split('\n')

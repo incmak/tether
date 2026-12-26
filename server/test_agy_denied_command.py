@@ -10,7 +10,7 @@ import approval_identity
 import push
 import terminal_input as terminal
 from prompt_actions import plain
-from test_agy_file_approval import ChooserHarness
+from test_agy_file_approval import RUN_COMMANDS, ChooserHarness
 
 FOLDER = Path(__file__).with_name('fixtures') / 'antigravity_1.6.4_denied'
 STANDING = (2, 3, 5, 6)
@@ -77,6 +77,7 @@ class DeniedCommandTests(ChooserHarness):
 
     def show_rows(self, width, start=1):
         """The card with the cursor on row `start`; each arrow then shows the real capture of the row it reaches."""
+        self.command = RUN_COMMANDS[0]
         self.at = start
         self.width = width
         self.frames = None

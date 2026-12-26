@@ -1,6 +1,6 @@
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from concurrent.futures import ThreadPoolExecutor
-from threading import Condition, Event
+from threading import Condition, Event, Semaphore
 import unittest
 from unittest import mock
 
@@ -46,6 +46,8 @@ class SessionsRefreshTest(unittest.TestCase):
         self.enterContext(mock.patch.object(server, 'SESSIONS_GENERATION', [0]))
         self.enterContext(mock.patch.object(server, 'SESSIONS_LOCK', Condition()))
         self.enterContext(mock.patch.object(server, 'SESSIONS_REFRESHING', False))
+        self.enterContext(mock.patch.object(server, 'SESSIONS_SCANS', [0]))
+        self.enterContext(mock.patch.object(server, 'SESSIONS_LATEST', [0, []]))
         self.enterContext(own_time(server, monotonic=lambda: 100.0))
         self.apply = self.enterContext(mock.patch.object(server.window_size, 'apply'))
 
@@ -103,7 +105,7 @@ class SessionsRefreshTest(unittest.TestCase):
             finally:
                 release.set()
             self.assertIs(after_write.result(2), self.new)
-            self.assertIs(leader.result(2), self.new)
+            self.assertIs(leader.result(2), obsolete)  # It asked before the write.
         self.assertEqual(build.call_count, 2)
         self.assertEqual(server.SESSIONS_GENERATION, [1])
         self.apply.assert_called_once_with(server.subprocess.run, entries=self.new)
@@ -185,6 +187,43 @@ class SessionsRefreshTest(unittest.TestCase):
                 mock.patch.object(server, 'fresh_sessions', side_effect=discover) as build:
             server.watch_auto_resume()
             build.assert_called_once_with()
+
+    def test_waiters_share_one_scan_when_scans_outlast_the_cache(self):
+        clock, waiting = [100.0], Semaphore(0)
+        server.SESSIONS_CACHE[:] = [0.0, []]
+        entered, release = Event(), Event()
+
+        def discover():
+            entered.set()
+            if not release.wait(10):
+                raise AssertionError('Test did not release discovery')
+            clock[0] += 50
+            return [{'id': f'%{clock[0]}'}]
+
+        def monotonic():  # Every look at the clock is later than the one-second cache allows.
+            clock[0] += 5
+            return clock[0]
+
+        wait = server.SESSIONS_LOCK.wait
+
+        def signal_wait():
+            waiting.release()
+            return wait()
+
+        with own_time(server, monotonic=monotonic), \
+                mock.patch.object(server, 'fresh_sessions', side_effect=discover) as build, \
+                mock.patch.object(server.SESSIONS_LOCK, 'wait', side_effect=signal_wait), ThreadPoolExecutor(9) as pool:
+            callers = [pool.submit(server.current_sessions)]
+            try:
+                self.assertTrue(entered.wait(2))
+                callers += [pool.submit(server.current_sessions) for _ in range(8)]
+                for _ in range(8):
+                    self.assertTrue(waiting.acquire(timeout=2))
+            finally:
+                release.set()
+            for caller in callers:
+                self.assertTrue(caller.result(5))
+        self.assertEqual(build.call_count, 2)
 
     def test_failed_discovery_releases_the_slot(self):
         with mock.patch.object(server, 'fresh_sessions', side_effect=[RuntimeError('discovery failed'), []]) as build:

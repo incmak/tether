@@ -17,7 +17,7 @@ const pane = (id, name, state) => ({
 const PANES = [pane(1, 'Release notes', 'Idle'), pane(2, 'Deploy check', 'Working'), pane(3, 'Review result', 'Approval')]
 const EMPTY_BOARD = { revision: 1, projects: [], items: [], stages: [] }
 const IDLE_BROWSER = { enabled: true, available: true, reason: '', agents: [], asks: [] }
-const windowReport = percent => ({ windows: [{ label: '7d', percent, resets_at: null }], reported_at: null })
+const windowReport = percent => ({ windows: [{ label: '7d', percent, resets_at: null }], reported_at: NOW })
 const fixture = {
   'autonomy/review': emptyApiFixtures['autonomy/review'],
   'friday-notes': emptyApiFixtures['friday-notes'],

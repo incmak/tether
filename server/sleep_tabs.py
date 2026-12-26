@@ -95,6 +95,7 @@ def _entry(entries, pane):
     return next((entry for entry in entries if entry['id'] == pane), None)
 
 
+DIRECT = 'A direct tab cannot sleep yet. Switch it to the terminal first.'
 # Every server-side veto has one final read. A file-backed activity observation
 # is valid only while every source it used still has the same identity and version.
 BLOCKERS = {
@@ -472,6 +473,8 @@ def eligibility(entry, thread, *, entries, web_draft, browser_grant, run=subproc
         return [_reason('dead')]
     if entry['agent'] not in ('claude', 'codex') or not isinstance(thread, str) or not terminal_input.UUID.fullmatch(thread):
         return [_reason('agent')]
+    if entry.get('agent_channel') == 'acp':
+        return [DIRECT]
     if entry.get('thread') != thread or entry.get('pending_conversation'):
         return [_reason('identity')]
     reasons = []

@@ -492,6 +492,7 @@ class PaneGuardTests(unittest.TestCase):
                         (server.undo, 'name_state', None), (server.undo, 'record_pane_name', None),
                         (server, 'name_in_tmux', None), (server.subprocess, 'run', Mock(returncode=0)),
                         (server.attention.STORE, 'clear', None),
+                        (server.model_picker, 'reads_terminal', True),  # only then does model-options touch the screen
                     ):
                         stack.enter_context(patch.object(obj, name, return_value=value))
                     result = 'draft' if target in ('rename_agent', 'unqueue') else {}

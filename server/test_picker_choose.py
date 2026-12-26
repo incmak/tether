@@ -12,6 +12,9 @@ FIXTURES = os.path.join(os.path.dirname(__file__), 'fixtures')
 DIM = '\x1b[38;5;246m'
 
 
+CLOSED = '─' * 80 + '\n❯ \n' + '─' * 80 + '\n'  # the input box: what follows an answered menu
+
+
 class FakePane:
     """A Claude picker that redraws its cursor after Up and Down.
     drift: (row, text) renames a row after the first move. step: lines per cursor move (Rewind entries are two lines).
@@ -22,6 +25,8 @@ class FakePane:
         self.keys, self.shown, self.wait = [], cursor, 0
 
     def screen(self):
+        if 'Enter' in self.keys:
+            return CLOSED
         def row(index, text):
             mark = '❯ ' if index == self.shown else '  '
             return mark + (f'{DIM}{text}\x1b[39m' if index in self.dim else text)
@@ -218,7 +223,7 @@ class MenuChooseRedrawTests(unittest.TestCase):
         pane = FakePane([*rows, f'{len(rows) + 1}. Type something.', f'{len(rows) + 2}. Chat about this'],
                         hint='Enter to select · ↑/↓ to navigate · Esc to cancel', **kwargs)
         original = pane.screen
-        pane.screen = lambda: (
+        pane.screen = lambda: CLOSED if 'Enter' in pane.keys else (
             original().replace('Pick one\nWhich file', '────────────────────\n ☐ File\n\nWhich file')
             .replace(f'  {len(rows) + 2}. Chat about this', f'────────────────────\n  {len(rows) + 2}. Chat about this')
         )

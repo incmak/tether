@@ -339,7 +339,6 @@ COMPUTED_ROUTES = {
     ('HeldNotes.tsx', 'POST', 'api', '`${PATH}/drop`'): ('friday-notes/drop',),
     ('Live.tsx', 'GET', 'api', 'BACKLOG_PATH'): ('projects/backlog',),
     ('Live.tsx', 'POST', 'api', '`${BACKLOG_PATH}-add`'): ('projects/backlog-add',),
-    ('Live.tsx', 'POST', 'api', '`${BACKLOG_PATH}-start`'): ('projects/backlog-start',),
     ('MacPairing.tsx', 'GET', 'reach', 'EXTENSION_ZIP'): ('browser/extension/download',),
     ('PersonalNotes.tsx', 'GET', 'api', 'PATH'): ('projects/personal-notes',),
     ('PersonalNotes.tsx', 'POST', 'api', 'PATH'): ('projects/personal-notes',),

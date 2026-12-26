@@ -12,10 +12,11 @@ import type { AutoEntry, AutoLog } from './attention'
 import { CommandHistory } from './CommandHistory'
 import type { CommandAutoEntry, CommandAutoResponse, CommandHistoryRoute, CommandRecordEntry } from './factoryApi'
 import type { FloorTask } from './factoryFloorModel'
-import { FactoryRulesPanel } from './FactoryRulesPanel'
 import { SOUND_SPEC, playFactoryCue, unlockFactoryAudio } from './factorySound'
 import type { AlertLogEntry, CueKind, SoundPrefs } from './factorySound'
 import { inboxItems } from './needs'
+import { fetchTriageContext } from './triageContext'
+import type { TriageContextItem } from './triageContext'
 import { answerError, captureAnswer, sendAnswer } from './useAnswers'
 import { answerItem } from './work'
 import { sendMessage } from './delivery'
@@ -56,11 +57,13 @@ function ModalFrame({
   title,
   kicker,
   tone,
+  logName,
   wide = false,
   onClose,
   children,
 }: {
   title: string
+  logName?: string  // for the UI usage log, when the title is a name
   kicker?: React.ReactNode
   tone?: 'blocked' | 'asks'
   wide?: boolean
@@ -141,6 +144,7 @@ function ModalFrame({
       role="dialog"
       aria-modal="true"
       aria-label={title}
+      data-ui-label={logName}
       tabIndex={-1}
     >
       <div className="ff-sheet-head">
@@ -157,7 +161,6 @@ function ModalFrame({
   </div>
 }
 
-const EMPTY_PROJECTS: { id: string; name: string }[] = []
 const clipHistory = (value: string, max: number) => (value.length > max ? value.slice(0, max) : value)
 
 /* ==================== BOUND ANSWER CARD ==================== */
@@ -188,6 +191,7 @@ export function AnswerModal({
   const [replyText, setReplyText] = useState('')
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+  const [ctx, setCtx] = useState<TriageContextItem | null>(null)
   const busyRef = useRef(false)
   const mountedRef = useRef(true)
 
@@ -196,10 +200,26 @@ export function AnswerModal({
     return () => { mountedRef.current = false }
   }, [])
 
+  const askPaneId = ask?.pane?.id
+  useEffect(() => {
+    if (!askPaneId) return
+    const controller = new AbortController()
+    void fetchTriageContext(api, [askPaneId], controller.signal).then(map => {
+      if (!controller.signal.aborted) setCtx(map[askPaneId] ?? null)
+    })
+    return () => controller.abort()
+  }, [api, askPaneId])
+
   if (!ask) return null
   const pane = ask.pane
   const inbox = pane ? inboxItems([pane], {}, undefined)[0] : undefined
   const approval = (pane?.approval as Approval | null) ?? null
+  const ctxMission = ctx?.mission || task.projectName
+  const ctxSlice = ctx?.slice || task.bayName || task.ref || task.id
+  const ctxBranch = ctx?.worktree || pane?.worktree || ''
+  const ctxBlastRadius = ctx?.blast_radius ?? (ctxBranch ? 'worktree' : pane?.dir ? 'shared_checkout' : 'unknown')
+  const ctxBlastLabel = ctx?.blast_label || (ctxBlastRadius === 'worktree' ? 'Worktree' : ctxBlastRadius === 'shared_checkout' ? 'Main checkout' : ctxBlastRadius === 'external' ? 'External' : 'Unknown scope')
+  const ctxCollision = ctx?.collision ?? pane?.collision ?? null
 
   // Build safe, bound choices using Tether's exact verification rules (never auto-approves showWhole/trust prompts).
   const safeChoices: { id: string; label: string; choice?: Choice; workChoice?: string; primary?: boolean }[] = []
@@ -340,7 +360,22 @@ export function AnswerModal({
     <span>{ask.kind === 'blocked' ? 'Blocked on permission' : 'Asks you'} · {task.ref ?? task.id} · {task.projectName}</span>
   </span>
 
-  return <ModalFrame title={task.title} kicker={kicker} tone={ask.kind} onClose={onClose}>
+  return <ModalFrame title={task.title} logName="Task" kicker={kicker} tone={ask.kind} onClose={onClose}>
+    <div className="ff-ctx-pack" aria-label="Situational context">
+      <div className="ff-ctx-line">
+        <span className="ff-ctx-lineage">{ctxMission} <span aria-hidden="true">›</span> {ctxSlice}</span>
+        {ctxBranch && <code>{ctxBranch}</code>}
+      </div>
+      <div className="ff-ctx-tags">
+        <span className={`ff-ctx-blast is-${ctxBlastRadius}`}>{ctxBlastLabel}</span>
+        {ctx?.diff_stat && <code className="ff-ctx-diff">{ctx.diff_stat}</code>}
+        {ctxCollision && <span className={`ff-ctx-collision is-${ctxCollision.severity}`}>
+          <AlertTriangle size={12} aria-hidden="true" />
+          {ctxCollision.peers.length} {ctxCollision.peers.length === 1 ? 'peer' : 'peers'} · {ctxCollision.file_count} {ctxCollision.file_count === 1 ? 'file' : 'files'} in {ctxCollision.repo}
+        </span>}
+      </div>
+    </div>
+
     <div className="ff-bound-pill">
       <span>Bound target:</span>
       <code>{pane ? `pane ${pane.id}${pane.thread ? ` · thread ${pane.thread.slice(0, 12)}` : ''}` : `work item ${task.id}`}</code>
@@ -541,7 +576,6 @@ export function HistoryModal({ api, onClose }: { api: Api; onClose: () => void }
 export interface HandledModalProps {
   api: Api
   laterTasks: FloorTask[]
-  projects?: { id: string; name: string }[]
   onOpenPane: (pane: Pane) => void
   onRefresh: () => void
   onToast: (msg: string) => void
@@ -551,7 +585,6 @@ export interface HandledModalProps {
 export function HandledModal({
   api,
   laterTasks,
-  projects,
   onOpenPane,
   onRefresh,
   onToast,
@@ -733,8 +766,6 @@ export function HandledModal({
         })}
       </ul>
     </section>}
-
-    <FactoryRulesPanel api={api} projects={projects ?? EMPTY_PROJECTS} onToast={onToast} />
   </ModalFrame>
 }
 

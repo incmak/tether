@@ -309,6 +309,8 @@ class NarrowControlTests(unittest.TestCase):
                     keys.append(argv[-1])
                     if argv[-1] == 'Down':
                         state.styled = screen.replace('› 1.', '  1.').replace('  2.', '› 2.')
+                    elif argv[-1] == 'Enter':
+                        state.styled = '› \n\n  ? for shortcuts\n'
                     return subprocess.CompletedProcess(argv, 0, '', '')
 
                 with patch.object(terminal, 'verify'):

@@ -357,7 +357,7 @@ class AttentionTest(unittest.TestCase):
         self.world.observe(entry())
         self.assertEqual(locked, [False])
         ask = self.store.ask('%1', 't1')
-        self.assertEqual(observed, [(ask, ask, True)])
+        self.assertEqual(observed, [(ask, ask, False)])  # it counts as pinged only after the send
         self.assertNotIn('reply', observed[0][1])
         self.assertEqual(self.store.ask('%1', 't1')['next'], 'Choose?')
         self.assertTrue(json.loads(self.path.read_text())['asks']['%1']['urgent'])
@@ -2235,6 +2235,147 @@ class AnswerEndpointTest(unittest.TestCase):
         self.assertEqual(self.post('message', message='Default'), 409)
         self.send_text.assert_not_called()
         self.clear.assert_not_called()
+
+    def test_agent_message_and_broadcast_do_not_clear_ask(self):
+        self.send_text.return_value = 'submitted'
+        self.broadcast_message.return_value = {'results': [{'pane': '%1', 'result': 'sent'}]}
+        cases = (
+            ({'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%2'}, None, mock.Mock(return_value=None)),
+            ({'X-Tether-Client': 'web'}, mock.Mock(), mock.Mock(return_value=(4321, '%2'))),
+            ({'X-Tether-Client': 'web'}, mock.Mock(), mock.Mock(side_effect=self.server.caller_pane.Unknown)),
+            ({'User-Agent': 'curl/8.0'}, mock.Mock(), mock.Mock(return_value=None)),
+        )
+        for headers, connection, locate in cases:
+            for path, body in (('message', {'message': 'Check status'}), ('broadcast', {'message': 'Sync'})):
+                with self.subTest(path=path, headers=headers), \
+                        mock.patch.object(self.server.caller_pane, 'locate', locate):
+                    self.clear.reset_mock()
+                    self.send_text.reset_mock()
+                    self.broadcast_message.reset_mock()
+                    raw = json.dumps(dict(session='%1', thread='t1', **body)).encode()
+                    handler = object.__new__(self.server.Handler)
+                    handler.path = '/mobile/api/' + path
+                    handler.client_address = ('127.0.0.1', 50123)
+                    handler.connection = connection
+                    handler.headers = {'Content-Length': str(len(raw)), 'Host': 'tether.test',
+                                       'Origin': 'https://tether.test', 'X-Codex-Mobile': '1', **headers}
+                    handler.rfile = io.BytesIO(raw)
+                    handler.deny = lambda: False
+                    handler.respond = mock.Mock()
+                    handler.do_POST()
+                    self.assertEqual(handler.respond.call_args.args[0], 200)
+                    self.clear.assert_not_called()
+                    if path == 'message':
+                        self.assertIs(self.send_text.call_args.kwargs['user'], False)
+                    else:
+                        self.assertIs(self.broadcast_message.call_args.kwargs['user'], False)
+
+
+class AgentDeliveryAttentionTest(unittest.TestCase):
+    """B1405: an agent-triggered turn does not clear Mak's open Needs you reply ask."""
+
+    def setUp(self):
+        self.folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.clock = Clock()
+        self.path = Path(self.folder) / 'attention.json'
+        self.store = attention.Attention(self.path, self.clock, on_urgent=mock.Mock())
+        self.world = World(self.store)
+
+    def test_agent_turn_and_long_turn_keep_open_reply_ask_until_mak_answers(self):
+        self.world.turn('%1', 'Next: pick a name.\nNeeds you: yes', 10)
+        self.world.observe(entry())
+        ask = self.store.ask('%1', 't1')
+        self.assertIsNotNone(ask)
+
+        # Agent delivery followed by a long turn (> AGENT_SEND_TTL) ending in Needs you: no.
+        with self.store.agent_delivery('%1', 't1'):
+            pass
+        self.world.status['%1'] = {'state': 'Working'}
+        self.world.observe(entry())
+        # Survives a Tether restart while the agent turn is running.
+        restarted = attention.Attention(self.path, self.clock, on_urgent=mock.Mock())
+        world2 = World(restarted)
+        self.clock.now += attention.AGENT_SEND_TTL + 120
+        world2.turn('%1', 'Checked.\nNeeds you: no', 20)
+        world2.observe(entry())
+        self.assertEqual(restarted.ask('%1', 't1')['id'], ask['id'])
+
+        # Then Mak answers in the terminal (no agent_delivery): the ask clears.
+        world2.turn('%1', 'Done with Mak answer.\nNeeds you: no', 30)
+        world2.observe(entry())
+        self.assertIsNone(restarted.ask('%1', 't1'))
+
+    def test_interrupted_agent_turn_drops_running_latch_so_mak_reply_clears_ask(self):
+        # B1405 r1 A2: an agent turn that ends with no new reply (Stop/error) must drop running=True.
+        self.world.turn('%1', 'Next: pick a name.\nNeeds you: yes', 10)
+        self.world.observe(entry())
+        ask = self.store.ask('%1', 't1')
+        self.assertIsNotNone(ask)
+
+        with self.store.agent_delivery('%1', 't1'):
+            pass
+        self.world.status['%1'] = {'state': 'Working'}
+        self.world.observe(entry())
+        self.assertTrue(self.store.asks['%1']['agent_send']['running'])
+
+        # Agent turn stops / errors before writing a reply: first Idle sets ended_at and stops running.
+        self.world.status['%1'] = {'state': 'Idle'}
+        self.world.observe(entry())
+        self.assertEqual(self.store.ask('%1', 't1')['id'], ask['id'])
+        mark = self.store.asks['%1']['agent_send']
+        self.assertFalse(mark['running'])
+        self.assertEqual(mark['ended_at'], self.clock.now)
+
+        # A later Working tick must not re-latch running once ended_at is set.
+        self.world.status['%1'] = {'state': 'Working'}
+        self.clock.now += 5
+        self.world.observe(entry())
+        self.assertFalse(self.store.asks['%1']['agent_send']['running'])
+
+        # Once the end grace passes on Idle, the mark is dropped.
+        self.world.status['%1'] = {'state': 'Idle'}
+        self.clock.now += attention.AGENT_END_GRACE
+        self.world.observe(entry())
+        self.assertNotIn('agent_send', self.store.asks['%1'])
+
+        # Even across a restart and hours later, Mak's terminal reply clears the ask.
+        restarted = attention.Attention(self.path, self.clock, on_urgent=mock.Mock())
+        world2 = World(restarted)
+        self.clock.now += 3600
+        world2.turn('%1', 'Done with Mak answer.\nNeeds you: no', 20)
+        world2.observe(entry())
+        self.assertIsNone(restarted.ask('%1', 't1'))
+
+    def test_lagging_agent_reply_after_idle_keeps_open_reply_ask(self):
+        # B1405 r2 B2: when the pane shows Idle before the agent's transcript flushes, the late reply still
+        # counts as the agent's within AGENT_END_GRACE and leaves Mak's Needs you ask open.
+        w = self.world
+        w.turn('%1', 'Next: pick a name.\nNeeds you: yes', 10)
+        version = {'%1': 1}
+        obs = lambda: self.store.observe([entry()], lambda e: w.status.get(e['id']),
+                                         lambda e: (w.reply.get(e['id']), w.turn_ids.get(e['id'])),
+                                         lambda e: w.finished.get(e['id']), lambda e: version[e['id']])
+        obs()
+        ask = self.store.ask('%1', 't1')
+        self.assertIsNotNone(ask)
+        with self.store.agent_delivery('%1', 't1'):
+            pass
+        w.status['%1'] = {'state': 'Working'}
+        obs()
+        self.assertTrue(self.store.asks['%1']['agent_send']['running'])
+        # First Idle tick: transcript still holds the old reply.
+        w.status['%1'] = {'state': 'Idle'}
+        w.finished['%1'] = 20
+        self.clock.now += 1
+        obs()
+        self.assertFalse(self.store.asks['%1']['agent_send']['running'])
+        self.assertIn('ended_at', self.store.asks['%1']['agent_send'])
+        # Next tick: agent's reply lands within grace -> ask stays open.
+        w.reply['%1'], w.turn_ids['%1'], version['%1'] = 'Checked status.\nNeeds you: no', '%1:agent', 2
+        self.clock.now += 1
+        obs()
+        self.assertEqual(self.store.ask('%1', 't1')['id'], ask['id'])
+        self.assertNotIn('agent_send', self.store.asks['%1'])
 
 
 if __name__ == '__main__':

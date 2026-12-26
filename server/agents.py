@@ -14,9 +14,11 @@ from antigravity import held_chat as antigravity_held_chat, live_entry as antigr
 from quota_notices import error_message, merge as merge_quota_notices
 import antigravity_provider
 import agy_acp
+import claude_acp
 import codex_provider
 import tool_details
 import activity
+import file_cache
 import history
 import paths
 import plan_usage
@@ -953,6 +955,9 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 acp_host_pid is not None
                 and (agent_channel == agy_acp.CHANNEL or acp_host_pid in acp_ready_pids)
             )
+            direct_claude = is_acp_pane and agy_acp.host_agent(acp_host_pid) == 'claude'
+            if direct_claude:
+                owner, agent = None, None  # a `claude` that one of its commands runs is not this tab's agent
             if agent in ('claude', 'codex'):
                 try:
                     started = process_start(owner)
@@ -1012,6 +1017,19 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 entry['codex_profile'] = codex_provider.pane_profile(owner)  # 'foundry' for `codex -p foundry`; None = the plan
                 # bind_codex (below) chooses the conversation once every pane is known: one pane's evidence can rule out another's guess.
                 entry.update(agent='codex', writable=True, cwd=cwd, owner_pid=owner, process_start=started)
+            elif direct_claude:
+                entry.update(agent='claude', owner_pid=acp_agy_pid or acp_host_pid)
+                try:
+                    entry['process_start'] = process_start(entry['owner_pid'])
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+                entry.update(agy_acp.discover_pane(pane, allowed_pids=tree, agent='claude'))
+                record = claude_acp.session_record(acp_agy_pid) if acp_agy_pid else {}
+                if isinstance(record.get('version'), str):
+                    entry['agent_version'] = record['version']
+                if record.get('nameSource') == 'user' and isinstance(record.get('name'), str) and record['name'].strip():
+                    entry['agent_name'] = ' '.join(record['name'].split())
+                    entry['agent_named_at'] = record['nameSince'] if isinstance(record.get('nameSince'), int) else 0
             elif is_acp_pane:
                 acp_owner = acp_agy_pid or acp_host_pid
                 try:
@@ -1431,7 +1449,7 @@ def claude_consume(messages, index, record, clean, *, state=None):
         for part in content:
             if isinstance(part, dict) and part.get('type') == 'tool_result':
                 tool_details.mark_result(messages, part.get('tool_use_id'), part, time=record.get('timestamp'),
-                                          details=record.get('toolUseResult'))
+                                          details=record.get('toolUseResult'), denied=record.get('toolDenialKind'))
     if role == 'assistant' and isinstance(content, list):
         ts = record.get('timestamp')
         for position, part in enumerate(content):
@@ -1481,10 +1499,11 @@ def _update_claude_ask(state, part, role):
         state['ask'] = ask_questions(part)
     elif part.get('type') == 'tool_result' and part.get('tool_use_id') == (state.get('ask') or {}).get('id'):
         state['ask'] = None
+        # A cancelled or interrupted question also gets a result, marked as an error.
+        state['result'] = (part.get('tool_use_id'), 'refused' if part.get('is_error') else 'answered')
 
 
-def open_claude_ask(entry):
-    """Read the outstanding native question without loading the conversation's messages."""
+def _claude_ask_state(entry):
     def consume(state, _, record):
         if record.get('isSidechain') or record.get('isMeta') or record.get('type') not in ('assistant', 'user'):
             return
@@ -1495,7 +1514,19 @@ def open_claude_ask(entry):
                     _update_claude_ask(state, part, record['type'])
 
     return history.read(entry.get('transcript'), lambda: {'ask': None}, consume, trim=False,
-                        namespace='claude-ask')['ask']
+                        namespace='claude-ask')
+
+
+def open_claude_ask(entry):
+    """Read the outstanding native question without loading the conversation's messages."""
+    return _claude_ask_state(entry)['ask']
+
+
+def claude_ask_result(entry, ask):
+    """The transcript's result for the question `ask`: 'answered', 'refused' (cancelled, interrupted or an error),
+    or None without that record."""
+    identifier, outcome = _claude_ask_state(entry).get('result') or (None, None)
+    return outcome if identifier == ask else None
 
 
 def claude_metrics(thread):
@@ -1567,15 +1598,19 @@ def claude_queue(state, index, record):
                 break
 
 
+def _json_file(path):
+    return json.loads(path.read_text())
+
+
 def claude_report(thread):
     """Claude's saved status-line report for this conversation (claude_usage.py)."""
     if not isinstance(thread, str) or not re.fullmatch(r'[a-zA-Z0-9-]+', thread):
         return {}
     try:
-        report = json.loads((METRICS / (thread + '.json')).read_text())
+        report = file_cache.read(METRICS / (thread + '.json'), _json_file)
     except (OSError, ValueError, RecursionError):
         return {}
-    return report if isinstance(report, dict) else {}
+    return dict(report) if isinstance(report, dict) else {}
 
 
 def claude_snapshot(entry, clean):
@@ -1612,7 +1647,7 @@ def claude_snapshot(entry, clean):
     metrics = claude_report(entry['thread'])
     context = metrics.get('context_window', {})
     allowance = plan_usage.latest('claude') or {}
-    rates = plan_usage.current_windows(allowance.get('windows', []), time.time())
+    rates = allowance.get('windows', [])
     report = usage({'percent': context.get('used_percentage'),
                     'tokens': context.get('total_input_tokens'),
                     'limit': context.get('context_window_size')}, rates, metrics.get('reported_at'), period_only=True)

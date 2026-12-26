@@ -34,6 +34,7 @@ class RunsTests(unittest.TestCase):
     def setUp(self):
         codex_runs._panes.clear()
         codex_runs._parsed.clear()
+        self.enterContext(patch.object(codex_runs.codex_level, 'PROCESSES', codex_runs.codex_level.ProcessTable()))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)

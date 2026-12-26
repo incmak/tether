@@ -87,6 +87,7 @@
 .tablet-shell .tablet-rail-figure svg { color: var(--muted); }
 .tablet-shell .tablet-rail-panel .tablet-rail-figure { height: 18px; color: inherit; }
 .tablet-shell .tablet-rail-panel .tablet-rail-figure svg { color: inherit; }
+.tablet-shell .tablet-rail-stale { opacity: .6; }
 .tablet-shell .tablet-rail-attention { color: color-mix(in srgb, var(--attention) 75%, var(--text)); }
 .tablet-shell .tablet-rail .tablet-rail-badge {
   position: absolute;

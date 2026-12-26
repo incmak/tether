@@ -65,7 +65,7 @@ const realConsoleError = console.error
 console.error = (...args) => { logged.push(args) }
 try {
   for (const [error, expected] of [
-    [new DOMException('signal timed out', 'TimeoutError'), 'Tether cannot reach the server.'],
+    [new DOMException('signal timed out', 'TimeoutError'), 'The server is slow to answer.'],
     [new NetworkError(new TypeError('Failed to fetch')), 'Tether cannot reach the server.'],
     [new Error('A useful error'), 'A useful error'],
   ]) { assert.equal(errorText(error), expected); assert.doesNotMatch(errorText(error), /signal timed out/i) }

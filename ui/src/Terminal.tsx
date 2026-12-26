@@ -168,6 +168,7 @@ export function LiveTerminal({ paneId, onChat, shell = false, fixed = false, onI
   }
   const backToLive = (byKeyboard: boolean) => {
     // The button goes away, so the focus moves to the terminal. On a touch screen that would open the phone keyboard.
+    // Some Chromium versions report a finger tap as detail 0, as a key press does; only a key press has no pointer type.
     if (send(BACK_TO_LIVE) && (byKeyboard || hadFocus.current || matchMedia('(pointer: fine)').matches)) focusTerminal()
   }
   const [dragCopied, setDragCopied] = useState(false)  // a drag in the live terminal copied its text
@@ -255,7 +256,7 @@ export function LiveTerminal({ paneId, onChat, shell = false, fixed = false, onI
       {/* Overlays, so the terminal does not move: a resize would clear the selection. */}
       <div className="terminal-over">
         <p className="terminal-key-error" role="status">{keyError}</p>
-        {back > 0 && selection === null && <button type="button" className="terminal-live" onClick={event => backToLive(event.detail === 0)}>Back to live</button>}
+        {back > 0 && selection === null && <button type="button" className="terminal-live" onClick={event => backToLive(event.detail === 0 && !(event.nativeEvent as PointerEvent).pointerType)}>Back to live</button>}
       </div>
       <p className={`terminal-copied${dragCopied ? ' shown' : ''}`} role="status">{dragCopied ? 'Copied to clipboard' : ''}</p>
       {!fixed && <TerminalKeys onKey={pressKey} inert={selection !== null} />}

@@ -330,7 +330,7 @@ def capture(pane, run=subprocess.run, entry=None):
                     host_pid, _acp_agy_pid = agy_acp.find_host_in_tree(pane_pid, processes, tree)
                     ready_pids = agy_acp.ready_pids_in_tree(pane, tree) if host_pid is not None else set()
                     if host_pid is not None and (pane_channel == agy_acp.CHANNEL or host_pid in ready_pids):
-                        tab['agent'] = 'antigravity'
+                        tab['agent'] = agy_acp.host_agent(host_pid)
                         tab['channel'] = agy_acp.CHANNEL
                     elif not tab['agent']:
                         registered = agents._pane_registries(agents.claude_registries(processes), pane, tree)

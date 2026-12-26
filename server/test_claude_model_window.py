@@ -64,14 +64,11 @@ class Pane:
 class ClaudeModelWindowTests(unittest.TestCase):
     def check_lap(self, frames):
         pane = Pane(frames)
-        result = model_picker.claude_options(ENTRY, pane, lambda _: None)
-        self.assertEqual([row['label'] for row in result['models']],
-                         ['Default (recommended)', 'Opus 5.5', 'Fable 5.2', 'Sonnet 5.5', 'Haiku 5.5'])
-        self.assertEqual([row for row in result['models'] if row['current']],
-                         [{'id': '2', 'label': 'Opus 5.5', 'current': True}])
-        self.assertEqual(result['efforts'], [level.lower() for level in LEVELS])
-        self.assertEqual(pane.at, 2)
-        self.assertEqual(pane.keys, ['Down'] * len(frames) + ['Left'] + ['Right'] * 4)
+        # A name that Claude does not show: one lap over every row, then a refusal that lists them.
+        with self.assertRaisesRegex(model_picker.ModelNotShown, r'It shows: Default \(recommended\), Opus 5\.5, '
+                                                               r'Fable 5\.2, Sonnet 5\.5, Haiku 5\.5\.$'):
+            model_picker.claude_apply(ENTRY, '', None, pane, lambda _: None, label='Opus 4.6')
+        self.assertEqual(pane.keys, ['Down'] * (len(frames) - 1))
 
     def test_full_lap_in_captured_short_pane(self):
         self.check_lap(short_frames())
@@ -89,9 +86,9 @@ class ClaudeModelWindowTests(unittest.TestCase):
         frames = window_frames(2, more=False)
         self.check_lap(frames)
         pane = Pane(frames, at=1)
-        result = model_picker.claude_apply(ENTRY, '5', None, pane, lambda _: None)
+        result = model_picker.claude_apply(ENTRY, '', None, pane, lambda _: None, label='Haiku 5.5')
         self.assertEqual((result['id'], result['selected']), ('5', 'Haiku 5.5'))
-        self.assertEqual(pane.keys, ['Up'])
+        self.assertEqual(pane.keys, ['Down'] * 4)
 
     def test_up_wraps_from_first_row_to_more(self):
         pane = Pane(short_frames(), at=1)
@@ -107,18 +104,12 @@ class ClaudeModelWindowTests(unittest.TestCase):
         self.assertEqual(result, {'moved': True, 'id': '5', 'selected': 'Haiku 5.5', 'effort': 'high'})
         self.assertEqual(pane.keys, ['Down', 'Down', 'Down', 'Right'])
 
-    def test_apply_refuses_final_position_when_it_is_more(self):
-        pane = Pane(short_frames(), at=1)
-        with self.assertRaisesRegex(model_picker.PickerError, 'That choice is not in the list'):
-            model_picker.claude_apply(ENTRY, '6', None, pane, lambda _: None)
-        self.assertEqual(pane.keys, ['Up'])
-
     def test_lap_refuses_a_changed_total(self):
         frames = short_frames()
         frames[3] = frames[3].replace('↓ 2 more', '↓ 3 more')
         pane = Pane(frames)
         with self.assertRaisesRegex(model_picker.PickerError, r'Claude Code 2\.1\.332 may have changed the model picker'):
-            model_picker.claude_options(ENTRY, pane, lambda _: None)
+            model_picker.claude_apply(ENTRY, '', None, pane, lambda _: None, label='Opus 4.6')
         self.assertEqual(pane.keys, ['Down', 'Down'])
 
     def test_frame_refuses_an_incorrect_up_hint(self):
@@ -126,7 +117,7 @@ class ClaudeModelWindowTests(unittest.TestCase):
         frames[3] = frames[3].replace('↑ 1 more', '↑ 2 more').replace('↓ 2 more', '↓ 1 more')
         pane = Pane(frames, at=4)
         with self.assertRaisesRegex(model_picker.PickerError, r'Claude Code 2\.1\.332 may have changed the model picker'):
-            model_picker.claude_options(ENTRY, pane, lambda _: None)
+            model_picker.claude_apply(ENTRY, '', None, pane, lambda _: None, label='Opus 4.6')
         self.assertEqual(pane.keys, [])
 
     def test_look_keeps_a_settled_count_and_refuses_a_change(self):
@@ -147,7 +138,7 @@ class ClaudeModelWindowTests(unittest.TestCase):
         frames[2] = frames[3]
         pane = Pane(frames)
         with self.assertRaisesRegex(model_picker.PickerError, 'changed unexpectedly'):
-            model_picker.claude_options(ENTRY, pane, lambda _: None)
+            model_picker.claude_apply(ENTRY, '', None, pane, lambda _: None, label='Opus 4.6')
         self.assertEqual(pane.keys, ['Down'])
 
     def test_clipped_or_empty_hint_refuses_before_any_key(self):
@@ -158,7 +149,7 @@ class ClaudeModelWindowTests(unittest.TestCase):
                 frames[1] = frames[1].replace('    ↓ 3 more', broken)
                 pane = Pane(frames)
                 with self.assertRaisesRegex(model_picker.PickerError, r'Claude Code 2\.1\.332 may have changed'):
-                    model_picker.claude_apply(ENTRY, '3', None, pane, lambda _: None)
+                    model_picker.claude_apply(ENTRY, '', None, pane, lambda _: None, label='Fable 5.2')
                 self.assertEqual(pane.keys, [])
 
     def test_step_checks_the_window_on_the_frame_that_sends_the_key(self):

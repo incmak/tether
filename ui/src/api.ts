@@ -77,6 +77,72 @@ export interface BrowserTabs extends BrowserSelection {
 /** SSE tabs events carry the selected browser's state, without the browser switch list. */
 export type BrowserStreamTabs = Omit<BrowserTabs, 'browsers'>
 export interface BrowserFrame extends BrowserSelection { seq: number; width: number; height: number; top: number; jpeg: string }
+export interface StallAlert {
+  kind: 'silent_working' | 'tool_loop' | 'spend_breach'
+  label: string
+  detail: string
+  since?: number
+  quiet_seconds?: number
+  tool?: string
+  count?: number
+}
+export interface CollisionPeer {
+  pane: string
+  name: string
+  worktree?: string
+  state?: string
+}
+export interface PaneCollision {
+  repo: string
+  files: string[]
+  file_count: number
+  severity: 'high' | 'warn'
+  same_checkout: boolean
+  peers: CollisionPeer[]
+}
+export interface CollisionGroup {
+  repo: string
+  repo_root?: string
+  files: string[]
+  file_count: number
+  severity: 'high' | 'warn'
+  same_checkout: boolean
+  panes: (CollisionPeer & { folder?: string })[]
+}
+export interface BrokenOutcome {
+  id: string
+  project: string
+  scope: string
+  title: string
+  summary: string
+  updated_at: number
+  watch_id?: string | null
+  cwd?: string
+}
+export type ReviewVerdict = 'approved' | 'approved_outdated' | 'reviewing' | 'changes' | 'stalled' | 'paused' | 'held' | 'waiting'
+export type ReviewSummaryStatus = 'approved' | 'partial' | 'outdated' | 'reviewing' | 'changes' | 'stalled' | 'paused' | 'waiting'
+export interface ReviewSummaryItem {
+  pane: string
+  name: string
+  agent: string
+  verdict: ReviewVerdict
+  label: string
+  commit?: string | null
+  preview?: string
+}
+export interface ReviewSummary {
+  total: number
+  approved: number
+  outdated: number
+  reviewing: number
+  changes: number
+  stalled: number
+  paused: number
+  status: ReviewSummaryStatus
+  label: string
+  reviewers: ReviewSummaryItem[]
+}
+
 export interface Pane {
   holdEpoch?: string
   id: string
@@ -100,7 +166,8 @@ export interface Pane {
   agy_mode?: 'auto' | 'accept-edits' | 'plan' | 'default'  // Antigravity active or launch mode (B1285)
   agy_launch_notice?: string  // Antigravity Default-mode fallback (B1311), sandbox failure alert (B1514), or quiet unchecked notice (B1523)
   agy_credential?: 'vertex' | 'gemini-key' | null  // Antigravity credential route from the live process
-  agent_channel?: 'acp' | 'tui'  // Antigravity structured ACP channel (B1363)
+  agent_channel?: 'acp' | 'tui'  // acp: a direct connection without a terminal screen (Antigravity B1363, Claude B1774)
+  can_direct?: boolean  // a terminal Claude tab that this server can switch to a direct connection
   acp_note?: string  // Antigravity ACP file-edit behavior notice (B1363)
   since?: number | null
   finished?: number | null
@@ -135,6 +202,10 @@ export interface Pane {
   brief?: TabBrief | null  // the AI name and description of this conversation (server/tab_brief.py)
   sleeping?: Sleeping | null  // Tether ended the agent to free memory; Wake brings it back (sleep.ts, B577)
   keep_awake?: boolean  // the user said never to put this tab to sleep
+  stall?: StallAlert | null
+  collision?: PaneCollision | null
+  review_summary?: ReviewSummary | null
+  not_checked?: string | null
 }
 /** A watch this tab owns (server/watches.py, B1244): its state and the time of its last event in Unix seconds. */
 export interface PaneWatch { id: string; name: string; state: 'running' | 'backoff' | 'off' | 'failed'; last_event_at: number | null }
@@ -368,7 +439,7 @@ export interface ChatData {
   sleeping?: Sleeping | null  // a sleeping tab: the history comes from the transcript and takes no input until Wake
 }
 // free: Claude's own-answer row ("Type something."). The answer goes in the message box, not a tap.
-export interface Choice { id: number; text: string; detail?: string; selected?: boolean; free?: boolean; preview?: string; kind?: 'option' | 'free' | 'chat' }
+export interface Choice { id: number; text: string; detail?: string; selected?: boolean; free?: boolean; placeholder?: string; preview?: string; kind?: 'option' | 'free' | 'chat' }
 export interface ScreenBinding { screenPrompt?: string; screenKeys?: string[] }
 export const screenKeysFor = (agent: Agent, card?: ScreenBinding | null) =>
   agent === 'claude' ? (card?.screenPrompt && card.screenKeys || []) : card?.screenKeys
@@ -382,6 +453,11 @@ export interface Approval extends ScreenBinding {
 }
 /** Claude's native question as the screen shows it now. Present only when the whole question is visible. checked = answer mark, selected = cursor. */
 export interface AskCurrent { index: number; total: number; header: string; question: string; multi: boolean; options: { id: number; label: string; text: string; description: string; selected: boolean; checked?: boolean; kind: 'option' | 'free' | 'chat' }[]; tabs: { label: string; active: boolean; answered: boolean }[]; keys: string[] }
+/** The row of the menu on screen that takes a typed answer. On a multi-select question Tether can type only into
+ * Claude 2.1.346+'s "Type something else" row, which ticks it: Done then submits it with the other ticks. */
+export const ownAnswerOption = (attention: Attention | null | undefined) =>
+  attention?.reason === 'menu' && attention.menu_verified !== false
+    ? attention.options?.find(option => option.free && (!attention.ask_current?.multi || option.placeholder === 'Type something else')) : undefined
 export interface AskQuestion { question: string; header: string; multi: boolean; options: { label: string; description: string }[] }
 /** Original hook questions use Claude's multiSelect field, unlike transcript AskQuestion. */
 export interface AskBridgeQuestion { question: string; header?: string; multiSelect?: boolean; options: { label: string; description?: string; preview?: string }[] }
@@ -592,11 +668,11 @@ export interface AntigravityProvider {
   account_warning?: string | null
 }
 export interface UsageAccount { email: string | null; plan: string | null }
-export interface UsageData { claude: UsageReport | null; codex: UsageReport | null; gemini?: UsageReport | null; accounts?: { claude: UsageAccount | null; codex: UsageAccount | null }; live_errors?: { claude?: string; codex?: string } }
+export interface UsageData { claude: UsageReport | null; codex: UsageReport | null; gemini?: UsageReport | null; accounts?: { claude: UsageAccount | null; codex: UsageAccount | null }; live_errors?: { claude?: string; codex?: string; gemini?: string } }
 export interface AutoResumeData { failed: number; tabs: { thread: string; agent: string; name: string; folder: string; error: string; state: string }[] }
 /** A group in a tmux session (session option @groups). `project` is its context bundle id, empty until made. */
 export interface GroupInfo { id: string; name: string; project: string; color?: StackColor }
-export interface SessionsData { sessions: Pane[]; default_thread: string | null; auto_resume?: AutoResumeData; groups?: Record<string, GroupInfo[]>; unstacked_at?: Record<string, number> }
+export interface SessionsData { sessions: Pane[]; default_thread: string | null; auto_resume?: AutoResumeData; groups?: Record<string, GroupInfo[]>; unstacked_at?: Record<string, number>; broken_outcomes?: BrokenOutcome[]; collisions?: CollisionGroup[] }
 export interface AntigravityDelivery { after: number | null; since: number; key: string }
 
 function readDelivery(value: unknown): AntigravityDelivery | null {
@@ -835,12 +911,17 @@ export function noResponse(error: unknown) {
     || (typeof navigator !== 'undefined' && navigator.onLine === false)
 }
 
-/** What errorText says when no answer came: no connection, or an answer that took too long. */
+/** What errorText says when there is no connection. */
 export const NO_ANSWER = 'Tether cannot reach the server.'
+/** What errorText says when the request ran out of time. The server can still be at work on it. */
+export const SLOW_ANSWER = 'The server is slow to answer.'
 
 /** A failure in words a person can act on. Deliberate cancellations and HTTP errors keep their own text. */
 export function errorText(error: unknown) {
-  if (noResponse(error)) return NO_ANSWER
+  if (noResponse(error)) {
+    const offline = typeof navigator !== 'undefined' && navigator.onLine === false
+    return !offline && error instanceof Error && error.name !== 'NetworkError' ? SLOW_ANSWER : NO_ANSWER
+  }
   const codeError = [TypeError, ReferenceError, RangeError, SyntaxError, EvalError, URIError].some(kind => error instanceof kind)
   if (!codeError && error instanceof Error && error.message) return error.message
   console.error('Tether app error:', error)
@@ -877,7 +958,9 @@ export const goalStatusLabel = (status: string) => ({ active: 'Active', paused: 
 export interface LiveGoal { condition: string; met: boolean; status?: string; token_budget?: number | null; tokens_used?: number; time_used_seconds?: number; reason?: string; set_at?: number | null; checked_at?: number | null }
 export interface LiveTask { id: string; kind: 'shell' | 'monitor'; title: string; command: string; started: number | null; output: string | null; state: 'running' | 'ended' }
 export interface LiveState { goal: LiveGoal | null; tasks: LiveTask[]; thread?: string | null; holdEpoch?: string }
-export interface ModelOptions { agent: string; models: { id: string; label: string; current: boolean; effort?: boolean }[]; efforts: string[]; current_effort: string | null }
+export interface ModelOptions { agent: string; models: { id: string; label: string; current: boolean; effort?: boolean; efforts?: string[] }[]; efforts: string[]; current_effort: string | null
+  // Claude only. state is null when Tether cannot tell, and reason says why.
+  ultracode?: { supported: boolean; state?: boolean | null; reason?: string } }
 
 /** One pane's outcome of a broadcast (server/broadcast.py). sent_busy: the agent was working and took the typed text;
  * Tether keeps no queue. handed_off: in the Claude master's target list. */

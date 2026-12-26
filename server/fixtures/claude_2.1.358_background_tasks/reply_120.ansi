@@ -1,0 +1,40 @@
+[38;5;248m[48;5;236m❯ [38;5;231mFirst use Bash once with run_in_background true and the command: python3 -c "import time; time.sleep(600)" . Then use[39m
+  [38;5;231mthe Agent tool once, subagent_type general-purpose, run_in_background true, description "Probe agent", prompt: Use [39m
+  [38;5;231mBash once in the foreground with timeout 600000 and the command python3 -c "import time; time.sleep(590)" and then [39m
+  [38;5;231mreply done. Then reply with the word started and end your turn.[39m
+
+[38;5;114m[49m● [1m[39mBash[0m(python3 -c "import time; time.sleep(600)")
+  [38;5;248m⎿  Running in the background (↓ to manage)[39m
+
+[38;5;114m● [1m[39mAgent[0m(Probe agent)
+  [38;5;248m⎿  [39mBackgrounded agent [38;5;248m(↓ to manage · ctrl+o to expand)[39m
+
+[38;5;231m● [39mstarted
+
+  Waiting on: the background sleep (bon2t2d0b, 600 s) and the probe agent (a9b2c26bdcfc8d2c9, 590 s sleep). Both will
+  notify me on completion.
+
+[38;5;248m✻ Waiting for [1m1 [0m[38;5;248mbackground agent to finish[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mUse Bash once in the foreground (not in the background) with the command: python3 -c "import time; time.sleep(75)"   [39m
+  [38;5;231mThen reply done.[39m
+
+[38;5;114m[49m●[38;5;248m [1m[39mBash[0m(python3 -c "import time; time.sleep(75)")
+  [38;5;248m⎿  Running[38;5;114m [38;5;248min the background (↓ to manage)[39m
+
+[38;5;248m[48;5;236m❯ [38;5;231mDo not use any tools. Write a story of about 1200 words about a lighthouse keeper, in plain paragraphs.[39m
+
+[38;5;231m[49m●[39m Old Tomas had kept the light on Scarrow Point for thirty-one years, and in all that time he had never once slept
+  through a storm. He said it was a matter of habit, not virtue. A keeper's body learns the sound of the wind the way a
+  fisherman's learns the tide, and somewhere under the sleep it keeps listening.
+
+
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[38;5;248m❯ [39m
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  [38;5;248mHaiku 5.5 | ctx 9% (35k/1000k) | 7d 54% | empty | main[39m
+[38;5;248m  ⏸ manual mode on · [38;5;44m3 background tasks [38;5;248m· esc to interrupt · ↓ to manage[39m
+
+  [1m● main[0m
+  [38;5;248m◯ general-purpose  Sleeping 590 seconds in Bash[39m                                               [38;5;248m1m 8s · ↓ 21.7k tokens[39m
+

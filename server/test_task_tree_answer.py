@@ -41,6 +41,10 @@ def seen(frame, entry):
     return [terminal_input.picker_row_key(item) for item in menu['options'] if item['kind'] == 'option' and item.get('checked')]
 
 
+CLOSED = '─' * 80 + '\n❯ \n' + '─' * 80 + '\n'  # the input box: what follows an answered menu
+CODEX_CLOSED = '› \n\n  ? for shortcuts\n'  # the composer: what follows an answered menu
+
+
 class FakeTerminal:
     def __init__(self, screen, width=None):
         self.screen = screen
@@ -61,6 +65,8 @@ class FakeTerminal:
             cursor = self.screen.index('❯')
             rest = self.screen[cursor + 1:].replace('\n  ', '\n❯ ', 1)
             self.screen = self.screen[:cursor] + ' ' + rest
+        if argv[1] == 'send-keys' and argv[-1] == 'Enter':
+            self.screen = CODEX_CLOSED if '›' in self.screen else CLOSED
         return subprocess.CompletedProcess(argv, 0, '')
 
 
@@ -677,6 +683,17 @@ class HelperAnswerTests(unittest.TestCase):
         self.assertTrue(status['menu_verified'])
         self.assertEqual([option['text'] for option in status['options'][:2]], ['Text', 'Image'])
 
+    def test_a_helper_answer_reports_only_a_proven_reply(self):
+        self.transcript_records(self.tool_ask('tool-1'))
+        for result, calls in ((True, 1), (None, 0)):
+            row = menu_row(SCREEN, self.entry)
+            replied = Mock()
+            with self.subTest(result), patch.object(terminal_input, 'menu_choose', return_value=result):
+                answers.answer({'pane': HELPER['id'], 'thread': THREAD, 'digest': self.digest(row), 'choice': 1},
+                               self.entry, FakeTerminal(SCREEN), lambda _: row, self.send,
+                               reply_turn=self.reply_turn, on_replied=replied)
+                self.assertEqual(replied.call_count, calls)
+
     def test_idle_reply_goes_to_the_child(self):
         row = {'state': 'Idle', 'ask': self.store.ask(HELPER['id'], THREAD)}
         run = Mock()
@@ -967,3 +984,130 @@ class HelperAnswerTests(unittest.TestCase):
                 self.answer(row, self.digest(row), run, **fields)
             run.assert_not_called()
         self.send.assert_not_called()
+
+
+class AnswerProofTests(unittest.TestCase):
+    """B1072: after Enter, menu_choose reports an answer as sent only on proof that it arrived."""
+    setUp = HelperAnswerTests.setUp
+    transcript_records = HelperAnswerTests.transcript_records
+    tool_ask = HelperAnswerTests.tool_ask
+    tool_result = HelperAnswerTests.tool_result
+    request_menu = HelperAnswerTests.request_menu
+    request_choice = HelperAnswerTests.request_choice
+
+    def choose(self, after, choice=1, label='Text', record=False):
+        """Press Enter on SCREEN; then the reads show `after` in turn, and the last one repeats."""
+        keys, reads = [], list(after)
+        self.transcript_records(self.tool_ask('tool-1'))
+
+        def run(argv, **kwargs):
+            if argv[1] == 'send-keys':
+                keys.append(argv[-1])
+                if record and argv[-1] == 'Enter':
+                    self.transcript_records(*([self.tool_ask('tool-1'), self.tool_result('tool-1')]
+                                              if record is True else record))
+                return subprocess.CompletedProcess(argv, 0, '')
+            if 'Enter' in keys:
+                return subprocess.CompletedProcess(argv, 0, reads[0] if len(reads) == 1 else reads.pop(0))
+            frame = SCREEN
+            for row in range(1, len(keys) + 1):  # each Down moves the cursor one row
+                frame = frame.replace(f'❯ {row}.', f'  {row}.').replace(f'  {row + 1}.', f'❯ {row + 1}.')
+            return subprocess.CompletedProcess(argv, 0, frame)
+
+        with patch.object(terminal_input, 'verify'):
+            return terminal_input.menu_choose(self.entry, choice, label=label, run=run, sleep=lambda _: None)
+
+    def test_the_transcript_record_proves_a_reply(self):
+        self.assertIs(self.choose([SCREEN], record=True), True)
+
+    def test_a_closed_screen_delivers_without_restarting_a_review(self):
+        self.assertIsNone(self.choose([CLOSED]))
+
+    def test_an_unchanged_question_is_unconfirmed(self):
+        for name, after in (('same question', [SCREEN]), ('unreadable pane', ['redrawing']),
+                            ('one closed frame', [CLOSED, SCREEN]),
+                            ('closed frames around an unread one', [CLOSED, 'redrawing', CLOSED, SCREEN])):
+            with self.subTest(name), self.assertRaisesRegex(terminal_input.DeliveryUncertain, 'question close'):
+                self.choose(after)
+
+    def test_chat_about_this_is_not_a_reply(self):
+        self.assertIsNone(self.choose([SCREEN], choice=4, label='Chat about this', record=True))
+
+    def refused_records(self):
+        result = self.tool_result('tool-1')
+        result['message']['content'][0]['is_error'] = True
+        return [self.tool_ask('tool-1'), result]
+
+    def test_a_cancelled_or_interrupted_result_is_not_an_answer(self):
+        for name, after in (('screen closed', [CLOSED]), ('screen unchanged', [SCREEN])):
+            with self.subTest(name), self.assertRaisesRegex(terminal_input.DeliveryUncertain, 'cancelled or interrupted'):
+                self.choose(after, record=self.refused_records())
+
+    def test_chat_about_this_is_delivered_by_its_refused_result(self):
+        self.assertIsNone(self.choose([SCREEN], choice=4, label='Chat about this', record=self.refused_records()))
+
+    def test_a_question_gone_from_the_transcript_is_not_an_answer(self):
+        for name, records in (('replaced transcript', [{'type': 'user', 'message': {'content': 'hello'}}]),
+                              ('superseded question', [self.tool_ask('tool-1'), self.tool_ask('tool-2', 'Which size?')])):
+            with self.subTest(name), self.assertRaisesRegex(terminal_input.DeliveryUncertain, 'question close'):
+                self.choose([SCREEN], record=records)
+
+    def test_an_unread_transcript_is_not_an_answer(self):
+        self.transcript_records(self.tool_ask('tool-1'), self.tool_result('tool-1'))
+        self.assertEqual(terminal_input.ask_result(self.entry, 'tool-1'), 'answered')
+        with patch('history.advance', return_value=None):  # the stat failed
+            self.assertIsNone(terminal_input.ask_result(self.entry, 'tool-1'))
+        with patch('history.advance', side_effect=OSError):
+            self.assertIsNone(terminal_input.ask_result(self.entry, 'tool-1'))
+
+    def question_shown(self, frame):
+        state = terminal_input.choice_state
+        return bool(state.ask_current(frame) or state.ask_review(frame) or state.ask_review_346(frame))
+
+    def test_the_live_47_column_screens_read_as_open_then_closed(self):
+        screens = Path(__file__).parent / 'fixtures/claude_2.1.358_answer'
+        for name, closed in (('question-47', False), ('review-47', False), ('answered-47', True)):
+            frame = (screens / f'{name}.ansi').read_text()
+            lines = terminal_input.ANSI_SGR.sub('', frame).splitlines()
+            with self.subTest(name):
+                self.assertEqual(bool(terminal_input.claude_input_box(
+                    lines, terminal_input.claude_prompt_row(lines, frame))), closed)
+                self.assertEqual(self.question_shown(frame), not closed)
+
+    def test_no_captured_claude_question_reads_as_the_input_box(self):
+        # The input box counts as "the question closed", so no question screen may look like it. A confirm dialog
+        # can keep the box drawn below it: menu_choose reads the menu first (test_claude_teach_auto_mode).
+        checked = 0
+        root = Path(__file__).parent
+        for path in sorted([*root.glob('fixtures/claude*/**/*'), *root.glob('test_fixtures/native_ask/*')]):
+            if path.suffix not in ('.ansi', '.txt'):
+                continue
+            frame = path.read_text(errors='replace')
+            if not self.question_shown(frame):
+                continue
+            lines = terminal_input.ANSI_SGR.sub('', frame).splitlines()
+            checked += 1
+            with self.subTest(path.name):
+                self.assertFalse(terminal_input.claude_input_box(
+                    lines, terminal_input.claude_prompt_row(lines, frame)))
+        self.assertGreater(checked, 20)
+
+    def test_the_route_restarts_a_saved_review_only_on_a_proven_reply(self):
+        revision = menu_row(SCREEN, self.entry)['attention']['menu_verified']
+        for name, record, mak, restarts in (('recorded, Mak', True, True, 1), ('recorded, a tool', True, False, 0),
+                                            ('screen only, Mak', False, True, 0)):
+            terminal = FakeTerminal(SCREEN)
+
+            def run(argv, **kwargs):
+                done = terminal(argv, **kwargs)
+                if record and argv[1] == 'send-keys' and argv[-1] == 'Enter':
+                    self.transcript_records(self.tool_ask('tool-1'), self.tool_result('tool-1'))
+                return done
+
+            with self.subTest(name), patch.object(terminal_input, 'verify'), \
+                    patch.object(server, '_restart_saved_review') as restart, \
+                    patch.object(server, '_mak_request', return_value=mak), \
+                    patch.object(server.answer_gate, 'from_mak', return_value=mak):
+                self.transcript_records(self.tool_ask('tool-1'))
+                self.assertEqual(self.request_menu(run, revision=revision), 200)
+                self.assertEqual(restart.call_count, restarts)

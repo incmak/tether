@@ -69,6 +69,21 @@ def fingerprints():
                                                    # B1407's "Teach auto mode" captures: test_claude_teach_auto_mode
                                                    # checks them.
                                                    'claude_2.1.346_teach_auto_mode', 'claude_2.1.358_teach_auto_mode',
+                                                   # B1072's question card captures: test_task_tree_answer checks them.
+                                                   'claude_2.1.358_answer',
+                                                   # B1701's notices under the mode row: test_footer checks them.
+                                                   'claude_2.1.358_mode_notices',
+                                                   # B1732's restored-draft footers: test_session_controls checks them.
+                                                   # B1771's covered and wrapped footers: test_session_controls checks that no stash reads as gone
+                                                   # on them.
+                                                   'claude_2.1.358_stash_refused',
+                                                   'claude_2.1.358_stash_restored',
+                                                   # B1729's tall-command captures: test_codex_tall_command checks them.
+                                                   'codex_0.177.3_tall_command', 'codex_0.180.0_tall_command',
+                                                   # B1727's agent count row and B1730's Stop screens: test_footer and test_subagent_stop check them.
+                                                   'claude_2.1.358_more_agents',
+                                                   # B1707's background tasks footers: test_footer checks them.
+                                                   'claude_2.1.358_background_tasks',
                                                    # B1678's permission hook captures: test_claude_working checks them.
                                                    'claude_2.1.358_permission_hook',
                                                    # B1629's picture-only drafts: test_claude_21357_picture_draft
@@ -95,6 +110,8 @@ def fingerprints():
                                                    'codex_0.180.0_draft',
                                                    # B1669's drafts with no hint row: test_codex_no_hint checks them.
                                                    'codex_0.177.3_no_hint', 'codex_0.180.0_no_hint',
+                                                   # B1692's screens with an empty status line: test_codex_empty_status checks them.
+                                                   'codex_0.177.3_empty_status', 'codex_0.180.0_empty_status',
                                                    # B1364's captures of a message held during startup:
                                                    # test_codex_startup and
                                                    # test_codex_01773_picture_draft check them.
@@ -105,6 +122,8 @@ def fingerprints():
                                                    # B1679's captures of a warning one space after the hints:
                                                    # test_codex_one_space checks them.
                                                    'codex_0.177.3_one_space', 'codex_0.180.0_one_space',
+                                                   # B1699's Plan mode captures: test_codex_plan_mode checks them.
+                                                   'codex_0.177.3_plan_mode', 'codex_0.180.0_plan_mode',
                                                    # B1170's Codex 0.144.1 trust card (synthesised from its snapshot):
                                                    # test_codex_trust_card checks it.
                                                    'codex_0.144.1_trust',
@@ -177,11 +196,24 @@ def fingerprints():
                                                    # B1560's agy 1.6.3 Orchestrator footers: test_agy_orchestrator checks
                                                    # them.
                                                    'antigravity_1.6.3_orchestrator',
+                                                   # B1642's agy 1.6.4 picker on Orchestrator: test_agy_orchestrator
+                                                   # checks them.
+                                                   'antigravity_1.6.4_orchestrator_picker',
                                                    # B1226's agy 1.6.3 drafts and queue rows: test_agy_prompt_draft checks them.
                                                    'antigravity_1.6.3_drafts',
                                                    # B1415's agy 1.5.30 composer wrap captures: test_agy_chooser_keys
                                                    # checks them.
-                                                   'antigravity_1.5.30_wrap'))
+                                                   'antigravity_1.5.30_wrap',
+                                                   # B1382's agy 1.6.4 command choosers: test_agy_command_request checks
+                                                   # them.
+                                                   'antigravity_1.6.4_command',
+                                                   # B159's usage-limit menus: test_usage_limit_menu checks them.
+                                                   'claude_2.1.358_usage_limit',
+                                                   # B1334's /permissions menu: test_codex_key_binding checks it.
+                                                   'codex_0.177.3_permissions',
+                                                   # B1566's linked worktree trust cards: test_claude_screen_parsers
+                                                   # checks them.
+                                                   'claude_2.1.358_trust'))
     for path in fixtures:
         # B1175's composer capture postdates the baseline. test_wrapped_draft checks its cursor.
         if path.relative_to(FIXTURES).as_posix() == 'claude_2.1.337_input_draft/task-stop.ansi':
@@ -215,6 +247,8 @@ def fingerprints():
                 uuid4=lambda: SimpleNamespace(hex='fixture'))))
             stack.enter_context(patch.object(prompt_actions, 'ledger', prompt_actions.Ledger(clock=clock)))
             entry = {'id': '%818', 'owner_pid': 1, 'process_start': 1, 'writable': True}
+            # B1566: the fake pane has no folder. test_claude_screen_parsers checks the trust card's folder.
+            stack.enter_context(patch.object(terminal_input, 'trust_folder_ok', lambda entry, card: True))
             observed = {
                 # B1214 names the dialog that numbered_prompt read. The baseline compares the rest with origin/main.
                 'choice': {agent: [choice_state.parse(frame, agent), _without_dialog(choice_state.numbered_prompt(frame, agent)),
@@ -244,6 +278,11 @@ def fingerprints():
                         # B1499: whether the /permissions body is one Claude draws. test_permissions_dialog checks it.
                         if dialog := (status.get('attention') or {}).get('permissions'):
                             dialog.pop('verified', None)
+                        for card in (status.get('approval'), status.get('attention')):
+                            if card:
+                                card.pop('screenPrompt', None)
+                                card.pop('screenKeys', None)
+                    if agent == 'codex':  # B1334: test_codex_key_binding checks the screen binding.
                         for card in (status.get('approval'), status.get('attention')):
                             if card:
                                 card.pop('screenPrompt', None)

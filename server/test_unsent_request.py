@@ -5,6 +5,7 @@ import re
 import subprocess
 import tempfile
 import threading
+from collections import deque
 import unittest
 from unittest.mock import Mock, patch
 
@@ -267,6 +268,10 @@ class StopWaitsForTheSendTests(unittest.TestCase):
         self.enterContext(patch.object(review_links, '_lock', threading.Lock()))
         self.reserved = {}
         self.enterContext(patch.object(review_links, '_feedback_in_flight', self.reserved))
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.carried = Path(self.folder.name) / 'entered-sends.json'
+        self.enterContext(patch.object(server.paths, 'ENTERED_SENDS', self.carried))
 
     def test_a_stop_lets_the_send_finish_and_its_link_record_it(self):
         done, typing, recorded = [], threading.Event(), threading.Event()
@@ -299,6 +304,19 @@ class StopWaitsForTheSendTests(unittest.TestCase):
         # Nothing can type or write a link after this point.
         self.assertFalse(self.lock.acquire(blocking=False))
         self.assertFalse(review_links._lock.acquire(blocking=False))
+        self.assertTrue(self.carried.exists())
+
+    def test_the_next_server_takes_the_entered_sends_once(self):
+        """B1743: with the list, a page proves that a send which the restart refused never reached Enter."""
+        with patch.object(send_timing, '_entered', deque([('%1', 'a', 10.0)])), \
+                patch.object(send_timing, '_entered_since', 5.0):
+            server.finish_send()
+        with patch.object(send_timing, '_entered', deque()), patch.object(send_timing, '_entered_since', 99.0):
+            send_timing.load(self.carried)
+            self.assertEqual(send_timing.report('%1'), {'entered': ['a'], 'enteredSince': 5000})
+        with patch.object(send_timing, '_entered', deque()), patch.object(send_timing, '_entered_since', 99.0):
+            send_timing.load(self.carried)  # a crash after the first load leaves no list
+            self.assertEqual(send_timing.report('%1'), {'entered': [], 'enteredSince': 99000})
 
     def test_a_stop_does_not_wait_for_ever(self):
         self.reserved['link'] = object()
@@ -306,6 +324,7 @@ class StopWaitsForTheSendTests(unittest.TestCase):
             server.finish_send()
         review_links.finish_deliveries(.01)
         self.assertTrue(review_links._lock.locked())
+        self.assertFalse(self.carried.exists())  # a send may still press Enter: the next server must not trust a list
 
 
 if __name__ == '__main__':

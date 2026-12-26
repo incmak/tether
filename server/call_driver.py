@@ -190,6 +190,7 @@ class Driver:
                 self.bot.request('hangup', live)
             except (BotError, CallRefused) as exc:
                 self.log('bot_error', call_id=live, status=getattr(exc, 'status', None))
+        self.planner.lose_live()
 
 
 class Session:

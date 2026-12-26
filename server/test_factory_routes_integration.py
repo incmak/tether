@@ -575,7 +575,7 @@ class StartupReceiptPersistenceTests(unittest.TestCase):
             if isinstance(node, ast.Call):
                 if isinstance(node.func, ast.Name) and node.func.id == '_load_startup_receipts':
                     load_line = node.lineno
-                if isinstance(node.func, ast.Name) and node.func.id == 'ThreadingHTTPServer':
+                if isinstance(node.func, ast.Name) and node.func.id == 'TetherHTTPServer':
                     http_line = node.lineno
         self.assertIsNotNone(load_line, 'server.py __main__ must load persisted receipts on startup')
         self.assertIsNotNone(http_line)

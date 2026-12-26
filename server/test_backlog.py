@@ -574,6 +574,50 @@ class BacklogTests(unittest.TestCase):
         projects_api.post(oversized)
         self.assertEqual(oversized.status, 413)
 
+    def test_claim_before_send_refuses_a_changed_item_and_releases_a_failed_send(self):
+        backlog.add('Ship it')
+        backlog.add('Then announce it', needs=['B1'])
+
+        def text():
+            return backlog.read()['text']
+
+        def refused(ref, expect, message):
+            before = text()
+            with self.assertRaisesRegex(projects.ProjectError, message):
+                backlog.claim_send(ref, 'codex · pane %9 · chat new-chat', expect)
+            self.assertEqual(text(), before)
+
+        refused('B2', '', 'B2 waits on B1.*Nothing was sent')
+        backlog.start('B1', 'claude · pane %1 · chat old-chat', pane='%1', chat='old-chat')
+        refused('B1', '', 'it is in progress by claude · pane %1. Nothing was sent')
+        seen = backlog.claim('B1')
+        before = text()
+
+        made = backlog.claim_send('B1', 'codex · pane %9 · chat new-chat', seen)
+        self.assertIn('  - Claim lost: claude · pane %1 · chat old-chat\n', text())
+        refused('B1', seen, 'B1 changed')  # a second sender saw the old line
+        backlog.send_settled('B1', made['claim'], previous=made['previous'])  # not sent
+        self.assertEqual(text(), before)
+
+        made = backlog.claim_send('B1', 'codex · pane %9 · chat new-chat', seen)
+        backlog.send_settled('B1', made['claim'], who='codex · pane %9 · chat new-chat')
+        self.assertEqual(backlog.claim('B1').strip(), '- Doing: codex · pane %9 · chat new-chat')
+
+        backlog.mark_done('B1', pane='%9', chat='new-chat')
+        refused('B1', '', 'B1 is already done. Nothing was sent')
+
+    def test_settling_a_send_leaves_a_claim_that_the_new_tab_made(self):
+        backlog.add('Ship it')
+        made = backlog.claim_send('B1', 'claude · new tab', '')
+        backlog.start('B1', 'claude · pane %7 · chat own-chat', pane='%7', chat='own-chat')
+        before = backlog.read()['text']
+        self.assertNotIn('Claim lost', before)
+        backlog.send_settled('B1', made['claim'], who='claude · pane %7')
+        backlog.send_settled('B1', made['claim'], previous=made['previous'])
+        self.assertEqual(backlog.read()['text'], before)
+        with self.assertRaisesRegex(projects.ProjectError, 'Invalid status lines'):
+            backlog.send_settled('B1', made['claim'], previous=['- [ ] forged item'])
+
     def test_friday_adds_and_starts_without_a_version(self):
         added = Handler('/mobile/api/projects/backlog-add', {'text': 'Try the dark theme'})
         projects_api.post(added)

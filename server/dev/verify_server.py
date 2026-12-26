@@ -67,7 +67,7 @@ ALLOWED = {
     'POST': {'prefs', 'projects/backlog', 'projects/personal-notes', 'factory/history', 'factory/goals',
              'ui-usage', 'command-history/count', 'command-history/delete', 'command/record', 'command/route',
              'saved-layouts/save', 'saved-layouts/rename', 'saved-layouts/update', 'saved-layouts/delete',
-             'saved-layouts/restore', 'saved-layouts/opened'},
+             'saved-layouts/restore', 'saved-layouts/opened', 'projects/backlog-claim'},
 }
 def factory_fixture(_pane):
     import factory_history
@@ -112,6 +112,9 @@ FIXTURES = {
     # No standing outcome runs in the fixture. A recipe stubs the listing to show outcomes.
     'outcomes': lambda _pane: {'outcomes': []},
     'factory': factory_fixture,
+    'collisions': lambda _pane: {'at': 0, 'collisions': [], 'by_pane': {}},
+    'triage-context': lambda _pane: {},
+    'verification': lambda _pane: {},
     'friday-think': thinking_fixture,
 }
 # The UI calls these routes, but the fixture server leaves them off. This list
@@ -159,7 +162,7 @@ REFUSED = {
         'quick-tab/route', 'quick-tab/start', 'rename', 'restart-tab', 'resume', 'review-grant', 'review-link',
         'review-stalled', 'review-stop',
         'side-shell', 'side-shell/end', 'sleep', 'split', 'start', 'stop-task', 'subagent-stop',
-        'suggest-groups', 'suggest-name', 'tab-brief', 'task-models', 'tmux-sessions', 'type', 'unqueue',
+        'suggest-groups', 'suggest-name', 'tab-brief', 'tab-channel', 'task-models', 'tmux-sessions', 'type', 'unqueue',
         'task-tree/answer', 'task-tree/close', 'task-tree/done', 'task-tree/move',
         # These access live browsers, host services, login flows, or external workers.
         'accounts/add-token', 'accounts/refresh', 'accounts/switch', 'antigravity-provider', 'browser/ack', 'browser/agents',

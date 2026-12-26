@@ -230,7 +230,7 @@ class LaunchTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             chrome = root / 'chrome'
-            chrome.write_text('#!/bin/sh\nprintf "%s\\n" "$$" >&2\n')
+            chrome.write_text('#!/bin/sh\nprintf "%s\\n" "$$" >&2\nread _ <&3 || :\n')  # stay alive until the pipe closes
             chrome.chmod(0o700)
             profile = root / 'profile'
             logs = root / 'logs' / 'stderr'
@@ -238,9 +238,13 @@ class LaunchTests(unittest.TestCase):
             with patch.dict(os.environ, {'TETHER_CHROME_STDERR': str(logs)}):
                 for _ in range(2):
                     pid, read_fd, write_fd = browser.launch(str(chrome), profile)
-                    os.close(read_fd)
-                    os.close(write_fd)
-                    self.assertEqual(os.waitpid(pid, 0), (pid, 0))
+                    try:
+                        self.assertEqual(os.getpgid(pid), pid)  # _reap() signals this group
+                    finally:
+                        os.close(read_fd)
+                        os.close(write_fd)
+                        ended = os.waitpid(pid, 0)
+                    self.assertEqual(ended, (pid, 0))
                     expected.append(f'{pid}\n')
             self.assertCountEqual([path.read_text() for path in logs.iterdir()], expected)
 
@@ -259,6 +263,25 @@ class ConnectionTests(unittest.TestCase):
         self.assertTrue(self.closed.wait(2))
         self.conn.reader.join(2)
         self.assertFalse(self.conn.reader.is_alive())
+
+    def test_a_stopped_connection_never_reads_a_later_pipe(self):  # B792
+        from_chrome_r, from_chrome_w = os.pipe()
+        to_chrome_r, to_chrome_w = os.pipe()
+        busy, release = threading.Event(), threading.Event()
+        conn = browser.Connection(from_chrome_r, to_chrome_w, lambda *_: (busy.set(), release.wait(5)))
+        os.write(from_chrome_w, b'{"method": "x"}\0')
+        self.assertTrue(busy.wait(5))  # the reader handles an event; it is not inside os.read
+        conn._shut()
+        later_r, later_w = os.pipe()  # the next browser: it must not get a number the old reader still reads
+        for fd in (to_chrome_r, later_r, later_w):
+            self.addCleanup(os.close, fd)
+        os.write(later_w, b'reply')
+        os.close(from_chrome_w)  # the old browser ends: a reader that still waits gets end of file
+        release.set()
+        conn.reader.join(5)
+        self.assertFalse(conn.reader.is_alive())
+        os.set_blocking(later_r, False)
+        self.assertEqual(os.read(later_r, 100), b'reply')
 
     def test_call_fails_promptly_when_its_session_detaches(self):
         received = threading.Event()

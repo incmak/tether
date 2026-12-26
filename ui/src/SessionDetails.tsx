@@ -19,7 +19,7 @@ const NAME_LIMIT = 40
 
 export interface SessionDetailsActions {
   onFiles: (folder: string) => void
-  onModel?: () => void  // undefined while the agent works or the tab is read-only: the model picker would refuse
+  onModel?: () => void  // undefined when the tab is read-only or its model list needs a terminal that is busy
   onUsage?: () => void
   onLive: (show: 'goal' | 'tasks' | 'crons') => void
   onTools?: () => void

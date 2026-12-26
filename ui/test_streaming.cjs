@@ -49,14 +49,14 @@ async function main() {
   assert.equal(calls, 1)
   assert.equal(streams[0].url, '/mobile/api/stream?session=%251&preview=0')
   streams[0].onmessage({ data: '{"messages":[],"source":"stream"}' })
-  assert.equal(states[0].source, 'stream')
+  assert.equal(states.at(-3).source, 'stream')
   assert.equal(signals[0].aborted, true)
   await tick(); assert.equal(calls, 1, 'healthy SSE stops polls')
   streams[0].listeners.get('idle')(); await tick(); assert.equal(calls, 1)
   streams[0].onerror(); fail = true
-  await tick(); assert.equal(states[1], 'offline', 'failed fallback drives reconnect banner')
+  await tick(); assert.equal(states.at(-2), 'offline', 'failed fallback drives reconnect banner')
   fail = false
-  await tick(); assert.equal(states[1], ''); assert.equal(states[0].source, 'poll')
+  await tick(); assert.equal(states.at(-2), ''); assert.equal(states.at(-3).source, 'poll')
   streams[0].onmessage({ data: '{"messages":[],"source":"reconnected"}' })
   const before = calls; await tick(); assert.equal(calls, before)
   streams[0].listeners.get('unavailable')(); streams[0].listeners.get('idle')()
@@ -69,7 +69,7 @@ async function main() {
   clock += 26000; await tick()
   assert.equal(streams[1].closed, true, 'stalled streams reconnect and poll')
   assert.equal(streams.length, 3)
-  await hook.refresh(); assert.equal(states[1], '')
+  await hook.refresh(); assert.equal(states.at(-2), '')
   cleanup(); assert.equal(streams[2].closed, true); assert.equal(timers.size, 0); assert.equal(events.size, 0)
   // B63: fetch first, then open the stream with the version on screen; `same` keeps the stream live without a poll.
   let release

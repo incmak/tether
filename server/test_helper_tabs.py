@@ -30,6 +30,7 @@ from terminal_input import DeliveryUnknown, DraftError, UnconfirmedDelivery
 
 OWNER = '0f8fad5b-d9cb-469f-a165-70867728950e'
 HELPER = '1f8fad5b-d9cb-469f-a165-70867728950e'
+NEW_OWNER = '3f8fad5b-d9cb-469f-a165-70867728950e'
 OTHER = '2f8fad5b-d9cb-469f-a165-70867728950e'
 REVIEW_SEND = server.review_send
 UNCONFIRMED_HELPER = "Tether cannot confirm that helper's conversation right now. Try again in a moment."
@@ -70,6 +71,10 @@ class Tmux:
         self.calls.append((args, kwargs))
         if args == [paths.TMUX, 'display-message', '-p', '#{pid}:#{start_time}']:  # auto_resume.server_id on a close
             return subprocess.CompletedProcess(args, 0, stdout='10:20\n')
+        if args[:3] == [paths.TMUX, 'list-panes', '-a']:
+            rows = ''.join('\t'.join((pane, '', '', raw, '$1', '', '', '', '')) + '\n'
+                           for pane, raw in self.options.items())
+            return subprocess.CompletedProcess(args, 0, stdout=rows)
         if args[:4] == [paths.TMUX, 'display-message', '-p', '-t'] and args[5] == '#{pane_pid}\t#{pane_current_command}':
             assert kwargs == dict(capture_output=True, text=True, timeout=5)
             command = self.commands.get(args[4])
@@ -85,6 +90,8 @@ class Tmux:
             assert kwargs == dict(check=True, capture_output=True, timeout=5)
             self.options[args[4]] = args[6]
             return subprocess.CompletedProcess(args, 0)
+        if args[:2] == [paths.TMUX, 'capture-pane']:  # a waiting helper's screen: no usage-limit menu
+            return subprocess.CompletedProcess(args, 0, stdout='')
         raise AssertionError(args)
 
     def record(self):
@@ -182,6 +189,44 @@ class HelperTests(unittest.TestCase):
     def poll(self, now=1010, caller=True):
         return helpers.poll({'pane': '%13', 'session': '%12'}, self.entries[0] if caller else None,
                             self.entries, self.run, self.status, self.reply, self.timeline, now=lambda: now)
+
+    def test_rebind_moves_only_what_names_the_cleared_conversation_in_that_pane(self):
+        record = self.reset_record(home_pane='%12', home_thread=OWNER, root_pane='%12', root_thread=OWNER)
+        others = {'%14': dict(record, owner_pane='%99', home_pane='%99', root_pane='%99'),
+                  '%15': dict(record, owner_thread=OTHER, home_thread=OTHER, root_thread=OTHER),
+                  '%16': dict(record, owner_thread=OTHER, home_thread=OTHER)}
+        for pane, other in others.items():
+            self.run.options[pane] = json.dumps(other)
+        helpers.rebind('%12', OWNER, NEW_OWNER, self.run)
+        moved = dict(record, owner_thread=NEW_OWNER, home_thread=NEW_OWNER, root_thread=NEW_OWNER)
+        self.assertEqual(self.run.record(), moved)
+        self.assertEqual({pane: json.loads(self.run.options[pane]) for pane in others},
+                         dict(others, **{'%16': dict(others['%16'], root_thread=NEW_OWNER)}))
+
+    def test_rebind_moves_the_other_helpers_when_one_pane_is_gone(self):
+        record = self.reset_record()
+        self.run.options.update({'%14': json.dumps(record), '%15': json.dumps(record)})
+
+        def run(args, **kwargs):
+            if args[1] == 'display-message' and args[4] == '%13':
+                return subprocess.CompletedProcess(args, 1, stdout='\n')
+            return self.run(args, **kwargs)
+        with patch.object(helpers.syslog, 'syslog') as log:
+            helpers.rebind('%12', OWNER, NEW_OWNER, run)
+        self.assertEqual([json.loads(self.run.options[pane])['owner_thread'] for pane in ('%13', '%14', '%15')],
+                         [OWNER, NEW_OWNER, NEW_OWNER])
+        self.assertIn('%13', log.call_args.args[0])
+
+    def test_owner_sends_and_waits_after_clear(self):
+        self.entries[0]['thread'] = NEW_OWNER
+        self.assertEqual(self.request('send')[0], 409)
+        helpers.rebind('%12', OWNER, NEW_OWNER, self.run)
+        self.assertEqual(self.request('send')[0], 200)
+        self.reset_record()
+        helpers.rebind('%12', OWNER, NEW_OWNER, self.run)
+        self.assertEqual(self.request('wait')[0], 200)
+        self.entries[0]['thread'] = OTHER
+        self.assertEqual(self.request('send')[0], 409)
 
     def test_load_rejects_unowned_and_malformed_records_for_both_commands(self):
         for agent in ('claude', 'codex'):
@@ -402,12 +447,10 @@ class HelperTests(unittest.TestCase):
         self.run.options['%14'] = json.dumps(dict(owner_pane='%13', sent_at=1000))
         review_links.add(worker='%14', reviewer='%13', reviewer_thread=HELPER, name='Review the work', agent='codex')
 
-        with patch.object(review_links, 'mark_parent_send') as stamp, \
-                patch.object(review_links, 'agent_prompt') as mark:
+        with patch.object(review_links, 'agent_prompt') as mark:
             self.assertEqual(self.request('send'), (200, {'sent': True, 'pane': '%13', 'delivery': 'queued'}))
         self.send.assert_called_once_with(self.entries[1], 'Follow up', 'Idle', held=True, agent_message=True, sender='%12')
-        stamp.assert_called_once_with('%13', worker_thread=HELPER)
-        mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER)
+        mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER, stamped=True)
 
     def test_agent_send_refuses_a_reviewer_when_its_worker_has_a_different_owner(self):
         self.run.options['%14'] = json.dumps(dict(owner_pane='%12', sent_at=1000))
@@ -431,13 +474,9 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(self.request('send')[0], 200)
         self.send.assert_called_once_with(self.entries[1], 'Follow up', 'Idle', held=True, agent_message=True, sender='%12')
 
-    def test_agent_send_stamps_the_review_cap_before_delivery_and_keeps_it_on_failure(self):
-        # B292: a parent's turn can finish before the send returns, so the stamp must already be stored. A failed
-        # send keeps it: the upgrade pause then holds for at most AGENT_PROMPT_TTL.
-        with patch.object(review_links, 'mark_parent_send') as stamp, \
-                patch.object(review_links, 'agent_prompt') as mark:
+    def test_agent_send_grants_only_after_delivery(self):
+        with patch.object(review_links, 'agent_prompt') as mark:
             def delivered(*args, **kwargs):
-                stamp.assert_called_once_with('%13', worker_thread=HELPER)
                 mark.assert_not_called()
                 return 'submitted'
             self.send.side_effect = delivered
@@ -445,12 +484,10 @@ class HelperTests(unittest.TestCase):
             mark.assert_called_once()
             for failure in (RuntimeError('tmux failed'), OSError('pane gone')):
                 with self.subTest(failure=type(failure).__name__):
-                    stamp.reset_mock()
                     mark.reset_mock()
                     self.reset_record()
                     self.send.side_effect = failure
                     self.assertNotEqual(self.request('send')[0], 200)
-                    stamp.assert_called_once()
                     mark.assert_not_called()
 
     def test_agent_send_marks_the_worker_review_links_only_when_delivered(self):
@@ -462,11 +499,11 @@ class HelperTests(unittest.TestCase):
             mark.assert_not_called()
             self.reset_record()
             self.assertEqual(self.request('send')[0], 200)
-            mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER)
+            mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER, stamped=True)
             mark.reset_mock()
             self.entries[0]['helper'] = 'reviewer'
             self.assertEqual(self.request('send')[0], 200)
-            mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER)
+            mark.assert_called_once_with('%13', sender='%12', sender_thread=OWNER, worker_thread=HELPER, stamped=True)
             # A guessed owner id is no proof for a review grant.
             mark.reset_mock()
             self.reset_record(owner_thread=None)
@@ -621,6 +658,21 @@ class HelperTests(unittest.TestCase):
         self.entries.append(helper)
         del self.run.options['%13']
         self.assertEqual(self.request('send'), (400, {'error': 'That session has ended. Select another tab.'}))
+        self.send.assert_not_called()
+
+    def test_send_closes_the_usage_limit_menu_and_delivers_once(self):
+        self.status.return_value = {'state': 'Input needed'}
+        with patch.object(agent_tabs, 'clear_usage_limit_menu', return_value=True) as clear:
+            self.assertEqual(self.request('send')[0], 200)
+        clear.assert_called_once()
+        self.assertEqual(self.send.call_count, 1)
+        self.assertEqual(self.send.call_args.args[2], 'Idle')
+
+    def test_a_refused_send_presses_no_key_on_the_usage_limit_menu(self):
+        with patch.object(agent_tabs, 'clear_usage_limit_menu') as clear, \
+                patch.object(agent_tabs.review_links, 'check_agent_send', side_effect=ValueError(REVIEWER_SEND_ERROR)):
+            self.assertEqual(self.request('send'), (400, {'error': REVIEWER_SEND_ERROR}))
+        clear.assert_not_called()
         self.send.assert_not_called()
 
     def test_load_rejects_missing_or_nonnumeric_sent_at(self):

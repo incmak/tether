@@ -1,6 +1,7 @@
 """Codex 0.177.3 model and effort picker (B1337, B1329). Real captures: fixtures/codex_0.177.3_model/."""
 import unittest_isolated  # noqa: F401  (B290: isolate before fixtures)
 from pathlib import Path
+import re
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -47,6 +48,9 @@ def window(width, at, *, top):
     """A live capture of the 9-model list: rows 1-8 with ↓ (top) or rows 2-9 with ↑, cursor moved to row `at`."""
     screen = plain(FIXTURES / f'models-{"top" if top else "back-at-2"}-{width}.ansi')
     return screen if at == 2 else screen.replace('› 2. ', '  2. ').replace(f'\n  {at}. ', f'\n› {at}. ')
+
+
+CODEX_CLOSED = '› \n\n  ? for shortcuts\n'  # the composer: what follows an answered menu
 
 
 def replay(case, *frames, width=120, widths=None):
@@ -477,7 +481,7 @@ class CodexModelWindowCardTest(unittest.TestCase):
                     if argv[1] == 'send-keys':
                         keys.append(argv[-1])
                         return subprocess.CompletedProcess(argv, 0, stdout='')
-                    screen = window(width, 2 + keys.count('Down'), top=False)
+                    screen = CODEX_CLOSED if 'Enter' in keys else window(width, 2 + keys.count('Down'), top=False)
                     return subprocess.CompletedProcess(argv, 0, stdout=screen + (f'tether-width={width}\n' if 'display-message' in argv else ''))
 
                 with patch.object(terminal_input, 'verify'):
@@ -566,9 +570,29 @@ class CodexReviewRound3Test(unittest.TestCase):
                     self.assertEqual(keys, [])
 
     # Finding 2: /menu, /pick and the card's Cancel rest on a measured capture of the whole card, bound to its revision.
+    def test_menu_choose_needs_a_whole_card_or_a_measured_composer_after_enter(self):
+        framed = plain(FIXTURES.parent / 'codex_0.180.0_plan_mode' / 'idle-120.ansi')
+        frames = [window(120, 2 + k, top=False) for k in range(8)]
+        _, revision = card_of(frames[0])
+        # A redraw of the same list that lost its row 8, and a framed composer on a capture with no pane width.
+        clipped = re.sub(r'\n  9\. [^\n]*', '', window(120, 8, top=False))
+        self.assertNotEqual(clipped, window(120, 8, top=False))
+        self.assertIsNotNone(terminal_input.verified_numbered_menu(ENTRY, clipped))  # reads as another menu
+        for name, after, widths in (('clipped list', clipped, None), ('unmeasured composer', framed, {8: None})):
+            # The installed Codex lists 9 models, so rows 2-8 with no ↓ mark are not the whole list.
+            with self.subTest(name), patch.object(model_picker, 'codex_model_total', return_value=9):
+                run, keys = replay(self, *frames, after, widths=widths)
+                with self.assertRaisesRegex(terminal_input.DeliveryUncertain, 'question close'):
+                    terminal_input.menu_choose(ENTRY, 9, label='GPT-5.6-Luna', revision=revision, run=run,
+                                               sleep=lambda _: None)
+                self.assertEqual(keys[-1], 'Enter')
+        run, keys = replay(self, *frames, framed)
+        self.assertIsNone(terminal_input.menu_choose(ENTRY, 9, label='GPT-5.6-Luna', revision=revision, run=run,
+                                                     sleep=lambda _: None))
+
     def test_menu_choose_rests_each_key_on_a_measured_card(self):
         for width in (120, 60):
-            frames = [window(width, min(2 + k, 9), top=False) for k in range(9)]
+            frames = [window(width, 2 + k, top=False) for k in range(8)] + [CODEX_CLOSED]
             _, revision = card_of(frames[0])
             with self.subTest(width=width, case='measured'):
                 run, keys = replay(self, *frames, width=width)
@@ -601,7 +625,7 @@ class CodexReviewRound3Test(unittest.TestCase):
                         with self.assertRaises(terminal_input.MenuChanged):
                             terminal_input.codex_key_check(ENTRY, key, given, run)
         # Other screens keep their keys: the composer, and a Codex menu that is not the model picker.
-        run, _ = replay(self, plain(COMPOSER / 'model-menu-120.ansi').split('  Select Model')[0] + '›\n')
+        run, _ = replay(self, (COMPOSER / 'idle-120.ansi').read_text())
         terminal_input.codex_key_check(ENTRY, 'Enter', None, run)
 
     # Finding 3: one structural check for the panel and the card, and the count from the installed Codex's catalog.
@@ -713,12 +737,13 @@ class CodexReviewRound4Test(unittest.TestCase):
             menu, revision = card_of(screen)
             self.assertEqual(menu['question'], 'Usage')
             self.assertFalse(terminal_input.codex_picker_shown(screen))
+            bound = terminal_input.codex_screen_binding(ENTRY, screen)  # the card the user saw (B1334)
             for key in ('Escape', 'Enter', 'Down'):
                 with self.subTest(heading=heading, key=key):
                     run, _ = replay(self, screen)
-                    terminal_input.codex_key_check(ENTRY, key, None, run)
+                    terminal_input.codex_key_check(ENTRY, key, None, run, screen_prompt=bound)
             with self.subTest(heading=heading, write='menu Enter'):
-                run, keys = replay(self, screen, '› \n')
+                run, keys = replay(self, screen, CODEX_CLOSED)
                 terminal_input.menu_choose(ENTRY, 1, label='View analytics', revision=revision, run=run,
                                            sleep=lambda _: None)
                 self.assertEqual(keys, ['Enter'])

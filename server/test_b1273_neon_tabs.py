@@ -651,7 +651,7 @@ class SandboxDetectionAndModeTests(unittest.TestCase):
                 self.assertIsNotNone(card)
                 self.assertTrue(card['actionable'])
                 self.assertTrue(card['_agy_command'])
-                self.assertEqual(card['answers'], {'approve': 1, 'reject': 4})
+                self.assertEqual(card['answers'], {'approve': None, 'reject': 4})  # the transcript adds Approve (B1382)
         self.assertTrue(terminal_input.AGY_MODE_HINT.search(
             'Auto mode: edits & safe commands auto-approved (shift+tab to cycle)'))
 

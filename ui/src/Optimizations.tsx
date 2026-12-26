@@ -135,7 +135,7 @@ function OptimizationGroup({ group, master, pending, onChange, onOpen }: { group
           <span><strong>{opt.name}</strong><small>{opt.summary}</small>
             <span className="optimization-meta"><span>{state}</span>{line && <span className={line.good ? 'is-good' : undefined}>{line.text}</span>}</span></span>
           <ChevronRight size={18} aria-hidden="true" /></button>
-        {switchable(opt) && <input type="checkbox" className="switch" role="switch" aria-label={opt.name} checked={!!opt.switch} disabled={pending || paused} onChange={event => onChange({ target: 'optimization', id: opt.id, on: event.target.checked })} />}
+        {switchable(opt) && <input type="checkbox" className="switch" role="switch" aria-label={opt.name} data-ui={opt.name} checked={!!opt.switch} disabled={pending || paused} onChange={event => onChange({ target: 'optimization', id: opt.id, on: event.target.checked })} />}
       </li>
     })}</ul>
   </div>

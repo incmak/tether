@@ -400,6 +400,7 @@ function BrowserView({ api: baseApi, pane, active, docked, fullControls, onPopOu
   const [stage, setStage] = useState({ width: 0, height: 0 })
   const [frame, setFrame] = useState<{ width: number; height: number } | null>(null)
   const [noting, setNoting] = useState(false)
+  const [sendingNotes, setSendingNotes] = useState(false)
   const [tool, setTool] = useState<Tool>('pen')
   const [shapes, setShapes] = useState<Shape[]>([])
   const [label, setLabel] = useState<{ x: number; y: number; left: number; top: number; text: string } | null>(null)
@@ -1338,7 +1339,7 @@ function BrowserView({ api: baseApi, pane, active, docked, fullControls, onPopOu
       <button type="button" className="browser-icon" aria-label="Clear notes" title="Clear" disabled={!shapes.length && !label} onClick={() => { setShapes([]); setLabel(null) }}><Trash2 size={17} /></button>
       <span className="browser-grow" />
       <button type="button" className="browser-icon" aria-label="Close notes" title="Close" onClick={stopNotes}><X size={17} /></button>
-      <button type="button" className="browser-send" onClick={() => void sendToChat()}><Send size={16} /><span>Send to chat</span></button>
+      <button type="button" className="browser-send" disabled={sendingNotes} onClick={() => { setSendingNotes(true); void sendToChat().finally(() => setSendingNotes(false)) }}><Send size={16} /><span>Send to chat</span></button>
     </div> : <form className="browser-bar" onSubmit={event => { event.preventDefault(); if (!watching && !windowView) void navigate(draft ?? '') }}>
       <button type="button" className="browser-icon" aria-label="Back" disabled={!nav.back || watching || windowView} onClick={() => tab && void act('browser/history', { tab: tab.id, action: 'back' })}><ArrowLeft size={17} /></button>
       <button type="button" className="browser-icon" aria-label="Forward" disabled={!nav.forward || watching || windowView} onClick={() => tab && void act('browser/history', { tab: tab.id, action: 'forward' })}><ArrowRight size={17} /></button>

@@ -55,7 +55,7 @@ stopButton.addEventListener('click', async () => {
   stopButton.disabled = true;
   try {
     const response = await fetch('/mobile/api/key', {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Codex-Mobile': '1'},
-      body: JSON.stringify({session: selected, thread, holdEpoch, key: 'Escape', stop: agent === 'claude' || agent === 'antigravity',
+      body: JSON.stringify({session: selected, thread, holdEpoch, key: 'Escape', stop: agent !== 'shell',
         ...(acpTurn ? {turn: acpTurn} : {})})});
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || 'Could not stop.');
@@ -497,7 +497,7 @@ function updateAttention(value) {
   ].filter(Boolean).join(' ');
   const claude = agent === 'claude';
   const loginCode = claude && value.login?.code && value.login.url;
-  document.querySelector('#attention-type').style.display = info || (claude && !loginCode) ? 'none' : '';
+  document.querySelector('#attention-type').style.display = info || (claude && !loginCode) || codexModelCard(value) || noScreenKeys(value) ? 'none' : '';
   document.querySelector('#attention-keys').style.display = info ? 'none' : '';
   if (wasHidden || atBottom) text.scrollTop = text.scrollHeight;
   // A one-choice question the server verified (menu_verified holds its revision) reads as a chat card with tappable options.
@@ -615,7 +615,8 @@ document.querySelector('#attention-type').addEventListener('submit', event => {
   if (!field.value) return;
   const login_url = agent === 'claude' ? pendingAttention?.login?.url : undefined;
   if (agent === 'claude' && (!pendingAttention?.login?.code || !login_url)) return;
-  sendTerminalInput('/mobile/api/type', {text: field.value, enter: true, login_url}); field.value = '';
+  sendTerminalInput('/mobile/api/type', {text: field.value, enter: true, login_url, screenPrompt: pendingAttention?.screenPrompt});
+  field.value = '';
 });
 const sameText = (a, b) => a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
 function storageKey() { return 'chat-draft:' + selected + ':' + thread; }
@@ -1360,11 +1361,15 @@ window.TetherTerminalIme?.attachTerminalIme(modelFrame);
 let modelSession = null, modelThread = null, modelAgent = null, modelEpoch;
 const modelKeys = document.querySelector('#model-keys');
 const sendingModelKeys = new Set();
-// Cancel on a Codex /model card names the card (its menu_verified revision); the server refuses it when the screen moved.
-function codexCardBinding(attention, key) {
+// A key from a Codex card names the screen behind it; the server refuses it when the screen moved. Cancel on a /model
+// card also names the card (its menu_verified revision).
+function codexModelCard(attention) {
   const question = attention?.reason === 'menu' ? attention.question || '' : '';
-  const card = question === 'Select Model and Effort' || question === 'Advanced Reasoning' || question.startsWith('Select Reasoning Level for ');
-  return key === 'Escape' && card && attention.menu_verified ? {revision: attention.menu_verified} : {};
+  return question === 'Select Model and Effort' || question === 'Advanced Reasoning' || question.startsWith('Select Reasoning Level for ');
+}
+function codexCardBinding(attention, key) {
+  return {...(attention?.screenPrompt ? {screenPrompt: attention.screenPrompt} : {}),
+    ...(key === 'Escape' && codexModelCard(attention) && attention.menu_verified ? {revision: attention.menu_verified} : {})};
 }
 function modelKeyBinding(key) {
   if (!modelSession || modelKeys.hidden) return null;
@@ -1372,7 +1377,7 @@ function modelKeyBinding(key) {
   // (B1415 r2 #3).
   if (modelAgent === 'antigravity' && modelSession === selected && modelThread === thread && noScreenKeys(pendingApproval)) return null;
   if (modelAgent === 'codex' && key !== 'C-c' && modelSession === selected && modelThread === thread)
-    return codexCardBinding(pendingAttention, key);
+    return codexCardBinding(pendingAttention || pendingApproval, key);
   if (modelAgent !== 'claude' || key === 'C-c') return {};
   if (modelSession !== selected || modelThread !== thread) return null;
   return screenKeyBinding(pendingApproval ?? pendingAttention, key);
@@ -1450,7 +1455,7 @@ async function openModelSheet() {
   try {
     const data = await modelRequest('/mobile/api/model-options', {session, thread: conversation, holdEpoch: epoch});
     if (!modelSheet.open) return;
-    const current = data.models.find(model => model.current) || data.models[0];
+    const current = data.models.find(model => model.current);
     // Row ids are list positions. The label lets the server refuse when the row now holds another model.
     modelBase = {session, thread: conversation, holdEpoch: epoch, model: current?.id, effort: data.current_effort || null,
       labels: new Map(data.models.map(model => [model.id, model.label]))};

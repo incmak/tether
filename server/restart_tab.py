@@ -1,9 +1,11 @@
-"""Restart a moved agent, or return a confirmation for uncertain Codex background work."""
+"""Restart a moved agent, or return a confirmation for uncertain Codex background work. Switch a Claude tab between
+the terminal and a direct connection (B1774)."""
 import hmac
 import json
 import os
 import re
 import secrets
+import shlex
 import subprocess
 import sys
 from threading import Lock
@@ -114,6 +116,87 @@ def respawn_resume(run, pane, folder, shell, thread, command, sleep, *, on_respa
     return True
 
 
+# Claude's footer shows these beside the mode with no task running.
+PROMPT_HINTS = ('← for agents', '? for shortcuts')
+
+
+def _require_idle(entry, run, action):
+    """Refuse a restart or switch that would end work, lose a draft or lose the chat."""
+    try:
+        terminal_input.verify(entry, run)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        raise Refused(409, str(exc)) from exc
+    status = terminal_input.live_status(entry, run)
+    if status.get('approval') or status.get('attention'):
+        raise Refused(409, 'Answer the agent first.')
+    if status.get('state') != 'Idle':
+        raise Refused(409, 'Wait until the agent finishes its turn.')
+    if any(task not in PROMPT_HINTS for task in status.get('tasks') or ()):
+        raise Refused(409, f'Stop its background tasks first: a {action} ends them.')
+    hold = helper_close.background_work_hold(status, entry)
+    if hold == 'background':
+        raise Refused(409, f'Stop its background tasks first: a {action} ends them.')
+    if hold == 'unreadable':
+        raise Refused(409, 'Tether could not confirm that the tab is idle. Try again.')
+    if status.get('crons'):
+        raise Refused(409, f'This tab has scheduled jobs. A {action} ends them.')
+    try:
+        terminal_input.empty_prompt(entry, run, read_only=True)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        raise Refused(409, str(exc)) from exc
+    if not os.path.isfile(entry.get('transcript') or ''):
+        raise Refused(409, "Tether cannot find this chat's history file.")
+
+
+def _folder(entry, run):
+    try:
+        folder = procinfo.cwd(entry['owner_pid'])
+    except OSError:
+        folder = ''
+    if not os.path.isdir(folder):
+        folder = _pane_format(run, entry['id'], '#{pane_current_path}')
+    if not folder:
+        raise RuntimeError('Tether could not find the tab folder.')
+    return folder
+
+
+def _start_direct(run, pane, agent, folder, shell, thread, command, sleep, *, notice=None):
+    """Respawn the pane with the direct-connection host and wait until it has the chat open."""
+    import agy_acp
+    reply = {'pane': pane, 'thread': thread, 'agent': agent, 'channel': agy_acp.CHANNEL, 'started': False,
+             **({'launch_notice': notice} if notice else {})}
+    if not respawn_resume(run, pane, folder, shell, thread, command, sleep):
+        reply['warning'] = 'The tab restarted, but its shell did not start. Open the tab to check.'
+        return reply
+    options = [('@agent_channel', agy_acp.CHANNEL), ('@agy_launch_notice_proc', None)]
+    options.insert(1, ('@agy_launch_notice', notice or None))
+    for name, value in options:
+        run([paths.TMUX, 'set-option', '-p', *(['-t', pane, name, value] if value else ['-u', '-t', pane, name])],
+            check=False, capture_output=True, timeout=5)
+    agy_acp.record_project_revision(pane, run=run)
+    python_names = ('python3', f'python{sys.version_info.major}.{sys.version_info.minor}')
+    ready_sess = []
+
+    def host_ready():
+        allowed_after = agy_acp.pane_tree_pids(pane, run=run)
+        if not allowed_after:
+            return False
+        found = agy_acp.POOL.connect(pane, allowed_pids=allowed_after, timeout=1.0)
+        if found is not None and found.snapshot().get('session_id') == thread:
+            ready_sess.append(found)
+            return True
+        return False
+
+    reply['started'] = _started(run, pane, python_names, sleep, timeout=30, ready=host_ready)
+    if reply['started'] and ready_sess:
+        run([paths.TMUX, 'set-option', '-p', '-t', pane, '@acp_socket', ready_sess[-1].socket_path],
+            check=False, capture_output=True, timeout=5)
+    else:
+        reply['warning'] = (f'The tab restarted, but {agy_acp.start_name(agent)} did not become ready yet. '
+                            'Open the tab to check.')
+    return reply
+
+
 def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.sleep):
     pane, thread = body.get('pane'), body.get('thread')
     if not isinstance(pane, str) or not tmux_merge.PANE.fullmatch(pane):
@@ -145,7 +228,7 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
         raise Refused(404, 'That tab has closed.')
     sleep_state.check_thread(entry, thread)
     agent = entry['agent']
-    acp = agent == 'antigravity' and entry.get('agent_channel') == 'acp'
+    acp = agent in ('claude', 'antigravity') and entry.get('agent_channel') == 'acp'
     if agent not in ('claude', 'codex') and not acp:
         raise Refused(409, 'Only Claude and Codex tabs can restart.')
     if entry.get('thread') != thread or entry.get('pending_conversation'):
@@ -157,30 +240,7 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
         raise Refused(409, "This tab already uses its session's project.")
     if info['project'] != project or info['session'] != session:
         raise Refused(409, 'This tab moved again. Reload and try again.')
-    try:
-        terminal_input.verify(entry, run)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        raise Refused(409, str(exc)) from exc
-    status = terminal_input.live_status(entry, run)
-    if status.get('approval') or status.get('attention'):
-        raise Refused(409, 'Answer the agent first.')
-    if status.get('state') != 'Idle':
-        raise Refused(409, 'Wait until the agent finishes its turn.')
-    if status.get('tasks'):
-        raise Refused(409, 'Stop its background tasks first: a restart ends them.')
-    hold = helper_close.background_work_hold(status, entry)
-    if hold == 'background':
-        raise Refused(409, 'Stop its background tasks first: a restart ends them.')
-    if hold == 'unreadable':
-        raise Refused(409, 'Tether could not confirm that the tab is idle. Try again.')
-    if status.get('crons'):
-        raise Refused(409, 'This tab has scheduled jobs. A restart ends them.')
-    try:
-        terminal_input.empty_prompt(entry, run, read_only=True)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-        raise Refused(409, str(exc)) from exc
-    if not os.path.isfile(entry.get('transcript') or ''):
-        raise Refused(409, "Tether cannot find this chat's history file.")
+    _require_idle(entry, run, 'restart')
 
     override = False
     if agent == 'codex':
@@ -226,18 +286,11 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
                 return {'status': 'confirm', 'reasons': reasons, 'token': _confirm_token(identity, reasons, issued),
                         'changed': 'confirmed' in body}
 
-    try:
-        folder = procinfo.cwd(entry['owner_pid'])
-    except OSError:
-        folder = ''
-    if not os.path.isdir(folder):
-        folder = _pane_format(run, pane, '#{pane_current_path}')
-    if not folder:
-        raise RuntimeError('Tether could not find the tab folder.')
+    folder = _folder(entry, run)
     if acp:
         import agy_acp
         try:
-            agy_acp.require_trusted(folder, credential=entry.get('agy_credential'))
+            agy_acp.require_trusted(folder, credential=entry.get('agy_credential'), agent=agent)
         except ValueError as exc:
             raise Refused(409, str(exc)) from exc
         allowed_before = agy_acp.pane_tree_pids(pane, run=run)
@@ -246,13 +299,15 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
         snap = sess.snapshot(fresh=True) if sess is not None else {}
         opts = snap.get('config_options') or []
         cur_model = next((o.get('currentValue') for o in opts if isinstance(o, dict) and o.get('id') == 'model'), None)
-        cur_effort = next((o.get('currentValue') for o in opts if isinstance(o, dict) and o.get('id') == 'thought_level'), None)
+        cur_effort = (agy_acp._effort_option(opts) or {}).get('currentValue')
         cur_mode = agy_acp.current_mode(snap)
+        if agent == 'claude' and not cur_mode:
+            raise Refused(409, MODE_UNKNOWN)
         # B4/B3: only pass --full-auto when cur_mode is unknown or 'auto', and check sandbox once here so
         # fallback sets @agy_launch_notice and returns launch_notice.
         fallback_notice = None
         acp_full_auto = False
-        if cur_mode in (None, 'auto'):
+        if agent == 'antigravity' and cur_mode in (None, 'auto'):
             import antigravity_provider
             want_full_auto = delegate.agy_full_auto()
             sandbox = terminal_input._sandbox_decision(entry.get('agy_credential'), want_full_auto)
@@ -260,47 +315,15 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
             fallback_notice = antigravity_provider.default_fallback_notice(sandbox)
         command = agy_acp.host_command(folder, pane=pane, resume=thread, model=cur_model, effort=cur_effort,
                                        mode=cur_mode, full_auto=acp_full_auto,
-                                       credential=entry.get('agy_credential'))
+                                       credential=entry.get('agy_credential'), agent=agent)
         shell = default_shell(run, pane)
         title = delegate.source_title(entry, fallback=pane)
+        if agent == 'claude':
+            _close_idle(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed_before, run=run)
         audit.record('tab.restart', f'Restarted tab {title} (acp)', pane=pane, channel=agy_acp.CHANNEL)
-        agy_acp.close_host(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed_before, run=run)
-        reply = {'pane': pane, 'thread': thread, 'agent': agent, 'channel': agy_acp.CHANNEL, 'started': False,
-                 **({'launch_notice': fallback_notice} if fallback_notice else {})}
-        if not respawn_resume(run, pane, folder, shell, thread, command, sleep):
-            reply['warning'] = 'The tab restarted, but its shell did not start. Open the tab to check.'
-            return reply
-        run([paths.TMUX, 'set-option', '-p', '-t', pane, '@agent_channel', agy_acp.CHANNEL],
-            check=False, capture_output=True, timeout=5)
-        if fallback_notice:
-            run([paths.TMUX, 'set-option', '-p', '-t', pane, '@agy_launch_notice', fallback_notice],
-                check=False, capture_output=True, timeout=5)
-        else:
-            run([paths.TMUX, 'set-option', '-p', '-u', '-t', pane, '@agy_launch_notice'],
-                check=False, capture_output=True, timeout=5)
-        run([paths.TMUX, 'set-option', '-p', '-u', '-t', pane, '@agy_launch_notice_proc'],
-            check=False, capture_output=True, timeout=5)
-        agy_acp.record_project_revision(pane, run=run)
-        python_names = ('python3', f'python{sys.version_info.major}.{sys.version_info.minor}')
-        ready_sess = []
-
-        def host_ready():
-            allowed_after = agy_acp.pane_tree_pids(pane, run=run)
-            if not allowed_after:
-                return False
-            found = agy_acp.POOL.connect(pane, allowed_pids=allowed_after, timeout=1.0)
-            if found is not None and found.snapshot().get('session_id') == thread:
-                ready_sess.append(found)
-                return True
-            return False
-
-        reply['started'] = _started(run, pane, python_names, sleep, timeout=30, ready=host_ready)
-        if reply['started'] and ready_sess:
-            run([paths.TMUX, 'set-option', '-p', '-t', pane, '@acp_socket', ready_sess[-1].socket_path],
-                check=False, capture_output=True, timeout=5)
-        else:
-            reply['warning'] = 'The tab restarted, but Antigravity ACP did not become ready yet. Open the tab to check.'
-        return reply
+        if agent != 'claude':
+            agy_acp.close_host(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed_before, run=run)
+        return _start_direct(run, pane, agent, folder, shell, thread, command, sleep, notice=fallback_notice)
     profile = None
     if agent == 'codex':
         saved = auto_resume.saved_tab(pane) or {}
@@ -321,3 +344,136 @@ def restart(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.s
         name = 'Claude' if agent == 'claude' else 'Codex'
         reply['warning'] = f'The tab restarted, but {name} did not start yet. Open the tab to check.'
     return reply
+
+
+MODE_UNKNOWN = ('Tether could not read the permission mode of this tab, so it changed nothing. '
+                'Close any menu in the tab, then try again.')
+CLAUDE_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
+
+
+def _terminal_choices(entry, run):
+    """(model, effort, mode id) of an idle Claude terminal tab. Refuses when the screen does not show the mode: a
+    guess could let a tab in plan mode write."""
+    import agents
+    import claude_acp
+    import claude_hooks
+    import footer
+    metrics = agents.claude_metrics(entry['thread'])
+    model = (metrics.get('model') or {}).get('id')
+    try:
+        state = claude_hooks.read_state(entry['thread'])
+    except (OSError, ValueError, KeyError, TypeError):
+        state = None
+    effort = claude_hooks.with_effort({}, metrics, state).get('effort')
+    screen = footer.mode_screen(terminal_input.capture(entry, run, styled=True))
+    mode = footer.mode_key(screen['mode']) if screen.get('mode_row') and not screen.get('mode_problem') else None
+    if not mode:
+        raise Refused(409, MODE_UNKNOWN)
+    return model, effort if effort in CLAUDE_EFFORTS else None, claude_acp.MODE_IDS.get(mode, mode)
+
+
+def _terminal_command(thread, model, effort, mode):
+    command = terminal_input.resume_command(thread)
+    # The mode is always named: without it Claude starts in the settings' default mode, which may ask less.
+    for flag, value in (('--model', None if model == 'default' else model), ('--effort', effort),
+                        ('--permission-mode', mode)):
+        if value:
+            command += f' {flag} {shlex.quote(value)}'
+    return command
+
+
+def _host_gone(run, pane, shell):
+    """True only when the pane proves it: its shell is in front again and no host is left in its process tree."""
+    import agy_acp
+    try:
+        front = _pane_format(run, pane, '#{pane_current_command}')
+    except (OSError, subprocess.SubprocessError):
+        return False
+    tree = agy_acp.pane_tree_pids(pane, run=run)
+    return front == os.path.basename(shell) and bool(tree) and not any(map(agy_acp.is_host_process, tree))
+
+
+def _close_idle(pane, **options):
+    """End a direct Claude tab's host, only while it is idle. Refuses, and the pane must not be respawned, otherwise."""
+    import agy_acp
+    try:
+        agy_acp.close_host(pane, only_idle=True, **options)
+    except agy_acp.HostError as exc:
+        raise Refused(409, str(exc)) from exc
+
+
+def switch(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.sleep):
+    """Move an idle Claude tab between the terminal and a direct connection. The chat, model, effort and mode stay."""
+    import agy_acp
+    import claude_acp
+    pane, thread, channel = body.get('pane'), body.get('thread'), body.get('channel')
+    if not isinstance(pane, str) or not tmux_merge.PANE.fullmatch(pane):
+        raise ValueError('Choose a pane.')
+    if not isinstance(thread, str) or not terminal_input.UUID.fullmatch(thread):
+        raise ValueError("Send this tab's first message, then switch it.")
+    if channel not in ('tui', agy_acp.CHANNEL):
+        raise ValueError('Choose terminal or direct.')
+    forget_sessions()
+    entries = list(sessions())
+    entry = next((item for item in entries if item['id'] == pane), None)
+    sleep_state.check_thread_owner(thread, entries, replacing=entry, run=run)
+    if entry is None:
+        raise Refused(404, 'That tab has closed.')
+    sleep_state.check_thread(entry, thread)
+    if entry['agent'] != 'claude' or any(entry.get(key) for key in ('friday_think', 'friday_ask', 'friday_draft')):
+        raise Refused(409, 'Only Claude tabs can switch between terminal and direct.')
+    if entry.get('thread') != thread or entry.get('pending_conversation'):
+        raise Refused(409, 'That tab now holds another chat. Reload and try again.')
+    direct = agy_acp.is_acp(entry)
+    if direct == (channel == agy_acp.CHANNEL):
+        raise Refused(409, 'This tab already uses that connection.')
+    if not direct and (why := claude_acp.refusal()):
+        raise Refused(409, why)
+    _require_idle(entry, run, 'switch')
+    folder = _folder(entry, run)
+    shell = default_shell(run, pane)
+    title = delegate.source_title(entry, fallback=pane)
+    if direct:
+        allowed = agy_acp.pane_tree_pids(pane, run=run)
+        sess = agy_acp.POOL.connect(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed) if allowed else None
+        if sess is None:
+            raise Refused(409, 'Tether could not reach the Claude in this tab. Try again.')
+        snap = sess.snapshot(fresh=True)
+        opts = snap.get('config_options') or []
+        model = next((o.get('currentValue') for o in opts if isinstance(o, dict) and o.get('id') == 'model'), None)
+        effort = (agy_acp._effort_option(opts) or {}).get('currentValue')
+        choices = (model, effort if effort in CLAUDE_EFFORTS else None, agy_acp.current_mode(snap))
+        if not choices[2]:
+            raise Refused(409, MODE_UNKNOWN)
+    else:
+        try:
+            agy_acp.require_trusted(folder, agent='claude')
+        except ValueError as exc:
+            raise Refused(409, str(exc)) from exc
+        choices = _terminal_choices(entry, run)
+        _require_idle(entry, run, 'switch')  # again, right before the respawn: Claude can start a turn by itself
+    if direct:
+        _close_idle(pane, expected_instance=entry.get('acp_instance'), allowed_pids=allowed, run=run)
+    audit.record('tab.channel', f"Switched tab {title} to {'the terminal' if direct else 'a direct connection'}",
+                 pane=pane, channel=channel)
+    warning = None
+    if not direct:
+        model, effort, mode = choices
+        command = agy_acp.host_command(folder, pane=pane, resume=thread, model=model, effort=effort, mode=mode,
+                                       agent='claude')
+        reply = _start_direct(run, pane, 'claude', folder, shell, thread, command, sleep)
+        if reply['started']:
+            return reply
+        warning = 'Claude did not start on a direct connection, so Tether opened this chat in the terminal again.'
+        try:
+            if not _host_gone(run, pane, shell):  # it may still start, or have become ready late
+                _close_idle(pane, run=run)
+        except Refused as exc:
+            return {**reply, 'warning': f'Claude did not confirm the direct connection in time. {exc}'}
+    agy_acp.clear_pane_markers(pane, run=run)
+    reply = {'pane': pane, 'thread': thread, 'agent': 'claude', 'channel': 'tui', 'started': False}
+    if respawn_resume(run, pane, folder, shell, thread, _terminal_command(thread, *choices), sleep):
+        reply['started'] = _started(run, pane, ('claude',), sleep)
+    if not reply['started']:
+        warning = 'The tab switched, but Claude did not start in the terminal yet. Open the tab to check.'
+    return {**reply, **({'warning': warning} if warning else {})}

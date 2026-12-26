@@ -3,8 +3,10 @@ import unittest_isolated  # noqa: F401
 
 from pathlib import Path
 import unittest
+from unittest import mock
 
 import footer
+import model_picker
 import terminal_input as terminal
 from prompt_actions import plain
 
@@ -14,6 +16,15 @@ UNKNOWN = ('Orchestrator · high', 'Orchestrator · Gemini Carbon · xhigh', 'Or
            'Orchestrator · Gemini 4 Neon · high', 'Orchestrator · Gemini Neon', 'Orchestrator · Gemini Neon · ultra',
            'Orchestrator · Gemini Neon · high · enter to run', 'Orchestrator · Press Enter to confirm · high',
            'Orchestrator · Confirm with Return', 'Conductor')
+
+
+PICKER = CAPTURES.parent / 'antigravity_1.6.4_orchestrator_picker'
+MODELS = ['Gemini Neon', 'Gemini Carbon', 'Gemini Helium', 'Gemini Hydrogen', 'Orchestrator', 'Claude Opus 5.5',
+          'Claude Sonnet 5.5']
+
+
+def picker(name):
+    return plain((PICKER / f'{name}.ansi').read_text())
 
 
 def capture(name):
@@ -26,7 +37,8 @@ class OrchestratorFooterTests(unittest.TestCase):
             with self.subTest(name):
                 card = terminal.approval(plain(capture(name)), agent='antigravity')
                 self.assertTrue(card['actionable'])
-                self.assertEqual(card['answers'], {'approve': 1, 'reject': reject})
+                # A command gets Approve from the transcript, not from the screen alone (B1382).
+                self.assertEqual(card['answers'], {'approve': None if name.startswith('command') else 1, 'reject': reject})
 
     def test_a_chooser_with_an_unknown_status_offers_no_answer(self):
         screen = plain(capture('command_four_120'))
@@ -74,6 +86,69 @@ class OrchestratorFooterTests(unittest.TestCase):
         self.assertTrue(terminal._antigravity_known_status(f'auto · {FULL} · 1 task(s) · /tasks'))
         for status in UNKNOWN:
             self.assertFalse(terminal._antigravity_known_status(f'auto · {status}'), status)
+
+
+class OrchestratorPickerTests(unittest.TestCase):  # B1642
+    def test_the_list_and_cursor_are_read_around_the_orchestrator_row(self):
+        cases = [(f'orch_open_{width}', 'Orchestrator', None) for width in (120, 85, 50, 40, 32)]
+        cases += [(f'plain_on_orch_{width}', 'Orchestrator', None) for width in (120, 50)]
+        cases += [(f'orch_up1_{width}', 'Gemini Hydrogen', 'medium') for width in (120, 40)]
+        cases += [(f'orch_down1_{width}', 'Claude Opus 5.5', None) for width in (120, 40)]
+        cases += [('plain_open_40', 'Gemini Neon', 'medium')]
+        for name, selected, effort in cases:
+            with self.subTest(name):
+                screen = model_picker.parse_antigravity(picker(name))
+                self.assertEqual([row['label'] for row in screen['rows']], MODELS)
+                self.assertEqual([row['label'] for row in screen['rows'] if row['selected']], [selected])
+                self.assertEqual(screen['effort'], effort)
+
+    def test_a_changed_orchestrator_panel_reads_as_no_list(self):
+        screen = picker('orch_open_120')
+        for old, new in (('  Executor ', '  Reviewer '), ('▸ Planner ', '▸ Critic '), ('←/→ Planner', '←/→ Effort'),
+                         ('> Orchestrator', '> Orchestratorx')):
+            with self.subTest(new):
+                self.assertIn(old, screen)
+                self.assertIsNone(model_picker.antigravity_panel(screen.replace(old, new)))
+        planner, executor = (next(line for line in screen.splitlines() if role in line) for role in ('Planner ', 'Executor '))
+        unfocused, both = planner.replace('▸', ' '), '▸' + executor[1:]
+        mixed = {'two markers': screen.replace(executor, both), 'no marker': screen.replace(planner, unfocused),
+                 'executor focus': screen.replace(planner, unfocused).replace(executor, both),
+                 'slider': screen.replace(planner, '  Effort ○ Low ● Medium ○ High\n' + planner),
+                 'plan note': screen.replace(planner, '  Paid plan · Available on paid plans.\n' + planner),
+                 'locked': screen.replace(planner, '  Paid plan · Available on paid plans.\n' + planner).replace(
+                     model_picker.AGY_ORCHESTRATOR_HINT, model_picker.AGY_LOCKED_HINT)}
+        for name, changed in mixed.items():
+            with self.subTest(name):
+                self.assertNotEqual(changed, screen)
+                self.assertIsNone(model_picker.antigravity_panel(changed))
+        effort = picker('orch_up1_120')  # the Planner hint without its two rows
+        self.assertIsNone(model_picker.antigravity_panel(effort.replace('←/→ Effort', '←/→ Planner  tab Next Field')))
+
+    def test_the_receipt_that_names_both_roles_confirms_orchestrator(self):
+        for name in ('receipt_120', 'receipt_32', 'receipt_carbon_120'):
+            with self.subTest(name):
+                message = model_picker.confirmation_lines(picker(name))[-1]
+                self.assertTrue(model_picker.confirmation_matches('antigravity', message, 'Orchestrator'), message)
+                self.assertFalse(model_picker.confirmation_matches('antigravity', message, 'Gemini Neon'), message)
+                self.assertFalse(model_picker.confirmation_matches('antigravity', message, 'Orchestrator', effort='high'))
+        for message in ('Model set to Orchestrator: Gemini Neon', 'Model set to Gemini Neon (High)',
+                        'Model set to Orchestrator: Gemini Neon (High) plans'):
+            with self.subTest(message):
+                self.assertFalse(model_picker.confirmation_matches('antigravity', message, 'Orchestrator'))
+
+    def test_an_effort_for_orchestrator_is_refused_without_a_slider_key(self):
+        screen = model_picker.parse_antigravity(picker('orch_open_120'))
+        entry = {'agent': 'antigravity'}
+        with mock.patch.object(model_picker, 'move_to', return_value=screen), \
+                mock.patch.object(model_picker, 'redraw') as key, \
+                self.assertRaisesRegex(model_picker.PickerError, 'planner and executor'):
+            model_picker.antigravity_apply(entry, 'Orchestrator', 'high', None, None, label='Orchestrator')
+        key.assert_not_called()
+        with mock.patch.object(model_picker, 'move_to', return_value={**screen, 'effort': 'medium'}), \
+                mock.patch.object(model_picker, 'redraw') as key, \
+                self.assertRaisesRegex(model_picker.PickerError, 'planner and executor'):
+            model_picker.antigravity_apply(entry, 'Orchestrator', 'high', None, None, label='Orchestrator')
+        key.assert_not_called()
 
 
 if __name__ == '__main__':

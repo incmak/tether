@@ -34,6 +34,8 @@ Limits: this closes the easy path, not every path.
 - A browser started inside a tmux pane is refused like an agent.
 - On macOS a failed lsof lookup reads as "another user", so that request passes (B1393).
 """
+import sys
+
 import ask_bridge
 import auth
 import caller_pane
@@ -97,7 +99,7 @@ POST_ROUTES = {
                    'reset check the caller in code',
             'message', 'broadcast', 'input-draft'),
     **_rows(AGENT, 'starts, moves, names or closes tabs, which agents also do through agent-tab',
-            'start', 'session', 'split', 'fork', 'continue', 'continue-preview', 'delegate', 'resume', 'restart-tab',
+            'start', 'session', 'split', 'fork', 'continue', 'continue-preview', 'delegate', 'resume', 'restart-tab', 'tab-channel',
             'sleep', 'tmux-sessions', 'merge', 'side-shell', 'side-shell/end', 'rename', 'pane-name', 'pane-icon',
             'pane-icon/draw', 'quick-tab/start', 'quick-tab/move', 'quick-tab/route', 'task-tree/close',
             'task-tree/move', 'suggest-groups', 'suggest-name', 'tab-brief', 'task-models', 'groups/create',
@@ -123,7 +125,7 @@ POST_ROUTES = {
     **_rows(AGENT, 'notes, reminders, backlog and task lists, which agents keep through their own tools too',
             'reminders', 'reminders/add', 'reminders/delete', 'reminders/done', 'reminders/edit', 'reminders/reopen',
             'reminders/resolve', 'reminders/restore', 'reminders/snooze', 'projects/backlog', 'projects/backlog-add',
-            'projects/backlog-start', 'projects/note', 'projects/note-delete', 'tasks/backlog', 'tasks/settings',
+            'projects/backlog-start', 'projects/backlog-claim', 'projects/note', 'projects/note-delete', 'tasks/backlog', 'tasks/settings',
             'tasks/sync', 'friday-notes/hold', 'friday-notes/drop', 'friday-notes/draft',
             'friday-notes/draft-edit', 'friday-notes/draft-close', 'friday-notes/draft-asked', 'friday-think',
             'friday-think/start', 'friday-think/say', 'friday-think/close', 'friday-think/asked',
@@ -133,6 +135,7 @@ POST_ROUTES = {
     **_rows(AGENT, 'sign-in or pairing that carries its own proof: the password, or the one-time code from '
                    'browser/extension/pair (mak-only)',
             '/mobile/login', 'browser/extension/exchange'),
+    **_rows(AGENT, 'an old page address: it only redirects to /chat/ and changes nothing', '/mobile/ui'),
     **_rows(AGENT, 'no POST action: the module answers 404 or 405', 'attention', 'attention/log', 'upkeep/ops/note',
             'friday-notes', 'friday-notes/target'),
 }
@@ -210,7 +213,8 @@ def refusal(handler, body, *, path, locate=None, grant=None):
         found = locate(handler)
     except caller_pane.Mismatch:
         found = None
-    except caller_pane.Unknown:
+    except caller_pane.Unknown as exc:
+        print(f'caller check failed for {path}: {exc}', file=sys.stderr)
         return 503, {'error': caller_pane.UNKNOWN_MESSAGE}
     pid, pane = found or (None, None)
     if profile is not None:

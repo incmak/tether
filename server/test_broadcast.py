@@ -246,7 +246,7 @@ class GuardedPathTests(unittest.TestCase):
         self.assertFalse({'paste-buffer', 'send-keys'} & {command[1] for command in commands})
 
 
-class EndpointTests(unittest.TestCase):
+class _EndpointFixture:
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.store = root / 'review-links.json'
@@ -326,6 +326,8 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(json.loads(self.store.read_text()), list(rows))
         self.assertFalse(server.audit.query(kinds=['review.restart'])['entries'])
 
+
+class EndpointTests(_EndpointFixture, unittest.TestCase):
     def test_sends_through_the_composer_path_and_reports_each_pane(self):
         with patch.object(server.shell_log, 'folder_note', return_value=''):
             status, data = self.post({'message': ' hi all ', 'panes': [
@@ -593,6 +595,377 @@ class EndpointTests(unittest.TestCase):
         worker.join(5)
         self.assertEqual(result, [1])
         self.assertEqual(json.loads(self.store.read_text())[0]['counts'], {})
+
+
+class AgentDeliveryAuthorityTests(_EndpointFixture, unittest.TestCase):
+    """B1405: agent messages and broadcasts never reset a live review cap or clear Mak's Needs you reply."""
+
+    def setUp(self):
+        super().setUp()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.clock_now = 1000.0
+        self.attention_store = server.attention.Attention(
+            root / 'attention.json', clock=lambda: self.clock_now, on_urgent=Mock(),
+        )
+        self.enterContext(patch.object(server.attention, 'STORE', self.attention_store))
+        self.enterContext(patch.object(server.review_links, '_last_sent', {}))
+        self.reviewer = pane('%9', 'codex', thread=OTHER_THREAD, codex_binding='open')
+
+    def save_live_paused_cap(self, worker_pane='%1', worker_thread=WORKER_THREAD):
+        cap = dict(cap=True, worker=worker_pane, worker_thread=worker_thread, name='Worker',
+                   paused=True, counts={self.reviewer['id']: {'rounds': server.review_links.MAX_ROUNDS}},
+                   cap_reset='original')
+        link = dict(worker=worker_pane, worker_thread=worker_thread,
+                    reviewer=self.reviewer['id'], reviewer_thread=OTHER_THREAD,
+                    name='Worker', agent='codex', created=1.0, seen_working=False, awaiting=False)
+        self.store.write_text(json.dumps([cap, link]))
+        return cap, link
+
+    def seed_needs_you(self, target_pane='%1', thread=WORKER_THREAD, text='Choose option A or B.', *, turn_id=None):
+        self._ask_seq = getattr(self, '_ask_seq', 0) + 1
+        self.attention_store.note_reply(target_pane, thread, f'Next: {text}\nNeeds you: yes',
+                                        turn_id or f'turn-ask-{self._ask_seq}')
+        ask = self.attention_store.ask(target_pane, thread)
+        self.assertIsNotNone(ask)
+        return ask
+
+    def run_review_turn(self, worker_entry, *, turn_source=None):
+        if turn_source is None:
+            now = time.time()
+            turn_source = ('user', now + 1.0, now + 2.0)
+        entries = [worker_entry, self.reviewer]
+        sent_reviews = []
+        states = {worker_entry['id']: 'Working', self.reviewer['id']: 'Idle'}
+        server.review_links.observe(
+            entries, lambda e: {'state': states[e['id']]},
+            lambda *args, **kwargs: sent_reviews.append((args, kwargs)) or 'submitted',
+            lambda e: '',
+            turn_source=lambda e: turn_source,
+            worker_reply=lambda e: 'Done.\nNeeds you: no',
+            turn_reply=lambda e: 'Done.\nNeeds you: no',
+        )
+        states[worker_entry['id']] = 'Idle'
+        server.review_links.observe(
+            entries, lambda e: {'state': states[e['id']]},
+            lambda *args, **kwargs: sent_reviews.append((args, kwargs)) or 'submitted',
+            lambda e: '',
+            turn_source=lambda e: turn_source,
+            worker_reply=lambda e: 'Done.\nNeeds you: no',
+            turn_reply=lambda e: 'Done.\nNeeds you: no',
+        )
+        return sent_reviews
+
+    def run_attention_turn(self, worker_entry, reply='Done.\nNeeds you: no', turn_id='turn-agent-1', *, advance=5.0):
+        self.attention_store.observe(
+            [worker_entry], lambda e: {'state': 'Working'},
+            lambda e: (reply, turn_id), lambda e: self.clock_now, lambda e: turn_id,
+        )
+        self.clock_now += advance
+        self.attention_store.observe(
+            [worker_entry], lambda e: {'state': 'Idle'},
+            lambda e: (reply, turn_id), lambda e: self.clock_now, lambda e: turn_id,
+        )
+
+    def test_agent_message_preserves_live_review_cap_and_needs_you(self):
+        cases = (
+            ('agent-cli', dict(BROWSER, **{'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%2'}), Mock(return_value=None)),
+            ('forged-web-in-pane', dict(BROWSER), Mock(return_value=(4321, '%2'))),
+            ('lookup-unknown', dict(BROWSER), Mock(side_effect=server.caller_pane.Unknown)),
+            ('curl', {'User-Agent': 'curl/8.0'}, Mock(return_value=None)),
+            ('canary', dict(BROWSER, **{'X-Tether-Client': 'claude-canary'}), Mock(return_value=None)),
+        )
+        for label, headers, locate in cases:
+            with self.subTest(case=label), patch.object(server.caller_pane, 'locate', locate):
+                self.sent.clear()
+                self.attention_store.asks.clear()
+                self.attention_store.turns.clear()
+                self.attention_store.checked.clear()
+                self.attention_store.latest.clear()
+                self.save_live_paused_cap()
+                ask = self.seed_needs_you()
+                server.task_user_delivery.reset_mock()
+
+                status, data = self.message(headers=headers, message='Check status only.')
+                self.assertEqual(status, 200, data)
+                self.assertEqual(self.sent, [('%1', 'Check status only.')])
+                server.task_user_delivery.assert_not_called()
+                # Immediate: Needs you ask is still open.
+                self.assertEqual(self.attention_store.ask('%1', WORKER_THREAD)['id'], ask['id'])
+                # Later watcher turns: live review cap stays paused and Needs you stays open.
+                sent_reviews = self.run_review_turn(self.worker)
+                self.assertEqual(sent_reviews, [])
+                cap = next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+                self.assertTrue(cap.get('paused'))
+                self.assertEqual(cap['cap_reset'], 'original')
+                self.run_attention_turn(self.worker, turn_id=f'turn-agent-{label}')
+                self.assertEqual(self.attention_store.ask('%1', WORKER_THREAD)['id'], ask['id'])
+
+    def test_agent_broadcast_direct_and_claude_master_preserve_live_cap_and_needs_you(self):
+        cases = (
+            ('agent-cli', {'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%2'}, Mock(return_value=None)),
+            ('forged-web-in-pane', dict(BROWSER), Mock(return_value=(4321, '%2'))),
+            ('lookup-unknown', dict(BROWSER), Mock(side_effect=server.caller_pane.Unknown)),
+            ('curl', {'User-Agent': 'curl/8.0'}, Mock(return_value=None)),
+        )
+        for via in ('direct', 'claude'):
+            for label, headers, locate in cases:
+                with self.subTest(via=via, case=label), \
+                        patch.object(server.caller_pane, 'locate', locate), \
+                        patch.object(server.shell_log, 'folder_note', return_value=''):
+                    self.sent.clear()
+                    self.attention_store.asks.clear()
+                    self.attention_store.turns.clear()
+                    self.attention_store.checked.clear()
+                    self.attention_store.latest.clear()
+                    self.save_live_paused_cap()
+                    ask = self.seed_needs_you()
+                    server.task_user_delivery.reset_mock()
+                    body = ({'message': 'Sync up.', 'panes': [{'pane': '%1', 'thread': WORKER_THREAD}]}
+                            if via == 'direct' else
+                            {'message': 'Sync up.', 'via': 'claude', 'master': '%1',
+                             'panes': [{'pane': '%2', 'thread': OTHER_THREAD}]})
+
+                    status, data = self.post(body, path='/mobile/api/broadcast', headers=headers)
+                    self.assertEqual(status, 200, data)
+                    self.assertTrue(any(p == '%1' for p, _ in self.sent))
+                    server.task_user_delivery.assert_not_called()
+                    self.assertEqual(self.attention_store.ask('%1', WORKER_THREAD)['id'], ask['id'])
+
+                    sent_reviews = self.run_review_turn(self.worker)
+                    self.assertEqual(sent_reviews, [])
+                    cap = next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+                    self.assertTrue(cap.get('paused'))
+                    self.assertEqual(cap['cap_reset'], 'original')
+
+                    self.run_attention_turn(self.worker, turn_id=f'turn-bcast-{via}-{label}')
+                    self.assertEqual(self.attention_store.ask('%1', WORKER_THREAD)['id'], ask['id'])
+
+    def test_mak_message_and_broadcast_still_clear_needs_you_and_reset_live_cap(self):
+        # Control: Mak's browser request still clears Needs you and resets the live review cap.
+        self.save_live_paused_cap()
+        self.seed_needs_you()
+        status, data = self.message(headers=BROWSER, message='Use option A.')
+        self.assertEqual(status, 200, data)
+        self.assertIsNone(self.attention_store.ask('%1', WORKER_THREAD))
+        sent_reviews = self.run_review_turn(self.worker)
+        cap = next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+        self.assertNotIn('paused', cap)
+        self.assertNotEqual(cap['cap_reset'], 'original')
+        self.assertEqual(len(sent_reviews), 1)
+
+        # Broadcast from Mak's browser also clears Needs you and resets the live review cap.
+        server.review_links._last_sent.clear()
+        self.save_live_paused_cap()
+        self.seed_needs_you()
+        with patch.object(server.shell_log, 'folder_note', return_value=''):
+            status, data = self.post({'message': 'Proceed.', 'panes': [{'pane': '%1', 'thread': WORKER_THREAD}]},
+                                     path='/mobile/api/broadcast', headers=BROWSER)
+        self.assertEqual(status, 200, data)
+        self.assertIsNone(self.attention_store.ask('%1', WORKER_THREAD))
+        sent_reviews = self.run_review_turn(self.worker, turn_source=('user', 1020.0, 1021.0))
+        cap = next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+        self.assertNotIn('paused', cap)
+        self.assertEqual(len(sent_reviews), 1)
+
+    def test_failed_agent_send_rolls_back_only_on_definite_pre_delivery_refusal(self):
+        agent_headers = dict(BROWSER, **{'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%2'})
+        # Definite pre-delivery refusal (DraftError): does not poison Mak's later turn.
+        self.save_live_paused_cap()
+        self.seed_needs_you()
+        with patch.object(server, 'terminal_submit', side_effect=server.DraftError('draft in box')):
+            status, _ = self.message(headers=agent_headers, message='Ping')
+        self.assertEqual(status, 503)
+        cap = next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+        self.assertNotIn('agent_prompt', cap)
+        self.run_attention_turn(self.worker, turn_id='turn-mak-after-draft-error')
+        self.assertIsNone(self.attention_store.ask('%1', WORKER_THREAD))
+
+        # Uncertain delivery (DeliveryUnknown): stays marked fail-closed.
+        self.save_live_paused_cap()
+        ask = self.seed_needs_you()
+        with patch.object(server, 'terminal_submit', side_effect=server.DeliveryUnknown(evidence={})):
+            status, _ = self.message(headers=agent_headers, message='Ping')
+        self.assertEqual(status, 503)
+        cap = next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+        self.assertIn('agent_prompt', cap)
+        self.run_attention_turn(self.worker, turn_id='turn-after-unknown')
+        self.assertEqual(self.attention_store.ask('%1', WORKER_THREAD)['id'], ask['id'])
+
+    def test_agent_message_while_busy_keeps_mak_reset_and_blocks_queued_agent_reset(self):
+        # B1405 r1 A1: Working(A), agent /message, Working(A), Idle(A), Working(B), Idle(B) for Claude and Codex.
+        agent_headers = dict(BROWSER, **{'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%2'})
+        for agent in ('claude', 'codex'):
+            with self.subTest(agent=agent):
+                self.sent.clear()
+                server.review_links._last_sent.clear()
+                worker = dict(self.worker, agent=agent)
+                if agent == 'codex':
+                    worker.pop('registry', None)
+                    worker['codex_binding'] = 'open'
+                self.save_live_paused_cap()
+                entries = [worker, self.reviewer]
+                sent_reviews = []
+                states = {'%1': 'Working', self.reviewer['id']: 'Idle'}
+                turn_read = ('user', 999.0, 1003.0)
+
+                def observe_once(now_at):
+                    with patch.object(server.review_links.time, 'time', return_value=now_at):
+                        server.review_links.observe(
+                            entries, lambda e: {'state': states[e['id']]},
+                            lambda *args, **kwargs: sent_reviews.append((args, kwargs)) or 'submitted',
+                            lambda e: '',
+                            turn_source=lambda e: turn_read,
+                            worker_reply=lambda e: 'Done.\nNeeds you: no',
+                            turn_reply=lambda e: 'Done.\nNeeds you: no',
+                        )
+
+                # 1. Mak's terminal turn A is already Working.
+                observe_once(1000.0)
+                cap = next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+                self.assertIn('restart', cap)
+                self.assertNotIn('agent', cap['restart'])
+
+                # 2. Agent posts /mobile/api/message while the worker is busy.
+                with patch.object(server, 'current_sessions', lambda: [worker, self.sender, pane('%3')]), \
+                        patch.object(server, 'live_status', lambda e: {'state': 'Working' if e['id'] == '%1' else 'Idle'}), \
+                        patch.object(server.review_links.time, 'time', return_value=1001.0):
+                    status, data = self.message(headers=agent_headers, message='Queued agent message.')
+                self.assertEqual(status, 200, data)
+                self.assertEqual(data['delivery'], 'queued')
+
+                # 3. Second Working(A) tick must not credit the agent stamp to Mak's turn A.
+                observe_once(1002.0)
+                cap = next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+                self.assertNotIn('agent', cap['restart'])
+                self.assertIn('agent_prompt', cap)
+
+                # 4. Idle(A): Mak's turn A resets the cap and keeps agent_prompt for queued turn B.
+                states['%1'] = 'Idle'
+                observe_once(1003.0)
+                cap = next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+                self.assertNotIn('paused', cap)
+                self.assertNotEqual(cap['cap_reset'], 'original')
+                reset_after_a = cap['cap_reset']
+                self.assertEqual(len(sent_reviews), 1)
+                self.assertIn('agent_prompt', cap)
+
+                # 5. Working(B): queued agent turn B claims the preserved agent_prompt.
+                states['%1'] = 'Working'
+                observe_once(1004.0)
+                cap = next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+                self.assertTrue(cap['restart'].get('agent'))
+
+                # 6. Idle(B): queued agent turn B must not reset the cap.
+                states['%1'] = 'Idle'
+                turn_read = ('user', 1003.5, 1006.0)
+                observe_once(1006.0)
+                cap = next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+                self.assertEqual(cap['cap_reset'], reset_after_a)
+
+    def test_two_agent_sends_neither_turn_resets_live_cap(self):
+        # B1405 r2 B1 (P2 & P2b): two agent sends (across Working ticks or within one tick) must keep the cap paused
+        # across both B1 and B2 for Claude and Codex workers.
+        agent_headers = dict(BROWSER, **{'X-Tether-Client': 'agent-cli', 'X-Tether-Pane': '%2'})
+        for mode in ('busy-during-working', 'within-one-tick'):
+            for agent in ('claude', 'codex'):
+                with self.subTest(mode=mode, agent=agent):
+                    self.sent.clear()
+                    server.review_links._last_sent.clear()
+                    worker = dict(self.worker, agent=agent)
+                    if agent == 'codex':
+                        worker.pop('registry', None)
+                        worker['codex_binding'] = 'open'
+                    self.save_live_paused_cap()
+                    entries = [worker, self.reviewer]
+                    sent_reviews = []
+                    states = {'%1': 'Idle', self.reviewer['id']: 'Idle'}
+                    turn_read = ('user', 900.0, 901.0)
+
+                    def observe_once(now_at, state, read=None):
+                        nonlocal turn_read
+                        states['%1'] = state
+                        if read is not None:
+                            turn_read = read
+                        with patch.object(server.review_links.time, 'time', return_value=now_at):
+                            server.review_links.observe(
+                                entries, lambda e: {'state': states[e['id']]},
+                                lambda *args, **kwargs: sent_reviews.append((args, kwargs)) or 'submitted',
+                                lambda e: '',
+                                turn_source=lambda e: turn_read,
+                                worker_reply=lambda e: 'Done.\nNeeds you: no',
+                                turn_reply=lambda e: 'Done.\nNeeds you: no',
+                            )
+                        return next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+
+                    def send_at(now_at, busy, text):
+                        with patch.object(server, 'current_sessions', lambda: [worker, self.sender, pane('%3')]), \
+                                patch.object(server, 'live_status', lambda e: {'state': 'Working' if busy and e['id'] == '%1' else 'Idle'}), \
+                                patch.object(server.review_links.time, 'time', return_value=now_at):
+                            status, data = self.message(headers=agent_headers, message=text)
+                        self.assertEqual(status, 200, data)
+
+                    observe_once(1000.0, 'Idle')
+                    send_at(1001.0, False, 'agent send 1')
+                    if mode == 'busy-during-working':
+                        observe_once(1002.0, 'Working', ('user', 1001.5, None))
+                        send_at(1003.0, True, 'agent send 2')
+                        observe_once(1004.0, 'Working')
+                    else:
+                        send_at(1001.8, True, 'agent send 2')
+                        observe_once(1002.0, 'Working', ('user', 1001.5, None))
+                    cap_b1 = observe_once(1005.0, 'Idle', ('user', 1001.5, 1005.0))
+                    self.assertTrue(cap_b1.get('paused'))
+                    self.assertEqual(cap_b1['cap_reset'], 'original')
+                    observe_once(1006.0, 'Working', ('user', 1005.5, None))
+                    cap_b2 = observe_once(1008.0, 'Idle', ('user', 1005.5, 1008.0))
+                    self.assertTrue(cap_b2.get('paused'))
+                    self.assertEqual(cap_b2['cap_reset'], 'original')
+                    self.assertEqual(sent_reviews, [])
+
+    def test_helper_send_stamps_before_the_paste(self):
+        # B1405 r3 C1: the helper's turn can start, and be seen working, before the send returns. It must not reset
+        # the live cap, and Mak's next turn must.
+        for agent in ('claude', 'codex'):
+            for seen_during_send in (False, True):
+                with self.subTest(agent=agent, seen_during_send=seen_during_send):
+                    worker = dict(self.worker, agent=agent)
+                    if agent == 'codex':
+                        worker.pop('registry', None)
+                        worker['codex_binding'] = 'open'
+                    self.save_live_paused_cap()
+                    entries = [worker, self.reviewer]
+                    states = {'%1': 'Idle', self.reviewer['id']: 'Idle'}
+                    turn_read = ('user', 900.0, 901.0)
+
+                    def observe_once(now_at, state, read=None):
+                        nonlocal turn_read
+                        states['%1'] = state
+                        turn_read = read or turn_read
+                        with patch.object(server.review_links.time, 'time', return_value=now_at):
+                            server.review_links.observe(
+                                entries, lambda e: {'state': states[e['id']]},
+                                lambda *args, **kwargs: 'submitted', lambda e: '', turn_source=lambda e: turn_read,
+                                worker_reply=lambda e: 'Done.\nNeeds you: no',
+                                turn_reply=lambda e: 'Done.\nNeeds you: no')
+                        return next(row for row in json.loads(self.store.read_text()) if row.get('cap'))
+
+                    def delivered(*args, **kwargs):
+                        if seen_during_send:
+                            observe_once(1001.8, 'Working', ('user', 1001.5, None))
+                        return 'submitted'
+
+                    observe_once(1000.0, 'Idle')
+                    with patch.object(server, 'review_send', side_effect=delivered), \
+                            patch.object(server.review_links.time, 'time', return_value=1001.0):
+                        server._agent_tab_send(worker, 'Follow up', 'Idle')
+                    with patch.object(server.review_links.time, 'time', return_value=1002.0):
+                        server.review_links.agent_prompt('%1', worker_thread=WORKER_THREAD, stamped=True)
+                    observe_once(1003.0, 'Working', ('user', 1001.5, None))
+                    cap = observe_once(1005.0, 'Idle', ('user', 1001.5, 1005.0))
+                    self.assertEqual(cap['cap_reset'], 'original', "the agent's turn reset the cap")
+                    observe_once(1011.0, 'Working', ('user', 1010.0, None))
+                    cap = observe_once(1015.0, 'Idle', ('user', 1010.0, 1015.0))
+                    self.assertNotEqual(cap['cap_reset'], 'original', "Mak's turn did not reset the cap")
 
 
 class CliTests(unittest.TestCase):

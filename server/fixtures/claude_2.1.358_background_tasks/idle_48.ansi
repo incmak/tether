@@ -1,0 +1,40 @@
+ [38;5;174m▝▝   ▝▝   [38;5;248m~/empty[39m
+
+
+[38;5;248m[48;5;236m❯ [38;5;231mFirst use Bash once with run_in_background [39m
+  [38;5;231mtrue and the command: python3 -c "import [39m
+  [38;5;231mtime; time.sleep(600)" . Then use the Agent [39m
+  [38;5;231mtool once, subagent_type general-purpose, [39m
+  [38;5;231mrun_in_background true, description "Probe [39m
+  [38;5;231magent", prompt: Use Bash once in the [39m
+  [38;5;231mforeground with timeout 600000 and the [39m
+  [38;5;231mcommand python3 -c "import time; [39m
+  [38;5;231mtime.sleep(590)" and then reply done. Then [39m
+  [38;5;231mreply with the word started and end your [39m
+  [38;5;231mturn.[39m
+
+[38;5;114m[49m● [1m[39mBash[0m(python3 -c "import time;
+      time.sleep(600)")
+  [38;5;248m⎿  Running in the background (↓ to…[39m
+
+[38;5;114m● [1m[39mAgent[0m(Probe agent)
+  [38;5;248m⎿  [39mBackgrounded agent [38;5;248m(↓ to manage ·…[39m
+
+[38;5;231m● [39mstarted
+
+  Waiting on: the background sleep (bon2t2d0b,
+  600 s) and the probe agent (a9b2c26bdcfc8d2c9,
+  590 s sleep). Both will notify me on
+  completion.
+
+[38;5;248m✻ Waiting for [1m1 [0m[38;5;248mbackground agent to finish[39m
+
+[38;5;244m────────────────────────────────────────────────
+[39m❯ [2mcheck the probe agent status[0m
+[38;5;244m────────────────────────────────────────────────
+[39m  [38;5;248mHaiku 5.5 | ctx 9% (35k/1000k) | 7d 54% | e…[39m
+  [38;5;248m⏸ manual mode on · [38;5;44m2 background tasks [38;5;248m· ↓ t…[39m
+
+  [1m● main[0m
+  [38;5;248m◯ general-purpose  Pro… 16s · ↓ 21.7k tokens[39m
+

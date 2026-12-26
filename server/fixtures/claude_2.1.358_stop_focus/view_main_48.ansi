@@ -1,0 +1,40 @@
+ [38;5;174m▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code [0m[38;5;248mv2.1.358[39m
+[38;5;174m▝▜[48;5;16m█████[49m█▀  [38;5;248mHaiku 5.5 · Claude Ultra[39m
+ [38;5;174m▝▝   ▝▝   [38;5;248m/workspace/probe-repo[39m
+
+
+[38;5;248m› From main[39m
+[38;5;248m[48;5;236m❯ [38;5;231mUse Bash once in the foreground with the [39m
+  [38;5;231mcommand python3 -c "import time; [39m
+  [38;5;231mtime.sleep(150)" and then reply done.[39m
+
+[38;5;248m[49m● [1m[39mBash[0m(python3 -c "import time;
+      time.sleep(150)")
+  [38;5;248m⎿  Running… (26s · timeout 3m)[39m
+
+[38;5;174m* [38;5;216mSwirling…[38;5;174m [38;5;248m(29s · ↓ 21.6k tokens)[39m
+  [38;5;248m⎿  Tip: Name sessions with /rename to find[39m
+     [38;5;248mthem in /resume[39m
+
+[38;5;37m──────────────────────────────────[38;5;16m[48;5;37m Probe agent [38;5;37m[49m─
+[38;5;248m❯ [2m[39mMessage @general-purpose…[0m
+[38;5;37m────────────────────────────────────────────────
+[39m  [38;5;248mHaiku 5.5 | ctx 9% (34k/1000k) | 7d 44% | e…[39m
+[38;5;248m  ↑/↓ to select · enter to view[39m
+
+[38;5;153m❯ ◯ main[39m
+[38;5;248m  [1m[39m● general-purpose  Pro…[38;5;153m [39m28s · ↓ 21.6k tokens[0m
+
+
+
+
+
+
+
+
+
+
+
+
+
+

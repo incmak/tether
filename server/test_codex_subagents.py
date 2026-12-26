@@ -122,6 +122,17 @@ class CodexSubagentTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             subagents.tool(self.config, WORKER, 'inherited')
 
+    def test_worker_script_step_shows_its_failed_command(self):
+        path = self.worker()
+        self.append(path,
+                    record('response_item', -22, type='custom_tool_call', name='exec', call_id='script', input='run()'),
+                    self.event('item_completed', -21, item={'type': 'CommandExecution', 'id': 'item-1', 'status': 'failed', 'exit_code': 1,
+                                                            'command': ['/bin/bash', '-lc', 'npm test']}),
+                    record('response_item', -20, type='custom_tool_call_output', call_id='script', output='Script completed'))
+        [step] = subagents.detail(self.config, WORKER)['steps']
+        self.assertEqual((step['title'], step['is_error'], step['note'], step['status']), ('npm test', True, 'exit 1', 'complete'))
+        self.assertIn('npm test', subagents.tool(self.config, WORKER, 'script')['detail'])
+
     def test_limits_listing_and_detail_to_selected_conversation_workers(self):
         self.worker()
         self.worker(NESTED, WORKER, name='/root/check_files/child', depth=2, fork=False)

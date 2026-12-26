@@ -27,6 +27,7 @@ import threading
 import time
 import uuid
 
+import damaged_file
 import groups
 import history
 import pane_transition
@@ -154,10 +155,18 @@ def _write(saved):
 
 def _edit(change):
     with _lock:
-        saved = _read()
+        damaged = None
+        try:
+            saved = _read(strict=True)
+        except ValueError as exc:
+            if isinstance(exc.__cause__, OSError):
+                raise exc.__cause__  # the saved tabs may be fine: do not replace what could not be read
+            saved, damaged = _empty(), exc.__cause__ or exc
         before = json.dumps(saved, sort_keys=True)
         result = change(saved)
         if json.dumps(saved, sort_keys=True) != before:
+            if damaged:
+                damaged_file.keep(_path(), damaged)
             _write(saved)
         return result
 
@@ -1110,7 +1119,10 @@ def overlay(entry, status):
             current = saved['tabs'].get(tab['thread'])
             if current and current['offset'] == tab['offset']:
                 current['stopped'] = False
-        _edit(clear)
+        try:
+            _edit(clear)
+        except OSError:
+            pass  # not saved: the next read tries again, and this status is right either way
         return status
     if status.get('state') in ('Approval', 'Input needed'):
         return status

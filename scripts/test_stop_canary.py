@@ -131,6 +131,9 @@ class Replay:
         elif 'agent' not in self.row_order:
             name = 'list'
             screen = self.list_without_sections.read_text().replace('❯ ●', '  ●')
+            if screen.startswith('  Background\n'):
+                # The 2.1.327 capture was saved without the rule that Claude draws above the panel.
+                screen = (FIXTURE / 'list.txt').read_text().splitlines(keepends=True)[0] + screen
             selected = {'subagent_shell': 'sleep 601', 'monitor': 'Stop canary monitor', 'shell': 'sleep 600'}
             screen = screen.replace(f'  ● {selected[kind]}', f'❯ ● {selected[kind]}')
             screen = screen.replace('sleep 600', COMMANDS['shell']).replace('Stop canary monitor', MONITOR)
@@ -389,7 +392,7 @@ class StopCanaryTests(unittest.TestCase):
                 self.assertEqual([kind for kind, _ in self.replay.opened],
                                  [*inspected, 'shell', 'monitor', 'shell', 'monitor'])
 
-    def test_failed_detail_keeps_every_frame_in_order_including_text_above_dialog(self):
+    def test_unverified_detail_ends_the_run_and_keeps_every_frame_including_text_above_dialog(self):
         email = '@'.join(('person', 'example' + '.com'))
         before = f'Heading /private/example/log and {email}\n'
 
@@ -401,7 +404,8 @@ class StopCanaryTests(unittest.TestCase):
         self.assertEqual(self.run_canary(change)[0], 1)
         report = json.loads(self.report.read_text())
         self.assertIn('dialog changed', report['tasks']['agent']['error'])
-        self.assertEqual(self.replay.stopped, ['shell', 'monitor'])
+        self.assertEqual(self.replay.stopped, [])
+        self.assertEqual(self.replay.mode, 'detail')  # No Escape goes to a panel that is not verified (B1499).
         directory = Path(report['screens_dir'])
         self.assertEqual(directory, self.report.with_name('report-screens'))
         names = report['screens']
@@ -496,10 +500,15 @@ class StopCanaryTests(unittest.TestCase):
 
                 self.assertEqual(self.run_canary(change)[0], 1)
                 if name == 'list':
-                    self.assertEqual(self.replay.keys, [('-l', '/tasks'), ('Enter',), ('Escape',)] * 3)
+                    # An unknown hint gets no further key, not even Escape, and ends the run (B1499).
+                    self.assertEqual(self.replay.keys, [('-l', '/tasks'), ('Enter',)])
                     self.assertEqual(self.replay.stopped, [])
-                else:
+                elif replacement == 'k to stop':
+                    # Still a panel Claude can draw, so Escape closes it and the other tasks go on.
                     self.assertEqual(self.replay.stopped, ['shell', 'monitor'])
+                else:
+                    self.assertEqual(self.replay.mode, 'detail')
+                    self.assertEqual(self.replay.stopped, [])
                 self.assertFalse(self.state.exists())
 
     def test_unconfirmed_stop_fails_without_skipping_other_stops(self):

@@ -21,6 +21,9 @@ def frame(name):
     return (NEW / f'{name}.ansi').read_text()
 
 
+CLOSED = '─' * 80 + '\n❯ \n' + '─' * 80 + '\n'  # the input box: what follows an answered menu
+
+
 class TeachAutoModeTests(unittest.TestCase):
     def screen(self, *frames):
         """A run() that shows each frame once, then the last one, and records the keys and pastes."""
@@ -48,6 +51,13 @@ class TeachAutoModeTests(unittest.TestCase):
                 kind, binding = terminal.screen_key_prompt(ENTRY, styled)
                 self.assertEqual((kind, set(binding['screenKeys'])), ('menu', {'Up', 'Down', 'Enter', 'Escape'}))
 
+    def test_an_ignored_enter_is_unconfirmed_though_the_input_box_shows_below(self):
+        screen = terminal.ANSI_SGR.sub('', frame('fullscreen-120'))
+        revision = terminal.menu_digest(choice_state.claude_confirm_menu(screen))
+        with patch.object(terminal, 'verify'), self.assertRaisesRegex(terminal.DeliveryUncertain, 'question close'):
+            terminal.menu_choose(ENTRY, 1, OPTIONS[0], run=lambda argv, **_: subprocess.CompletedProcess(argv, 0, screen),
+                                 sleep=lambda _: None, revision=revision)
+
     def test_an_answer_moves_the_cursor_and_presses_enter_on_the_chosen_row(self):
         first, keys = frame('fullscreen-120'), []
         rows = [f'{index}. {text}' for index, text in enumerate(OPTIONS, 1)]
@@ -60,7 +70,7 @@ class TeachAutoModeTests(unittest.TestCase):
             for index, row in enumerate(rows):
                 shown = shown.replace(('  ❯ ' if index == 0 else '    ') + row,
                                       ('  ❯ ' if index == keys.count('Down') else '    ') + row)
-            return subprocess.CompletedProcess(argv, 0, stdout=shown)
+            return subprocess.CompletedProcess(argv, 0, stdout=CLOSED if 'Enter' in keys else shown)
 
         for choice, expected in ((1, ['Enter']), (2, ['Down', 'Enter']), (3, ['Down', 'Down', 'Enter'])):
             with self.subTest(choice), patch.object(terminal, 'verify'):

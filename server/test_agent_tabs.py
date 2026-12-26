@@ -481,7 +481,7 @@ class AgentTabsTests(unittest.TestCase):
         self.assertEqual(updated['test'], record['test'])
         self.assertEqual(updated['before'], agent_tabs.helper_tabs.digest(self.reply.return_value))
         self.assertGreater(updated['sent_at'], record['sent_at'])
-        prompt.assert_called_once_with('%13', sender='%12', sender_thread=THREAD, worker_thread=THREAD)
+        prompt.assert_called_once_with('%13', sender='%12', sender_thread=THREAD, worker_thread=THREAD, stamped=True)
         log.assert_called_once_with('tab.reuse', 'Reused test tab Reviewer (claude)', pane='%13')
 
     def test_start_test_with_reuse_off_starts_a_new_marked_tab(self):
