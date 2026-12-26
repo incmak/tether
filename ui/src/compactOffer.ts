@@ -14,6 +14,6 @@ export function compactOffer(messages: Pick<ChatMessage, 'time'>[], context: Foo
   const idle = last ? now - Date.parse(last) : NaN
   if (!(idle >= IDLE_MS)) return null
   const hours = Math.floor(idle / 3_600_000)
-  return { key: last as string, idle: hours < 48 ? `Idle for ${hours} h` : `Idle for ${Math.floor(hours / 24)} days`,
+  return { key: last as string, idle: hours < 48 ? `Idle ${hours} h` : `Idle ${Math.floor(hours / 24)} days`,
     size: context.tokens != null ? `${Math.round(context.tokens / 1000)}K tokens` : `${Math.round(context.percent)}% full` }
 }

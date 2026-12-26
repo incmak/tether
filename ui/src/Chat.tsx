@@ -2183,7 +2183,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         : []),
       ...(compact && compactKey !== hiddenCompactOffer
         ? [{ id: 'compact-offer', group: 'environment' as const, variant: 'info' as const, icon: <Info size={15} />,
-          title: 'Long chat', detail: `${compact.idle}, ${compact.size}. Compact first to use less of your plan.`,
+          title: compact.idle, detail: `${compact.size}. Compact first to use less of your plan.`,
           action: { label: 'Compact', hint: `Send /compact. ${agentNames[activePane.agent]} replaces the chat so far with a summary.`, disabled: acting,
             onClick: () => { setHiddenCompactOffer(compactKey); void send('/compact') } },
           dismissLabel: 'Hide the compact offer', onDismiss: () => setHiddenCompactOffer(compactKey) }]
