@@ -174,6 +174,11 @@ def isolate():
                       # The fixture host names that tests send; evil.test stays out (B1066 Host check).
                       MOBILE_TMUX_ALLOWED_HOSTS='phone.test,tether.test,share.test,fixture.test,test.example,fixture,local,x')
     tempfile.tempdir = None
+    # A tmux call that a test does not mock must not reach the user's tmux server. A test that deleted its stub
+    # tmux ran window_size.py uninstall on the real one and wiped every tab's size (B1752). tmux reads TMUX first.
+    os.environ.pop('TMUX', None)
+    (root / 'tmux').mkdir(mode=0o700)
+    os.environ['TMUX_TMPDIR'] = str(root / 'tmux')
     # The XDG folders follow HOME. A child given another HOME (a live probe with the real one) must not keep
     # the test data folder: Claude Code then links the real ~/.local/bin/claude into it (B1202).
     for kind in ('CONFIG', 'CACHE', 'DATA', 'STATE'):

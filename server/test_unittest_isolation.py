@@ -72,6 +72,12 @@ class UnittestIsolationTest(unittest.TestCase):
             with self.subTest(folder=folder, module=module):
                 self.run_with_fake_home(folder, '-m', 'unittest', '-q', module)
 
+    def test_an_unmocked_tmux_call_cannot_reach_the_user_tmux_server(self):
+        # B1752: a test without its stub tmux ran window_size.py uninstall on the user's server.
+        self.assertNotIn('TMUX', os.environ)
+        sockets = Path(os.environ['TMUX_TMPDIR'])
+        self.assertTrue(sockets.is_relative_to(Path(unittest_environment._store.name)))
+
     def test_loader_isolates_before_tests_run(self):
         for folder, module in STANDALONE_MODULES:
             with self.subTest(folder=folder, module=module):
