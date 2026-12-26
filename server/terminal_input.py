@@ -7953,7 +7953,7 @@ def _typed_in_pane(entry, run, since, *, require_stamp=False):
     rows as the message (Codex review r1 of B1358). So Enter also needs proof that nobody typed while Tether pasted.
     tmux moves #{client_activity} (whole seconds) on each key or mouse event of an attached client, such as Termius or
     the whole-window terminal view. The pane view types with send-keys, which moves no client activity, so it stamps
-    TYPED_STAMP on the pane first. A tie counts as typed. With require_stamp=True (labels that hide the paste), a missing
+    TYPED_STAMP on the pane first, except for a plain wheel step (B1437). A tie counts as typed. With require_stamp=True (labels that hide the paste), a missing
     TYPED_STAMP refuses instead of passing. A failed lookup or an unexpected answer raises DraftUnverified.
     Not seen: send-keys from programs outside Tether. Tether's own writers wait for SEND_LOCK."""
     pane = entry['id']

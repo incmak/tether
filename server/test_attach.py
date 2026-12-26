@@ -25,6 +25,20 @@ class PaneView(unittest.TestCase):
         self.assertEqual(len(pane_view.key_commands('%7', b'x' * 600)), 4)
         self.assertEqual(pane_view.key_commands('%7', b''), [])
 
+    def test_only_a_wheel_step_leaves_no_typed_stamp(self):
+        # A send refuses Enter after the stamp, so scrolling during a send must not set it (B1437).
+        def kinds(data):
+            names = {b'set-option': 'stamp', b'send-keys': 'keys', b'if-shell': 'mouse'}
+            return [names[command.split()[0]] for command in pane_view.input_commands('%7', data)]
+
+        wheel = b'\x1b[<64;5;3M'
+        self.assertEqual(kinds(wheel), ['mouse'])
+        self.assertEqual(kinds(b'\x1b[<65;5;3M' * 2), ['mouse', 'mouse'])
+        self.assertEqual(kinds(b'x' + wheel), ['stamp', 'keys', 'mouse'])
+        self.assertEqual(kinds(wheel + b'\r'), ['mouse', 'stamp', 'keys'])
+        for other in (b'\x1b[<0;5;3M', b'\x1b[<68;5;3M', b'\x1b[<66;5;3M', b'\x1b[<64;5;3m'):  # click, Shift+wheel
+            self.assertEqual(kinds(other), ['stamp', 'mouse'], other)
+
     def test_a_tall_pane_shows_its_bottom_rows_and_the_cursor(self):
         lines = ['row %d' % n for n in range(6)]
         drawn = pane_view.frame((2, 5, 1, 30, 6), lines, rows=4)

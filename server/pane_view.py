@@ -81,12 +81,15 @@ def key_commands(pane, data, now=None):
 
 
 def input_commands(pane, data):
-    """Recheck mouse mode inside tmux. Never type a wheel escape sequence at a shell after the app exits."""
+    """Recheck mouse mode inside tmux. Never type a wheel escape sequence at a shell after the app exits.
+    A plain wheel step only scrolls the agent's view, so it leaves no typed stamp: a send must not refuse Enter for
+    scrolling (B1437). Claude 2.1.358 and Codex 0.177.3 keep the input box and the menu highlight on a wheel step."""
     start = 0
     for match in SGR_MOUSE.finditer(data):
         yield from key_commands(pane, data[start:match.start()])
         stamp, keys = key_commands(pane, match.group())
-        yield stamp
+        if match.group(1) not in (b'64', b'65') or not match.group().endswith(b'M'):
+            yield stamp
         yield ('if-shell -F -t %s "%s" "' % (pane, APP_MOUSE)).encode() + keys.rstrip() + b'"\n'
         start = match.end()
     yield from key_commands(pane, data[start:])
