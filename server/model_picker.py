@@ -47,8 +47,14 @@ def capture(entry, run=subprocess.run, history=80):
 
 
 def visible(entry, run=subprocess.run, *, strict=False):
-    """The pane text. strict: a failed capture raises, so an empty read never counts as a closed picker (B919)."""
-    result = run([TMUX, 'capture-pane', '-p', '-t', entry['id']], capture_output=True, text=True, timeout=5)
+    """The pane text. strict: any failed capture, a timeout too, raises PickerError, so it never counts as a closed
+    picker (B919, B987)."""
+    try:
+        result = run([TMUX, 'capture-pane', '-p', '-t', entry['id']], capture_output=True, text=True, timeout=5)
+    except (subprocess.SubprocessError, OSError) as error:
+        if not strict:
+            raise
+        raise PickerError('Could not read the terminal. Check the terminal view.') from error
     if strict and getattr(result, 'returncode', 0) != 0:
         raise PickerError('Could not read the terminal. Check the terminal view.')
     return result.stdout

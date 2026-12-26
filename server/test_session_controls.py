@@ -4329,6 +4329,8 @@ class ModelPickerTests(unittest.TestCase):
                     # A callable record is built now, so Claude's stamp is the time of the write.
                     stream.write(''.join(item() if callable(item) else item for item in appends.get(index, ())))
                 screen = after[min(index, len(after) - 1)]
+                if isinstance(screen, Exception):  # tmux did not answer in time, or did not start
+                    raise screen
                 if screen is None:  # a failed capture: tmux prints nothing and exits with an error
                     return subprocess.CompletedProcess(argv, 1, stdout='', stderr="can't find pane: %1")
                 return subprocess.CompletedProcess(argv, 0, stdout=screen)
@@ -4457,6 +4459,26 @@ class ModelPickerTests(unittest.TestCase):
         expected = f'Claude confirmed: {message}. Its model dialog did not close. Check the terminal view.'
         for name, after, receipt_read, keys in (('stale picker', [picker], 0, ['s']),
                                                 ('failed captures', [dialog, None], 1, ['s', 'Enter'])):
+            with self.subTest(name):
+                result, sent = self.transcript_switch(
+                    picker, after, {receipt_read: [lambda: self.receipt_record('set', message)]})
+                self.assertIsInstance(result, model_picker.ModelSetUnsettled)
+                self.assertEqual(str(result), expected)
+                self.assertEqual(sent, keys)
+
+    def test_claude_sends_no_key_when_a_capture_raises_after_a_receipt(self):
+        # B987: the capture itself fails after a valid receipt. The next read still shows a stale picker, which must
+        # not get the cleanup Escape.
+        import model_picker
+        picker, dialog, _ = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        expected = f'Claude confirmed: {message}. Its model dialog did not close. Check the terminal view.'
+        timeout = subprocess.TimeoutExpired('tmux', 5)
+        for name, after, receipt_read, keys in (
+                ('timeout on the first settle read', [picker, timeout, picker], 0, ['s']),
+                ('timeout on a later settle read', [picker, picker, timeout, picker], 0, ['s']),
+                ('timeout after the switch dialog', [dialog, dialog, timeout, picker], 1, ['s', 'Enter']),
+                ('tmux did not start', [picker, OSError('no tmux'), picker], 0, ['s'])):
             with self.subTest(name):
                 result, sent = self.transcript_switch(
                     picker, after, {receipt_read: [lambda: self.receipt_record('set', message)]})
