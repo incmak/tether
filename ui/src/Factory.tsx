@@ -2908,6 +2908,9 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
                 model={model}
                 projectName={activeProject.name}
                 scopeBayId={scopeBayId}
+                sweep={factoryPoll.data?.sweep}
+                collisions={factoryPoll.data?.collisions}
+                stalls={factoryPoll.data?.stalls}
                 now={now}
                 hasFilters={hasAnyFilter}
                 onClearBayScope={() => setScopeBayId(null)}
@@ -2953,6 +2956,8 @@ export function Factory({ api, panes, panesLoaded, sessions, groups, board, onOp
                 model={model}
                 projectName={activeProject.name}
                 sweep={factoryPoll.data?.sweep}
+                collisions={factoryPoll.data?.collisions}
+                stalls={factoryPoll.data?.stalls}
                 moved={moved}
                 now={now}
                 hasFilters={hasAnyFilter}

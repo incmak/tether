@@ -3,7 +3,7 @@ import { helperLabel, TaskDot, TaskFrom } from './TaskChips'
 import { needsMak } from './helperTabs'
 import { canMoveInto, doneByLabel, taskRole, taskState, taskStateLabel } from './taskTree'
 import { allTabsVisible, hasTabRows, quietTabVisibility, sidebarPlaces, splitTaskBranches, taskBranches } from './sidebarModel'
-import { Hourglass, Inbox, Moon, MoreHorizontal } from 'lucide-react'
+import { AlertTriangle, GitMerge, Hourglass, Inbox, Moon, MoreHorizontal } from 'lucide-react'
 import { ASLEEP } from './sleep'
 import { BacklogButton } from './BacklogTrigger'
 import { RemindersButton } from './Reminders'
@@ -21,7 +21,7 @@ import { Archive, CalendarClock, ArchiveRestore, ListFilter, History, Asterisk, 
 import { KeepChoice, keepNeeded } from './Project'
 import { FolderMenu } from './SelectMenu'
 import type { Keep, ProjectMark, ProjectMarks } from './Project'
-import type { Agent, Api, ChatAgent, GroupInfo, Pane, PastChat, UsageData, UsageReport, UsageWindow } from './api'
+import type { Agent, Api, BrokenOutcome, ChatAgent, CollisionGroup, GroupInfo, Pane, PastChat, UsageData, UsageReport, UsageWindow } from './api'
 import { SESSION_NAME, SESSION_NAME_HELP, cronSummary, errorText } from './api'
 import { anchorOf, clipTitle, useModal } from './hooks'
 import type { Anchor } from './hooks'
@@ -87,6 +87,21 @@ function CronMark({ pane }: { pane: Pane }) {
   if (!pane.crons?.length) return null
   const text = cronSummary(pane.crons)
   return <span className="cron-mark" title={`Scheduled: ${text}`}><CalendarClock size={12} aria-hidden="true" /><span className="visually-hidden">, scheduled: {text}</span></span>
+}
+function StallMark({ stall }: { stall?: Pane['stall'] }) {
+  if (!stall) return null
+  return <span className="cron-mark stall-mark" title={`${stall.label}: ${stall.detail}`}>
+    <AlertTriangle size={12} aria-hidden="true" />
+    <span className="visually-hidden">, {stall.label}</span>
+  </span>
+}
+function CollisionMark({ collision }: { collision?: Pane['collision'] }) {
+  if (!collision) return null
+  const text = `${collision.file_count} ${collision.file_count === 1 ? 'file' : 'files'} overlap in ${collision.repo}`
+  return <span className={`cron-mark collision-mark${collision.severity === 'high' ? ' is-high' : ''}`} title={`File collision: ${text}`}>
+    <GitMerge size={12} aria-hidden="true" />
+    <span className="visually-hidden">, file collision: {text}</span>
+  </span>
 }
 export function AgentIcon({ agent, icon, size = 16 }: { agent: Agent; icon?: string; size?: number }) {
   // Each agent has its own mark: the New task switch shows Claude and Antigravity side by side.
@@ -289,6 +304,8 @@ interface Props {
   /** pane ID -> the tabs and watches it waits on (waitingOn.ts, B1244). */
   waitsOn?: Map<string, WaitingOn>
   onDeck?: () => void
+  brokenOutcomes?: BrokenOutcome[]
+  collisions?: CollisionGroup[]
   now?: number  // the app's clock, so Catch up and the deck agree on when a snooze ends
   quietTabs: ReadonlyMap<string, ReturnType<typeof quietTabVisibility>>
   onToggleQuietTabs: (session: string) => void
@@ -357,7 +374,7 @@ interface Props {
 // The drawer unmounts on close; the wide sidebar keeps its own scroll.
 let drawerScrollTop = 0
 
-export function Sidebar({ waitsOn, onDeck, now: appNow, quietTabs, onToggleQuietTabs, review, reminder, reminders, api, sessions, selected, prefs, update, loaded, error, onRetry, onReload, onOpen, onNew, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onPastChat, onSettings, onSharedUsage, compact = false, onUndoHistory, onBacklog, work, onClose, slots, drag, onDropPane, onDropSession, onDropChat, onCommandMenu, onMessageAll, onFactory, marks, onMarks, onOpenShell, onShellsEnded, onAddPane, archivedTabs, onRestoreTab, stacks, tabPick }: Props) {
+export function Sidebar({ waitsOn, onDeck, brokenOutcomes, collisions, now: appNow, quietTabs, onToggleQuietTabs, review, reminder, reminders, api, sessions, selected, prefs, update, loaded, error, onRetry, onReload, onOpen, onNew, onActions, onPaneActions, onTaskMove, onDropStack, onStackActions, onPastChat, onSettings, onSharedUsage, compact = false, onUndoHistory, onBacklog, work, onClose, slots, drag, onDropPane, onDropSession, onDropChat, onCommandMenu, onMessageAll, onFactory, marks, onMarks, onOpenShell, onShellsEnded, onAddPane, archivedTabs, onRestoreTab, stacks, tabPick }: Props) {
   const host = useHost()
   const [query, setQuery] = useState('')
   const [reorder, setReorder] = useState<Section | null>(null)
@@ -633,7 +650,7 @@ export function Sidebar({ waitsOn, onDeck, now: appNow, quietTabs, onToggleQuiet
       {error && <div className="sidebar-error" role="alert"><span>{loaded ? 'Could not refresh sessions.' : 'Could not load sessions.'} {error}</span><RetryButton onRetry={onRetry} /></div>}
       {openingChat && <div className="past-opening" role="status">Opening {openingChat}…</div>}
       {mergeError && <div className="sidebar-error" role="alert">{mergeError}<button onClick={() => setMergeError('')}>Dismiss</button></div>}
-      {catchUp ? <CatchUp sessions={sessions} prefs={prefs} update={update} selected={selected} loaded={loaded} error={error} now={now} review={review} reminder={reminder} onOpen={onOpen} onDeck={onDeck} /> : <>
+      {catchUp ? <CatchUp sessions={sessions} prefs={prefs} update={update} selected={selected} loaded={loaded} error={error} now={now} review={review} reminder={reminder} brokenOutcomes={brokenOutcomes} collisions={collisions} onOpen={onOpen} onDeck={onDeck} /> : <>
       {groups.map(group => { const waits = group.key === 'archived' ? 0 : waitCount(group.items.flatMap(session => session.panes), now, prefs.attention)
         const quiet = foldQuiet(group.key) ? group.items.filter(quietSession) : [], showQuiet = quietOpen.includes(group.key)
         const items = showQuiet || !quiet.length ? group.items : group.items.filter(session => !quiet.includes(session))
@@ -819,8 +836,10 @@ function SessionList({ waitsOn, compact, now, activeOnly, quietTabs, onToggleQui
         const doneBy = state === 'done' ? doneByLabel(pane) : ''
         const label = pane.task ? helperLabel(pane) : `${name}${from}, Task, ${doneBy || taskStateLabel[state]}`
         const context = contextWarning(pane)
+        const stall = pane.stall
+        const collision = pane.collision
         const waiting = waitsOn?.get(pane.id)
-        const named = [label, waiting && waitingSummary(waiting), pane.coordinator && 'Coordinator', context?.label, picked && 'selected'].filter(Boolean).join(', ')
+        const named = [label, waiting && waitingSummary(waiting), stall?.label, collision && `File collision: ${collision.file_count} files`, pane.coordinator && 'Coordinator', context?.label, picked && 'selected'].filter(Boolean).join(', ')
         const source = carry?.taskSource
         const drop = !!source && canMoveInto(source, pane, session.panes, session.groups)
         const actions = (event: React.MouseEvent) => onPaneActions(pane, anchorOf(event))
@@ -840,7 +859,7 @@ function SessionList({ waitsOn, compact, now, activeOnly, quietTabs, onToggleQui
               <TaskFrom pane={pane} />
             </span>
             {!compact && pane.task && <span className="task-role">{taskRole(pane)}</span>}{pane.coordinator && <Network size={13} className="side-coordinator" aria-hidden="true" />}
-            <WorkMark mark={workMarks?.[pane.id]} /><WaitMark waiting={waiting} /><CronMark pane={pane} />{tagDot(prefs.colors?.[pane.id])}
+            <WorkMark mark={workMarks?.[pane.id]} /><WaitMark waiting={waiting} /><StallMark stall={pane.stall} /><CollisionMark collision={pane.collision} /><CronMark pane={pane} />{tagDot(prefs.colors?.[pane.id])}
             <ContextMark warning={context} />{slotKey(pane.id)}
           </button>
           {controls}

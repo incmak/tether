@@ -77,6 +77,49 @@ export interface BrowserTabs extends BrowserSelection {
 /** SSE tabs events carry the selected browser's state, without the browser switch list. */
 export type BrowserStreamTabs = Omit<BrowserTabs, 'browsers'>
 export interface BrowserFrame extends BrowserSelection { seq: number; width: number; height: number; top: number; jpeg: string }
+export interface StallAlert {
+  kind: 'silent_working' | 'tool_loop' | 'spend_breach'
+  label: string
+  detail: string
+  since?: number
+  quiet_seconds?: number
+  tool?: string
+  count?: number
+}
+export interface CollisionPeer {
+  pane: string
+  name: string
+  worktree?: string
+  state?: string
+}
+export interface PaneCollision {
+  repo: string
+  files: string[]
+  file_count: number
+  severity: 'high' | 'warn'
+  same_checkout: boolean
+  peers: CollisionPeer[]
+}
+export interface CollisionGroup {
+  repo: string
+  repo_root?: string
+  files: string[]
+  file_count: number
+  severity: 'high' | 'warn'
+  same_checkout: boolean
+  panes: (CollisionPeer & { folder?: string })[]
+}
+export interface BrokenOutcome {
+  id: string
+  project: string
+  scope: string
+  title: string
+  summary: string
+  updated_at: number
+  watch_id?: string | null
+  cwd?: string
+}
+
 export interface Pane {
   holdEpoch?: string
   id: string
@@ -136,6 +179,8 @@ export interface Pane {
   brief?: TabBrief | null  // the AI name and description of this conversation (server/tab_brief.py)
   sleeping?: Sleeping | null  // Tether ended the agent to free memory; Wake brings it back (sleep.ts, B577)
   keep_awake?: boolean  // the user said never to put this tab to sleep
+  stall?: StallAlert | null
+  collision?: PaneCollision | null
 }
 /** A watch this tab owns (server/watches.py, B1244): its state and the time of its last event in Unix seconds. */
 export interface PaneWatch { id: string; name: string; state: 'running' | 'backoff' | 'off' | 'failed'; last_event_at: number | null }
@@ -602,7 +647,7 @@ export interface UsageData { claude: UsageReport | null; codex: UsageReport | nu
 export interface AutoResumeData { failed: number; tabs: { thread: string; agent: string; name: string; folder: string; error: string; state: string }[] }
 /** A group in a tmux session (session option @groups). `project` is its context bundle id, empty until made. */
 export interface GroupInfo { id: string; name: string; project: string; color?: StackColor }
-export interface SessionsData { sessions: Pane[]; default_thread: string | null; auto_resume?: AutoResumeData; groups?: Record<string, GroupInfo[]>; unstacked_at?: Record<string, number> }
+export interface SessionsData { sessions: Pane[]; default_thread: string | null; auto_resume?: AutoResumeData; groups?: Record<string, GroupInfo[]>; unstacked_at?: Record<string, number>; broken_outcomes?: BrokenOutcome[]; collisions?: CollisionGroup[] }
 export interface AntigravityDelivery { after: number | null; since: number; key: string }
 
 function readDelivery(value: unknown): AntigravityDelivery | null {

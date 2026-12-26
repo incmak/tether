@@ -7,7 +7,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import { AlertTriangle, Check, ChevronDown, ChevronRight, ExternalLink, GitBranch, MessageSquare, MoonStar, OctagonX, Pencil, Play, Tag, Terminal } from 'lucide-react'
-import type { Api, Footer, Pane } from './api'
+import type { Api, CollisionGroup, Footer, Pane, StallAlert } from './api'
 import { errorText } from './api'
 import { PHASE_NAMES, STATE_NAMES, SWEEP_NAMES, clock, deployLabel, toMs } from './factoryModel'
 import type { Agent, History, Sweep, SweepKind, SweepLine } from './factoryModel'
@@ -73,20 +73,36 @@ function DroneDot({ agent }: { agent: Agent }) {
   return <i className={`ff-drone ${shape} ${cls}`} title={`${agent.name} · ${ROLE_LABEL[agent.role]} (${displayAgent}) · ${STATE_NAMES[agent.state]}`} />
 }
 
-/** Worktree sweep collapsible strip (read-only findings from server/sweep.py). */
-export function SweepBanner({ sweep }: { sweep?: Sweep }) {
-  if (!sweep || !sweep.at) return null
-  const count = sweep.lines.length
+/** Worktree sweep + swarm signal collapsible strip (read-only findings from server/sweep.py, stalls, and collisions). */
+export function SweepBanner({ sweep, collisions = [], stalls }: { sweep?: Sweep; collisions?: CollisionGroup[]; stalls?: Record<string, StallAlert> }) {
+  const stallEntries = stalls ? Object.entries(stalls) : []
+  const hasSweep = Boolean(sweep && sweep.at)
+  if (!hasSweep && !collisions.length && !stallEntries.length) return null
+  const sweepCount = sweep?.lines.length ?? 0
+  const parts: string[] = []
+  if (hasSweep) parts.push(sweepCount ? `${sweepCount} ${sweepCount === 1 ? 'finding' : 'findings'}` : 'clean')
+  if (collisions.length) parts.push(`${collisions.length} ${collisions.length === 1 ? 'collision' : 'collisions'}`)
+  if (stallEntries.length) parts.push(`${stallEntries.length} ${stallEntries.length === 1 ? 'stall' : 'stalls'}`)
   return <details className="ff-sweep">
     <summary>
       <GitBranch size={14} aria-hidden="true" />
       <b>Worktree sweep</b>
-      <span>{count ? `${count} ${count === 1 ? 'finding' : 'findings'}` : 'clean'}</span>
-      <span className="ff-sweep-meta">checked {whenLabel(sweep.at * 1000)} · every {Math.round(sweep.every / 60)} min</span>
+      <span>{parts.join(' · ')}</span>
+      {hasSweep && sweep && <span className="ff-sweep-meta">checked {whenLabel(sweep.at * 1000)} · every {Math.round(sweep.every / 60)} min</span>}
     </summary>
-    {count ? <ul className="ff-sweep-list">{sweep.lines.map(line => <li key={line.pane + line.kind}>
+    {collisions.length > 0 && <ul className="ff-sweep-list">
+      {collisions.map(group => <li key={`${group.repo}:${group.files.join(',')}`}>
+        <b>Collision in {group.repo}:</b> {group.file_count} {group.file_count === 1 ? 'file' : 'files'} ({group.files.slice(0, 3).join(', ')}{group.files.length > 3 ? ` +${group.files.length - 3}` : ''}) · {group.panes.map(p => p.name).join(', ')}
+      </li>)}
+    </ul>}
+    {stallEntries.length > 0 && <ul className="ff-sweep-list">
+      {stallEntries.map(([paneId, alert]) => <li key={paneId}>
+        <b>{alert.label} ({paneId}):</b> {alert.detail}
+      </li>)}
+    </ul>}
+    {hasSweep && sweep ? (sweepCount ? <ul className="ff-sweep-list">{sweep.lines.map(line => <li key={line.pane + line.kind}>
       <b>{line.name}: {SWEEP_NAMES[line.kind]}</b> {line.text} {line.branch && <code>{line.branch}</code>}
-    </li>)}</ul> : <p className="ff-muted">No worktree tab is behind main, failing checks, or idle over 2 h.</p>}
+    </li>)}</ul> : <p className="ff-muted">No worktree tab is behind main, failing checks, or idle over 2 h.</p>) : null}
     <p className="ff-note">Tether only reports worktree status. It never rebases or changes a branch.</p>
   </details>
 }
@@ -96,6 +112,9 @@ export interface QueueViewProps {
   model: FloorModel
   projectName: string
   scopeBayId: string | null
+  sweep?: Sweep
+  collisions?: CollisionGroup[]
+  stalls?: Record<string, StallAlert>
   now: number
   onClearBayScope: () => void
   onOpenTask: (taskId: string) => void
@@ -113,6 +132,9 @@ export function QueueView({
   model,
   projectName,
   scopeBayId,
+  sweep,
+  collisions,
+  stalls,
   now,
   onClearBayScope,
   onOpenTask,
@@ -303,6 +325,8 @@ export function QueueView({
       </span>}
     </div>
 
+    <SweepBanner sweep={sweep} collisions={collisions} stalls={stalls} />
+
     {items.length === 0 && later.length === 0 ? (
       <div className="ff-empty-card" role="status">
         <h3>{(hasFilters || Boolean(scopeBay)) ? 'No tasks match these filters' : 'No tasks yet'}</h3>
@@ -363,6 +387,8 @@ export interface FloorViewProps {
   model: FloorModel
   projectName: string
   sweep?: Sweep
+  collisions?: CollisionGroup[]
+  stalls?: Record<string, StallAlert>
   moved: Set<string>
   now: number
   hasFilters: boolean
@@ -376,6 +402,8 @@ export function FloorView({
   model,
   projectName,
   sweep,
+  collisions,
+  stalls,
   moved,
   now,
   hasFilters,
@@ -516,7 +544,7 @@ export function FloorView({
       <span className="ff-sub">Orthographic gantry · {projectName}. Beacons rise on the stage where work waits. Arrow keys move across ingots.</span>
     </div>
 
-    <SweepBanner sweep={sweep} />
+    <SweepBanner sweep={sweep} collisions={collisions} stalls={stalls} />
 
     {model.unsorted.length > 0 && <section className="ff-unsorted" aria-label="Unsorted entrance">
       <span className="ff-unsorted-title">Unsorted entrance</span>
@@ -910,6 +938,17 @@ export function TaskView({
         {task.ref && <span className="ff-task-ref">{task.ref}</span>}
         <span>{task.title}</span>
       </h2>
+      {(() => {
+        const stalls = task.agents.filter(a => a.pane.stall).map(a => a.pane.stall!)
+        const collisions = task.agents.filter(a => a.pane.collision).map(a => a.pane.collision!)
+        if (!stalls.length && !collisions.length) return null
+        return <div className="ff-swarm-tags">
+          {stalls[0] && <span className="ff-signal-tag is-stall"><AlertTriangle size={12} aria-hidden="true" />{stalls[0].label}</span>}
+          {collisions[0] && <span className={`ff-signal-tag is-collision${collisions[0].severity === 'high' ? ' is-high' : ''}`}>
+            <GitBranch size={12} aria-hidden="true" />{collisions[0].file_count} {collisions[0].file_count === 1 ? 'file' : 'files'} overlap in {collisions[0].repo}
+          </span>}
+        </div>
+      })()}
       <div className="ff-task-why" style={(showMoveSelect || showRemoveOverride) ? TASK_WHY_ROW_STYLE : undefined}>
         <span style={TASK_WHY_TEXT_STYLE}><b>Why here:</b> {task.phaseWhy}</span>
         {(showMoveSelect || showRemoveOverride) && <span style={MOVE_GROUP_STYLE}>

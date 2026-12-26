@@ -232,6 +232,7 @@ class Commands(unittest.TestCase):
                 self.world.act('%2', action=action, pane='%3', message='x', events='off')
 
     def test_send_reaches_a_tab_of_the_session_only(self):
+        self.world.entries[2].update(thread='3f8fad5b-d9cb-469f-a165-70867728950e', registry=True, codex_binding='open')
         self.world.act('%1', action='claim')
         self.assertEqual(self.world.act('%1', action='send', pane='%3', message='Also fix the logout test.')['sent'], True)
         self.assertEqual(self.world.sent, [('%3', 'Also fix the logout test.')])
@@ -244,6 +245,7 @@ class Commands(unittest.TestCase):
     def test_send_refuses_linked_reviewer_and_delivers_to_normal_tab(self):
         review_links.add(worker='%3', reviewer='%2', reviewer_thread='0f8fad5b-d9cb-469f-a165-70867728950e',
                          name='Review the work', agent='codex')
+        self.world.entries[2].update(thread='3f8fad5b-d9cb-469f-a165-70867728950e', registry=True, codex_binding='open')
         self.world.act('%1', action='claim')
         for thread in ('0f8fad5b-d9cb-469f-a165-70867728950e', None):
             with self.subTest(thread=thread):
@@ -255,6 +257,7 @@ class Commands(unittest.TestCase):
         self.assertEqual(self.world.sent, [('%3', 'Fix this.')])
 
     def test_send_delivers_to_a_tab_that_reviews_its_own_helper(self):
+        self.world.entries[1].update(thread='2f8fad5b-d9cb-469f-a165-70867728950e', registry=True, codex_binding='open')
         self.world.entries[2]['record'] = json.dumps(dict(owner_pane='%2', sent_at=1000))
         review_links.add(worker='%3', reviewer='%2', reviewer_thread=None, name='Review the work', agent='codex')
         self.world.act('%1', action='claim')
@@ -288,10 +291,10 @@ class Commands(unittest.TestCase):
                 self.world.act('%1', action='send', pane='%2', message='go')
         self.assertEqual(self.world.sent, [])
 
-    def test_send_clears_peer_reply_ask_only_after_delivery(self):
+    def test_send_refuses_peer_reply_ask_and_never_clears_it(self):
         peer_thread = '1f8fad5b-d9cb-469f-a165-70867728950e'
         other_thread = '2f8fad5b-d9cb-469f-a165-70867728950e'
-        self.world.entries[2]['thread'] = peer_thread
+        self.world.entries[2].update(thread=peer_thread, registry=True, codex_binding='open')
         temporary = self.enterContext(tempfile.TemporaryDirectory())
         store = attention.Attention(Path(temporary) / 'attention.json')
         ask_reply = 'Which branch?\n\nNext: Reply 1A.\n\nNeeds you: yes'
@@ -311,6 +314,14 @@ class Commands(unittest.TestCase):
 
             self.world.act('%1', action='claim')
 
+            # Refused when target waits on a reply ask; send is never called and ask stays.
+            with self.assertRaises(RuntimeError) as ctx:
+                self.world.act('%1', action='send', pane='%3', message='Go ahead.')
+            self.assertEqual(str(ctx.exception), coordinator.COORDINATOR_USER_ASK_SEND)
+            self.assertEqual(self.world.sent, [])
+            self.assertIsNotNone(store.ask('%3', peer_thread))
+            self.assertEqual(len(store.waiting()), 1)
+
             # Refused when target waits on a prompt.
             self.world.states['%3'] = 'Approval'
             with self.assertRaisesRegex(RuntimeError, 'waits on a prompt'):
@@ -318,53 +329,56 @@ class Commands(unittest.TestCase):
             self.assertIsNotNone(store.ask('%3', peer_thread))
             self.world.states['%3'] = 'Idle'
 
-            # Failed delivery keeps the ask.
-            self.world.fail = RuntimeError('tmux failed')
-            with self.assertRaisesRegex(RuntimeError, 'tmux failed'):
-                self.world.act('%1', action='send', pane='%3', message='Go ahead.')
-            self.assertIsNotNone(store.ask('%3', peer_thread))
-            self.world.fail = None
-
-            # Mismatched thread is not cleared.
+            # Mismatched thread does not match the ask, so send proceeds and leaves the other ask untouched.
             seed(other_thread, turn=2)
             self.assertTrue(self.world.act('%1', action='send', pane='%3', message='Go ahead.')['sent'])
             self.assertIsNotNone(store.ask('%3', other_thread))
 
-            # Unbound / pending target never performs a wildcard clear.
+            # Unbound / pending target is refused and never bypasses the reply ask guard.
             seed(peer_thread, turn=3)
+            sent_before = len(self.world.sent)
             self.world.entries[2]['pending_conversation'] = True
-            self.assertTrue(self.world.act('%1', action='send', pane='%3', message='Go ahead.')['sent'])
+            with self.assertRaises(RuntimeError) as ctx:
+                self.world.act('%1', action='send', pane='%3', message='Go ahead.')
+            self.assertEqual(str(ctx.exception), coordinator.COORDINATOR_UNVERIFIED_SEND)
+            self.assertEqual(len(self.world.sent), sent_before)
             self.assertIsNotNone(store.ask('%3', peer_thread))
             self.world.entries[2].pop('pending_conversation')
 
-            # Delivered coordinator send clears the matching reply ask.
-            self.assertTrue(self.world.act('%1', action='send', pane='%3', message='Go ahead.')['sent'])
-            self.assertIsNone(store.ask('%3', peer_thread))
-            self.assertEqual(store.waiting(), [])
+            saved_thread = self.world.entries[2].pop('thread')
+            with self.assertRaises(RuntimeError) as ctx:
+                self.world.act('%1', action='send', pane='%3', message='Go ahead.')
+            self.assertEqual(str(ctx.exception), coordinator.COORDINATOR_UNVERIFIED_SEND)
+            self.assertEqual(len(self.world.sent), sent_before)
+            self.assertIsNotNone(store.ask('%3', peer_thread))
+            self.world.entries[2]['thread'] = saved_thread
 
-    def test_send_keeps_ask_replaced_or_approval_added_during_delivery(self):
+            # Once pending_conversation clears and thread is bound, the ask blocks coordinator sends again.
+            with self.assertRaises(RuntimeError) as ctx:
+                self.world.act('%1', action='send', pane='%3', message='Go ahead.')
+            self.assertEqual(str(ctx.exception), coordinator.COORDINATOR_USER_ASK_SEND)
+            self.assertIsNotNone(store.ask('%3', peer_thread))
+
+    def test_send_keeps_ask_or_approval_added_during_delivery(self):
         peer_thread = '1f8fad5b-d9cb-469f-a165-70867728950e'
-        self.world.entries[2]['thread'] = peer_thread
+        self.world.entries[2].update(thread=peer_thread, registry=True, codex_binding='open')
         temporary = self.enterContext(tempfile.TemporaryDirectory())
         store = attention.Attention(Path(temporary) / 'attention.json')
         approval_status = {'state': 'Approval', 'approval': {'text': 'Run deploy?'}}
         self.world.act('%1', action='claim')
 
         with patch.object(attention, 'STORE', store):
-            # 1. A newer reply ask arriving during delivery is preserved.
-            store.note_reply('%3', peer_thread, 'Old?\n\nNext: Reply 1A.\n\nNeeds you: yes', 1, now=1000)
-            old_id = store.ask('%3', peer_thread)['id']
             base_send = self.world.send
 
-            def replace_with_newer_reply(entry, message, state=None, *, sender=None):
+            # 1. A reply ask arriving during delivery (with no ask before) stays and is not cleared.
+            def add_reply_ask(entry, message, state=None, *, sender=None):
                 store.note_reply('%3', peer_thread, 'Newer?\n\nNext: Reply 2B.\n\nNeeds you: yes', 2, now=1010)
                 return base_send(entry, message, state, sender=sender)
 
-            with patch.object(self.world, 'send', side_effect=replace_with_newer_reply):
+            with patch.object(self.world, 'send', side_effect=add_reply_ask):
                 self.assertTrue(self.world.act('%1', action='send', pane='%3', message='Go ahead.')['sent'])
             current = store.ask('%3', peer_thread)
             self.assertIsNotNone(current)
-            self.assertNotEqual(current['id'], old_id)
             self.assertEqual(current['next'], 'Reply 2B.')
 
             # 2. An approval prompt appearing during delivery (with no ask before) stays and is not dismissed.
@@ -1164,18 +1178,19 @@ class Feed(unittest.TestCase):
         self.wait_for_send()
         self.assertEqual(self.world.sent, [])
 
-    def test_a_paused_queue_keeps_only_the_newest_twenty_updates(self):
+    def test_a_paused_queue_keeps_only_the_newest_max_events_updates(self):
         world = self.world
         world.run_turn('%2')
         world.fail = terminal.DeliveryUncertain()
         with contextlib.redirect_stderr(io.StringIO()):
             self.wait_for_send()
-        for i in range(10, 32):
+        total = coordinator.MAX_EVENTS + 5
+        for i in range(10, 10 + total):
             pane = f'%{i}'
             world.entries.append(tab(pane))
             world.run_turn(pane)
         self.assertEqual([event['pane'] for event in world.feed.queues['%1']['events']],
-                         [f'%{i}' for i in range(12, 32)])
+                         [f'%{i}' for i in range(10 + total - coordinator.MAX_EVENTS, 10 + total)])
         self.assertEqual(world.sent, [])
 
     def test_turning_events_back_on_resumes_delivery_with_queued_updates(self):
@@ -2150,7 +2165,7 @@ def post_coordinator_send(result, moved):
     import server
 
     caller = tab('%1', coordinator='all', transcript='caller.jsonl')
-    target = tab('%2', transcript='target.jsonl')
+    target = tab('%2', transcript='target.jsonl', thread='2f8fad5b-d9cb-469f-a165-70867728950e', registry=True)
     fresh = [caller, dict(target, tmux_session='$1') if moved else target]
     with result, HTTPServer(('127.0.0.1', 0), server.Handler) as httpd, \
             tempfile.TemporaryDirectory() as temporary, \
@@ -2205,7 +2220,7 @@ class SendRouteTests(unittest.TestCase):
         status, body, calls, locked = self.post_send()
         self.assertEqual(status, 200, body)
         self.assertEqual((body['pane'], body['delivery']), ('%2', 'submitted'))
-        self.assertEqual(calls, [(tab('%2', transcript='target.jsonl'), '!status')])
+        self.assertEqual(calls, [(tab('%2', transcript='target.jsonl', thread='2f8fad5b-d9cb-469f-a165-70867728950e', registry=True), '!status')])
         self.assertFalse(locked)
 
     def test_send_refuses_a_target_that_moved_to_another_session(self):
@@ -2225,6 +2240,7 @@ class HookRouteTests(unittest.TestCase):
         self.server = server
         self.world = World()
         self.world.entries[0]['coordinator'] = 'all'
+        self.world.entries[1].update(thread='2f8fad5b-d9cb-469f-a165-70867728950e', registry=True, codex_binding='open')
         self.enterContext(patch.object(server.auth, 'session_value', return_value='test-credential'))
         self.verify = self.enterContext(patch.object(caller_pane, 'verify'))
 
@@ -2474,6 +2490,197 @@ class Cli(unittest.TestCase):
             cli.show({'rules': 'RULES', 'tabs': []})
         self.assertTrue(out.getvalue().startswith('RULES\n'))
         self.assertNotIn('"rules"', out.getvalue())
+
+
+class FeedPersistence(unittest.TestCase):
+    def test_max_events_is_50(self):
+        self.assertEqual(coordinator.MAX_EVENTS, 50)
+
+    def test_save_is_noop_when_persistence_disabled(self):
+        feed = coordinator.Feed(clock=lambda: 100.0, wall_clock=lambda: 1000.0)
+        feed.queues['%1'] = {'events': [], 'sent_at': None, 'retry_at': None,
+                             'session': '$0', 'chat': 'a.jsonl', 'away_since': None, 'mode': 'all'}
+        with patch.object(paths, 'CACHE', Path(self.enterContext(tempfile.TemporaryDirectory()))):
+            self.assertFalse(feed.save())
+            self.assertFalse(coordinator.feed_path().exists())
+
+    def test_save_and_load_round_trip(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        store_file = folder / 'coordinator-feed.json'
+        mono = [100.0]
+        wall = [5000.0]
+        feed = coordinator.Feed(clock=lambda: mono[0], store_path=store_file, wall_clock=lambda: wall[0])
+        feed.queues['%1'] = {
+            'session': '$0',
+            'chat': 'coord.jsonl',
+            'mode': 'needs',
+            'delivery_error': 'draft present',
+            'away_since': 80.0,
+            'sent_at': 70.0,
+            'retry_at': 120.0,
+            'events': [
+                {'pane': '%2', 'kind': 'needs', 'text': 'Approve', 'name': 'tab 2',
+                 'session': '$0', 'chat': 't2.jsonl', 'token': ('approval', 'id', 'a1'), 'at': 90.0},
+            ],
+        }
+        self.assertTrue(feed.save())
+        self.assertTrue(store_file.exists())
+        self.assertEqual(store_file.stat().st_mode & 0o777, 0o600)
+        # Unchanged snapshot skips write unless forced.
+        self.assertFalse(feed.save())
+        self.assertTrue(feed.save(force=True))
+
+        # Restore 30s later with a fresh monotonic clock.
+        mono2 = [10.0]
+        wall2 = [5030.0]
+        restored = coordinator.Feed(clock=lambda: mono2[0], wall_clock=lambda: wall2[0])
+        self.assertTrue(restored.load(store_file))
+        q = restored.queues['%1']
+        self.assertEqual(q['session'], '$0')
+        self.assertEqual(q['chat'], 'coord.jsonl')
+        self.assertEqual(q['mode'], 'needs')
+        self.assertEqual(q['delivery_error'], 'draft present')
+        self.assertIsNone(q['retry_at'])
+        self.assertAlmostEqual(q['away_since'], 10.0 - 50.0)
+        self.assertAlmostEqual(q['sent_at'], 10.0 - 60.0)
+        self.assertEqual(len(q['events']), 1)
+        ev = q['events'][0]
+        self.assertEqual(ev['token'], ('approval', 'id', 'a1'))
+        self.assertAlmostEqual(ev['at'], 10.0 - 40.0)
+
+    def test_load_expires_past_hold_and_fails_open(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        store_file = folder / 'coordinator-feed.json'
+        # Missing file.
+        self.assertFalse(coordinator.Feed(clock=lambda: 0.0, wall_clock=lambda: 1000.0).load(store_file))
+        # Corrupt JSON.
+        store_file.write_text('{not json', encoding='utf-8')
+        self.assertFalse(coordinator.Feed(clock=lambda: 0.0, wall_clock=lambda: 1000.0).load(store_file))
+        # Wrong version.
+        store_file.write_text(json.dumps({'version': 99, 'saved_at': 1000.0, 'queues': {}}), encoding='utf-8')
+        self.assertFalse(coordinator.Feed(clock=lambda: 0.0, wall_clock=lambda: 1000.0).load(store_file))
+        # Expired past HOLD.
+        feed = coordinator.Feed(clock=lambda: 100.0, store_path=store_file, wall_clock=lambda: 1000.0)
+        feed.queues['%1'] = {'events': [], 'sent_at': None, 'retry_at': None,
+                             'session': '$0', 'chat': 'a.jsonl', 'away_since': None, 'mode': 'all'}
+        self.assertTrue(feed.save())
+        late = coordinator.Feed(clock=lambda: 10.0, wall_clock=lambda: 1000.0 + coordinator.HOLD + 1)
+        self.assertFalse(late.load(store_file))
+        self.assertEqual(late.queues, {})
+
+    def test_load_caps_events_to_max_events(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        store_file = folder / 'coordinator-feed.json'
+        events = [{'pane': f'%{i}', 'kind': 'done', 'name': f'tab {i}', 'text': f'e{i}',
+                   'session': '$0', 'chat': 'c.jsonl', 'identity': f'id-{i}', 'at_wall': 1000.0}
+                  for i in range(coordinator.MAX_EVENTS + 15)]
+        store_file.write_text(json.dumps({
+            'version': 1,
+            'saved_at': 1000.0,
+            'queues': {'%1': {'session': '$0', 'chat': 'c.jsonl', 'mode': 'all', 'events': events}},
+        }), encoding='utf-8')
+        restored = coordinator.Feed(clock=lambda: 10.0, wall_clock=lambda: 1005.0)
+        self.assertTrue(restored.load(store_file))
+        self.assertEqual(len(restored.queues['%1']['events']), coordinator.MAX_EVENTS)
+        self.assertEqual(restored.queues['%1']['events'][0]['text'], 'e15')
+
+    def test_load_drops_malformed_events_and_future_timestamps(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        store_file = folder / 'coordinator-feed.json'
+        wall_now = 1000.0
+
+        # Future, bool, NaN, and Infinity top-level saved_at are rejected.
+        for bad_saved_at in (wall_now + 60.0, True, float('nan'), float('inf'), 10**400, '1000'):
+            with self.subTest(saved_at=bad_saved_at):
+                store_file.write_text(json.dumps({
+                    'version': 1,
+                    'saved_at': bad_saved_at,
+                    'queues': {},
+                }, allow_nan=True), encoding='utf-8')
+                self.assertFalse(coordinator.Feed(clock=lambda: 10.0, wall_clock=lambda: wall_now).load(store_file))
+
+        # Malformed queues and events (including events: [{}] and future at_wall) are dropped.
+        store_file.write_text(json.dumps({
+            'version': 1,
+            'saved_at': wall_now,
+            'queues': {
+                'bad-pane': {'session': '$0', 'chat': 'c.jsonl', 'mode': 'all', 'events': []},
+                '%9': {'session': '$0', 'chat': 'c.jsonl', 'mode': 'loud', 'events': []},
+                '%8': {'session': 123, 'chat': 'c.jsonl', 'mode': 'all', 'events': []},
+                '%7': {'session': '$0', 'chat': 'c.jsonl', 'mode': 'all', 'events': 'not-a-list'},
+                '%1': {
+                    'session': '$0',
+                    'chat': 'c.jsonl',
+                    'mode': 'all',
+                    'events': [
+                        {},
+                        'bad',
+                        {'pane': 'bad', 'kind': 'done', 'name': 't', 'text': 'x', 'at_wall': wall_now},
+                        {'pane': '%2', 'kind': 'unknown', 'name': 't', 'text': 'x', 'at_wall': wall_now},
+                        {'pane': '%2', 'kind': 'done', 'name': 1, 'text': 'x', 'at_wall': wall_now},
+                        {'pane': '%2', 'kind': 'done', 'name': 't', 'text': None, 'at_wall': wall_now},
+                        {'pane': '%2', 'kind': 'done', 'name': 't', 'text': 'future', 'at_wall': wall_now + 60.0},
+                        {'pane': '%2', 'kind': 'done', 'name': 't', 'text': 'old', 'at_wall': wall_now - coordinator.HOLD - 1},
+                        {'pane': '%2', 'kind': 'done', 'name': 't', 'text': 'missing-id', 'at_wall': wall_now},
+                        {'pane': '%2', 'kind': 'needs', 'name': 't', 'text': 'bad-tok', 'session': '$0', 'chat': 'c.jsonl', 'token': 'not-a-list', 'at_wall': wall_now},
+                        {'pane': '%2', 'kind': 'done', 'name': 'tab 2', 'text': 'good',
+                         'session': '$0', 'chat': 'c.jsonl', 'identity': 'id-good', 'at_wall': wall_now - 5.0},
+                    ],
+                },
+            },
+        }), encoding='utf-8')
+        restored = coordinator.Feed(clock=lambda: 10.0, wall_clock=lambda: wall_now)
+        self.assertTrue(restored.load(store_file))
+        self.assertEqual(set(restored.queues), {'%1'})
+        self.assertEqual([ev['text'] for ev in restored.queues['%1']['events']], ['good'])
+
+    def test_concurrent_save_and_observe_do_not_raise(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        store_file = folder / 'coordinator-feed.json'
+        mono = [100.0]
+        wall = [5000.0]
+        feed = coordinator.Feed(clock=lambda: mono[0], store_path=store_file, wall_clock=lambda: wall[0])
+        lock = threading.Lock()
+        errors = []
+        stop = threading.Event()
+        entries = [tab('%1', coordinator='all'), tab('%2'), tab('%3')]
+
+        def observer():
+            try:
+                for i in range(100):
+                    if stop.is_set():
+                        break
+                    mono[0] = 100.0 + i
+                    wall[0] = 5000.0 + i
+                    active = entries if i % 2 == 0 else [entries[0], entries[1]]
+                    feed.observe(active, lambda _e: {'state': 'Idle'},
+                                 lambda *_a, **_kw: ([], []),
+                                 lambda _e: {'kind': None, 'text': '', 'identity': ''},
+                                 lock=lock, fresh=lambda: active)
+            except Exception as exc:
+                errors.append(exc)
+                stop.set()
+
+        def saver():
+            try:
+                for _ in range(100):
+                    if stop.is_set():
+                        break
+                    feed.save(force=True)
+            except Exception as exc:
+                errors.append(exc)
+                stop.set()
+
+        threads = [threading.Thread(target=observer), threading.Thread(target=saver)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertTrue(store_file.exists())
+        data = json.loads(store_file.read_text(encoding='utf-8'))
+        self.assertEqual(data['version'], 1)
 
 
 if __name__ == '__main__':

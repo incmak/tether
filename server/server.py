@@ -188,9 +188,12 @@ import claude_advisor
 import optimizations
 import optimizations_metrics
 import auto_merge
+import collision_radar
 import factory
 import factory_goals
 import factory_history
+import stall_watch
+import triage_context
 import command_history
 import command_auto
 import command_router
@@ -1391,6 +1394,29 @@ def monitor_notices():
         except Exception as exc:  # post-start sandbox watch must never stop the monitor
             print(f'agy sandbox watch failed: {exc!r}', file=sys.stderr)
         try:
+            helper_fields = (helper_tabs.listing_fields(subprocess.run, entries)
+                             if any(entry.get('agent') in stall_watch.AGENTS for entry in entries) else {})
+        except Exception:
+            helper_fields = {}
+        try:
+            owned_watches = (listing_watches()
+                             if any(entry.get('agent') in stall_watch.AGENTS for entry in entries) else {})
+        except Exception:
+            owned_watches = {}
+        try:
+            enriched = [dict(entry, **helper_fields.get(entry['id'], {}),
+                             **({'watches': owned_watches[entry['id']]} if owned_watches.get(entry['id']) else {}))
+                        for entry in entries]
+            wait_exempt = _wait_exempt_panes(enriched, shared_status)
+            loud_enriched = [entry for entry in enriched if entry['id'] not in tests]
+            stall_watch.WATCH.observe(loud_enriched, shared_status, FACTORY_READERS, wait_exempt_panes=wait_exempt)
+        except Exception as exc:  # stall watch must never stop the monitor
+            print(f'stall watch observe failed: {exc!r}', file=sys.stderr)
+        try:
+            collision_radar.RADAR.observe(loud, tab_folder, shared_status)
+        except Exception as exc:  # collision radar must never stop the monitor
+            print(f'collision radar observe failed: {exc!r}', file=sys.stderr)
+        try:
             latest_outcome = coordinator.FEED.latest_outcome
             deliver = partial(coordinator.deliver, lock=SEND_LOCK, fresh=fresh_sessions, fresh_status=fresh_status,
                               latest_outcome=latest_outcome, submit_locked=submit_locked,
@@ -1761,6 +1787,79 @@ def listing_watches():
         return {}
 
 
+_BROKEN_OUTCOMES_CACHE = {'sig': None, 'items': []}
+
+
+def _broken_outcomes():
+    """Cached broken standing outcomes, re-read only when outcomes.json changes."""
+    store = outcomes.Store()
+    try:
+        info = store.path.stat()
+        sig = (info.st_ino, info.st_size, info.st_mtime_ns)
+    except OSError:
+        _BROKEN_OUTCOMES_CACHE.update(sig=None, items=[])
+        return []
+    if _BROKEN_OUTCOMES_CACHE['sig'] == sig:
+        return list(_BROKEN_OUTCOMES_CACHE['items'])
+    try:
+        items = [
+            {
+                'id': row['id'],
+                'project': row.get('project', ''),
+                'scope': row.get('scope', 'project'),
+                'title': row.get('title', ''),
+                'summary': row.get('summary', '') or row.get('goal', ''),
+                'updated_at': row.get('updated_at', 0),
+                'watch_id': row.get('watch_id'),
+                'cwd': row.get('cwd', ''),
+            }
+            for row in store.list()
+            if row.get('status') == 'broken'
+        ]
+    except Exception:  # an unreadable outcomes store must not hide the session list or poison cache
+        return []
+    _BROKEN_OUTCOMES_CACHE.update(sig=sig, items=items)
+    return list(items)
+
+
+def _wait_exempt_panes(entries, status_fn):
+    """Panes legitimately waiting on a live Working child helper or linked reviewer."""
+    working = set()
+    for entry in entries:
+        try:
+            if not entry.get('sleeping') and (status_fn(entry) or {}).get('state') == 'Working':
+                working.add(entry['id'])
+        except Exception:
+            continue
+    exempt = set()
+    for entry in entries:
+        if entry['id'] in working:
+            for key in ('owner', 'parent'):
+                parent = entry.get(key)
+                if isinstance(parent, str) and parent:
+                    exempt.add(parent)
+    try:
+        for pane, reviewers in review_links.reviewed_by().items():
+            if any(rev in working for rev in reviewers):
+                exempt.add(pane)
+    except Exception:
+        pass
+    return exempt
+
+
+def _groups_of_lookup():
+    try:
+        found, _ = groups.list_layouts()
+    except Exception:
+        return lambda _entry: ''
+    names = {}
+    for session_id, group_list in found.items():
+        for group in group_list or ():
+            if isinstance(group, dict) and group.get('id') and group.get('name'):
+                names[(session_id, group['id'])] = group['name']
+    return lambda entry: names.get((entry.get('tmux_session'), entry.get('group')), '')
+
+
 def build_listing():
     entries = sessions()
     rows = session_rows(entries)
@@ -1815,6 +1914,13 @@ def build_listing():
     resume_notice = auto_resume.notice()
     if resume_notice['failed']:
         listing['auto_resume'] = resume_notice
+    live_ids = {entry['id'] for entry in entries}
+    active_collisions = collision_radar.RADAR.public(live_ids)['collisions']
+    if active_collisions:
+        listing['collisions'] = active_collisions
+    broken = _broken_outcomes()
+    if broken:
+        listing['broken_outcomes'] = broken
     return listing
 
 
@@ -1938,6 +2044,8 @@ def session_row(entry):
                              entry.get('agy_launch_notice'), agy_mode,
                              is_acp=entry.get('agent_channel') == agy_acp.CHANNEL)
                          if entry.get('agent') == 'antigravity' else None)
+    stall = None if asleep else stall_watch.WATCH.for_pane(entry['id'])
+    collision = None if asleep else collision_radar.RADAR.for_pane(entry['id'])
     return dict({key: entry.get(key) for key in ('id', 'tmux_session', 'label', 'agent', 'thread', 'writable', 'pane_name', 'tmux_pane_name', 'pane_icon', 'agent_name', 'codex_profile', 'worktree', 'group', 'role')},
                 **agy_acp.row_fields(entry),
                 **({'agy_mode': agy_mode} if agy_mode else {}),
@@ -1946,6 +2054,8 @@ def session_row(entry):
                 **({'coordinator': entry['coordinator']} if entry.get('coordinator') in coordinator.MODES else {}),
                 **({'sleeping': sleep_state.public(entry)} if asleep else {}),
                 **({'keep_awake': True} if entry.get('keep_awake') else {}),
+                **({'stall': stall} if stall else {}),
+                **({'collision': collision} if collision else {}),
                 dir=home_path(tab_folder(entry)), **status, **timeline(entry['id']), needs=None if entry.get('canary') else needs.summary(status), context_percent=context,
                 ask=None if asleep else attention.STORE.ask(entry['id'], thread),
                 brief=tab_brief.public(tab_brief.STORE.get(thread)) if thread else None)
@@ -5483,7 +5593,34 @@ class Handler(BaseHTTPRequestHandler):
             elif path == factory.PATH:
                 query = parse_qs(urlsplit(self.path).query)
                 days = factory.parse_days(query.get('days', [None])[0])
-                self.respond(200, factory.payload(sessions(), tab_folder, FACTORY_READERS, days=days))
+                live_entries = sessions()
+                live_ids = {entry['id'] for entry in live_entries}
+                self.respond(200, factory.payload(
+                    live_entries, tab_folder, FACTORY_READERS, days=days,
+                    stalls=stall_watch.WATCH.snapshot(live_ids),
+                    collisions=collision_radar.RADAR.public(live_ids)['collisions'],
+                ))
+            elif path == collision_radar.PATH:
+                live_ids = {entry['id'] for entry in sessions()}
+                self.respond(200, collision_radar.RADAR.public(live_ids), cache='no-store')
+            elif path == triage_context.PATH:
+                query = parse_qs(urlsplit(self.path).query)
+                raw_panes = query.get('panes', [''])[0]
+                wanted = [p.strip() for p in raw_panes.split(',') if re.fullmatch(r'%[0-9]+', p.strip())][:triage_context.MAX_PANES] if raw_panes else None
+                live_entries = sessions()
+                try:
+                    helper_fields = helper_tabs.listing_fields(subprocess.run, live_entries)
+                except Exception:
+                    helper_fields = {}
+                self.respond(200, triage_context.build(
+                    live_entries,
+                    panes=wanted,
+                    status_of=shared_status,
+                    folder_of=tab_folder,
+                    groups_of=_groups_of_lookup(),
+                    collision_of=collision_radar.RADAR.for_pane,
+                    helper_fields=helper_fields,
+                ), cache='no-store')
             elif path == '/mobile/api/subagents':
                 query = parse_qs(urlsplit(self.path).query)
                 config = choose(query.get('session', [None])[0])
@@ -7633,7 +7770,9 @@ if __name__ == '__main__':
             panel_browser.use_container(container)
     atexit.register(browser.stop_all)
     atexit.register(coordinator.FEED.parser_store.save, force=True)
+    atexit.register(coordinator.FEED.save, force=True)
     atexit.register(REVIEW_PARSERS.save, force=True)
+    coordinator.FEED.load()
     pane_view.zoom_repair_all()
     paths.SCOPE_TMUX = bool(os.environ.get('INVOCATION_ID'))
     # A tmux server that this service starts takes its default-shell from $SHELL. systemd gives /bin/bash, so new panes
@@ -7681,10 +7820,18 @@ if __name__ == '__main__':
 
     def stop_sends():
         started = time.monotonic()
+        try:
+            coordinator.FEED.save(force=True)
+        except Exception as exc:
+            print(f'Coordinator feed save on stop failed: {exc!r}', file=sys.stderr)
         http.socket.close()  # a new request fails at once, and the page sends its message again (B1743)
         watch_runner.stop()  # first: its thread can wait for the lock that finish_send keeps
         watched = time.monotonic() - started
         finish_send()
+        try:
+            coordinator.FEED.save(force=True)
+        except Exception as exc:
+            print(f'Coordinator feed final save on stop failed: {exc!r}', file=sys.stderr)
         print(f'Stop: watches {watched:.1f} s, all sends done at {time.monotonic() - started:.1f} s', flush=True)
 
     parser_store.install_sigterm_flush((coordinator.FEED.parser_store, REVIEW_PARSERS), cleanup=stop_sends)

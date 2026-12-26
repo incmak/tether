@@ -92,10 +92,12 @@ def guard_subprocess(test):
 def isolate_notice_monitor(test):
     guard_subprocess(test)
     test.enterContext(patch.object(server.helper_tabs, 'read_panes', return_value={}))
+    test.enterContext(patch.object(server, 'listing_watches', return_value={}))
     # Keep the monitor loop real. Other observers can read or write panes,
     # start background jobs, or change shared state between tests.
     for observer in (
         server.NOTIFIER, server.auto_merge, server.attention.STORE, server.coordinator.FEED,
+        server.stall_watch.WATCH, server.collision_radar.RADAR,
         server.tab_brief.BRIEFER, server.WORK_WATCHER, server.activity_time.STORE, server.work_jira.MOVER,
         server.work_feeds.POLLER, server.HELPER_CLOSER, server.UPKEEP,
     ):

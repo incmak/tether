@@ -15,11 +15,13 @@ from contextlib import nullcontext
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 
@@ -38,6 +40,7 @@ import paths
 import push
 import review_links
 import sleep_state
+import tempfile
 from terminal_input import DeliveryUncertain, DraftUnverified, tracked_tether_delivery
 import undo_store
 
@@ -57,11 +60,28 @@ JOIN = 15           # wait this long for more updates before a send
 GAP = 30            # least time between two sends to one coordinator
 RETRY = 60          # after a failed send
 HOLD = 600          # a missing or restarting coordinator can return to its chat
-MAX_EVENTS = 20
+MAX_EVENTS = 50
 FINISHED = ('done', 'asks', 'failed')
 KNOWN = ('Idle', 'Working', 'Approval', 'Input needed')   # other states (Unknown, Unavailable) may change back
 CLAIM_FIRST = 'This tab is not the coordinator. Run claim first, when the user asked this tab to coordinate.'
 COORDINATOR_REVIEWER_SEND = 'That tab is a reviewer. Only Tether sends it review requests, so it can count each round.'
+COORDINATOR_USER_ASK_SEND = 'That tab waits on a reply from the user. Tell the user to answer it instead of sending to it.'
+COORDINATOR_UNVERIFIED_SEND = 'Tether could not confirm that tab has no pending reply ask. Try again once it settles.'
+EVENT_KINDS = ('done', 'asks', 'needs', 'failed')
+
+
+def _valid_wall_time(value, wall_now):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        num = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+    return math.isfinite(num) and num <= wall_now + 5 and wall_now - num <= HOLD
+
+
+def feed_path():
+    return paths.CACHE / 'coordinator-feed.json'
 
 
 def cli():
@@ -196,9 +216,11 @@ def _change_mark(body, caller, entries, run, *, send_rules=None):
             return {'released': pane}
         mode = _mode(body, None)
         _set(run, pane, mode)
-        queue = FEED.queues.get(pane)
-        if mode != 'off' and queue and _same_chat(caller, queue['session'], queue['chat']):
-            queue['resume'] = True
+        with FEED._state_lock:
+            queue = FEED.queues.get(pane)
+            if mode != 'off' and queue and _same_chat(caller, queue['session'], queue['chat']):
+                queue['resume'] = True
+                FEED._save_seq += 1
         return {'events': mode}
 
     # Hold the record lock from the placement check to the mark: a move, sort or Undo cannot place the tab in a task
@@ -375,12 +397,14 @@ def act(body, caller, entries, *, fresh, lock, run, status, fresh_status, send, 
                 raise ValueError('That tab moved or started a new chat. Run tabs again.')
             state = _send_state(target, fresh_status)
             review_links.check_agent_send(target, run, error=COORDINATOR_REVIEWER_SEND)
-            target_thread = helper_tabs._thread(target)
+            target_thread = helper_tabs.verified_thread(target)
+            if not target_thread or target.get('ambiguous'):
+                raise RuntimeError(COORDINATOR_UNVERIFIED_SEND)
             ask_id = helper_tabs.reply_ask_id(target['id'], target_thread)
+            if ask_id is not None:
+                raise RuntimeError(COORDINATOR_USER_ASK_SEND)
             # The chat names the coordinator as the sender of a long message (B1395).
             delivery = send(target, message, state, sender=helper_tabs.visible_name(live[pane]) or pane)
-        if ask_id is not None:
-            attention.STORE.clear(target['id'], target_thread, ask_id=ask_id)
         return 200, {'sent': True, 'pane': target['id'], 'name': name_of(target), 'delivery': delivery}
     raise ValueError('Unknown action.')
 
@@ -611,13 +635,187 @@ def deliver(pane, queue, events, *, lock, fresh, fresh_status, latest_outcome, s
 class Feed:
     """Sends each coordinator the state changes of the tabs in its session."""
 
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.monotonic, store_path=None, wall_clock=time.time):
         self.clock = clock
+        self.wall_clock = wall_clock
+        self.store_path = Path(store_path) if store_path is not None else None
+        self._persist_enabled = store_path is not None
+        self._dirty = False
+        self._saved_snapshot = None
+        self._state_lock = threading.RLock()
+        self._io_lock = threading.Lock()
+        self._save_seq = 0
+        self._saved_seq = -1
         self.seen = {}      # peer pane -> state and report identities
         self.holds = needs.AutoBlockHold()
         self.queues = {}    # coordinator pane -> chat, report mode, and delivery state
         self.outcomes = {}  # peer pane -> transcript signature and last outcome
         self.parser_store = parser_store.ParserStore('coordinator', PARSER_VERSION, clock=clock)
+
+    def _queue_snapshot(self):
+        return json.dumps({
+            pane: {
+                'session': queue.get('session'),
+                'chat': queue.get('chat'),
+                'mode': queue.get('mode'),
+                'delivery_error': queue.get('delivery_error'),
+                'away': queue.get('away_since') is not None,
+                'sent_at': queue.get('sent_at'),
+                'events': [
+                    {k: list(v) if k == 'token' and isinstance(v, tuple) else v for k, v in event.items()}
+                    for event in queue.get('events', [])[-MAX_EVENTS:]
+                ],
+            }
+            for pane, queue in sorted(self.queues.items())
+        }, sort_keys=True, ensure_ascii=False, default=str)
+
+    def save(self, force=False):
+        if not self._persist_enabled:
+            return False
+        path = Path(self.store_path) if self.store_path is not None else feed_path()
+        with self._state_lock:
+            snapshot = self._queue_snapshot()
+            seq = self._save_seq
+            if not force and snapshot == self._saved_snapshot:
+                return False
+            now = self.clock()
+            wall_now = self.wall_clock()
+            queues = {}
+            for pane, queue in list(self.queues.items()):
+                events = []
+                for event in list(queue.get('events', []))[-MAX_EVENTS:]:
+                    if not isinstance(event, dict):
+                        continue
+                    saved_event = {k: list(v) if k == 'token' and isinstance(v, tuple) else v
+                                   for k, v in event.items() if k != 'at'}
+                    at = event.get('at')
+                    saved_event['at_wall'] = wall_now - max(0.0, now - at) if isinstance(at, (int, float)) else wall_now
+                    events.append(saved_event)
+                away = queue.get('away_since')
+                sent = queue.get('sent_at')
+                queues[pane] = {
+                    'session': queue.get('session'),
+                    'chat': queue.get('chat'),
+                    'mode': queue.get('mode'),
+                    'delivery_error': queue.get('delivery_error'),
+                    'away_wall': wall_now - max(0.0, now - away) if isinstance(away, (int, float)) else None,
+                    'sent_wall': wall_now - max(0.0, now - sent) if isinstance(sent, (int, float)) else None,
+                    'events': events,
+                }
+            payload = json.dumps({'version': 1, 'saved_at': wall_now, 'queues': queues}, ensure_ascii=False)
+        with self._io_lock:
+            if seq < self._saved_seq:
+                return False
+            if not force and seq == self._saved_seq and snapshot == self._saved_snapshot:
+                return False
+            tmp_path = None
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                fd, tmp_name = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=str(path.parent))
+                tmp_path = Path(tmp_name)
+                with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                    handle.write(payload)
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, path)
+                with self._state_lock:
+                    self._saved_snapshot = snapshot
+                    self._saved_seq = seq
+                    self._dirty = False
+                return True
+            except OSError:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                return False
+
+    def load(self, path=None):
+        self._persist_enabled = True
+        if path is not None:
+            self.store_path = Path(path)
+        target = Path(self.store_path) if self.store_path is not None else feed_path()
+        try:
+            data = json.loads(target.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(data, dict) or data.get('version') != 1:
+            return False
+        saved_at = data.get('saved_at')
+        wall_now = self.wall_clock()
+        if not _valid_wall_time(saved_at, wall_now):
+            return False
+        raw_queues = data.get('queues')
+        if not isinstance(raw_queues, dict):
+            return False
+        now = self.clock()
+        restored = {}
+        for pane, item in raw_queues.items():
+            if not isinstance(pane, str) or not PANE.fullmatch(pane) or not isinstance(item, dict):
+                continue
+            session = item.get('session')
+            chat = item.get('chat')
+            mode = item.get('mode')
+            raw_events = item.get('events')
+            if (session is not None and not isinstance(session, str)
+                    or chat is not None and not isinstance(chat, str)
+                    or mode not in MODES
+                    or not isinstance(raw_events, list)):
+                continue
+            events = []
+            for event in raw_events[-MAX_EVENTS:]:
+                if not isinstance(event, dict):
+                    continue
+                ev_pane = event.get('pane')
+                ev_kind = event.get('kind')
+                at_wall = event.get('at_wall')
+                if (not isinstance(ev_pane, str) or not PANE.fullmatch(ev_pane)
+                        or ev_kind not in EVENT_KINDS
+                        or not isinstance(event.get('name'), str)
+                        or not isinstance(event.get('text'), str)
+                        or not _valid_wall_time(at_wall, wall_now)):
+                    continue
+                if ev_kind in FINISHED:
+                    if (not isinstance(event.get('session'), str)
+                            or not isinstance(event.get('chat'), str)
+                            or not isinstance(event.get('identity'), str)):
+                        continue
+                elif ev_kind == 'needs':
+                    token = event.get('token')
+                    if (not isinstance(event.get('session'), str)
+                            or not isinstance(event.get('chat'), str)
+                            or not isinstance(token, (list, tuple))
+                            or not all(isinstance(part, str) for part in token)):
+                        continue
+                at = now - max(0.0, wall_now - at_wall)
+                clean = {k: tuple(v) if k == 'token' and isinstance(v, list) else v
+                         for k, v in event.items() if k != 'at_wall'}
+                clean['at'] = at
+                events.append(clean)
+            away_wall = item.get('away_wall')
+            sent_wall = item.get('sent_wall')
+            delivery_error = item.get('delivery_error')
+            if delivery_error is not None and not isinstance(delivery_error, str):
+                delivery_error = None
+            queue = {
+                'events': events,
+                'sent_at': now - max(0.0, wall_now - sent_wall) if _valid_wall_time(sent_wall, wall_now) else None,
+                'retry_at': None,
+                'session': session,
+                'chat': chat,
+                'away_since': now - max(0.0, wall_now - away_wall) if _valid_wall_time(away_wall, wall_now) else None,
+                'mode': mode,
+            }
+            if delivery_error:
+                queue['delivery_error'] = delivery_error
+            restored[pane] = queue
+        with self._state_lock:
+            self.queues = restored
+            self._save_seq += 1
+            self._saved_snapshot = self._queue_snapshot()
+            self._saved_seq = self._save_seq
+            self._dirty = False
+        return True
 
     @property
     def parsers(self):
@@ -724,8 +922,10 @@ class Feed:
         now = self.clock()
         found = marks(entries)
         by_pane = {entry['id']: entry for entry in entries}
-        if any(entry['id'] in self.queues and entry['id'] not in found
-               and _chat_known(entry) and entry.get('agent') in AGENTS for entry in entries):
+        with self._state_lock:
+            needs_confirm = any(entry['id'] in self.queues and entry['id'] not in found
+                                and _chat_known(entry) and entry.get('agent') in AGENTS for entry in entries)
+        if needs_confirm:
             # A takeover can restore an old mark on failure. Discovery can also cache the temporary marks.
             # Confirm the marks under the same lock that covers the takeover and its rollback.
             if not lock.acquire(blocking=False):
@@ -741,41 +941,60 @@ class Feed:
         for pane in [pane for pane in self.outcomes if pane not in by_pane]:
             del self.outcomes[pane]
         self.parser_store.prune(by_pane.keys())
-        for pane, queue in list(self.queues.items()):
-            entry = by_pane.get(pane)
-            away = queue['away_since']
-            if away is not None and now - away >= HOLD:
-                del self.queues[pane]
-            elif _chat_known(entry) and entry.get('agent') in AGENTS:
-                if pane not in found or not _same_chat(entry, queue['session'], queue['chat']):
+        with self._state_lock:
+            for pane, queue in list(self.queues.items()):
+                entry = by_pane.get(pane)
+                away = queue['away_since']
+                if away is not None and now - away >= HOLD:
                     del self.queues[pane]
+                    self._save_seq += 1
+                elif _chat_known(entry) and entry.get('agent') in AGENTS:
+                    if pane not in found or not _same_chat(entry, queue['session'], queue['chat']):
+                        del self.queues[pane]
+                        self._save_seq += 1
+                    else:
+                        if queue['away_since'] is not None:
+                            queue['away_since'] = None
+                            self._save_seq += 1
                 else:
-                    queue['away_since'] = None
+                    if away is None:
+                        queue['away_since'] = now
+                        self._save_seq += 1
+                    if entry is not None and entry.get('coordinator') in MODES and queue['mode'] != entry['coordinator']:
+                        queue['mode'] = entry['coordinator']
+                        self._save_seq += 1
+            coordinators = {}   # session id -> coordinator pane, preferring a live agent
+            for pane, (session, mode) in found.items():
+                if not _chat_known(by_pane[pane]):
+                    continue
+                queue = self.queues.get(pane)
+                if queue is None:
+                    queue = {'events': [], 'sent_at': None, 'retry_at': None,
+                             'session': session, 'chat': by_pane[pane].get('transcript'),
+                             'away_since': None, 'mode': mode}
+                    self.queues[pane] = queue
+                    self._save_seq += 1
+                elif queue['mode'] != mode:
+                    queue['mode'] = mode
+                    self._save_seq += 1
+                coordinators.setdefault(session, pane)
+            for pane, queue in self.queues.items():
+                coordinators.setdefault(queue['session'], pane)
+                if queue.pop('resume', None) and queue.pop('delivery_error', None):
+                    # Keep the latest update per tab in arrival order. Only the feed changes the batch.
+                    events = queue['events']
+                    latest = {event['pane']: index for index, event in enumerate(events)}
+                    events[:] = [event for index, event in enumerate(events) if latest[event['pane']] == index]
+                    self._save_seq += 1
+            if not coordinators:
+                self.seen.clear()
+                should_return = True
             else:
-                if away is None:
-                    queue['away_since'] = now
-                if entry is not None and entry.get('coordinator') in MODES:
-                    queue['mode'] = entry['coordinator']
-        coordinators = {}   # session id -> coordinator pane, preferring a live agent
-        for pane, (session, mode) in found.items():
-            if not _chat_known(by_pane[pane]):
-                continue
-            queue = self.queues.setdefault(pane, {'events': [], 'sent_at': None, 'retry_at': None,
-                                                  'session': session, 'chat': by_pane[pane].get('transcript'),
-                                                  'away_since': None, 'mode': mode})
-            queue['mode'] = mode
-            coordinators.setdefault(session, pane)
-        for pane, queue in self.queues.items():
-            coordinators.setdefault(queue['session'], pane)
-            if queue.pop('resume', None) and queue.pop('delivery_error', None):
-                # Keep the latest update per tab in arrival order. Only the feed changes the batch.
-                events = queue['events']
-                latest = {event['pane']: index for index, event in enumerate(events)}
-                events[:] = [event for index, event in enumerate(events) if latest[event['pane']] == index]
-        if not coordinators:
-            self.seen.clear()
+                should_return = False
+                queued = {event['pane'] for queue in self.queues.values() for event in queue['events']}
+        if should_return:
+            self.save()
             return
-        queued = {event['pane'] for queue in self.queues.values() for event in queue['events']}
         for entry in entries:
             target = coordinators.get(entry.get('tmux_session'))
             pane = entry['id']
@@ -793,58 +1012,79 @@ class Feed:
                     if not eligible or self.seen[pane]['sent_prompt'] is None:
                         stale_kinds += ('needs',)
                     if stale_kinds:
-                        for queue in self.queues.values():
-                            if not queue.get('delivery_error'):
-                                queue['events'] = [old for old in queue['events']
-                                                   if old['pane'] != pane or old['kind'] not in stale_kinds]
+                        with self._state_lock:
+                            for queue in self.queues.values():
+                                if not queue.get('delivery_error'):
+                                    filtered = [old for old in queue['events']
+                                                if old['pane'] != pane or old['kind'] not in stale_kinds]
+                                    if len(filtered) != len(queue['events']):
+                                        queue['events'] = filtered
+                                        self._save_seq += 1
             except Exception:  # one odd pane must not stop the feed
                 continue
             if event is None:
                 continue
-            queue = self.queues[target]
-            if not wanted(event, queue['mode']):
-                continue
-            # Keep the failed batch while paused, subject to the same oldest-first cap.
-            if not queue.get('delivery_error'):
-                queue['events'] = [old for old in queue['events'] if old['pane'] != entry['id']]
-            queue['events'].append(dict(event, pane=entry['id'], name=name_of(entry), at=now,
-                                        session=entry.get('tmux_session'), chat=entry.get('transcript')))
-            del queue['events'][:-MAX_EVENTS]
+            with self._state_lock:
+                queue = self.queues.get(target)
+                if queue is None or not wanted(event, queue['mode']):
+                    continue
+                # Keep the failed batch while paused, subject to the same oldest-first cap.
+                if not queue.get('delivery_error'):
+                    queue['events'] = [old for old in queue['events'] if old['pane'] != entry['id']]
+                queue['events'].append(dict(event, pane=entry['id'], name=name_of(entry), at=now,
+                                            session=entry.get('tmux_session'), chat=entry.get('transcript')))
+                del queue['events'][:-MAX_EVENTS]
+                self._save_seq += 1
         for pane in found:
             if _chat_known(by_pane[pane]):
-                self._flush(pane, by_pane[pane], self.queues[pane], status, deliver, now)
+                with self._state_lock:
+                    queue = self.queues.get(pane)
+                if queue is not None:
+                    self._flush(pane, by_pane[pane], queue, status, deliver, now)
+        self.save()
 
     def _flush(self, pane, coordinator, queue, status, deliver, now):
         """Wait for the send window before checking the live panes."""
-        if queue.get('delivery_error'):
-            return
-        events = queue['events']
-        if not events or now - events[-1]['at'] < JOIN and now - events[0]['at'] < 4 * JOIN:
-            return
-        if queue['sent_at'] is not None and now - queue['sent_at'] < GAP:
-            return
-        if queue['retry_at'] is not None and now < queue['retry_at']:
-            return
+        with self._state_lock:
+            if queue.get('delivery_error'):
+                return
+            events = list(queue['events'])
+            if not events or now - events[-1]['at'] < JOIN and now - events[0]['at'] < 4 * JOIN:
+                return
+            if queue['sent_at'] is not None and now - queue['sent_at'] < GAP:
+                return
+            if queue['retry_at'] is not None and now < queue['retry_at']:
+                return
         try:
             if status(coordinator).get('state') != 'Idle':
                 return
             result = deliver(pane, queue, events)
         except (DraftUnverified, DeliveryUncertain) as exc:
-            queue.update(delivery_error=str(exc), retry_at=None)
+            with self._state_lock:
+                queue.update(delivery_error=str(exc), retry_at=None)
+                self._save_seq += 1
             print(f'Coordinator feed paused for {pane}. {exc}', file=sys.stderr, flush=True)
             return
         except Exception:  # a draft in the input, a prompt on screen, a closed pane: try again later
-            queue['retry_at'] = now + RETRY
+            with self._state_lock:
+                queue['retry_at'] = now + RETRY
+                self._save_seq += 1
             return
         if result is None:
             return
         if result == []:
-            del self.queues[pane]
+            with self._state_lock:
+                self.queues.pop(pane, None)
+                self._save_seq += 1
             return
         sent, held = result
-        queue['events'] = held
+        with self._state_lock:
+            queue['events'] = held
+            if sent:
+                queue.update(sent_at=now, retry_at=None)
+            self._save_seq += 1
         if sent:
-            queue.update(sent_at=now, retry_at=None)
+            self.save()
             for event in sent:
                 record = self.seen.get(event['pane'])
                 if event['kind'] in FINISHED and _same_chat(record, event['session'], event['chat']):

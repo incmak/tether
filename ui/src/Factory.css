@@ -2409,3 +2409,61 @@ dialog.factory .ff-toast-close:focus-visible {
 dialog.factory[data-paused="true"] *, dialog.factory[data-paused="true"] *::before, dialog.factory[data-paused="true"] *::after {
   animation-play-state: paused !important;
 }
+
+/* ==================== TRIAGE CONTEXT & SWARM SIGNALS ==================== */
+.ff-ctx-pack {
+  display: grid;
+  gap: 0.35rem;
+  margin-bottom: 0.65rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--ff-border);
+  border-radius: 0.5rem;
+  background: var(--ff-surface);
+}
+.ff-ctx-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.5rem;
+  font-size: 0.8rem;
+  color: var(--ff-ink2);
+}
+.ff-ctx-lineage {
+  font-weight: 600;
+  color: var(--ff-ink);
+  overflow-wrap: anywhere;
+}
+.ff-ctx-line code, .ff-ctx-diff {
+  font-family: var(--ff-mono);
+  font-size: 0.74rem;
+  color: var(--ff-ink2);
+}
+.ff-ctx-tags, .ff-swarm-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+.ff-ctx-blast, .ff-ctx-collision, .ff-signal-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.12rem 0.45rem;
+  border: 1px solid var(--ff-border);
+  border-radius: 0.3rem;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--ff-ink2);
+  background: var(--ff-raised);
+}
+.ff-ctx-blast.is-shared_checkout, .ff-ctx-blast.is-external,
+.ff-ctx-collision, .ff-signal-tag.is-stall, .ff-signal-tag.is-collision {
+  color: var(--ff-heat);
+  border-color: color-mix(in srgb, var(--ff-heat) 40%, var(--ff-border));
+  background: var(--ff-heat-bg);
+}
+.ff-ctx-collision.is-high, .ff-signal-tag.is-high {
+  color: var(--ff-blk);
+  border-color: color-mix(in srgb, var(--ff-blk) 45%, var(--ff-border));
+  background: var(--ff-blk-bg);
+}

@@ -19,6 +19,7 @@ import re
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -39,8 +40,9 @@ GIT_TIMEOUT = 5
 GIT_BUDGET = 3       # seconds of uncached git work per request; the rest fills in on later polls
 REPOSITORIES = 12
 AGENTS = ('claude', 'codex', 'antigravity')
+MAX_TAIL_CACHE = 256
 
-_tail_cache = {}     # path -> (inode, size, mtime_ns, tools)
+_tail_cache = OrderedDict()  # path -> (inode, size, mtime_ns, tools)
 _tail_lock = threading.Lock()
 _commit_cache = {}   # repository -> (monotonic, commits)
 _root_cache = {}     # folder -> (monotonic, repository or None)
@@ -191,15 +193,17 @@ def recent_tools(entry, readers):
     with _tail_lock:
         cached = _tail_cache.get(path)
         if cached and cached[0] == key:
+            _tail_cache.move_to_end(path)
             return cached[1]
     try:
         found = tools_from(tail_records(path), *reader)
     except OSError:
         return []
     with _tail_lock:
-        if len(_tail_cache) > 200:
-            _tail_cache.clear()
         _tail_cache[path] = (key, found)
+        _tail_cache.move_to_end(path)
+        while len(_tail_cache) > MAX_TAIL_CACHE:
+            _tail_cache.popitem(last=False)
     return found
 
 
@@ -229,7 +233,7 @@ def repository(folder, run=subprocess.run, deadline=None):
             common = Path(result.stdout.strip())
             root = str(common.parent if common.name == '.git' else common)
     except (OSError, subprocess.SubprocessError):
-        root = None
+        return cached[1] if cached else None
     with _lock:
         _root_cache[folder] = (now, root)
     return root
@@ -263,7 +267,7 @@ def commits_of(root, run=subprocess.run, now=None, deadline=None, hours=COMMIT_H
     return found
 
 
-def payload(entries, folder_of, readers, run=subprocess.run, now=None, days=DEPLOYED_DAYS):
+def payload(entries, folder_of, readers, run=subprocess.run, now=None, days=DEPLOYED_DAYS, stalls=None, collisions=None):
     """The Factory view's extra facts. entries: the live tabs (server.sessions()); folder_of(entry): a tab's folder."""
     now = now or time.time()
     days = parse_days(days)
@@ -292,4 +296,4 @@ def payload(entries, folder_of, readers, run=subprocess.run, now=None, days=DEPL
     except OSError:  # an unreadable history file must never break the view; the next write replaces it
         shared = {}
     return {'now': int(now), 'days': days, 'tools': tools, 'deployed': deployed(now, days=days), 'commits': commits[:COMMITS],
-            'sweep': swept, 'history': shared}
+            'sweep': swept, 'history': shared, 'stalls': stalls or {}, 'collisions': collisions or []}

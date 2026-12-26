@@ -226,3 +226,8 @@
   .sidebar-compact .side-mode-icon { display: block; flex: none; }
   .sidebar-compact .side-mode-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }
+
+.stall-mark { color: var(--attention); }
+.collision-mark { color: var(--attention); }
+.collision-mark.is-high { color: var(--error); }
+.stall-mark .visually-hidden, .collision-mark .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

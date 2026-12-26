@@ -1197,5 +1197,35 @@ class LessonApproval(PasskeyCase):
             self.assertEqual((handler.status, lessons.global_wins()), (200, []))
 
 
+class CollisionHook(Base):
+    def test_hook_text_includes_collision_warning_and_fails_open(self):
+        cache_file = paths.CACHE / 'collisions.json'
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        now = 1_760_000_000
+        cache_file.write_text(json.dumps({
+            'at': now,
+            'collisions': [],
+            'by_pane': {
+                '%42': {
+                    'repo': 'tether',
+                    'files': ['server/autonomy.py'],
+                    'file_count': 1,
+                    'severity': 'high',
+                    'same_checkout': True,
+                    'peers': [{'pane': '%43', 'name': 'Peer', 'worktree': 'main', 'state': 'busy'}],
+                }
+            },
+        }), encoding='utf-8')
+        fake_tmux = lambda *args: SimpleNamespace(returncode=0, stdout='')
+        data = {'cwd': str(self.root), 'prompt': 'hi', 'session_id': 'sess-collision'}
+        with mock.patch('collision_radar.time.time', return_value=now + 10):
+            text = autonomy.hook_text(data, env={'TMUX_PANE': '%42'}, tmux=fake_tmux)
+        self.assertIn('File collision warning (high): Peer (%43) also editing server/autonomy.py in tether.', text)
+
+        cache_file.write_text('{corrupt', encoding='utf-8')
+        text_corrupt = autonomy.hook_text(data, env={'TMUX_PANE': '%42'}, tmux=fake_tmux)
+        self.assertNotIn('File collision warning', text_corrupt)
+
+
 if __name__ == '__main__':
     unittest.main()
