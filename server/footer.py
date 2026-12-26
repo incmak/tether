@@ -450,6 +450,12 @@ def set_mode(read, press, target, sleep=time.sleep, tries=6, version=None):
         seen.append(current)
     if current == target:
         return {'mode': target}
+    if target == 'plan':
+        # Claude leaves Plan out of the cycle in a session where /plan opens a sidebar (fullscreen, 110 columns or
+        # more at the start). /plan TEXT starts a plan turn there and leaves the mode as it is (B1558).
+        # The page shows this on one line until it is opened, so what to do comes first.
+        raise RuntimeError('Send /plan and your task instead, for example /plan fix the login bug. '
+                           'This Claude session has no Plan mode to switch to.')
     raise RuntimeError(f'{target.capitalize()} mode is not offered in this session. Modes found: {", ".join(seen)}.')
 
 

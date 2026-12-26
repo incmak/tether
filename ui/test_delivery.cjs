@@ -130,6 +130,15 @@ test('a message in the queue of the agent has arrived', async () => {
   assert.equal((await timed(() => sendMessage(api, same))).error, undefined)
 })
 
+test('a /plan command that Claude stores as a "Plan:" prompt has arrived', async () => {
+  // Claude 2.1.358 with the plan sidebar (B1558). Without it, the chat keeps "/plan TEXT".
+  for (const [text, found] of [['Plan: fix the login bug', true], ['/plan fix the login bug', true], ['Plan: fix the logout bug', false]]) {
+    const { api } = server({ message: pressed, chat: () => ({ thread: 't', state: 'Idle', messages: [said(text)] }) })
+    const { error } = await timed(() => sendMessage(api, { ...body(), message: '/plan  fix the login bug' }))
+    assert.equal(error?.message, found ? undefined : DELIVERY_UNKNOWN, text)
+  }
+})
+
 test('sendMessage says "Delivery unknown" when the chat never shows it', async () => {
   for (const [name, state, thread, low, high] of [['the agent stopped', 'Idle', 't', 10000, 13000], ['a long turn', 'Working', 't', 60000, 63000], ['another chat', 'Working', 'other', 0, 1000]]) {
     const same = body()

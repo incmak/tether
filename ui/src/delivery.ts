@@ -20,7 +20,8 @@ export const CHECKING = 'Checking delivery…'
 export const squash = (text: string) => text.replace(/\s+/g, ' ').trim()
 export const slashCommand = (text: string) => /^\/[^\s/]+(?:\s|$)/.test(text.trim())
 // Claude stores a shell command "!ls" as "! ls", and "!! ls" as "! ! ls". Compare with the "!" marks joined, so a run command leaves the queue.
-export const sameCommand = (text: string) => text.replace(/^(?:!\s*)+/, '!')
+// Where /plan opens a sidebar, Claude stores "/plan TEXT" as "Plan: TEXT" (2.1.358, B1558).
+export const sameCommand = (text: string) => text.replace(/^(?:!\s*)+/, '!').replace(/^\/plan\s+(?=\S)/, 'Plan: ')
 // The server puts this note before the first prompt after a `!cd` (shell_log.py).
 export const FOLDER_NOTE = /^\[Working directory changed to .+? Run commands and resolve relative paths there\.\] /
 
