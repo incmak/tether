@@ -4,6 +4,7 @@ import json
 import os
 from io import BytesIO
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -14,6 +15,7 @@ import agy_acp
 import ask_bridge
 import audit
 import claude_acp
+import codex_acp
 import paths
 import project_launch
 import restart_tab
@@ -225,8 +227,12 @@ class SwitchTests(unittest.TestCase):
         self.assertTrue(self.done[2].endswith('--model opus --effort high --permission-mode plan'), self.done[2])
 
     def test_the_mode_is_always_named(self):
-        self.assertTrue(restart_tab._terminal_command(THREAD, 'default', None, 'default').endswith(
+        self.assertTrue(restart_tab._terminal_command('claude', THREAD, 'default', None, 'default').endswith(
             f'{THREAD} --permission-mode default'))
+        for mode, flags in codex_acp.MODE_FLAGS.items():
+            with self.subTest(mode=mode):
+                command = shlex.split(restart_tab._terminal_command('codex', THREAD, None, None, mode))
+                self.assertEqual(command[-len(flags):], list(flags))
 
     def test_a_direct_tab_without_a_known_mode_is_left_alone(self):
         self.entry.update(agent_channel='acp', acp_instance='d' * 32)
@@ -263,8 +269,8 @@ class SwitchTests(unittest.TestCase):
         self.idle.side_effect = None
         self.entry['pending_conversation'] = True
         self.assertIn('another chat', self.refused('acp'))
-        self.entry['agent'] = 'codex'
-        self.assertIn('Only Claude', self.refused('acp'))
+        self.entry['agent'] = 'antigravity'
+        self.assertIn('Only Claude and Codex tabs', self.refused('acp'))
         self.entry.update(agent='claude', pending_conversation=False, agent_channel='acp')
         with patch.object(agy_acp.POOL, 'connect', return_value=None):
             self.assertIn('could not reach', self.refused('tui'))
@@ -316,10 +322,13 @@ class RouteTests(unittest.TestCase):
                 patch.object(server.pane_transition, 'check'), patch.object(agy_acp, 'stop_turn') as stop, \
                 patch.object(server.subprocess, 'run') as run:
             body = {'session': '%7', 'thread': THREAD}
-            for path in sorted(server.CLAUDE_SCREEN_WRITES):
-                with self.subTest(path=path):
-                    self.assertEqual(self.post(path, body), (409, {'error': agy_acp.CLAUDE_SCREEN_WRITE_REFUSED}))
-            self.assertEqual(self.post('/mobile/api/key', dict(body, key='Enter')), (409, {'error': agy_acp.CLAUDE_SCREEN_WRITE_REFUSED}))
+            refused = (409, {'error': agy_acp.SWITCH_SCREEN_WRITE_REFUSED})
+            for agent in ('codex', 'claude'):
+                self.config['agent'] = agent
+                for path in sorted(server.CLAUDE_SCREEN_WRITES):
+                    with self.subTest(agent=agent, path=path):
+                        self.assertEqual(self.post(path, body), refused)
+                self.assertEqual(self.post('/mobile/api/key', dict(body, key='Enter')), refused)
             stop.assert_not_called()
             self.assertEqual(self.post('/mobile/api/key', dict(body, key='Escape', stop=True, turn='t1'))[0], 200)
             stop.assert_called_once_with(self.config, turn='t1')
