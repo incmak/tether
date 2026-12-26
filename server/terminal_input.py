@@ -8672,9 +8672,16 @@ STASH_ENTER_WAIT = 3
 
 def _claude_stash_waits(footer_rows):
     """True when Claude's footer says that a stashed draft waits (2.1.358, B1690). Claude brings it back after the next
-    submit, also a stash that the user made or that a restarted Tether left behind. Below 20 columns the label wraps
-    ("· draft", "stashed"), so a row that ends in "stashed" counts (B1778). A wrong yes only stops a second Enter."""
-    return any(OSC.sub('', row).rstrip().endswith('stashed') for row in footer_rows)
+    submit, also a stash that the user made or that a restarted Tether left behind. The label shows on or under the
+    mode row, never in a "/" or "@" menu or a status line above it. Below 20 columns it wraps into a row that ends in
+    "draft" and the next one, "stashed" (B1778). A yes also lets a screen change confirm the send (stash_came_back)."""
+    rows = [OSC.sub('', row).rstrip() for row in footer_rows]
+    mode = next((index for index, row in enumerate(rows) if row.lstrip().startswith(('⏵', '⏸'))), None)
+    if mode is None:
+        return False
+    rows = rows[mode:]
+    return any(re.search(r'(?:^|\s)draft stashed$', row) for row in rows) or any(
+        re.search(r'(?:^|\s)draft$', row) and re.search(r'(?:^|\s)stashed$', below) for row, below in zip(rows, rows[1:]))
 
 
 def _claude_stash_gone(footer_rows):

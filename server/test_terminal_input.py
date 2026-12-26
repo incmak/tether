@@ -1879,7 +1879,9 @@ class SubmitTimingTests(unittest.TestCase):
                 (waits, '', theirs, False, None, False), (waits, notice, None, False, None, False),
                 (waits, menu, theirs, False, None, False), (waits, wrapped, theirs, False, None, False),
                 ('', restored, theirs, False, None, False), (restored, restored, theirs, False, '', False),
-                ('', waits, theirs, False, waits, False), (waits, notice, theirs, True, None, False)):
+                ('', waits, theirs, False, waits, False), (waits, notice, theirs, True, None, False),
+                # B1778: an "@" menu row that ends in "stashed" is no label; Enter only completes the file name.
+                ('', '  ⏸ manual mode on · ? for shortcuts', 'check @dir/stashed', False, '    + dir/stashed', False)):
             with self.subTest(before=before, after=after, box=box, typed=typed):
                 self.reset_pane('claude')
                 self.stash_label = before

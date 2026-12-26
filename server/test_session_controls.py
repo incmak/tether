@@ -69,6 +69,21 @@ class ClaudeStashLabelTests(unittest.TestCase):
         wrapped = {f'claude_2.1.358_stash_refused/wrapped-{width}.ansi' for width in (16, 19)}
         self.assertEqual(waiting, {path.relative_to(fixtures).as_posix() for path in folder.glob('*.ansi')} | wrapped)
 
+    def test_only_the_stash_label_under_the_mode_row_counts(self):
+        # B1778: Claude 2.1.358 wraps the label under 20 columns, with or without the "·" (live, 17 columns).
+        for rows in (['  ⏵⏵ auto mode', '   draft', '   stashed'], ['  ⏸ manual', '     · draft', '  c…   stashed'],
+                     ['  ⏸ manual mode on            draft stashed'], ['  ⏸ manual mode', '  · draft stashed']):
+            with self.subTest(rows=rows):
+                self.assertTrue(terminal._claude_stash_waits(rows))
+        for rows in (['    + dir/stashed', '    + docs/unstashed'],  # an "@" menu covers the footer
+                     ['    /pop      Restore what was stashed'],  # a "/" menu
+                     ['  Opus 5.5 | ctx 28% | b1778 draft stashed', '  ⏵⏵ auto mode on'],  # a status line
+                     ['  Opus 5.5 | draft', '  stashed', '  ⏵⏵ auto mode on'],
+                     ['  ⏸ manual mode on            draft unstashed'], ['  ⏸ manual mode', '   my-draft', '   stashed'],
+                     ['  ⏸ manual mode', '   draft', '   unstashed'], ['   draft', '   stashed']):
+            with self.subTest(rows=rows):
+                self.assertFalse(terminal._claude_stash_waits(rows))
+
     def test_the_empty_box_carries_the_label_to_the_send(self):
         entry = {'id': '%1', 'agent': 'claude'}
         for name in ('hidden-stash-120.ansi', 'stashed-40.ansi'):
