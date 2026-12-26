@@ -435,12 +435,19 @@ def parse(entry, text, on_screen=None):
 
 # ---- driving -----------------------------------------------------------------------------------------------------
 
-def screen_reads(entry, run, sleep, timeout, *, strict=False):
-    """Read immediately, then poll within the time budget, even with a no-op sleep in tests."""
+def screen_reads(entry, run, sleep, timeout, *, strict=False, skip_failed=False):
+    """Read immediately, then poll within the time budget, even with a no-op sleep in tests. skip_failed: a failed
+    capture reads as an empty screen, so the caller's other checks still run."""
     deadline = time.monotonic() + timeout
     polls = round(timeout / POLL_INTERVAL)
     for index in range(polls + 1):
-        yield picker_screen(entry, run, strict=strict)
+        try:
+            text = picker_screen(entry, run, strict=strict or skip_failed)
+        except PickerError:
+            if not skip_failed:
+                raise
+            text = ''
+        yield text
         remaining = deadline - time.monotonic()
         if index == polls or remaining <= 0:
             return
@@ -1586,11 +1593,20 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
         menu = choice_state.claude_confirm_menu(text)
         return not picker_open('claude', text) and (menu is None or menu['title'] != 'Switch model?')
 
+    def confirm_key(key):
+        try:
+            press(entry, key, run=run)
+        except subprocess.TimeoutExpired:
+            if agent != 'claude':  # Claude's transcript says whether the key arrived, so read on (B1783).
+                raise
+
     mark = claude_transcript_mark(entry) if agent == 'claude' else None
     # Claude and Codex use s for this session only, like the page promises.
-    press(entry, 'Enter' if agent == 'antigravity' else 's', run=run)
+    confirm_key('Enter' if agent == 'antigravity' else 's')
     result = {'applied': True}
-    for screen in screen_reads(entry, run, sleep, COMMAND_TIMEOUT):
+    # A failed Claude capture must not skip the transcript read: without it, apply() would press Escape after Claude
+    # had already confirmed (B1783).
+    for screen in screen_reads(entry, run, sleep, COMMAND_TIMEOUT, skip_failed=agent == 'claude'):
         if agent == 'claude' and 'note' not in result and (switch_model := claude_switch_model(screen)):
             if not switch_matches(switch_model, model_label):
                 # Esc cancels the dialog and returns to the picker (checked live on 2.1.336). Wait for the picker, so
@@ -1605,7 +1621,7 @@ def confirm_choice(entry, expected, effort, run, sleep, *, active=False):
             # Receipts already visible in the dialog are history. Require a new receipt after Enter.
             previous |= Counter(confirmation_lines(screen))
             mark = claude_transcript_mark(entry) if mark else None  # Enter confirms the switch: the window starts here
-            press(entry, 'Enter', run=run)
+            confirm_key('Enter')
             result['note'] = CLAUDE_SWITCH_NOTE
             continue
         message = claude_transcript_receipt(mark) if mark else None

@@ -4306,9 +4306,10 @@ class ModelPickerTests(unittest.TestCase):
         return '\n'.join(top) + '\n▔' + self.screen(self.CLAUDE_MODEL).split('▔', 1)[1].replace(
             '    3.  Fable', '  ❯ 3.  Fable').replace('  ❯ 5.  Haiku', '    5.  Haiku')
 
-    def transcript_switch(self, picker, after, appends, history=''):
+    def transcript_switch(self, picker, after, appends, history='', slow_keys=()):
         """Pick Fable 5.2 (row 3). After the key, reads show the screens in `after` (the last one repeats) and the
-        transcript gains the records in `appends` at that read (a callable builds its record at the write)."""
+        transcript gains the records in `appends` at that read (a callable builds its record at the write). tmux times
+        out after it takes a key in `slow_keys`."""
         import model_picker
         with tempfile.TemporaryDirectory() as folder, self.controlled_clock():
             transcript = Path(folder) / 'session.jsonl'
@@ -4320,6 +4321,8 @@ class ModelPickerTests(unittest.TestCase):
                 self.tick()
                 if argv[1] == 'send-keys':
                     keys.append(argv[-1])
+                    if argv[-1] in slow_keys:
+                        raise subprocess.TimeoutExpired('tmux', 5)
                     return subprocess.CompletedProcess(argv, 0, stdout='')
                 if not keys:
                     return subprocess.CompletedProcess(argv, 0, stdout=picker)
@@ -4485,6 +4488,40 @@ class ModelPickerTests(unittest.TestCase):
                 self.assertIsInstance(result, model_picker.ModelSetUnsettled)
                 self.assertEqual(str(result), expected)
                 self.assertEqual(sent, keys)
+
+    def test_claude_reads_the_receipt_when_a_capture_fails_before_it(self):
+        # B1783: the read that should lead to the receipt fails. Tether still reads the transcript, reports success
+        # and sends no Escape to the stale picker.
+        picker, dialog, idle = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        timeout = subprocess.TimeoutExpired('tmux', 5)
+        for name, after, receipt_read, keys in (
+                ('timeout on the first read', [timeout, picker, idle], 0, ['s']),
+                ('timeout on a later read', [picker, timeout, picker, idle], 1, ['s']),
+                ('timeout after the switch dialog', [dialog, timeout, picker, idle], 1, ['s', 'Enter']),
+                ('tmux did not start', [OSError('no tmux'), picker, idle], 0, ['s'])):
+            with self.subTest(name):
+                result, sent = self.transcript_switch(
+                    picker, after, {receipt_read: [lambda: self.receipt_record('set', message)]})
+                self.assertEqual(result['message'], message)
+                self.assertEqual(sent, keys)
+
+    def test_claude_reads_the_receipt_when_tmux_times_out_on_a_confirm_key(self):
+        # B1783: tmux can take the key and still time out. Claude's answer decides, not the timeout.
+        picker, dialog, idle = self.switch_frames(120)
+        message = 'Set model to Fable 5.2 for this session only'
+        for name, after, receipt_read, slow, keys in (
+                ('s', [picker, idle], 0, ('s',), ['s']),
+                ('Enter in the switch dialog', [dialog, picker, idle], 1, ('Enter',), ['s', 'Enter'])):
+            with self.subTest(name):
+                result, sent = self.transcript_switch(
+                    picker, after, {receipt_read: [lambda: self.receipt_record('set', message)]}, slow_keys=slow)
+                self.assertEqual(result['message'], message)
+                self.assertEqual(sent, keys)
+        # The key did not arrive: no receipt, so Tether refuses and closes the picker that is still open.
+        result, sent = self.transcript_switch(picker, [picker], {}, slow_keys=('s',))
+        self.assertTrue(str(result).startswith('Could not confirm the model change.'), str(result))
+        self.assertEqual(sent[:2], ['s', 'Escape'])
 
     def test_claude_takes_only_the_two_receipt_record_shapes(self):
         # Review of 154fb580: an assistant message that quotes a receipt, another command's output, or a user record
