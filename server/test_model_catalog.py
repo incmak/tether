@@ -62,6 +62,17 @@ class Catalog(unittest.TestCase):
         self.binary.write_bytes(b'claude-future-9-1')
         self.assertEqual(catalog.claude()['source'], 'built-in')
 
+    def test_current_default_ids_start_a_tab_when_the_scan_misses_them(self):
+        # Claude Code 2.1.354+ defaults to Opus 5.6 and Sonnet 5.6 (B1586); this binary names only 5.5.
+        models = {'claude': [{'id': row['slug'], 'label': row['name']} for row in catalog.claude()['models']]}
+        self.assertNotIn('claude-opus-5-6', [row['id'] for row in models['claude']])
+        for model in ('claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-5', 'claude-sonnet-5-5'):
+            with self.subTest(model=model):
+                delegate._check_model('claude', model, models)
+        self.which.return_value = None
+        self.assertLess(*[[row['slug'] for row in catalog.claude()['models']].index(slug)
+                          for slug in ('claude-opus-5-6', 'claude-opus-5-5')])
+
     def test_top_is_first_present_family(self):
         self.binary.write_bytes(b'claude-opus-6 claude-haiku-7-2')
         self.assertEqual(catalog.claude()['latest'], {'launch': 'opus', 'slug': 'claude-opus-6', 'name': 'Opus 6'})
