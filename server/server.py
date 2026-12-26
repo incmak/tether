@@ -2130,9 +2130,9 @@ def apply_brief_name(entry, name):
     """Name a tab with its AI name only when nobody named it: no agent name, and no Tether name other than the
     placeholder Tether gave it from the first prompt (@chat_name_auto). Checks the conversation again first."""
     pane = entry['id']
+    entries = current_sessions()  # before SEND_LOCK: a scan of every tab can take seconds
     with SEND_LOCK:
-        forget_sessions()
-        live = next((item for item in current_sessions() if item['id'] == pane), None)
+        live = next((item for item in reread_tabs(entries, [pane], cached=False) if item['id'] == pane), None)
         if not live or live.get('thread') != entry.get('thread') or live.get('agent_name'):
             return False
         result = subprocess.run([paths.TMUX, 'display-message', '-p', '-t', pane,
@@ -2260,20 +2260,20 @@ def choose(identifier=None, *, allow_stale=True, refresh=False, entries=None):
 LISTED_FIELDS = ('label', 'pane_name', 'pane_named_at', 'agent_name', 'agent_named_at')
 
 
-def send_target(pane, thread):
+def send_target(pane, thread, *, cached=True):
     """The pane a message goes to. A list under one second old answers at once. An older one does not wait for a
     scan of every tab, which took 5 to 12 seconds with 140 tabs open (B1735): only this pane is read, with a
     fresh process table. Every other case takes the full scan: a new, sleeping or shell pane, a changed
     conversation, and a Codex conversation that the pane does not prove itself, because another pane can rule
-    out a Codex guess."""
+    out a Codex guess. cached=False: read the pane even when the list is that new."""
     with SESSIONS_LOCK:
-        at, cached = SESSIONS_CACHE
+        at, recent = SESSIONS_CACHE
         fresh = bool(at) and time.monotonic() - at <= SESSIONS_TTL
-        rows = cached if fresh else SESSIONS_LATEST[1]
+        rows = recent if fresh else SESSIONS_LATEST[1]
     listed = next((row for row in rows if row['id'] == pane), None)
     if (listed is not None and PANEL_WRITE.get() is None and not listed.get('sleeping')
             and listed.get('agent') in ('claude', 'codex', 'antigravity')):
-        if fresh and listed.get('thread') == thread:
+        if cached and fresh and listed.get('thread') == thread:
             return listed
         try:
             found = next(iter(discover(settings(), subprocess.run, repair_zoom=False, pane_id=pane)), None)
@@ -2283,13 +2283,34 @@ def send_target(pane, thread):
                 and all(found.get(key) == listed.get(key) for key in ('agent', 'pane_start'))
                 and (found['agent'] != 'codex' or listed.get('thread') == thread
                      and found.get('codex_binding') in ('open', 'title') and not found.get('codex_unresolved'))):
-            # The names belong to a conversation: keep the read's own after /clear or /resume.
-            names = LISTED_FIELDS if listed.get('thread') == thread else ('label',)
+            # The names belong to a conversation: keep the read's own after /clear, /resume or a later /rename.
+            same = (listed.get('thread') == thread
+                    and found.get('agent_named_at', 0) <= listed.get('agent_named_at', 0))
+            names = LISTED_FIELDS if same else ('label',)
             return dict(found, **{key: listed[key] for key in names if key in listed})
-    config = choose(pane, allow_stale=False)
-    if config['agent'] in ('claude', 'codex') and thread != config.get('thread'):
+    config = choose(pane, allow_stale=False, refresh=not cached)
+    if cached and config['agent'] in ('claude', 'codex') and thread != config.get('thread'):
         config = choose(pane, allow_stale=False, refresh=True)  # The list can predate a conversation change.
     return config
+
+
+def reread_tabs(entries, panes, *, cached=True):
+    """A pane list read before SEND_LOCK, with the named panes read again under it. A scan of every tab under the
+    lock holds up every chat send (B1796). A named pane that is gone leaves the list. cached: see send_target."""
+    rows = {entry['id']: entry for entry in entries}
+    # Only a lookup: it must not lock a pane's screen, or use up the list that the route's next choose() takes.
+    panel, locked = PANEL_WRITE.set(None), LOCKED_ENTRIES.set(None)
+    try:
+        for pane in dict.fromkeys(panes):
+            if pane in rows:
+                try:
+                    rows[pane] = send_target(pane, rows[pane].get('thread'), cached=cached)
+                except ValueError:
+                    del rows[pane]
+    finally:
+        LOCKED_ENTRIES.reset(locked)
+        PANEL_WRITE.reset(panel)
+    return list(rows.values())
 
 
 AGY_ESCAPE_OLD_PAGE = 'This page is out of date, so Tether did not send Escape. Reload the page, then try again.'
@@ -2329,10 +2350,21 @@ def _live_write_target(config):
     return dict(config, holdEpoch=ask_bridge.pending.sample_epoch(config))
 
 
-def _check_pane_write(body, *, bind=False):
+def _bound_panes(body):
+    named = (body.get(field) for field in ('pane', 'session'))
+    return [pane for pane in named if isinstance(pane, str) and re.fullmatch(r'%[0-9]+', pane)]
+
+
+def _list_before_lock(body, bind):
+    """The pane list for a bound write, read before it takes SEND_LOCK. None when the write names no pane."""
+    return current_sessions() if bind and isinstance(body, dict) and _bound_panes(body) else None
+
+
+def _check_pane_write(body, *, bind=False, entries=None):
     """Check a named pane under SEND_LOCK when the handler writes it. With bind, return the current pane list
-    that the check read, or None."""
-    entries = None
+    that the check read, or None. entries: a list read before the lock; the bound panes are read again."""
+    if entries is not None:
+        entries = reread_tabs(entries, _bound_panes(body))
     for field in ('pane', 'session', 'source', 'target', 'worker', 'reviewer'):
         pane = body.get(field)
         if isinstance(pane, str) and re.fullmatch(r'%[0-9]+', pane):
@@ -2349,8 +2381,9 @@ def _check_pane_write(body, *, bind=False):
 @contextmanager
 def pane_write(body=None, *, bind=False):
     """Acquire SEND_LOCK and check pane transitions before writing to tmux."""
+    listed = _list_before_lock(body, bind)
     with SEND_LOCK:
-        token = LOCKED_ENTRIES.set(_check_pane_write(body, bind=bind) if isinstance(body, dict) else None)
+        token = LOCKED_ENTRIES.set(_check_pane_write(body, bind=bind, entries=listed) if isinstance(body, dict) else None)
         try:
             yield
         finally:
@@ -6121,8 +6154,9 @@ class Handler(BaseHTTPRequestHandler):
 
             @contextmanager
             def pane_write(*, bind=False):
+                listed = _list_before_lock(body, bind)
                 with SEND_LOCK:
-                    token = LOCKED_ENTRIES.set(_check_pane_write(body, bind=bind))
+                    token = LOCKED_ENTRIES.set(_check_pane_write(body, bind=bind, entries=listed))
                     try:
                         yield
                     finally:
@@ -6169,7 +6203,7 @@ class Handler(BaseHTTPRequestHandler):
                                  status=shared_status, send=_agent_tab_send, timeline=timeline,
                                  task_tree=live_task_tree, fresh_status=fresh_status, watching=watching,
                                  screen_write=screen_write, web_draft=partial(_web_draft, bounded=True),
-                                 user_prompt_at=task_user_prompt_at, last_turn=last_turn)
+                                 user_prompt_at=task_user_prompt_at, last_turn=last_turn, reread=reread_tabs)
                 return
             if self.path == '/mobile/api/dev-preview':
                 # Forward a dev server on this machine (http://localhost:5173/) on a preview port: dev_previews.py.
@@ -6712,11 +6746,12 @@ class Handler(BaseHTTPRequestHandler):
                                 if body.get('channel') == agy_acp.CHANNEL else None)
                 # stack: a new stack for the new tab (New stack with a first task). It goes away again when the start fails.
                 stack = None
-                with worktrees.keeping(made), pane_write():
+                # Making a worktree takes a while, so read the list again, before the lock.
+                with worktrees.keeping(made), nullcontext(current_sessions() if made else entries) as entries, pane_write():
                     if acp_deadline is not None and acp_deadline - time.monotonic() <= 0:
                         raise agy_acp.HostError(f'{agy_acp.start_name(body.get("agent"))} start timed out waiting for the write lock.')
                     if made or generation != SESSIONS_GENERATION[0]:
-                        entries = current_sessions()
+                        entries = reread_tabs(entries, [entry['id']])
                         entry = delegate.validate(body, entries)
                     if 'stack' in body:
                         stack = groups.create(groups.pane_session(entry['id']), body['stack'], by_user=True)
@@ -7881,7 +7916,7 @@ if __name__ == '__main__':
     REMINDERS.start()  # its own thread: a failing session scan never delays a reminder
     outcome_store = outcomes.Store()
     watch_runner = watches.Runner(
-        watches.Store(), entries=current_sessions, fresh=fresh_sessions,
+        watches.Store(), entries=current_sessions, fresh=fresh_sessions, reread=partial(reread_tabs, cached=False),
         tmux_id=watch_tmux_id, status=shared_status, fresh_status=fresh_status, lock=SEND_LOCK,
         submit_locked=submit_locked, track=tracked_tether_delivery,
         send_gap=review_links.SEND_GAP, draft=lambda entry: _web_draft(entry['id'], bounded=True),

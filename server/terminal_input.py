@@ -10073,7 +10073,7 @@ def start_agent(entry, agent, run=subprocess.run, profile=None, *, arguments=(),
             drop_buffer(buffer, run)
     if agent == 'antigravity':
         if hooks_dir is not None:
-            agy_hooks.bind_launch_process(entry['id'], hooks_dir, run=run)
+            agy_hooks.bind_launch_process_soon(entry['id'], hooks_dir, run=run)
         if agy_fallback_notice:
             run([paths.TMUX, 'set-option', '-p', '-t', entry['id'], '@agy_launch_notice', agy_fallback_notice],
                 check=False, capture_output=True, timeout=5)

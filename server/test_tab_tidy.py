@@ -646,6 +646,14 @@ class TidyTests(unittest.TestCase):
                 self.assertEqual(self.events, [])
                 self.assertEqual(self.record_detail('refused')['screen'], 'codex-rate-nudge')
 
+    def test_close_presses_no_key_when_the_tab_changed_before_the_lock(self):
+        self.rate_nudge()
+        self.fresh.side_effect = (self.entries, [self.caller, dict(self.target, owner_pid=42)])
+        with self.assertRaisesRegex(helper_tabs.Stale, 'The tab changed'):
+            self.act()
+        self.choose.assert_not_called()
+        self.assertEqual(self.events, [])
+
     def test_close_presses_no_key_on_a_changed_rate_nudge(self):
         self.rate_nudge()
         changed = nudge().replace('Keep current model (never show again)', 'Keep current model (never ask again) ')

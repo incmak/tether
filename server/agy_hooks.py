@@ -1378,6 +1378,17 @@ def bind_launch_process(pane, launch_dir, run=subprocess.run, *, base=None,
         return None
 
 
+def bind_launch_process_soon(pane, launch_dir, run=subprocess.run):
+    """bind_launch_process on its own thread. It polls for up to _BIND_TIMEOUT until the agent runs, and a launch holds
+    the server's send lock, so that wait held up every chat send (B1796). The binding checks the launch nonce, so a
+    tab that closed or started again meanwhile is left alone. Not a daemon: a command that ends still finishes it."""
+    try:
+        threading.Thread(target=bind_launch_process, args=(pane, launch_dir), kwargs={'run': run},
+                         name='agy-hooks-bind').start()
+    except RuntimeError:  # no thread available
+        bind_launch_process(pane, launch_dir, run=run)
+
+
 def _is_no_server_error(stderr):
     """True only when tmux's stderr is the exact 'no server running' diagnostic (not a socket path match)."""
     if not isinstance(stderr, str):

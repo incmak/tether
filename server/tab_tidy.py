@@ -574,6 +574,9 @@ def _pass_rate_nudge(target, detail, *, record, role, run, capture, screen_write
     _capture_screen(target, run, capture, detail)
     if detail['screen'] != 'codex-rate-nudge':
         return target
+    current = next((entry for entry in fresh() if entry['id'] == target['id']), None)
+    if current is None or _tab_identity(current) != _tab_identity(target):  # target is from before the lock
+        raise helper_tabs.Stale('The tab changed. Check the tab before closing it.')
     # A close that will refuse must not write to the terminal. Run every close check that needs no screen first, as if
     # the question were gone: the viewer, the conversation, and the coordinator's finished check. close() runs them
     # all again on the idle screen.
@@ -598,8 +601,11 @@ def act(body, *, via, lock, fresh, run, status, timeline, last_turn, user_prompt
     detail = dict(action=action, outcome='refused', case=None, screen=None, digest=None, caller=source,
                   target=pane, authority=None, agent=None, version=None, note=None, error=None)
     try:
+        # close() reads the list again right before the kill and compares both tabs with this one, so this scan of
+        # every tab does not need the lock, which every chat send waits for (B1796). dismiss() has no second read.
+        listed = fresh() if action == 'close' else None
         with lock, ExitStack() as stack:
-            entries = fresh()
+            entries = fresh() if listed is None else listed
             by_pane = {entry['id']: entry for entry in entries}
             caller, target = by_pane.get(source), by_pane.get(pane)
             if target is not None:

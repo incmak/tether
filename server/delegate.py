@@ -666,7 +666,7 @@ def start(entry, body, folder, run=subprocess.run, recent=lambda: [], *, cwd=Non
         run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
         run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'], check=True, capture_output=True, timeout=5)
         if hooks_dir is not None:
-            agy_hooks.bind_launch_process(pane, hooks_dir, run=run)
+            agy_hooks.bind_launch_process_soon(pane, hooks_dir, run=run)
         if review == 'new':
             review_links.add(worker=entry['id'], reviewer=pane, reviewer_thread=None,
                              name=source_title(entry), agent=entry['agent'], seen_working=True,
@@ -782,7 +782,7 @@ def launch_in(pane, task, run=subprocess.run, *, worktree_handle=None, launch_in
         run([paths.TMUX, 'send-keys', '-t', pane, '-l', command], check=True, capture_output=True, timeout=5)
         run([paths.TMUX, 'send-keys', '-t', pane, 'Enter'], check=True, capture_output=True, timeout=5)
         if hooks_dir is not None:
-            agy_hooks.bind_launch_process(pane, hooks_dir, run=run)
+            agy_hooks.bind_launch_process_soon(pane, hooks_dir, run=run)
     except Exception:
         if fallback_notice:
             run([paths.TMUX, 'set-option', '-p', '-u', '-t', pane, '@agy_launch_notice'],

@@ -164,7 +164,9 @@ class PaneGuardTests(unittest.TestCase):
                         patch.object(server, 'live_status', return_value={'state': 'Idle'}), \
                         patch.object(server.subprocess, 'run') as run:
                     handler.do_POST()
-                    sessions.assert_called_once_with(allow_stale=False)
+                    # A bound write reads before the send lock and again under it (B1796). select() refuses a stale read.
+                    sessions.assert_called_with(allow_stale=False)
+                    self.assertLessEqual(sessions.call_count, 2)
                     run.assert_not_called()
 
     def make_persistent_store(self, path):

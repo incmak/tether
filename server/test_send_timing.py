@@ -84,7 +84,7 @@ class HeaderTests(MessageHandler, unittest.TestCase):
             status, headers, body = self.post('message', message='Private text at /private/path')
         self.assertEqual((status, body), (200, {'accepted': True, 'delivery': 'submitted'}))
         terminal.assert_called_once_with(self.entry, 'Private text at /private/path')
-        self.choose.assert_called_once_with('%12', allow_stale=False)
+        self.choose.assert_called_once_with('%12', allow_stale=False, refresh=False)
         self.run.assert_not_called()
         self.assertEqual(headers['Server-Timing'],
                          'choose;dur=125.000, status;dur=250.000, lock;dur=375.000, submit;dur=500.000, '

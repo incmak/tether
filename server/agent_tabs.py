@@ -606,9 +606,43 @@ def _respond_started(handler, caller, request, run, result):
     handler.respond(*((502, {**result, 'error': problem}) if problem else (201, result)))
 
 
+def _tab_links(caller, entries, run):
+    """The caller's review links, test tabs and crashed tabs."""
+    links = review_links.reviewed_by()
+    held = review_links.held()
+    by_pane = {entry['id']: entry for entry in entries}
+
+    def row(pane, on_hold):
+        entry = by_pane.get(pane, {})
+        return {'pane': pane, 'name': entry.get('pane_name') or entry.get('agent_name') or entry.get('label') or '',
+                'held': on_hold}
+
+    pane = caller['id']
+    return {
+        'reviewing': [row(worker, pane in held.get(worker, ()))
+                      for worker, reviewers in links.items() if pane in reviewers],
+        'reviewers': [row(reviewer, reviewer in held.get(pane, ())) for reviewer in links.get(pane, [])],
+        'tests': [{'pane': entry['id'], 'name': helper_tabs.visible_name(entry), 'agent': entry['agent']}
+                  for entry, _ in _test_tabs(caller, entries, run)],
+        'crashed': _crashed_tabs(caller, run)}
+
+
+# The panes that each action reads from the list, by body field. Every other action reads only its caller.
+READS = {'start': ('session', 'owner'), 'link': ('session', 'worker', 'reviewer'), 'escalate': ('session', 'pane')}
+
+
+def _named_panes(body):
+    values = (body.get(field) for field in READS.get(body.get('action'), ('session',)))
+    return [value for value in values if isinstance(value, str)]
+
+
 def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, status, send, timeline, fresh=None,
            task_tree=None, send_lock=None, fresh_status=None,
-           web_draft=None, watching=None, screen_write=None, user_prompt_at=None, last_turn=None, reply_cut=None):
+           web_draft=None, watching=None, screen_write=None, user_prompt_at=None, last_turn=None, reply_cut=None,
+           reread=None):
+    # reread(entries, panes) reads the named panes again under the lock, in a list from before it. A scan of every tab
+    # under the lock holds up every chat send (B1796). Without one, the whole list is read again.
+    reread = reread or (lambda entries, panes: sessions())
     # lock guards this request once (server.py passes a bound pane_write). send_lock is the Lock behind it: work that
     # outlives the request, such as close --self, takes it later with acquire(). Without one, lock is that Lock.
     send_lock = lock if send_lock is None else send_lock
@@ -679,14 +713,15 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
         directory = body['cwd'] if 'cwd' in body else folder(caller)
         directory = directory if directory and os.path.isdir(directory) else str(paths.HOME)
         made = worktrees.from_body(body, body.get('cwd', directory))
-        with lock, worktrees.keeping(made):
+        # Making the worktree takes a while, so read the list again, before the lock.
+        with worktrees.keeping(made), contextlib.nullcontext(sessions()) as entries, lock:
             acp_deadline = None
             if request.get('channel') == 'acp':
                 import agy_acp
                 acp_deadline = arrived + agy_acp.START_WORKTREE_TOTAL_TIMEOUT
                 if acp_deadline - time.monotonic() <= 0:
                     raise agy_acp.HostError(f'{agy_acp.start_name(request["agent"])} start timed out waiting for the write lock.')
-            fresh = sessions()
+            fresh = reread(entries, _named_panes(body))
             caller = delegate.validate(request, fresh)
             launch_info = {}
             with _start_group(body, caller, run, fresh, branch=made['branch']) as (group, title, owner):
@@ -722,11 +757,20 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                   else _working_tabs(caller, entries, status))
         handler.respond(200, result)
         return
+    if action == 'list':
+        # Read-only, like working and name above.
+        entries = sessions()
+        caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)
+        if caller is None:
+            raise ValueError('That session has ended. Select another tab.')
+        handler.keep_sessions = True
+        handler.respond(200, _tab_links(caller, entries, run))
+        return
+    listed = sessions() if action not in ('done', 'close') else None
     with lock:
-        action = body.get('action')
         if action != 'done':
             # Closing is final: the caller's and the target's conversations come from uncached discovery.
-            entries = (fresh or sessions)() if action == 'close' else sessions()
+            entries = (fresh or sessions)() if action == 'close' else reread(listed, _named_panes(body))
             caller = next((entry for entry in entries if entry['id'] == body.get('session')), None)
             if caller is None:
                 raise ValueError('That session has ended. Select another tab.')
@@ -759,12 +803,9 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
                                                if request['agent'] == 'antigravity' else {}))
             audit.record('tab.start', f"Started tab {name} ({request['agent']})", pane=pane)
             undo.record_tab_start(pane, run)
-            warning = (antigravity_accounts.mismatch_warning(entries, run=run)
-                       if request['agent'] == 'antigravity' and _expected_agy_credential(request) is None else None)
             launch_notice = launch_info.get('fallback_notice')
             result = 201, {'pane': pane, 'name': name,
-                           **({'launch_notice': launch_notice} if launch_notice else {}),
-                           **({'warning': warning} if warning else {})}
+                           **({'launch_notice': launch_notice} if launch_notice else {})}
             if body.get('test') is True:
                 result[1]['test'] = True
                 if stale_tests:
@@ -797,27 +838,13 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
         elif action == 'close':
             result = 200, close_tab(body, sessions=sessions, fresh=lambda: entries, run=run, status=status,
                                     send_lock=send_lock)
-        elif action == 'list':
-            links = review_links.reviewed_by()
-            held = review_links.held()
-            by_pane = {entry['id']: entry for entry in entries}
-
-            def row(pane, on_hold):
-                entry = by_pane.get(pane, {})
-                return {'pane': pane, 'name': entry.get('pane_name') or entry.get('agent_name') or entry.get('label') or '',
-                        'held': on_hold}
-
-            pane = caller['id']
-            result = 200, {
-                'reviewing': [row(worker, pane in held.get(worker, ()))
-                              for worker, reviewers in links.items() if pane in reviewers],
-                'reviewers': [row(reviewer, reviewer in held.get(pane, ())) for reviewer in links.get(pane, [])],
-                'tests': [{'pane': entry['id'], 'name': helper_tabs.visible_name(entry), 'agent': entry['agent']}
-                          for entry, _ in _test_tabs(caller, entries, run)],
-                'crashed': _crashed_tabs(caller, run)}
         else:
             raise ValueError('Unknown action.')
     if action == 'start':
+        # After the lock: this reads the account of every Antigravity tab.
+        if (request['agent'] == 'antigravity' and _expected_agy_credential(request) is None
+                and (warning := antigravity_accounts.mismatch_warning(entries, run=run))):
+            result[1]['warning'] = warning
         _respond_started(handler, caller, request, run, result[1])
         return
     handler.respond(*result)
