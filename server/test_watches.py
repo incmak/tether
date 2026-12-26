@@ -160,6 +160,35 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.read(watch_id)['delivered'], 0)
         self.assertFalse(self.runner.lock.locked())
 
+    def test_only_a_draft_of_the_current_chat_holds_back_the_wake(self):
+        thread, old = '11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222'
+        self.enterContext(patch.object(server.prefs_sync, 'FILE', self.root / 'prefs.json'))
+        self.entry.update(thread=thread, owner_pid=24, process_start='800')
+        pane, agent = self.entry['id'], self.entry['agent']
+        self.runner.draft = server._chat_draft
+        watch_id, child = self.run_watch(gap=10)
+
+        def save(**texts):
+            server.prefs_sync.save({'drafts': {key: {'text': text, 'at': self.now} for key, text in texts.items()}})
+
+        current = [json.dumps(key) for key in ([pane, thread], [pane, None, agent], [pane, 'pending-24-800'])]
+        past = {json.dumps([pane, old]): 'old chat', pane: 'before chat keys', json.dumps(['%99', thread]): 'other tab'}
+        save(**past)
+        for sent, key in enumerate(current, 1):
+            with self.subTest(key=key):
+                child.lines = ['event']
+                save(**{key: 'half a message'})
+                with self.assertLogs('watches', 'WARNING') as logged:
+                    self.tick(60)
+                self.assertIn('The tab has a draft.', logged.output[0])
+                self.assertEqual(self.submit.call_count, sent - 1)
+                self.now += 60
+                save(**{key: ''})
+                self.tick()
+                self.assertEqual((self.submit.call_count, self.read(watch_id)['delivered']), (sent, sent))
+        drafts = server.prefs_sync.load()['prefs']['drafts']
+        self.assertEqual({key: drafts[key]['text'] for key in past}, past)
+
     def test_busy_approval_and_draft_do_not_consume_events(self):
         watch_id, child = self.run_watch()
         child.lines = ['pending']
