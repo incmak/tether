@@ -79,8 +79,8 @@ def target_key(folder, config):
     return _canon(root) or real
 
 
-def last_turn(transcript):
-    """(cwd, sandbox type) from the last turn_context record of a Codex rollout, or (None, None)."""
+def last_turn_context(transcript):
+    """The last turn_context record of a Codex rollout that names its sandbox, or None."""
     try:
         with open(transcript, 'rb') as handle:
             size = handle.seek(0, 2)
@@ -98,10 +98,18 @@ def last_turn(transcript):
                 continue  # the first line of a window can be cut
             policy = payload.get('sandbox_policy') if isinstance(payload, dict) else None
             if isinstance(policy, dict) and isinstance(policy.get('type'), str):
-                return payload.get('cwd') if isinstance(payload.get('cwd'), str) else None, policy['type']
+                return payload
     except (OSError, TypeError):
         pass
-    return None, None
+    return None
+
+
+def last_turn(transcript):
+    """(cwd, sandbox type) of the last turn in a Codex rollout, or (None, None)."""
+    turn = last_turn_context(transcript)
+    if turn is None:
+        return None, None
+    return turn.get('cwd') if isinstance(turn.get('cwd'), str) else None, turn['sandbox_policy']['type']
 
 
 def _subject(body, choose, agent_folder, chat_folder, session_folder):

@@ -33,6 +33,7 @@ import acp_jsonrpc
 import agy_acp_host
 import antigravity_provider
 import claude_acp
+import codex_acp
 import paths
 import procinfo
 
@@ -42,8 +43,8 @@ FILE_EDITS_LABEL = ('File edits run without asking in this mode, except some sen
                     '.env at the folder root; commands ask.')
 TRUST_REFUSAL = 'Trust this folder in a terminal Antigravity tab first.'
 SCREEN_WRITE_REFUSED = 'This tab uses a direct connection and does not accept terminal key writes.'
-# Only Claude tabs can change their connection (B1774), so only they get the way out (B1788).
-CLAUDE_SCREEN_WRITE_REFUSED = ('This needs the Claude terminal screen, and this tab uses a direct connection. '
+# Only Claude and Codex tabs can change their connection (B1774), so only they get the way out (B1788).
+SWITCH_SCREEN_WRITE_REFUSED = ('This needs the terminal screen, and this tab uses a direct connection. '
                                'Choose Switch to terminal in the tab menu, then try again.')
 # Claude's /mcp panel is where a server is signed in to. Without a screen Claude prints only a count and no link.
 CLAUDE_MCP_REFUSED = ('A direct connection cannot sign in to MCP servers or manage them. '
@@ -115,31 +116,37 @@ def server_config():
     return host, port, script
 
 
+# Agents that run below an ACP adapter, and how start messages name their direct tabs.
+ADAPTED = {'claude': 'Direct Claude', 'codex': 'Direct Codex'}
+EFFORT_IDS = {'claude': 'effort', 'codex': 'reasoning_effort'}
+
+
 def is_acp(entry):
     return isinstance(entry, dict) and entry.get('agent_channel') == CHANNEL
 
 
 def screen_write_refused(entry):
     """Why a direct tab refuses a write that needs a terminal screen."""
-    return CLAUDE_SCREEN_WRITE_REFUSED if entry.get('agent') == 'claude' else SCREEN_WRITE_REFUSED
+    return SWITCH_SCREEN_WRITE_REFUSED if entry.get('agent') in ADAPTED else SCREEN_WRITE_REFUSED
 
 
 def agent_name(source):
-    """'Claude' or 'Antigravity' for a discover entry or a host snapshot."""
-    return 'Claude' if 'claude' in (source.get('agent'), source.get('program')) else 'Antigravity'
+    """'Claude', 'Codex' or 'Antigravity' for a discover entry or a host snapshot."""
+    known = (source.get('agent'), source.get('program'))
+    return 'Claude' if 'claude' in known else 'Codex' if 'codex' in known else 'Antigravity'
 
 
 def start_name(agent):
     """How start messages name the program behind a direct tab."""
-    return 'Direct Claude' if agent == 'claude' else 'Antigravity ACP'
+    return ADAPTED.get(agent, 'Antigravity ACP')
 
 
 def row_fields(entry):
-    """What a tab row tells the UI about its ACP channel. can_direct: a terminal Claude tab that can switch to one."""
+    """What a tab row tells the UI about its ACP channel. can_direct: a terminal tab that can switch to one."""
     if not is_acp(entry):
-        import claude_acp
-        return {'can_direct': True} if (entry.get('agent') == 'claude' and entry.get('writable')
-                                        and not claude_acp.refusal()) else {}
+        module = {'claude': claude_acp, 'codex': codex_acp}.get(entry.get('agent'))
+        return {'can_direct': True} if (module and entry.get('writable') and not entry.get('codex_profile')
+                                        and not module.refusal()) else {}
     note = entry.get('acp_note') or (FILE_EDITS_LABEL if entry.get('agent') == 'antigravity' else '')
     return {'agent_channel': CHANNEL, **({'acp_note': note} if note else {})}
 
@@ -174,6 +181,10 @@ def require_trusted(cwd, *, credential=None, settings=None, agent='antigravity')
         if not claude_acp.trusted(cwd, settings):
             raise ValueError(claude_acp.NOT_TRUSTED.format(cwd=cwd))
         return
+    if agent == 'codex':
+        if not codex_acp.trusted(cwd):
+            raise ValueError(codex_acp.NOT_TRUSTED.format(cwd=cwd))
+        return
     if not is_trusted(cwd, credential=credential, settings=settings):
         raise ValueError(TRUST_REFUSAL)
 
@@ -201,7 +212,7 @@ def is_host_process(pid):
 def host_agent(pid):
     """The agent a host process runs, from its own command line."""
     args = _argv_strings(pid)
-    return 'claude' if ('--agent', 'claude') in zip(args, args[1:]) else 'antigravity'
+    return next((agent for agent in ADAPTED if ('--agent', agent) in zip(args, args[1:])), 'antigravity')
 
 
 def pane_agent(pane):
@@ -212,7 +223,8 @@ def pane_agent(pane):
     except OSError:
         return 'antigravity'
     hosts = [info for path in files if (info := _read_ready_file(path, rdir)) and info['pane'] == pane]
-    return 'claude' if any(host_agent(info['pid']) == 'claude' for info in hosts) else 'antigravity'
+    found = {host_agent(info['pid']) for info in hosts}
+    return next((agent for agent in ADAPTED if agent in found), 'antigravity')
 
 
 def is_acp_agy_process(pid):
@@ -232,7 +244,7 @@ def find_host_in_tree(pane_pid, processes, tree):
     """Return (host_pid, agent_pid) for an ACP pane's process tree, or (None, None).
 
     Requires a real `agy_acp_host.py` process in `tree`; a bare `agy acp` child under a normal TUI tab never
-    classifies the pane as ACP. `agent_pid` (agy, or Claude below its adapter) is selected only from descendants of `host_pid`.
+    classifies the pane as ACP. `agent_pid` (agy, or the agent below its adapter) is selected only from descendants of `host_pid`.
     """
     def depth(pid, root=pane_pid):
         steps = 0
@@ -258,9 +270,15 @@ def find_host_in_tree(pane_pid, processes, tree):
     host_pid = min(hosts, key=lambda p: (depth(p), p), default=None)
     if host_pid is None:
         return None, None
-    claude = host_agent(host_pid) == 'claude'
+    agent = host_agent(host_pid)
+
+    def runs(pid):
+        if agent == 'claude':
+            return claude_acp.is_claude(pid)
+        return processes[pid][1] in (('codex',) if agent == 'codex' else ('agy', 'exe'))
+
     agent_pids = [pid for pid in tree if pid in processes and is_descendant(pid, host_pid)
-                  and (claude_acp.is_claude(pid) if claude else processes[pid][1] in ('agy', 'exe'))]
+                  and runs(pid)]
     agent_pid = min(agent_pids, key=lambda p: (depth(p, host_pid), p), default=None)
     return host_pid, agent_pid
 
@@ -760,8 +778,8 @@ def _flat_choices(option):
 
 
 def _effort_option(options):
-    """agy names the effort option 'thought_level', the Claude adapter 'effort'."""
-    return _find_config(options, 'thought_level') or _find_config(options, 'effort')
+    """agy names the effort option 'thought_level', the Claude adapter 'effort', the Codex adapter 'reasoning_effort'."""
+    return _find_config(options, 'thought_level') or _find_config(options, 'effort') or _find_config(options, 'reasoning_effort')
 
 
 def current_mode(snapshot):
@@ -808,7 +826,7 @@ def discover_pane(pane, *, allowed_pids=None, agy_root=None, runtime_dir=None, p
         return {
             'agent': agent,
             'agent_channel': CHANNEL,
-            **({} if agent == 'claude' else {'acp_note': FILE_EDITS_LABEL}),
+            **({} if agent in ADAPTED else {'acp_note': FILE_EDITS_LABEL}),
             'writable': False,
             'pending_conversation': True,
         }
@@ -824,17 +842,19 @@ def discover_pane(pane, *, allowed_pids=None, agy_root=None, runtime_dir=None, p
         'acp_instance': snap['instance'],
         'acp_socket': sess.socket_path,
         'acp_pid': snap.get('pid'),
-        **({} if agent == 'claude' else {'acp_note': FILE_EDITS_LABEL, 'agy_root': str(root)}),
+        **({} if agent in ADAPTED else {'acp_note': FILE_EDITS_LABEL, 'agy_root': str(root)}),
         'writable': bool(session_id) and state not in ('closing', 'exited'),
         'busy': state == 'working' or snap.get('turn') is not None,
     }
     if mode:
-        out['acp_mode' if agent == 'claude' else 'agy_mode'] = mode_key({'agent': agent}, mode)
-    if version and agent != 'claude':  # The Claude host reports its adapter's version, not Claude Code's.
+        out['acp_mode' if agent in ADAPTED else 'agy_mode'] = mode_key({'agent': agent}, mode)
+    if version and agent not in ADAPTED:  # These hosts report the adapter's version, not the agent's.
         out['agent_version'] = version
     if session_id:
         out['thread'] = session_id
-        if agent == 'claude':
+        if agent == 'codex':
+            pass  # agents.discover has the thread database open, which names the rollout
+        elif agent == 'claude':
             import agents
             out['transcript'] = str(agents.claude_transcript(snap['cwd'], session_id))
         else:
@@ -895,14 +915,17 @@ def _format_tool_call_text(tool_call, name_of_agent='Antigravity'):
             lines.append(path)
         content = tool_call.get('content')
         if isinstance(content, list):
-            for item in content[:3]:
-                if isinstance(item, dict) and item.get('type') == 'diff':
-                    old_t = item.get('oldText')
-                    new_t = item.get('newText')
-                    if isinstance(old_t, str) and old_t:
-                        lines.append('--- ' + old_t[:600])
-                    if isinstance(new_t, str) and new_t:
-                        lines.append('+++ ' + new_t[:600])
+            diffs = [item for item in content if isinstance(item, dict) and item.get('type') == 'diff']
+            for item in diffs:  # name every file that the card so far does not name
+                path = item.get('path')
+                if isinstance(path, str) and path and os.path.basename(path) not in '\n'.join(lines):
+                    lines.append(path)
+            for item in diffs[:3]:
+                for mark, change in (('--- ', item.get('oldText')), ('+++ ', item.get('newText'))):
+                    if isinstance(change, str) and change:
+                        lines.append(mark + change[:600] + ('…' if len(change) > 600 else ''))
+            if len(diffs) > 3:
+                lines.append(f'… and {len(diffs) - 3} more changes')
     text = '\n'.join(line for line in lines if line).strip()
     return text or f'{name_of_agent} requests permission.'
 
@@ -1336,8 +1359,12 @@ def footer_info(entry, *, pool=None):
     mode = current_mode(snap)
     if mode:
         result['mode'] = mode_key(entry, mode)
-    model = current_model_label(snap)
-    if model:
+    if entry.get('agent') == 'codex':  # the ids, as a terminal tab shows them from its rollout
+        for key, option in (('model', _find_config(snap.get('config_options'), 'model')),
+                            ('effort', _effort_option(snap.get('config_options')))):
+            if option and option.get('currentValue'):
+                result[key] = option['currentValue']
+    elif model := current_model_label(snap):
         result['model'] = model
     if snap.get('_working_text'):
         result['running'] = {'title': snap['_working_text']}
@@ -1373,6 +1400,8 @@ def send_prompt(entry, message, *, proof=None, idle_only=False, pool=None, run=N
         raise RuntimeError('The message contains terminal control characters.')
     if entry.get('agent') == 'claude' and message.split(None, 1)[0] == '/mcp':
         raise RuntimeError(CLAUDE_MCP_REFUSED)
+    if entry.get('agent') == 'codex' and (command := message.split(None, 1)[0]) in codex_acp.TERMINAL_COMMANDS:
+        raise RuntimeError(codex_acp.TERMINAL_COMMAND_REFUSED.format(command=command))
     sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
     if idle_only and (snap.get('state') != 'idle' or snap.get('turn') is not None):
         raise RuntimeError(f'{agent_name(entry)} is working. Wait for the turn to end.')
@@ -1407,16 +1436,33 @@ def stop_turn(entry, *, turn=None, pool=None, run=None):
         if code in ('stale', 'turn_ended'):
             raise HostStale(msg)
         raise RuntimeError(msg)
+    if entry.get('agent') == 'codex':
+        _stop_turn_commands(entry, sess, snap['session_id'], live_turn['started_at'])
     return reply.get('result') or {}
 
 
+def _stop_turn_commands(entry, sess, session, since):
+    """End the commands that a stopped Codex turn started. Codex keeps them running as background terminals.
+
+    Commands of earlier turns stay: the user can have asked for them, for example a development server."""
+    deadline = time.monotonic() + 5
+    while (snap := sess.snapshot(fresh=True)).get('turn') and time.monotonic() < deadline:
+        time.sleep(.1)
+    for task in snap.get('tasks') or []:
+        if task.get('can_stop') and task.get('started_at', 0) >= since:
+            reply = sess.call('stop_task', timeout=5.0, session=session, task_id=task['id'])
+            if (not isinstance(reply, dict) or reply.get('ok') is not True) and any(
+                    left['id'] == task['id'] for left in sess.snapshot(fresh=True).get('tasks') or []):
+                raise RuntimeError(f'{agent_name(entry)} stopped, but its command still runs: {task["name"][:80]}')
+
+
 def stop_task(entry, task_id, *, pool=None, run=None):
-    """Stop one background task of a direct Claude tab. Returns only after Claude confirms the stop."""
+    """Stop one background task of a direct Claude or Codex tab. Returns only after the agent confirms the stop."""
     sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
     reply = sess.call('stop_task', timeout=15.0, session=snap['session_id'], task_id=task_id)
     if isinstance(reply, dict) and reply.get('code') == 'invalid':  # the host started before it knew this operation
         raise RuntimeError('This tab started before Tether could stop tasks on a direct connection. Restart the tab '
-                           'or choose Switch to terminal in the tab menu when Claude is idle.')
+                           'or choose Switch to terminal in the tab menu when it is idle.')
     if not isinstance(reply, dict) or reply.get('ok') is not True:
         msg = (reply.get('error') if isinstance(reply, dict) else None) or \
             f'{agent_name(entry)} did not confirm the stop in time. The task may still stop.'
@@ -1784,8 +1830,8 @@ def host_command(cwd, *, pane, resume=None, model=None, effort=None, mode=None, 
         '--server-script', str(script),
         '--runtime-dir', rdir,
     ]
-    if agent == 'claude':
-        argv += ['--agent', 'claude']
+    if agent in ADAPTED:
+        argv += ['--agent', agent]
     if resume:
         argv += ['--resume', resume]
     if agy_binary:
@@ -1796,11 +1842,11 @@ def host_command(cwd, *, pane, resume=None, model=None, effort=None, mode=None, 
         argv.append('--full-auto')
     if settings is not None:
         argv += ['--settings', os.fspath(settings)]
-    acp_model, acp_effort = (model, effort) if agent == 'claude' else split_model_effort(model, effort)
+    acp_model, acp_effort = (model, effort) if agent in ADAPTED else split_model_effort(model, effort)
     if acp_model:
         argv += ['--config', f'model={acp_model}']
     if acp_effort:
-        argv += ['--config', f"{'effort' if agent == 'claude' else 'thought_level'}={acp_effort}"]
+        argv += ['--config', f"{EFFORT_IDS.get(agent, 'thought_level')}={acp_effort}"]
     if mode:
         argv += ['--config', f'mode={mode}']
     return shlex.join(argv)

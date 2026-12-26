@@ -396,8 +396,6 @@ def _start_request(body, caller):
     if channel is not None:
         if channel not in ('tui', 'acp'):
             raise ValueError('Choose tui or acp for --channel.')
-        if channel == 'acp' and request['agent'] == 'codex':
-            raise ValueError('--channel acp is only supported with --agent claude or antigravity.')
         request['channel'] = channel
     return request
 

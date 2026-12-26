@@ -31,6 +31,7 @@ import type { DraftEdit, Drafts } from './chatDrafts'
 import { useBackStep } from './backNav'
 import type { Anchor } from './hooks'
 import { AgentIcon, PlanUsage, agentNames, chatTitle } from './Sidebar'
+import { compactOffer } from './compactOffer'
 import { ASLEEP, freedLabel, sleptFor, wakeNotice, wakeTab } from './sleep'
 import { GroupBar } from './Groups'
 import { useFollowStack } from './stackOpen'
@@ -240,6 +241,8 @@ const scrollByPane = new Map<string, { top: number; limit: number; bottom: boole
 // Claude's permission modes. Same keys as footer.mode_key on the server.
 const MODES: Record<string, string> = { default: 'Manual', accept: 'Accept edits', plan: 'Plan', auto: 'Auto' }
 const AGY_MODES: Record<string, string> = { auto: 'Auto', 'accept-edits': 'Accept edits', plan: 'Plan', default: 'Default' }
+// A direct Codex tab: the mode ids of its connection (server/codex_acp.py MODE_FLAGS). A terminal Codex shows no mode.
+const CODEX_MODES: Record<string, string> = { 'read-only': 'Read only', 'workspace-write': 'Ask first', agent: 'Auto review', 'agent-full-access': 'Full access' }
 const modeKey = (mode?: string | null) => (['accept', 'plan', 'auto', 'bypass'].find(key => (mode ?? '').toLowerCase().includes(key)) ?? 'default')
 // What the terminal is waiting for, as a drawer above the message box: the question, then each real option.
 interface Pending { id: number; text: string; key: string; seen: number; imagesSeen?: number; at: number; thread?: string | null; failed?: string; reviewDraft?: boolean; offline?: boolean; recoveredImageText?: boolean; deliveryUnknown?: AntigravityDelivery | null; sentAt?: number; checkUntil?: number; unconfirmed?: boolean; sendId?: string; postedAt?: number; resend?: boolean; resent?: boolean; terminal?: { lastId: string | null; unconfirmed?: boolean } }
@@ -1618,7 +1621,9 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   // Claude's bottom strip, read every 5 seconds while this page is visible.
   const footerId = footerKey(pane.id, data ? data.thread : pane.thread)
   const [claudeFooter, setFooter] = useState<{ key: string; value: Footer }>(() => ({ key: footerId, value: footerCache.get(footerId) ?? {} }))
-  const footer = activePane.agent === 'codex' ? data?.footer ?? {} : claudeFooter.key === footerId ? claudeFooter.value : footerCache.get(footerId) ?? {}
+  // A direct Codex tab has a live mode and model, so its footer is read like Claude's. A terminal Codex tab's comes with the chat.
+  const codexDirect = activePane.agent === 'codex' && activePane.agent_channel === 'acp'
+  const footer: Footer = activePane.agent === 'codex' && !codexDirect ? data?.footer ?? {} : claudeFooter.key === footerId ? claudeFooter.value : footerCache.get(footerId) ?? {}
   const controlEpoch = activePane.agent === 'claude' ? latestHoldEpoch(data?.holdEpoch, footer.holdEpoch) : undefined
   const headsUp = data?.holdEpoch && footer.holdEpoch !== controlEpoch ? null : footer.heads_up
   const [usageSheet, setUsageSheet] = useState(false)
@@ -1679,7 +1684,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const footerReads = useRef({ requested: 0, applied: 0 })
   const footerReread = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => {
-    if (activePane.agent !== 'claude') return
+    if (activePane.agent !== 'claude' && !codexDirect) return
     let live = true
     let timer: ReturnType<typeof setTimeout> | undefined
     const read = () => {
@@ -1716,7 +1721,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       if (footerReread.current !== null) clearTimeout(footerReread.current)
       footerReread.current = null
     }
-  }, [api, pane.id, activePane.agent, state, footerId])
+  }, [api, pane.id, activePane.agent, codexDirect, state, footerId])
   async function headsUpKey(key: string, screenPrompt?: string, holdEpoch?: string) {
     const read = readFooter.current
     const ok = await sendKey(key, { screenPrompt, card: true, holdEpoch })
@@ -1740,14 +1745,16 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   const agyModeRaw = activePane.agent === 'antigravity' ? (footer.mode || data?.mode || activePane.agy_mode || '') : ''
   const agyCurrentMode = modeBusy || agyModeRaw
   const agyModeLabel = agyCurrentMode ? (AGY_MODES[agyCurrentMode] ?? AGY_MODES.default) : ''
+  const codexMode = codexDirect ? footer.mode ?? '' : ''
+  const codexModeLabel = codexMode && (CODEX_MODES[modeBusy || codexMode] ?? codexMode)
   async function chooseMode(target: string) {
     setModeMenu(false)
-    const active = activePane.agent === 'antigravity' ? agyModeRaw : modeKey(footer.mode)
+    const active = activePane.agent === 'antigravity' ? agyModeRaw : codexMode || modeKey(footer.mode)
     if (target === active) return
     setModeBusy(target)
     try {
       const result = await api<{ mode?: string }>('mode', { session: pane.id, thread: data?.thread ?? null, holdEpoch: controlEpoch, mode: target })
-      if (activePane.agent === 'antigravity' && result.mode) {
+      if ((activePane.agent === 'antigravity' || codexMode) && result.mode) {
         const next = { ...footer, mode: result.mode }
         cacheFooter(footerId, next)
         setFooter({ key: footerId, value: next })
@@ -1906,6 +1913,10 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   }, [noticeConfirm])
   const [hiddenNotices, setHiddenNotices] = useState<string[]>([])
   const [dismissedLaunchNotice, setDismissedLaunchNotice] = useState('')
+  const [hiddenCompactOffer, setHiddenCompactOffer] = useState('')
+  const compact = (activePane.agent === 'claude' || activePane.agent === 'codex') && state === 'Idle' && writable && !sleeping && !pending.length && !headsUp
+    ? compactOffer(messages, footer.context ?? (context ? { percent: Number(context) } : undefined)) : null
+  const compactKey = compact ? `${activePane.id}:${data?.thread ?? ''}:${compact.key}` : ''
   const rawLaunchNotice = data?.agy_launch_notice || activePane.agy_launch_notice || ''
   const agyLaunchNotice = activePane.agent === 'antigravity' && rawLaunchNotice
     && (!rawLaunchNotice.startsWith('Started in Default:') || (agyModeRaw || 'default') === 'default')
@@ -2170,6 +2181,13 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
           title: agyLaunchNotice, wrap: true, dismissLabel: `Hide notice: ${agyLaunchNotice}`,
           onDismiss: () => setDismissedLaunchNotice(agyLaunchKey) }]
         : []),
+      ...(compact && compactKey !== hiddenCompactOffer
+        ? [{ id: 'compact-offer', group: 'environment' as const, variant: 'info' as const, icon: <Info size={15} />,
+          title: 'Long chat', detail: `${compact.idle}, ${compact.size}. Compact first to use less of your plan.`,
+          action: { label: 'Compact', hint: `Send /compact. ${agentNames[activePane.agent]} replaces the chat so far with a summary.`, disabled: acting,
+            onClick: () => { setHiddenCompactOffer(compactKey); void send('/compact') } },
+          dismissLabel: 'Hide the compact offer', onDismiss: () => setHiddenCompactOffer(compactKey) }]
+        : []),
       ...(toast ? [{ id: 'toast', icon: <Info size={15} />, title: typeof toast === 'string' ? toast : toast.fullText,
         live: true, wrap: typeof toast !== 'string' }] : []),
       ...(replyNotice ? [{ id: `bridge:${replyNotice.id}`, icon: <Info size={15} />, title: replyNotice.text, live: true, wrap: true }] : []),
@@ -2197,7 +2215,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
         return { ...base, action, variant: (/\b(error|failed|denied|limit)\b/i.test(note) ? 'warning' : 'default') as NoticeVariant, icon: /\b(error|failed|denied|limit)\b/i.test(note) ? <ShieldAlert size={15} /> : <Info size={15} />, title: <Linked text={note} /> }
       }),
     ]} />
-    {info && <SessionDetails key={`${activePane.id} ${data?.thread ?? activePane.thread ?? ''}`} api={api} pane={activePane} session={session} stack={groupName} footer={footer} mode={activePane.agent === 'antigravity' ? agyModeLabel : MODES[currentMode]} model={model ?? ''} context={context} state={shown} thread={data?.thread ?? activePane.thread} onClose={() => setInfo(false)}
+    {info && <SessionDetails key={`${activePane.id} ${data?.thread ?? activePane.thread ?? ''}`} api={api} pane={activePane} session={session} stack={groupName} footer={footer} mode={activePane.agent === 'antigravity' ? agyModeLabel : activePane.agent === 'codex' ? codexModeLabel : MODES[currentMode]} model={model ?? ''} context={context} state={shown} thread={data?.thread ?? activePane.thread} onClose={() => setInfo(false)}
       onFiles={folder => { setInfo(false); window.dispatchEvent(new CustomEvent('tether:open-files', { detail: { path: folder } })) }}
       onModel={modelMenu ? () => { setInfo(false); setModelSheet(true) } : undefined}
       onUsage={activePane.agent === 'claude' || activePane.agent === 'antigravity' ? () => { setInfo(false); setPlanSheet(true) } : activePane.agent === 'codex' ? () => { setInfo(false); setUsageSheet(true) } : undefined}
@@ -2228,6 +2246,8 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
       {activePane.agent === 'codex' && (footer.context || !!footer.windows?.length || creditsLabel(footer.credits)) && <button type="button" className="pill" aria-label="Usage and credits" aria-haspopup="dialog" onClick={() => setUsageSheet(true)}><Gauge size={13} />Usage</button>}
       {activePane.agent === 'antigravity' && agyModeLabel && <span className="mode-container" onKeyDown={event => { if (modeMenu && event.key === 'Escape') { event.stopPropagation(); setModeMenu(false); modeButton.current?.focus() } }}><button ref={modeButton} type="button" className="pill agy-mode" aria-label={`Mode: ${agyModeLabel}. Change mode`} aria-expanded={modeMenu} disabled={!writable || !!modeBusy} onClick={() => setModeMenu(!modeMenu)}><Gauge size={13} /><span className="pill-text">{modeBusy ? `${AGY_MODES[modeBusy] ?? modeBusy}…` : agyModeLabel}</span></button>
         {modeMenu && <div className="attach-menu mode-menu" role="menu">{Object.entries(AGY_MODES).map(([key, label]) => <button key={key} role="menuitemradio" aria-checked={key === agyModeRaw} type="button" onClick={() => void chooseMode(key)}>{label}{key === agyModeRaw && <Check size={16} />}</button>)}</div>}</span>}
+      {codexModeLabel && <span className="mode-container" onKeyDown={event => { if (modeMenu && event.key === 'Escape') { event.stopPropagation(); setModeMenu(false); modeButton.current?.focus() } }}><button ref={modeButton} type="button" className="pill" aria-label={`Mode: ${codexModeLabel}. Change mode`} aria-expanded={modeMenu} disabled={!writable || !!modeBusy} onClick={() => setModeMenu(!modeMenu)}><Gauge size={13} /><span className="pill-text">{modeBusy ? `${codexModeLabel}…` : codexModeLabel}</span></button>
+        {modeMenu && <div className="attach-menu mode-menu" role="menu">{Object.entries(CODEX_MODES).map(([key, label]) => <button key={key} role="menuitemradio" aria-checked={key === codexMode} type="button" onClick={() => void chooseMode(key)}>{label}{key === codexMode && <Check size={16} />}</button>)}</div>}</span>}
       {activePane.agent === 'claude' && (footer.observed || footer.status || footer.mode) && <span className="mode-container" onKeyDown={event => { if (modeMenu && event.key === 'Escape') { event.stopPropagation(); setModeMenu(false); modeButton.current?.focus() } }}><button ref={modeButton} type="button" className="pill" aria-label={`Mode: ${MODES[currentMode]}. Change mode`} aria-expanded={modeMenu} disabled={!writable || !!modeBusy} onClick={() => setModeMenu(!modeMenu)}><Gauge size={13} /><span className="pill-text">{modeBusy ? `${MODES[modeBusy]}…` : MODES[currentMode]}</span></button>
         {modeMenu && <div className="attach-menu mode-menu" role="menu">{Object.entries(MODES).map(([key, label]) => <button key={key} role="menuitemradio" aria-checked={key === currentMode} type="button" onClick={() => void chooseMode(key)}>{label}{key === currentMode && <Check size={16} />}</button>)}</div>}</span>}
     </span>} api={api} pane={activePane} thread={draftThread} disabled={!data || (!writable && !sleeping) || waking || menuBlocksComposer} onSend={send} error={sendError} errorAction={draftBlocked ? <button type="button" disabled={acting} onClick={() => void clearAgentInput()}>Clear {agentNames[activePane.agent]}’s input</button> : null} draft={draft} setDraft={setDraft} working={shown === 'Working'} onStop={() => void stop()} micOk={micOk} chime={chime} handsFree={handsFree && readAloud} listenRequest={listenRequest} sent={sentPrompts} onTools={() => setTools(true)} hint={ownAnswer ? data?.attention?.ask_current?.multi ? 'Add your own answer' : `Answer ${agentNames[activePane.agent]}’s question` : sleeping ? `Message wakes ${agentNames[sleeping.agent]}` : undefined} />

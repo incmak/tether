@@ -64,6 +64,7 @@ import uuid
 import acp_jsonrpc
 from acp_jsonrpc import Closed, RpcError
 import claude_acp
+import codex_acp
 import paths
 import procinfo
 
@@ -110,7 +111,7 @@ HINT = 'This tab takes input in Tether chat.'
 REFUSED = 'This socket serves Tether only.'
 NOT_TRUSTED = ('Antigravity does not trust {cwd}. Open the folder in an Antigravity terminal tab and trust it '
                'there first. Tether does not change folder trust.')
-CONFIG_ORDER = ('model', 'thought_level', 'effort', 'mode')
+CONFIG_ORDER = ('model', 'thought_level', 'effort', 'reasoning_effort', 'mode')
 REQUIRED_CONFIG = ('mode',)  # a mode that agy refuses stops the start; model and effort only warn
 REQUEST_METHODS = frozenset({'session/request_permission', 'elicitation/create'})  # ACP methods that must arrive as requests (with id)
 NOTIFICATION_METHODS = frozenset({'session/update'})  # ACP methods that must arrive as notifications (without id)
@@ -485,6 +486,13 @@ def _slim(value, limit=MAX_UPDATE_BYTES):
     return small
 
 
+def _edit_diffs(content):
+    """The file changes of an edit, cut short enough for an approval card: every path (up to 50), the first 3 texts."""
+    diffs = [d for d in content if isinstance(d, dict) and d.get('type') == 'diff' and isinstance(d.get('path'), str)]
+    return [{'type': 'diff', 'path': d['path'][:1024], **({k: d[k][:700] for k in ('oldText', 'newText') if isinstance(d.get(k), str)}
+                                                          if i < 3 else {})} for i, d in enumerate(diffs[:50])]
+
+
 def _complete_option(option):
     """True for a config option that names itself, its current value, and every choice, the current one among them."""
     if not isinstance(option, dict) or not isinstance(option.get('id'), str):
@@ -727,8 +735,9 @@ class Host:
 
     def __init__(self, *, cwd, pane, agy_argv, gate, runtime_dir, resume=None, config=(), settings=None, out=None,
                  stdin_fd=0, clock=time.time, monotonic=time.monotonic, exit_fn=os._exit, agent='antigravity'):
-        self.agent = agent  # 'antigravity' or 'claude': the ACP program behind this tab. Names below say "agy" for both.
-        self.name, self.prog = ('Claude', 'Claude') if agent == 'claude' else ('Antigravity', 'agy')
+        self.agent = agent  # 'antigravity', 'claude' or 'codex': the ACP program of this tab. Names below say "agy" for all.
+        self.adapted = agent in ('claude', 'codex')  # an adapter runs the agent below it; both speak the same extensions
+        self.name, self.prog = {'claude': ('Claude', 'Claude'), 'codex': ('Codex', 'Codex')}.get(agent, ('Antigravity', 'agy'))
         self.cwd = os.path.realpath(cwd)  # trust and agy both use the resolved folder, never a symlink spelling
         self.pane = pane
         self.agy_argv = list(agy_argv)
@@ -755,6 +764,7 @@ class Host:
         self.last_turn = None  # how the last turn ended: {'token', 'stop_reason', 'error', 'ended_at'} (B1477)
         self.poisoned = set()  # (type, id) of request ids that agy sent twice in this turn
         self.tool_titles = {}
+        self.edit_diffs = {}  # toolCallId -> _edit_diffs: Codex names no change in its approval request
         self._auto = None  # id of the turn that Claude started by itself and that still runs (B1774)
         self._commands = {}  # pid -> start time: processes that ran below Claude when the host began to stop it
         self.tasks = {}  # asyncTaskId -> {'id', 'kind', 'name', 'started_at', 'can_stop'}: Claude's background work
@@ -807,8 +817,8 @@ class Host:
         self.pane_log.write(f"{time.strftime('%H:%M:%S')} {CONTROL.sub(' ', str(text))}\n")
 
     def _note_commands(self):
-        """Remember what runs below Claude now: once Claude has exited, its commands are no longer below it."""
-        if self.agent == 'claude' and self.agy is not None and not self._agy_reaped:
+        """Remember what runs below the agent now: once it has exited, its commands are no longer below it."""
+        if self.adapted and self.agy is not None and not self._agy_reaped:
             self._commands.update(claude_acp.commands_below(self.agy.pid))
 
     def _kill_agy_now(self):
@@ -1230,9 +1240,16 @@ class Host:
             self._shutdown = reason
 
     # start ---------------------------------------------------------------------------------------------------------
+    def _agent_env(self):
+        if self.agent == 'claude':
+            return claude_acp.env()
+        return codex_acp.env(self.pane, resume=self.resume_id is not None) if self.agent == 'codex' else None
+
     def _check_trust(self):
         if self.agent == 'claude':
             known, text = claude_acp.trusted(self.cwd, self.settings), claude_acp.NOT_TRUSTED
+        elif self.agent == 'codex':
+            known, text = codex_acp.trusted(self.cwd), codex_acp.NOT_TRUSTED
         else:
             known, text = trusted(self.cwd, self.settings), NOT_TRUSTED
         if not known:
@@ -1259,7 +1276,7 @@ class Host:
             try:
                 self.agy = subprocess.Popen(self.agy_argv, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                             stderr=stderr, start_new_session=True, bufsize=0,
-                                            env=claude_acp.env() if self.agent == 'claude' else None)
+                                            env=self._agent_env())
             except OSError as exc:
                 raise StartError(f'Could not start {self.prog}: {exc.strerror or exc}') from exc
             self._agy_pid = self.agy.pid
@@ -1400,7 +1417,7 @@ class Host:
     def _initialize(self):
         capabilities = {'fs': {'readTextFile': False, 'writeTextFile': False}, 'terminal': False,
                         'elicitation': {'form': {}}}
-        if self.agent == 'claude':
+        if self.adapted:
             capabilities['_meta'] = claude_acp.CLIENT_META
         result = self._call('initialize', {
             'protocolVersion': PROTOCOL_VERSION,
@@ -1444,6 +1461,8 @@ class Host:
         if not isinstance(result, dict):
             raise StartError(f'{self.prog} sent a {method} result that is not an object. Tether did not use it.')
         session_id = result.get('sessionId')
+        if self.agent == 'codex' and method == 'session/resume' and 'sessionId' not in result:
+            session_id = self.resume_id  # codex-acp follows ACP: a resume answers this one id, or fails
         if self.resume_id is not None and session_id != self.resume_id:
             # a resume or load that names no session, or another one, is no proof that the asked one is open
             if session_id is None:
@@ -1463,16 +1482,16 @@ class Host:
         """Set config after new or resume. agy does not keep model, effort or mode across resume (probe 1).
 
         A mode that agy refuses, or does not report back, stops the start: the tab must not run in another mode than
-        the one asked for. A model or effort that agy refuses only warns, in the pane and as an event. A Claude tab
-        has no pane text to warn in, so there every setting must be confirmed. Effort is skipped for a Claude model
+        the one asked for. A model or effort that agy refuses only warns, in the pane and as an event. A Claude or
+        Codex tab has no pane text to warn in, so there every setting must be confirmed. Effort is skipped for a model
         that has none.
         """
         if self.agent == 'claude' and 'model' in wanted:
             wanted = dict(wanted, model=claude_acp.offered_model(self.config_options, wanted['model']))
         order = [key for key in CONFIG_ORDER if key in wanted] + [key for key in wanted if key not in CONFIG_ORDER]
         for config_id in order:
-            if self.agent == 'claude' and config_id == 'effort' and not any(
-                    isinstance(o, dict) and o.get('id') == 'effort' for o in self.config_options):
+            if self.adapted and config_id in ('effort', 'reasoning_effort') and not any(
+                    isinstance(o, dict) and o.get('id') == config_id for o in self.config_options):
                 continue
             box = {}
             try:
@@ -1484,7 +1503,7 @@ class Host:
                 if box['done'] is not None:
                     raise box['done']
             except OpError as exc:
-                if self.agent == 'claude' or config_id in REQUIRED_CONFIG or exc.code in ('closing', 'gone', 'session_ended'):
+                if self.adapted or config_id in REQUIRED_CONFIG or exc.code in ('closing', 'gone', 'session_ended'):
                     raise StartError(f'Could not set {config_id} to {wanted[config_id]}: {exc.message}') from exc
                 self.say(f'could not set {config_id}: {exc.message}')
                 self.emit({'type': 'warning', 'config_id': config_id, 'value': wanted[config_id],
@@ -1719,7 +1738,10 @@ class Host:
             self._respond(rid, {'outcome': {'outcome': 'cancelled'}})
             note = f'answered an approval request "cancelled": its answer would be longer than {acp_jsonrpc.PIPE_BUF} bytes'
         else:
-            tool_call = _slim(params['toolCall'])
+            tool_call = params['toolCall']
+            if not tool_call.get('content') and (diffs := self.edit_diffs.get(tool_call['toolCallId'])):
+                tool_call = {**tool_call, 'content': diffs}
+            tool_call = _slim(tool_call)
             entry = {'kind': 'permission', 'approval_id': secrets.token_hex(16), 'request_id': rid,
                      'tool_call_id': params['toolCall']['toolCallId'], 'tool_call': tool_call,
                      'options': _slim_options(params['options']), 'received_at': self.clock(), 'turn': turn['token'],
@@ -1751,7 +1773,7 @@ class Host:
             return
         kind = update.get('sessionUpdate')
         call_id = update.get('toolCallId')
-        note = self._async_task(kind, update) if self.agent == 'claude' else None
+        note = self._async_task(kind, update) if self.adapted else None
         if kind == 'config_option_update':
             # only a complete list replaces the known choices; a queued setting whose choice is gone is then dropped
             # at write time (set_config's check)
@@ -1766,6 +1788,10 @@ class Host:
                 while len(self.tool_titles) > MAX_TOOL_TITLES:
                     self.tool_titles.pop(next(iter(self.tool_titles)))
                 note = f'tool: {title}'
+                if update.get('kind') == 'edit' and isinstance(update.get('content'), list):
+                    self.edit_diffs[call_id] = _edit_diffs(update['content'])
+                    while len(self.edit_diffs) > MAX_PENDING:
+                        self.edit_diffs.pop(next(iter(self.edit_diffs)))
             if update.get('status') in ('completed', 'failed'):
                 # the tool ended: revoke approvals before emitting the update event
                 self._tool_ended(call_id)
@@ -2375,12 +2401,12 @@ class Host:
         return PENDING
 
     def stop_task(self, task_id, auth, reply):
-        """Stop one background command of Claude; the turn goes on (B1788). Only a task that this host lists and that
+        """Stop one background command of Claude or Codex; the turn goes on (B1788). Only a task that this host lists and that
         the adapter can stop. It succeeds only when the adapter confirms the stop. A task has one open request at a
         time, so a late answer never adds up. reply(result=None, error=None) runs once."""
         self._check_open()
         task = self.tasks.get(task_id)
-        if self.agent != 'claude' or task is None:
+        if not self.adapted or task is None:
             raise OpError('stale', 'That task is not running.')
         if not task['can_stop']:
             raise OpError('unsupported', f'{self.name} cannot stop this task over a direct connection.')
@@ -3208,12 +3234,12 @@ def _acp_agy_argv(agy, *, credential=None, full_auto=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Host one Antigravity or Claude tab driven over ACP.')
+    parser = argparse.ArgumentParser(description='Host one Antigravity, Claude or Codex tab driven over ACP.')
     parser.add_argument('--cwd', required=True)
     parser.add_argument('--resume', help='ACP session id (the agy conversation id) to resume')
     parser.add_argument('--config', action='append', help='KEY=VALUE, e.g. model=gemini-4-neon; repeatable')
     parser.add_argument('--pane', default=os.environ.get('TMUX_PANE'))
-    parser.add_argument('--agent', choices=('antigravity', 'claude'), default='antigravity')
+    parser.add_argument('--agent', choices=('antigravity', 'claude', 'codex'), default='antigravity')
     parser.add_argument('--agy', help='agy binary (default: the one Tether finds)')
     parser.add_argument('--credential', choices=('vertex',), default=None,
                         help='Antigravity credential route (default: Google sign-in)')
@@ -3233,6 +3259,11 @@ def main(argv=None):
             return 2
         if args.full_auto:
             config['mode'] = claude_acp.FULL_AUTO_MODE
+    elif args.agent == 'codex':
+        agy_argv = codex_acp.argv()
+        if not agy_argv:
+            print(codex_acp.NOT_INSTALLED, file=sys.stderr)
+            return 2
     else:
         agy_argv = _acp_agy_argv(args.agy, credential=args.credential, full_auto=args.full_auto)
     if not agy_argv:

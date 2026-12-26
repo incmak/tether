@@ -47,6 +47,7 @@ import procinfo
 import antigravity
 import agy_acp
 import claude_acp
+import codex_acp
 import agy_sandbox_watch
 import antigravity_accounts
 import antigravity_models
@@ -3082,17 +3083,23 @@ def snapshot(config=None):
                 'unsupported': ('Multiple Codex sessions share this directory; their conversation mapping is ambiguous. Use Termius until each is mapped explicitly.'
                                 if config.get('ambiguous') else ''
                                 if config.get('agent') == 'shell' or config.get('agent_channel') == agy_acp.CHANNEL else 'This session does not expose a supported chat transcript. Use Termius for this session.')}
-    terminal_replies.capture_banner(config, capture)
+    direct = agy_acp.is_acp(config)
+    row = agy_acp.row_fields(config)
+    if direct and not config.get('transcript'):  # its host is still starting
+        return {'messages': [], 'busy': False, 'thread': None, 'usage': usage(), 'agent': 'codex', 'writable': False,
+                'session': config.get('id'), **row}
+    if not direct:
+        terminal_replies.capture_banner(config, capture)
     path = Path(config['transcript'])
     metrics = usage()
     if not path.is_file():
         metrics = codex_metrics(config, None)
         return {'messages': terminal_replies.merge(config, merge_quota_notices(dict(config, agent='codex'), [])), 'busy': False, 'thread': config['thread'], 'usage': metrics, 'footer': codex_footer(config, metrics),
-                'agent': 'codex', 'writable': config.get('writable', True), 'session': config.get('id')}
+                'agent': 'codex', 'writable': config.get('writable', True), 'session': config.get('id'), **row}
     state = history.read(path, codex_state, codex_consume, with_offset=True)
     messages, busy = state['messages'], state['busy']
     try:
-        cleared = fresh_codex_screen(capture(config))
+        cleared = not direct and fresh_codex_screen(capture(config))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         cleared = False
     if cleared:  # /clear starts a new conversation that has no history file yet; the old one must not show through
@@ -3100,7 +3107,7 @@ def snapshot(config=None):
     metrics = codex_metrics(config, state['usage'], state.get('model', ''), state.get('effort', ''), state.get('credits'),
                             tier=state.get('tier', ''))
     return {'messages': terminal_replies.merge(config, merge_quota_notices(dict(config, agent='codex'), activity.group_actions(activity.merge(list(messages))))), 'dropped': state['dropped'], 'busy': busy, 'thread': config['thread'], 'usage': metrics,
-            'agent': 'codex', 'writable': config.get('writable', True), 'session': config.get('id'), 'footer': codex_footer(config, metrics)}
+            'agent': 'codex', 'writable': config.get('writable', True), 'session': config.get('id'), 'footer': codex_footer(config, metrics), **row}
 
 
 def marked_snapshot(entry):
@@ -3813,7 +3820,7 @@ def send_text(config, message, state=None, *, held=False, user=False, exact=Fals
     if not exact and config['agent'] == 'codex' and re.match(r'/ls(\s|$)', message.strip()):
         message = '!' + message.strip()[1:]   # Codex has no /ls; "!ls" runs it in the shell
     # Exact drafts read the transcript. A busy pane is still showing the current turn's output.
-    wants_reply = (not exact and config['agent'] == 'codex' and state != 'Working'
+    wants_reply = (not exact and config['agent'] == 'codex' and not agy_acp.is_acp(config) and state != 'Working'
                    and terminal_replies.codex_local_command(message.strip()))
     if resume_check is None and not held:
         resume_check = _prepare_resume_message(message, preload=True)
@@ -4355,7 +4362,7 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
     before = change_signature(config) if preview else None
     asleep = config.get('sleeping')
     shell = not asleep and config['agent'] == 'shell' and shell_mode
-    read_codex_queue = not asleep and config['agent'] == 'codex' and not shell_mode
+    read_codex_queue = not asleep and config['agent'] == 'codex' and not shell_mode and not agy_acp.is_acp(config)
     sampled = time.time() if config['agent'] == 'claude' else None
     screens = []
     if asleep or shell:
@@ -5463,7 +5470,14 @@ class Handler(BaseHTTPRequestHandler):
                                 pass
                         mode = mode or antigravity.active_mode(config)
                         result = {'mode': mode} if mode else {}
-                if config['agent'] == 'codex' and not config.get('ambiguous'):
+                if config['agent'] == 'codex' and direct and config.get('transcript'):
+                    # The live mode and model come from the connection, and context and limits from the rollout.
+                    state = history.read(config['transcript'], codex_state, codex_consume, with_offset=True)
+                    result = {**codex_footer(config, codex_metrics(config, state['usage'], state['model'], state.get('effort', ''),
+                                                                   state.get('credits'), tier=state.get('tier', ''))), **result}
+                    if state['busy'] and isinstance(started := state.get('busy_since'), (int, float)) and started <= time.time():
+                        result['spinner'] = {'verb': 'Working…', 'detail': claude_hooks.elapsed(started, time.time())}
+                elif config['agent'] == 'codex' and not direct and not config.get('ambiguous'):
                     state = history.read(config['transcript'], codex_state, codex_consume, with_offset=True)
                     result = codex_footer(config, codex_metrics(config, state['usage'], state['model'], state.get('effort', ''),
                                                                 state.get('credits'), tier=state.get('tier', '')))
@@ -6099,8 +6113,9 @@ class Handler(BaseHTTPRequestHandler):
             suggest_names.post(self)
             return
         if self.path == '/mobile/api/task-models':
-            # claude_direct: New task offers Claude without a terminal screen.
-            self.respond(200, dict(delegate.task_models(), **({} if claude_acp.refusal() else {'claude_direct': True})))
+            # claude_direct, codex_direct: New task offers the agent without a terminal screen.
+            self.respond(200, dict(delegate.task_models(), **({} if claude_acp.refusal() else {'claude_direct': True}),
+                                   **({} if codex_acp.refusal() else {'codex_direct': True})))
             return
         if self.path == '/mobile/api/upload':
             self.do_upload()
@@ -7036,7 +7051,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
             if not config.get('writable'):
                 raise RuntimeError('Messaging is unavailable for this session.')
-            if self.path in CLAUDE_SCREEN_WRITES and config['agent'] == 'claude' and agy_acp.is_acp(config):
+            if self.path in CLAUDE_SCREEN_WRITES and config['agent'] in agy_acp.ADAPTED and agy_acp.is_acp(config):
                 self.respond(409, {'error': agy_acp.screen_write_refused(config)})
                 return
             if self.path == '/mobile/api/subagent-stop':
@@ -7071,8 +7086,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(200, result)
                 return
             if self.path == '/mobile/api/mode':
-                if config['agent'] not in ('claude', 'antigravity'):
-                    raise ValueError('Modes are for Claude and Antigravity sessions.')
+                if config['agent'] not in ('claude', 'antigravity') and not agy_acp.is_acp(config):
+                    raise ValueError('Modes are for Claude, Antigravity and direct Codex sessions.')
                 if (config['agent'] == 'antigravity' and config.get('agent_channel') != agy_acp.CHANNEL
                         and body.get('mode') in footer.AGY_MODES):
                     _wait_new_agy_modes(config)  # Before SEND_LOCK: other tabs can send meanwhile.
@@ -7106,7 +7121,7 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 with SEND_LOCK, screen_write(config, body):
                     pane_transition.check(config['id'])
-                    if config['agent'] == 'claude' and agy_acp.is_acp(config):
+                    if config['agent'] in agy_acp.ADAPTED and agy_acp.is_acp(config):
                         if key != 'Escape' or body.get('stop') is not True:
                             self.respond(409, {'error': agy_acp.screen_write_refused(config)})
                             return

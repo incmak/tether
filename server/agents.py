@@ -578,7 +578,10 @@ def bind_codex(connection, entries, run, processes=None, strict=False, *, pane_i
     app-server daemon (0.169), so neither holds a rollout and the folder and time cannot tell them apart. A guess or a
     tie never takes a thread that another pane is bound to; panes that share a guess or a tie all wait (pending) and
     keep the threads as candidates, so Resume does not open one a second time."""
-    codex = sorted((e for e in entries if e['agent'] == 'codex' and 'owner_pid' in e), key=start_key)
+    # A direct tab (codex_acp.py) knows its own thread, and no other pane may take it.
+    direct = {e['thread'] for e in entries if e['agent'] == 'codex' and e.get('agent_channel') == agy_acp.CHANNEL and e.get('thread')}
+    codex = sorted((e for e in entries if e['agent'] == 'codex' and 'owner_pid' in e
+                    and e.get('agent_channel') != agy_acp.CHANNEL), key=start_key)
     if not codex:
         return
     titles = loaded = None
@@ -610,13 +613,13 @@ def bind_codex(connection, entries, run, processes=None, strict=False, *, pane_i
     bound = {}
     for entry in sorted(codex, key=lambda e: (STRENGTH.get(claims[e['id']]['kind'], 9), start_key(e))):
         claim = claims[entry['id']]
-        if claim['kind'] in BOUND and claim['rows'][0][0] not in bound.values():
+        if claim['kind'] in BOUND and claim['rows'][0][0] not in direct | set(bound.values()):
             bound[entry['id']] = claim['rows'][0][0]
 
     def others(pane):
         # Only a pane's own word (an open rollout or its title) rules a thread out for another pane: a startup argument
         # goes stale after /clear while another pane may `/resume` that thread.
-        return {thread for owner, thread in bound.items() if owner != pane and claims[owner]['kind'] in ('open', 'title')}
+        return direct | {thread for owner, thread in bound.items() if owner != pane and claims[owner]['kind'] in ('open', 'title')}
     changed = True
     while changed:  # a promoted tie binds a thread that other ties and guesses must then give up
         changed = False
@@ -645,7 +648,7 @@ def bind_codex(connection, entries, run, processes=None, strict=False, *, pane_i
                    'folders': claims[entry['id']]['folders']}
                   for entry in codex]
     strong = {thread for owner, thread in bound.items() if claims[owner]['kind'] in ('open', 'title')}
-    match_unresolved_codex(connection, unresolved, taken=strong, loaded=loaded)
+    match_unresolved_codex(connection, unresolved, taken=strong | direct, loaded=loaded)
     for item in unresolved:
         if claims[item['id']]['kind'] == 'none' and 'thread' in item:
             claims[item['id']].update(kind='guess', rows=item['candidates'], cwd=item['thread_cwd'])
@@ -955,9 +958,9 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 acp_host_pid is not None
                 and (agent_channel == agy_acp.CHANNEL or acp_host_pid in acp_ready_pids)
             )
-            direct_claude = is_acp_pane and agy_acp.host_agent(acp_host_pid) == 'claude'
-            if direct_claude:
-                owner, agent = None, None  # a `claude` that one of its commands runs is not this tab's agent
+            direct = agy_acp.host_agent(acp_host_pid) if is_acp_pane else None
+            if direct in agy_acp.ADAPTED:
+                owner, agent = None, None  # an agent that one of its commands runs is not this tab's agent
             if agent in ('claude', 'codex'):
                 try:
                     started = process_start(owner)
@@ -1017,7 +1020,19 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 entry['codex_profile'] = codex_provider.pane_profile(owner)  # 'foundry' for `codex -p foundry`; None = the plan
                 # bind_codex (below) chooses the conversation once every pane is known: one pane's evidence can rule out another's guess.
                 entry.update(agent='codex', writable=True, cwd=cwd, owner_pid=owner, process_start=started)
-            elif direct_claude:
+            elif direct == 'codex':
+                entry.update(agent='codex', owner_pid=acp_agy_pid or acp_host_pid, codex_profile=None)
+                try:
+                    entry['process_start'] = process_start(entry['owner_pid'])
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+                entry.update(agy_acp.discover_pane(pane, allowed_pids=tree, agent='codex'))
+                if entry.get('thread'):
+                    # Codex writes the rollout with the first message. Until then the chat is empty.
+                    row = connection.execute('SELECT rollout_path FROM threads WHERE id = ?', (entry['thread'],)).fetchone()
+                    entry.update(codex_binding='open', transcript=row[0] if row and row[0] else str(
+                        HOME / '.codex/sessions/pending' / (entry['thread'] + '.jsonl')))
+            elif direct == 'claude':
                 entry.update(agent='claude', owner_pid=acp_agy_pid or acp_host_pid)
                 try:
                     entry['process_start'] = process_start(entry['owner_pid'])
@@ -1090,7 +1105,7 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                         and entry['pane_named_at'] == (int(named_at) if named_at.isdigit() else 0)):
                     entry.update(agent_name=name, pane_name='')
     for entry in entries:
-        if entry['agent'] == 'codex' and not entry.get('pending_conversation') and names.get(entry['thread']):
+        if entry['agent'] == 'codex' and not entry.get('pending_conversation') and names.get(entry.get('thread')):
             entry['agent_name'], entry['agent_named_at'] = names[entry['thread']]
     for entry in entries:
         # The newest name wins: a /rename in the agent replaces an older Tether name, and a later Tether name replaces it again.

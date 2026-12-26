@@ -237,6 +237,9 @@ export function SessionActions({ api, session, tabCount, pane, pinned, archived,
   </dialog>
 }
 
+/** tab-channel's answer when the person must decide. Nothing changed; the same request with confirmed: token switches once. */
+interface SwitchAsk { status: 'confirm'; reasons: string[]; token: string; changed?: boolean }
+
 export function PaneActions({ api, session, tabCount, archived, pane, panes, at, place, targets, onArchive, onFork, onDone, onClose, color, onColor, mainModel, startClose = false, onRemoveRecent, onSelect, tabFit, tabMoves, drafts, onNotice }: {
   mainModel?: MainModel
   startClose?: boolean  // the × on a tab opens this sheet at the close question; Cancel then closes the sheet
@@ -250,10 +253,12 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
   api: Api; session: Session | undefined; tabCount: number; archived: boolean; pane: Pane; panes: Pane[]; at?: Anchor; place?: Place; targets: Session[]; onArchive: () => void; onFork?: () => void; onDone: (newPane?: string, direction?: 'right' | 'down') => void; onClose: () => void
 }) {
   const words = useWords()
-  const [mode, setMode] = useState<'menu' | 'rename' | 'icon' | 'close' | 'move' | 'review' | 'coordinator' | 'group' | 'new-group' | 'task-move'>(startClose ? 'close' : 'menu')
+  const [mode, setMode] = useState<'menu' | 'rename' | 'icon' | 'close' | 'move' | 'review' | 'coordinator' | 'group' | 'new-group' | 'task-move' | 'direct'>(startClose ? 'close' : 'menu')
   // The chat the Coordinator picker opened for, and the menu item that gets focus back after Back.
   const [coordinatorThread, setCoordinatorThread] = useState<string | null>(null)
   const [backFrom, setBackFrom] = useState<'coordinator' | null>(null)
+  // The server's question when it cannot rule out hidden work in a Codex tab (server/restart_tab.py).
+  const [switchAsk, setSwitchAsk] = useState<SwitchAsk | null>(null)
   const [name, setName] = useState(pane.pane_name ?? '')
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
@@ -266,7 +271,7 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
   const last = tabCount <= 1
   // A sleeping tab (sleep.ts) has no running agent: only Wake and the tab's own place and name apply.
   const asleep = !!initialPane.sleeping
-  // A direct tab has no terminal screen. It cannot sleep, and Claude can move back to the terminal.
+  // A direct tab has no terminal screen. It cannot sleep, and Claude and Codex can move back to the terminal.
   const direct = initialPane.agent_channel === 'acp'
   async function run(action: () => Promise<string | undefined>, direction?: 'right' | 'down') {
     setPending(true); setError('')
@@ -277,6 +282,16 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
     setPending(true); setError('')
     try { const saved = await api<{ note?: string }>('pane-name', { pane: pane.id, name, thread: pane.thread, holdEpoch: pane.holdEpoch }); if (saved.note) setError(`Saved in Tether. ${saved.note}`); else onDone(undefined) }
     catch (failure) { setError(errorText(failure)) } finally { setPending(false) }
+  }
+  async function switchChannel(confirmed?: string) {
+    setPending(true); setError('')
+    try {
+      const result = await api<{ status?: undefined; warning?: string } | SwitchAsk>('tab-channel', { pane: initialPane.id, thread: initialPane.thread,
+        channel: direct ? 'tui' : 'acp', ...(confirmed ? { confirmed } : {}) }, undefined, undefined, TAB_START_TIMEOUT)
+      if (result.status === 'confirm') { setSwitchAsk(result); setMode('direct'); return }
+      if (result.warning) onNotice?.(result.warning)
+      onDone(undefined)
+    } catch (failure) { setError(errorText(failure)) } finally { setPending(false) }
   }
   const split = (direction: 'right' | 'down') => run(async () => (await api<{ pane: string }>('split', { session: pane.id, direction })).pane, direction)
   const title = [paneTitle(pane), shownIndex(pane)].filter(Boolean).join(' · ')
@@ -322,6 +337,16 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
             <button type="button" className="danger" disabled={pending} onClick={() => void run(async () => { await closeTab(api, initialPane); return undefined })}>{pending ? 'Closing…' : `Close ${words.pane}`}</button>
           </div>
         </div>
+      : mode === 'direct' && switchAsk
+      ? <div className="confirm-box" role="alertdialog" aria-labelledby="direct-title" aria-describedby="direct-reasons direct-warning">
+          <p id="direct-title"><strong>Switch without a full check?</strong>{switchAsk.changed && ' Tether checked the tab again. Read the reasons again.'}</p>
+          <ul id="direct-reasons" className="undo-effects">{switchAsk.reasons.map(line => <li key={line}>{line}</li>)}</ul>
+          <p id="direct-warning" className="restart-warning">If a temporary side chat, a reviewer or a script still runs in this tab, the switch ends it.</p>
+          <div className="sheet-buttons">
+            <button type="button" className="secondary" autoFocus disabled={pending} onClick={() => { setError(''); setMode('menu') }}>Cancel</button>
+            <button type="button" className="danger" disabled={pending} onClick={() => void switchChannel(switchAsk.token)}>{pending ? 'Switching…' : 'Switch anyway'}</button>
+          </div>
+        </div>
       : <div className="action-list">
           {onColor && <ColorRow value={color} disabled={pending} onChange={onColor} />}
           <button disabled={pending} onClick={() => setMode('rename')}><Pencil size={18} />Rename {words.pane}</button>
@@ -349,11 +374,7 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
           {asleep
             ? <button disabled={pending} onClick={() => void run(async () => { const woke = await wakeTab(api, initialPane); const text = wakeNotice(woke, agentNames[initialPane.sleeping!.agent]); if (text) onNotice?.(text); return undefined })}><Sunrise size={18} />{pending ? 'Waking…' : `Wake ${words.pane}`}<small>{agentNames[initialPane.sleeping!.agent]}</small></button>
             : (pane.agent === 'claude' || pane.agent === 'codex') && !direct && <button disabled={pending} onClick={() => void run(async () => { const veto = localSleepVeto(initialPane, drafts); if (veto) throw new Error(veto); const text = sleepNotice(await sleepTab(api, initialPane)); if (text) onNotice?.(text); return undefined })}><Moon size={18} />{pending ? 'Putting to sleep…' : `Sleep ${words.pane}`}<small>frees memory</small></button>}
-          {!asleep && pane.agent === 'claude' && (direct || pane.can_direct) && <button disabled={pending || !initialPane.thread} onClick={() => void run(async () => {
-            const result = await api<{ warning?: string }>('tab-channel', { pane: initialPane.id, thread: initialPane.thread, channel: direct ? 'tui' : 'acp' }, undefined, undefined, TAB_START_TIMEOUT)
-            if (result.warning) onNotice?.(result.warning)
-            return undefined
-          })}>{direct ? <SquareTerminal size={18} /> : <Cable size={18} />}{direct ? 'Switch to terminal' : 'Switch to direct'}<small>{direct ? 'on: direct' : 'pilot'}</small></button>}
+          {!asleep && (pane.agent === 'claude' || pane.agent === 'codex') && (direct || pane.can_direct) && <button disabled={pending || !initialPane.thread} onClick={() => void switchChannel()}>{direct ? <SquareTerminal size={18} /> : <Cable size={18} />}{direct ? 'Switch to terminal' : 'Switch to direct'}<small>{direct ? 'on: direct' : 'pilot'}</small></button>}
           {!asleep && !direct && (pane.agent === 'claude' || pane.agent === 'codex') && <button disabled={pending} aria-pressed={!!initialPane.keep_awake} onClick={() => void run(async () => { await keepAwake(api, initialPane, !initialPane.keep_awake); return undefined })}><Sun size={18} />Keep awake<small>{initialPane.keep_awake ? 'on: never sleeps' : 'off'}</small></button>}
           <button disabled={pending} onClick={() => { onArchive(); onClose() }}>{archived ? <ArchiveRestore size={18} /> : <Archive size={18} />}{archived ? 'Restore' : 'Archive'} {words.pane}</button>
           <button className="danger-item" disabled={pending} onClick={() => setMode('close')}><Trash2 size={18} />Close {words.pane}{words.tmux && <kbd>Ctrl-b x</kbd>}</button>
