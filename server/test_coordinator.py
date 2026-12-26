@@ -2470,8 +2470,11 @@ class BrowserRoleRoute(unittest.TestCase):
 
     def test_session_row_exposes_the_active_mode(self):
         entry = self.world.entries[1]
+        # A status that another module cached for this pane id makes cached_status ask the quiet-pane reader,
+        # which lists the real tmux windows (B1792).
         with patch.object(self.server, 'shared_status', self.world.status), \
-                patch.object(self.server, 'tab_folder', return_value='/'):
+                patch.object(self.server, 'tab_folder', return_value='/'), \
+                patch.dict(self.server.STATUS_CACHE, clear=True):
             self.assertIsNone(self.server.session_row(entry).get('coordinator'))
             for mode in ('all', 'needs', 'off'):
                 with self.subTest(mode=mode):

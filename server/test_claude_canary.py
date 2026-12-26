@@ -93,6 +93,8 @@ class World:
                 running = canary._read(canary._store() / 'state.json')['running']
                 assert running['session'] == self.session and running['work'] == str(self.work)
                 assert 'pane' not in running
+                # Detached sessions start at 80 columns unless the canary sizes them (B1752).
+                assert words[words.index('-x'):words.index('-x') + 4] == ['-x', '120', '-y', '40']
                 out = f'{PANE}|{self.pane_pids[PANE]}|{self.server_pid}'
                 assert words[words.index(';'):] == [';', 'set-option', '-p', '-t', f'={self.session}:',
                                                     '@tether_canary', self.session]
@@ -420,6 +422,8 @@ class World:
                 raise canary.ApiError(path, 400, error='Invalid choice.')
             if self.fail == 'answer transport':
                 raise canary.ApiError(path, 400, error=canary.TRANSPORT_ERROR)
+            if self.fail == 'answer unavailable':
+                raise canary.ApiError(path, 503, error='Tether could not check this request. Try again.')
             if self.fail == 'answer status':
                 return {'status': 'handoff'}
             self.transcript('user', dict(type='tool_result', tool_use_id=self.tool_id,
@@ -1266,6 +1270,8 @@ class CanaryTest(unittest.TestCase):
     def test_ask_answer_classifies_api_errors_and_unsubmitted_receipts(self):
         for fail, status, reason in (('answer refused', 'refused', 'ask-answer refused: Invalid choice.'),
                                      ('answer transport', 'inconclusive', '/mobile/api/ask-answer returned HTTP 400'),
+                                     ('answer unavailable', 'inconclusive', '/mobile/api/ask-answer returned HTTP 503: '
+                                      'Tether could not check this request. Try again.'),
                                      ('answer status', 'inconclusive', 'ask-answer did not submit the answer')):
             with self.subTest(fail=fail):
                 result, _ = self.run_canary(bridge=True, fail=fail)
