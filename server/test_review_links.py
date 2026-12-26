@@ -93,6 +93,10 @@ def isolate_notice_monitor(test):
     guard_subprocess(test)
     test.enterContext(patch.object(server.helper_tabs, 'read_panes', return_value={}))
     test.enterContext(patch.object(server, 'listing_watches', return_value={}))
+    # A status that another test cached for the same pane id replaces this test's status. After a second it also
+    # makes the quiet-pane reader list the tmux windows (B1792).
+    test.enterContext(patch.dict(server.STATUS_CACHE, clear=True))
+    test.enterContext(patch.object(server.quiet_frames.FRAMES, 'run', return_value=None))
     # Keep the monitor loop real. Other observers can read or write panes,
     # start background jobs, or change shared state between tests.
     for observer in (
