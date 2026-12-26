@@ -72,6 +72,11 @@ class Catalog(unittest.TestCase):
         self.which.return_value = None
         self.assertLess(*[[row['slug'] for row in catalog.claude()['models']].index(slug)
                           for slug in ('claude-opus-5-6', 'claude-opus-5-5')])
+        import autonomy
+        for alias, name in (('opus', 'Opus 5.6'), ('sonnet', 'Sonnet 5.6'), ('claude-opus-5-5', 'Opus 5.5')):
+            with self.subTest(alias=alias):
+                self.assertEqual(autonomy.advisor_label({'agent': 'claude', 'model': alias, 'effort': 'high'}),
+                                 f'Claude, {name}, high effort')
 
     def test_top_is_first_present_family(self):
         self.binary.write_bytes(b'claude-opus-6 claude-haiku-7-2')
