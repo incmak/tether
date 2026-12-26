@@ -4661,6 +4661,12 @@ CODEX_STREAMING = re.compile(r'^  (?:(← for agents|tab to queue(?: message)?) 
 CODEX_GOAL = re.compile(rf'^(  \S.*?)? +{_GOAL_LABEL}(?: · {_STREAM_CONTEXT})?'
                         r'(?: · ⚠ (\d+)( warnings? · f2 to view| · f2)?)?$')
 
+# The whole row of a draft with the short queue hint and no interrupt key: alone, with the warnings, or with the Plan
+# mode label. Codex shortens the hint when the row is too narrow (Hints::fit in passive_hints.rs; fixtures
+# codex_*_plan_streaming/; B1817).
+CODEX_SHORT_QUEUE = re.compile(rf'^  tab to queue(?: +Plan mode(?: · {_STREAM_CONTEXT})?(?: · ⚠ (\d+)(?: · f2)?)?'
+                               r'| +⚠ (\d+)(?: · f2)?)?$')
+
 
 def codex_without_interrupt(row):
     """The hint row without the interrupt key that Codex shows there while it streams text: the row it draws while a tool
@@ -4688,15 +4694,17 @@ def codex_without_context(row):
 
 
 def codex_without_goal(row):
-    """The hint row without its goal label and the context, as Codex draws it with no goal. Beside a label, a narrow row
-    shortens the warnings and the queue hint. A label with no key on the row stays: an open popup or a disabled
-    composer leaves the same row (_codex_narrow_goal, _codex_blank_hint). The idle guards must refuse every label."""
+    """The hint row without its goal label and the context, as Codex draws it with no goal, and with the full queue hint
+    in place of the short one. Beside a label, a narrow row shortens the warnings and the queue hint. A label with no
+    key on the row stays: an open popup or a disabled composer leaves the same row (_codex_narrow_goal,
+    _codex_blank_hint). The idle guards must refuse every label."""
     found = CODEX_GOAL.match(row)
     if found and (found[1] or found[3]):
         row = (found[1] or '  ← for agents') + (f'  ⚠ {found[2]} · f2' if found[2] else '')
     # A long label and the short queue hint do not fit together: Codex drops the label and keeps the short hint.
-    if found := re.match(r'  tab to queue(?: +⚠ (\d+)(?: · f2)?)?$', row):
-        row = '  tab to queue message' + (f'  ⚠ {found[1]} · f2' if found[1] else '')
+    if found := CODEX_SHORT_QUEUE.match(row):
+        count = found[1] or found[2]
+        row = '  tab to queue message' + (f'  ⚠ {count} · f2' if count else '')
     return row
 
 
