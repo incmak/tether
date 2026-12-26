@@ -396,8 +396,8 @@ def _start_request(body, caller):
     if channel is not None:
         if channel not in ('tui', 'acp'):
             raise ValueError('Choose tui or acp for --channel.')
-        if channel == 'acp' and request['agent'] != 'antigravity':
-            raise ValueError('--channel acp is only supported with --agent antigravity.')
+        if channel == 'acp' and request['agent'] == 'codex':
+            raise ValueError('--channel acp is only supported with --agent claude or antigravity.')
         request['channel'] = channel
     return request
 
@@ -492,7 +492,7 @@ def _reuse_test_tab(handler, body, caller, entries, *, run, status, send, last_r
             continue
         if entry['agent'] == 'antigravity' and entry.get('agy_credential') != expected_agy:
             continue
-        if entry['agent'] == 'antigravity' and (entry.get('agent_channel') == 'acp') != (request.get('channel') == 'acp'):
+        if (entry.get('agent_channel') == 'acp') != (request.get('channel') == 'acp'):
             continue
         thread = helper_tabs.verified_thread(entry)
         if thread is None:
@@ -686,11 +686,11 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
         made = worktrees.from_body(body, body.get('cwd', directory))
         with lock, worktrees.keeping(made):
             acp_deadline = None
-            if request['agent'] == 'antigravity' and request.get('channel') == 'acp':
+            if request.get('channel') == 'acp':
                 import agy_acp
                 acp_deadline = arrived + agy_acp.START_WORKTREE_TOTAL_TIMEOUT
                 if acp_deadline - time.monotonic() <= 0:
-                    raise agy_acp.HostError('Antigravity ACP start timed out waiting for the write lock.')
+                    raise agy_acp.HostError(f'{agy_acp.start_name(request["agent"])} start timed out waiting for the write lock.')
             fresh = sessions()
             caller = delegate.validate(request, fresh)
             launch_info = {}
@@ -741,11 +741,11 @@ def _serve(handler, body, *, sessions, folder, snapshot, last_reply, run, lock, 
             request = _start_request(body, caller)
             delegate.validate(request, entries)
             acp_deadline = None
-            if request['agent'] == 'antigravity' and request.get('channel') == 'acp':
+            if request.get('channel') == 'acp':
                 import agy_acp
                 acp_deadline = arrived + agy_acp.START_TOTAL_TIMEOUT
                 if acp_deadline - time.monotonic() <= 0:
-                    raise agy_acp.HostError('Antigravity ACP start timed out waiting for the write lock.')
+                    raise agy_acp.HostError(f'{agy_acp.start_name(request["agent"])} start timed out waiting for the write lock.')
             if 'cwd' in body and (not isinstance(body['cwd'], str) or not os.path.isabs(body['cwd'])
                                   or not os.path.isdir(body['cwd'])):
                 raise ValueError('Choose an absolute path to an existing directory.')  # before a stack is made

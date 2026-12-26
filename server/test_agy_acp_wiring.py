@@ -494,8 +494,9 @@ class FullAutoAndCliTests(unittest.TestCase):
         self.assertEqual(body['channel'], 'acp')
         default_body = agent_tab_cli.arguments(['start', '--agent', 'antigravity', 'Check status'])
         self.assertNotIn('channel', default_body)
+        self.assertEqual(agent_tab_cli.arguments(['start', '--agent', 'claude', '--channel', 'acp', 'Hi'])['channel'], 'acp')
         with self.assertRaises(ValueError):
-            agent_tab_cli.arguments(['start', '--agent', 'claude', '--channel', 'acp', 'Check status'])
+            agent_tab_cli.arguments(['start', '--agent', 'codex', '--channel', 'acp', 'Check status'])
 
     def test_test_mark_separates_acp_from_tui(self):
         acp_mark = agent_tabs._test_mark({'agent': 'antigravity', 'channel': 'acp'}, {})
@@ -1014,7 +1015,7 @@ class ServerHttpRouteTests(unittest.TestCase):
             'session': '%42', 'thread': self.host.session_id, 'key': 'Enter',
         })
         self.assertEqual(status, 409)
-        self.assertIn('ACP', payload['error'])
+        self.assertIn('direct connection', payload['error'])
 
         # Mode switch via /mobile/api/mode goes to host socket
         status, payload = self._post('/mobile/api/mode', {

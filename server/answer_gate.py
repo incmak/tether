@@ -99,7 +99,7 @@ POST_ROUTES = {
                    'reset check the caller in code',
             'message', 'broadcast', 'input-draft'),
     **_rows(AGENT, 'starts, moves, names or closes tabs, which agents also do through agent-tab',
-            'start', 'session', 'split', 'fork', 'continue', 'continue-preview', 'delegate', 'resume', 'restart-tab',
+            'start', 'session', 'split', 'fork', 'continue', 'continue-preview', 'delegate', 'resume', 'restart-tab', 'tab-channel',
             'sleep', 'tmux-sessions', 'merge', 'side-shell', 'side-shell/end', 'rename', 'pane-name', 'pane-icon',
             'pane-icon/draw', 'quick-tab/start', 'quick-tab/move', 'quick-tab/route', 'task-tree/close',
             'task-tree/move', 'suggest-groups', 'suggest-name', 'tab-brief', 'task-models', 'groups/create',

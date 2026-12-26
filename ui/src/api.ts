@@ -100,7 +100,8 @@ export interface Pane {
   agy_mode?: 'auto' | 'accept-edits' | 'plan' | 'default'  // Antigravity active or launch mode (B1285)
   agy_launch_notice?: string  // Antigravity Default-mode fallback (B1311), sandbox failure alert (B1514), or quiet unchecked notice (B1523)
   agy_credential?: 'vertex' | 'gemini-key' | null  // Antigravity credential route from the live process
-  agent_channel?: 'acp' | 'tui'  // Antigravity structured ACP channel (B1363)
+  agent_channel?: 'acp' | 'tui'  // acp: a direct connection without a terminal screen (Antigravity B1363, Claude B1774)
+  can_direct?: boolean  // a terminal Claude tab that this server can switch to a direct connection
   acp_note?: string  // Antigravity ACP file-edit behavior notice (B1363)
   since?: number | null
   finished?: number | null

@@ -69,6 +69,7 @@ EXEMPT_ROUTES = {
     'fork': 'Launches a new shell pane.',
     'delegate': 'Launches from a shell. Later text delivery uses class B.',
     'restart-tab': 'Launches after shell respawn.',
+    'tab-channel': 'Launches after shell respawn.',
     'continue': 'Launches in a new shell. Follow-up delivery uses class B.',
     'login/start': 'Creates a dedicated auth process on its own socket.',
     'pane_view': 'The interactive terminal fallback.',

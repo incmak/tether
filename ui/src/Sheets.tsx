@@ -2,8 +2,9 @@ import { TaskClose } from './TaskClose'
 import { canMoveInto, doneByLabel, moveIntoTask, taskChildren } from './taskTree'
 import { Bone, Skeleton } from './Skeleton'
 import { useWords, count } from './words'
+import { TAB_START_TIMEOUT } from './backlogSend'
 import { useEffect, useState } from 'react'
-import { FolderInput, Eye, Archive, ListChecks, ArchiveRestore, ArrowDown, ArrowLeft, ArrowRight, BookMarked, ArrowUp, Bell, Check, Columns2, GitFork, Layers, LayoutDashboard, Merge, ArrowRightLeft, Moon, Plus, PanelBottom, PanelRight, PenTool, Pencil, Pin, PinOff, Shapes, Rows2, Square, Sun, Sunrise, Trash2, Network, X } from 'lucide-react'
+import { Cable, SquareTerminal, FolderInput, Eye, Archive, ListChecks, ArchiveRestore, ArrowDown, ArrowLeft, ArrowRight, BookMarked, ArrowUp, Bell, Check, Columns2, GitFork, Layers, LayoutDashboard, Merge, ArrowRightLeft, Moon, Plus, PanelBottom, PanelRight, PenTool, Pencil, Pin, PinOff, Shapes, Rows2, Square, Sun, Sunrise, Trash2, Network, X } from 'lucide-react'
 import { ColorRow, GroupPicker } from './Organize'
 import type { SessionGroup, TagColor } from './Organize'
 import { ReviewLinkPicker } from './ReviewLinks'
@@ -265,6 +266,8 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
   const last = tabCount <= 1
   // A sleeping tab (sleep.ts) has no running agent: only Wake and the tab's own place and name apply.
   const asleep = !!initialPane.sleeping
+  // A direct tab has no terminal screen. It cannot sleep, and Claude can move back to the terminal.
+  const direct = initialPane.agent_channel === 'acp'
   async function run(action: () => Promise<string | undefined>, direction?: 'right' | 'down') {
     setPending(true); setError('')
     try { onDone(await action(), direction) } catch (failure) { setError(errorText(failure)) } finally { setPending(false) }
@@ -345,8 +348,13 @@ export function PaneActions({ api, session, tabCount, archived, pane, panes, at,
           {onSelect && <button disabled={pending} onClick={() => { onSelect(); onClose() }}><ListChecks size={18} />Select {words.panes}</button>}
           {asleep
             ? <button disabled={pending} onClick={() => void run(async () => { const woke = await wakeTab(api, initialPane); const text = wakeNotice(woke, agentNames[initialPane.sleeping!.agent]); if (text) onNotice?.(text); return undefined })}><Sunrise size={18} />{pending ? 'Waking…' : `Wake ${words.pane}`}<small>{agentNames[initialPane.sleeping!.agent]}</small></button>
-            : (pane.agent === 'claude' || pane.agent === 'codex') && <button disabled={pending} onClick={() => void run(async () => { const veto = localSleepVeto(initialPane, drafts); if (veto) throw new Error(veto); const text = sleepNotice(await sleepTab(api, initialPane)); if (text) onNotice?.(text); return undefined })}><Moon size={18} />{pending ? 'Putting to sleep…' : `Sleep ${words.pane}`}<small>frees memory</small></button>}
-          {!asleep && (pane.agent === 'claude' || pane.agent === 'codex') && <button disabled={pending} aria-pressed={!!initialPane.keep_awake} onClick={() => void run(async () => { await keepAwake(api, initialPane, !initialPane.keep_awake); return undefined })}><Sun size={18} />Keep awake<small>{initialPane.keep_awake ? 'on: never sleeps' : 'off'}</small></button>}
+            : (pane.agent === 'claude' || pane.agent === 'codex') && !direct && <button disabled={pending} onClick={() => void run(async () => { const veto = localSleepVeto(initialPane, drafts); if (veto) throw new Error(veto); const text = sleepNotice(await sleepTab(api, initialPane)); if (text) onNotice?.(text); return undefined })}><Moon size={18} />{pending ? 'Putting to sleep…' : `Sleep ${words.pane}`}<small>frees memory</small></button>}
+          {!asleep && pane.agent === 'claude' && (direct || pane.can_direct) && <button disabled={pending || !initialPane.thread} onClick={() => void run(async () => {
+            const result = await api<{ warning?: string }>('tab-channel', { pane: initialPane.id, thread: initialPane.thread, channel: direct ? 'tui' : 'acp' }, undefined, undefined, TAB_START_TIMEOUT)
+            if (result.warning) onNotice?.(result.warning)
+            return undefined
+          })}>{direct ? <SquareTerminal size={18} /> : <Cable size={18} />}{direct ? 'Switch to terminal' : 'Switch to direct'}<small>{direct ? 'on: direct' : 'pilot'}</small></button>}
+          {!asleep && !direct && (pane.agent === 'claude' || pane.agent === 'codex') && <button disabled={pending} aria-pressed={!!initialPane.keep_awake} onClick={() => void run(async () => { await keepAwake(api, initialPane, !initialPane.keep_awake); return undefined })}><Sun size={18} />Keep awake<small>{initialPane.keep_awake ? 'on: never sleeps' : 'off'}</small></button>}
           <button disabled={pending} onClick={() => { onArchive(); onClose() }}>{archived ? <ArchiveRestore size={18} /> : <Archive size={18} />}{archived ? 'Restore' : 'Archive'} {words.pane}</button>
           <button className="danger-item" disabled={pending} onClick={() => setMode('close')}><Trash2 size={18} />Close {words.pane}{words.tmux && <kbd>Ctrl-b x</kbd>}</button>
           {tabFit && <><hr /><div role="menu" aria-label="Tab fit"><TabFitMenu fit={tabFit.fit} onFit={fit => { tabFit.onFit(fit); onClose() }} /></div></>}

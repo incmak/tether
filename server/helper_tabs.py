@@ -98,7 +98,7 @@ def verified_thread(entry):
     if entry is None:
         return None
     agent = entry.get('agent')
-    if agent == 'claude' and not entry.get('registry'):
+    if agent == 'claude' and not entry.get('registry') and entry.get('agent_channel') != 'acp':
         return None
     if agent == 'codex' and (entry.get('codex_binding') not in BOUND or entry.get('codex_unresolved')):
         return None

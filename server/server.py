@@ -44,6 +44,7 @@ import parser_store
 import procinfo
 import antigravity
 import agy_acp
+import claude_acp
 import agy_sandbox_watch
 import antigravity_accounts
 import antigravity_models
@@ -1136,7 +1137,7 @@ def _listed_models(config, *, refresh=False):
     result = model_picker.listed_options(config, model, effort, tab_folder(config), refresh)
     if config['agent'] == 'claude':
         efforts = next((row['efforts'] for row in result['models'] if row['current']), None)
-        result['ultracode'] = {'supported': False} if ultracode.refusal(config, efforts) else ultracode.state(config, lambda: capture(config))
+        result['ultracode'] = {'supported': False} if agy_acp.is_acp(config) or ultracode.refusal(config, efforts) else ultracode.state(config, lambda: capture(config))
     return result
 
 
@@ -1146,7 +1147,7 @@ def _set_ultracode(config, body):
     on = body['ultracode']
     if config['agent'] != 'claude' or not isinstance(on, bool):
         raise ValueError('Ultracode is on or off, for Claude only.')
-    if why := ultracode.refusal(config):
+    if why := agy_acp.SCREEN_WRITE_REFUSED if agy_acp.is_acp(config) else ultracode.refusal(config):
         raise RuntimeError(why)
     unproven = None
     with SEND_LOCK, screen_write(config, body):
@@ -1658,9 +1659,12 @@ def watch_auto_resume():
     )
 
 
+# These press keys on Claude's screen. A direct Claude tab has no such screen, so they are refused there.
+CLAUDE_SCREEN_WRITES = frozenset(f'/mobile/api/{name}' for name in (
+    'subagent-stop', 'dialog', 'pick', 'type', 'unqueue', 'clear-draft'))
 # Writes that add, remove or rename tmux panes or sessions. After one succeeds, the next list must come from tmux,
 # so a page that refreshes right away sees the new pane (or no longer sees the closed one).
-TMUX_WRITES = {sleep_tabs.PATH, coordinator.PATH, quick_tab.START_PATH, quick_tab.MOVE_PATH, '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue', '/mobile/api/review-link', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/shell', '/mobile/api/session',
+TMUX_WRITES = {sleep_tabs.PATH, coordinator.PATH, quick_tab.START_PATH, quick_tab.MOVE_PATH, '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue', '/mobile/api/review-link', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/tab-channel', '/mobile/api/shell', '/mobile/api/session',
                '/mobile/api/tmux-sessions', '/mobile/api/rename', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/side-shell',
                '/mobile/api/side-shell/end', '/mobile/api/start', '/mobile/api/merge', '/mobile/api/auto-resume', '/mobile/api/review-stalled', undo_api.PATH} | groups_api.WRITES | task_tree_api.WRITES
 
@@ -1935,8 +1939,7 @@ def session_row(entry):
                              is_acp=entry.get('agent_channel') == agy_acp.CHANNEL)
                          if entry.get('agent') == 'antigravity' else None)
     return dict({key: entry.get(key) for key in ('id', 'tmux_session', 'label', 'agent', 'thread', 'writable', 'pane_name', 'tmux_pane_name', 'pane_icon', 'agent_name', 'codex_profile', 'worktree', 'group', 'role')},
-                **({'agent_channel': entry['agent_channel'], 'acp_note': entry.get('acp_note') or agy_acp.FILE_EDITS_LABEL}
-                   if entry.get('agent_channel') == agy_acp.CHANNEL else {}),
+                **agy_acp.row_fields(entry),
                 **({'agy_mode': agy_mode} if agy_mode else {}),
                 **({'agy_launch_notice': agy_launch_notice} if agy_launch_notice else {}),
                 **({'agy_credential': entry['agy_credential']} if entry.get('agent') == 'antigravity' and entry.get('agy_credential') else {}),
@@ -2884,10 +2887,12 @@ def codex_footer(config, metrics):
 def snapshot(config=None):
     config = config or settings()
     if config.get('agent') == 'claude':
-        terminal_replies.capture_banner(config, lambda entry: capture_screen(entry, 2000))  # the banner scrolls away in a long session
+        if not agy_acp.is_acp(config):
+            terminal_replies.capture_banner(config, lambda entry: capture_screen(entry, 2000))  # the banner scrolls away in a long session
         data = claude_snapshot(config, display_text)
         data = dict(data, messages=terminal_replies.merge(config, data['messages']))
-        return dict(data, thread=config['thread'], agent='claude', writable=config['writable'], session=config['id'])
+        return dict(data, thread=config['thread'], agent='claude', writable=config['writable'], session=config['id'],
+                    **agy_acp.row_fields(config))
     if config.get('agent') == 'antigravity' and config.get('transcript'):
         if config.get('agy_credential') != antigravity_provider.VERTEX and config.get('agent_channel') != agy_acp.CHANNEL:
             terminal_replies.capture_banner(config, capture)
@@ -2909,8 +2914,7 @@ def snapshot(config=None):
                              if config.get('agent') == 'antigravity' else None)
         return {'messages': [], 'thread': None, 'agent': config['agent'], 'busy': False,
                 'writable': False, 'session': config['id'], 'usage': metrics,
-                **({'agent_channel': config['agent_channel'], 'acp_note': config.get('acp_note') or agy_acp.FILE_EDITS_LABEL}
-                   if config.get('agent_channel') == agy_acp.CHANNEL else {}),
+                **agy_acp.row_fields(config),
                 **({'mode': mode} if mode else {}),
                 **({'agy_launch_notice': agy_launch_notice} if agy_launch_notice else {}),
                 'unsupported': ('Multiple Codex sessions share this directory; their conversation mapping is ambiguous. Use Termius until each is mapped explicitly.'
@@ -3707,7 +3711,7 @@ def review_send(config, message, state=None, *, receipt=False, held=False, ready
         def prepare_draft():
             nonlocal stashed
             review_links.clear_unsent_request(config, message)
-            if config.get('agent') == 'claude':
+            if config.get('agent') == 'claude' and not agy_acp.is_acp(config):
                 stashed = stash_quiet_draft(config)
                 if stashed is not None:
                     options['expected_restore'] = stashed
@@ -4213,7 +4217,7 @@ def chat_payload(config, shell_mode=False, limit=DEFAULT_WINDOW, preview=False):
     if result.get('writable') and result.get('agent') != 'shell' and owner and started:
         # The placeholder also identifies this process after its first thread id arrives.
         result['pending_thread'] = agents.pending_thread(owner, started)
-    if config['agent'] == 'claude' and state['state'] == 'Working':
+    if config['agent'] == 'claude' and state['state'] == 'Working' and not agy_acp.is_acp(config):
         text = None
         try:
             screen, width = reply_preview.sample(config)
@@ -4758,7 +4762,8 @@ class Handler(BaseHTTPRequestHandler):
                         if config.get('sleeping'):
                             latest = None
                         else:
-                            latest = reply_preview.sample(config)[0] if preview and working and config['agent'] == 'claude' else capture(config)
+                            sampler = preview and working and config['agent'] == 'claude' and not agy_acp.is_acp(config)
+                            latest = reply_preview.sample(config)[0] if sampler else capture(config)
                         screen_changed, screen, sampled = latest != screen, latest, now
                     if current != signature or screen_changed or now - full >= 5:
                         signature, full = current, now
@@ -5247,12 +5252,12 @@ class Handler(BaseHTTPRequestHandler):
                 epoch = ask_bridge.pending.sample_epoch(config) if pane is not None else None
                 screen_read_at = time.time()  # before capture: hooks during the read still win
                 stamp = screen_stamp(config) if pane is not None else None
-                screen = capture(config, styled=True) if config['agent'] == 'claude' else ''
-                result = footer.parse(screen) if config['agent'] == 'claude' else {}
+                direct = agy_acp.is_acp(config)
+                screen = capture(config, styled=True) if config['agent'] == 'claude' and not direct else ''
+                result = (agy_acp.footer_info(config) if direct
+                          else footer.parse(screen) if config['agent'] == 'claude' else {})
                 if config['agent'] == 'antigravity':
-                    if config.get('agent_channel') == agy_acp.CHANNEL:
-                        result = agy_acp.footer_info(config)
-                    else:
+                    if not direct:
                         mode = None
                         if config.get('writable'):
                             try:
@@ -5716,7 +5721,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if self.path != host_actions.PATH and self.path not in task_tree_api.WRITES and not backgrounds.handles(self.path) and self.path not in (sleep_tabs.PATH, factory_history.PATH, '/mobile/api/update', '/mobile/api/history/hide', '/mobile/api/file-check', '/mobile/api/preview', '/mobile/api/dev-preview', '/mobile/api/dev-preview/release', '/mobile/api/dev-preview/stop', ask_bridge.ANSWER_PATH, '/mobile/api/message', '/mobile/api/broadcast', '/mobile/api/approval', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/prompt-action', '/mobile/api/start', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/key', '/mobile/api/dialog', '/mobile/api/clear-draft', '/mobile/api/unqueue', '/mobile/api/mode', '/mobile/api/type',
-                         '/mobile/api/input-draft', '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not roles.handles(self.path) and not agent_catalog.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not optimizations.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not saved_layouts.handles(self.path) and not friday_think.handles(self.path) and not watches.handles(self.path) and not outcomes_api.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not urgent_call_api.handles(self.path) and not command_history.handles(self.path) and not factory_goals.handles(self.path) and not approval_rules.handles(self.path) and not command_router.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH, write_auth.RECORD_PATH):
+                         '/mobile/api/input-draft', '/mobile/api/push/subscribe', '/mobile/api/push/unsubscribe', '/mobile/api/push/test', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/shortcuts', '/mobile/api/prefs', '/mobile/api/codex-provider', antigravity_provider.PATH, '/mobile/api/task-models', '/mobile/api/model-options', '/mobile/api/model', '/mobile/api/subagent-stop', '/mobile/api/rename', '/mobile/api/merge', suggest_groups.PATH, *quick_tab.PATHS, suggest_names.PATH, '/mobile/api/shell', '/mobile/api/upload', '/mobile/api/transcribe', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/tab-channel', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') and not browser_api.handles(self.path) and not projects_api.handles(self.path) and not work_api.handles(self.path) and not groups_api.handles(self.path) and not codex_level.handles(self.path) and not roles.handles(self.path) and not agent_catalog.handles(self.path) and not commit_gate.handles(self.path) and not claude_advisor.handles(self.path) and not optimizations.handles(self.path) and not auto_merge.handles(self.path) and not app_identity.handles(self.path) and not codex_trust.handles(self.path) and not autonomy.handles(self.path) and not approval.handles(self.path) and not custom_layouts.handles(self.path) and not tts.handles(self.path) and not voice_log.handles(self.path) and not friday_proxy.handles(self.path) and not live_mode.handles(self.path) and not attention.handles(self.path) and not reminders.handles(self.path) and not saved_layouts.handles(self.path) and not friday_think.handles(self.path) and not watches.handles(self.path) and not outcomes_api.handles(self.path) and not friday_notes.handles(self.path) and not task_sources.handles(self.path) and not activity_time.handles(self.path) and not ui_usage.handles(self.path) and not feedback.handles(self.path) and not undo_api.handles(self.path) and not upkeep_api.handles(self.path) and not urgent_call_api.handles(self.path) and not command_history.handles(self.path) and not factory_goals.handles(self.path) and not approval_rules.handles(self.path) and not command_router.handles(self.path) and self.path not in (coordinator.PATH, op_log.DISCARD_PATH, write_auth.RECORD_PATH):
             self.respond(404, {'error': 'Not found'})
             return
         # Reject unauthenticated and cross-origin submissions.
@@ -5854,7 +5859,8 @@ class Handler(BaseHTTPRequestHandler):
             suggest_names.post(self)
             return
         if self.path == '/mobile/api/task-models':
-            self.respond(200, delegate.task_models())
+            # claude_direct: New task offers Claude without a terminal screen.
+            self.respond(200, dict(delegate.task_models(), **({} if claude_acp.refusal() else {'claude_direct': True})))
             return
         if self.path == '/mobile/api/upload':
             self.do_upload()
@@ -6038,7 +6044,7 @@ class Handler(BaseHTTPRequestHandler):
                         resolved = True
                     if target is not None and target.get('agent_channel') == agy_acp.CHANNEL:
                         if agy_acp.is_agent_cli_request(self.headers):
-                            self.respond(403, {'error': 'Only a browser request can answer an Antigravity ACP question.'})
+                            self.respond(403, {'error': f'Only a browser request can answer a question from {agy_acp.agent_name(target)}.'})
                             return
                         _check_tab_write(target, body.get('thread'))
                         if body.get('thread') != target.get('thread'):
@@ -6495,12 +6501,12 @@ class Handler(BaseHTTPRequestHandler):
                 chosen = chat_folder(body['cwd']) if 'cwd' in body else None
                 made = worktrees.from_body(body, folder if folder and os.path.isdir(folder) else str(paths.HOME))
                 acp_deadline = (arrived + (agy_acp.START_WORKTREE_TOTAL_TIMEOUT if made else agy_acp.START_TOTAL_TIMEOUT)
-                                if body.get('agent') == 'antigravity' and body.get('channel') == agy_acp.CHANNEL else None)
+                                if body.get('channel') == agy_acp.CHANNEL else None)
                 # stack: a new stack for the new tab (New stack with a first task). It goes away again when the start fails.
                 stack = None
                 with worktrees.keeping(made), pane_write():
                     if acp_deadline is not None and acp_deadline - time.monotonic() <= 0:
-                        raise agy_acp.HostError('Antigravity ACP start timed out waiting for the write lock.')
+                        raise agy_acp.HostError(f'{agy_acp.start_name(body.get("agent"))} start timed out waiting for the write lock.')
                     if made or generation != SESSIONS_GENERATION[0]:
                         entries = current_sessions()
                         entry = delegate.validate(body, entries)
@@ -6548,6 +6554,17 @@ class Handler(BaseHTTPRequestHandler):
                 with pane_write():
                     new_pane, name = fork_chat(entry, entries, folder if folder and os.path.isdir(folder) else str(paths.HOME))
                 self.respond(201, {'pane': new_pane, 'name': name})
+                return
+            if self.path == '/mobile/api/tab-channel':
+                try:
+                    with pane_write(bind=False):
+                        reply = restart_tab.switch(body, sessions=lambda: discover(settings(), subprocess.run, repair_zoom=False),
+                                                   forget_sessions=forget_sessions, run=subprocess.run)
+                    forget_sessions()
+                except restart_tab.Refused as exc:
+                    self.respond(exc.status, {'error': str(exc)})
+                    return
+                self.respond(200, reply)
                 return
             if self.path == '/mobile/api/restart-tab':
                 # 200 carries either the restart result or {status: 'confirm', reasons, token, changed}.
@@ -6707,7 +6724,7 @@ class Handler(BaseHTTPRequestHandler):
                                 raise RuntimeError('There is terminal input or an unrecognized shell prompt. Clear it before starting an agent.')
                             deadline = arrived + agy_acp.START_READY_TIMEOUT
                             if deadline - time.monotonic() <= 0:
-                                raise agy_acp.HostError('Antigravity ACP start timed out waiting for the write lock.')
+                                raise agy_acp.HostError(f'{agy_acp.start_name(body.get("agent"))} start timed out waiting for the write lock.')
                             want_full_auto = delegate.agy_full_auto()
                             sandbox = terminal_input._sandbox_decision(credential, want_full_auto)
                             acp_full_auto = want_full_auto and sandbox['mode'] == 'auto'
@@ -6777,6 +6794,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
             if not config.get('writable'):
                 raise RuntimeError('Messaging is unavailable for this session.')
+            if self.path in CLAUDE_SCREEN_WRITES and config['agent'] == 'claude' and agy_acp.is_acp(config):
+                self.respond(409, {'error': agy_acp.SCREEN_WRITE_REFUSED})
+                return
             if self.path == '/mobile/api/subagent-stop':
                 with SEND_LOCK, screen_write(config, body):
                     pane_transition.check(config['id'])
@@ -6844,7 +6864,12 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 with SEND_LOCK, screen_write(config, body):
                     pane_transition.check(config['id'])
-                    if config['agent'] == 'claude':
+                    if config['agent'] == 'claude' and agy_acp.is_acp(config):
+                        if key != 'Escape' or body.get('stop') is not True:
+                            self.respond(409, {'error': agy_acp.SCREEN_WRITE_REFUSED})
+                            return
+                        agy_acp.stop_turn(config, turn=body.get('turn'))
+                    elif config['agent'] == 'claude':
                         screen_prompt = body.get('screenPrompt')
                         if body.get('card') is True:
                             if not isinstance(screen_prompt, str) or not screen_prompt or key not in '0123456789':
@@ -6948,7 +6973,7 @@ class Handler(BaseHTTPRequestHandler):
                     with SEND_LOCK, screen_write(config, body):
                         pane_transition.check(config['id'])
                         if config.get('agent_channel') == agy_acp.CHANNEL and agy_acp.is_agent_cli_request(self.headers):
-                            self.respond(403, {'error': 'Only a browser request can answer an Antigravity ACP question.'})
+                            self.respond(403, {'error': f'Only a browser request can answer a question from {agy_acp.agent_name(config)}.'})
                             return
                         if revision is None:
                             raise MenuChanged(menu_refusal(config))
@@ -7068,7 +7093,7 @@ class Handler(BaseHTTPRequestHandler):
                     with SEND_LOCK, screen_write(config, body):
                         pane_transition.check(config['id'])
                         if config.get('agent_channel') == agy_acp.CHANNEL and agy_acp.is_agent_cli_request(self.headers):
-                            self.respond(403, {'error': 'Only a browser request can answer an Antigravity ACP approval.'})
+                            self.respond(403, {'error': f'Only a browser request can answer an approval from {agy_acp.agent_name(config)}.'})
                             return
                         if config['agent'] == 'claude' and not body.get('approval'):
                             raise ScreenPromptChanged(config)
@@ -7200,7 +7225,7 @@ class Handler(BaseHTTPRequestHandler):
         except TrustCardOpen as exc:  # a Codex folder trust card is on screen: nothing was sent (B1170)
             self.respond(409, {'error': str(exc)})
         except (ValueError, UnicodeError) as exc:
-            self.respond(400, {'error': str(exc) if self.path in (*quick_tab.PATHS, coordinator.PATH, ask_bridge.ANSWER_PATH, '/mobile/api/start', '/mobile/api/approval', '/mobile/api/history/hide', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/broadcast', '/mobile/api/merge', '/mobile/api/model', '/mobile/api/shell', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/mode', '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') else 'Invalid message.'})
+            self.respond(400, {'error': str(exc) if self.path in (*quick_tab.PATHS, coordinator.PATH, ask_bridge.ANSWER_PATH, '/mobile/api/start', '/mobile/api/approval', '/mobile/api/history/hide', '/mobile/api/session', '/mobile/api/tmux-sessions', '/mobile/api/broadcast', '/mobile/api/merge', '/mobile/api/model', '/mobile/api/shell', '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue-preview', '/mobile/api/continue', '/mobile/api/review-stop', '/mobile/api/review-stalled', '/mobile/api/review-link', '/mobile/api/review-grant', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/tab-channel', '/mobile/api/auto-resume', '/mobile/api/pane-name', coordinator.ROLE_PATH, '/mobile/api/pane-icon', '/mobile/api/pane-icon/draw', tab_brief.PATH, '/mobile/api/mode', '/mobile/api/stop-task', '/mobile/api/side-shell', '/mobile/api/side-shell/end', '/mobile/api/menu', '/mobile/api/pick', '/mobile/api/push/mute', '/mobile/api/push/level', '/mobile/api/push/settings', '/mobile/api/login/start', '/mobile/api/login/code', '/mobile/api/login/cancel', '/mobile/api/accounts/refresh', '/mobile/api/accounts/switch', '/mobile/api/accounts/add-token') else 'Invalid message.'})
         except (OSError, RuntimeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
             if self.browser_left():
                 self.close_connection = True

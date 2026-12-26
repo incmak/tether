@@ -77,7 +77,7 @@
 .task-switch.off { cursor: default; opacity: .55; }
 .task-switch > span { flex: 1; display: grid; gap: 1px; min-width: 0; }
 .task-switch strong { font-size: 13.5px; font-weight: 500; }
-.task-switch small { color: var(--muted); font-size: 12px; line-height: 1.35; }
+.task-switch small { color: var(--muted); font-size: 12px; font-weight: 400; line-height: 1.35; }
 .task-switch input { appearance: none; flex-shrink: 0; width: 36px; height: 22px; margin: 0; border-radius: 11px; background: var(--line); position: relative; cursor: inherit; transition: background .18s; }
 .task-switch input::after { content: ''; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px #0003; transition: transform .22s cubic-bezier(.3, 1.4, .5, 1); }
 .task-switch input:checked { background: var(--accent); }

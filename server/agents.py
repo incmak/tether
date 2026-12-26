@@ -14,6 +14,7 @@ from antigravity import held_chat as antigravity_held_chat, live_entry as antigr
 from quota_notices import error_message, merge as merge_quota_notices
 import antigravity_provider
 import agy_acp
+import claude_acp
 import codex_provider
 import tool_details
 import activity
@@ -954,6 +955,9 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 acp_host_pid is not None
                 and (agent_channel == agy_acp.CHANNEL or acp_host_pid in acp_ready_pids)
             )
+            direct_claude = is_acp_pane and agy_acp.host_agent(acp_host_pid) == 'claude'
+            if direct_claude:
+                owner, agent = None, None  # a `claude` that one of its commands runs is not this tab's agent
             if agent in ('claude', 'codex'):
                 try:
                     started = process_start(owner)
@@ -1013,6 +1017,19 @@ def discover(config, run, *, repair_zoom=True, pane_id=None):
                 entry['codex_profile'] = codex_provider.pane_profile(owner)  # 'foundry' for `codex -p foundry`; None = the plan
                 # bind_codex (below) chooses the conversation once every pane is known: one pane's evidence can rule out another's guess.
                 entry.update(agent='codex', writable=True, cwd=cwd, owner_pid=owner, process_start=started)
+            elif direct_claude:
+                entry.update(agent='claude', owner_pid=acp_agy_pid or acp_host_pid)
+                try:
+                    entry['process_start'] = process_start(entry['owner_pid'])
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+                entry.update(agy_acp.discover_pane(pane, allowed_pids=tree, agent='claude'))
+                record = claude_acp.session_record(acp_agy_pid) if acp_agy_pid else {}
+                if isinstance(record.get('version'), str):
+                    entry['agent_version'] = record['version']
+                if record.get('nameSource') == 'user' and isinstance(record.get('name'), str) and record['name'].strip():
+                    entry['agent_name'] = ' '.join(record['name'].split())
+                    entry['agent_named_at'] = record['nameSince'] if isinstance(record.get('nameSince'), int) else 0
             elif is_acp_pane:
                 acp_owner = acp_agy_pid or acp_host_pid
                 try:

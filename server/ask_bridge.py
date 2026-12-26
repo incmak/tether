@@ -25,6 +25,7 @@ import procinfo
 
 HOOK_PATH = '/mobile/api/ask-hook'
 ANSWER_PATH = '/mobile/api/ask-answer'
+DIRECT_ENV = 'TETHER_CLAUDE_DIRECT'  # Claude in a direct tab: the tab's host asks the user, so this hook must not hold it
 HOOK_TIMEOUT = 43200
 MAX_WAIT = HOOK_TIMEOUT - 60
 # A held hook can ride out a server stall (10.5 s observed in B546). Stay well under auth.HOOK_WINDOW (30 s).
@@ -1137,7 +1138,7 @@ def hook_decision(decision, kind, tool, data, suggestions, agent_id=None):
 def hook(data, request=None, wait=time.sleep, clock=time.monotonic):
     """Return a validated decision only after the server confirms retirement."""
     try:
-        if not isinstance(data, dict) or data.get('hook_event_name') != 'PermissionRequest':
+        if os.environ.get(DIRECT_ENV) or not isinstance(data, dict) or data.get('hook_event_name') != 'PermissionRequest':
             return None
         tool, original = data.get('tool_name'), data.get('tool_input')
         if not bounded_text(tool, 300) or not isinstance(original, dict):
