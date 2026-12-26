@@ -264,6 +264,12 @@ class Connection:
             pass
         finally:
             self._shut()
+            # Only the reader closes read_fd, after its last read: a number closed while the reader could still read
+            # goes to the next pipe or socket, and the old reader takes its data.
+            try:
+                os.close(self.read_fd)
+            except OSError:
+                pass
 
     def _dispatch(self, raw):
         try:
@@ -308,7 +314,7 @@ class Connection:
 
     def _shut(self):
         """Mark the connection closed and fail every pending command at once, without self.lock: a writer may hold it
-        in a blocked os.write. Only closing the descriptors waits for that writer, and never on the reader thread."""
+        in a blocked os.write. Only closing write_fd waits for that writer, and never on the reader thread."""
         with self.pending_lock:
             if self.closed:
                 return
@@ -328,11 +334,10 @@ class Connection:
 
     def _close_fds(self):
         with self.lock:  # never close write_fd under a writer that is still in os.write
-            for fd in (self.read_fd, self.write_fd):
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+            try:
+                os.close(self.write_fd)
+            except OSError:
+                pass
         if self.on_close:
             self.on_close()
 

@@ -1326,7 +1326,8 @@ class CanaryTest(unittest.TestCase):
             return HTTPError('http://127.0.0.1:5544' + route, 503, 'Unavailable', {}, io.BytesIO(body))
 
         opener, wait = Mock(), Mock()
-        with patch.object(canary.auth, 'TOKEN_FILE', token), patch.object(canary, 'build_opener', return_value=opener):
+        with patch.object(canary.auth, 'TOKEN_FILE', token), patch.object(canary, 'build_opener', return_value=opener), \
+                patch.dict(os.environ, {'MOBILE_TMUX_PORT': '5544'}):  # a machine without an install has no port
             request = canary._connection(wait=wait)
         opener.open.side_effect = [unknown(), io.BytesIO(b'{"accepted": true}')]
         self.assertTrue(request(route, {'session': PANE})['accepted'])
