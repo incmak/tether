@@ -126,7 +126,8 @@ async function main() {
         if (endpoint) await page.waitForTimeout(250)
         if (process.env.PRESS_SHOTS) await page.screenshot({ path: path.join(SHOTS, `${at.replace(/[^a-z0-9]+/gi, '-')}-pressed.png`) })
         const { clicks } = await page.evaluate(() => window.pressed)
-        const focused = target !== own || await control.evaluate(el => el === document.activeElement)
+        // The answer box takes the focus; so does a picked option, or the phone keyboard would stay open.
+        const focused = !(target === own || name === 'question card: option') || await control.evaluate(el => (el.control || el) === document.activeElement)
         const sent = posts.filter(api => api === endpoint).length
         check(at, clicks === 1 && focused && (!endpoint || sent === 1), JSON.stringify({ clicks, focused, sent: endpoint && sent, posts }))
       } catch (error) {
