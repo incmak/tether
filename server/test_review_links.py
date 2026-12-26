@@ -198,9 +198,11 @@ class ReviewLinksTests(unittest.TestCase):
         self.reply = Mock(return_value='I fixed it.')
         self.add()
 
-    def add(self, **extra):
-        review_links.add(**dict({'worker': '%13', 'reviewer': '%12', 'reviewer_thread': THREAD, 'name': 'Fix the bug',
-                                'agent': 'codex', 'reset': True}, **extra))
+    def add(self, *, keep_late=False, **extra):
+        # A subtest starts again on the same pair: the open request of the one before is not part of it (B885).
+        with nullcontext() if keep_late else patch.object(review_links, '_keep_late'):
+            review_links.add(**dict({'worker': '%13', 'reviewer': '%12', 'reviewer_thread': THREAD,
+                                     'name': 'Fix the bug', 'agent': 'codex', 'reset': True}, **extra))
 
     def rows(self):
         return json.loads(self.file.read_text())
@@ -8932,6 +8934,204 @@ class ReviewLinksTests(unittest.TestCase):
         damaged = {**good, 'quiet': 1, 'findings_open': [], 'done_base': True}
         self.assertEqual(review_links._sanitize({**cap, 'reviewer_lost': damaged})['reviewer_lost'], good)
 
+    def late_reviews(self):
+        """B885: the open requests that outlived their link."""
+        return [late for row in self.rows() if row.get('cap') is True for late in row.get('late_reviews', ())]
+
+    def open_review(self):
+        """The reviewer works on a request for HASH."""
+        self.add(worker_thread=WORKER_THREAD)
+        self.bind()
+        self.request_review()
+        link, = self.links()
+        self.assertTrue(link['awaiting'])
+        self.send.reset_mock()
+        self.observe(**{'%12': 'Working'})
+        return link
+
+    def assert_no_approval(self):
+        self.assertFalse(any(row.get(field) for row in self.rows()
+                             for field in ('approved_commit', 'approved_state', 'approved_request')))
+
+    def test_findings_that_arrive_after_the_review_was_stopped_reach_the_worker_once(self):
+        self.open_review()
+        self.assertTrue(review_links.remove('%13', '%12'))
+        self.observe()
+        self.assertEqual(self.worker_texts(), [])  # no verdict yet
+        self.anchored_reply = FINDINGS
+        self.observe(**{'%12': 'Idle', '%13': 'Working'})
+        # Tether closes an unlinked reviewer soon after it goes quiet. The verdict is already stored.
+        for _ in range(3):
+            self.observe(entries=[self.worker], **{'%13': 'Idle'})
+        text, = self.worker_texts()
+        self.assertIn(FINDINGS, text)
+        self.assertIn(self.HASH, text)
+        self.assertIn('after its review of this tab ended', text)
+        self.assertIsNone(review_links._relay_source(text))
+        self.assertEqual(self.late_reviews(), [])
+        self.assert_no_approval()
+        self.alert.assert_not_called()
+
+    def test_late_approval_of_an_earlier_commit_is_delivered_and_approves_nothing(self):
+        self.open_review()
+        self.head = 'b' * 40  # the worker moved on, then ended the review
+        review_links.remove('%13')
+        self.anchored_reply = f'APPROVED {self.HASH}'
+        for _ in range(3):
+            self.observe(**{'%12': 'Idle'})
+        text, = self.worker_texts()
+        self.assertIn(f'APPROVED {self.HASH}', text)
+        self.assertIn('not an approval to push, deploy or merge', text)
+        self.assertFalse(any('reviewer' in row for row in self.rows()))
+        self.assert_no_approval()
+
+    def test_approval_that_the_worker_moved_past_is_reported_in_the_activity_log(self):
+        self.open_review()
+        self.head = 'b' * 40
+        self.anchored_reply = f'APPROVED {self.HASH}'
+        with patch.object(review_links.audit, 'record') as record:
+            self.observe(**{'%12': 'Idle'})
+        verdict, = [item for item in record.call_args_list if item.args[0] == 'review.verdict']
+        self.assertIn('Approval not forwarded', verdict.args[1])
+        self.assertFalse(verdict.kwargs['approved'])
+        self.assertEqual(verdict.kwargs['commit'], self.HASH[:12])
+        self.assert_no_approval()
+
+    def test_stop_without_an_open_request_stays_quiet(self):
+        self.open_review()
+        self.anchored_reply = FINDINGS
+        self.observe(**{'%12': 'Idle'})
+        self.assertEqual(len(self.worker_texts()), 1)
+        review_links.remove('%13')
+        self.assertEqual(self.late_reviews(), [])
+        for _ in range(3):
+            self.observe()
+        self.assertEqual(len(self.worker_texts()), 1)
+        self.alert.assert_not_called()
+
+    def test_late_verdict_goes_to_mak_when_the_worker_cannot_get_it(self):
+        def gone():
+            return [self.reviewer]
+
+        def moved():
+            return [dict(self.worker, thread=PARENT_THREAD), self.reviewer]
+
+        def paused():
+            rows = self.rows()
+            next(row for row in rows if row.get('cap'))['paused'] = True
+            self.file.write_text(json.dumps(rows))
+            return self.entries
+
+        for case in (gone, moved, paused):
+            with self.subTest(case=case.__name__):
+                self.alert.reset_mock()
+                self.open_review()
+                review_links.remove('%13')
+                entries = case()
+                self.reviewer['transcript'] = '/logs/reviewer.jsonl'
+                self.anchored_reply = FINDINGS
+                self.observe(entries=entries, **{'%12': 'Idle'})
+                with self.later(review_links.LATE_LOST + 1):
+                    self.alert.return_value = None
+                    self.observe(entries=entries)
+                    self.observe(entries=entries)
+                self.alert.assert_called_once()
+                title, body, pane = self.alert.call_args.args
+                self.assertEqual((title, pane), ('Late review verdict', '%13'))
+                self.assertIn('/logs/reviewer.jsonl', body)
+                self.assertEqual(self.worker_texts(), [])
+                self.assertEqual(self.late_reviews(), [])
+
+    def test_verdict_after_the_worker_conversation_changed_goes_to_mak(self):
+        self.open_review()
+        moved = [dict(self.worker, thread=PARENT_THREAD), self.reviewer]
+        for _ in range(review_links.LOSS_TICKS):
+            self.observe(entries=moved, **{'%12': 'Working'})
+        self.assertFalse(any('reviewer' in row for row in self.rows()))
+        self.alert.reset_mock()
+        self.anchored_reply = FINDINGS
+        self.observe(entries=moved, **{'%12': 'Idle'})
+        with self.later(review_links.LATE_LOST + 1):
+            self.observe(entries=moved)
+            self.observe(entries=moved)
+        self.alert.assert_called_once()
+        self.assertEqual(self.alert.call_args.args[0], 'Late review verdict')
+        self.assertEqual(self.worker_texts(), [])
+
+    def test_late_verdict_survives_a_refused_send_a_new_link_and_expiry(self):
+        self.open_review()
+        review_links.remove('%13')
+        self.anchored_reply = FINDINGS
+        self.send.return_value = False
+        for _ in range(3):
+            self.observe(**{'%12': 'Idle'})
+        self.assertEqual(self.late_reviews()[0]['reply'], FINDINGS)
+        self.add(keep_late=True, worker_thread=WORKER_THREAD, reviewer='%21', reviewer_thread=PARENT_THREAD)
+        self.assertEqual(len(self.late_reviews()), 1)
+        review_links.remove('%13')
+        self.alert.assert_not_called()
+        with self.later(review_links.SAVED_CAP_TTL + 60):
+            self.observe()
+            self.observe()
+        self.alert.assert_called_once()
+        self.assertEqual(self.late_reviews(), [])
+
+    def test_stopped_review_without_a_verdict_expires_quietly(self):
+        for end in ('interrupted', 'expired'):
+            with self.subTest(end=end):
+                self.open_review()
+                review_links.remove('%13')
+                self.assertEqual(len(self.late_reviews()), 1)
+                if end == 'interrupted':
+                    self.anchored_reply = review_links.REPLY_INTERRUPTED
+                with self.later(review_links.SAVED_CAP_TTL + 60 if end == 'expired' else 0):
+                    self.observe(**{'%12': 'Idle'})
+                self.assertEqual(self.late_reviews(), [])
+        self.assertEqual(self.worker_texts(), [])
+        self.alert.assert_not_called()
+
+    def test_replaced_link_keeps_its_open_request(self):
+        link = self.open_review()
+        self.add(keep_late=True, worker_thread=WORKER_THREAD)
+        late, = self.late_reviews()
+        self.assertEqual(late['request'], link['request_id'])
+
+    def test_stop_during_the_delivery_of_a_verdict_does_not_deliver_it_twice(self):
+        self.open_review()
+        self.anchored_reply = FINDINGS
+        self.send.side_effect = lambda *args, **kwargs: review_links.remove('%13') and None
+        for _ in range(3):
+            self.observe(**{'%12': 'Idle'})
+        self.assertFalse(any('reviewer' in row for row in self.rows()))
+        self.assertEqual(len(self.worker_texts()), 1)
+        self.assertEqual(self.late_reviews(), [])
+
+    def test_undo_of_a_reviewer_close_does_not_repeat_a_late_verdict(self):
+        self.open_review()
+        review_links.remove('%13')
+        self.add(keep_late=True, worker_thread=WORKER_THREAD, reviewer='%21', reviewer_thread=PARENT_THREAD,
+                 reset=False)
+        self.anchored_reply = FINDINGS
+        self.observe(**{'%12': 'Idle', '%13': 'Working', '%21': 'Idle'})
+        snapshot = review_links.capture_close('%21')
+        review_links.close('%21')
+        self.observe(**{'%13': 'Idle'})
+        self.assertEqual(self.late_reviews(), [])
+        self.assertTrue(review_links.restore_close([snapshot], {'%21': ('%22', PARENT_THREAD)},
+                                                   {'%13': WORKER_THREAD}))
+        self.assertEqual(self.late_reviews(), [])
+
+    def test_malformed_late_review_is_dropped(self):
+        good = {'reviewer': '%12', 'request': '0123abcd', 'at': 1.0}
+        answered = {**good, 'commit': self.HASH, 'reply': FINDINGS, 'replied_at': 2.0, 'source': '/logs/x.jsonl'}
+        cap = {'cap': True, 'worker': '%13', 'worker_thread': WORKER_THREAD, 'name': 'x'}
+        bad = [True, {}, {**good, 'reviewer': 'x'}, {**good, 'request': 7}, {**good, 'at': None},
+               {**good, 'commit': 'short'}, {**good, 'reply': 'x'}, {**answered, 'source': None}]
+        self.assertEqual(review_links._sanitize({**cap, 'late_reviews': [good, *bad, answered]})['late_reviews'],
+                         [good, answered])
+        for value in (bad, 'x', {}):
+            self.assertNotIn('late_reviews', review_links._sanitize({**cap, 'late_reviews': value}))
+
     def test_pause_alerts_once_and_explicit_remove_does_not_alert(self):
         self.add(seen_working=True)
         link, = self.links()
@@ -13555,8 +13755,9 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertEqual(self.links()[0]['approved_commit'], self.HASH)
         self.assertFalse(self.links()[0]['awaiting'])
 
-    def test_link_removed_during_the_commit_read_sends_nothing(self):
+    def test_link_removed_during_the_commit_read_sends_no_approval(self):
         # Review round 2, finding 4: the link was removed during the read and the approval still went out.
+        # B885: the worker gets the late notice instead, which approves nothing.
         self.bind()
         self.request_review()
         def read_commit(entry):
@@ -13565,8 +13766,10 @@ class ReviewLinksTests(unittest.TestCase):
         self.commit = read_commit
         self.finish_review(f'APPROVED {self.HASH}')
         self.observe()
-        self.assertEqual(self.send.call_count, 1)  # only the request
-        self.assertEqual(self.links(), [])
+        _request, late = [call.args[1] for call in self.send.call_args_list]
+        self.assertIn('answered after its review of this tab ended', late)
+        self.assertFalse(any('reviewer' in row for row in self.rows()))
+        self.assert_no_approval()
 
     def test_a_replaced_link_is_not_merged_with_the_step_of_the_old_one(self):
         self.bind()

@@ -70,6 +70,8 @@ SAVED_CAP_TTL = 24 * 60 * 60
 # A Mak grant keeps a saved cap until the worker's next turn takes it. Drop it if that turn never comes.
 GRANT_PENDING_TTL = 7 * 24 * 3600
 IDLE_LOST_TTL = 7 * 24 * 3600
+LATE_LOST = 60  # seconds before a late verdict that its worker cannot get goes to Mak
+MAX_LATE_REVIEWS = 8  # per worker conversation
 CAP_BLOCKED = 'This worker reached the review round cap. Mak or the parent must decide before linking a reviewer.'
 CAP_ERROR = f'{CAP_BLOCKED} Mak can allow 2 more rounds from the paused review in Tether.'
 REVIEWER_SEND = ('That tab is a reviewer. Tether sends each review request and counts the round. '
@@ -191,6 +193,18 @@ def _is_time(value):
     return type(value) is int or type(value) is float and math.isfinite(value)
 
 
+def _is_late(late):
+    if not (isinstance(late, dict) and isinstance(late.get('reviewer'), str)
+            and helper_tabs.PANE.fullmatch(late['reviewer'])
+            and isinstance(late.get('request'), str) and re.fullmatch(r'[0-9a-f]{8}', late['request'])
+            and _is_time(late.get('at'))
+            and ('reviewer_thread' not in late or isinstance(late['reviewer_thread'], str))
+            and ('commit' not in late or isinstance(late['commit'], str) and FULL.fullmatch(late['commit']))):
+        return False
+    return 'reply' not in late or (isinstance(late['reply'], str) and isinstance(late.get('source'), str)
+                                   and _is_time(late.get('replied_at')))
+
+
 def _sanitize(row):
     """Validate the values that migration and the watcher read from the store."""
     if not _has_worker(row):
@@ -239,6 +253,9 @@ def _sanitize(row):
         row['reviewer_lost'] = {field: value for field, value in lost.items()
                                 if (isinstance(value, str) if field == 'done_base' else value is True
                                     or field not in ('quiet', 'findings_open'))}
+    late = row.pop('late_reviews', None)
+    if _is_cap(row) and isinstance(late, list) and (late := [item for item in late if _is_late(item)]):
+        row['late_reviews'] = late
     if _is_link(row) or _is_cap(row):
         row.setdefault('name', row['worker'])
     if _is_link(row):
@@ -546,6 +563,7 @@ def _read():
             or row['saved_at'] > cutoff or _at_cap(row)
             or (row.get('grant_pending') and row['saved_at'] > now - GRANT_PENDING_TTL)
             or (row.get('reviewer_lost', {}).get('reason') == IDLE_REASON and row['saved_at'] > now - IDLE_LOST_TTL)
+            or row.get('late_reviews')  # _step_late ends these
             or _cap_key(row) in _feedback_in_flight]
 
 
@@ -580,7 +598,8 @@ def _write(rows, *, adopt=()):
             row.pop('saved_at', None)
             retained.append(row)
         elif (_saved(row) or key in _feedback_in_flight or
-              (key[1] and any(row.get(field) for field in ('counts', 'paused', 'unreadable', 'reviewer_lost')))):
+              (key[1] and any(row.get(field) for field in ('counts', 'paused', 'unreadable', 'reviewer_lost',
+                                                       'late_reviews')))):
             if not _saved(row):
                 row['saved_at'] = time.time()
             if key in _feedback_in_flight:
@@ -777,6 +796,7 @@ def _bind_worker(rows, worker, thread):
         return False
     bound = _cap_for(rows, (worker, thread))
     pending_reset = unbound.pop('pending_reset', False)
+    late = [*(bound or {}).get('late_reviews', ()), *unbound.get('late_reviews', ())]
     recovery = None
     if bound is None or pending_reset:
         if bound is not None:
@@ -816,6 +836,8 @@ def _bind_worker(rows, worker, thread):
         if unbound.get('pending_adoption'):
             bound['pending_adoption'] = True
         recovery = bound.get('scope_recovery')
+    if late:
+        _cap_for(rows, (worker, thread))['late_reviews'] = late[-MAX_LATE_REVIEWS:]
     for link in rows:
         if not _is_link(link) or not _matches(link, worker, thread):
             continue
@@ -914,7 +936,7 @@ def add(*, worker, reviewer, reviewer_thread, name, agent, seen_working=False, w
         if reset and cap is not None:
             rows.remove(cap)
         if cap is None or reset:
-            auto = {field: cap[field] for field in AUTO_TASK_FIELDS if field in cap} if cap else {}
+            auto = {field: cap[field] for field in (*AUTO_TASK_FIELDS, 'late_reviews') if field in cap} if cap else {}
             cap = {**_new_cap(worker, worker_thread, name), **auto}
             if reset:
                 cap['cap_reset'] = secrets.token_hex(8)
@@ -929,7 +951,9 @@ def add(*, worker, reviewer, reviewer_thread, name, agent, seen_working=False, w
         links = [row for row in rows if _is_link(row)]
         remaining = [row for row in links if (row['worker'], row['reviewer']) != (worker, reviewer)]
         remaining = (remaining + [link])[-MAX_LINKS:]
-        adopt = {key} | {_cap_key(row) for row in links if row not in remaining}
+        dropped = [row for row in links if row not in remaining]
+        _keep_late(rows, dropped)
+        adopt = {key} | {_cap_key(row) for row in dropped}
         _write([row for row in rows if _is_cap(row)] + remaining, adopt=adopt)
         audit.record('review.link', f'Linked reviewer {reviewer} to {name}', worker=worker, reviewer=reviewer)
 
@@ -1315,6 +1339,21 @@ def claim_approval(worker, reviewer, expected, max_age):
         return True
 
 
+def _keep_late(rows, links):
+    """B885: these links end now. Keep each open request on its worker's cap, so _step_late reports the verdict."""
+    for link in links:
+        request, cap = link.get('request_id'), _cap_for(rows, _cap_key(link))
+        if not link.get('awaiting') or not request or cap is None:
+            continue
+        late = {'reviewer': link['reviewer'], 'request': request, 'at': time.time()}
+        if link.get('reviewer_thread'):
+            late['reviewer_thread'] = link['reviewer_thread']
+        if link.get('review_commit'):
+            late['commit'] = link['review_commit']
+        if _is_late(late):
+            cap['late_reviews'] = [*cap.get('late_reviews', ()), late][-MAX_LATE_REVIEWS:]
+
+
 def remove(worker, reviewer=None):
     with _lock:
         rows = _read()
@@ -1322,6 +1361,7 @@ def remove(worker, reviewer=None):
                    and reviewer in (None, row['reviewer'])]
         if not stopped:
             return False
+        _keep_late(rows, stopped)
         _write([row for row in rows if row not in stopped], adopt={_cap_key(row) for row in stopped})
         audit.record('review.stop', f"Stopped review for {stopped[0]['name']}", worker=worker,
                      **({'reviewer': reviewer} if reviewer else {}))
@@ -1425,7 +1465,8 @@ def restore_close(snapshots, reopened, live_threads):
         return True
 
     def decision(row):
-        return {field: value for field, value in row.items() if field not in ('saved_at', 'pause_alert_pending', 'reviewer_lost')}
+        return {field: value for field, value in row.items() if field not in ('saved_at', 'pause_alert_pending', 'reviewer_lost',
+                                                                               'late_reviews')}
 
     complete = True
     with _lock:
@@ -1459,6 +1500,8 @@ def restore_close(snapshots, reopened, live_threads):
                 complete = False
                 continue
             cap = dict(saved, worker=worker)
+            if old not in reopened:  # the watcher can have reported a late verdict since the close
+                cap['late_reviews'] = (current or {}).get('late_reviews', [])
             if 'counts' in cap:
                 cap['counts'] = _remap_counts(cap['counts'], reopened)
             if 'restart' in cap and 'counts' in cap['restart']:
@@ -1725,13 +1768,17 @@ def _digest(text):
     return hashlib.sha256((text or '').encode()).hexdigest()
 
 
+def _reply_source(reviewer):
+    source = str(reviewer.get('transcript') or '')
+    if source and reviewer.get('agent') == 'antigravity':
+        source = str(antigravity.full_log(source))  # transcript.jsonl has long replies with the middle cut out
+    return source
+
+
 def _bounded_reply(reply, reviewer):
     if len(reply) <= 12000:
         return reply
-    source = reviewer.get('transcript', '')
-    if source and reviewer.get('agent') == 'antigravity':
-        source = antigravity.full_log(source)  # transcript.jsonl has long replies with the middle cut out
-    return reply[:12000] + f'\n\n[Cut at 12000 characters. Full reply: {source}]'
+    return reply[:12000] + f'\n\n[Cut at 12000 characters. Full reply: {_reply_source(reviewer)}]'
 
 
 def _lost(link, reason, cap=None):
@@ -3418,6 +3465,100 @@ def _send_lost(cap, entries, status, send, clear):
             _release(key, delivery)
 
 
+def _late_message(late):
+    covers = f' It reviewed commit {late["commit"]}.' if 'commit' in late else ''
+    return (f'[Tether review] Reviewer tab {late["reviewer"]} answered after its review of this tab ended.{covers} '
+            f'Its answer:\n\n{late["reply"]}\n\nThis is not an approval to push, deploy or merge, whatever it says. '
+            'Check each finding against your current work and fix what still applies.')
+
+
+def _late_alert(cap, late, reason):
+    covers = f' of commit {late["commit"][:12]}' if 'commit' in late else ''
+    where = f' or in {late["source"]}' if late['source'] else ''
+    return ('Late review verdict',
+            f'“{cap["name"]}”: reviewer tab {late["reviewer"]} finished its review{covers} after the review had ended. '
+            f'{reason} Read it in tab {late["reviewer"]}{where}.')
+
+
+def _set_late(key, late, updated=None):
+    """Replace or drop one stored late review."""
+    with _lock:
+        rows = _read()
+        cap = _cap_for(rows, key)
+        if cap is None or late not in cap.get('late_reviews', ()):
+            return False
+        kept = [updated if item == late else item for item in cap['late_reviews']]
+        cap['late_reviews'] = [item for item in kept if item is not None]
+        if not cap['late_reviews']:
+            cap.pop('late_reviews')
+        _write(rows)
+        return True
+
+
+def _step_late(cap, entries, status, send, clear, review_reply, notify):
+    """B885: read the verdict of a review whose link ended, then give it to its worker, or to Mak if that fails.
+    It changes no approval, count or link, so the push gate stays as it is."""
+    for late in cap.get('late_reviews', ()):
+        if 'reply' not in late:
+            late = _read_late(_cap_key(cap), late, entries, status, review_reply)
+        if late is not None:
+            _send_late(cap, late, entries, status, send, clear, notify)
+
+
+def _read_late(key, late, entries, status, review_reply):
+    """Store the verdict at once: Tether closes an idle reviewer that has no link."""
+    reviewer, reply = entries.get(late['reviewer']), None
+    if (review_reply is not None and reviewer is not None
+            and late.get('reviewer_thread') in (None, helper_tabs._thread(reviewer))
+            and status(reviewer)['state'] == 'Idle'):
+        reply = review_reply(reviewer, late['request'])
+    if isinstance(reply, str) and reply.strip():
+        answered = {**late, 'reply': _bounded_reply(reply.strip(), reviewer), 'replied_at': time.time(),
+                    'source': _reply_source(reviewer)}
+        return answered if _set_late(key, late, answered) else None
+    if reply is REPLY_INTERRUPTED or time.time() - late['at'] > SAVED_CAP_TTL:
+        _set_late(key, late)  # there is no verdict to report
+    return None
+
+
+def _send_late(cap, late, entries, status, send, clear, notify):
+    key = _cap_key(cap)
+    worker = entries.get(key[0])
+    waited = time.time() - late['replied_at']
+    reason = None
+    if worker is None or helper_tabs._thread(worker) != key[1]:
+        reason = 'The conversation that it reviewed is no longer open.'
+    elif _at_cap(cap):
+        reason = 'The review of that tab is paused, so the tab did not get it.'
+    if reason is not None or waited > SAVED_CAP_TTL:
+        if waited > LATE_LOST and notify(key[0], _late_alert(
+                cap, late, reason or 'Tether could not deliver it to the tab.')):
+            _set_late(key, late)
+        return
+    state = status(worker)['state']
+    if state != 'Idle' or not _can_send(worker, state, clear):
+        return
+    delivery = object()
+    with _lock:
+        rows = _read()
+        current = _cap_for(rows, key)
+        if (current is None or late not in current.get('late_reviews', ()) or key in _feedback_in_flight
+                or _at_cap(current) or _binding_pending(rows, key, entries)):
+            return
+        _feedback_in_flight[key] = delivery
+    try:
+        try:
+            if not _send_message(worker, _late_message(late), state, send, clear):
+                return
+        except (DraftUnverified, DeliveryUncertain) as exc:
+            if not notify(key[0], _late_alert(cap, late, f'Tether could not confirm its delivery to the tab. {exc}')):
+                return
+        _set_late(key, late)
+    finally:
+        with _lock:
+            _release(key, delivery)
+
+
 def _step_parent(cap, entries, status, send, clear):
     """Advance or escalate a parent decision even after the last reviewer stops."""
     key = _cap_key(cap)
@@ -3888,6 +4029,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                         link.pop(key, None)
                     link['stale_commit'] = stale
                     link['stale_unreadable'] = unverified
+                    reply_effect['not_forwarded'] = stale
                     if verdict is not None and verdict['folder']:
                         _save_follow_up_folder(link, verdict)
                     _record_round(cap, link, 'stale_rounds')
@@ -4596,6 +4738,8 @@ def _apply_step(old, updated, snapshot, cap, entries, delivery):
                     return False, None
             if link is not None:
                 if updated is None:
+                    if cap.get('reviewer_lost') == snapshot.get('reviewer_lost'):
+                        _keep_late(rows, [link])  # the worker is lost, so the reviewer can still answer
                     rows.remove(link)
                 else:
                     merged_link = _merge(old, updated, link)
@@ -4613,6 +4757,11 @@ def _apply_step(old, updated, snapshot, cap, entries, delivery):
                             merged_link['stale_correction'] = link['stale_correction']
                     rows[rows.index(link)] = merged_link
             merged = _merge(snapshot, cap, stored)
+            if (reserved and updated is not None and merged.get('late_reviews')
+                    and (not updated.get('awaiting') or updated.get('delivery_error'))):
+                # The review was stopped while this step delivered its verdict.
+                merged['late_reviews'] = [late for late in merged['late_reviews']
+                                          if late['request'] != old.get('request_id')]
             rows[rows.index(stored)] = merged
             _release(key, delivery, writing=True)
             _write(rows, adopt={key} if updated is None else ())
@@ -4831,10 +4980,12 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
             if reply_effect.get('auto_grant'):
                 _audit_grant(merged, automatic=True)
             name = link['name']
-            if 'verdict' in reply_effect:
-                approved, named = reply_effect['verdict']
+            if 'verdict' in reply_effect or 'not_forwarded' in reply_effect:
+                # B885: Tether asks the reviewer again after an approval of another commit. The log still shows it.
+                approved, named = reply_effect.get('verdict') or (False, reply_effect['not_forwarded'])
                 reviewer = by_pane[link['reviewer']]
-                verdict = 'Approved review' if approved else 'Requested changes'
+                verdict = ('Approval not forwarded' if 'verdict' not in reply_effect else
+                           'Approved review' if approved else 'Requested changes')
                 audit.record('review.verdict', f'{verdict} for {name}', approved=approved,
                              actor={'source': 'server', 'pane': reviewer['id'], 'tab': reviewer.get('pane_name')},
                              worker=key[0], **({'commit': named[:12]} if named else {}))
@@ -4911,6 +5062,7 @@ def observe(entries, status, send, last_reply, *, alert=None, work_mark=None, re
                         notify(pane, _delivery_alert(cap, pane, error))
                 if (notice := _step_parent(cap, by_pane, status, send, clear)) is not None:
                     notify(*notice)
+                _step_late(cap, by_pane, current_status, send, clear, review_reply, notify)
             except Exception:
                 continue
     except Exception:  # disk and discovery errors must never stop the monitor
