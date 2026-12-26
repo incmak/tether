@@ -898,14 +898,15 @@ def _codex_scope(tool_call, raw):
             lines.append(inner['text'].strip())
     if isinstance(raw.get('url'), str):
         _add_path(lines, raw['url'])
-    asked = raw.get('additionalPermissions')
+    asked = raw.get('additionalPermissions') or raw.get('permissions')  # with a command, or a request of its own
     files = asked.get('fileSystem') if isinstance(asked, dict) else None
     files = {key: value for key, value in files.items() if isinstance(value, list)} if isinstance(files, dict) else {}
     named = [(access, path) for access in ('read', 'write') for path in files.get(access, ())]
     named += [(entry.get('access'), entry['path'].get('path')) for entry in files.get('entries', ())
               if isinstance(entry, dict) and isinstance(entry.get('path'), dict) and entry['path'].get('type') == 'path']
+    named = [(access, path) for access, path in named if isinstance(access, str) and isinstance(path, str)]
     lines += dict.fromkeys(f'{access} {path}' for access, path in named)
-    shown = {path for _, path in named if isinstance(path, str)}
+    shown = {path for _, path in named}
     for place in tool_call.get('locations') if isinstance(tool_call.get('locations'), list) else []:
         path = place.get('path') if isinstance(place, dict) else None
         if isinstance(path, str) and path not in shown:

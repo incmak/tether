@@ -1244,7 +1244,7 @@ class Host:
     def _agent_env(self):
         if self.agent == 'claude':
             return claude_acp.env()
-        return codex_acp.env(self.pane, resume=self.resume_id is not None) if self.agent == 'codex' else None
+        return codex_acp.env(self.pane, self.cwd, resume=self.resume_id is not None) if self.agent == 'codex' else None
 
     def _check_trust(self):
         if self.agent == 'claude':

@@ -100,7 +100,8 @@ def _mode_of(config):
     if profile is not None:
         sandbox = {':workspace': 'workspace-write', ':danger-full-access': 'danger-full-access'}.get(
             profile if isinstance(profile, str) else '')
-    if config.get('profile') is not None or policy == 'untrusted' or sandbox not in ('workspace-write', 'danger-full-access'):
+    if (config.get('profile') is not None or policy not in (None, 'on-request', 'never')
+            or sandbox not in ('workspace-write', 'danger-full-access')):
         return 'read-only'
     if sandbox == 'danger-full-access':
         return 'agent-full-access' if policy == 'never' else 'workspace-write'
@@ -128,7 +129,7 @@ def start_mode(launch, cwd):
     return min(modes, key=list(MODE_FLAGS).index)
 
 
-def env(pane, resume=False):
+def env(pane, cwd, resume=False):
     """The adapter's environment, with the settings that tether-codex gives a terminal tab.
 
     A project failure leaves its settings out: as in project_launch.launch, a broken project never stops a tab."""
@@ -144,7 +145,7 @@ def env(pane, resume=False):
     values.update(CODEX_PATH=shutil.which('codex') or 'codex', CODEX_CONFIG=json.dumps(config), NO_BROWSER='1',
                   **{project_launch.GUARD: '1'})
     if not resume:  # without a mode the adapter lets a model review approvals; a saved chat keeps its own mode
-        values['INITIAL_AGENT_MODE'] = start_mode(config, os.getcwd())
+        values['INITIAL_AGENT_MODE'] = start_mode(config, cwd)
     return values
 
 
