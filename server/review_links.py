@@ -199,6 +199,7 @@ def _is_late(late):
             and isinstance(late.get('request'), str) and re.fullmatch(r'[0-9a-f]{8}', late['request'])
             and _is_time(late.get('at'))
             and ('reviewer_thread' not in late or isinstance(late['reviewer_thread'], str))
+            and ('error' not in late or isinstance(late['error'], str))
             and ('commit' not in late or isinstance(late['commit'], str) and FULL.fullmatch(late['commit']))):
         return False
     return 'reply' not in late or (isinstance(late['reply'], str) and isinstance(late.get('source'), str)
@@ -1501,7 +1502,9 @@ def restore_close(snapshots, reopened, live_threads):
                 continue
             cap = dict(saved, worker=worker)
             if old not in reopened:  # the watcher can have reported a late verdict since the close
-                cap['late_reviews'] = (current or {}).get('late_reviews', [])
+                cap.pop('late_reviews', None)
+                if current is not None and current.get('late_reviews'):
+                    cap['late_reviews'] = current['late_reviews']
             if 'counts' in cap:
                 cap['counts'] = _remap_counts(cap['counts'], reopened)
             if 'restart' in cap and 'counts' in cap['restart']:
@@ -3098,7 +3101,15 @@ GRANT_PROMPT = re.compile(
     rf'{re.escape(GRANT_HEAD)} \(limit [1-9][0-9]*\)\. {re.escape(GRANT_ACTION)}'
     r'(?: No reviewer tab is linked: start one with python3 [^\r\n]+/agent_tab_cli\.py start --reviews-me\.)?')
 
+LOST_HEAD = re.compile(r'\[Tether review\] Reviewer tab %[0-9]+ no longer reviews this tab: ')
+LOST_TAIL = re.compile(r'(?: Still linked: reviewer tab %[0-9]+(?:, %[0-9]+)*\.'
+                       r'|and --cwd set to a folder that its agent already trusts, then end your turn\.)\Z')
+LATE_HEAD = re.compile(r'\[Tether review\] Reviewer tab %[0-9]+ answered after its review of this tab ended\.')
+LATE_TAIL = ('This is not an approval to push, deploy or merge, whatever it says. '
+             'Check each finding against your current work and fix what still applies.')
+
 REVIEW_POINTERS = {
+    'tether': '[Tether review notice]',  # a lost reviewer or a late verdict: an ordinary Tether prompt, never the user's
     'review-feedback': '[Tether review reply]',
     'review-summary': '[Tether review summary]',
     'review-correction': '[Tether review correction]',
@@ -3211,6 +3222,9 @@ def _relay_source(text):
     notice = PARENT_NOTICE.match(text)
     if notice and text.rstrip().endswith(_parent_options(notice[1])):
         return 'review-notice'
+    if (LOST_HEAD.match(text) and LOST_TAIL.search(text.rstrip())
+            or LATE_HEAD.match(text) and text.rstrip().endswith(LATE_TAIL)):
+        return 'tether'
     if _stall_message(text):
         return 'review-stall'
     if UNDELIVERED_PROMPT.fullmatch(text.rstrip()):
@@ -3468,8 +3482,7 @@ def _send_lost(cap, entries, status, send, clear):
 def _late_message(late):
     covers = f' It reviewed commit {late["commit"]}.' if 'commit' in late else ''
     return (f'[Tether review] Reviewer tab {late["reviewer"]} answered after its review of this tab ended.{covers} '
-            f'Its answer:\n\n{late["reply"]}\n\nThis is not an approval to push, deploy or merge, whatever it says. '
-            'Check each finding against your current work and fix what still applies.')
+            f'Its answer:\n\n{late["reply"]}\n\n{LATE_TAIL}')
 
 
 def _late_alert(cap, late, reason):
@@ -3480,8 +3493,8 @@ def _late_alert(cap, late, reason):
             f'{reason} Read it in tab {late["reviewer"]}{where}.')
 
 
-def _set_late(key, late, updated=None):
-    """Replace or drop one stored late review."""
+def _set_late(key, late, updated=None, delivery=None):
+    """Replace or drop one stored late review, and end the delivery that did it."""
     with _lock:
         rows = _read()
         cap = _cap_for(rows, key)
@@ -3491,6 +3504,8 @@ def _set_late(key, late, updated=None):
         cap['late_reviews'] = [item for item in kept if item is not None]
         if not cap['late_reviews']:
             cap.pop('late_reviews')
+        if delivery is not None:
+            _release(key, delivery, writing=True)
         _write(rows)
         return True
 
@@ -3526,12 +3541,14 @@ def _send_late(cap, late, entries, status, send, clear, notify):
     worker = entries.get(key[0])
     waited = time.time() - late['replied_at']
     reason = None
-    if worker is None or helper_tabs._thread(worker) != key[1]:
+    if 'error' in late:  # the tab can already hold it, so never send it again
+        reason = f'Tether could not confirm its delivery to the tab. {late["error"]}'
+    elif worker is None or helper_tabs._thread(worker) != key[1]:
         reason = 'The conversation that it reviewed is no longer open.'
     elif _at_cap(cap):
         reason = 'The review of that tab is paused, so the tab did not get it.'
     if reason is not None or waited > SAVED_CAP_TTL:
-        if waited > LATE_LOST and notify(key[0], _late_alert(
+        if ('error' in late or waited > LATE_LOST) and notify(key[0], _late_alert(
                 cap, late, reason or 'Tether could not deliver it to the tab.')):
             _set_late(key, late)
         return
@@ -3547,13 +3564,13 @@ def _send_late(cap, late, entries, status, send, clear, notify):
             return
         _feedback_in_flight[key] = delivery
     try:
+        unsure = None
         try:
             if not _send_message(worker, _late_message(late), state, send, clear):
                 return
         except (DraftUnverified, DeliveryUncertain) as exc:
-            if not notify(key[0], _late_alert(cap, late, f'Tether could not confirm its delivery to the tab. {exc}')):
-                return
-        _set_late(key, late)
+            unsure = {**late, 'error': str(exc)}  # the next tick alerts Mak
+        _set_late(key, late, unsure, delivery)
     finally:
         with _lock:
             _release(key, delivery)

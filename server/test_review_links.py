@@ -8843,7 +8843,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertIn('do not push, deploy or merge', text)
         self.assertIn('agent_tab_cli.py start --reviews-me', text)
         self.assertNotIn('\n', text)
-        self.assertIsNone(review_links._relay_source(text))
+        self.assertEqual(review_links._relay_source(text), 'tether')
         self.assertIsNone(self.lost_notice())
 
     def test_reviewer_started_in_the_notice_turn_gets_the_finished_work(self):
@@ -8967,7 +8967,7 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertIn(FINDINGS, text)
         self.assertIn(self.HASH, text)
         self.assertIn('after its review of this tab ended', text)
-        self.assertIsNone(review_links._relay_source(text))
+        self.assertEqual(review_links._relay_source(text), 'tether')
         self.assertEqual(self.late_reviews(), [])
         self.assert_no_approval()
         self.alert.assert_not_called()
@@ -9120,6 +9120,62 @@ class ReviewLinksTests(unittest.TestCase):
         self.assertTrue(review_links.restore_close([snapshot], {'%21': ('%22', PARENT_THREAD)},
                                                    {'%13': WORKER_THREAD}))
         self.assertEqual(self.late_reviews(), [])
+
+    def test_late_and_lost_notices_reset_no_review_count(self):
+        # Review of B885: Antigravity keeps no receipts, so these notices looked like a prompt from Mak (R10).
+        late = review_links._late_message({'reviewer': '%12', 'request': 'abcdef12', 'at': 1, 'commit': self.HASH,
+                                           'reply': FINDINGS})
+        lost = {'reviewer': '%12', 'reason': 'reviewer tab is gone', 'at': 1}
+        texts = {'late': late, 'lost': review_links._lost_message(lost, []),
+                 'lost, one left': review_links._lost_message(lost, ['%14', '%15']),
+                 'file': f'{review_links.REVIEW_POINTERS["tether"]} Read the full text in /srv/late.txt'}
+        for agent, (name, text) in product(REVIEW_TRANSCRIPT_AGENTS, texts.items()):
+            if name == 'file' and agent != 'antigravity':
+                continue  # their receipt holds the source
+            with self.subTest(agent=agent, notice=name):
+                self.add(worker_thread=WORKER_THREAD)
+                rows = self.rows()
+                cap = next(row for row in rows if row.get('cap'))
+                self.set_counts(cap, '%12', rounds=2)
+                self.file.write_text(json.dumps(rows))
+                self.worker.update(agent=agent, writable=True,
+                                   transcript=str(self.file.parent / f'{name}-{agent}.jsonl'))
+                if agent == 'claude':
+                    self.worker['registry'] = '/r'
+                self.turn_source = server.review_turn_source
+                with injected_prompts.track_send(self.worker, text, 'review') as delivery:
+                    self.write_worker_turn(delivery)
+                self.assertEqual(self.turn_source(self.worker)[0], 'tether')
+                self.request_review()
+                link, = self.links()
+                self.assertEqual(link['rounds'], 2)
+                self.assertTrue(link['awaiting'])  # the work of that turn still gets its review
+                self.write_worker_turn('Please start over.', mode='w' if agent == 'antigravity' else 'a')
+                self.assertEqual(self.turn_source(self.worker)[0], 'user')
+
+    def test_uncertain_late_delivery_is_never_sent_again(self):
+        for failure in (DraftUnverified(), DeliveryUncertain()):
+            with self.subTest(failure=type(failure).__name__):
+                self.open_review()
+                review_links.remove('%13', '%12')
+                self.anchored_reply = FINDINGS
+                self.send.side_effect = failure
+                self.alert.reset_mock()
+                self.alert.return_value = False  # the alert fails too
+                for _ in range(4):
+                    self.observe(**{'%12': 'Idle', '%13': 'Idle'})
+                self.assertEqual(len(self.worker_texts()), 1)
+                self.assertEqual(len(self.late_reviews()), 1)
+                self.alert.return_value = None
+                self.alert.reset_mock()
+                self.observe()
+                self.observe()
+                self.alert.assert_called_once()
+                self.assertIn('could not confirm', self.alert.call_args.args[1])
+                self.assertEqual(self.late_reviews(), [])
+                self.assertEqual(len(self.worker_texts()), 1)
+                self.send.side_effect = None
+                self.anchored_reply = None
 
     def test_malformed_late_review_is_dropped(self):
         good = {'reviewer': '%12', 'request': '0123abcd', 'at': 1.0}
