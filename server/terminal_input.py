@@ -4738,7 +4738,7 @@ CODEX_LATEST_WAIT = 1
 
 def _codex_latest_pill(styled, width):
     '''The (column, row), from 1, of the "Back to bottom" pill on a scrolled screen that is verified as a whole, else
-    None: the composer with its frame, a footer that codex_input_box knows, and the coloured pill right above the box.
+    None: the composer with its frame, the scrolled view's footer, and the coloured pill right above the box.
     The rewind browser and the "esc again" hint fail the footer check.'''
     raw = styled.removesuffix('\n').split('\n')
     lines = [ANSI_SGR.sub('', row) for row in raw]  # split('\n'): one row of the pane each, for the row number.
@@ -4753,9 +4753,11 @@ def _codex_latest_pill(styled, width):
     if not match or '\x1b[38;' not in raw[row]:  # Chat text above the box has no such colour.
         return None
     last = next(i for i in range(len(lines) - 1, -1, -1) if lines[i].strip())
+    hint = codex_without_plan(codex_without_context(lines[last])).rstrip()
+    if last <= frame[1] or not CODEX_SCROLLED_HINT.fullmatch(hint):
+        return None  # An unscrolled screen can show a coloured arrow above the box too.
     footed = list(lines)
-    if last > frame[1] and CODEX_SCROLLED_HINT.fullmatch(lines[last].rstrip()):
-        footed[last] = '  ? for shortcuts'
+    footed[last] = '  ? for shortcuts'
     if codex_composer_row(footed, width) != start:
         return None
     return match.start(1) + 1, row + 1

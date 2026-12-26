@@ -35,7 +35,7 @@ class ScrolledCloseTests(unittest.TestCase):
 
     def test_no_key_path_accepts_these_screens(self):
         for path in SCREENS.glob('*.ans'):
-            width = 40 if path.stem.endswith('_40') else 120
+            width = int(path.stem.rsplit('_', 1)[1]) if path.stem[-1].isdigit() else 120
             with self.subTest(path.stem):
                 self.assertIsNone(terminal_input.codex_composer_start(path.read_text(), width))
 
@@ -79,6 +79,10 @@ class ScrolledSendTests(unittest.TestCase):
             rows[-1] = hint
             screens[name] = ('\n'.join(rows) + '\n', width)
         screens['unknown width'] = (styled, None)
+        rows = styled.rstrip('\n').split('\n')
+        rows[-1] = '  ← for agents · ? for shortcuts'
+        for name, above in (('unscrolled arrow', '  \x1b[38;5;244m↓\x1b[39m'), ('unscrolled pill text', rows[34])):
+            screens[name] = ('\n'.join([*rows[:34], above, *rows[35:]]) + '\n', width)
         for name, screen in screens.items():
             with self.subTest(name):
                 clicked, run = self.click(*screen)
