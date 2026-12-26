@@ -1185,6 +1185,40 @@ def _mak_reply(headers, text):
     return isinstance(text, str) and not text.strip().startswith(('/', '!')) and _mak_request(headers)
 
 
+def _mak_delivery(handler):
+    """True when a delivery route (/message, /broadcast, /input-draft) came from Mak's browser or phone (B1405)."""
+    if not answer_gate.from_mak(handler):
+        return False
+    # A real served request always carries a socket and identifies a browser; in-process test mocks omit both.
+    if (getattr(handler, 'connection', None) is None
+            and 'User-Agent' not in handler.headers and 'X-Tether-Client' not in handler.headers):
+        return True
+    return _mak_request(handler.headers)
+
+
+_DEFINITELY_UNSENT = (
+    DraftError, ConversationChanged, ask_bridge.ScreenReplyBlocked, TrustCardOpen, pane_transition.Conflict, ValueError,
+)
+
+
+@contextmanager
+def _agent_delivery(entry, *, extra_unsent=()):
+    """Mark a non-Mak delivery so later review-link and Needs-you watchers never treat its turn as Mak's (B1405)."""
+    unsent = _DEFINITELY_UNSENT + extra_unsent
+    pane = entry['id']
+    thread = helper_tabs._thread(entry)
+    with review_links.agent_delivery(pane, worker_thread=thread or '', definitely_unsent=unsent), \
+            attention.STORE.agent_delivery(pane, entry.get('thread'), definitely_unsent=unsent):
+        yield
+
+
+def _agent_tab_send(config, message, state=None, *, sender=None):
+    """An owner agent's send to its helper (agent_tab_cli send, test-tab reuse). The stamp is stored before the
+    paste, so the helper's turn cannot read as Mak's (B1405)."""
+    with _agent_delivery(config):
+        return review_send(config, message, state, held=True, agent_message=True, sender=sender)
+
+
 def _restart_saved_review(entry, headers):
     try:
         review_links.mak_reply(entry['id'], helper_tabs.verified_thread(entry), actor=audit.actor_from_request(headers))
@@ -4125,8 +4159,12 @@ def _start_calls():
 
 def broadcast_message(body, *, user=False):
     """POST /mobile/api/broadcast: one guarded broker for every multi-pane send (the Agents page and `tether broadcast`)."""
+    def send(entry, text, state):
+        with nullcontext() if user else _agent_delivery(entry):
+            return send_text(entry, text, state, user=user)
+
     return broadcast.deliver(body.get('message'), body.get('panes'), via=body.get('via') or 'direct', master=body.get('master'), exclude=body.get('exclude'),
-                             entries=current_sessions, status=live_status, send=partial(send_text, user=user), cli=str(ROOT.parent / 'tether'))
+                             entries=current_sessions, status=live_status, send=send, cli=str(ROOT.parent / 'tether'))
 
 
 DEFAULT_WINDOW = 150
@@ -4227,7 +4265,7 @@ def _settled_input_draft(config, state, run, *, now=None):
     return None
 
 
-def input_draft_action(config, action, token, run=subprocess.run):
+def input_draft_action(config, action, token, run=subprocess.run, *, from_mak=True):
     """Read and act on a draft inside SEND_LOCK and screen_write."""
     if config.get('agent_channel') == agy_acp.CHANNEL:
         return 409, {'error': agy_acp.screen_write_refused(config)}
@@ -4252,8 +4290,10 @@ def input_draft_action(config, action, token, run=subprocess.run):
                 return 409, {'error': 'Open the terminal to run a command from the input box.'}
             if not _draft_idle(fresh_status(config)):
                 raise InputDraftNotReady(config)
-            send_input_draft(config, draft['rows'], run)
-            attention.STORE.clear(config['id'], config.get('thread'))
+            with nullcontext() if from_mak else _agent_delivery(config, extra_unsent=(DraftChanged, InputDraftNotReady)):
+                send_input_draft(config, draft['rows'], run)
+            if from_mak:
+                attention.STORE.clear(config['id'], config.get('thread'))
         else:
             terminal_clear_draft(config, run=run, input_token=token)
     except DraftChanged:
@@ -6097,7 +6137,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == agent_tabs.PATH:
                 agent_tabs.serve(self, body, sessions=current_sessions, fresh=fresh_sessions, folder=agent_folder, snapshot=marked_snapshot,
                                  last_reply=last_reply, reply_cut=reply_cut, run=subprocess.run, lock=pane_write(bind='thread' in body), send_lock=SEND_LOCK,
-                                 status=shared_status, send=partial(review_send, held=True, agent_message=True), timeline=timeline,
+                                 status=shared_status, send=_agent_tab_send, timeline=timeline,
                                  task_tree=live_task_tree, fresh_status=fresh_status, watching=watching,
                                  screen_write=screen_write, web_draft=partial(_web_draft, bounded=True),
                                  user_prompt_at=task_user_prompt_at, last_turn=last_turn)
@@ -6229,10 +6269,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.respond(400, {'error': 'Enter a message first.'})
                 return
             if self.path == '/mobile/api/broadcast':
-                result = broadcast_message(body, user=self.headers.get('X-Tether-Client') != 'agent-cli')
-                for row in result.get('results') or []:
-                    if row.get('result') in ('sent', 'sent_busy'):
-                        attention.STORE.clear(row.get('pane'))  # you answered that tab
+                is_mak = _mak_delivery(self)
+                result = broadcast_message(body, user=is_mak)
+                if is_mak:
+                    for row in result.get('results') or []:
+                        if row.get('result') in ('sent', 'sent_busy'):
+                            attention.STORE.clear(row.get('pane'))  # you answered that tab
                 self.respond(200, result)
                 return
             if self.path == '/mobile/api/accounts/refresh':
@@ -6818,7 +6860,7 @@ class Handler(BaseHTTPRequestHandler):
                             _check_tab_write(config, thread)
                             if thread != config.get('thread'):
                                 raise ConversationChanged(SEND_CONVERSATION_CHANGED)
-                            result = input_draft_action(config, action, token, subprocess.run)
+                            result = input_draft_action(config, action, token, subprocess.run, from_mak=_mak_delivery(self))
                 except ConversationChanged:
                     self.respond(409, {'error': SEND_CONVERSATION_CHANGED})
                 else:
@@ -7303,12 +7345,13 @@ class Handler(BaseHTTPRequestHandler):
                         op_claimed = auth_result['op_claimed']
                     resume_check = _prepare_resume_message(message)
                     resume = {'resume_check': resume_check} if resume_check is not None else {}
-                    # A header proves nothing: the reset also needs the socket proof. Without it the message still goes.
-                    if (self.path == '/mobile/api/message' and not shell_mode and _mak_reply(self.headers, message)
-                            and answer_gate.from_mak(self)):
+                    is_mak = _mak_delivery(self)
+                    # A header proves nothing: Mak-only side effects also need the socket proof. Without it the message still goes.
+                    if self.path == '/mobile/api/message' and not shell_mode and is_mak and _mak_reply(self.headers, message):
                         resume['on_sent'] = partial(_restart_saved_review, config, self.headers)
                     try:
-                        delivery = send_text(config, message, user=True, **resume)
+                        with nullcontext() if is_mak else _agent_delivery(config):
+                            delivery = send_text(config, message, user=is_mak, **resume)
                     except ConversationChanged as exc:
                         if self.path != '/mobile/api/message':
                             raise
@@ -7338,7 +7381,8 @@ class Handler(BaseHTTPRequestHandler):
                     if op_claimed:  # before any other step: a later failure must not release a delivered send
                         settle_op(op_id, payload)
                         op_settled = True
-                    attention.STORE.clear(config['id'], config.get('thread'))  # you answered the tab
+                    if is_mak:
+                        attention.STORE.clear(config['id'], config.get('thread'))  # you answered the tab
                     self.respond(200, payload)
                 except write_auth.ConfirmError as exc:
                     self.respond(exc.status, {'error': str(exc), 'reason': exc.reason})

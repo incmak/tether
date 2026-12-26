@@ -291,6 +291,26 @@ class Commands(unittest.TestCase):
                 self.world.act('%1', action='send', pane='%2', message='go')
         self.assertEqual(self.world.sent, [])
 
+    def test_send_marks_live_review_cap_so_worker_turn_does_not_reset_it(self):
+        # B1405: a coordinator send is an agent delivery, so the worker's turn must not reset a live review cap.
+        worker_thread = '1f8fad5b-d9cb-469f-a165-70867728950e'
+        reviewer_thread = '2f8fad5b-d9cb-469f-a165-70867728950e'
+        self.world.entries[1].update(thread=worker_thread, registry=True)
+        self.world.act('%1', action='claim')
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(coordinator.review_links, 'FILE', Path(root) / 'review-links.json'):
+            cap = dict(cap=True, worker='%2', worker_thread=worker_thread, name='tab 2',
+                       paused=True, counts={'%9': {'rounds': coordinator.review_links.MAX_ROUNDS}},
+                       cap_reset='original')
+            link = dict(worker='%2', worker_thread=worker_thread, reviewer='%9', reviewer_thread=reviewer_thread,
+                        name='tab 2', agent='codex', created=1.0, seen_working=False, awaiting=False)
+            coordinator.review_links.FILE.write_text(json.dumps([cap, link]))
+            body = self.world.act('%1', action='send', pane='%2', message='Check logs.')
+            self.assertTrue(body['sent'], body)
+            stored_cap = next(row for row in json.loads(coordinator.review_links.FILE.read_text()) if row.get('cap'))
+            self.assertIn('agent_prompt', stored_cap)
+            self.assertIn('parent_send_at', stored_cap)
+
     def test_send_refuses_peer_reply_ask_and_never_clears_it(self):
         peer_thread = '1f8fad5b-d9cb-469f-a165-70867728950e'
         other_thread = '2f8fad5b-d9cb-469f-a165-70867728950e'

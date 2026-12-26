@@ -378,7 +378,7 @@ class CallSiteTests(unittest.TestCase):
         with patch.object(spend_guard, 'check', side_effect=PAUSED) as check, \
                 patch.object(agent_tabs.review_links, 'check_agent_send') as send:
             with self.assertRaisesRegex(ValueError, 'daily limit'):
-                agent_tabs._before_helper_send({'id': '%2', 'agent': 'codex', 'codex_profile': 'foundry'}, Mock())
+                agent_tabs._check_helper_send({'id': '%2', 'agent': 'codex', 'codex_profile': 'foundry'}, Mock())
         check.assert_called_once_with(spend_guard.FOUNDRY)
         send.assert_not_called()
 

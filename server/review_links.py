@@ -9,6 +9,7 @@ B1267: a work turn asks the reviewer only when the worker reports the work done:
 findings ('findings_open'), with no uncommitted changes. Resends, scope recovery, deferral probes and resume keep their
 own triggers.
 """
+from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import json
@@ -105,6 +106,7 @@ GRACE = 30
 LOSS_TICKS = 30
 START_WAIT = 300
 AGENT_PROMPT_TTL = 600  # an agent prompt that started no turn in 10 minutes no longer blocks Mak's restart
+AGENT_PROMPTS_LIMIT = 8  # cap per-worker list of pending agent stamps (B1405 r2 B1)
 SEND_GAP = 6
 DEFER_PROBE_GAP = 10
 TRANSCRIPT_TAIL_BYTES = 256 * 1024
@@ -371,8 +373,28 @@ def _sanitize(row):
             row['restart']['counts'] = _clean_reviewer_counts(restart['counts'])
         row['restart'].update({field: restart[field] for field in ('paused', 'agent')
                                if type(restart.get(field)) is bool})
+        row['restart'].update({field: restart[field] for field in ('at', 'agent_at')
+                               if _is_time(restart.get(field))})
+        if isinstance(restart.get('id'), str) and restart['id']:
+            row['restart']['id'] = restart['id']
     elif restart is True:  # a restart without baseline counts from an older store
         row['restart'] = {}
+    if not isinstance(row.get('agent_prompt_after'), str) or not row['agent_prompt_after']:
+        row.pop('agent_prompt_after', None)
+    raw_stamps = row.pop('agent_prompts', None)
+    if isinstance(raw_stamps, list):
+        valid_stamps = []
+        for stamp in raw_stamps:
+            if not isinstance(stamp, dict) or not _is_time(stamp.get('at')):
+                continue
+            item = {'at': stamp['at'], 'ttl': stamp['ttl'] if _is_time(stamp.get('ttl')) else stamp['at']}
+            if stamp.get('pre') is True:
+                item['pre'] = True
+            if isinstance(stamp.get('after'), str) and stamp['after']:
+                item['after'] = stamp['after']
+            valid_stamps.append(item)
+        if valid_stamps:
+            row['agent_prompts'] = valid_stamps[-AGENT_PROMPTS_LIMIT:]
     prompts = row.pop('review_prompts', None)
     if isinstance(prompts, list):
         valid = [marker for marker in prompts if isinstance(marker, str) or
@@ -426,6 +448,8 @@ def _merge_counts(first, second):
     for reviewer, counts in second.items():
         own = merged.get(reviewer, {})
         merged[reviewer] = {field: max(own.get(field, 0), counts.get(field, 0)) for field in own.keys() | counts.keys()}
+    if merged.get('agent_prompts'):
+        merged['agent_prompt'] = max(s.get('ttl', s['at']) for s in merged['agent_prompts'])
     return merged
 
 
@@ -483,7 +507,8 @@ def _migrate(rows, cutoff):
         if ambiguous and any(not _saved(row) and isinstance(row.get('restart'), dict) and row['restart'].get('agent')
                              for row in peers):
             # An old watcher may have consumed the parent's marker. The flag is the only evidence of its turn.
-            cap['restart'] = {**_restart_state(cap), 'agent': True}
+            cap['restart'] = {'counts': cap.get('counts', {}),
+                              'paused': bool(cap.get('paused') or cap.get('unreadable')), 'agent': True}
         if all(_saved(row) for row in peers):
             cap['saved_at'] = max(row['saved_at'] for row in peers)
         current[key] = cap
@@ -1300,6 +1325,8 @@ def _remap_counts(counts, reopened):
         if new and sep and thread in ('', new[1]):
             key = f'{new[0]}:{thread}'
         merged = _merge_counts(merged, {key: values})
+    if merged.get('agent_prompts'):
+        merged['agent_prompt'] = max(s.get('ttl', s['at']) for s in merged['agent_prompts'])
     return merged
 
 
@@ -1431,27 +1458,89 @@ def _parent_can_decide(cap):
     return not _saved(cap) or stage.get('sent') or _feedback_in_flight.get(_cap_key(cap)) == stage
 
 
-def mark_parent_send(worker, *, worker_thread=None):
-    """Stamp the worker's live caps before a parent prompt is delivered: its turn can finish before the send
-    returns. Only an upgrade pause reads the stamp. A failed send keeps it: the pause then holds for at most
-    AGENT_PROMPT_TTL. agent_prompt() still runs after delivery (B189)."""
+@contextmanager
+def agent_delivery(worker, *, worker_thread=None, definitely_unsent=()):
+    """Stamp live caps before a non-Mak delivery so a fast turn or mid-tick watcher cannot reset them (B1405).
+
+    Appends a per-delivery stamp to cap['agent_prompts'] (capped at AGENT_PROMPTS_LIMIT) so concurrent or
+    queued agent sends each keep their own pre-delivery timestamp. On a definite pre-delivery refusal
+    (definitely_unsent), removes only this delivery's stamp while keeping parent_send_at for upgrade pauses.
+    On delivery or an uncertain error, refreshes this stamp's TTL (preserving its pre-delivery `at` time).
+    """
+    saved = []
     with _lock:
         rows = _read()
         at = time.time()
-        marked = False
         for cap in rows:
             if _is_cap(cap) and _matches(cap, worker, worker_thread) and not _saved(cap):
+                restart_id = cap['restart'].get('id') if isinstance(cap.get('restart'), dict) else None
+                stamp = {'at': at, 'ttl': at, 'pre': True}
+                if restart_id is not None:
+                    stamp['after'] = restart_id
+                stamps = [*_pending_agent_prompts(cap, at=at), stamp]
+                _sync_agent_prompts(cap, stamps)
                 cap['parent_send_at'] = at
-                marked = True
-        if marked:
+                saved.append((_cap_key(cap), stamp))
+        if saved:
             _write(rows)
 
+    def _refresh_ttl():
+        if not saved:
+            return
+        with _lock:
+            rows = _read()
+            now = time.time()
+            changed = False
+            for key, stamp in saved:
+                cap = _cap_for(rows, key)
+                if cap is None or _saved(cap):
+                    continue
+                stamps = cap.get('agent_prompts')
+                if not isinstance(stamps, list):
+                    continue
+                for item in stamps:
+                    if item == stamp:
+                        item['ttl'] = now
+                        _sync_agent_prompts(cap, stamps)
+                        changed = True
+                        break
+            if changed:
+                _write(rows)
 
-def agent_prompt(worker, sender=None, sender_thread=None, *, worker_thread=None):
-    """Mark an agent turn and let the parent grant two more rounds once per task."""
+    try:
+        yield
+    except definitely_unsent:
+        if saved:
+            with _lock:
+                rows = _read()
+                changed = False
+                for key, stamp in saved:
+                    cap = _cap_for(rows, key)
+                    if cap is None or _saved(cap):
+                        continue
+                    stamps = cap.get('agent_prompts')
+                    if isinstance(stamps, list) and stamp in stamps:
+                        remaining = list(stamps)
+                        remaining.remove(stamp)
+                        _sync_agent_prompts(cap, remaining)
+                        changed = True
+                if changed:
+                    _write(rows)
+        raise
+    except BaseException:
+        _refresh_ttl()
+        raise
+    _refresh_ttl()
+
+
+def agent_prompt(worker, sender=None, sender_thread=None, *, worker_thread=None, stamped=False):
+    """Mark an agent turn and let the parent grant two more rounds once per task.
+    stamped: agent_delivery() covered this send. A second stamp here would outlive the agent's turn and hide Mak's
+    next one. Saved caps get no stamp there, so they still get one here."""
     with _lock:
         rows = _read()
         marked = False
+        now = time.time()
         for cap in rows:
             if not (_is_cap(cap) and _matches(cap, worker, worker_thread)):
                 continue
@@ -1459,14 +1548,17 @@ def agent_prompt(worker, sender=None, sender_thread=None, *, worker_thread=None)
             grant = 'limit' not in cap and _from_parent(stage, sender, sender_thread)
             if _saved(cap) and not (grant and _parent_can_decide(cap)):
                 continue
-            cap['agent_prompt'] = time.time()
+            if stamped and not grant and not _saved(cap):
+                continue
+            if not stamped or _saved(cap):
+                _sync_agent_prompts(cap, [*_pending_agent_prompts(cap, at=now), {'at': now, 'ttl': now}])
             if grant:
                 cap['limit'] = MAX_ROUNDS + EXTRA_ROUNDS
                 cap['grant_rounds'] = _failed_rounds(cap)
                 for field in ('paused', 'parent_stage', 'parent_missing'):
                     cap.pop(field, None)
                 if _saved(cap):
-                    cap['saved_at'] = time.time()
+                    cap['saved_at'] = now
             marked = True
         if marked:
             _write(rows)
@@ -1580,6 +1672,42 @@ def _lost(link, reason, cap=None):
 def _agent_prompt_fresh(cap, at=None):
     sent = cap.get('agent_prompt')
     return sent is not None and (time.time() if at is None else at) < sent + AGENT_PROMPT_TTL
+
+
+def _sync_agent_prompts(cap, stamps):
+    """Store the capped list of pending agent stamps and keep cap['agent_prompt'] in sync."""
+    stamps = stamps[-AGENT_PROMPTS_LIMIT:]
+    if stamps:
+        cap['agent_prompts'] = stamps
+        cap['agent_prompt'] = max(s.get('ttl', s['at']) for s in stamps)
+    else:
+        cap.pop('agent_prompts', None)
+        cap.pop('agent_prompt', None)
+
+
+def _pending_agent_prompts(cap, at=None):
+    """Pending agent stamps still within AGENT_PROMPT_TTL at `at` (default now)."""
+    now = time.time() if at is None else at
+    stamps = cap.get('agent_prompts')
+    if stamps:
+        if not _agent_prompt_fresh(cap, now):
+            return []
+        return [dict(s) for s in stamps if now < s.get('ttl', s['at']) + AGENT_PROMPT_TTL]
+    if _agent_prompt_fresh(cap, now):
+        sent = cap['agent_prompt']
+        return [{'at': sent, 'ttl': sent}]
+    return []
+
+
+def _stamp_newer_than_restart(stamp, start):
+    """True when a pre-delivery stamp belongs to a turn that starts after `start`."""
+    if not isinstance(start, dict):
+        return False
+    if stamp.get('after') is not None and stamp['after'] == start.get('id'):
+        return True
+    if stamp.get('pre') and _is_time(start.get('at')) and start['at'] < stamp['at']:
+        return True
+    return False
 
 
 def _parent_sent(cap, at=None):
@@ -1972,7 +2100,12 @@ def _merge(old, updated, stored):
             if key == 'parent_window_at':
                 _keep_latest_time(merged, key, (stored, updated))  # Two watchers can renew the same window.
             continue
-        if key == 'review_prompts':
+        if key == 'agent_prompts':
+            before, after = old.get(key, []), updated.get(key, [])
+            pending = [stamp for stamp in stored.get(key, []) if stamp not in before or stamp in after]
+            pending.extend(stamp for stamp in after if stamp not in before and stamp not in pending)
+            _sync_agent_prompts(merged, pending)
+        elif key == 'review_prompts':
             before, after = old.get(key, []), updated.get(key, [])
             pending = [marker for marker in stored.get(key, []) if marker not in before or marker in after]
             pending.extend(marker for marker in after if marker not in before and marker not in pending)
@@ -1984,6 +2117,8 @@ def _merge(old, updated, stored):
             merged[key] = updated[key]
         else:
             merged.pop(key, None)
+    if merged.get('agent_prompts'):
+        merged['agent_prompt'] = max(s.get('ttl', s['at']) for s in merged['agent_prompts'])
     return merged
 
 
@@ -2209,9 +2344,12 @@ def _drop_scope_recovery(cap):
         cap['scope_reset'] = secrets.token_hex(8)  # Retry timers for the old completion must expire with it.
 
 
-def _reset_cap(cap, start=None, *, replayed=False):
+def _reset_cap(cap, start=None, *, replayed=False, keep_agent_prompt=False):
     _drop_scope_recovery(cap)
-    for field in ('agent_prompt', 'parent_stage', 'parent_missing', 'grant_pending', 'grant_delivery_error', 'escalate'):
+    drop = ('parent_stage', 'parent_missing', 'grant_pending', 'grant_delivery_error', 'escalate')
+    if not keep_agent_prompt:
+        drop = ('agent_prompt', 'agent_prompts', 'agent_prompt_after', *drop)
+    for field in drop:
         cap.pop(field, None)
     # Mak's answer restarts the ordinary review even when it cannot establish an automatic task.
     if not replayed or 'auto_until' not in cap:
@@ -2758,7 +2896,8 @@ def _idle_source(link, cap, turn_read):
 
 
 def _restart_state(cap):
-    return {'counts': cap.get('counts', {}), 'paused': bool(cap.get('paused') or cap.get('unreadable'))}
+    return {'counts': cap.get('counts', {}), 'paused': bool(cap.get('paused') or cap.get('unreadable')),
+            'at': time.time(), 'id': secrets.token_hex(6)}
 
 
 PARENT_SUMMARY = (f'[Tether review] {MAX_ROUNDS} review rounds still found blocking problems. '
@@ -3397,13 +3536,19 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 _pause_unreadable_scope(link, cap)
                 return link
     if state == 'Idle' and read_turn and not turn_unavailable:
-        if upgrade_paused:
-            # A parent stamps the cap before it sends the prompt. The store has it once its turn is readable.
+        if upgrade_paused or 'restart' in cap:
+            # An agent send stamps the cap before/after delivery. Re-read so a mid-tick stamp blocks a cap reset.
             with _lock:
                 stored = _cap_for(_read(), key)
             if stored is not None:
                 for field in PARENT_FIELDS:
                     _keep_latest_time(cap, field, (cap, stored))
+                if stored.get('agent_prompts'):
+                    existing = cap.get('agent_prompts') or []
+                    added = [s for s in stored['agent_prompts'] if s not in existing]
+                    if added:
+                        _sync_agent_prompts(cap, [*existing, *added])
+        if upgrade_paused:
             candidate, started, finished = turn_read
             judged = snapshot.get('review_turn_at', float('-inf'))
             fresh_completion = _is_time(finished) and finished > max(judged, cap.get('upgrade_at', float('-inf')))
@@ -3437,6 +3582,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
     if state == 'Idle' and 'restart' in cap and not turn_unavailable:
         start = cap.pop('restart')
         start = start if isinstance(start, dict) else {}
+        newer_agent = False
         if upgrade_paused:
             if start.get('agent') and not fresh_completion:
                 # A parent turn was seen Working, but this read does not show its completion. Keep the evidence
@@ -3458,14 +3604,29 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 # Older watchers could consume the prompt marker before the agent turn ended.
                 cap['review_turn_at'] = max(finished_at, cap.get('review_turn_at', float('-inf')))
         else:
-            by_agent = start.get('agent', False) or _agent_prompt_fresh(cap)
+            if _is_time(started_at):
+                # Decide by pending agent stamps <= started_at; consume only those and keep later stamps for queued
+                # turns. Never use parent_send_at here because it holds only the latest send (B1405 r2 B1).
+                pending = _pending_agent_prompts(cap, at=started_at)
+                matched = [s for s in pending if s['at'] <= started_at]
+                later = [s for s in pending if s['at'] > started_at]
+                by_agent = bool(matched) or (start.get('agent', False) and not _is_time(start.get('agent_at')))
+            else:
+                pending = _pending_agent_prompts(cap)
+                matched = [s for s in pending if not _stamp_newer_than_restart(s, start)]
+                later = [s for s in pending if _stamp_newer_than_restart(s, start)]
+                by_agent = start.get('agent', False) or bool(matched)
+            finished_id = start.get('id')
+            if finished_id is not None and later:
+                later = [{k: v for k, v in s.items() if not (k == 'after' and v == finished_id)} for s in later]
+            newer_agent = bool(later)
             if not (source in NON_WORK_REVIEW_SOURCES or source == 'background' and cap.get('review_prompts')):
-                cap.pop('agent_prompt', None)
+                _sync_agent_prompts(cap, later)
         # A clipped turn can request a review, but it cannot authorize a cap reset.
         if not by_agent and source == 'user' and not clipped:
             user_started = started_at if turn_read[0] == 'user' and _is_time(started_at) else None
             replayed = user_started is not None and user_started <= cap.get('auto_started', float('-inf'))
-            _reset_cap(cap, start, replayed=replayed)
+            _reset_cap(cap, start, replayed=replayed, keep_agent_prompt=not upgrade_paused and newer_agent)
             if user_after_stall:
                 # Other reviewers of this worker must see the same turn after the shared cap resets.
                 sources[key, cap['cap_reset']] = sources[turn]
@@ -3491,7 +3652,12 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         if not (stall_turn or dialog_turn):
             link['seen_working'] = False
         if summary and 'limit' in cap and 'agent_prompt' in cap and not _agent_prompt_fresh(cap):
-            cap['agent_prompt'] = time.time()
+            now = time.time()
+            stamps = cap.get('agent_prompts')
+            if isinstance(stamps, list) and stamps:
+                _sync_agent_prompts(cap, [dict(s, ttl=now) for s in stamps])
+            else:
+                cap['agent_prompt'] = now
     if work_running:
         link.setdefault('working_since', time.time())
         feedback = cap.get('feedback_turn')
@@ -3503,11 +3669,10 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             cap.setdefault('restart', _restart_state(cap))
         if on_hold and link['worker'] not in awaiting and not notice_turn:
             link['seen_working'] = True  # Keep a work turn even while its earlier review is in flight.
-    if work_running and isinstance(cap.get('restart'), dict) and _agent_prompt_fresh(cap):
-        cap['restart'] = {**cap['restart'], 'agent': True}
-        # During an upgrade pause the marker stays: a queued parent turn may start after this one.
-        if not upgrade_paused and 'limit' not in cap and not cap.get('review_prompts'):
-            cap.pop('agent_prompt', None)
+    if work_running and isinstance(cap.get('restart'), dict) and not cap['restart'].get('agent'):
+        eligible = [s for s in _pending_agent_prompts(cap) if not _stamp_newer_than_restart(s, cap['restart'])]
+        if eligible:
+            cap['restart'] = {**cap['restart'], 'agent': True, 'agent_at': eligible[0]['at']}
     if cap.get('paused') == UPGRADE_PAUSE:
         # Keep watching for a new Mak turn while all review requests and reply delivery are on hold.
         if not (turn_unavailable or stall_turn or wake_turn) and (state != 'Working' or work_running):
@@ -4340,6 +4505,18 @@ def _apply_step(old, updated, snapshot, cap, entries, delivery):
                 if _decision(cap) != _decision(snapshot) or old.get('awaiting') and not (
                         updated is not None and updated.get('awaiting')):
                     # A grant or escalation raced with the decision. Re-read the same reply on the next tick.
+                    return False, None
+            if cap.get('cap_reset') != snapshot.get('cap_reset'):
+                before_stamps = snapshot.get('agent_prompts') or []
+                added_stamps = [s for s in (stored.get('agent_prompts') or []) if s not in before_stamps]
+                mid_tick_agent = any(not _stamp_newer_than_restart(s, snapshot.get('restart')) for s in added_stamps)
+                if not mid_tick_agent and not stored.get('agent_prompts'):
+                    mid_tick_agent = any(
+                        _is_time(stored.get(field))
+                        and (not _is_time(snapshot.get(field)) or stored[field] > snapshot[field])
+                        for field in ('agent_prompt', 'parent_send_at'))
+                if mid_tick_agent:
+                    # An agent delivery stamped the cap while this tick decided to reset it. Re-read on the next tick.
                     return False, None
             if link is not None:
                 if updated is None:
