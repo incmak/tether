@@ -42,6 +42,12 @@ FILE_EDITS_LABEL = ('File edits run without asking in this mode, except some sen
                     '.env at the folder root; commands ask.')
 TRUST_REFUSAL = 'Trust this folder in a terminal Antigravity tab first.'
 SCREEN_WRITE_REFUSED = 'This tab uses a direct connection and does not accept terminal key writes.'
+# Only Claude tabs can change their connection (B1774), so only they get the way out (B1788).
+CLAUDE_SCREEN_WRITE_REFUSED = ('This needs the Claude terminal screen, and this tab uses a direct connection. '
+                               'Choose Switch to terminal in the tab menu, then try again.')
+# Claude's /mcp panel is where a server is signed in to. Without a screen Claude prints only a count and no link.
+CLAUDE_MCP_REFUSED = ('A direct connection cannot sign in to MCP servers or manage them. '
+                      'Choose Switch to terminal in the tab menu, then send /mcp there.')
 UNSUPPORTED_CREDENTIAL = ('Antigravity structured (pilot) tabs support Google sign-in and Vertex AI test tabs. '
                           'Gemini API key tabs stay on the terminal channel.')
 
@@ -111,6 +117,11 @@ def server_config():
 
 def is_acp(entry):
     return isinstance(entry, dict) and entry.get('agent_channel') == CHANNEL
+
+
+def screen_write_refused(entry):
+    """Why a direct tab refuses a write that needs a terminal screen."""
+    return CLAUDE_SCREEN_WRITE_REFUSED if entry.get('agent') == 'claude' else SCREEN_WRITE_REFUSED
 
 
 def agent_name(source):
@@ -1360,6 +1371,8 @@ def send_prompt(entry, message, *, proof=None, idle_only=False, pool=None, run=N
         raise ValueError('Message cannot be empty.')
     if any(unicodedata.category(c) == 'Cc' and c not in '\n\t' for c in message):
         raise RuntimeError('The message contains terminal control characters.')
+    if entry.get('agent') == 'claude' and message.split(None, 1)[0] == '/mcp':
+        raise RuntimeError(CLAUDE_MCP_REFUSED)
     sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
     if idle_only and (snap.get('state') != 'idle' or snap.get('turn') is not None):
         raise RuntimeError(f'{agent_name(entry)} is working. Wait for the turn to end.')
@@ -1395,6 +1408,19 @@ def stop_turn(entry, *, turn=None, pool=None, run=None):
             raise HostStale(msg)
         raise RuntimeError(msg)
     return reply.get('result') or {}
+
+
+def stop_task(entry, task_id, *, pool=None, run=None):
+    """Stop one background task of a direct Claude tab. Returns only after Claude confirms the stop."""
+    sess, snap = _require_session(entry, pool=pool, fresh=True, run=run)
+    reply = sess.call('stop_task', timeout=15.0, session=snap['session_id'], task_id=task_id)
+    if isinstance(reply, dict) and reply.get('code') == 'invalid':  # the host started before it knew this operation
+        raise RuntimeError('This tab started before Tether could stop tasks on a direct connection. Restart the tab '
+                           'or choose Switch to terminal in the tab menu when Claude is idle.')
+    if not isinstance(reply, dict) or reply.get('ok') is not True:
+        msg = (reply.get('error') if isinstance(reply, dict) else None) or \
+            f'{agent_name(entry)} did not confirm the stop in time. The task may still stop.'
+        raise HostStale(msg) if isinstance(reply, dict) and reply.get('code') == 'stale' else RuntimeError(msg)
 
 
 def answer_approval(entry, identifier, action=None, *, choice=None, option_id=None, request_id=None,

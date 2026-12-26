@@ -116,7 +116,10 @@ def trusted(cwd, settings=None):
 def session_meta():
     """The settings that tether-claude gives a terminal tab (project hook, folders, advisor), for session/new.
 
-    Any failure gives {}: as in project_launch.launch, a broken project never stops a tab."""
+    The adapter asks for prompt suggestions by default. Tether does not show them, and each one is an extra model
+    request, so they are off (B1788). A project failure leaves its settings out: as in project_launch.launch, a broken
+    project never stops a tab."""
+    options = {'promptSuggestions': False}
     try:
         import project_launch
         pid = project_launch.current_project()
@@ -124,8 +127,10 @@ def session_meta():
                 else project_launch.claude_plain_args([]))
         settings = json.loads(args[args.index('--settings') + 1]) if '--settings' in args else {}
     except Exception:  # noqa: BLE001
-        return {}
-    return {'claudeCode': {'options': {'settings': settings}}} if settings else {}
+        settings = {}
+    if settings:
+        options['settings'] = settings
+    return {'claudeCode': {'options': options}}
 
 
 # Claude runs each command in a process session of its own, so a kill of Claude's group does not reach it --------------

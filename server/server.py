@@ -1147,7 +1147,7 @@ def _set_ultracode(config, body):
     on = body['ultracode']
     if config['agent'] != 'claude' or not isinstance(on, bool):
         raise ValueError('Ultracode is on or off, for Claude only.')
-    if why := agy_acp.SCREEN_WRITE_REFUSED if agy_acp.is_acp(config) else ultracode.refusal(config):
+    if why := agy_acp.screen_write_refused(config) if agy_acp.is_acp(config) else ultracode.refusal(config):
         raise RuntimeError(why)
     unproven = None
     with SEND_LOCK, screen_write(config, body):
@@ -1661,7 +1661,7 @@ def watch_auto_resume():
 
 # These press keys on Claude's screen. A direct Claude tab has no such screen, so they are refused there.
 CLAUDE_SCREEN_WRITES = frozenset(f'/mobile/api/{name}' for name in (
-    'subagent-stop', 'dialog', 'pick', 'type', 'unqueue', 'clear-draft'))
+    'dialog', 'pick', 'type', 'unqueue', 'clear-draft'))
 # Writes that add, remove or rename tmux panes or sessions. After one succeeds, the next list must come from tmux,
 # so a page that refreshes right away sees the new pane (or no longer sees the closed one).
 TMUX_WRITES = {sleep_tabs.PATH, coordinator.PATH, quick_tab.START_PATH, quick_tab.MOVE_PATH, '/mobile/api/split', '/mobile/api/fork', '/mobile/api/delegate', '/mobile/api/agent-tab', '/mobile/api/continue', '/mobile/api/review-link', '/mobile/api/resume', '/mobile/api/restart-tab', '/mobile/api/tab-channel', '/mobile/api/shell', '/mobile/api/session',
@@ -4120,7 +4120,7 @@ def _settled_input_draft(config, state, run, *, now=None):
 def input_draft_action(config, action, token, run=subprocess.run):
     """Read and act on a draft inside SEND_LOCK and screen_write."""
     if config.get('agent_channel') == agy_acp.CHANNEL:
-        return 409, {'error': agy_acp.SCREEN_WRITE_REFUSED}
+        return 409, {'error': agy_acp.screen_write_refused(config)}
     name = INPUT_DRAFT_AGENTS.get(config['agent'])
     if not config.get('writable') or name is None:
         return 409, {'error': 'This session has no writable agent input box.'}
@@ -6795,7 +6795,7 @@ class Handler(BaseHTTPRequestHandler):
             if not config.get('writable'):
                 raise RuntimeError('Messaging is unavailable for this session.')
             if self.path in CLAUDE_SCREEN_WRITES and config['agent'] == 'claude' and agy_acp.is_acp(config):
-                self.respond(409, {'error': agy_acp.SCREEN_WRITE_REFUSED})
+                self.respond(409, {'error': agy_acp.screen_write_refused(config)})
                 return
             if self.path == '/mobile/api/subagent-stop':
                 with SEND_LOCK, screen_write(config, body):
@@ -6866,7 +6866,7 @@ class Handler(BaseHTTPRequestHandler):
                     pane_transition.check(config['id'])
                     if config['agent'] == 'claude' and agy_acp.is_acp(config):
                         if key != 'Escape' or body.get('stop') is not True:
-                            self.respond(409, {'error': agy_acp.SCREEN_WRITE_REFUSED})
+                            self.respond(409, {'error': agy_acp.screen_write_refused(config)})
                             return
                         agy_acp.stop_turn(config, turn=body.get('turn'))
                     elif config['agent'] == 'claude':
@@ -6902,7 +6902,7 @@ class Handler(BaseHTTPRequestHandler):
                         else:
                             stop_antigravity(config)
                     elif config.get('agent_channel') == agy_acp.CHANNEL:
-                        self.respond(409, {'error': agy_acp.SCREEN_WRITE_REFUSED})
+                        self.respond(409, {'error': agy_acp.screen_write_refused(config)})
                         return
                     elif config['agent'] == 'antigravity' and key == 'Escape' and body.get('escape') != 'key':
                         # B911: a page from before the Stop check sends Stop as a bare Escape. Pages now mark an

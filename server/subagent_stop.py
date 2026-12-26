@@ -905,6 +905,23 @@ def task_target(entry, item, is_task):
             'task_kind': item.get('kind') if is_task else None}
 
 
+DIRECT_AGENT = ('A direct connection cannot stop one subagent. Press Stop to end the whole turn. To stop single '
+                'subagents, choose Switch to terminal in the tab menu when Claude is idle.')
+DIRECT_MONITOR = ('A direct connection cannot stop a monitor. Ask Claude to stop it. To stop monitors yourself, '
+                  'choose Switch to terminal in the tab menu when Claude is idle.')
+
+
+def stop_direct(entry, item, is_task, sleep):
+    """Stop a background command of a direct tab through its host: there is no screen (B1788). Claude's adapter stops
+    neither a subagent nor a monitor, so those are refused with the way that works."""
+    import agy_acp
+    if not is_task or item.get('kind') == 'monitor':
+        raise StopError(DIRECT_MONITOR if is_task else DIRECT_AGENT)
+    bound = bind(entry, item)
+    agy_acp.stop_task(entry, item['id'])
+    return confirm(entry, item['id'], True, sleep, bound=bound)
+
+
 def stop(entry, agent_id, run=subprocess.run, sleep=time.sleep, clock=time.time, *, allow_process_fallback=True,
          observe_list=None, observe_bar=None):
     noun = 'agent'
@@ -923,6 +940,8 @@ def stop(entry, agent_id, run=subprocess.run, sleep=time.sleep, clock=time.time,
             subagents._path(entry, agent_id)  # Preserve validation and unavailable errors.
         if agent is None or agent['state'] != 'running':
             raise StopError(f'That {noun} is not running.')
+        if entry.get('agent_channel') == 'acp':
+            return stop_direct(entry, agent, is_task, sleep)
         if agent.get('can_stop') is False:
             raise StopError('This agent belongs to a workflow. Stop the workflow in the terminal.')
         target = task_target(entry, agent, is_task)

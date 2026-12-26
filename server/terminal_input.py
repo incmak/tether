@@ -2216,7 +2216,7 @@ class AcpScreenWriteRefused(ScreenPromptChanged):
 def _refuse_acp_screen_write(entry):
     if isinstance(entry, dict) and entry.get('agent_channel') == 'acp':
         import agy_acp
-        raise AcpScreenWriteRefused(agy_acp.SCREEN_WRITE_REFUSED)
+        raise AcpScreenWriteRefused(agy_acp.screen_write_refused(entry))
 
 
 def require_antigravity_key_screen(entry, key, run=subprocess.run):
@@ -3049,7 +3049,7 @@ def menu_choose(entry, choice, label=None, answer=None, run=subprocess.run, slee
     if isinstance(entry, dict) and entry.get('agent_channel') == 'acp':
         import agy_acp
         if answer is not None:
-            raise MenuChanged(agy_acp.SCREEN_WRITE_REFUSED)
+            raise MenuChanged(agy_acp.screen_write_refused(entry))
         if current_prompt is not None and not current_prompt():
             raise MenuChanged('The question changed or is no longer open.')
         try:

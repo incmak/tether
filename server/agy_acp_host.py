@@ -757,7 +757,7 @@ class Host:
         self.tool_titles = {}
         self._auto = None  # id of the turn that Claude started by itself and that still runs (B1774)
         self._commands = {}  # pid -> start time: processes that ran below Claude when the host began to stop it
-        self.tasks = {}  # asyncTaskId -> {'id', 'kind', 'name', 'started_at'}: Claude's background work
+        self.tasks = {}  # asyncTaskId -> {'id', 'kind', 'name', 'started_at', 'can_stop'}: Claude's background work
         self.ended_tools = set()  # toolCallIds that completed or failed in this turn; never evicted
         self.ended_overflow = False  # more than MAX_ENDED_TOOLS ended: every approval is refused until the next turn
         self.poison_overflow = False  # more than MAX_POISONED duplicate ids: every approval is refused until then
@@ -789,6 +789,7 @@ class Host:
         self._stdin_reader = None  # a nonblocking descriptor of our own on the pane's stdin
         self._session_ended = None  # why the host ended the agy session (fail closed), or None
         self._cancel_delivery = None  # {'turn', 'state', 'result', 'waiters'}: the session/cancel of the running turn
+        self._stopping_tasks = set()  # ids of the tasks whose stop answer Claude still owes: one request per task
         self._late_settings = 0  # settings past their deadline whose answer agy still owes
         self._busy = False  # the last pump ended with input still unread: frames that carry authority wait
         self._reap_lock = threading.RLock()  # serializes reap with graceful and emergency group kills across threads
@@ -1791,7 +1792,7 @@ class Host:
             if task_id in self.tasks or len(self.tasks) < MAX_TASKS:
                 self.tasks[task_id] = {'id': task_id, 'kind': _text(update.get('taskType'), 'task')[:40],
                                        'name': _text(update.get('name'), 'Background work')[:200],
-                                       'started_at': self.clock()}
+                                       'started_at': self.clock(), 'can_stop': update.get('canStop') is not False}
         elif kind == 'async_task_state_update' and update.get('state') not in ('running', 'pending'):
             if task_id == self._auto:
                 self._auto = None
@@ -2373,6 +2374,76 @@ class Host:
         op['timer'] = self._after(self.config_timeout, timeout)
         return PENDING
 
+    def stop_task(self, task_id, auth, reply):
+        """Stop one background command of Claude; the turn goes on (B1788). Only a task that this host lists and that
+        the adapter can stop. It succeeds only when the adapter confirms the stop. A task has one open request at a
+        time, so a late answer never adds up. reply(result=None, error=None) runs once."""
+        self._check_open()
+        task = self.tasks.get(task_id)
+        if self.agent != 'claude' or task is None:
+            raise OpError('stale', 'That task is not running.')
+        if not task['can_stop']:
+            raise OpError('unsupported', f'{self.name} cannot stop this task over a direct connection.')
+        if task_id in self._stopping_tasks:
+            raise OpError('busy', 'That task is already stopping.')
+        op = {'timer': None, 'written': False, 'frame': None, 'deadline': self.mono() + self.config_timeout}
+
+        def settled():
+            if op['timer'] is not None:
+                op['timer'][1] = None
+
+        finish = self._track_op(reply, on_settle=settled)
+
+        def check():
+            if finish not in self._open_ops:
+                return 'its caller stopped waiting'
+            reason = self._write_refusal(auth)
+            if reason:
+                return reason
+            if self.mono() >= op['deadline']:
+                return 'expired'
+            return None if task_id in self.tasks else 'the task ended'
+
+        def written():
+            op['written'] = True
+
+        def dropped(error):
+            self._stopping_tasks.discard(task_id)
+            finish(error=self._not_written(error, 'stop'))
+
+        def answered(result, error):
+            self._stopping_tasks.discard(task_id)
+            if isinstance(error, Closed):
+                finish(error=self._failed('gone', 'stop'))
+            elif error is not None:
+                finish(error=OpError('agent_error', _text(error.get('message') if isinstance(error, dict) else None,
+                                                          f'{self.prog} refused the stop')))
+            elif not isinstance(result, dict) or result.get('stopped') is not True:
+                finish(error=OpError('agent_error', f'{self.name} did not stop this task.'))
+            else:
+                self.say('background task stopped')
+                finish({'stopped': True})
+
+        def timeout():
+            if op['written']:
+                finish(error=self._failed('expired_sent', 'stop'))
+            elif self.conn is None or not self.conn.drop_frame(op['frame'], 'expired'):
+                finish(error=self._failed('expired', 'stop'))
+
+        self._open_ops.add(finish)
+        self._stopping_tasks.add(task_id)
+        try:
+            op['frame'] = self.conn.submit('_session/async_task/stop',
+                                           {'sessionId': self.session_id, 'asyncTaskId': task_id},
+                                           answered, check=check, on_written=written, on_drop=dropped,
+                                           atomic=True, owner=self._owner(auth))
+        except Closed:
+            self._open_ops.discard(finish)
+            self._stopping_tasks.discard(task_id)
+            raise self._failed('gone', 'request') from None
+        op['timer'] = self._after(self.config_timeout, timeout)
+        return PENDING
+
     def dispatch(self, client, request, reply):
         """Run one Tether request. Returns its result, or PENDING when reply() runs later."""
         op = request.get('op')
@@ -2397,6 +2468,11 @@ class Host:
             if not isinstance(request.get('config_id'), str) or not isinstance(request.get('value'), str):
                 raise OpError('invalid', 'set_config needs config_id and value.')
             return self.set_config(request['config_id'], request['value'], client, reply)
+        if op == 'stop_task':
+            self._check_session(request)
+            if not isinstance(request.get('task_id'), str):
+                raise OpError('invalid', 'stop_task needs task_id.')
+            return self.stop_task(request['task_id'], client, reply)
         if op == 'close':
             self._check_session(request)
             self._check_open()

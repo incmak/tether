@@ -15,9 +15,11 @@ import ask_bridge
 import audit
 import claude_acp
 import paths
+import project_launch
 import restart_tab
 import server
 import sleep_tabs
+import subagent_stop
 import test_agy_acp_host as hosts
 
 THREAD = '12345678-1234-1234-1234-123456789abc'
@@ -63,6 +65,14 @@ class AdapterTests(unittest.TestCase):
             values = claude_acp.env()
         self.assertFalse(set(claude_acp.SESSION_ENV) & set(values))
         self.assertEqual(values['CLAUDE_AGENT_ACP_PROTOCOL'], 'v1')
+
+    def test_suggestions_stay_off_with_without_and_after_failed_project_settings(self):
+        off = {'promptSuggestions': False}
+        for args, options in (({'return_value': []}, off), ({'side_effect': OSError('no project')}, off),
+                              ({'return_value': ['--settings', '{"a": 1}']}, dict(off, settings={'a': 1}))):
+            with self.subTest(args=args), patch.object(project_launch, 'current_project', return_value=None), \
+                    patch.object(project_launch, 'claude_plain_args', **args):
+                self.assertEqual(claude_acp.session_meta(), {'claudeCode': {'options': options}})
 
     def test_the_question_bridge_hook_holds_a_terminal_prompt_but_not_a_direct_one(self):
         data = {'hook_event_name': 'PermissionRequest', 'tool_name': 'Bash', 'tool_input': {'command': 'ls'}}
@@ -308,12 +318,116 @@ class RouteTests(unittest.TestCase):
             body = {'session': '%7', 'thread': THREAD}
             for path in sorted(server.CLAUDE_SCREEN_WRITES):
                 with self.subTest(path=path):
-                    self.assertEqual(self.post(path, body), (409, {'error': agy_acp.SCREEN_WRITE_REFUSED}))
-            self.assertEqual(self.post('/mobile/api/key', dict(body, key='Enter')), (409, {'error': agy_acp.SCREEN_WRITE_REFUSED}))
+                    self.assertEqual(self.post(path, body), (409, {'error': agy_acp.CLAUDE_SCREEN_WRITE_REFUSED}))
+            self.assertEqual(self.post('/mobile/api/key', dict(body, key='Enter')), (409, {'error': agy_acp.CLAUDE_SCREEN_WRITE_REFUSED}))
             stop.assert_not_called()
             self.assertEqual(self.post('/mobile/api/key', dict(body, key='Escape', stop=True, turn='t1'))[0], 200)
             stop.assert_called_once_with(self.config, turn='t1')
         self.assertFalse([call for call in run.call_args_list if 'send-keys' in call.args[0]])
+
+
+    def test_stop_on_a_background_task_reaches_the_host(self):
+        body = {'session': '%7', 'thread': THREAD, 'id': 'b1'}
+        with patch.object(server, 'current_sessions', return_value=[self.config]), \
+                patch.object(server, 'settings', return_value=self.config), \
+                patch.object(server.pane_transition, 'check'), \
+                patch.object(server.subagent_stop, 'stop', return_value={'ok': True, 'state': 'stopped'}) as stop:
+            self.assertEqual(self.post('/mobile/api/subagent-stop', body), (200, {'ok': True, 'state': 'stopped'}))
+        self.assertEqual(stop.call_args.args[:2], (self.config, 'b1'))
+
+
+class StopTaskTests(unittest.TestCase):
+    """Stop on one background command (B1788). Claude must confirm it, and it never touches a terminal."""
+
+    def setUp(self):
+        self.host = hosts.make_host(agent='claude')
+        self.spawn('b1')
+        self.entry = {'id': '%7', 'agent': 'claude', 'thread': THREAD, 'agent_channel': 'acp'}
+
+    def spawn(self, task_id, **fields):
+        hosts.update(self.host, sessionUpdate='async_task_spawned', asyncTaskId=task_id, taskType='shell', name='sleep 9', **fields)
+
+    def ask(self, task_id='b1', **fields):
+        return hosts.call(self.host, self.host.dispatch, self.host.tether,
+                          {'op': 'stop_task', 'session': self.host.session_id, 'task_id': task_id, **fields})
+
+    def claude(self, **answer):
+        hosts.agy(self.host, {'jsonrpc': '2.0', 'id': hosts.last_id(self.host, '_session/async_task/stop'), **answer})
+
+    def test_it_succeeds_only_when_claude_confirms(self):
+        for answer, code in (({'result': {'stopped': True}}, None), ({'result': {'stopped': False}}, 'agent_error'),
+                             ({'result': {}}, 'agent_error'), ({'error': {'code': -1, 'message': 'no'}}, 'agent_error')):
+            with self.subTest(answer=answer):
+                reply = self.ask()
+                self.assertFalse(reply.done)
+                self.assertEqual(self.ask().code, 'busy')  # one open request per task
+                self.claude(**answer)
+                self.assertEqual(reply.code if code else reply.result, code or {'stopped': True})
+
+    def test_only_a_listed_task_that_the_adapter_can_stop_is_sent(self):
+        self.spawn('m1', canStop=False)
+        for reply, code in ((self.ask('b2'), 'stale'), (self.ask('m1'), 'unsupported'), (self.ask(None), 'invalid'),
+                            (self.ask(session='other'), 'stale')):
+            self.assertEqual(reply.code, code)
+        self.assertNotIn('_session/async_task/stop', [frame.get('method') for frame in hosts.frames(self.host)])
+
+    def test_after_a_timeout_a_second_request_waits_for_the_late_answer(self):
+        reply = self.ask()
+        self.host.mono.now += self.host.config_timeout + 1
+        self.host._run_timers()
+        self.assertTrue(reply.done)
+        self.assertEqual(self.ask().code, 'busy')
+        self.claude(result={'stopped': False})
+        self.assertFalse(self.ask().done)
+
+    def stop(self, item, kind, **host):
+        listed = {'agents': [], 'tasks': [], kind: [item]}
+        with patch.object(subagent_stop.subagents, 'listing', return_value=listed), \
+                patch.object(subagent_stop, 'bind', return_value=None), \
+                patch.object(subagent_stop, 'confirm', return_value={'ok': True, 'state': 'stopped'}), \
+                patch.object(agy_acp, 'stop_task', **host) as task, \
+                patch.object(subagent_stop.terminal_input, 'verify') as terminal:
+            try:
+                return subagent_stop.stop(self.entry, item['id']), task
+            finally:
+                terminal.assert_not_called()
+
+    def test_a_shell_goes_to_the_host_and_the_rest_names_the_way_out(self):
+        shell = {'id': 'b1', 'kind': 'shell', 'state': 'running'}
+        result, task = self.stop(shell, 'tasks')
+        self.assertEqual(result, {'ok': True, 'state': 'stopped'})
+        task.assert_called_once_with(self.entry, 'b1')
+        with self.assertRaisesRegex(subagent_stop.StopError, 'did not stop'):
+            self.stop(shell, 'tasks', side_effect=RuntimeError('Claude did not stop this task.'))
+        for item, kind in ((dict(shell, kind='monitor'), 'tasks'), ({'id': 'a1', 'state': 'running'}, 'agents')):
+            with self.subTest(kind=kind), self.assertRaisesRegex(subagent_stop.StopError, 'Switch to terminal'):
+                self.stop(item, kind)
+
+    def test_the_client_passes_the_task_and_reports_a_refusal(self):
+        session = Mock()
+        with patch.object(agy_acp, '_require_session', return_value=(session, {'session_id': THREAD})):
+            session.call.return_value = {'ok': True, 'result': {'stopped': True}}
+            agy_acp.stop_task(self.entry, 'b1')
+            session.call.assert_called_once_with('stop_task', timeout=15.0, session=THREAD, task_id='b1')
+            for reply, error in ((None, RuntimeError), ({'ok': False, 'code': 'stale', 'error': 'gone'}, agy_acp.HostStale),
+                                 ({'ok': False, 'code': 'agent_error', 'error': 'no'}, RuntimeError)):
+                session.call.return_value = reply
+                with self.subTest(reply=reply), self.assertRaises(error):
+                    agy_acp.stop_task(self.entry, 'b1')
+            session.call.return_value = {'ok': False, 'code': 'invalid', 'error': "Unknown op 'stop_task'."}
+            with self.assertRaisesRegex(RuntimeError, 'Restart the tab'):  # a host from before this operation
+                agy_acp.stop_task(self.entry, 'b1')
+
+    def test_mcp_is_refused_before_it_reaches_claude_and_antigravity_keeps_its_text(self):
+        with patch.object(agy_acp, '_require_session', side_effect=AssertionError('reached the host')) as require:
+            for text in ('/mcp', ' /mcp reconnect posthog'):
+                with self.subTest(text=text), self.assertRaisesRegex(RuntimeError, 'Switch to terminal'):
+                    agy_acp.send_prompt(self.entry, text)
+            require.assert_not_called()
+            for entry, text in ((self.entry, '/mcpx'), (self.entry, 'what is /mcp'), (dict(self.entry, agent='antigravity'), '/mcp')):
+                with self.subTest(text=text), self.assertRaisesRegex(AssertionError, 'reached the host'):
+                    agy_acp.send_prompt(entry, text)
+        self.assertEqual(agy_acp.screen_write_refused({'agent': 'antigravity'}), agy_acp.SCREEN_WRITE_REFUSED)
 
 
 class CloseTests(unittest.TestCase):
