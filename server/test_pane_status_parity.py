@@ -125,6 +125,8 @@ def fingerprints():
                                                    # B1694's captures of the hint row while a reply streams:
                                                    # test_codex_streaming checks them.
                                                    'codex_0.177.3_streaming', 'codex_0.180.0_streaming',
+                                                   # B1815's screens during a /goal: test_codex_goal checks them.
+                                                   'codex_0.177.3_goal', 'codex_0.180.0_goal',
                                                    # B1699's Plan mode captures: test_codex_plan_mode checks them.
                                                    'codex_0.177.3_plan_mode', 'codex_0.180.0_plan_mode',
                                                    # B1170's Codex 0.144.1 trust card (synthesised from its snapshot):

@@ -4424,7 +4424,8 @@ def _idle_status_rows(agent, screen, folders, repo, branch, width, *, codex_box=
     if end is None:
         end = composer_end
     below = [row for row in lines[end + 1:] if row]
-    if any(CODEX_QUEUE_HINT.match(codex_without_plan(row)) or CODEX_STREAMING.match(row)
+    # A goal label: Codex starts the next turn of a goal by itself, so the tab only looks idle between two turns (B1815).
+    if any(CODEX_QUEUE_HINT.match(codex_without_plan(row)) or CODEX_STREAMING.match(row) or CODEX_GOAL.match(row)
            or INTERRUPT_CUT.fullmatch(row.strip()) for row in below):
         return False
     below = [row[2:] for row in below]
@@ -4644,9 +4645,21 @@ CODEX_CONTEXT_LEFT = re.compile(r'(?: ·)? +\d{1,3}% context left(?: · ⚠ (\d+
 # row must match: on the right only the Plan mode label, the context and the warnings, in that order.
 _STREAM_CONTEXT = r'\d{1,3}% context left'
 _STREAM_WARNING = r'⚠ \d+(?: warnings? · f2 to view| · f2)?'
+# A /goal has its label in the place of the Plan mode label, in one of these forms, which Codex never shortens
+# (goal_status_indicator_line in footer.rs, goal_display.rs; fixtures codex_*_goal/; B1815). It gives the time used, or
+# the tokens used and the budget.
+_GOAL_TIME = r'(?:\d+[smh]|\d+h \d+m|\d+d \d+h \d+m)'
+_GOAL_TOKENS = r'\d+(?:\.\d+)?[KMBT]?'
+_GOAL_LABEL = (rf'(?:Pursuing goal(?: \((?:{_GOAL_TIME}|{_GOAL_TOKENS} / {_GOAL_TOKENS})\))?'
+               r'|Goal (?:paused|stalled|hit usage limits) \(/goal resume\)'
+               rf'|Goal unmet \({_GOAL_TOKENS} / {_GOAL_TOKENS} tokens\)|Goal abandoned'
+               rf'|Goal achieved(?: \((?:{_GOAL_TIME}|{_GOAL_TOKENS} tokens)\))?)')
 CODEX_STREAMING = re.compile(r'^  (?:(← for agents|tab to queue(?: message)?) · )?esc (?:twice )?to interrupt'
-                             rf'(?: +((?:Plan mode(?: · {_STREAM_CONTEXT})?|{_STREAM_CONTEXT})(?: · {_STREAM_WARNING})?'
-                             rf'|{_STREAM_WARNING}))? *$')
+                             rf'(?: +((?:(?:Plan mode|{_GOAL_LABEL})(?: · {_STREAM_CONTEXT})?|{_STREAM_CONTEXT})'
+                             rf'(?: · {_STREAM_WARNING})?|{_STREAM_WARNING}))? *$')
+# The whole hint row with a goal label: the hint on the left, if any, the warning count, and "f2" if the row shows it.
+CODEX_GOAL = re.compile(rf'^(  \S.*?)? +{_GOAL_LABEL}(?: · {_STREAM_CONTEXT})?'
+                        r'(?: · ⚠ (\d+)( warnings? · f2 to view| · f2)?)?$')
 
 
 def codex_without_interrupt(row):
@@ -4674,10 +4687,23 @@ def codex_without_context(row):
     return left + (' · ' if found[0].startswith(' ·') else '  ') * bool(warnings) + warnings
 
 
+def codex_without_goal(row):
+    """The hint row without its goal label and the context, as Codex draws it with no goal. Beside a label, a narrow row
+    shortens the warnings and the queue hint. A label with no key on the row stays: an open popup or a disabled
+    composer leaves the same row (_codex_narrow_goal, _codex_blank_hint). The idle guards must refuse every label."""
+    found = CODEX_GOAL.match(row)
+    if found and (found[1] or found[3]):
+        row = (found[1] or '  ← for agents') + (f'  ⚠ {found[2]} · f2' if found[2] else '')
+    # A long label and the short queue hint do not fit together: Codex drops the label and keeps the short hint.
+    if found := re.match(r'  tab to queue(?: +⚠ (\d+)(?: · f2)?)?$', row):
+        row = '  tab to queue message' + (f'  ⚠ {found[1]} · f2' if found[1] else '')
+    return row
+
+
 def codex_without_plan(row):
-    """The hint row without its interrupt key (codex_without_interrupt), its context (codex_without_context) and its Plan
-    mode label. A row with nothing left of the label becomes the usual hint."""
-    row = codex_without_context(codex_without_interrupt(row))
+    """The hint row without its interrupt key (codex_without_interrupt), its goal label (codex_without_goal), its context
+    (codex_without_context) and its Plan mode label. A row with nothing left of the label becomes the usual hint."""
+    row = codex_without_context(codex_without_goal(codex_without_interrupt(row)))
     found = CODEX_PLAN_MODE.search(row)
     if not found:
         return row
@@ -4879,7 +4905,7 @@ def codex_composer_row(lines, width=None):
 
 def codex_composer_start(styled, width):
     """The composer row that codex_composer_row verified with the frame bound to the measured pane width, or None."""
-    lines = ANSI_SGR.sub('', styled).splitlines()
+    lines = ANSI_SGR.sub('', _codex_narrow_goal(styled, width)).splitlines()
     start = codex_composer_row(lines, width)
     if start is not None and width is None and codex_frame_state(lines, start):
         return None
@@ -6223,16 +6249,49 @@ def _codex_context_alone(rows, width):
             and re.fullmatch(r' {3,}\d{1,3}% context left', rows[0].rstrip()) is not None)
 
 
+def _codex_goal_alone(row, width):
+    """True when the hint row is only a goal label that ends at the right edge, with the context or the warnings (B1815).
+    A hint would stand on its left."""
+    found = CODEX_GOAL.match(row.rstrip())
+    return found is not None and not found[1] and width is not None and len(row.rstrip()) == width - 1
+
+
+def _codex_narrow_goal(styled, width):
+    """styled with the usual hint in place of a goal label that stands alone below an empty box, for a read before a
+    write. In a narrow pane "← for agents" does not fit beside a label such as "Pursuing goal (10s) · ⚠ 1". Codex also
+    leaves it out while a popup is open or the composer is disabled, so all of this must hold: the hint does not fit
+    (Row::width and hint_area in passive_hints.rs: two columns on the left and one on the right stay free, and one
+    space is enough between the sides), the box has its frame, its marker is bold, and it shows only the dim
+    placeholder. A popup needs typed text."""
+    rows = styled.split('\n')
+    lines = [ANSI_SGR.sub('', row) for row in rows]
+    last = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].strip()), None)
+    if (last is None or not _codex_goal_alone(lines[last], width)
+            or len('← for agents ') + len(lines[last].strip()) <= width - 3):
+        return styled
+    start = next((i for i in range(last - 1, -1, -1) if lines[i].startswith(PROMPT_MARKERS['codex'])), None)
+    marker = _CODEX_STYLED_PROMPT.match(rows[start]) if start is not None else None
+    frame = _codex_draft_frame(lines, rows, start, width) if marker else None
+    if not frame or frame[1] != start + 1 or not rows[start].startswith('\x1b[2m', marker.end()):
+        return styled
+    rows[last] = '  \x1b[1m←\x1b[0m for agents'
+    return '\n'.join(rows)
+
+
 def _codex_blank_hint(lines, styled, start, frame, cursor, width, menu=True, idle_status=None):
     """True when the status block alone proves the box (B1669): Codex 0.177.3 and 0.180.0 leave the hint row blank for a
     draft in an idle tab with no warnings. frame: from _codex_draft_frame. cursor: from _capture_with_cursor, so the
     last row of the screen is the hint row, and a hint ("ctrl+c again to quit", "reverse-i-search:") would fill it. A
     draft with a picture has no hint row (_codex_status_block). With an empty status line the context stands alone on the
-    hint row (_codex_context_alone). Codex indents typed rows, so they cannot close the
-    frame. An open menu blanks the hint too, and a short pane can hide the menu, so the cursor must be in or after the
-    draft's last word. menu (codex_send_menu): with 'after-space' that word can open a menu, so the cursor must be past
-    it, or the draft must be a pasted-text label. A "/command" can have its own menu open (_codex_menu_ready)."""
+    hint row (_codex_context_alone), and so does the label of a goal that runs no turn now (_codex_goal_alone). Codex
+    indents typed rows, so they cannot close the frame. An open menu blanks the hint too, and a short pane can hide the
+    menu, so the cursor must be in or after the draft's last word. menu (codex_send_menu): with 'after-space' that word
+    can open a menu, so the cursor must be past it, or the draft must be a pasted-text label. A "/command" can have its
+    own menu open (_codex_menu_ready)."""
     top, end = frame
+    goal = _codex_goal_alone(lines[-1], width)
+    if goal:
+        lines = [*lines[:-1], '']
     below = _codex_status_block(lines, start, end, idle_status, styled)
     before = lines[end - 1].rstrip()
     if menu != 'after-space' or _CODEX_PASTE_LABEL_END.search(before):
@@ -6249,6 +6308,7 @@ def _codex_blank_hint(lines, styled, start, frame, cursor, width, menu=True, idl
             and not styled[start].startswith('\x1b[2m', marker.end()) and ''.join(lines[start:end])[1:].strip() != ''
             and (not (top and lines[top - 1].strip()) or _codex_menu_ready(lines, styled, start, end, menu, cursor))
             and (_codex_context_alone(lines[end + 1:], width)
+                 or goal and end + 2 == len(lines)
                  or below == []
                  or below is not None and 0 < len(below) <= 5 and all(CODEX_FOOTER_INDENT.match(row) for row in below)
                  and CODEX_STATUS_START.match(below[0].strip()) is not None))
@@ -6417,6 +6477,8 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
                     busy_ok=False, _size_retry=True, exact=False, width=None, exact_codex_wrap=False,
                     known_box=False, idle_facts=None, pane_width=None, cursor=None, menu=False):
     agent = entry['agent']
+    if agent == 'codex' and not read_only and idle_facts is None:
+        styled = _codex_narrow_goal(styled, pane_width)
     screen = ANSI_SGR.sub('', styled)
     if known_box and any(separator in screen for separator in EXTRA_LINE_BREAKS):
         raise _unverified_restart_prompt(entry, action='use the draft')
