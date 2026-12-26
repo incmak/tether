@@ -1692,6 +1692,8 @@ def close_host(pane, *, expected_instance=None, allowed_pids=None, run=None, tim
     pool = pool or POOL
     if not isinstance(pane, str) or not _PANE.fullmatch(pane) or not pool._candidates(pane, paths.acp_runtime()):
         pool.forget(pane)
+        if only_idle:  # no ready file, or an unreadable folder, does not prove that the host has exited
+            raise HostError('Tether could not reach the agent in this tab. Try again.')
         return False
     if allowed_pids is None and _is_custom_run(run):
         allowed_pids = pane_tree_pids(pane, run=run)

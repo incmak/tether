@@ -165,6 +165,7 @@ class SwitchTests(unittest.TestCase):
         self.patch(agy_acp, 'pane_tree_pids', return_value={4321})
         self.close = self.patch(agy_acp, 'close_host', side_effect=lambda *a, **k: self.done.append('close'))
         self.clear = self.patch(agy_acp, 'clear_pane_markers', side_effect=lambda *a, **k: self.done.append('clear'))
+        self.gone = self.patch(restart_tab, '_host_gone', return_value=False)
         self.direct = self.patch(restart_tab, '_start_direct', return_value={'started': True, 'channel': 'acp'})
         self.resume = self.patch(restart_tab, 'respawn_resume',
                                  side_effect=lambda *a, **k: self.done.append(a[5]) or True)
@@ -198,6 +199,10 @@ class SwitchTests(unittest.TestCase):
         self.assertIn('opened this chat in the terminal again', reply['warning'])
         self.assertEqual(self.done[:2], ['close', 'clear'])
         self.assertIn(THREAD, self.done[2])
+        self.done.clear()
+        self.gone.return_value = True  # its host has exited: there is nothing to close
+        self.assertIs(self.switch('acp')['started'], True)
+        self.assertEqual(self.done[0], 'clear')
 
     def test_to_terminal_closes_the_host_first_and_names_the_mode(self):
         self.entry.update(agent_channel='acp', acp_instance='d' * 32)
@@ -354,6 +359,27 @@ class CloseTests(unittest.TestCase):
             pool.connect.return_value = None
             with self.assertRaisesRegex(agy_acp.HostError, 'could not reach'):
                 agy_acp.close_host('%7', pool=pool, only_idle=True, allowed_pids={1})
+
+
+    def test_a_missing_ready_file_does_not_prove_that_the_host_exited(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        (folder / 'file').touch()
+        for name, runtime in (('no ready file yet', folder), ('unreadable folder', folder / 'file')):
+            with self.subTest(name), patch.object(paths, 'acp_runtime', return_value=runtime):
+                with self.assertRaisesRegex(restart_tab.Refused, 'could not reach'):
+                    restart_tab._close_idle('%7', allowed_pids={1})
+                self.assertIs(agy_acp.close_host('%7', allowed_pids={1}), False)  # closing the tab goes on
+
+    def test_only_the_pane_proves_that_a_host_exited(self):
+        for front, tree, host, gone in (('zsh', {1, 2}, False, True), ('zsh', {1, 2}, True, False),
+                                        ('python3', {1, 2}, False, False), ('zsh', None, False, False)):
+            with self.subTest(front=front, tree=tree, host=host), \
+                    patch.object(agy_acp, 'pane_tree_pids', return_value=tree), \
+                    patch.object(agy_acp, 'is_host_process', side_effect=lambda pid: host and pid == 2):
+                run = Mock(return_value=Mock(stdout=front + '\n'))
+                self.assertIs(restart_tab._host_gone(run, '%7', '/bin/zsh'), gone)
+        run = Mock(side_effect=subprocess.TimeoutExpired('tmux', 5))
+        self.assertIs(restart_tab._host_gone(run, '%7', '/bin/zsh'), False)
 
 
 class SettingTests(unittest.TestCase):

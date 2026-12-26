@@ -382,6 +382,17 @@ def _terminal_command(thread, model, effort, mode):
     return command
 
 
+def _host_gone(run, pane, shell):
+    """True only when the pane proves it: its shell is in front again and no host is left in its process tree."""
+    import agy_acp
+    try:
+        front = _pane_format(run, pane, '#{pane_current_command}')
+    except (OSError, subprocess.SubprocessError):
+        return False
+    tree = agy_acp.pane_tree_pids(pane, run=run)
+    return front == os.path.basename(shell) and bool(tree) and not any(map(agy_acp.is_host_process, tree))
+
+
 def _close_idle(pane, **options):
     """End a direct Claude tab's host, only while it is idle. Refuses, and the pane must not be respawned, otherwise."""
     import agy_acp
@@ -455,7 +466,8 @@ def switch(body, *, sessions, forget_sessions, run=subprocess.run, sleep=time.sl
             return reply
         warning = 'Claude did not start on a direct connection, so Tether opened this chat in the terminal again.'
         try:
-            _close_idle(pane, run=run)  # it may have become ready late
+            if not _host_gone(run, pane, shell):  # it may still start, or have become ready late
+                _close_idle(pane, run=run)
         except Refused as exc:
             return {**reply, 'warning': f'Claude did not confirm the direct connection in time. {exc}'}
     agy_acp.clear_pane_markers(pane, run=run)
