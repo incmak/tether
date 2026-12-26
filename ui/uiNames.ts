@@ -48,6 +48,16 @@ export function withUiNames(code: string, file: string) {
     return {}
   }
 
+  /** A hook belongs at the top of its component: a copy in the JSX runs it twice, or after an early return, and React
+   * stops the page (React error 310). */
+  const callsHook = (node: ts.Node): boolean => {
+    if (ts.isCallExpression(node)) {
+      const called = ts.isPropertyAccessExpression(node.expression) ? node.expression.name : node.expression
+      if (ts.isIdentifier(called) && /^use($|[A-Z0-9])/.test(called.text)) return true
+    }
+    return !!ts.forEachChild(node, child => callsHook(child) || undefined)
+  }
+
   /** Code for the fixed form of an expression. */
   function fixed(node: ts.Expression, seen = new Set<ts.Node>()): string {
     const next = (child: ts.Expression) => fixed(child, seen)
@@ -83,7 +93,7 @@ export function withUiNames(code: string, file: string) {
       if (node.text === 'undefined' || FIXED_TABLES.test(node.text)) return text(node)
       const { initializer, fixed: known } = declared(node)
       if (known) return text(node)
-      if (!initializer || seen.has(initializer)) return hidden(node)
+      if (!initializer || seen.has(initializer) || callsHook(initializer)) return hidden(node)
       seen.add(initializer)
       const form = fixed(initializer, seen)
       seen.delete(initializer)

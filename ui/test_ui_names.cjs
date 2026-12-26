@@ -1,5 +1,6 @@
 // B120: the build gives a label that holds a name a fixed form (uiNames.ts), and the usage log reads that form
 // (src/uiUsage.ts). Run: cd ui && node test_ui_names.cjs
+const fs = require('node:fs')
 const path = require('node:path')
 const esbuild = require('esbuild')
 
@@ -47,6 +48,16 @@ check('a prop is left to its caller', withUiNames('function C({ label }) { retur
 check('a prop shadows an outer const', withUiNames('const label = `a ${b}`; function C({ label }) { return <button aria-label={label} /> }', 'a.tsx'), null)
 check('a literal is left as it is', withUiNames('const a = <button aria-label="Close" title={open ? \'A\' : \'B\'} />', 'a.tsx'), null)
 check('a component prop gets no attribute', withUiNames('const a = <Item label={`Pin ${title}`} />', 'a.tsx'), null)
+check('a value from a hook keeps its name', withUiNames('function C() { const home = useHost(); return <button aria-label={`Back to ${home}`} /> }', 'a.tsx').includes('data-ui-label={("Back to " + ((home) || (home) === 0 ? "…" : ""))}'), true)
+// No component may get a second copy of a hook call: it stops the page (React error 310).
+const src = path.join(__dirname, 'src')
+const hooks = code => (code.match(/\buse(?:[A-Z0-9]\w*)?\(/g) ?? []).length
+const copied = fs.readdirSync(src, { recursive: true }).filter(file => file.endsWith('.tsx') && !file.endsWith('.test.tsx')).filter(file => {
+  const code = fs.readFileSync(path.join(src, file), 'utf8')
+  const out = withUiNames(code, file)
+  return out !== null && hooks(out) !== hooks(code)
+})
+check('no component gets a second copy of a hook call', copied.join(' '), '')
 check('lines keep their numbers', withUiNames('const a = <button\n  aria-label={`Pin ${title}`}\n/>', 'a.tsx').split('\n').length, 3)
 console.log(failed ? `${failed} failed` : 'all passed')
 process.exitCode = failed ? 1 : 0
