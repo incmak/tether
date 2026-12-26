@@ -4724,9 +4724,33 @@ def _codex_hint_mapped(lines, end, **options):
 
 # A history view scrolled with the wheel, or one Escape on an empty composer, changes only the hint row (B1645,
 # fixtures codex_0.177.3_scrolled/). Only the exact read that decides a close accepts these rows. No key may rest on
-# them: in a scrolled view Enter returns to the latest row.
+# them: a send first returns the view to the latest row (_codex_to_latest).
 CODEX_VIEW_HINT = re.compile(r'  (?:(?:enter/)?esc latest(?: · \? shortcuts)?'
                              r'(?:\s{2,}⚠ \d+ (?:warnings? · f2 to view|· f2))?|esc again to edit previous message)')
+
+
+# Codex 0.177.3 draws this row above its box while its view is off the latest row (fixtures codex_0.177.3_scrolled/).
+CODEX_LATEST_ROW = re.compile(r' +↓ Back to bottom · esc *')
+CODEX_LATEST_WAIT = 1
+
+
+def _codex_to_latest(entry, run, styled, width):
+    """Click the "Back to bottom" row, for a send (B1786). A click submits nothing and keeps the draft. It needs the
+    row right above the box's full-width rule, and a Codex that reads mouse reports, which would else be typed into
+    the box. Returns True after a click."""
+    lines = ANSI_SGR.sub('', styled).splitlines()
+    start = next((i for i in range(len(lines) - 1, 1, -1) if lines[i].startswith(PROMPT_MARKERS['codex'])), None)
+    if (start is None or width is None or lines[start - 1].rstrip() != '─' * width
+            or not CODEX_LATEST_ROW.fullmatch(lines[start - 2])):
+        return False
+    if run([paths.TMUX, 'display-message', '-p', '-t', entry['id'], '#{pane_in_mode} #{mouse_any_flag} #{mouse_sgr_flag}'],
+           check=True, capture_output=True, text=True, timeout=5).stdout.split() != ['0', '1', '1']:
+        return False
+    at = f"<0;{lines[start - 2].index('Back') + 1};{start - 1}"
+    report = f'\x1b[{at}M\x1b[{at}m'.encode()
+    run([paths.TMUX, 'send-keys', '-t', entry['id'], '-H', *(f'{byte:02x}' for byte in report)],
+        check=True, capture_output=True, timeout=5)
+    return True
 
 
 def codex_composer_row(lines, width=None):
@@ -6181,10 +6205,17 @@ def prompt_draft(entry, run=subprocess.run, *, read_only=False, verified_box=Fal
     pane_width = cursor = None
     if agent == 'codex':
         # The pane width binds the frame's rules (codex_frame_state) and, on CODEX_EXACT_WRAP_VERSIONS, the wrap.
-        if _blank_hint:
-            styled, pane_width, cursor = _capture_with_cursor(entry, run)
-        else:
-            styled, pane_width = capture_with_width(entry, run)
+        def read():
+            return _capture_with_cursor(entry, run) if _blank_hint else (*capture_with_width(entry, run), None)
+
+        styled, pane_width, cursor = read()
+        if entry.get('codex_follow_latest') and not read_only and _codex_to_latest(entry, run, styled, pane_width):
+            redrawn_by = time.monotonic() + CODEX_LATEST_WAIT
+            while True:  # A row that stays leaves the old screen, which the read refuses.
+                time.sleep(.05)
+                styled, pane_width, cursor = read()
+                if 'Back to bottom' not in ANSI_SGR.sub('', styled) or time.monotonic() >= redrawn_by:
+                    break
         if pane_width is not None and not read_only:
             if isinstance(version, str) and version.removeprefix('v') in CODEX_EXACT_WRAP_VERSIONS:
                 width = pane_width - 3  # Two columns for the marker and one on the right.
@@ -8922,6 +8953,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         elif len(separated := re.split(image, typed)) > 1:
             parts = [part for part in separated if part]
     draft_entry = dict(entry, agent_version=version) if agent == 'codex' and unchecked is None else entry
+    if agent == 'codex':
+        draft_entry = dict(draft_entry, codex_follow_latest=True)  # Only a send moves the user's view (B1786).
     same_stash = expected_restore == message
     if same_stash:
         expected_restore = None

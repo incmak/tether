@@ -51,6 +51,8 @@ WRITES = {
     'terminal_input:stash_quiet_draft': ('B', 'review_send before delivery'),
     'terminal_input:start_agent': ('C', 'Requires a shell entry and checks it before launch.'),
     'terminal_input:stop_antigravity': ('A', '/key with stop on Antigravity, under SEND_LOCK and screen_write.'),
+    'terminal_input:_codex_to_latest': ('B', 'A click on Codex\'s "Back to bottom" row, only for a submit read; inherits '
+                                         'the submit reservation.'),
     'terminal_input:_leave_agent_view': ('A', 'stop_turn, /key with stop'),
     'terminal_input:_leave_claude_footer': ('A', 'stop_turn, /key with stop'),
     'terminal_input:stop_turn': ('A', '/key with stop'),
