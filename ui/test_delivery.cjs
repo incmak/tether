@@ -133,9 +133,12 @@ test('a message in the queue of the agent has arrived', async () => {
 test('a /plan command that Claude stores as a "Plan:" prompt has arrived', async () => {
   // Claude 2.1.358 with the plan sidebar (B1558). Without it, the chat keeps "/plan TEXT".
   for (const [text, found] of [['Plan: fix the login bug', true], ['/plan fix the login bug', true], ['Plan: fix the logout bug', false]]) {
-    const { api } = server({ message: pressed, chat: () => ({ thread: 't', state: 'Idle', messages: [said(text)] }) })
-    const { error } = await timed(() => sendMessage(api, { ...body(), message: '/plan  fix the login bug' }))
-    assert.equal(error?.message, found ? undefined : DELIVERY_UNKNOWN, text)
+    // In the transcript, or back in the queue of Claude after the turn before it.
+    for (const chat of [() => ({ state: 'Idle', messages: [said(text)] }), () => ({ state: 'Idle', messages: [], queued: [{ text, time: null }] })]) {
+      const { api } = server({ message: pressed, chat: () => ({ thread: 't', ...chat() }) })
+      const { error } = await timed(() => sendMessage(api, { ...body(), message: '/plan  fix the login bug' }))
+      assert.equal(error?.message, found ? undefined : DELIVERY_UNKNOWN, text)
+    }
   }
 })
 

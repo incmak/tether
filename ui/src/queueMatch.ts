@@ -11,7 +11,9 @@ export interface QueueEntry {
 }
 
 const squash = (text: string) => text.replace(/\s+/g, ' ').trim()
-// Claude stores "!ls" as "! ls". Compare with the "!" marks joined, as Chat.tsx does.
+// Claude stores a shell command "!ls" as "! ls", and "!! ls" as "! ! ls". Compare with the "!" marks joined, so a run command leaves the queue.
+// Where /plan opens a sidebar, Claude stores "/plan TEXT" as "Plan: TEXT" (2.1.358, B1558).
+export const sameCommand = (text: string) => text.replace(/^(?:!\s*)+/, '!').replace(/^\/plan\s+(?=\S)/, 'Plan: ')
 // Claude stores a message of only uploaded pictures as "[Image #4] [Image #5]". Compare the number of pictures (B1629).
 const PICTURE_LABELS = /^\[Image #\d+\](?: \[Image #\d+\])*$/
 function normal(text: string) {
@@ -19,7 +21,7 @@ function normal(text: string) {
   if (PICTURE_LABELS.test(line)) return line.replace(/#\d+/g, '#')
   const { paths, rest } = uploadImageParts(line)
   if (paths.length && !rest) return paths.map(() => '[Image #]').join(' ')
-  return line.replace(/^(?:!\s*)+/, '!')
+  return sameCommand(line)
 }
 
 // Claude queues the shell command "!ls" as "ls", and "!! ls" as "! ls": without its first "!" (2.1.358, B1627).
