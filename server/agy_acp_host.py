@@ -764,6 +764,7 @@ class Host:
         self.last_turn = None  # how the last turn ended: {'token', 'stop_reason', 'error', 'ended_at'} (B1477)
         self.poisoned = set()  # (type, id) of request ids that agy sent twice in this turn
         self.tool_titles = {}
+        self.call_turns = {}  # toolCallId -> the turn that started it: Stop ends the commands of one turn only
         self.edit_diffs = {}  # toolCallId -> _edit_diffs: Codex names no change in its approval request
         self._auto = None  # id of the turn that Claude started by itself and that still runs (B1774)
         self._commands = {}  # pid -> start time: processes that ran below Claude when the host began to stop it
@@ -1787,6 +1788,10 @@ class Host:
                 self.tool_titles[call_id] = title
                 while len(self.tool_titles) > MAX_TOOL_TITLES:
                     self.tool_titles.pop(next(iter(self.tool_titles)))
+                if self.agent == 'codex' and self.turn is not None:
+                    self.call_turns.setdefault(call_id, self.turn['token'])
+                    while len(self.call_turns) > MAX_TOOL_TITLES:
+                        self.call_turns.pop(next(iter(self.call_turns)))
                 note = f'tool: {title}'
                 if update.get('kind') == 'edit' and isinstance(update.get('content'), list):
                     self.edit_diffs[call_id] = _edit_diffs(update['content'])
@@ -1819,6 +1824,8 @@ class Host:
                 self.tasks[task_id] = {'id': task_id, 'kind': _text(update.get('taskType'), 'task')[:40],
                                        'name': _text(update.get('name'), 'Background work')[:200],
                                        'started_at': self.clock(), 'can_stop': update.get('canStop') is not False}
+                if started_in := self.call_turns.get(update.get('toolCallId')):
+                    self.tasks[task_id]['turn'] = started_in
         elif kind == 'async_task_state_update' and update.get('state') not in ('running', 'pending'):
             if task_id == self._auto:
                 self._auto = None

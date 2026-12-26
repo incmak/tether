@@ -92,6 +92,42 @@ def _launch_config(args):
     return config
 
 
+def _mode_of(config):
+    """The adapter's mode for Codex settings, or a stricter one where no mode matches them."""
+    policy, reviewer = config.get('approval_policy'), config.get('approvals_reviewer')
+    profile = config.get('default_permissions')  # Codex uses it before sandbox_mode
+    sandbox = config.get('sandbox_mode') or 'workspace-write'
+    if profile is not None:
+        sandbox = {':workspace': 'workspace-write', ':danger-full-access': 'danger-full-access'}.get(
+            profile if isinstance(profile, str) else '')
+    if config.get('profile') is not None or policy == 'untrusted' or sandbox not in ('workspace-write', 'danger-full-access'):
+        return 'read-only'
+    if sandbox == 'danger-full-access':
+        return 'agent-full-access' if policy == 'never' else 'workspace-write'
+    return 'agent' if reviewer == 'auto_review' and policy in (None, 'on-request') else 'workspace-write'
+
+
+def start_mode(launch, cwd):
+    """The mode of a new chat: what the user's Codex settings give a terminal tab, never a looser one.
+
+    A project's own .codex/config.toml can only make it stricter here."""
+    import codex_trust
+    from project_launch import _managed, _toml
+    user = _config()
+    if user is None or _managed():  # settings that Tether cannot read
+        return 'read-only'
+    modes, layers, home = [_mode_of({**user, **launch})], {}, os.path.realpath(codex_trust.home())
+    for folder in reversed((Path(cwd), *Path(cwd).parents)):
+        if os.path.realpath(folder / '.codex') != home:
+            layer = _toml(folder / '.codex/config.toml')
+            if layer is None:
+                return 'read-only'
+            layers.update(layer)
+    if layers:
+        modes.append(_mode_of({**user, **layers, **launch}))
+    return min(modes, key=list(MODE_FLAGS).index)
+
+
 def env(pane, resume=False):
     """The adapter's environment, with the settings that tether-codex gives a terminal tab.
 
@@ -107,9 +143,8 @@ def env(pane, resume=False):
     config['shell_environment_policy.set.TMUX_PANE'] = pane
     values.update(CODEX_PATH=shutil.which('codex') or 'codex', CODEX_CONFIG=json.dumps(config), NO_BROWSER='1',
                   **{project_launch.GUARD: '1'})
-    if not resume and (_config() or {}).get('approvals_reviewer') != 'auto_review':
-        # Without a mode the adapter lets a model review approvals. A terminal Codex asks the user.
-        values['INITIAL_AGENT_MODE'] = 'workspace-write'
+    if not resume:  # without a mode the adapter lets a model review approvals; a saved chat keeps its own mode
+        values['INITIAL_AGENT_MODE'] = start_mode(config, os.getcwd())
     return values
 
 
@@ -120,12 +155,17 @@ def last_turn(transcript):
     turn = codex_trust.last_turn_context(transcript)
     if not turn:
         return None, None, None
-    sandbox = (turn.get('sandbox_policy') or {}).get('type')
+    sandbox, plan = turn.get('sandbox_policy'), turn.get('collaboration_mode')
+    sandbox = sandbox.get('type') if isinstance(sandbox, dict) else None
+    plan = plan.get('mode') if isinstance(plan, dict) else plan
     approval, reviewer = turn.get('approval_policy'), turn.get('approvals_reviewer') or 'user'
-    plan = (turn.get('collaboration_mode') or {}).get('mode') == 'plan'
-    # A direct read-only tab asks the user, which is never looser than a model that reviews.
-    mode = {('read-only', 'on-request', reviewer): 'read-only',
-            ('workspace-write', 'on-request', 'user'): 'workspace-write',
-            ('workspace-write', 'on-request', 'auto_review'): 'agent',
-            ('danger-full-access', 'never', reviewer): 'agent-full-access'}.get((sandbox, approval, reviewer))
-    return turn.get('model'), turn.get('effort'), None if plan else mode
+    mode = None
+    if plan != 'plan' and reviewer in ('user', 'auto_review'):
+        # A direct read-only tab asks the user, which is never looser than a model that reviews.
+        if sandbox == 'read-only' and approval == 'on-request':
+            mode = 'read-only'
+        elif sandbox == 'workspace-write' and approval == 'on-request':
+            mode = 'agent' if reviewer == 'auto_review' else 'workspace-write'
+        elif sandbox == 'danger-full-access' and approval == 'never':
+            mode = 'agent-full-access'
+    return turn.get('model'), turn.get('effort'), mode

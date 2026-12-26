@@ -804,16 +804,25 @@ def codex_recheck(entry, run):
     one pane's evidence can rule out another pane's thread. None when the pane no longer runs that Codex process."""
     processes = procinfo.table(run)
     result = run([paths.TMUX, 'list-panes', '-a', '-f', '#{==:#{pane_dead},0}', '-F',
-                  '#{pane_id}\t#{pane_pid}\t#{session_name}\t#{@zoom_for}\t#{pane_current_path}'],
+                  '#{pane_id}\t#{pane_pid}\t#{session_name}\t#{@zoom_for}\t#{pane_current_path}\t#{@agent_channel}'],
                  capture_output=True, text=True, timeout=5, check=True)
     claude = claude_registries(processes)
     entries = []
     for line in result.stdout.splitlines():
-        pane, pid, session, zoom, cwd = (line.split('\t', 4) + [''] * 4)[:5]
+        pane, pid, session, zoom, rest = (line.split('\t', 4) + [''] * 4)[:5]
+        cwd, _, channel = rest.rpartition('\t') if '\t' in rest else (rest, '', '')  # a folder name can hold a tab
         if not pid.isdigit() or zoom or session == SIDE_SHELLS:  # the panes that discover() skips
             continue
         pane_pid = int(pid)
         tree = descendants(pane_pid, processes)
+        host_pid = agy_acp.find_host_in_tree(pane_pid, processes, tree)[0]
+        if host_pid is not None and (channel == agy_acp.CHANNEL or host_pid in agy_acp.ready_pids_in_tree(pane, tree)):
+            direct = agy_acp.host_agent(host_pid)
+            if direct == 'codex':  # it knows its own thread, so bind_codex keeps that thread from every other pane
+                entries.append({'id': pane, 'agent': 'codex', 'agent_channel': agy_acp.CHANNEL, 'cwd': cwd,
+                                'thread': agy_acp.discover_pane(pane, allowed_pids=tree, agent='codex').get('thread')})
+            if direct in agy_acp.ADAPTED:
+                continue  # as in discover(): an agent that one of its commands runs is not this tab's agent
         owner, agent = _pane_agent(pane_pid, processes, tree, _pane_registries(claude, pane, tree))
         if agent == 'codex':
             try:
@@ -827,7 +836,7 @@ def codex_recheck(entry, run):
     finally:
         connection.close()
     fresh = next((e for e in entries if e['id'] == entry['id']), None)
-    return fresh if fresh and (fresh['owner_pid'], fresh['process_start']) == (entry['owner_pid'], entry['process_start']) else None
+    return fresh if fresh and (fresh.get('owner_pid'), fresh.get('process_start')) == (entry['owner_pid'], entry['process_start']) else None
 
 
 def running_agent(pane, run):

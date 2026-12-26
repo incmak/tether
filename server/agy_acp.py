@@ -118,6 +118,8 @@ def server_config():
 
 # Agents that run below an ACP adapter, and how start messages name their direct tabs.
 ADAPTED = {'claude': 'Direct Claude', 'codex': 'Direct Codex'}
+STOP_TURN_SECONDS = 5  # how long Stop waits for a Codex turn to end
+STOP_SETTLE_SECONDS = 2  # and then for commands of that turn that the adapter names late
 EFFORT_IDS = {'claude': 'effort', 'codex': 'reasoning_effort'}
 
 
@@ -881,6 +883,38 @@ def is_user_input_permission(pending_entry):
     return kind in ('question', 'user_input', 'ask_user_question')
 
 
+def _add_path(lines, path):
+    """Name a file in full. A part of another name, or the same name in another folder, does not count as shown."""
+    if isinstance(path, str) and path and path not in '\n'.join(lines).split('\n'):
+        lines.append(path)
+
+
+def _codex_scope(tool_call, raw):
+    """What a Codex approval covers besides its command or its changes: hosts, permissions and every path."""
+    lines = []
+    for item in tool_call.get('content') if isinstance(tool_call.get('content'), list) else []:
+        inner = item.get('content') if isinstance(item, dict) else None
+        if isinstance(inner, dict) and isinstance(inner.get('text'), str) and inner['text'].strip():
+            lines.append(inner['text'].strip())
+    if isinstance(raw.get('url'), str):
+        _add_path(lines, raw['url'])
+    asked = raw.get('additionalPermissions')
+    files = asked.get('fileSystem') if isinstance(asked, dict) else None
+    files = {key: value for key, value in files.items() if isinstance(value, list)} if isinstance(files, dict) else {}
+    named = [(access, path) for access in ('read', 'write') for path in files.get(access, ())]
+    named += [(entry.get('access'), entry['path'].get('path')) for entry in files.get('entries', ())
+              if isinstance(entry, dict) and isinstance(entry.get('path'), dict) and entry['path'].get('type') == 'path']
+    lines += dict.fromkeys(f'{access} {path}' for access, path in named)
+    shown = {path for _, path in named if isinstance(path, str)}
+    for place in tool_call.get('locations') if isinstance(tool_call.get('locations'), list) else []:
+        path = place.get('path') if isinstance(place, dict) else None
+        if isinstance(path, str) and path not in shown:
+            _add_path(lines, path)
+    if tool_call.get('truncated'):
+        lines.append('This request is too large to show in full.')
+    return lines
+
+
 def _format_tool_call_text(tool_call, name_of_agent='Antigravity'):
     if not isinstance(tool_call, dict):
         return f'{name_of_agent} requests permission.'
@@ -911,21 +945,22 @@ def _format_tool_call_text(tool_call, name_of_agent='Antigravity'):
         elif name:
             lines.append(name)
         path = raw.get('Path') or raw.get('path')
-        if isinstance(path, str) and path and path not in '\n'.join(lines):
-            lines.append(path)
+        _add_path(lines, path)
         content = tool_call.get('content')
         if isinstance(content, list):
             diffs = [item for item in content if isinstance(item, dict) and item.get('type') == 'diff']
-            for item in diffs:  # name every file that the card so far does not name
-                path = item.get('path')
-                if isinstance(path, str) and path and os.path.basename(path) not in '\n'.join(lines):
-                    lines.append(path)
+            for item in diffs:
+                _add_path(lines, item.get('path'))
             for item in diffs[:3]:
                 for mark, change in (('--- ', item.get('oldText')), ('+++ ', item.get('newText'))):
                     if isinstance(change, str) and change:
                         lines.append(mark + change[:600] + ('…' if len(change) > 600 else ''))
             if len(diffs) > 3:
                 lines.append(f'… and {len(diffs) - 3} more changes')
+    if name_of_agent == 'Codex':
+        shown = '\n'.join(lines).split('\n')
+        scope = [line for line in _codex_scope(tool_call, raw) if line not in shown]
+        lines[1:1] = scope  # before the change texts, which can be long
     text = '\n'.join(line for line in lines if line).strip()
     return text or f'{name_of_agent} requests permission.'
 
@@ -1189,7 +1224,7 @@ def build_status(snap):
         'session_id': snap.get('session_id'),
         'turn': turn.get('token') if turn else None,
         'pending_count': len(pending),
-        **({} if agent_name(snap) == 'Claude' else {'note': FILE_EDITS_LABEL}),
+        **({'note': FILE_EDITS_LABEL} if agent_name(snap) == 'Antigravity' else {}),
     }
     if pending:
         req = pending[0]
@@ -1437,23 +1472,39 @@ def stop_turn(entry, *, turn=None, pool=None, run=None):
             raise HostStale(msg)
         raise RuntimeError(msg)
     if entry.get('agent') == 'codex':
-        _stop_turn_commands(entry, sess, snap['session_id'], live_turn['started_at'])
+        _stop_turn_commands(entry, sess, snap['session_id'], turn, live_turn['started_at'])
     return reply.get('result') or {}
 
 
-def _stop_turn_commands(entry, sess, session, since):
+def _stop_turn_commands(entry, sess, session, turn, since):
     """End the commands that a stopped Codex turn started. Codex keeps them running as background terminals.
 
-    Commands of earlier turns stay: the user can have asked for them, for example a development server."""
-    deadline = time.monotonic() + 5
-    while (snap := sess.snapshot(fresh=True)).get('turn') and time.monotonic() < deadline:
+    The adapter names such a command only after the turn ended, so Tether keeps looking for a moment. Commands of
+    earlier turns stay: the user can have asked for them, for example a development server."""
+    def running(snap):
+        return (snap.get('turn') or {}).get('token')
+
+    def left(snap):
+        return [task for task in snap.get('tasks') or []
+                if (task['turn'] == turn if task.get('turn') else task.get('started_at', 0) >= since)]
+
+    deadline = time.monotonic() + STOP_TURN_SECONDS
+    while running(snap := sess.snapshot(fresh=True)) == turn:
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f'{agent_name(entry)} has not confirmed the stop. Its turn can still be running.')
         time.sleep(.1)
-    for task in snap.get('tasks') or []:
-        if task.get('can_stop') and task.get('started_at', 0) >= since:
-            reply = sess.call('stop_task', timeout=5.0, session=session, task_id=task['id'])
-            if (not isinstance(reply, dict) or reply.get('ok') is not True) and any(
-                    left['id'] == task['id'] for left in sess.snapshot(fresh=True).get('tasks') or []):
-                raise RuntimeError(f'{agent_name(entry)} stopped, but its command still runs: {task["name"][:80]}')
+    settled, asked = time.monotonic() + STOP_SETTLE_SECONDS, set()
+    while True:
+        for task in left(snap):
+            if task.get('can_stop') and task['id'] not in asked:
+                asked.add(task['id'])  # one failure must not keep the next command running: the check below reports it
+                sess.call('stop_task', timeout=5.0, session=session, task_id=task['id'])
+        if time.monotonic() >= settled:
+            break
+        time.sleep(.2)
+        snap = sess.snapshot(fresh=True)
+    if names := [task['name'][:80] for task in left(sess.snapshot(fresh=True))]:
+        raise RuntimeError(f'{agent_name(entry)} stopped, but its command still runs: {"; ".join(names)[:400]}')
 
 
 def stop_task(entry, task_id, *, pool=None, run=None):

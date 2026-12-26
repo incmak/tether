@@ -1767,7 +1767,7 @@ export function Chat({ inWorkspace, compactChrome = false, tablet = false, showT
   }
   const background = (footer.agents ?? []).filter(agent => !agent.main)
   const codexRuns = useCodexRuns(api, activePane.id, activePane.agent !== 'shell')
-  const codexTrust = useCodexTrust(api, activePane.agent === 'codex' ? { mode: 'running', session: activePane.id } : null, activePane.thread ?? '')
+  const codexTrust = useCodexTrust(api, activePane.agent === 'codex' && !codexDirect ? { mode: 'running', session: activePane.id } : null, activePane.thread ?? '')
   // A card key that Claude did not take leaves its error under the message box. Clear it when the card changes or closes.
   const card = headsUp ? `${headsUp.state}|${headsUp.text}` : ''
   useEffect(() => { if (cardError.current) { cardError.current = false; setSendError(''); setBlockedMount(null) } }, [card, pane.id])

@@ -31,6 +31,7 @@ export function find(options: ModelOptions, label?: string) {
   const name = label?.trim().toLowerCase()
   if (!name) return undefined
   const direct = options.models.find(item => item.label.toLowerCase() === name)
+    ?? options.models.find(item => item.id.toLowerCase() === name) // a direct Codex tab reports the model id
     ?? options.models.find(item => splitLabel(item.label).name.toLowerCase() === name)
     ?? options.models.find(item => item.label.toLowerCase().replace(/ /g, '-') === name)
   if (direct) return direct
