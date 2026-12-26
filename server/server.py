@@ -1696,7 +1696,8 @@ def sessions(*, allow_stale=True, refresh=False):
                 current = generation == SESSIONS_GENERATION[0]
             if current:
                 # Keep registry updates in discovery order without holding up cached reads.
-                window_size.apply(subprocess.run, entries=entries)
+                if not window_size.apply(subprocess.run, entries=entries):
+                    window_size.log_failure()
             with SESSIONS_LOCK:
                 SESSIONS_LATEST[:] = [scan, entries]
                 if generation == SESSIONS_GENERATION[0]:

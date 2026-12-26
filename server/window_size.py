@@ -25,7 +25,27 @@ ZOOM = '@tether_zoom'
 MARK = 'tether-window-size'
 HOOKS = ('client-attached', 'client-resized', 'client-detached', 'session-window-changed', 'after-refresh-client')
 EVERY = 60
+DEADLINE = .24
+# Bytes of arguments in one tmux call. The tmux 3.4 client refuses a command over 16 KB with "command too long".
+# Repairing a cleared registry writes every agent window at once: 180 windows came to 18 KB (B1798).
+BATCH = 8192
+LOG_EVERY = 600
 _warned_old = False
+_failure = ['', 0.0]  # the last apply failure and when the server logged one
+
+
+def _fail(reason):
+    _failure[0] = reason
+    return False
+
+
+def log_failure(clock=time.monotonic):
+    """Server only: log why apply failed, at most every LOG_EVERY seconds. Hook jobs never write output."""
+    now = clock()
+    if _failure[1] and now - _failure[1] < LOG_EVERY:
+        return
+    _failure[1] = now
+    logging.warning('Tether window size: apply failed: %s', _failure[0] or 'unknown')
 
 
 def target(clients, floor):
@@ -44,23 +64,23 @@ def apply(run=subprocess.run, *, entries=None):
     tmux budget leaves room for Python startup in the hook's 300 ms deadline.
     A missing or busy tmux server is harmless; the next hook/status cycle retries.
     """
-    deadline = time.monotonic() + .24
+    deadline = time.monotonic() + DEADLINE
     def command(*args):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise subprocess.TimeoutExpired(paths.TMUX, .24)
+            raise subprocess.TimeoutExpired(paths.TMUX, DEADLINE)
         return run([paths.TMUX, *args], capture_output=True, text=True, timeout=remaining)
     try:
         shown = command('list-windows', '-a', '-F',
                         '#{session_id}\t#{window_id}\t#{window_width}\t#{window_height}\t#{window-size}\t'
                         f'#{{{OWNED}}}\t#{{{ZOOM}}}\t#{{P:#{{pane_id}}|}}\t#{{{REGISTRY}}}')
         if shown.returncode:
-            return False
+            return _fail(f'list-windows: {shown.stderr.strip()}')
         rows = [line.split('\t') for line in shown.stdout.splitlines()]
         if not rows:
             return True
         if any(len(row) != 9 for row in rows):
-            return False
+            return _fail('list-windows: unexpected row')
         registry = rows[0][-1] if entries is None else ','.join(sorted({
             e['id'] for e in entries if e.get('agent') in ('claude', 'codex', 'antigravity')
             and re.fullmatch(r'%\d+', e['id'])}))
@@ -69,7 +89,7 @@ def apply(run=subprocess.run, *, entries=None):
                         '#{session_id}\t#{client_width}\t#{client_height}\t#{client_flags}\t'
                         f'#{{client_pid}}\t#{{{CONTROL}}}')
         if shown.returncode:
-            return False
+            return _fail(f'list-clients: {shown.stderr.strip()}')
         clients = {}
         for line in shown.stdout.splitlines():
             session, width, height, flags, pid, sizes = line.split('\t')
@@ -91,9 +111,7 @@ def apply(run=subprocess.run, *, entries=None):
             item['clients'].extend(clients.get(session, []))
         commands = []
         def add(*args):
-            if commands:
-                commands.append(';')
-            commands.extend(args)
+            commands.append(args)
         if entries is not None and registry != rows[0][-1]:
             add('set-option', '-g', REGISTRY, registry)
         for window, item in windows.items():
@@ -110,9 +128,22 @@ def apply(run=subprocess.run, *, entries=None):
             width, height = target(item['clients'], FLOOR)
             if (width, height) != (item['width'], item['height']):
                 add('resize-window', '-t', window, '-x', str(width), '-y', str(height))
-        return not commands or command(*commands).returncode == 0
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return False
+        # The registry goes first. A batch that misses the deadline leaves the rest to the next hook or scan.
+        batches, size = [], BATCH
+        for args in commands:
+            cost = sum(len(arg.encode()) + 1 for arg in args) + 2
+            if size + cost > BATCH:
+                batches.append([])
+                size = 0
+            batches[-1] += [*([';'] if batches[-1] else []), *args]
+            size += cost
+        for batch in batches:
+            done = command(*batch)
+            if done.returncode:
+                return _fail(f'{batch[0]}: {done.stderr.strip()}')
+        return True
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return _fail(repr(exc))
 
 
 def _slots(run, hook):
