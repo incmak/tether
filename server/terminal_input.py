@@ -4722,6 +4722,13 @@ def _codex_hint_mapped(lines, end, **options):
     return lines
 
 
+# A history view scrolled with the wheel, or one Escape on an empty composer, changes only the hint row (B1645,
+# fixtures codex_0.177.3_scrolled/). Only the exact read that decides a close accepts these rows. No key may rest on
+# them: in a scrolled view Enter returns to the latest row.
+CODEX_VIEW_HINT = re.compile(r'  (?:(?:enter/)?esc latest(?: · \? shortcuts)?'
+                             r'(?:\s{2,}⚠ \d+ (?:warnings? · f2 to view|· f2))?|esc again to edit previous message)')
+
+
 def codex_composer_row(lines, width=None):
     """Return the row of Codex's last prompt marker ("›", or "»" in Ultra mode) if the footer verifies it.
     width: the measured pane width, which a framed composer's rules must span (codex_frame)."""
@@ -6349,7 +6356,10 @@ def _captured_draft(entry, run, styled, *, read_only, verified_box=False, raw_co
     codex_box = None
     if read_only and agent == 'codex':
         end = _codex_composer_end(lines, start, pane_width)
-        if (not codex_input_box(_codex_hint_mapped(lines, end, warnings_only=True), start, end, width=pane_width)
+        hinted = _codex_hint_mapped(lines, end, warnings_only=True)
+        if exact:
+            hinted = ['  ? for shortcuts' if CODEX_VIEW_HINT.fullmatch(row.rstrip()) else row for row in hinted]
+        if (not codex_input_box(hinted, start, end, width=pane_width)
                 or any(_CODEX_HIDDEN_ROWS.search(row) for row in styled.split('\n')[start:end])):
             raise _unverified_restart_prompt(entry)
     elif agent == 'codex':
