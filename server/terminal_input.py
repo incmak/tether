@@ -8998,6 +8998,9 @@ def _codex_holds(entry, message, run, queued_before):
     return None
 
 
+CLAUDE_PLAN = re.compile(r'/plan\s+(\S.*)', re.DOTALL)
+
+
 def _confirm_transcript(entry, message, anchor, *, allow_queue=False, budget=5, history=None,
                         accepted=None):
     """Require a new user prompt in this pane's transcript within the post-Enter budget. history: a _codex_history_mark
@@ -9015,7 +9018,7 @@ def _confirm_transcript(entry, message, anchor, *, allow_queue=False, budget=5, 
                 else message.replace('\t', '    ') if entry['agent'] == 'claude'
                 else message)
     # Where /plan opens a sidebar, Claude records "/plan TEXT" as the prompt "Plan: TEXT" (live 2.1.358, B1558).
-    plan = re.fullmatch(r'/plan\s+(\S.*)', expected.strip(), re.DOTALL) if entry['agent'] == 'claude' else None
+    plan = CLAUDE_PLAN.fullmatch(expected.strip()) if entry['agent'] == 'claude' else None
     identity, offset = anchor['file'], anchor['offset']
     boundary = offset == 0
     deadline = time.monotonic() + budget
@@ -9192,6 +9195,18 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
             return not _typed_in_pane(entry, run, typed_since)
         except (RuntimeError, OSError, subprocess.SubprocessError):
             return False  # No box or no answer proves nothing; the transcript still can.
+
+    def box_emptied():
+        """After Enter on "/plan TEXT", Claude shows "Plan: TEXT" in the box for about 0.6 s and then empties it. The
+        prompt hooks can hold its record for longer than the send budget (live 2.1.358, B1558)."""
+        try:
+            draft = prompt_draft(entry, run, verified_box=True, _size_retry=False)
+            if not draft.complete or any(draft):
+                return False
+            verify(entry, run)
+            return not _typed_in_pane(entry, run, typed_since)
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            return False
 
     def confirm(**options):
         if label_waited:  # Without a stash before Enter, other text in the box proves nothing.
@@ -9525,8 +9540,10 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                 if agent == 'claude':
                     # After Enter the box can be gone (/restart hides it for seconds) or show Claude's queue hint.
                     # A new transcript record of this exact message proves the delivery that the screen cannot.
+                    # A collapsed paste hides its text, so there only the record counts.
+                    plan = not long_draft and CLAUDE_PLAN.fullmatch(message.strip())
                     try:
-                        return confirmed(confirm(allow_queue=True))
+                        return confirmed(confirm(allow_queue=True, accepted=box_emptied if plan else None))
                     except DeliveryUncertain:
                         pass
                 raise DeliveryUncertain() from exc
