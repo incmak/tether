@@ -3665,7 +3665,7 @@ def _log_unavailable(path, query, exc):
         if isinstance(exc, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
             reason = _send_error(exc)
         elif isinstance(exc, OSError):
-            reason = f'{type(exc).__name__}: {errno.errorcode.get(exc.errno, exc.errno)}'
+            reason = type(exc).__name__ + (f': {errno.errorcode.get(exc.errno, exc.errno)}' if exc.errno is not None else '')
         else:
             reason = type(exc).__name__
         fields = parse_qs(query)
@@ -5866,6 +5866,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.respond(404, {'error': 'Not found'})
         except (OSError, ValueError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+            if self.browser_left():  # the browser closed the connection: no 503 goes out, so log none
+                self.close_connection = True
+                return
             _log_unavailable(path, urlsplit(self.path).query, error)
             self.respond(503, {'error': 'The conversation is currently unavailable.'})
 

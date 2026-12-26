@@ -45,6 +45,25 @@ class GetUnavailableLogTest(unittest.TestCase):
         self.assertNotIn('user text', line)
         self.assertNotIn('two words', line)
 
+    def test_os_error_without_errno_logs_only_its_type(self):
+        [line] = self.get('/mobile/api/chat?session=%2512', TimeoutError())
+        self.assertIn('unavailable, load', line)
+        self.assertRegex(line, r': TimeoutError at server.py:')
+
+    def test_closed_browser_logs_nothing(self):
+        handler = object.__new__(server.Handler)
+        handler.path = '/mobile/api/chat?session=%2512'
+        handler.deny = Mock(return_value=False)
+        handler.respond = Mock()
+        journal = io.StringIO()
+        with patch.object(server, 'choose', side_effect=BrokenPipeError(32, 'Broken pipe')), \
+                patch.object(server, 'connection_closed', return_value=True), patch.object(server.sys, 'stderr', journal):
+            handler.connection = object()
+            handler.do_GET()
+        handler.respond.assert_not_called()
+        self.assertTrue(handler.close_connection)
+        self.assertEqual(journal.getvalue(), '')
+
 
 if __name__ == '__main__':
     unittest.main()
