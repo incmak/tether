@@ -9160,6 +9160,8 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
     codex_command = agent == 'codex' and codex_menu_text(message) == 'command'
     cells = queued_before = None
     stash_waits = expected_restore is not None
+    if agent == 'codex' and unchecked is None and (cells := codex_cells.take(entry['id'], run)):
+        run = cells.run  # tmux can still show a character of the last emoji message in the box (B1689).
     try:
         for index, part in enumerate(parts):
             buffer_pending = True
@@ -9178,7 +9180,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         pictures_by = min(time.monotonic() + PICTURE_PASTE_BUDGET, send_by)
                 if agent == 'codex':
                     draft_entry = dict(draft_entry, codex_idle_status=getattr(empty, 'codex_status', None))
-                if agent == 'codex' and unchecked is None and codex_cells.needed(typed):
+                if agent == 'codex' and unchecked is None and codex_cells.needed(typed) and cells is None:
                     # tmux can show other characters around an emoji, so read what Codex draws from here (B1677).
                     cells = codex_cells.Cells(entry['id'], run)
                     run = cells.run
@@ -9416,7 +9418,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
         raise
     finally:
         if cells is not None:
-            cells.close()
+            codex_cells.keep(cells, codex_cells.needed(typed))
         if buffer_pending:  # A send error is in flight: its error and unsent note must survive the cleanup.
             drop_buffer(buffer, run)
 
