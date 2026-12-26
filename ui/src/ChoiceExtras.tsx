@@ -137,7 +137,9 @@ export function AskForm({ ask, disabled, busy, onAnswer }: {
         {item.options.map(option => {
           const on = (picked[at] ?? []).includes(option.label)
           return <Fragment key={option.label}><label className={`ask-form-option ${on ? 'on' : ''}`}>
-            <input type={multi ? 'checkbox' : 'radio'} name={name} checked={on} disabled={off} onChange={() => toggle(at, option.label, multi)} />
+            <input type={multi ? 'checkbox' : 'radio'} name={name} checked={on} disabled={off}
+              // keepTypingFocus holds the focus in the text box during the press; the pick takes it, so a phone keyboard closes.
+              onChange={event => { event.currentTarget.focus({ preventScroll: true }); toggle(at, option.label, multi) }} />
             <Box checked={on} multi={multi} decorative />
             <span><strong>{option.label}</strong>{option.description && <small>{option.description}</small>}</span></label>
             <OptionPreview text={option.preview} label={option.label} /></Fragment>

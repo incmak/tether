@@ -7,6 +7,7 @@ import type { Agent, Api, Approval, AskBridge, Pane } from './api'
 import { beginAnswerPress, clearAnswerPress, takeAnswerPress } from './answerPress'
 import { paneTitle } from './Sidebar'
 import { needsMak } from './helperTabs'
+import { keepTypingFocus } from './keyboardState'
 import { taskIdentity } from './taskTree'
 
 const AGENT_NAMES: Record<Agent, string> = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', shell: 'Shell' }
@@ -29,7 +30,7 @@ export function TaskNeeds({ api, task, children, onOpen, onUpdate }: {
 }) {
   const waiting = children.filter(needsMak).sort((a, b) => (b.ask?.since ?? b.since ?? 0) - (a.ask?.since ?? a.since ?? 0))
   if (!waiting.length) return null
-  return <div className="task-answers">{waiting.map(child =>
+  return <div className="task-answers" onMouseDown={keepTypingFocus}>{waiting.map(child =>
     <TaskAnswer key={taskIdentity(child)} api={api} task={task} child={child} onOpen={() => onOpen(child)} onUpdate={onUpdate} />
   )}</div>
 }

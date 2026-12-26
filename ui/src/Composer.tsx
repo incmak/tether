@@ -19,6 +19,7 @@ import { PasteChip } from './Pasted'
 import { inlinePaste, joinPastes, longPaste, pasteOf } from './pasteText'
 import type { Paste } from './pasteText'
 import { wheelSideways } from './wheelSideways'
+import { keepTypingFocus } from './keyboardState'
 import type { DraftEdit } from './chatDrafts'
 import type { Draft } from './prefs'
 
@@ -435,11 +436,6 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
     }
     return false
   }
-  // A tap on a button in the composer keeps the focus in the text box. Without this, on a phone the tap first closes
-  // the keyboard, the layout jumps, and the tap misses the button. On a desktop the box keeps the caret.
-  function keepFocus(event: React.MouseEvent) {
-    if (document.activeElement === textarea.current && event.target !== textarea.current && (event.target as HTMLElement).closest('button')) event.preventDefault()
-  }
   function terminalKey(key: string) {
     const box = textarea.current
     if (!box || disabled || sending || box.readOnly) return
@@ -458,7 +454,7 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
       box.setSelectionRange(at, at)
     }
   }
-  return <div className="composer-area">{!disabled && recoverable.length > 0 && <details className="draft-recovery">
+  return <div className="composer-area" onMouseDown={keepTypingFocus}>{!disabled && recoverable.length > 0 && <details className="draft-recovery">
     <summary>Recover drafts</summary>
     <ul>{recoverable.map(([key, saved], index) => {
       const id = `${hintId}-draft-${index}`
@@ -468,9 +464,9 @@ export function Composer({ desktopCompact, onTerminalEscape, api, pane, thread, 
         <button type="button" aria-describedby={id} onClick={() => { onRecover(key); textarea.current?.focus() }}>Restore draft</button>
       </li>
     })}</ul>
-  </details>}{pane.agent === 'shell' && <div ref={wheelSideways} className="shell-key-strip" role="group" aria-label="Terminal keys" onMouseDown={keepFocus}>
+  </details>}{pane.agent === 'shell' && <div ref={wheelSideways} className="shell-key-strip" role="group" aria-label="Terminal keys">
     {([['Escape', 'esc', 'Send Escape to terminal'], ['Tab', 'tab', 'Insert tab'], ['C-c', 'ctrl+c', 'Stop command'], ['ArrowUp', '↑', 'Previous command'], ['ArrowDown', '↓', 'Next command'], ['ArrowLeft', '←', 'Move cursor left'], ['ArrowRight', '→', 'Move cursor right']] as const).map(([key, label, title]) => <button key={key} type="button" title={title} aria-label={title} disabled={disabled || sending || listening || transcribing} onClick={() => terminalKey(key)}>{label}</button>)}
-  </div>}<Suggestions ref={suggest} api={api} pane={pane} draft={draft} setDraft={setDraft} focus={() => textarea.current?.focus()} run={text => { setDraft(text); void submit(undefined, text, true) }} sendAnyway={() => void submit(undefined, undefined, true)} /><form className={`composer${shellMode ? ' shell-mode' : ''}${compact ? ' compact' : ''}`} ref={form} onSubmit={submit} onMouseDown={keepFocus}
+  </div>}<Suggestions ref={suggest} api={api} pane={pane} draft={draft} setDraft={setDraft} focus={() => textarea.current?.focus()} run={text => { setDraft(text); void submit(undefined, text, true) }} sendAnyway={() => void submit(undefined, undefined, true)} /><form className={`composer${shellMode ? ' shell-mode' : ''}${compact ? ' compact' : ''}`} ref={form} onSubmit={submit}
     onFocus={event => {
       if (collapseTimer.current !== null) { window.clearTimeout(collapseTimer.current); collapseTimer.current = null }
       pendingCollapse.current = false
