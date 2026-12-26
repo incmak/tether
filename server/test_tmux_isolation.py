@@ -923,25 +923,33 @@ while True:
                                  [executable, '-N', '-S', private.socket, '-f', '/dev/null', 'new-session', '-d'])
 
     def assert_stopped(self, servers, removed=()):
+        # Call it after the watcher finished: a stop reply, or watcher_output() at EOF.
         folders = [folder for folder, _ in servers] + list(removed)
         pids = [pid for _, pid in servers]
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if not any(os.path.exists(f'/proc/{pid}') for pid in pids) and not any(map(os.path.exists, folders)):
-                break
-            time.sleep(.02)
         self.assertEqual([pid for pid in pids if os.path.exists(f'/proc/{pid}')], [], 'The watcher must reap its child.')
         self.assertEqual([folder for folder in folders if os.path.exists(folder)], [])
 
+    def watcher_output(self, stderr, timeout):
+        # The runner's watcher inherits its stderr. EOF comes when the watcher stopped every server and exited (B1803).
+        output, deadline = bytearray(), time.monotonic() + timeout
+        while (remaining := deadline - time.monotonic()) > 0 and select.select([stderr], [], [], remaining)[0]:
+            if not (block := os.read(stderr.fileno(), 4096)):
+                return output.decode(errors='replace')
+            output.extend(block)
+        self.fail(f'The runner or its watcher did not exit within {timeout} s: {output.decode(errors="replace")}')
+
     def run_killed(self, code, *args, pass_fds=()):
-        with (self.folder() / 'stderr').open('w+') as log:
-            child = subprocess.run([sys.executable, '-c', code, HERE, *map(os.fspath, args)], env=_tmux_env(),
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
-                                   start_new_session=True, pass_fds=pass_fds, timeout=30)
-            log.seek(0)
-            if child.returncode == 77:
-                self.skipTest(log.read())
-            self.assertEqual(child.returncode, -signal.SIGKILL, log.read())
+        child = subprocess.Popen([sys.executable, '-c', code, HERE, *map(os.fspath, args)], env=_tmux_env(),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                 start_new_session=True, pass_fds=pass_fds)
+        self.addCleanup(child.stderr.close)
+        self.addCleanup(child.wait, 5)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        log = self.watcher_output(child.stderr, 40)
+        child.wait(5)
+        if child.returncode == 77:
+            self.skipTest(log)
+        self.assertEqual(child.returncode, -signal.SIGKILL, log)
 
     @unittest.skipUnless(shutil.which(paths.TMUX), 'tmux is not installed')
     def test_watcher_stops_servers_of_a_process_group_killed_by_timeout(self):
@@ -986,12 +994,11 @@ Path(sys.argv[2]).write_text(json.dumps([[private.folder, private.pid]]))
 os._exit(0)
 """
         child = subprocess.Popen([sys.executable, '-c', code, HERE, str(record)], env=_tmux_env(),
-                                 stdin=subprocess.DEVNULL)
+                                 stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.addCleanup(child.stderr.close)
         self.addCleanup(child.wait, 20)
-        deadline = time.monotonic() + 20
-        while procinfo.stat_fields(child.pid)[0] != 'Z' and time.monotonic() < deadline:
-            time.sleep(.02)
-        self.assertEqual(procinfo.stat_fields(child.pid)[0], 'Z')
+        log = self.watcher_output(child.stderr, 30)
+        self.assertEqual(procinfo.stat_fields(child.pid)[0], 'Z', log)
         self.assert_stopped(json.loads(record.read_text()))
         self.assertEqual(procinfo.stat_fields(child.pid)[0], 'Z')
 
