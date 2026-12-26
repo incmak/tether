@@ -305,6 +305,8 @@ class Cells:
         size = _SCREEN.search(captured)
         lines = captured[:size.start()].removesuffix('\n').split('\n') if size else []
         if len(lines) != len(self.grid.rows) or int(size[1]) != self.grid.width:
+            if size:
+                self.grid.lost = True  # The pane has another size now (B1689).
             return captured
         shown = written = _PLAIN  # The style at the start of the line, in the capture and in the corrected one.
         for index, line in enumerate(lines):
@@ -336,19 +338,22 @@ class Cells:
     def _drained(self, stop):
         """Read the kept copy until `take` stops it, so tmux holds no output for it. It ends the copy when the copy
         ends or the reader no longer knows the screen."""
+        poller = select.poll()
+        poller.register(self.copy, select.POLLIN)
         while not stop.is_set():
             try:
-                if not select.select([self.copy], [], [], .2)[0] or (data := self._read()) is None:
+                if not poller.poll(50) or (data := self._read()) is None:
                     continue
             except (OSError, ValueError):
                 data = b''
             if data:
                 self.grid.feed(self.decode(data))
             if not data or self.grid.lost:
+                # End the copy first: while it is in _KEPT, a send waits in `take` and does not open another.
+                self.close()
                 with _KEPT_LOCK:
-                    mine = _KEPT.get(self.pane) is self and _KEPT.pop(self.pane)
-                if mine:  # Else `take` has it, and it ends the copy.
-                    self.close()
+                    if _KEPT.get(self.pane) is self:
+                        del _KEPT[self.pane]
                 return
 
     def close(self):
@@ -394,10 +399,20 @@ def keep(cells, needed):
     if not useful or cells.grid is None:  # leftover() drops a grid that it cannot bring up to date.
         cells.close()
         return
-    if (old := take(cells.pane, cells.tmux)) is not None:
-        old.close()  # tmux allows one copy per pane, so this one has ended already.
     stop = threading.Event()
-    cells.drain = threading.Thread(target=cells._drained, args=(stop,), name='codex-cells', daemon=True), stop
-    with _KEPT_LOCK:
+    thread = threading.Thread(target=cells._drained, args=(stop,), name='codex-cells', daemon=True)
+    cells.drain = thread, stop
+    with _KEPT_LOCK:  # Stored and started at once, so `take` never joins a thread that has not started.
+        old = _KEPT.pop(cells.pane, None)
         _KEPT[cells.pane] = cells
-    cells.drain[0].start()
+        try:
+            thread.start()
+        except RuntimeError:
+            del _KEPT[cells.pane]
+            thread = None
+    if old is not None:  # tmux allows one copy per pane, so this one has ended already.
+        old.drain[1].set()
+        old.drain[0].join()
+        old.close()
+    if thread is None:
+        cells.close()

@@ -29,8 +29,8 @@ CAPTURE = [paths.TMUX, 'capture-pane', '-e', '-p', '-t', '%1', ';', 'display-mes
 def drop_kept(case):
     """End the copies that a test left for a next send."""
     def drop():
-        for pane in list(codex_cells._KEPT):
-            if (cells := codex_cells.take(pane, codex_cells._KEPT[pane].tmux)) is not None:
+        for pane, kept in list(codex_cells._KEPT.items()):
+            if (cells := codex_cells.take(pane, kept.tmux)) is not None:
                 cells.close()
     case.addCleanup(drop)
 
@@ -310,6 +310,70 @@ class CodexEmojiSendTest(unittest.TestCase):
         self.assertEqual(self.pane.keys, [])
         self.assertFalse([command for command in self.pane.commands if 'pipe-pane' in command])
 
+    def test_a_kept_copy_that_no_longer_knows_the_screen_is_replaced(self):
+        # It learns that only after `take`, for example from a capture of another size (review of 4f1f20d1).
+        pane = Pane(HEARTS)
+        self.addCleanup(pane.stop)
+        stale = codex_cells.Cells('%1', pane)
+        stale.grid.lost = True
+        with patch.object(codex_cells, 'take', return_value=stale):
+            terminal_input.submit(entry(HEARTS), pane.send['message'], pane, proof={})
+        self.assertEqual(pane.keys, ['Enter'])
+        self.assertIsNone(stale.copy)
+        self.assertEqual([command[1] for command in pane.commands if command[1] == 'pipe-pane'],
+                         ['pipe-pane', 'pipe-pane', 'pipe-pane'])  # The stale copy, its end, the new copy.
+        self.assertIsNot(codex_cells._KEPT.get('%1'), stale)
+
+
+class KeptCopyTest(unittest.TestCase):
+    """`keep`, `take` and the thread between them (B1689)."""
+
+    def setUp(self):
+        drop_kept(self)
+
+    def cells(self):
+        pane = Pane(HEARTS)
+        self.addCleanup(pane.stop)
+        cells = codex_cells.Cells('%1', pane)
+        self.assertIsNotNone(cells.grid)
+        return pane, cells
+
+    def test_a_capture_of_another_size_ends_what_the_copy_knows(self):
+        pane, cells = self.cells()
+        pane.paste()
+        cells.run(CAPTURE)
+        self.assertIs(cells.changed, True)  # The copy knows the screen.
+        pane.send['width'] += 1  # The pane grew, and Codex has not drawn yet.
+        self.assertNotIn('tether-cells', cells.run(CAPTURE).stdout)
+        self.assertTrue(cells.grid.lost)
+        codex_cells.keep(cells, True)
+        self.assertNotIn('%1', codex_cells._KEPT)
+        self.assertIsNone(pane.writer)
+
+    def test_take_right_after_keep_gets_the_copy(self):
+        for _ in range(50):
+            pane, cells = self.cells()
+            codex_cells.keep(cells, True)
+            self.assertIs(codex_cells.take('%1', pane), cells)
+            self.assertIsNotNone(cells.grid)
+            cells.close()
+            self.assertIsNone(pane.writer)
+
+    def test_a_copy_ends_before_a_send_can_open_another(self):
+        pane, cells = self.cells()
+        codex_cells.keep(cells, True)
+        seen, close = [], codex_cells.Cells.close
+
+        def closing(self):
+            seen.append(codex_cells._KEPT.get('%1') is self)
+            close(self)
+        with patch.object(codex_cells.Cells, 'close', closing):
+            pane.writer.sendall(b'\x1b[2S')  # A scroll: the reader does not model it.
+            cells.drain[0].join(5)
+        self.assertEqual(seen, [True])
+        self.assertNotIn('%1', codex_cells._KEPT)
+        self.assertIsNone(pane.writer)
+
 
 class RealTmuxTest(unittest.TestCase):
     def setUp(self):
@@ -395,8 +459,6 @@ class RealTmuxTest(unittest.TestCase):
         self.assertEqual(self.piped(pane), '1')
 
 
-if __name__ == '__main__':
-    unittest.main()
 
 
 class NextSendTest(unittest.TestCase):
@@ -494,3 +556,7 @@ class NextSendTest(unittest.TestCase):
         codex_cells.keep(codex_cells.Cells(pane, self.tmux.run), True)
         self.tmux.tmux('kill-pane', '-t', pane)
         self.until(lambda: pane not in codex_cells._KEPT)
+
+
+if __name__ == '__main__':
+    unittest.main()

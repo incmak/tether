@@ -9160,6 +9160,7 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
     codex_command = agent == 'codex' and codex_menu_text(message) == 'command'
     cells = queued_before = None
     stash_waits = expected_restore is not None
+    tmux_run = run
     if agent == 'codex' and unchecked is None and (cells := codex_cells.take(entry['id'], run)):
         run = cells.run  # tmux can still show a character of the last emoji message in the box (B1689).
     try:
@@ -9180,9 +9181,12 @@ def submit(entry, message, run=subprocess.run, *, proof=None, hold=None, expecte
                         pictures_by = min(time.monotonic() + PICTURE_PASTE_BUDGET, send_by)
                 if agent == 'codex':
                     draft_entry = dict(draft_entry, codex_idle_status=getattr(empty, 'codex_status', None))
-                if agent == 'codex' and unchecked is None and codex_cells.needed(typed) and cells is None:
+                if (agent == 'codex' and unchecked is None and codex_cells.needed(typed)
+                        and (cells is None or cells.grid is None or cells.grid.lost)):
                     # tmux can show other characters around an emoji, so read what Codex draws from here (B1677).
-                    cells = codex_cells.Cells(entry['id'], run)
+                    if cells is not None:
+                        cells.close()  # The kept copy no longer knows the screen: tmux allows one copy.
+                    cells = codex_cells.Cells(entry['id'], tmux_run)
                     run = cells.run
                 if agent == 'codex' and not codex_pictures:
                     # Counted while the box is empty: next to a draft, Codex can hide the hint row (B1669).
