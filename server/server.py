@@ -8,6 +8,7 @@ from functools import lru_cache, partial
 import gzip
 import html
 import hashlib
+import errno
 import hmac
 import json
 import logging
@@ -23,6 +24,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import traceback
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -3653,6 +3655,33 @@ def _log_failed_send(config, message, exc, seconds):
         pass  # A closed journal must not replace the send's own error.
 
 
+_GET_ID = re.compile(r'%[0-9]{1,6}|[A-Za-z0-9_.:-]{1,64}')
+
+
+def _log_unavailable(path, query, exc):
+    """One journal line when a GET route ends in the catch-all 503: the route, the pane or session, the error type,
+    the tmux subcommand or errno, and the server line that raised. No message text, screen text or file paths."""
+    try:
+        if isinstance(exc, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+            reason = _send_error(exc)
+        elif isinstance(exc, OSError):
+            reason = f'{type(exc).__name__}: {errno.errorcode.get(exc.errno, exc.errno)}'
+        else:
+            reason = type(exc).__name__
+        fields = parse_qs(query)
+        ids = ' '.join(f'{key}={value}' for key in ('pane', 'session')
+                       for value in fields.get(key, [])[:1] if _GET_ID.fullmatch(value))
+        here = os.path.dirname(os.path.abspath(__file__)) + os.sep  # the deepest frame of Tether's own code
+        frames = [frame for frame in traceback.extract_tb(exc.__traceback__)
+                  if os.path.abspath(frame.filename).startswith(here)]
+        last = frames[-1] if frames else None
+        where = f' at {os.path.abspath(last.filename)[len(here):]}:{last.lineno} {last.name}' if last else ''
+        print(f'GET {path}{" " + ids if ids else ""} unavailable, load {os.getloadavg()[0]:.0f}: {reason}{where}',
+              file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass  # A closed journal must not replace the 503.
+
+
 def settle_op(op_id, result):
     """Keep the answer of a send on disk, so a page can ask for it after a restart. A failed save never fails the send."""
     try:
@@ -5836,7 +5865,8 @@ class Handler(BaseHTTPRequestHandler):
                                                      for item in active if len(item) == 3 and re.fullmatch(r'\$[0-9]+', item[0]) and item[1] != side_shells.SESSION]})
             else:
                 self.respond(404, {'error': 'Not found'})
-        except (OSError, ValueError, subprocess.TimeoutExpired, subprocess.CalledProcessError):
+        except (OSError, ValueError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+            _log_unavailable(path, urlsplit(self.path).query, error)
             self.respond(503, {'error': 'The conversation is currently unavailable.'})
 
     @send_timing.timed_post
