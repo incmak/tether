@@ -9126,7 +9126,10 @@ class ReviewLinksTests(unittest.TestCase):
         late = review_links._late_message({'reviewer': '%12', 'request': 'abcdef12', 'at': 1, 'commit': self.HASH,
                                            'reply': FINDINGS})
         lost = {'reviewer': '%12', 'reason': 'reviewer tab is gone', 'at': 1}
-        texts = {'late': late, 'lost': review_links._lost_message(lost, []),
+        paused = review_links._late_message({'reviewer': '%12', 'request': 'abcdef12', 'at': 1, 'paused': True,
+                                             'reply': FINDINGS})
+        self.assertIn('while the review of this tab was paused', paused)
+        texts = {'late': late, 'paused': paused, 'lost': review_links._lost_message(lost, []),
                  'lost, one left': review_links._lost_message(lost, ['%14', '%15']),
                  'file': f'{review_links.REVIEW_POINTERS["tether"]} Read the full text in /srv/late.txt'}
         for agent, (name, text) in product(REVIEW_TRANSCRIPT_AGENTS, texts.items()):
@@ -9177,11 +9180,124 @@ class ReviewLinksTests(unittest.TestCase):
                 self.send.side_effect = None
                 self.anchored_reply = None
 
+    # B1837: the link stays, but its paused review takes no verdict.
+    PAUSES = {'unreadable': {'unreadable': True}, 'paused': {'paused': True},
+              'round cap': {'counts': {'rounds': review_links.MAX_ROUNDS}},
+              'allowance': {'auto_until': 5, 'auto_rounds': 5, 'mak_grants': 1, 'limit': 5, 'grant_rounds': 3,
+                            'counts': {'rounds': 5}}}
+
+    def pause_open_review(self, case):
+        link = self.open_review()
+        self.alert.reset_mock()
+        rows = self.rows()
+        cap = next(row for row in rows if row.get('cap'))
+        fields = dict(self.PAUSES[case])
+        if counts := fields.pop('counts', None):
+            self.set_counts(cap, '%12', **counts)
+        cap.update(fields)
+        self.file.write_text(json.dumps(rows))
+        return link, deepcopy(cap.get('counts', {}))
+
+    def test_findings_of_a_live_reviewer_are_reported_once_while_the_review_is_paused(self):
+        for case, still_working in product(self.PAUSES, (True, False)):
+            with self.subTest(case=case, still_working=still_working):
+                link, counts = self.pause_open_review(case)
+                if still_working:
+                    self.observe(**{'%12': 'Working'})
+                self.anchored_reply = FINDINGS
+                for _ in range(3):
+                    self.observe(**{'%12': 'Idle'})
+                late = [call for call in self.alert.call_args_list if call.args[0] == 'Late review verdict']
+                self.assertEqual(late, [])
+                with self.later(review_links.LATE_LOST + 1):
+                    self.observe()
+                    self.observe()
+                late = [call.args[1] for call in self.alert.call_args_list if call.args[0] == 'Late review verdict']
+                if case == 'unreadable':  # the worker can still take the findings
+                    text, = self.worker_texts()
+                    self.assertIn(FINDINGS, text)
+                    self.assertIn('while the review of this tab was paused', text)
+                    self.assertEqual(review_links._relay_source(text), 'tether')
+                    self.assertEqual(late, [])
+                else:
+                    self.assertEqual(self.worker_texts(), [])
+                    body, = late
+                    self.assertIn('while the review was paused', body)
+                    self.assertIn('%12', body)
+                self.assertEqual(self.late_reviews(), [])
+                self.assertFalse(self.links()[0]['awaiting'])
+                self.assertEqual(self.links()[0]['reviewer'], link['reviewer'])
+                self.assertEqual(next(row for row in self.rows() if row.get('cap')).get('counts', {}), counts)
+                self.assert_no_approval()
+
+    def test_paused_approval_of_a_live_reviewer_approves_nothing(self):
+        self.pause_open_review('unreadable')
+        self.anchored_reply = f'APPROVED {self.HASH}'
+        for _ in range(3):
+            self.observe(**{'%12': 'Idle'})
+        text, = self.worker_texts()
+        self.assertIn('not an approval to push, deploy or merge', text)
+        self.assert_no_approval()
+
+    def test_findings_of_a_paused_review_reach_the_worker_when_the_pause_ends(self):
+        self.pause_open_review('paused')
+        self.anchored_reply = FINDINGS
+        self.observe(**{'%12': 'Idle'})
+        self.assertEqual(self.late_reviews()[0]['reply'], FINDINGS)
+        rows = self.rows()
+        next(row for row in rows if row.get('cap')).pop('paused')
+        self.file.write_text(json.dumps(rows))
+        self.observe()
+        self.observe()
+        text, = self.worker_texts()
+        self.assertIn(FINDINGS, text)
+        self.assertEqual(self.late_reviews(), [])
+
+    def test_uncertain_delivery_of_paused_findings_is_never_sent_again(self):
+        self.pause_open_review('unreadable')
+        self.anchored_reply = FINDINGS
+        self.send.side_effect = DeliveryUncertain()
+        for _ in range(4):
+            self.observe(**{'%12': 'Idle'})
+        self.assertEqual(len(self.worker_texts()), 1)
+        late = [call for call in self.alert.call_args_list if call.args[0] == 'Late review verdict']
+        self.assertEqual(len(late), 1)
+        self.assertEqual(self.late_reviews(), [])
+
+    def test_latest_reply_that_mak_forwards_into_a_paused_review_is_kept(self):
+        for case in ('unreadable', 'allowance', 'paused'):
+            for same in (True, False):
+                with self.subTest(case=case, same=same):
+                    self.pause_open_review(case)
+                    rows = self.rows()
+                    link = next(row for row in rows if row.get('reviewer'))
+                    link.pop('request_id')
+                    link['send_reply'] = review_links._digest(FINDINGS)
+                    self.file.write_text(json.dumps(rows))
+                    self.reply.return_value = FINDINGS if same else 'A newer answer.'
+                    self.observe(**{'%12': 'Idle', '%13': 'Idle'})
+                    self.observe()
+                    stalled = self.links()[0].get('stalled')
+                    if same:
+                        self.assertIsNone(stalled)
+                        kept = [late['reply'] for late in self.late_reviews()]
+                        sent = [text for text in self.worker_texts() if FINDINGS in text]
+                        self.assertEqual(len(kept) + len(sent), 1)
+                    else:
+                        self.assertIsNotNone(stalled)
+                        self.assertEqual(self.late_reviews(), [])
+
+    def test_late_reviews_of_two_writers_are_both_kept(self):
+        first, second = ({'reviewer': pane, 'request': request, 'at': 1.0}
+                         for pane, request in (('%12', '0123abcd'), ('%21', 'abcd0123')))
+        self.assertEqual(review_links._merge({}, {'late_reviews': [first]}, {'late_reviews': [second]}),
+                         {'late_reviews': [second, first]})
+
     def test_malformed_late_review_is_dropped(self):
         good = {'reviewer': '%12', 'request': '0123abcd', 'at': 1.0}
         answered = {**good, 'commit': self.HASH, 'reply': FINDINGS, 'replied_at': 2.0, 'source': '/logs/x.jsonl'}
         cap = {'cap': True, 'worker': '%13', 'worker_thread': WORKER_THREAD, 'name': 'x'}
-        bad = [True, {}, {**good, 'reviewer': 'x'}, {**good, 'request': 7}, {**good, 'at': None},
+        bad = [True, {}, {**good, 'paused': 'yes'}, {**good, 'reviewer': 'x'}, {**good, 'request': 7}, {**good, 'at': None},
                {**good, 'commit': 'short'}, {**good, 'reply': 'x'}, {**answered, 'source': None}]
         self.assertEqual(review_links._sanitize({**cap, 'late_reviews': [good, *bad, answered]})['late_reviews'],
                          [good, answered])
@@ -10669,6 +10785,7 @@ class ReviewLinksTests(unittest.TestCase):
         for flags in ({}, {'paused': True}, {'unreadable': True}):
             with self.subTest(flags=flags):
                 self.add(worker_thread=WORKER_THREAD)
+                self.bind()
                 self.request_review()
                 rows = self.rows()
                 cap = next(row for row in rows if row.get('cap'))

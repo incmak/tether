@@ -200,6 +200,7 @@ def _is_late(late):
             and _is_time(late.get('at'))
             and ('reviewer_thread' not in late or isinstance(late['reviewer_thread'], str))
             and ('error' not in late or isinstance(late['error'], str))
+            and late.get('paused', True) is True
             and ('commit' not in late or isinstance(late['commit'], str) and FULL.fullmatch(late['commit']))):
         return False
     return 'reply' not in late or (isinstance(late['reply'], str) and isinstance(late.get('source'), str)
@@ -1340,19 +1341,38 @@ def claim_approval(worker, reviewer, expected, max_age):
         return True
 
 
+def _add_late(cap, link, request, **extra):
+    late = {'reviewer': link['reviewer'], 'request': request, 'at': time.time(), **extra}
+    if link.get('reviewer_thread'):
+        late['reviewer_thread'] = link['reviewer_thread']
+    if link.get('review_commit'):
+        late['commit'] = link['review_commit']
+    if _is_late(late):
+        cap['late_reviews'] = [*cap.get('late_reviews', ()), late][-MAX_LATE_REVIEWS:]
+
+
+def _keep_paused(cap, link, reviewer, last_reply, reply=None):
+    """B1837: a paused review takes no verdict from this live link. Keep its answer, or its open request, for _step_late."""
+    request = link.get('request_id')
+    if reply is None and not request and 'send_reply' in link:  # Mak chose "Send latest reply"
+        reply = last_reply(reviewer)
+        if _digest(reply) != link['send_reply']:
+            _raise_stall(link, secrets.token_hex(4), reply)
+            return
+    if reply and reply.strip():
+        _add_late(cap, link, request or secrets.token_hex(4), paused=True, reply=_bounded_reply(reply.strip(), reviewer),
+                  replied_at=time.time(), source=_reply_source(reviewer))
+    elif request and reply is None:
+        _add_late(cap, link, request, paused=True)
+
+
 def _keep_late(rows, links):
     """B885: these links end now. Keep each open request on its worker's cap, so _step_late reports the verdict."""
     for link in links:
         request, cap = link.get('request_id'), _cap_for(rows, _cap_key(link))
         if not link.get('awaiting') or not request or cap is None:
             continue
-        late = {'reviewer': link['reviewer'], 'request': request, 'at': time.time()}
-        if link.get('reviewer_thread'):
-            late['reviewer_thread'] = link['reviewer_thread']
-        if link.get('review_commit'):
-            late['commit'] = link['review_commit']
-        if _is_late(late):
-            cap['late_reviews'] = [*cap.get('late_reviews', ()), late][-MAX_LATE_REVIEWS:]
+        _add_late(cap, link, request)
 
 
 def remove(worker, reviewer=None):
@@ -2231,7 +2251,7 @@ def _merge(old, updated, stored):
             pending = [stamp for stamp in stored.get(key, []) if stamp not in before or stamp in after]
             pending.extend(stamp for stamp in after if stamp not in before and stamp not in pending)
             _sync_agent_prompts(merged, pending)
-        elif key == 'review_prompts':
+        elif key in ('review_prompts', 'late_reviews'):
             before, after = old.get(key, []), updated.get(key, [])
             pending = [marker for marker in stored.get(key, []) if marker not in before or marker in after]
             pending.extend(marker for marker in after if marker not in before and marker not in pending)
@@ -3104,7 +3124,8 @@ GRANT_PROMPT = re.compile(
 LOST_HEAD = re.compile(r'\[Tether review\] Reviewer tab %[0-9]+ no longer reviews this tab: ')
 LOST_TAIL = re.compile(r'(?: Still linked: reviewer tab %[0-9]+(?:, %[0-9]+)*\.'
                        r'|and --cwd set to a folder that its agent already trusts, then end your turn\.)\Z')
-LATE_HEAD = re.compile(r'\[Tether review\] Reviewer tab %[0-9]+ answered after its review of this tab ended\.')
+LATE_HEAD = re.compile(r'\[Tether review\] Reviewer tab %[0-9]+ answered '
+                       r'(?:after its review of this tab ended|while the review of this tab was paused)\.')
 LATE_TAIL = ('This is not an approval to push, deploy or merge, whatever it says. '
              'Check each finding against your current work and fix what still applies.')
 
@@ -3481,15 +3502,17 @@ def _send_lost(cap, entries, status, send, clear):
 
 def _late_message(late):
     covers = f' It reviewed commit {late["commit"]}.' if 'commit' in late else ''
-    return (f'[Tether review] Reviewer tab {late["reviewer"]} answered after its review of this tab ended.{covers} '
+    when = 'while the review of this tab was paused' if late.get('paused') else 'after its review of this tab ended'
+    return (f'[Tether review] Reviewer tab {late["reviewer"]} answered {when}.{covers} '
             f'Its answer:\n\n{late["reply"]}\n\n{LATE_TAIL}')
 
 
 def _late_alert(cap, late, reason):
     covers = f' of commit {late["commit"][:12]}' if 'commit' in late else ''
     where = f' or in {late["source"]}' if late['source'] else ''
+    when = 'while the review was paused' if late.get('paused') else 'after the review had ended'
     return ('Late review verdict',
-            f'“{cap["name"]}”: reviewer tab {late["reviewer"]} finished its review{covers} after the review had ended. '
+            f'“{cap["name"]}”: reviewer tab {late["reviewer"]} finished its review{covers} {when}. '
             f'{reason} Read it in tab {late["reviewer"]}{where}.')
 
 
@@ -3511,7 +3534,7 @@ def _set_late(key, late, updated=None, delivery=None):
 
 
 def _step_late(cap, entries, status, send, clear, review_reply, notify):
-    """B885: read the verdict of a review whose link ended, then give it to its worker, or to Mak if that fails.
+    """B885, B1837: read the verdict of a review that ended or paused, then give it to its worker, or to Mak if that fails.
     It changes no approval, count or link, so the push gate stays as it is."""
     for late in cap.get('late_reviews', ()):
         if 'reply' not in late:
@@ -3528,6 +3551,9 @@ def _read_late(key, late, entries, status, review_reply):
             and status(reviewer)['state'] == 'Idle'):
         reply = review_reply(reviewer, late['request'])
     if isinstance(reply, str) and reply.strip():
+        if late.get('paused') and DEFERRED.match(reply.strip()):
+            _set_late(key, late)  # a deferral has no findings, and the link stays
+            return None
         answered = {**late, 'reply': _bounded_reply(reply.strip(), reviewer), 'replied_at': time.time(),
                     'source': _reply_source(reviewer)}
         return answered if _set_late(key, late, answered) else None
@@ -3923,6 +3949,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
             link['held_work'] = True
     if link.get('awaiting', False):
         if cap.get('unreadable'):
+            _keep_paused(cap, link, reviewer, last_reply)
             link['awaiting'] = False
             return link
         reviewer_state = status(reviewer)['state']
@@ -3932,6 +3959,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
         pending = background or reply is REPLY_PENDING
         if _task_allowance_spent(cap):
             _pause_at_limit(cap, link)
+            _keep_paused(cap, link, reviewer, last_reply)
             link['awaiting'] = False
         elif reviewer_state == 'Working':
             link['reviewer_seen_working'] = True
@@ -4155,6 +4183,7 @@ def _step(link, cap, snapshot, entries, status, send, last_reply, awaiting, clea
                 else:
                     if _at_cap(cap):
                         _pause_at_limit(cap, link)
+                        _keep_paused(cap, link, reviewer, last_reply, reply)
                         link['awaiting'] = False
                     else:
                         if not _can_send(worker, state, clear):
@@ -4776,9 +4805,10 @@ def _apply_step(old, updated, snapshot, cap, entries, delivery):
             merged = _merge(snapshot, cap, stored)
             if (reserved and updated is not None and merged.get('late_reviews')
                     and (not updated.get('awaiting') or updated.get('delivery_error'))):
-                # The review was stopped while this step delivered its verdict.
+                # The review was stopped while this step delivered its verdict. Keep what this step itself added.
                 merged['late_reviews'] = [late for late in merged['late_reviews']
-                                          if late['request'] != old.get('request_id')]
+                                          if late['request'] != old.get('request_id')
+                                          or late in cap.get('late_reviews', ())]
             rows[rows.index(stored)] = merged
             _release(key, delivery, writing=True)
             _write(rows, adopt={key} if updated is None else ())
