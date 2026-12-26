@@ -4424,7 +4424,8 @@ def _idle_status_rows(agent, screen, folders, repo, branch, width, *, codex_box=
     if end is None:
         end = composer_end
     below = [row for row in lines[end + 1:] if row]
-    if any(CODEX_QUEUE_HINT.match(codex_without_plan(row)) or INTERRUPT_CUT.fullmatch(row.strip()) for row in below):
+    if any(CODEX_QUEUE_HINT.match(codex_without_plan(row)) or CODEX_STREAMING.match(row)
+           or INTERRUPT_CUT.fullmatch(row.strip()) for row in below):
         return False
     below = [row[2:] for row in below]
     if lines[start].startswith('»') and below and below[0] == 'U L T R A':
@@ -4637,9 +4638,28 @@ CODEX_PLAN_BARE = re.compile(r'^ {3,}Plan mode$')
 CODEX_CONTEXT_LEFT = re.compile(r'(?: ·)? +\d{1,3}% context left(?: · ⚠ (\d+)(?: warnings?)?(?: · f2(?: to view)?)?)?$')
 
 
+# While Codex 0.177.3 and 0.180.0 stream reply text, no "Working" row is on the screen and the hint row holds this key
+# instead: after the agents hint, after the queue hint of a draft, or alone when a narrow row drops the agents hint
+# (stream_interrupt_key in passive_hints.rs; fixtures codex_*_streaming/; B1694). Vim insert mode says "twice".
+CODEX_STREAMING = re.compile(r'^  (?:(← for agents|tab to queue(?: message)?) · )?esc (?:twice )?to interrupt(?=\s|$)')
+
+
+def codex_without_interrupt(row):
+    """The hint row without the interrupt key that Codex shows there while it streams text: the row it draws while a tool
+    runs. Beside the key, a narrow row shortens the warnings to their count and the queue hint to "tab to queue"."""
+    found = CODEX_STREAMING.match(row)
+    if not found:
+        return row
+    left = 'tab to queue message' if (found[1] or '').startswith('tab') else '← for agents'
+    right = re.sub(r'(⚠ \d+)$', r'\1 · f2', row[found.end():].rstrip())
+    return f'  {left}' + (f'  {right.lstrip()}' if right else '')
+
+
 def codex_without_context(row):
     """The hint row without the context that Codex shows there when its status line is empty: the row it draws with a
-    status line. Only a draft or an open popup leaves the context alone. That gives a blank row and proves nothing."""
+    status line. Only a draft or an open popup leaves the context alone. That gives a blank row and proves nothing.
+    The interrupt key goes too (codex_without_interrupt)."""
+    row = codex_without_interrupt(row)
     found = CODEX_CONTEXT_LEFT.search(row)
     if not found:
         return row
@@ -4670,7 +4690,8 @@ def codex_screen_working(plain_screen):
     lines = plain_screen.splitlines()
     start = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith('›')), len(lines))
     for line in reversed(lines[start + 1:]):
-        if CODEX_QUEUE_HINT.match(codex_without_plan(line)) or INTERRUPT_CUT.fullmatch(line.strip()):
+        if (CODEX_QUEUE_HINT.match(codex_without_plan(line)) or CODEX_STREAMING.match(line)
+                or INTERRUPT_CUT.fullmatch(line.strip())):
             return True
     for line in reversed(lines[:start]):
         if line.startswith(('›', '■ Conversation interrupted')) or re.match(r'^  Worked for .+ • \d\d:\d\d\s*$', line):
@@ -5918,6 +5939,8 @@ _CODEX_WARNINGS_ONLY = re.compile(r'^\s+⚠ \d+ (?:warnings? · f2 to view|· f2
 # When Codex knows the terminal's colors, tmux writes each text color and fill as its own code after bold, dim or reset.
 _SGR_COLOURS = r'(?:\x1b\[[34]8;(?:5;\d+|2;\d+;\d+;\d+)m)*'
 _CODEX_STYLED_HINT = re.compile(r'\x1b\[(?:\d+;)*1(?:;\d+)*m' + _SGR_COLOURS + r'(?:\?|←|tab|f2|shift\+tab)\x1b\['
+                                # Streaming in a narrow pane can leave only the interrupt key.
+                                r'|\x1b\[(?:\d+;)*1(?:;\d+)*m' + _SGR_COLOURS + r'esc\x1b\[[0-9;]*m(?: twice)? to interrupt'
                                 # At 40 columns with an empty status line: only the colored warning count.
                                 r'|% context left(?:\x1b\[[0-9;]*m)* · ⚠ (?:\x1b\[[0-9;]*m)+\d')
 _CODEX_STYLED_PROMPT = re.compile(r'^\x1b\[1m(?:\x1b\[[0-9;]*m)*›\x1b\[0m' + _SGR_COLOURS + ' ')
